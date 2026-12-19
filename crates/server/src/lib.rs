@@ -53,6 +53,57 @@ pub async fn serve(
         });
     }
 
+
+    if drive_interval_secs > 0 {
+        let mirror_secs = service
+            .config_snapshot()
+            .map(|c| c.mirror_push_secs)
+            .unwrap_or(3600);
+        if mirror_secs > 0 {
+            let svc = Arc::clone(&service);
+            let tx = events_tx.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(mirror_secs));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await; // skip immediate boot burst
+                loop {
+                    interval.tick().await;
+                    let s = Arc::clone(&svc);
+                    let _ = tokio::task::spawn_blocking(move || s.sync_mirrors(None, "daemon")).await;
+                    let _ = tx.send(());
+                }
+            });
+        }
+
+        let svc_hk = Arc::clone(&service);
+        let tx_hk = events_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let s = Arc::clone(&svc_hk);
+                let _ = tokio::task::spawn_blocking(move || s.housekeep("daemon")).await;
+                let _ = tx_hk.send(());
+            }
+        });
+
+        let svc_jobs = Arc::clone(&service);
+        let tx_jobs = events_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(900));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let s = Arc::clone(&svc_jobs);
+                let _ = tokio::task::spawn_blocking(move || s.run_due_jobs(false, None, "daemon")).await;
+                let _ = tx_jobs.send(());
+            }
+        });
+    }
+
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("drover listening on http://{addr}");
@@ -78,6 +129,7 @@ mod tests {
     use drover_core::host::RepoHost;
     use drover_core::shed::FakeLaneRunner;
     use serde_json::{json, Value};
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use tower::ServiceExt;
 
@@ -113,6 +165,10 @@ mod tests {
                 roles: vec!["impl".into(), "rev".into()],
                 host_tools_skip: Vec::new(),
                 mirror: Vec::new(),
+                local_nightly: false,
+                nightly_cmd: None,
+                ci_flaky_retries: 1,
+                job: BTreeMap::new(),
                 agent: "claude".into(),
                 model: None,
                 review_agent: None,
@@ -134,12 +190,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_serves_ui_and_fleet_wide_synergy_asks() -> Result<()> {
+    async fn api_serves_ui_and_fleet_wide_asks() -> Result<()> {
         let svc = test_service()?;
         let _ = svc.create_ask(
             "demo",
             None,
-            "synergy",
+            "fleet",
             "Should we merge queue wave A?",
             &["yes".into(), "no".into()],
             "agent",
@@ -160,7 +216,7 @@ mod tests {
         let asks: Value = serde_json::from_slice(&bytes)?;
         let arr = asks.as_array().ok_or_else(|| anyhow::anyhow!("expected array"))?;
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["kind"], "synergy");
+        assert_eq!(arr[0]["kind"], "fleet");
         assert!(arr[0]["issue"].is_null());
         Ok(())
     }

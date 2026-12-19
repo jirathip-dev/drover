@@ -402,7 +402,17 @@ pub fn drive_repo_with_context(
                 } else {
                     base_check_cmd.to_string()
                 };
-                let (ok, tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                if !ok && cfg.ci_flaky_retries > 0 {
+                    for _ in 0..cfg.ci_flaky_retries {
+                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                        ok = retry_ok;
+                        tail = retry_tail;
+                        if ok {
+                            break;
+                        }
+                    }
+                }
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
                 let _ = host.post_commit_status(&head_sha, state, "drover/checks", desc);
@@ -559,8 +569,9 @@ pub fn drive_repo_with_context(
                 if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {
                     if let Ok(ah) = AnvilHost::from_config(cfg) {
                         for m in &cfg.mirror {
-                            if m.branch == cfg.integration {
-                                let _ = ah.trigger_mirror(&m.remote_url, &m.branch, m.leak_check);
+                            if m.branch == cfg.integration || m.branch == "*" {
+                                let target_branch = if m.branch == "*" { cfg.integration.as_str() } else { m.branch.as_str() };
+                                let _ = ah.trigger_mirror(&m.remote_url, target_branch, m.leak_check);
                             }
                         }
                     }

@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
 use drover_core::DroverService;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -93,7 +94,7 @@ enum Cmd {
         #[command(subcommand)]
         sub: LanesCmd,
     },
-    /// List, create, or answer owner asks (issue-level or fleet/synergy)
+    /// List, create, or answer owner asks (issue-level or fleet-wide)
     Asks {
         #[command(subcommand)]
         sub: AsksCmd,
@@ -104,6 +105,23 @@ enum Cmd {
         repo: Option<String>,
         #[arg(long, default_value_t = 40)]
         limit: usize,
+    },
+    /// Push configured external git mirrors (with leak check)
+    MirrorSync {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Prune completed/idle worktrees and enforce worktree_budget_gb
+    Housekeep,
+    /// Run due scheduled/nightly jobs
+    Jobs {
+        #[command(subcommand)]
+        sub: JobsCmd,
+    },
+    /// Encrypted R2 backup via Litestream (drover.db + anvil.db)
+    Backup {
+        #[command(subcommand)]
+        sub: BackupCmd,
     },
     /// Run one workflow drive tick immediately
     Drive {
@@ -128,6 +146,24 @@ enum Cmd {
         #[command(subcommand)]
         sub: KeyCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum JobsCmd {
+    Run {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Write ~/.config/drover/backup/litestream.yml
+    Install,
+    /// Stream drover.db + extra_dbs to R2 with SSE-C encryption
+    Stream,
 }
 
 #[derive(Subcommand)]
@@ -297,6 +333,10 @@ async fn main() -> Result<()> {
                     roles: vec!["impl".into(), "rev".into()],
                 host_tools_skip: Vec::new(),
                     mirror: Vec::new(),
+                local_nightly: false,
+                nightly_cmd: None,
+                ci_flaky_retries: 1,
+                job: BTreeMap::new(),
                     agent,
                     model,
                     review_agent: None,
@@ -484,6 +524,31 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::MirrorSync { repo } => {
+            let res = svc.sync_mirrors(repo.as_deref(), "cli")?;
+            print_json(&res)?;
+        }
+        Cmd::Housekeep => {
+            let res = svc.housekeep("cli")?;
+            print_json(&res)?;
+        }
+        Cmd::Jobs { sub } => match sub {
+            JobsCmd::Run { repo, force } => {
+                let res = svc.run_due_jobs(force, repo.as_deref(), "cli")?;
+                print_json(&res)?;
+            }
+        },
+        Cmd::Backup { sub } => match sub {
+            BackupCmd::Install => {
+                let cfg_snap = svc.config_snapshot()?;
+                let path = drover_core::ops::write_litestream_config(&cfg_snap)?;
+                println!("{}", path.display());
+            }
+            BackupCmd::Stream => {
+                let cfg_snap = svc.config_snapshot()?;
+                drover_core::ops::run_backup_stream(&cfg_snap)?;
+            }
+        },
         Cmd::Drive { repo } => {
             let reps = svc.drive_now(repo.as_deref(), "cli")?;
             print_json(&reps)?;

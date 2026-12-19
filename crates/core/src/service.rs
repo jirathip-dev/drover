@@ -7,7 +7,7 @@ use crate::model::{
     AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr,
     IssueStage, LaneInfo, QueueEntry, RepoStatus, StatusSnapshot,
 };
-use crate::shed::{LaneRunner, ShedRunner};
+use crate::shed::{LaneRunner, ShedRunner, SpawnSpec};
 use crate::webhook;
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
@@ -336,7 +336,7 @@ impl DroverService {
             let (merged_7d, merged_daily, done_today, avg_rounds_ev) = store.merged_stats(now)?;
             let asks = store.list_asks(None, true)?;
             let approval = asks.iter().filter(|a| a.kind == "approval").count();
-            let owner = asks.iter().filter(|a| a.kind == "owner" || a.kind == "synergy").count();
+            let owner = asks.iter().filter(|a| a.kind == "owner" || a.kind == "fleet").count();
             let entries = store.queue_list(None, false)?;
             let rate_limited = entries
                 .iter()
@@ -502,5 +502,50 @@ impl DroverService {
 
     pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
         self.with_store(|s| s.revoke_agent_key(name))
+    }
+
+    pub fn config_snapshot(&self) -> Result<Config> {
+        self.read_cfg()
+    }
+
+    pub fn with_store_ro<R>(&self, f: impl FnOnce(&Store) -> R) -> Result<R> {
+        self.with_store(|s| Ok(f(s)))
+    }
+
+    pub fn append_event(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        actor: &str,
+        data: &serde_json::Value,
+    ) -> Result<()> {
+        self.with_store(|s| { let _ = s.append_event(repo, issue, kind, actor, data)?; Ok(()) })
+    }
+
+    pub fn spawn_job_lane(&self, spec: SpawnSpec) -> Result<LaneInfo> {
+        self.lanes.spawn_lane(&spec)
+    }
+
+    pub fn sync_mirrors(
+        &self,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::MirrorSyncResult>> {
+        crate::ops::sync_mirrors(self, repo, actor)
+    }
+
+    pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
+        let cfg_all = self.read_cfg()?;
+        self.with_store(|s| crate::ops::housekeep(&cfg_all, s, actor))
+    }
+
+    pub fn run_due_jobs(
+        &self,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::JobRunReport>> {
+        crate::ops::run_due_jobs(self, force, repo, actor)
     }
 }

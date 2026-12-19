@@ -4,6 +4,7 @@ pub mod drive;
 pub mod flow;
 pub mod host;
 pub mod model;
+pub mod ops;
 pub mod repo_ctx;
 pub mod service;
 pub mod webhook;
@@ -160,6 +161,10 @@ mod tests {
                 roles: vec!["impl".into(), "rev".into()],
                 host_tools_skip: Vec::new(),
                 mirror: Vec::new(),
+                local_nightly: false,
+                nightly_cmd: None,
+                ci_flaky_retries: 1,
+                job: BTreeMap::new(),
                 agent: "claude".into(),
                 model: None,
                 review_agent: None,
@@ -214,7 +219,7 @@ mod tests {
         let store = Store::open_memory()?;
         // Fleet-wide ask (issue: None) like #3406!
         let ask = store.create_ask(
-            "synergy",
+            "demo",
             None,
             "deploy",
             "Promote staging to main?",
@@ -274,7 +279,7 @@ mod tests {
     #[test]
     fn paused_repo_skips_mark_merged_and_run_checks() -> Result<()> {
         let store = Store::open_memory()?;
-        store.queue_add("synergy-apps", 5009, Some("Open issue"), None, "test")?;
+        store.queue_add("demo-apps", 5009, Some("Open issue"), None, "test")?;
 
         let fake_host = FakeHost::new();
         let pr = fake_host.create_pr("Fix #5009", "Closes #5009", "issue-5009", "staging")?;
@@ -287,7 +292,7 @@ mod tests {
 
         let cfg = RepoConfig {
             provider: ProviderKind::Anvil,
-            slug: "synergy-apps".into(),
+            slug: "demo-apps".into(),
             api_url: None,
             web_url: None,
             clone_url: None,
@@ -303,6 +308,10 @@ mod tests {
             roles: vec!["impl".into(), "rev".into()],
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),
+                local_nightly: false,
+                nightly_cmd: None,
+                ci_flaky_retries: 1,
+                job: BTreeMap::new(),
             agent: "claude".into(),
             model: None,
             review_agent: None,
@@ -310,7 +319,7 @@ mod tests {
         };
 
         let rep = crate::drive::drive_repo(
-            "synergy-apps",
+            "demo-apps",
             &cfg,
             &store,
             &fake_host,
@@ -319,7 +328,7 @@ mod tests {
             "daemon",
         )?;
         assert!(rep.actions.is_empty());
-        let rows = store.queue_list(Some("synergy-apps"), true)?;
+        let rows = store.queue_list(Some("demo-apps"), true)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].stage, IssueStage::Queued);
         assert_eq!(rows[0].pr_number, None);
@@ -338,6 +347,28 @@ mod tests {
             Some("./.gatekeeper/run check")
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn housekeep_prunes_completed_worktrees() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("drover-hk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let active_wt = tmp.join("demo/worktrees/issue-10");
+        let done_wt = tmp.join("demo/worktrees/issue-99");
+        std::fs::create_dir_all(&active_wt)?;
+        std::fs::create_dir_all(&done_wt)?;
+        std::fs::write(done_wt.join("junk.txt"), "old")?;
+
+        let store = Store::open_memory()?;
+        store.queue_add("demo", 10, Some("Active"), None, "test")?;
+
+        let cfg = Config { work_dir: tmp.clone(), ..Config::default() };
+        let rep = crate::ops::housekeep(&cfg, &store, "test")?;
+        assert_eq!(rep.removed_worktrees, vec!["demo/issue-99".to_string()]);
+        assert!(active_wt.exists());
+        assert!(!done_wt.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
 }

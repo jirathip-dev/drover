@@ -69,6 +69,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/prs", get(prs_list))
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
         .route("/api/v1/drive", post(drive_now))
+        .route("/api/v1/ops/mirror-sync", post(ops_mirror_sync))
+        .route("/api/v1/ops/housekeep", post(ops_housekeep))
+        .route("/api/v1/ops/jobs-run", post(ops_jobs_run))
         .route("/api/v1/hooks/{repo}", post(hook_trigger))
         .route("/api/v1/stream", get(stream))
 }
@@ -474,4 +477,54 @@ async fn hook_trigger(
         let _ = tx.send(());
     });
     Ok(Json(json!({ "accepted": true, "repo": repo })))
+}
+
+#[derive(Deserialize, Default)]
+struct OpsRepoBody {
+    repo: Option<String>,
+    force: Option<bool>,
+}
+
+async fn ops_mirror_sync(
+    State(st): State<AppState>,
+    body: Option<Json<OpsRepoBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = body.and_then(|b| b.0.repo);
+    let svc = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || svc.sync_mirrors(repo.as_deref(), "http"))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(res).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+async fn ops_housekeep(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || svc.housekeep("http"))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(res).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+async fn ops_jobs_run(
+    State(st): State<AppState>,
+    body: Option<Json<OpsRepoBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let (repo, force) = match body {
+        Some(Json(b)) => (b.repo, b.force.unwrap_or(false)),
+        None => (None, false),
+    };
+    let svc = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || svc.run_due_jobs(force, repo.as_deref(), "http"))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(res).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
 }

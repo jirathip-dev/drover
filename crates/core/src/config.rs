@@ -54,6 +54,37 @@ pub struct HostToolConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupConfig {
+    pub bucket: String,
+    pub endpoint: String,
+    pub access_key_file: PathBuf,
+    pub secret_key_file: PathBuf,
+    pub ssec_key_file: PathBuf,
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval: String,
+    #[serde(default)]
+    pub extra_dbs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledJobConfig {
+    /// `nightly`, `triage`, `deps`, `advisory`, `prune`, `security`, `integration`, or `command`.
+    #[serde(default = "default_job_kind")]
+    pub kind: String,
+    /// Interval between runs in seconds (default: 86400 = daily).
+    #[serde(default = "default_job_interval")]
+    pub interval_secs: u64,
+    /// Optional shell command to run (for `command` or custom `nightly` jobs).
+    #[serde(default)]
+    pub cmd: Option<String>,
+    /// Optional prompt for agent-driven jobs (e.g. `triage`, `deps`, `advisory`, `prune`).
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_state_db")]
     pub state_db: PathBuf,
@@ -65,6 +96,12 @@ pub struct Config {
     pub bind: String,
     #[serde(default = "default_max_heavy")]
     pub max_heavy: usize,
+    #[serde(default = "default_mirror_push_secs")]
+    pub mirror_push_secs: u64,
+    #[serde(default = "default_worktree_budget_gb")]
+    pub worktree_budget_gb: u64,
+    #[serde(default)]
+    pub backup: Option<BackupConfig>,
     #[serde(default)]
     pub policy_file: Option<PathBuf>,
     #[serde(default)]
@@ -124,6 +161,14 @@ pub struct RepoConfig {
     /// External git mirrors to push (with leak check) after merges.
     #[serde(default)]
     pub mirror: Vec<MirrorConfig>,
+    #[serde(default)]
+    pub local_nightly: bool,
+    #[serde(default)]
+    pub nightly_cmd: Option<String>,
+    #[serde(default = "default_flaky_retries")]
+    pub ci_flaky_retries: u32,
+    #[serde(default)]
+    pub job: BTreeMap<String, ScheduledJobConfig>,
     /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -212,6 +257,9 @@ impl Default for Config {
             shed_socket: default_shed_socket(),
             bind: default_bind(),
             max_heavy: default_max_heavy(),
+            mirror_push_secs: default_mirror_push_secs(),
+            worktree_budget_gb: default_worktree_budget_gb(),
+            backup: None,
             policy_file: None,
             host_tools: Vec::new(),
             webhook: Vec::new(),
@@ -320,4 +368,28 @@ fn default_roles() -> Vec<String> {
 
 fn default_agent() -> String {
     "claude".into()
+}
+
+fn default_mirror_push_secs() -> u64 {
+    3600
+}
+
+fn default_worktree_budget_gb() -> u64 {
+    120
+}
+
+fn default_sync_interval() -> String {
+    "1m".into()
+}
+
+fn default_job_kind() -> String {
+    "command".into()
+}
+
+fn default_job_interval() -> u64 {
+    86_400
+}
+
+fn default_flaky_retries() -> u32 {
+    1
 }

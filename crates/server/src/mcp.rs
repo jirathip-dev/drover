@@ -345,6 +345,16 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
                 .ok_or_else(|| anyhow::anyhow!("missing boolean `paused`"))?;
             Ok(serde_json::to_value(svc.set_repo_paused(repo, paused, actor)?)?)
         }
+        "drover_mirror_sync" => {
+            let repo = opt_str(args, "repo");
+            Ok(serde_json::to_value(svc.sync_mirrors(repo, actor)?)?)
+        }
+        "drover_housekeep" => Ok(serde_json::to_value(svc.housekeep(actor)?)?),
+        "drover_jobs_run" => {
+            let repo = opt_str(args, "repo");
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(svc.run_due_jobs(force, repo, actor)?)?)
+        }
         "drover_drive" => {
             let repo = opt_str(args, "repo");
             Ok(serde_json::to_value(svc.drive_now(repo, actor)?)?)
@@ -365,7 +375,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
             "drover_status",
-            "Get fleet status across all attached repos: in-flight counts, effective caps, active lanes, open asks (including fleet/synergy asks), and recent events.",
+            "Get fleet status across all attached repos: in-flight counts, effective caps, active lanes, open asks (including fleet-wide asks), and recent events.",
             json!({"type": "object", "properties": {}}),
         ),
         tool_def(
@@ -450,7 +460,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "drover_asks_list",
-            "List open (or all) owner asks across all repos, including repo-level/synergy asks.",
+            "List open (or all) owner asks across all repos, including repo-level/fleet asks.",
             json!({
                 "type": "object",
                 "properties": {
@@ -461,7 +471,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "drover_ask_create",
-            "Create an owner ask (issue-scoped or repo-wide/synergy when issue is omitted).",
+            "Create an owner ask (issue-scoped or repo-wide/fleet when issue is omitted).",
             json!({
                 "type": "object",
                 "required": ["repo", "question"],
@@ -557,6 +567,30 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "repo": {"type": "string"},
                     "paused": {"type": "boolean"}
+                }
+            }),
+        ),
+        tool_def(
+            "drover_mirror_sync",
+            "Push configured external git mirrors (GitHub, GitLab, Azure) with leak checking.",
+            json!({
+                "type": "object",
+                "properties": {"repo": {"type": "string"}}
+            }),
+        ),
+        tool_def(
+            "drover_housekeep",
+            "Prune completed/idle issue worktrees and enforce worktree_budget_gb.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        tool_def(
+            "drover_jobs_run",
+            "Run due scheduled jobs (local_nightly, triage, deps, advisory, prune, security) across active repos.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "force": {"type": "boolean"}
                 }
             }),
         ),
