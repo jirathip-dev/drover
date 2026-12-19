@@ -133,6 +133,9 @@ fn endpoint_targets_must_be_public() -> Result<()> {
         "http://push.example/x",
         "https://localhost/x",
         "https://LOCALHOST./x",
+        "https://push.example./x",
+        "https://rebind.attacker.example./x",
+        "https://8.8.8.8./x",
         "https://printer.local/x",
         "https://metadata.google.internal/x",
         "https://intranet/x",
@@ -158,6 +161,26 @@ fn endpoint_targets_must_be_public() -> Result<()> {
         "https:///x",
     ] {
         assert!(Target::parse(bad).is_err(), "{bad} accepted");
+    }
+    // The pinned host must be the name curl reads from the URL, or curl skips `--resolve` and looks it up
+    // again (a DNS-rebinding bypass). Only ASCII case may differ; curl matches `--resolve` case-insensitively.
+    for url in [
+        "https://Push.Example/x",
+        "https://push.example:8443/x?y",
+        "https://web.push.apple.com/QGx",
+    ] {
+        let t = Target::parse(url)?;
+        let authority = url
+            .trim_start_matches("https://")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let url_host = authority.split(':').next().unwrap_or_default();
+        assert!(
+            t.host.eq_ignore_ascii_case(url_host),
+            "{url}: pinned {} but curl sees {url_host}",
+            t.host
+        );
     }
     let t = Target::parse("https://[2606:4700::1111]:444/x?y")?;
     assert_eq!((t.host.as_str(), t.port), ("2606:4700::1111", 444));

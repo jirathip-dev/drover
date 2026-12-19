@@ -205,7 +205,13 @@ impl Target {
             "" => 443,
             p => p.parse::<u16>().map_err(|_| bad())?,
         };
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        // curl is handed the endpoint as stored, so the host pinned with `--resolve` must be the same name
+        // curl sees. A trailing dot (`host.`) is a different name to curl, which would skip the pin and do
+        // its own lookup, so it is refused rather than stripped.
+        if host.ends_with('.') {
+            bail!("endpoint host must not end in a dot");
+        }
+        let host = host.to_ascii_lowercase();
         if host.is_empty() || port == 0 {
             return Err(bad());
         }
