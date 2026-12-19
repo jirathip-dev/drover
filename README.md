@@ -86,6 +86,16 @@ FOO = "bar"
 
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with `strictMcpConfig`.
 
+### Design and architect stages
+
+```toml
+[repo.my-repo]
+roles = ["architect", "design", "impl", "rev"]  # pre-impl stages run in this order
+approve_pre_impl = true                         # default: owner approves each stage before the next one
+```
+
+An issue runs a pre-impl stage when it carries the stage's label (`role_labels`, default the stage name). When a `design` or `architect` lane finishes, drover posts its notes on the issue and opens an owner ask (`kind` is the stage) with options `Approve and continue`, `Request revisions` and `Park issue`. Any `docs/design/*.png` the lane left in its worktree is attached: the ask's `images` lists them, and `GET /api/v1/asks/{id}/images/{name}` serves each by file name. Approving runs the next stage (or impl). Requesting revisions, or answering with your own feedback, reruns the stage with that feedback in its prompt. Repos without pre-impl stages never pause for approval.
+
 ### Heavy build slots
 
 Repos with big builds (Rust, Xcode, Swift) can share a fleet-wide limit, so several of them never build at the same time and run the host out of memory:

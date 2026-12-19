@@ -1,6 +1,6 @@
 //! Stage lanes that end without their result count as failed rounds and escalate at `max_rounds` (#20).
 
-use super::{acted, demo_service, finish};
+use super::{acted, answer_stage, demo_service, finish};
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
 use crate::model::{IssueStage, QueueEntry};
@@ -73,6 +73,7 @@ fn empty_design_lanes_count_rounds_and_escalate_at_max_rounds() -> Result<()> {
     finish(&lanes, "drv-demo-1-design", "Plan: add gadget module.")?;
     let reports = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&reports, "harvested design stage"), "{reports:?}");
+    let reports = answer_stage(&svc, issue.number, "design", "Approve and continue")?;
     assert!(acted(&reports, "spawned impl lane"), "{reports:?}");
     Ok(())
 }

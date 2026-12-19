@@ -44,6 +44,14 @@ pub enum PreImplStage {
 impl PreImplStage {
     pub(crate) const ALL: [Self; 2] = [Self::Design, Self::Architect];
 
+    /// The stage a role name stands for (case-insensitive), if it is a pre-impl stage.
+    #[must_use]
+    pub(crate) fn from_role(role: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.as_str().eq_ignore_ascii_case(role.trim()))
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -61,15 +69,22 @@ impl PreImplStage {
     }
 }
 
+/// Workflow note key holding the owner's revision feedback on `stage`'s last notes, for its rerun.
+#[must_use]
+pub(crate) fn stage_feedback_key(stage: PreImplStage) -> String {
+    format!("{}-feedback", stage.as_str())
+}
+
 /// drover-laws check stage of the review lane's verdict.
 pub(crate) const REVIEW_STAGE: u8 = 0;
 /// drover-laws check stage of the verify lane's verdict.
 pub(crate) const VERIFY_STAGE: u8 = 1;
 
-/// The first pre-impl stage that is enabled in `roles`, selected by the issue's labels, and not yet done.
+/// The first pre-impl stage, in `roles` order, that is enabled, selected by the issue's labels, and not yet done.
 ///
-/// A role is selected when the issue carries one of its `role_labels` (default: the role's own name);
-/// the label `*` selects every issue. Matching is case-insensitive.
+/// `roles = ["architect", "design", ..]` runs architect before design; listing them the other way round runs
+/// design first. A role is selected when the issue carries one of its `role_labels` (default: the role's own
+/// name); the label `*` selects every issue. Matching is case-insensitive.
 #[must_use]
 pub(crate) fn next_pre_impl_stage(
     roles: &[String],
@@ -77,15 +92,14 @@ pub(crate) fn next_pre_impl_stage(
     issue_labels: &[String],
     done: &[String],
 ) -> Option<PreImplStage> {
-    PreImplStage::ALL.into_iter().find(|stage| {
+    roles.iter().filter_map(|r| PreImplStage::from_role(r)).find(|stage| {
         let name = stage.as_str();
-        let enabled = roles.iter().any(|r| r.eq_ignore_ascii_case(name));
         let default_labels = [name.to_string()];
         let wanted = role_labels.get(name).map_or(&default_labels[..], Vec::as_slice);
         let selected = wanted
             .iter()
             .any(|w| w == "*" || issue_labels.iter().any(|l| l.eq_ignore_ascii_case(w)));
-        enabled && selected && !done.iter().any(|d| d.eq_ignore_ascii_case(name))
+        selected && !done.iter().any(|d| d.eq_ignore_ascii_case(name))
     })
 }
 

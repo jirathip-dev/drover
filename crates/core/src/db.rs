@@ -1,6 +1,7 @@
+use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::{
-    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, WorkflowState, FLEET_SCOPE, PARK_ANSWERS,
-    ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
+    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, WorkflowState, APPROVE_STAGE_OPTION,
+    FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -60,7 +61,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         answered_by TEXT,
         created_at INTEGER NOT NULL,
         answered_at INTEGER,
-        drive_owned INTEGER NOT NULL DEFAULT 0
+        drive_owned INTEGER NOT NULL DEFAULT 0,
+        images TEXT NOT NULL DEFAULT '[]'
     );
     CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
 
@@ -168,6 +170,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
         add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
@@ -663,11 +666,12 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
-        self.insert_ask(repo, issue, kind, question, options, actor, false)
+        self.insert_ask(repo, issue, kind, question, options, &[], actor, false)
     }
 
     /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
     /// unmarked (and so never reused) by a crash between two writes.
+    #[allow(clippy::too_many_arguments, reason = "one column per argument of the asks row")]
     fn insert_ask(
         &self,
         repo: &str,
@@ -675,6 +679,7 @@ impl Store {
         kind: &str,
         question: &str,
         options: &[String],
+        images: &[String],
         actor: &str,
         drive_owned: bool,
     ) -> Result<AskRecord> {
@@ -686,9 +691,10 @@ impl Store {
         )?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
+        let images_json = serde_json::to_string(images)?;
         self.conn.execute(
-            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8)",
+            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned, images)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9)",
             params![
                 id,
                 repo,
@@ -697,7 +703,8 @@ impl Store {
                 question,
                 opts_json,
                 now,
-                drive_owned
+                drive_owned,
+                images_json
             ],
         )?;
         self.append_event(
@@ -705,7 +712,7 @@ impl Store {
             issue,
             "ask-opened",
             actor,
-            &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options}),
+            &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options, "images": images}),
         )?;
         Ok(AskRecord {
             id,
@@ -719,6 +726,7 @@ impl Store {
             answered_by: None,
             created_at: now,
             answered_at: None,
+            images: images.to_vec(),
         })
     }
 
@@ -739,7 +747,39 @@ impl Store {
             return Ok(existing);
         }
         // Only cards drive opened itself are reused; hand-made asks keep `drive_owned = 0`.
-        self.insert_ask(repo, issue, kind, question, options, actor, true)
+        self.insert_ask(repo, issue, kind, question, options, &[], actor, true)
+    }
+
+    /// Drive's owner approval ask for a finished `design` / `architect` stage (`kind` is the stage name), with
+    /// its mockup `images` attached. Like [`Store::open_or_reuse_ask`], an open card for the same stage is reused.
+    pub fn open_stage_approval_ask(
+        &self,
+        repo: &str,
+        issue: u64,
+        stage: PreImplStage,
+        question: &str,
+        images: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        let kind = stage.as_str();
+        if let Some(existing) = self.find_open_ask(repo, Some(issue), kind)? {
+            return Ok(existing);
+        }
+        let options = [APPROVE_STAGE_OPTION, REQUEST_REVISIONS_OPTION, PARK_OPTION].map(String::from);
+        self.insert_ask(repo, Some(issue), kind, question, &options, images, actor, true)
+    }
+
+    /// Ask `id`, open or answered.
+    pub(crate) fn get_ask(&self, id: &str) -> Result<Option<AskRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                 FROM asks WHERE id = ?1",
+                params![id],
+                parse_ask_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// The oldest open drive-owned ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
@@ -751,7 +791,7 @@ impl Store {
         let issue_i = i64::try_from(issue_n).map_err(|e| anyhow!("issue number {issue_n} out of range: {e}"))?;
         self.conn
             .query_row(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
                  FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open' AND drive_owned = 1
                  ORDER BY created_at ASC, rowid ASC LIMIT 1",
                 params![repo, issue_i, kind],
@@ -768,7 +808,7 @@ impl Store {
         let status_sql = if open_only { " AND status = 'open'" } else { "" };
         if let Some(r) = repo {
             let sql = format!(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
                  FROM asks WHERE repo = ?1{status_sql} ORDER BY created_at ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -778,7 +818,7 @@ impl Store {
             }
         } else {
             let sql = format!(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
                  FROM asks WHERE 1=1{status_sql} ORDER BY created_at ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -792,16 +832,7 @@ impl Store {
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
         let now = Self::now_ts();
-        let existing: AskRecord = self
-            .conn
-            .query_row(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
-                 FROM asks WHERE id = ?1",
-                params![id],
-                parse_ask_row,
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("ask `{id}` not found"))?;
+        let existing = self.get_ask(id)?.ok_or_else(|| anyhow!("ask `{id}` not found"))?;
         if existing.status != "open" {
             return Err(anyhow!("ask `{id}` is already {}", existing.status));
         }
@@ -867,11 +898,57 @@ impl Store {
             if is_round_grant_answer(resolved, &ask.options) && self.is_drive_owned(&ask.id)? {
                 entry.round = entry.round.saturating_sub(1);
             }
+            if let Some(stage) =
+                PreImplStage::from_role(&ask.kind).filter(|_| ask.options.iter().any(|o| o == APPROVE_STAGE_OPTION))
+            {
+                if self.is_drive_owned(&ask.id)? {
+                    self.apply_stage_approval(&mut entry, stage, ask, resolved, actor)?;
+                }
+            }
             entry.stage = IssueStage::Queued;
             entry.waiting = None;
             entry.updated_at = now;
             self.queue_upsert(&entry)?;
         }
+        Ok(())
+    }
+
+    /// A stage approval answer: approval keeps the stage done, so the next stage (or impl) runs. Any other non-park
+    /// answer reopens the stage and keeps the owner's feedback (`<stage>-feedback` note) for the rerun's prompt.
+    fn apply_stage_approval(
+        &self,
+        entry: &mut QueueEntry,
+        stage: PreImplStage,
+        ask: &AskRecord,
+        resolved: &str,
+        actor: &str,
+    ) -> Result<()> {
+        let name = stage.as_str();
+        if resolved.trim().eq_ignore_ascii_case(APPROVE_STAGE_OPTION) {
+            self.append_event(
+                &ask.repo,
+                Some(entry.issue),
+                "stage-approved",
+                actor,
+                &serde_json::json!({"stage": name, "ask": ask.id}),
+            )?;
+            return Ok(());
+        }
+        let feedback = if resolved.trim().eq_ignore_ascii_case(REQUEST_REVISIONS_OPTION) {
+            "The owner requested revisions without further detail: review and improve the previous notes.".to_string()
+        } else {
+            resolved.trim().to_string()
+        };
+        entry.workflow.done.retain(|d| !d.eq_ignore_ascii_case(name));
+        entry.workflow.notes.insert(stage_feedback_key(stage), feedback);
+        entry.round = 0;
+        self.append_event(
+            &ask.repo,
+            Some(entry.issue),
+            "stage-revisions-requested",
+            actor,
+            &serde_json::json!({"stage": name, "ask": ask.id, "answer": resolved}),
+        )?;
         Ok(())
     }
 
@@ -1265,6 +1342,7 @@ fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
         answered_by: r.get(8)?,
         created_at: r.get(9)?,
         answered_at: r.get(10)?,
+        images: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
     })
 }
 

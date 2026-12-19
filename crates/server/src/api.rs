@@ -76,6 +76,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/lanes/{name}/tail", get(lane_tail))
         .route("/api/v1/asks", get(asks_list).post(ask_create))
         .route("/api/v1/asks/{id}/answer", post(ask_answer))
+        .route("/api/v1/asks/{id}/images/{name}", get(ask_image))
         .route("/api/v1/events", get(events_list))
         .route("/api/v1/repos/{repo}/pause", post(repo_pause))
         .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
@@ -289,6 +290,30 @@ async fn ask_create(State(st): State<AppState>, Json(body): Json<AskCreateBody>)
     st.notify();
     let v = serde_json::to_value(ask).map_err(ApiError::internal)?;
     Ok(Json(v))
+}
+
+/// An image attached to an ask (a stage approval ask's mockup), by file name. Unknown asks and names are a 404.
+async fn ask_image(State(st): State<AppState>, Path((id, name)): Path<(String, String)>) -> Result<Response, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let lookup = name.clone();
+    let bytes = tokio::task::spawn_blocking(move || svc.ask_image(&id, &lookup))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no image `{name}` on this ask")))?;
+    let content_type = if name.to_ascii_lowercase().ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    };
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

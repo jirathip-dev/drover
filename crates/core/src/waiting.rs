@@ -404,6 +404,7 @@ mod tests {
             answered_by: None,
             created_at: 0,
             answered_at: None,
+            images: Vec::new(),
         }];
         let f = RepoFacts {
             open_asks: &asks,

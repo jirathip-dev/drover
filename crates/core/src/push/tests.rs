@@ -299,6 +299,7 @@ fn ask_message_names_repo_and_issue() {
         answered_by: None,
         created_at: 0,
         answered_at: None,
+        images: vec![],
     };
     let m = PushMessage::for_ask(&ask);
     assert_eq!(m.title, "demo#4 needs you");

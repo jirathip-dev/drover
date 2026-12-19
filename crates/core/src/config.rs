@@ -385,8 +385,14 @@ pub struct RepoConfig {
     #[serde(default)]
     pub serial: Vec<String>,
     /// Enabled workflow roles (defaults to `["impl", "rev"]`; can include `design`, `architect`, `verify`).
+    /// Pre-impl stages (`design`, `architect`) run in the order they are listed here.
     #[serde(default = "default_roles")]
     pub roles: Vec<String>,
+    /// Pause after each finished `design` / `architect` stage on an owner approval ask (with any
+    /// `docs/design/*.png` mockups attached) before the next stage or impl starts. Repos without pre-impl
+    /// stages never pause.
+    #[serde(default = "default_true")]
+    pub approve_pre_impl: bool,
     /// Issue labels that opt an issue into a pre-impl stage, per role (e.g. `design = ["needs-design"]`).
     /// A role without an entry matches a label equal to its own name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -458,6 +464,7 @@ impl Default for RepoConfig {
             heavy: false,
             serial: Vec::new(),
             roles: default_roles(),
+            approve_pre_impl: true,
             role_labels: BTreeMap::new(),
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),

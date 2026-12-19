@@ -16,6 +16,10 @@ pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
 /// Every answer that gives a spent issue one more fix round (compared trimmed and case-insensitively). Any other
 /// non-park answer (free text, "Retry impl lane") requeues the issue without crediting a round.
 pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
+/// Stage approval ask option that marks a finished `design` / `architect` stage approved, so the next stage runs.
+pub(crate) const APPROVE_STAGE_OPTION: &str = "Approve and continue";
+/// Stage approval ask option that reruns the stage; free-text answers do the same, with the text as feedback.
+pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 /// Lowercase phrases that mark an ask option as granting an extra fix round, whatever the rest of its wording.
 pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 
@@ -227,6 +231,10 @@ pub struct AskRecord {
     pub answered_by: Option<String>,
     pub created_at: i64,
     pub answered_at: Option<i64>,
+    /// Image files attached to the ask (a stage approval ask's `docs/design/*.png` mockups), as absolute paths.
+    /// Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

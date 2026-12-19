@@ -50,6 +50,7 @@ mod tests {
     mod ops;
     mod parity;
     mod review_findings;
+    mod stage_approval;
     mod stage_rounds;
     mod update;
 
@@ -926,6 +927,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pre_impl_stages_run_in_roles_order() {
+        let none = BTreeMap::new();
+        let labels = strings(&["design", "architect"]);
+        let roles = strings(&["Architect", "design", "impl", "rev"]);
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &labels, &[]),
+            Some(PreImplStage::Architect)
+        );
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &labels, &strings(&["architect"])),
+            Some(PreImplStage::Design)
+        );
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
+            None
+        );
+        // A stage the issue isn't labelled for is skipped, whatever its position.
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &strings(&["design"]), &[]),
+            Some(PreImplStage::Design)
+        );
+        assert_eq!(PreImplStage::from_role(" DESIGN "), Some(PreImplStage::Design));
+        assert_eq!(PreImplStage::from_role("impl"), None);
+    }
+
     fn green_pr(sha: &str) -> HostPr {
         HostPr {
             number: 70,
@@ -1017,6 +1044,25 @@ mod tests {
     }
 
     /// Design lane runs first; its notes are posted on the issue and handed to the impl lane.
+    /// The open stage approval ask `stage` opened for `issue`.
+    pub(crate) fn stage_ask(svc: &DroverService, issue: u64, stage: &str) -> Result<crate::model::AskRecord> {
+        svc.list_asks(Some("demo"), true)?
+            .into_iter()
+            .find(|a| a.issue == Some(issue) && a.kind == stage)
+            .ok_or_else(|| anyhow::anyhow!("no open {stage} ask for #{issue}"))
+    }
+
+    /// Answer `issue`'s open `stage` approval ask with `answer`, then run one drive tick.
+    pub(crate) fn answer_stage(
+        svc: &DroverService,
+        issue: u64,
+        stage: &str,
+        answer: &str,
+    ) -> Result<Vec<crate::drive::DriveReport>> {
+        svc.answer_ask(&stage_ask(svc, issue, stage)?.id, answer, "owner")?;
+        svc.drive_now(Some("demo"), "test")
+    }
+
     fn run_design_then_impl(svc: &DroverService, host: &FakeHost, lanes: &FakeLaneRunner, issue: u64) -> Result<()> {
         svc.queue_add("demo", issue, "test")?;
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
@@ -1024,7 +1070,10 @@ mod tests {
         lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "harvested design stage"));
-        assert!(acted(&reports, "spawned impl lane"));
+        assert!(acted(&reports, "design stage awaits owner approval"), "{reports:?}");
+        assert!(!acted(&reports, "spawned impl lane"));
+        let reports = answer_stage(svc, issue, "design", "Approve and continue")?;
+        assert!(acted(&reports, "spawned impl lane"), "{reports:?}");
         let impl_prompt = lanes.with_state(|s| {
             s.spawned
                 .iter()
@@ -1108,11 +1157,14 @@ mod tests {
         assert!(!acted(&reports, "spawned impl lane"));
         assert!(entry(1)?.is_some_and(|e| e.workflow.done.is_empty()));
 
-        // A lane with notes finally completes the stage and hands them to impl.
+        // A lane with notes finally completes the stage and, once approved, hands them to impl.
         lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "harvested design stage"));
-        assert!(acted(&reports, "spawned impl lane"));
+        assert!(acted(
+            &answer_stage(&svc, 1, "design", "Approve and continue")?,
+            "spawned impl lane"
+        ));
         Ok(())
     }
 
@@ -1236,6 +1288,7 @@ mod tests {
         lanes.finish_lane(&format!("drv-demo-{r}-architect"), 0, notes)?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "harvested architect stage"));
+        let reports = answer_stage(svc, r, "architect", "Approve and continue")?;
         if !acted(&reports, &format!("spawned impl lane drv-demo-{r}-impl")) {
             assert!(acted(
                 &svc.drive_now(Some("demo"), "test")?,

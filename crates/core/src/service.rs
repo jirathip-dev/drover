@@ -19,6 +19,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
+/// A bare file name: not empty, no path separator, NUL, or leading dot (so never `.` or `..`).
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
+}
+
 pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Send + Sync>;
 
 /// Asked to run a drive tick soon: `(repo, reason)`, `None` for every repo. The daemon installs one so a change
@@ -486,6 +491,34 @@ impl DroverService {
 
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
         self.with_read_store(|s| s.list_asks(repo, open_only))
+    }
+
+    /// The bytes of image `name` attached to ask `id`, or `None` when the ask has no such image. Only a file the ask
+    /// lists is ever read, matched by exact file name, so `name` can never reach outside it (no `/`, `..` or
+    /// symlinks).
+    pub fn ask_image(&self, id: &str, name: &str) -> Result<Option<Vec<u8>>> {
+        if !is_plain_file_name(name) {
+            return Ok(None);
+        }
+        let Some(ask) = self.with_store(|s| s.get_ask(id))? else {
+            return Ok(None);
+        };
+        let Some(path) = ask
+            .images
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.file_name().is_some_and(|f| f == name))
+        else {
+            return Ok(None);
+        };
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            return Ok(None);
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow!("reading ask {id} image {name}: {e}")),
+        }
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {

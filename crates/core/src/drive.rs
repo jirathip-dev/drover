@@ -1,8 +1,8 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::flow::{
-    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction,
-    IssueFacts, PreImplStage,
+    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, stage_feedback_key,
+    FlowAction, IssueFacts, PreImplStage,
 };
 use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::anvil::AnvilHost;
@@ -503,6 +503,9 @@ fn count_failed_lane_round(
 
 /// Record a finished design/architect lane: mark the stage done, keep its notes, and post them on the issue.
 ///
+/// With `approve` (`approve_pre_impl`), the issue then waits on an owner approval ask carrying the stage's notes and
+/// the `docs/design/*.png` mockups found in the lane's worktree `cwd`; the next stage only runs once it is approved.
+///
 /// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event) and counts
 /// as a failed round (see [`count_failed_lane_round`]): an impl lane must never start without the notes, and a
 /// rethink issue's children must never be closed on a design nobody wrote.
@@ -518,6 +521,8 @@ fn harvest_pre_impl(
     lane_name: &str,
     out: Result<String>,
     max_rounds: u32,
+    approve: bool,
+    cwd: &Path,
     report: &mut DriveReport,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
@@ -553,7 +558,7 @@ fn harvest_pre_impl(
     }
     let notes = tail_chars(&out, STAGE_NOTES_MAX_CHARS);
     drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
-    entry.workflow.notes.insert(stage.to_string(), notes);
+    entry.workflow.notes.insert(stage.to_string(), notes.clone());
     if !entry.workflow.done.iter().any(|d| d == stage) {
         entry.workflow.done.push(stage.to_string());
     }
@@ -567,8 +572,78 @@ fn harvest_pre_impl(
     report
         .actions
         .push(format!("{}#{}: harvested {stage} stage", entry.repo, entry.issue));
+    let Some(pre) = PreImplStage::from_role(stage) else {
+        return Ok(());
+    };
+    entry.workflow.notes.remove(&stage_feedback_key(pre));
+    if approve {
+        open_stage_approval(store, actor, entry, pre, &notes, cwd, report)?;
+    }
     Ok(())
 }
+
+/// Most characters of a stage's notes quoted on its approval ask; the full notes are on the issue.
+const APPROVAL_SUMMARY_MAX_CHARS: usize = 2_000;
+
+/// Pause `entry` on the owner approval ask for its finished `stage`, with the stage's mockups attached.
+fn open_stage_approval(
+    store: &Store,
+    actor: &str,
+    entry: &mut QueueEntry,
+    stage: PreImplStage,
+    notes: &str,
+    cwd: &Path,
+    report: &mut DriveReport,
+) -> Result<()> {
+    let name = stage.as_str();
+    let images = design_images(cwd);
+    let attached = match images.len() {
+        0 => String::new(),
+        1 => " (1 mockup attached)".into(),
+        n => format!(" ({n} mockups attached)"),
+    };
+    let question = format!(
+        "{}#{} {name} stage is ready for owner approval{attached}.\n\n{}\n\nApprove to continue, request revisions \
+         (or reply with feedback) to rerun the {name} stage, or park the issue. The full notes are on the issue.",
+        entry.repo,
+        entry.issue,
+        tail_chars(notes, APPROVAL_SUMMARY_MAX_CHARS),
+    );
+    let ask = store.open_stage_approval_ask(&entry.repo, entry.issue, stage, &question, &images, actor)?;
+    entry.stage = IssueStage::WaitingAsk;
+    entry.waiting = Some(format!("ask {}", ask.id));
+    report.actions.push(format!(
+        "{}#{}: {name} stage awaits owner approval, opened ask {} with {} image(s)",
+        entry.repo,
+        entry.issue,
+        ask.id,
+        ask.images.len()
+    ));
+    Ok(())
+}
+
+/// The `docs/design/*.png` files in worktree `cwd`, as sorted absolute paths. Symlinks are skipped, so a lane can
+/// never attach a file from outside its worktree. A lane with no (absolute) worktree path has none.
+fn design_images(cwd: &Path) -> Vec<String> {
+    if !cwd.is_absolute() {
+        return Vec::new();
+    }
+    let Ok(dir) = std::fs::read_dir(cwd.join(DESIGN_IMAGES_DIR)) else {
+        return Vec::new();
+    };
+    let mut images: Vec<String> = dir
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    images.sort();
+    images
+}
+
+/// Where design and architect lanes leave mockup images for the stage approval ask, relative to the worktree.
+const DESIGN_IMAGES_DIR: &str = "docs/design";
 
 /// After `entry`'s PR merged: close or unblock a rethink issue's children (see [`crate::rethink::on_merged`]).
 /// A failure is reported, never fatal to the drive tick: the merge already happened. It marks `entry`
@@ -825,7 +900,19 @@ pub fn drive_repo_with_context(
                 &mut report,
             )?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            harvest_pre_impl(host, store, actor, entry, &lane_name, read, cfg.max_rounds, &mut report)?;
+            let cwd = PathBuf::from(&lane.cwd);
+            harvest_pre_impl(
+                host,
+                store,
+                actor,
+                entry,
+                &lane_name,
+                read,
+                cfg.max_rounds,
+                cfg.approve_pre_impl,
+                &cwd,
+                &mut report,
+            )?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
             let has_open_pr = entry
                 .pr_number
@@ -1074,8 +1161,23 @@ pub fn drive_repo_with_context(
                     }
                 };
                 let earlier = stage_notes_section(entry);
+                let feedback = entry
+                    .workflow
+                    .notes
+                    .get(&stage_feedback_key(stage))
+                    .map_or_default(|f| {
+                        format!(
+                            "\n## Owner feedback on the previous {role} notes\nThe owner asked for revisions. Address this feedback in your new notes:\n{}\n",
+                            f.trim()
+                        )
+                    });
+                let mockups = if cfg.approve_pre_impl {
+                    format!(" Save any mockup or diagram images as PNG files in `{DESIGN_IMAGES_DIR}/` (leave them uncommitted): drover attaches them to the owner approval ask.")
+                } else {
+                    String::new()
+                };
                 let prompt = format!(
-                    "Run the {role} stage for {repo_name}#{} ({title}) before implementation, targeting `{}`.\n\nIssue description:\n{body}\n{}{earlier}\n{task}\nDo not edit files, commit, push, or open a PR. End with your complete {role} notes as your final message: drover posts them on the issue and hands them to the impl lane.",
+                    "Run the {role} stage for {repo_name}#{} ({title}) before implementation, targeting `{}`.\n\nIssue description:\n{body}\n{}{earlier}{feedback}\n{task}\nDo not edit source files, commit, push, or open a PR.{mockups} End with your complete {role} notes as your final message: drover posts them on the issue and hands them to the impl lane.",
                     entry.issue,
                     cfg.integration,
                     ctx.conventions(role, &cwd),

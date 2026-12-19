@@ -316,6 +316,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ask_images_are_listed_and_served_by_name_only() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-ask-images-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join("docs/design"))?;
+        let png = dir.join("docs/design/home.png");
+        std::fs::write(&png, b"\x89PNG home")?;
+        std::fs::write(dir.join("secret.png"), b"not attached")?;
+        let svc = test_service()?;
+        let images = vec![png.to_string_lossy().into_owned()];
+        let ask = svc.with_store_ro(|s| {
+            s.open_stage_approval_ask(
+                "demo",
+                3,
+                drover_core::flow::PreImplStage::Design,
+                "Approve?",
+                &images,
+                "drive",
+            )
+        })??;
+        let (app, _) = build_router(svc);
+        let get = |uri: String| Request::builder().uri(uri).body(Body::empty());
+
+        let resp = app
+            .clone()
+            .oneshot(get(format!("/api/v1/asks/{}/images/home.png", ask.id))?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await?;
+        assert_eq!(&bytes[..], b"\x89PNG home");
+
+        // Only attached files, by exact name: no traversal, no other ask, no other file.
+        for uri in [
+            format!("/api/v1/asks/{}/images/secret.png", ask.id),
+            format!("/api/v1/asks/{}/images/..%2F..%2Fsecret.png", ask.id),
+            format!("/api/v1/asks/{}/images/%2E%2E", ask.id),
+            "/api/v1/asks/q999/images/home.png".to_string(),
+        ] {
+            let resp = app.clone().oneshot(get(uri.clone())?).await?;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        for uri in ["/api/v1/asks", "/api/v1/status"] {
+            let resp = app.clone().oneshot(get(uri.to_string())?).await?;
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await?)?;
+            let asks = if uri.ends_with("asks") {
+                Some(&v)
+            } else {
+                v.get("open_asks")
+            };
+            let first = asks.and_then(|a| a.get(0)).and_then(|a| a.get("images"));
+            assert_eq!(first, Some(&serde_json::json!(images)), "{uri}");
+        }
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ui_serves_root_pwa_manifest_and_icons_from_ui_dir() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-pwa-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
