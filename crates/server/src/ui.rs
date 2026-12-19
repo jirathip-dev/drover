@@ -15,6 +15,7 @@ pub fn router() -> Router<AppState> {
         .route("/play", get(redirect_root))
         .route("/board.css", get(board_css))
         .route("/app.js", get(app_js))
+        .route("/scene.js", get(scene_js))
         .route("/packs/{*path}", get(pack_asset))
         .route("/schemes/{*path}", get(scheme_asset))
         .route("/assets/{*path}", get(asset))
@@ -80,6 +81,10 @@ async fn board_css(State(st): State<AppState>) -> Response {
 
 async fn app_js(State(st): State<AppState>) -> Response {
     serve_rel(st.ui_dir.as_deref(), "app.js")
+}
+
+async fn scene_js(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "scene.js")
 }
 
 async fn pack_asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
