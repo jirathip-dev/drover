@@ -36,6 +36,7 @@ Managed on macOS via LaunchAgent `dev.drover.serve` (`~/Library/LaunchAgents/dev
 - **Changes through drover**: an answered ask or a newly queued issue.
 
 Kicks that arrive within `kick_debounce_ms` (default 500) run as one tick.
+A tick and a CLI `drover drive` take turns on `drive.lock`; one that waits longer than `drive_lock_wait_ms` (default 30000) gives up with an error instead of stalling.
 
 ### Per-repo lane settings
 
