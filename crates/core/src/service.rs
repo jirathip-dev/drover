@@ -7,6 +7,7 @@ use crate::model::{
     AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr, IssueStage, LaneInfo,
     QueueEntry, RepoStatus, StatusSnapshot,
 };
+use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::shed::{LaneRunner, ShedRunner, SpawnSpec};
 use crate::webhook;
 use anyhow::{anyhow, Result};
@@ -20,11 +21,14 @@ pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Se
 pub struct DroverService {
     config: RwLock<Config>,
     config_path: Option<PathBuf>,
-    store: Mutex<Store>,
+    store: Arc<Mutex<Store>>,
     lanes: Arc<dyn LaneRunner>,
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
+    push_transport: Arc<dyn PushTransport>,
+    /// Send pushes on the calling thread instead of a background one (tests).
+    push_inline: bool,
     /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
     drive_lock: Option<PathBuf>,
 }
@@ -45,11 +49,13 @@ impl DroverService {
         Ok(Self {
             config: RwLock::new(config),
             config_path,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
             lanes,
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            push_transport: Arc::new(CurlTransport),
+            push_inline: false,
             drive_lock: Some(drive_lock_path(&config_state_db)),
         })
     }
@@ -64,13 +70,24 @@ impl DroverService {
         Self {
             config: RwLock::new(config),
             config_path: None,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
             lanes,
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            push_transport: Arc::new(CurlTransport),
+            push_inline: false,
             drive_lock: None,
         }
+    }
+
+    /// Sends Web Push through `transport` on the calling thread, so tests see each post as it happens.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_inline_push(mut self, transport: Arc<dyn PushTransport>) -> Self {
+        self.push_transport = transport;
+        self.push_inline = true;
+        self
     }
 
     fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
@@ -225,6 +242,7 @@ impl DroverService {
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.opened", repo, &v);
         }
+        self.push_notify(repo, PushMessage::for_ask(&ask));
         Ok(ask)
     }
 
@@ -408,7 +426,8 @@ impl DroverService {
             }
             None => cfg_all.repo.keys().cloned().collect(),
         };
-        let live_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed_lanes = self.lanes.list_lanes(None).ok();
+        let live_lanes = listed_lanes.clone().unwrap_or_default();
         let mut active_heavy: usize = 0;
         let mut held_serial: HashSet<String> = HashSet::new();
         for lane in live_lanes.iter().filter(|l| l.is_live()) {
@@ -436,8 +455,11 @@ impl DroverService {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
-            let rep = match self.with_store(|store| {
-                drive_repo_with_context(
+            // The asks this drive opened: diffed under the same store lock as the drive itself, so an ask an API
+            // caller or an overlapping drive opens (and pushes) is never counted here too.
+            let drive = self.with_store(|store| {
+                let before: HashSet<String> = store.list_asks(Some(&name), true)?.into_iter().map(|a| a.id).collect();
+                let rep = drive_repo_with_context(
                     &name,
                     &effective_cfg,
                     store,
@@ -448,8 +470,23 @@ impl DroverService {
                     &cfg_all.host_tools,
                     cfg_all.policy_file.as_deref(),
                     cfg_all.default_account.as_deref(),
-                )
-            }) {
+                );
+                let opened: Vec<AskRecord> = store
+                    .list_asks(Some(&name), true)?
+                    .into_iter()
+                    .filter(|a| !before.contains(&a.id))
+                    .collect();
+                Ok((rep, opened))
+            });
+            // One repo's failure is logged and skipped so the other repos still drive.
+            let rep = drive.and_then(|(rep, opened)| {
+                // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+                for ask in &opened {
+                    self.push_notify(&name, PushMessage::for_ask(ask));
+                }
+                rep
+            });
+            let rep = match rep {
                 Ok(rep) => rep,
                 Err(err) => {
                     drop(self.append_event(
@@ -488,9 +525,113 @@ impl DroverService {
                     );
                 }
             }
+            self.push_escalation_alerts(&name, &rep, listed_lanes.as_deref());
             reports.push(rep);
         }
         Ok(reports)
+    }
+
+    /// Pushes `repo` entering rate-limit or recovery mode, once per entry. `lanes` is `None` when shed couldn't be
+    /// listed: the rate-limit state is then kept as it was, so a hiccup doesn't re-alert an ongoing limit.
+    pub(crate) fn push_escalation_alerts(&self, repo: &str, rep: &DriveReport, lanes: Option<&[LaneInfo]>) {
+        let limited = lanes.map(|ls| {
+            ls.iter()
+                .filter(|l| l.repo.as_deref() == Some(repo) && l.state == "rate-limited")
+                .count()
+        });
+        let Ok((before, now)) =
+            self.with_store(|s| s.push_escalation_swap(repo, limited.map(|n| n > 0), rep.recovery_active))
+        else {
+            return;
+        };
+        if now.0 && !before.0 {
+            let detail = format!(
+                "{} lane(s) rate-limited; new work waits until they recover",
+                limited.unwrap_or_default()
+            );
+            self.push_notify(repo, PushMessage::for_escalation(repo, Escalation::RateLimit, &detail));
+        }
+        if now.1 && !before.1 {
+            let detail = format!(
+                "repeated failures: in-flight cap cut to {} until a failing issue recovers",
+                rep.effective_cap
+            );
+            self.push_notify(repo, PushMessage::for_escalation(repo, Escalation::Recovery, &detail));
+        }
+    }
+
+    /// The VAPID public key (base64url, 65-byte point) for `PushManager.subscribe`, made on first use.
+    pub fn push_vapid_public_key(&self) -> Result<String> {
+        let key = self.push_vapid_key()?;
+        Ok(push::b64url_encode(&push::public_bytes(&key)))
+    }
+
+    fn push_vapid_key(&self) -> Result<p256::SecretKey> {
+        let raw = if let Some(k) = self.with_store(Store::push_vapid_key)? {
+            k
+        } else {
+            let fresh = push::key_to_b64(&push::generate_key()?);
+            self.with_store(|s| s.push_vapid_key_or_insert(&fresh))?
+        };
+        push::key_from_b64(&raw)
+    }
+
+    /// Whether alerts are sent (a `[push] subject` is configured).
+    pub fn push_enabled(&self) -> Result<bool> {
+        Ok(self.read_cfg()?.push.active_subject().is_some())
+    }
+
+    pub fn push_subscribe(&self, sub: &PushSubscription, actor: &str) -> Result<PushSubscription> {
+        push::validate(sub)?;
+        let saved = self.with_store(|s| s.push_subscribe(sub))?;
+        let label = sub.label.clone().unwrap_or_default();
+        self.append_event(
+            "drover",
+            None,
+            "push-subscribed",
+            actor,
+            &serde_json::json!({ "label": label }),
+        )?;
+        Ok(saved)
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str, actor: &str) -> Result<bool> {
+        let removed = self.with_store(|s| s.push_unsubscribe(endpoint))?;
+        if removed {
+            self.append_event("drover", None, "push-unsubscribed", actor, &serde_json::json!({}))?;
+        }
+        Ok(removed)
+    }
+
+    pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
+        self.with_store(Store::push_subscriptions)
+    }
+
+    /// Sends `msg` to every subscription in the background; a no-op when alerts are off or nobody subscribed.
+    pub(crate) fn push_notify(&self, repo: &str, msg: PushMessage) {
+        let Ok(cfg) = self.read_cfg() else { return };
+        let Some(subject) = cfg.push.active_subject().map(str::to_string) else {
+            return;
+        };
+        let ttl = cfg.push.ttl();
+        let Some(subs) = self.push_subscriptions().ok().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Ok(key) = self.push_vapid_key() else { return };
+        let store = Arc::clone(&self.store);
+        let transport = Arc::clone(&self.push_transport);
+        let repo = repo.to_string();
+        let send = move || {
+            let report = push::deliver(&subs, &key, &subject, ttl, &msg, Store::now_ts(), transport.as_ref());
+            if let Ok(guard) = store.lock() {
+                drop(record_delivery(&guard, &repo, &msg, &report));
+            }
+        };
+        if self.push_inline {
+            send();
+        } else {
+            drop(std::thread::spawn(send));
+        }
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
@@ -562,6 +703,26 @@ impl DroverService {
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
         crate::ops::run_due_jobs(self, force, repo, actor)
     }
+}
+
+/// Prunes endpoints the push service dropped and logs one `push-sent` event.
+fn record_delivery(store: &Store, repo: &str, msg: &PushMessage, report: &DeliveryReport) -> Result<()> {
+    for endpoint in &report.gone {
+        store.push_unsubscribe(endpoint)?;
+    }
+    store.append_event(
+        repo,
+        None,
+        "push-sent",
+        "drover",
+        &serde_json::json!({
+            "title": msg.title,
+            "sent": report.sent,
+            "pruned": report.gone.len(),
+            "errors": report.errors,
+        }),
+    )?;
+    Ok(())
 }
 
 /// `<state_dir>/drive.lock`, next to the state database.

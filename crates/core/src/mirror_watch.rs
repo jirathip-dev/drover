@@ -95,9 +95,9 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// The real `gh` binary on `PATH`; each call is killed after `timeout`, asset transfers after `upload_timeout`.
-pub struct GhCli {
-    pub timeout: Duration,
-    pub upload_timeout: Duration,
+pub(crate) struct GhCli {
+    pub(crate) timeout: Duration,
+    pub(crate) upload_timeout: Duration,
 }
 
 impl GhRunner for GhCli {

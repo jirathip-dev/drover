@@ -6,6 +6,7 @@ pub mod host;
 pub mod mirror_watch;
 pub mod model;
 pub mod ops;
+pub mod push;
 pub mod repo_ctx;
 pub mod service;
 pub mod webhook;
@@ -995,6 +996,280 @@ mod tests {
         );
         drop(store);
         drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    /// `demo` with alerts on (`[push] subject`), one device subscribed, and pushes recorded inline.
+    fn push_service(
+        lanes: Arc<FakeLaneRunner>,
+        subject: Option<&str>,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
+        push_service_on(Store::open_memory()?, lanes, subject)
+    }
+
+    fn push_service_on(
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        subject: Option<&str>,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
+        let (svc, fake, _) = push_fixture(store, lanes, subject, RepoConfig::default())?;
+        Ok((svc, fake))
+    }
+
+    /// [`push_service_on`] with `repo` settings for `demo`, also returning its host.
+    fn push_fixture(
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        subject: Option<&str>,
+        repo: RepoConfig,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>, FakeHost)> {
+        let (svc, host, _) = demo_service(repo)?;
+        let returned = host.clone();
+        let mut cfg = svc.config_snapshot()?;
+        cfg.push.subject = subject.map(ToString::to_string);
+        let fake = Arc::new(crate::push::tests::FakeTransport::default());
+        let svc = DroverService::with_components(
+            cfg,
+            store,
+            lanes,
+            Arc::new(DummyWorktree { checks_ok: true }),
+            Arc::new(move |_| Ok(Box::new(host.clone()))),
+        )
+        .with_inline_push(fake.clone());
+        svc.push_subscribe(&device("https://push.example/a")?, "test")?;
+        Ok((svc, fake, returned))
+    }
+
+    fn device(endpoint: &str) -> Result<crate::push::PushSubscription> {
+        let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
+        Ok(crate::push::tests::ua_subscription(&ua, endpoint))
+    }
+
+    /// The decrypted titles of every push sent so far.
+    fn pushed_titles(fake: &crate::push::tests::FakeTransport) -> Result<Vec<String>> {
+        let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
+        let auth = crate::push::b64url_decode(crate::push::tests::AUTH)?;
+        let calls = fake.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        calls
+            .iter()
+            .map(|(_, _, body)| {
+                let plain = crate::push::tests::decrypt(body, &ua, &auth)?;
+                let msg: crate::push::PushMessage = serde_json::from_slice(&plain)?;
+                Ok(msg.title)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn push_subscriptions_are_validated_replaced_and_removed() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), None)?;
+        assert!(svc.push_subscribe(&device("http://push.example/a")?, "test").is_err());
+        svc.push_subscribe(&device("https://push.example/a")?, "test")?;
+        assert_eq!(svc.push_subscriptions()?.len(), 1, "same endpoint replaces");
+        let key = svc.push_vapid_public_key()?;
+        assert_eq!(svc.push_vapid_public_key()?, key, "VAPID key is made once, then reused");
+        assert_eq!(crate::push::b64url_decode(&key)?.len(), 65);
+
+        // No `[push] subject`: the device is kept but nothing is sent.
+        assert!(!svc.push_enabled()?);
+        let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+
+        assert!(svc.push_unsubscribe("https://push.example/a", "test")?);
+        assert!(!svc.push_unsubscribe("https://push.example/a", "test")?);
+        assert_eq!(svc.push_subscriptions()?, vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_on_ask_open_and_prunes_gone_devices() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        svc.push_subscribe(&device("https://push.example/gone")?, "test")?;
+        fake.status
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .insert("https://push.example/gone".into(), 410);
+        assert!(svc.push_enabled()?);
+
+        let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#3 needs you", "demo#3 needs you"]);
+        let left: Vec<String> = svc.push_subscriptions()?.into_iter().map(|s| s.endpoint).collect();
+        assert_eq!(left, vec!["https://push.example/a"], "410 endpoint pruned");
+        let logged = svc.recent_events(Some("demo"), 5)?;
+        assert!(logged.iter().any(|e| e.kind == "push-sent"));
+        Ok(())
+    }
+
+    /// Gives `demo` one rate-limited impl lane.
+    fn add_rate_limited_lane(lanes: &FakeLaneRunner) -> Result<()> {
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-9-impl".into(),
+                crate::model::LaneInfo {
+                    name: "drv-demo-9-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(9),
+                    role: Some("impl".into()),
+                    state: "rate-limited".into(),
+                    cwd: "/tmp".into(),
+                    exit: None,
+                    acp: None,
+                },
+            );
+        })
+    }
+
+    #[test]
+    fn push_fires_once_when_a_lane_becomes_rate_limited() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake) = push_service(lanes.clone(), Some("mailto:owner@example.com"))?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        add_rate_limited_lane(&lanes)?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_subscribe_refuses_endpoints_on_the_daemons_own_network() -> Result<()> {
+        let (svc, _fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        for endpoint in [
+            "https://127.0.0.1/x",
+            "https://localhost:8080/x",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/x",
+            "https://10.0.0.5/x",
+            "https://2130706433/x",
+            "https://user@push.example/x",
+        ] {
+            assert!(
+                svc.push_subscribe(&device(endpoint)?, "test").is_err(),
+                "{endpoint} accepted"
+            );
+        }
+        assert_eq!(
+            svc.push_subscriptions()?.len(),
+            1,
+            "only the public test device is stored"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn escalation_push_is_not_repeated_after_a_restart() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-push-esc-test-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        let report = crate::drive::DriveReport {
+            repo: "demo".into(),
+            recovery_active: true,
+            effective_cap: 1,
+            ..Default::default()
+        };
+        let (svc, fake) = push_service_on(
+            Store::open(&path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Some("mailto:owner@example.com"),
+        )?;
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
+        drop(svc);
+
+        // Same database, fresh daemon, repo still in recovery: no second alert.
+        let (svc, fake) = push_service_on(
+            Store::open(&path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Some("mailto:owner@example.com"),
+        )?;
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        drop(svc);
+        drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_once_for_an_ask_the_drive_opens_and_not_again_for_api_asks() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake, host) = push_fixture(
+            Store::open_memory()?,
+            lanes.clone(),
+            Some("mailto:owner@example.com"),
+            RepoConfig {
+                max_rounds: 1,
+                ..RepoConfig::default()
+            },
+        )?;
+        let issue = host.create_issue("Add widget", "Please add a widget", &[])?;
+
+        // An impl lane that ends without a PR at the round cap makes the drive open an owner ask.
+        svc.queue_add("demo", issue.number, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you"]);
+
+        // An ask opened through the API is pushed by `create_ask` alone; later drives don't push it again.
+        let _ = svc.create_ask("demo", Some(2), "owner", "Ship it?", &[], "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you", "demo#2 needs you"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_on_recovery_entry_once() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        let report = crate::drive::DriveReport {
+            repo: "demo".into(),
+            recovery_active: true,
+            effective_cap: 1,
+            ..Default::default()
+        };
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
+        Ok(())
+    }
+
+    /// Lanes whose listing can be made to fail, as when the shed socket hiccups.
+    struct FlakyLanes {
+        inner: FakeLaneRunner,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl LaneRunner for FlakyLanes {
+        fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("shed unavailable");
+            }
+            self.inner.list_lanes(repo)
+        }
+        fn spawn_lane(&self, spec: &crate::shed::SpawnSpec) -> Result<crate::model::LaneInfo> {
+            self.inner.spawn_lane(spec)
+        }
+        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
+            self.inner.read_lane(name, lines)
+        }
+        fn close_lane(&self, name: &str) -> Result<()> {
+            self.inner.close_lane(name)
+        }
+    }
+
+    #[test]
+    fn a_failed_lane_listing_does_not_re_alert_an_ongoing_rate_limit() -> Result<()> {
+        let lanes = Arc::new(FlakyLanes {
+            inner: FakeLaneRunner::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (svc, fake) = push_service_on(Store::open_memory()?, lanes.clone(), Some("mailto:owner@example.com"))?;
+        add_rate_limited_lane(&lanes.inner)?;
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
         Ok(())
     }
 
