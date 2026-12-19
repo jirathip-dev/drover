@@ -1,7 +1,7 @@
 use crate::model::{CheckState, HostPr, IssueStage, QueueEntry};
 use drover_laws::issue::{admits, Class, Phase};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::BuildHasher;
 use std::str::FromStr;
 
@@ -14,6 +14,65 @@ pub struct IssueFacts {
     pub open_ask: bool,
     pub integration: String,
     pub max_rounds: u32,
+    /// Next pre-impl stage (`design` / `architect`) still to run before impl, if any.
+    pub pre_impl: Option<PreImplStage>,
+    /// `verify` role enabled: merge needs a second drover-laws verdict stage.
+    pub verify: bool,
+}
+
+/// Optional stage that runs before the impl lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreImplStage {
+    Design,
+    Architect,
+}
+
+impl PreImplStage {
+    pub(crate) const ALL: [Self; 2] = [Self::Design, Self::Architect];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Design => "design",
+            Self::Architect => "architect",
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn issue_stage(self) -> IssueStage {
+        match self {
+            Self::Design => IssueStage::Design,
+            Self::Architect => IssueStage::Architect,
+        }
+    }
+}
+
+/// drover-laws check stage of the review lane's verdict.
+pub(crate) const REVIEW_STAGE: u8 = 0;
+/// drover-laws check stage of the verify lane's verdict.
+pub(crate) const VERIFY_STAGE: u8 = 1;
+
+/// The first pre-impl stage that is enabled in `roles`, selected by the issue's labels, and not yet done.
+///
+/// A role is selected when the issue carries one of its `role_labels` (default: the role's own name);
+/// the label `*` selects every issue. Matching is case-insensitive.
+#[must_use]
+pub(crate) fn next_pre_impl_stage(
+    roles: &[String],
+    role_labels: &BTreeMap<String, Vec<String>>,
+    issue_labels: &[String],
+    done: &[String],
+) -> Option<PreImplStage> {
+    PreImplStage::ALL.into_iter().find(|stage| {
+        let name = stage.as_str();
+        let enabled = roles.iter().any(|r| r.eq_ignore_ascii_case(name));
+        let default_labels = [name.to_string()];
+        let wanted = role_labels.get(name).map_or(&default_labels[..], Vec::as_slice);
+        let selected = wanted
+            .iter()
+            .any(|w| w == "*" || issue_labels.iter().any(|l| l.eq_ignore_ascii_case(w)));
+        enabled && selected && !done.iter().any(|d| d.eq_ignore_ascii_case(name))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,12 +80,19 @@ pub enum FlowAction {
     Wait {
         reason: String,
     },
+    SpawnPreImpl {
+        stage: PreImplStage,
+    },
     SpawnImpl,
     RunChecks {
         pr_number: u64,
         head_sha: String,
     },
     SpawnReview {
+        pr_number: u64,
+        head_sha: String,
+    },
+    SpawnVerify {
         pr_number: u64,
         head_sha: String,
     },
@@ -74,7 +140,10 @@ pub fn effective_in_flight_cap(
 
 #[must_use]
 pub fn is_repeated_failure(e: &QueueEntry) -> bool {
-    if !matches!(e.stage, IssueStage::Fix | IssueStage::Review | IssueStage::Checking) {
+    if !matches!(
+        e.stage,
+        IssueStage::Fix | IssueStage::Review | IssueStage::Verify | IssueStage::Checking
+    ) {
         return false;
     }
     let distinct: BTreeSet<String> = e
@@ -146,26 +215,14 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
     }
 
     let Some(pr) = &facts.pr else {
-        return if can_start_new || e.stage.is_in_flight() {
-            FlowAction::SpawnImpl
-        } else {
-            FlowAction::Wait {
-                reason: "in-flight cap reached".into(),
-            }
-        };
+        return start_work(facts, can_start_new);
     };
 
     if pr.state.eq_ignore_ascii_case("merged") {
         return FlowAction::MarkMerged;
     }
     if pr.state.eq_ignore_ascii_case("closed") {
-        return if can_start_new || e.stage.is_in_flight() {
-            FlowAction::SpawnImpl
-        } else {
-            FlowAction::Wait {
-                reason: "in-flight cap reached".into(),
-            }
-        };
+        return start_work(facts, can_start_new);
     }
 
     if pr.draft {
@@ -237,24 +294,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     };
 
-    let mut verdicts = Vec::new();
-    if let (Some(reviewed_sha), Some(verdict_str)) = (e.head_sha.as_deref(), e.last_verdict.as_deref()) {
-        if let Ok(at) = Sha::from_str(reviewed_sha) {
-            match verdict_str {
-                "PASS" => verdicts.push(Verdict {
-                    at,
-                    stage: 0,
-                    pass: true,
-                }),
-                "FAIL" => verdicts.push(Verdict {
-                    at,
-                    stage: 0,
-                    pass: false,
-                }),
-                _ => {}
-            }
-        }
-    }
+    let verdicts = stage_verdicts(facts);
 
     let merge_facts = Facts {
         base: pr.base_branch.as_bytes(),
@@ -263,7 +303,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         evidence: Evidence::Reviewed {
             updates: &[],
             verdicts: &verdicts,
-            stages: 1,
+            stages: if facts.verify { 2 } else { 1 },
             ci_green: facts.checks == CheckState::Pass,
         },
     };
@@ -285,16 +325,27 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                 pr.number, pr.base_branch, facts.integration
             ),
         },
+        Err(Refused::StaleVerdict {
+            stage: Some(VERIFY_STAGE),
+        }) => FlowAction::SpawnVerify {
+            pr_number: pr.number,
+            head_sha: pr.head_sha.clone(),
+        },
         Err(Refused::NoVerdict | Refused::StaleVerdict { .. }) => FlowAction::SpawnReview {
             pr_number: pr.number,
             head_sha: pr.head_sha.clone(),
         },
         Err(Refused::VerdictFail { .. }) => {
+            let stage_name = if e.last_verdict.as_deref() == Some("PASS") {
+                "verify"
+            } else {
+                "review"
+            };
             let next_round = e.round + 1;
             if next_round > facts.max_rounds {
                 FlowAction::EscalateAsk {
                     question: format!(
-                        "{}#{} (PR #{}) failed review after {} rounds — how should we proceed?",
+                        "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
                     options: vec![
@@ -307,7 +358,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                     pr_number: pr.number,
                     head_sha: pr.head_sha.clone(),
                     next_round,
-                    reason: "review failed".into(),
+                    reason: format!("{stage_name} failed"),
                 }
             }
         }
@@ -315,4 +366,40 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             reason: "checks not green".into(),
         },
     }
+}
+
+/// Start (or restart) work on an issue without an open PR: pending pre-impl stage first, then impl.
+fn start_work(facts: &IssueFacts, can_start_new: bool) -> FlowAction {
+    if !can_start_new && !facts.entry.stage.is_in_flight() {
+        return FlowAction::Wait {
+            reason: "in-flight cap reached".into(),
+        };
+    }
+    match facts.pre_impl {
+        Some(stage) => FlowAction::SpawnPreImpl { stage },
+        None => FlowAction::SpawnImpl,
+    }
+}
+
+fn parse_verdict(at: Option<&str>, verdict: Option<&str>, stage: u8) -> Option<Verdict> {
+    let at = Sha::from_str(at?).ok()?;
+    let pass = match verdict? {
+        "PASS" => true,
+        "FAIL" => false,
+        _ => return None,
+    };
+    Some(Verdict { at, stage, pass })
+}
+
+/// Review verdict (stage 0) then, with `verify` enabled, the verify verdict (stage 1).
+fn stage_verdicts(facts: &IssueFacts) -> Vec<Verdict> {
+    let e = &facts.entry;
+    let review = parse_verdict(e.head_sha.as_deref(), e.last_verdict.as_deref(), REVIEW_STAGE);
+    let verify = e
+        .workflow
+        .verify
+        .as_ref()
+        .filter(|_| facts.verify)
+        .and_then(|v| parse_verdict(Some(&v.sha), Some(if v.pass { "PASS" } else { "FAIL" }), VERIFY_STAGE));
+    review.into_iter().chain(verify).collect()
 }

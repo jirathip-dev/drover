@@ -56,6 +56,7 @@ impl Store {
                 last_verdict TEXT,
                 waiting TEXT,
                 updated_at INTEGER NOT NULL,
+                workflow TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY (repo, issue)
             );
             CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
@@ -82,6 +83,7 @@ impl Store {
                 revoked_at INTEGER
             );",
         )?;
+        add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         Ok(Self { conn })
     }
 
@@ -234,7 +236,7 @@ impl Store {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let mut stmt = self.conn.prepare(
             "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
              FROM queue_items WHERE repo = ?1 AND issue = ?2",
         )?;
         stmt.query_row(params![repo, issue_i64], parse_queue_row)
@@ -252,7 +254,7 @@ impl Store {
         if let Some(r) = repo {
             let sql = format!(
                 "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
                  FROM queue_items WHERE repo = ?1{filter} ORDER BY position ASC, issue ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -263,7 +265,7 @@ impl Store {
         } else {
             let sql = format!(
                 "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
                  FROM queue_items WHERE 1=1{filter} ORDER BY repo ASC, position ASC, issue ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -278,11 +280,12 @@ impl Store {
     pub fn queue_upsert(&self, entry: &QueueEntry) -> Result<()> {
         let blocked = serde_json::to_string(&entry.blocked_by)?;
         let failed = serde_json::to_string(&entry.failed_heads)?;
+        let workflow = serde_json::to_string(&entry.workflow)?;
         self.conn.execute(
             "INSERT INTO queue_items (
                 repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(repo, issue) DO UPDATE SET
                 position = excluded.position,
                 stage = excluded.stage,
@@ -297,7 +300,8 @@ impl Store {
                 failed_heads = excluded.failed_heads,
                 last_verdict = excluded.last_verdict,
                 waiting = excluded.waiting,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                workflow = excluded.workflow",
             params![
                 entry.repo,
                 i64::try_from(entry.issue).unwrap_or(0),
@@ -315,6 +319,7 @@ impl Store {
                 entry.last_verdict,
                 entry.waiting,
                 entry.updated_at,
+                workflow,
             ],
         )?;
         Ok(())
@@ -598,6 +603,19 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     })
 }
 
+/// Additive schema migration for databases created before a column existed.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    Ok(())
+}
+
 fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let issue_i64: i64 = r.get(1)?;
     let stage_s: String = r.get(3)?;
@@ -605,6 +623,7 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let blocked_raw: String = r.get(5)?;
     let pr_opt: Option<i64> = r.get(7)?;
     let failed_raw: String = r.get(12)?;
+    let workflow_raw: String = r.get(16)?;
     Ok(QueueEntry {
         repo: r.get(0)?,
         issue: u64::try_from(issue_i64).unwrap_or(0),
@@ -622,6 +641,7 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         last_verdict: r.get(13)?,
         waiting: r.get(14)?,
         updated_at: r.get(15)?,
+        workflow: serde_json::from_str(&workflow_raw).unwrap_or_default(),
     })
 }
 

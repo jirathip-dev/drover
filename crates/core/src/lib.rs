@@ -17,10 +17,13 @@ mod tests {
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
     use crate::drive::WorktreeManager;
-    use crate::flow::{decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts};
+    use crate::flow::{
+        decide, effective_in_flight_cap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction, IssueFacts,
+        PreImplStage,
+    };
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
-    use crate::model::{CheckState, HostPr, IssueStage, QueueEntry};
+    use crate::model::{CheckState, HostPr, IssueStage, QueueEntry, StageVerdict, WorkflowState};
     use crate::service::DroverService;
     use crate::shed::{FakeLaneRunner, LaneRunner};
     use anyhow::Result;
@@ -60,6 +63,7 @@ mod tests {
             last_verdict: None,
             waiting: None,
             updated_at: 0,
+            workflow: WorkflowState::default(),
         }
     }
 
@@ -119,6 +123,8 @@ mod tests {
                 open_ask: false,
                 integration: "main".into(),
                 max_rounds: 3,
+                pre_impl: None,
+                verify: false,
             },
             true,
             &HashSet::new(),
@@ -126,12 +132,10 @@ mod tests {
         assert!(matches!(action, FlowAction::Wait { .. }));
     }
 
-    #[test]
-    fn full_issue_lifecycle_impl_checks_review_merge() -> Result<()> {
+    /// A service with one Forgejo repo `demo` (green `cargo test` checks) on a fake host and fake lanes.
+    fn demo_service(repo: RepoConfig) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
         let fake_host = FakeHost::new();
         let fake_lanes = Arc::new(FakeLaneRunner::new());
-        let issue = fake_host.create_issue("Add widget", "Please add a widget", &[])?;
-
         let mut repos = BTreeMap::new();
         repos.insert(
             "demo".to_string(),
@@ -139,8 +143,7 @@ mod tests {
                 provider: ProviderKind::Forgejo,
                 slug: "jirathip/demo".into(),
                 check_cmd: Some("cargo test".into()),
-                max_in_flight: 2,
-                ..RepoConfig::default()
+                ..repo
             },
         );
         let cfg = Config {
@@ -155,6 +158,16 @@ mod tests {
             Arc::new(DummyWorktree { checks_ok: true }),
             Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
         );
+        Ok((svc, fake_host, fake_lanes))
+    }
+
+    #[test]
+    fn full_issue_lifecycle_impl_checks_review_merge() -> Result<()> {
+        let (svc, fake_host, fake_lanes) = demo_service(RepoConfig {
+            max_in_flight: 2,
+            ..RepoConfig::default()
+        })?;
+        let issue = fake_host.create_issue("Add widget", "Please add a widget", &[])?;
 
         // 1. Enqueue issue -> drive spawns impl lane.
         svc.queue_add("demo", issue.number, "test")?;
@@ -346,6 +359,223 @@ mod tests {
         assert!(active_wt.exists());
         assert!(!done_wt.exists());
         drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn pre_impl_stage_needs_role_and_matching_label() {
+        let roles = strings(&["impl", "rev", "design", "architect"]);
+        let none = BTreeMap::new();
+        let labels = strings(&["Design", "architect"]);
+
+        // Role disabled or label missing -> no stage.
+        assert_eq!(
+            next_pre_impl_stage(&strings(&["impl", "rev"]), &none, &labels, &[]),
+            None
+        );
+        assert_eq!(next_pre_impl_stage(&roles, &none, &strings(&["bug"]), &[]), None);
+
+        // design runs before architect; done stages are skipped.
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &labels, &[]),
+            Some(PreImplStage::Design)
+        );
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design"])),
+            Some(PreImplStage::Architect)
+        );
+        assert_eq!(
+            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
+            None
+        );
+
+        // Configured labels replace the default, and `*` selects every issue.
+        let mut custom = BTreeMap::new();
+        custom.insert("design".to_string(), strings(&["needs-design"]));
+        custom.insert("architect".to_string(), strings(&["*"]));
+        assert_eq!(
+            next_pre_impl_stage(&roles, &custom, &labels, &[]),
+            Some(PreImplStage::Architect)
+        );
+        assert_eq!(
+            next_pre_impl_stage(&roles, &custom, &strings(&["needs-design"]), &[]),
+            Some(PreImplStage::Design)
+        );
+    }
+
+    fn green_pr(sha: &str) -> HostPr {
+        HostPr {
+            number: 70,
+            issue: Some(7),
+            title: "Fix #7".into(),
+            body: String::new(),
+            state: "open".into(),
+            head_branch: "drover/issue-7".into(),
+            head_sha: sha.into(),
+            base_branch: "staging".into(),
+            mergeable: true,
+            draft: false,
+            url: "https://example/70".into(),
+        }
+    }
+
+    fn decide_reviewed(verify_role: bool, verify: Option<StageVerdict>) -> FlowAction {
+        let sha = "7".repeat(40);
+        let mut entry = sample_entry(7, IssueStage::Review);
+        entry.pr_number = Some(70);
+        entry.head_sha = Some(sha.clone());
+        entry.last_verdict = Some("PASS".into());
+        entry.workflow.verify = verify;
+        decide(
+            &IssueFacts {
+                entry,
+                pr: Some(green_pr(&sha)),
+                checks: CheckState::Pass,
+                lane_live: false,
+                open_ask: false,
+                integration: "staging".into(),
+                max_rounds: 3,
+                pre_impl: None,
+                verify: verify_role,
+            },
+            true,
+            &HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn verify_role_requires_second_laws_stage_before_merge() -> Result<()> {
+        let sha = "7".repeat(40);
+        // Without the verify role, a passing review alone merges.
+        assert!(matches!(decide_reviewed(false, None), FlowAction::Merge { .. }));
+        // With it, drover-laws refuses stage 1 as stale -> verify lane.
+        assert!(matches!(decide_reviewed(true, None), FlowAction::SpawnVerify { .. }));
+        // A verify verdict at an older head does not count.
+        let old = StageVerdict {
+            sha: "8".repeat(40),
+            pass: true,
+        };
+        assert!(matches!(
+            decide_reviewed(true, Some(old)),
+            FlowAction::SpawnVerify { .. }
+        ));
+        // Verify FAIL at head -> fix round.
+        let fail = StageVerdict {
+            sha: sha.clone(),
+            pass: false,
+        };
+        assert!(matches!(
+            decide_reviewed(true, Some(fail)),
+            FlowAction::SpawnFix { ref reason, .. } if reason == "verify failed"
+        ));
+        // Verify PASS at head -> merge grant pinned to that head.
+        let pass = StageVerdict {
+            sha: sha.clone(),
+            pass: true,
+        };
+        let FlowAction::Merge { grant, .. } = decide_reviewed(true, Some(pass)) else {
+            return Err(anyhow::anyhow!("expected merge after review + verify PASS"));
+        };
+        assert_eq!(grant.head().to_string(), sha);
+        Ok(())
+    }
+
+    fn acted(reports: &[crate::drive::DriveReport], needle: &str) -> bool {
+        reports
+            .first()
+            .is_some_and(|r| r.actions.iter().any(|a| a.contains(needle)))
+    }
+
+    /// Design lane runs first; its notes are posted on the issue and handed to the impl lane.
+    fn run_design_then_impl(svc: &DroverService, host: &FakeHost, lanes: &FakeLaneRunner, issue: u64) -> Result<()> {
+        svc.queue_add("demo", issue, "test")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
+
+        lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "harvested design stage"));
+        assert!(acted(&reports, "spawned impl lane"));
+        let impl_prompt = lanes.with_state(|s| {
+            s.spawned
+                .iter()
+                .find(|l| l.role == "impl")
+                .map_or_default(|l| l.prompt.clone())
+        })?;
+        assert!(impl_prompt.contains("design stage notes"));
+        assert!(impl_prompt.contains("Plan: add gadget module."));
+        let comments = host.with_state(|s| s.comments.clone())?;
+        assert!(comments
+            .iter()
+            .any(|(n, c)| *n == issue && c.contains("Plan: add gadget module.")));
+        Ok(())
+    }
+
+    #[test]
+    fn staged_lifecycle_design_impl_review_verify_merge() -> Result<()> {
+        let (svc, fake_host, fake_lanes) = demo_service(RepoConfig {
+            roles: strings(&["impl", "rev", "design", "architect", "verify"]),
+            ..RepoConfig::default()
+        })?;
+        // Labelled `design` only: architect is enabled but not selected.
+        let issue = fake_host.create_issue("Add gadget", "AC: gadget works", &strings(&["design"]))?;
+        run_design_then_impl(&svc, &fake_host, &fake_lanes, issue.number)?;
+
+        // PR + checks + review PASS -> verify lane instead of merge.
+        let pr = fake_host.create_pr("Add gadget", "Fixes #1", "drover/issue-1", "staging")?;
+        fake_lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        fake_lanes.finish_lane("drv-demo-1-review", 0, "VERDICT: PASS")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "spawned verify lane"));
+        assert!(fake_host.with_state(|s| s.merged_prs.is_empty())?);
+
+        // Verify PASS -> two-stage drover-laws grant -> merge at the reviewed head.
+        fake_lanes.finish_lane("drv-demo-1-verify", 0, "All AC met.\nVERDICT: PASS")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "harvested verify verdict PASS"));
+        assert!(acted(&reports, "merged PR"));
+        let merged = fake_host.with_state(|s| s.merged_prs.clone())?;
+        assert_eq!(merged.first().map(|m| m.0), Some(pr.number));
+        assert_eq!(merged.first().map(|m| m.1.as_str()), Some(pr.head_sha.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        {
+            let conn = rusqlite::Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE queue_items (
+                    repo TEXT NOT NULL, issue INTEGER NOT NULL, position INTEGER NOT NULL,
+                    stage TEXT NOT NULL DEFAULT 'queued', round INTEGER NOT NULL DEFAULT 0,
+                    blocked_by TEXT NOT NULL DEFAULT '[]', lane TEXT, pr_number INTEGER, pr_url TEXT,
+                    issue_url TEXT, title TEXT, head_sha TEXT, failed_heads TEXT NOT NULL DEFAULT '[]',
+                    last_verdict TEXT, waiting TEXT, updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (repo, issue)
+                );
+                INSERT INTO queue_items (repo, issue, position, updated_at) VALUES ('demo', 3, 1, 0);",
+            )?;
+        }
+        let store = Store::open(&path)?;
+        let mut entry = store
+            .queue_get("demo", 3)?
+            .ok_or_else(|| anyhow::anyhow!("old row missing"))?;
+        assert_eq!(entry.workflow, WorkflowState::default());
+        entry.workflow.done.push("design".into());
+        store.queue_upsert(&entry)?;
+        assert_eq!(
+            store.queue_get("demo", 3)?.map(|e| e.workflow.done),
+            Some(strings(&["design"]))
+        );
+        drop(store);
+        drop(std::fs::remove_file(&path));
         Ok(())
     }
 }
