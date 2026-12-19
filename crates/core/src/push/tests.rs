@@ -199,3 +199,62 @@ fn ask_message_names_repo_and_issue() {
     let fleet = PushMessage::for_ask(&AskRecord { issue: None, ..ask });
     assert_eq!(fleet.title, "demo needs you");
 }
+
+#[test]
+fn long_ask_is_truncated_to_fit_one_push_record() -> Result<()> {
+    let ua = key_from_b64(UA_PRIVATE)?;
+    let vapid = generate_key()?;
+    let subs = vec![ua_subscription(&ua, "https://push.example/live")];
+    let fake = FakeTransport::default();
+    let msg = PushMessage {
+        title: "demo#4 needs you".into(),
+        body: "x".repeat(10 * 1024),
+        url: "/#queue".into(),
+        tag: "ask-q7".into(),
+    };
+    let report = deliver(&subs, &vapid, "mailto:o@example.com", 600, &msg, 1_000, &fake);
+    assert_eq!(report.sent, 1, "errors: {:?}", report.errors);
+    let calls = fake.calls.lock().map_err(|_| anyhow!("poisoned"))?;
+    let (_, _, body) = calls.first().ok_or_else(|| anyhow!("no call"))?;
+    assert!(body.len() <= 4096, "push body is {} bytes", body.len());
+    let got: PushMessage = serde_json::from_slice(&decrypt(body, &ua, &b64url_decode(AUTH)?)?)?;
+    assert!(got.body.ends_with('…'));
+    assert!(got.body.len() < msg.body.len());
+    assert_eq!((got.title, got.url, got.tag), (msg.title, msg.url, msg.tag));
+    Ok(())
+}
+
+#[test]
+fn payload_cut_respects_char_boundaries_and_json_escaping() -> Result<()> {
+    for unit in ["é", "日本", "🦀", "\"", "\n", "\u{1}"] {
+        let msg = PushMessage {
+            title: "t".into(),
+            body: unit.repeat(5000),
+            url: "/".into(),
+            tag: "x".into(),
+        };
+        let out = payload(&msg)?;
+        assert!(out.len() <= MAX_PLAINTEXT, "{unit:?}: {} bytes", out.len());
+        let got: PushMessage = serde_json::from_slice(&out)?;
+        assert!(got.body.ends_with('…'), "{unit:?}");
+        assert!(
+            got.body.trim_end_matches('…').chars().all(|c| unit.contains(c)),
+            "{unit:?}"
+        );
+    }
+    let short = PushMessage::for_escalation("demo", Escalation::Recovery, "short");
+    assert_eq!(payload(&short)?, serde_json::to_vec(&short)?);
+    Ok(())
+}
+
+#[test]
+fn encrypt_refuses_oversized_plaintext() -> Result<()> {
+    let ua = key_from_b64(UA_PRIVATE)?;
+    let p256dh = public_bytes(&ua);
+    let auth = b64url_decode(AUTH)?;
+    let eph = generate_key()?;
+    let fits = encrypt(&p256dh, &auth, &[b'a'; MAX_PLAINTEXT], &eph, &[0; 16])?;
+    assert_eq!(fits.len(), 4096);
+    assert!(encrypt(&p256dh, &auth, &[b'a'; MAX_PLAINTEXT + 1], &eph, &[0; 16]).is_err());
+    Ok(())
+}

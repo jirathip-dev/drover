@@ -179,8 +179,49 @@ fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
         .map_err(|_| anyhow!("hkdf expand"))
 }
 
+/// Largest plaintext one push can carry: RFC 8291 §4 caps the whole `aes128gcm` body at 4096 bytes, less the
+/// 86-byte header (salt, record size, key id), the 16-byte tag and the 1-byte padding delimiter.
+pub(crate) const MAX_PLAINTEXT: usize = 4096 - 86 - 16 - 1;
+
+/// The JSON `msg` sends, with `body` cut on a char boundary (ending in `…`) so it fits in [`MAX_PLAINTEXT`].
+pub(crate) fn payload(msg: &PushMessage) -> Result<Vec<u8>> {
+    let mut out = serde_json::to_vec(msg)?;
+    let mut body: Vec<char> = msg.body.chars().collect();
+    let mut cut = false;
+    while out.len() > MAX_PLAINTEXT {
+        if body.is_empty() {
+            bail!(
+                "push payload is {} bytes even with an empty body, over {MAX_PLAINTEXT}",
+                out.len()
+            );
+        }
+        // A char never serializes to fewer bytes than its UTF-8 length, so dropping chars worth `excess` raw
+        // bytes (plus room for the ellipsis) removes at least that much JSON.
+        let mut excess = out.len() - MAX_PLAINTEXT + if cut { 0 } else { '…'.len_utf8() };
+        cut = true;
+        while excess > 0 {
+            match body.pop() {
+                Some(c) => excess = excess.saturating_sub(c.len_utf8()),
+                None => break,
+            }
+        }
+        let text: String = body.iter().collect::<String>() + "…";
+        out = serde_json::to_vec(&PushMessage {
+            body: text,
+            ..msg.clone()
+        })?;
+    }
+    Ok(out)
+}
+
 /// RFC 8291 `aes128gcm` body for one subscription: a single record with `salt` and `eph`'s public key in its header.
 pub(crate) fn encrypt(p256dh: &[u8], auth: &[u8], plain: &[u8], eph: &SecretKey, salt: &[u8; 16]) -> Result<Vec<u8>> {
+    if plain.len() > MAX_PLAINTEXT {
+        bail!(
+            "push plaintext is {} bytes, over the {MAX_PLAINTEXT}-byte limit",
+            plain.len()
+        );
+    }
     let ua = PublicKey::from_sec1_bytes(p256dh).map_err(|_| anyhow!("invalid p256dh"))?;
     let shared = p256::ecdh::diffie_hellman(eph.to_nonzero_scalar(), ua.as_affine());
     let as_pub = public_bytes(eph);
@@ -242,13 +283,13 @@ impl PushTransport for CurlTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().context("spawning curl for web push")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(body)?;
-        }
+        // Reap curl even when it exits before reading the whole body.
+        let written = child.stdin.take().map(|mut stdin| stdin.write_all(body));
         let out = child.wait_with_output()?;
         if !out.status.success() {
             bail!("curl: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
+        written.transpose().context("writing web push body to curl")?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0))
     }
 }
@@ -272,7 +313,7 @@ pub(crate) fn deliver(
     transport: &dyn PushTransport,
 ) -> DeliveryReport {
     let mut report = DeliveryReport::default();
-    let payload = match serde_json::to_vec(msg) {
+    let payload = match payload(msg) {
         Ok(p) => p,
         Err(e) => {
             report.errors.push(format!("payload: {e}"));
