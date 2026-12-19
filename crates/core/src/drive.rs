@@ -1630,3 +1630,6 @@ pub fn drive_repo_with_context(
     report.in_flight = in_flight;
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests;

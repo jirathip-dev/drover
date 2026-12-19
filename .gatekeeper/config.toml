@@ -10,6 +10,10 @@ platform = "macos"
 graphs = ["cargo"]
 ignore = ["docs/**", "**/*.md"]
 
+[rust.mutants]
+paths = ["crates/laws/src/**", "crates/core/src/flow.rs", "crates/core/src/drive.rs"]
+cap_secs = 2700
+
 [off]
 "rust/doctest" = "no doctest code blocks in workspace"
 

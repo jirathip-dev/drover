@@ -46,6 +46,7 @@ pub fn version_line() -> String {
 #[cfg(test)]
 mod tests {
     mod events_page;
+    mod flow_transitions;
     mod heavy_slots;
     mod job_lanes;
     mod liveness;
