@@ -426,6 +426,73 @@ mod tests {
         Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
+    /// `GET /api/v1/events` pages back with `before_seq` and keeps only the comma-separated `kind`s (#31).
+    #[tokio::test]
+    async fn events_endpoint_pages_by_before_seq_and_filters_kinds() -> Result<()> {
+        let svc = test_service()?;
+        for kind in ["merged", "review-verdict", "lane-ended", "verify-verdict", "merged"] {
+            svc.append_event("demo", Some(1), kind, "test", &json!({}))?;
+        }
+        let (app, _) = build_router(Arc::clone(&svc));
+        let seqs_kinds = |v: &Value| -> Vec<(i64, String)> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| Some((e.get("seq")?.as_i64()?, e.get("kind")?.as_str()?.to_string())))
+                .collect()
+        };
+
+        let (code, all) = call(&app, "GET", "/api/v1/events?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{all}");
+        let all = seqs_kinds(&all);
+        assert_eq!(all.len(), 5);
+        assert!(all.windows(2).all(|w| matches!(w, [a, b] if a.0 > b.0)), "{all:?}");
+
+        let newest = all.first().map_or(0, |e| e.0);
+        let (_, page) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/events?repo=demo&limit=2&before_seq={newest}"),
+            None,
+        )
+        .await?;
+        assert_eq!(seqs_kinds(&page), all.get(1..3).unwrap_or_default());
+
+        let (_, verdicts) = call(
+            &app,
+            "GET",
+            "/api/v1/events?kind=review-verdict,%20verify-verdict",
+            None,
+        )
+        .await?;
+        let kinds: Vec<String> = seqs_kinds(&verdicts).into_iter().map(|e| e.1).collect();
+        assert_eq!(kinds, ["verify-verdict", "review-verdict"]);
+
+        let (_, merged) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/events?kind=merged&before_seq={newest}"),
+            None,
+        )
+        .await?;
+        assert_eq!(seqs_kinds(&merged), all.get(4..).unwrap_or_default());
+        Ok(())
+    }
+
+    /// Without `limit`, `GET /api/v1/events` returns the latest 150 events, as before #31.
+    #[tokio::test]
+    async fn events_endpoint_defaults_to_150_events() -> Result<()> {
+        let svc = test_service()?;
+        for _ in 0..160 {
+            svc.append_event("demo", Some(1), "merged", "test", &json!({}))?;
+        }
+        let (app, _) = build_router(Arc::clone(&svc));
+        let (code, v) = call(&app, "GET", "/api/v1/events", None).await?;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v.as_array().map_or(0, Vec::len), 150);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn push_endpoints_store_and_remove_subscriptions() -> Result<()> {
         let svc = test_service()?;
