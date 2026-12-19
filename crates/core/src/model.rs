@@ -9,6 +9,13 @@ pub(crate) const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspec
 /// Every answer that parks an issue (compared trimmed and case-insensitively). Each park option drover offers
 /// must be listed here, or picking it requeues the issue instead.
 pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
+/// Ask option that grants a fix round, offered by drover's failed-checks and failed-review escalations.
+pub(crate) const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
+/// Ask option that grants a fix round, offered by drover's conflict escalation.
+pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
+/// Every answer that gives a spent issue one more fix round (compared trimmed and case-insensitively). Any other
+/// non-park answer (free text, "Retry impl lane") requeues the issue without crediting a round.
+pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

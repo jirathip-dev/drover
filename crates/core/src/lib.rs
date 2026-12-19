@@ -434,6 +434,56 @@ mod tests {
         Ok(())
     }
 
+    /// Only an explicit round-granting option credits a round on a drive ask. Free text, a near-miss park typo,
+    /// "Retry impl lane" and a park answer all leave `round` where it was.
+    #[test]
+    fn only_round_grant_options_credit_a_round() -> Result<()> {
+        let store = Store::open_memory()?;
+        let cases: [(u64, &[&str], &str, u32); 7] = [
+            (
+                20,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                " give ONE more fix round ",
+                2,
+            ),
+            (21, &["Rebase in another fix round", "Park issue"], "1", 2),
+            (
+                22,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                "let me look first",
+                3,
+            ),
+            (
+                23,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                "Parkk",
+                3,
+            ),
+            (24, &["Retry impl lane", "Park issue"], "1", 3),
+            (25, &["Retry impl lane", "Park issue"], "2", 3),
+            (
+                26,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                "2",
+                3,
+            ),
+        ];
+        for (issue, options, answer, want_round) in cases {
+            let mut entry = sample_entry(issue, IssueStage::WaitingAsk);
+            entry.round = 3;
+            store.queue_upsert(&entry)?;
+            let options: Vec<String> = options.iter().map(|o| (*o).to_string()).collect();
+            let ask = store.open_or_reuse_ask("demo", Some(issue), "escalate", "Spent", &options, "drover")?;
+            store.answer_ask(&ask.id, answer, "owner")?;
+            assert_eq!(
+                store.queue_get("demo", issue)?.map(|e| e.round),
+                Some(want_round),
+                "answer {answer:?} to {options:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
         let store = Store::open_memory()?;

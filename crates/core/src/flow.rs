@@ -1,4 +1,7 @@
-use crate::model::{CheckState, HostPr, IssueStage, QueueEntry, PARK_FOR_INSPECTION_OPTION, PARK_OPTION};
+use crate::model::{
+    CheckState, HostPr, IssueStage, QueueEntry, ONE_MORE_ROUND_OPTION, PARK_FOR_INSPECTION_OPTION, PARK_OPTION,
+    REBASE_ROUND_OPTION,
+};
 use drover_laws::issue::{admits, Class, Phase};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -293,7 +296,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                         "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
-                    options: vec!["Give one more fix round".into(), PARK_FOR_INSPECTION_OPTION.into()],
+                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
                 };
             }
             return FlowAction::SpawnFix {
@@ -356,7 +359,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                         "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
-                    options: vec!["Give one more fix round".into(), PARK_FOR_INSPECTION_OPTION.into()],
+                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
                 }
             } else {
                 FlowAction::SpawnFix {
@@ -383,7 +386,7 @@ fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &st
                 "{}#{} (PR #{}) {problem} after {} rounds",
                 e.repo, e.issue, pr.number, e.round
             ),
-            options: vec!["Rebase in another fix round".into(), PARK_OPTION.into()],
+            options: vec![REBASE_ROUND_OPTION.into(), PARK_OPTION.into()],
         }
     } else {
         FlowAction::SpawnFix {

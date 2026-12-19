@@ -1,4 +1,4 @@
-use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS};
+use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS};
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -556,9 +556,11 @@ impl Store {
     /// Moves a `WaitingAsk` issue on after its ask is answered: a park answer parks it, any other answer
     /// requeues it. Issues in any other stage (e.g. a live impl or review lane) are left alone.
     ///
-    /// Drive opens its asks once `max_rounds` is spent, so a non-park answer to one of drive's own asks
-    /// ("Give one more fix round", "Retry impl lane", ...) gives one round back. Without that, the requeued
-    /// issue is still out of rounds and the next tick opens the same ask again.
+    /// Drive opens its escalations once `max_rounds` is spent, so picking one of their round-granting options
+    /// ([`ROUND_GRANT_ANSWERS`]) on one of drive's own asks gives exactly one round back. Without that, the
+    /// requeued issue is still out of rounds and the next tick opens the same ask again. Any other answer (free
+    /// text, "Retry impl lane", a hand-made ask) requeues without crediting a round, so an issue only runs past
+    /// `max_rounds` when the owner explicitly grants a round.
     fn apply_answer_to_queue(&self, ask: &AskRecord, resolved: &str, actor: &str, now: i64) -> Result<()> {
         let Some(issue_n) = ask.issue else {
             return Ok(());
@@ -582,7 +584,7 @@ impl Store {
                 &serde_json::json!({"ask": ask.id, "answer": resolved}),
             )?;
         } else {
-            if self.is_drive_owned(&ask.id)? {
+            if is_round_grant_answer(resolved) && self.is_drive_owned(&ask.id)? {
                 entry.round = entry.round.saturating_sub(1);
             }
             entry.stage = IssueStage::Queued;
@@ -593,11 +595,14 @@ impl Store {
         Ok(())
     }
 
+    /// Whether drive opened ask `id`. A missing row or NULL flag counts as hand-made, never an error, so an
+    /// answer can always move the issue out of `WaitingAsk`.
     fn is_drive_owned(&self, id: &str) -> Result<bool> {
-        let owned: i64 = self
+        let owned: Option<Option<i64>> = self
             .conn
-            .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))?;
-        Ok(owned != 0)
+            .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(owned.flatten().is_some_and(|o| o != 0))
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
@@ -658,6 +663,13 @@ impl Store {
 fn is_park_answer(answer: &str) -> bool {
     let a = answer.trim();
     PARK_ANSWERS.iter().any(|p| a.eq_ignore_ascii_case(p))
+}
+
+/// An ask answer that grants one more fix round: exactly one of [`ROUND_GRANT_ANSWERS`], case-insensitive and
+/// trimmed.
+fn is_round_grant_answer(answer: &str) -> bool {
+    let a = answer.trim();
+    ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g))
 }
 
 fn hash_token(token: &str) -> String {
