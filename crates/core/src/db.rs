@@ -633,10 +633,16 @@ impl Store {
             .ok_or_else(|| anyhow!("VAPID key missing after insert"))
     }
 
-    /// Stores `repo`'s (rate-limited, recovery) state and returns the previous one (`(false, false)` if none), so an
-    /// escalation push fires once on entry even across daemon restarts.
-    pub(crate) fn push_escalation_swap(&self, repo: &str, now: (bool, bool)) -> Result<(bool, bool)> {
-        let before = self
+    /// Stores `repo`'s (rate-limited, recovery) state and returns `(previous, stored)`; the previous state is
+    /// `(false, false)` if none, so an escalation push fires once on entry even across daemon restarts. A
+    /// `rate_limited` of `None` (unknown this tick) keeps the previous value.
+    pub(crate) fn push_escalation_swap(
+        &self,
+        repo: &str,
+        rate_limited: Option<bool>,
+        recovery: bool,
+    ) -> Result<((bool, bool), (bool, bool))> {
+        let before: (bool, bool) = self
             .conn
             .query_row(
                 "SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1",
@@ -645,13 +651,14 @@ impl Store {
             )
             .optional()?
             .unwrap_or_default();
+        let now = (rate_limited.unwrap_or(before.0), recovery);
         self.conn.execute(
             "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(repo) DO UPDATE SET
                 rate_limited = excluded.rate_limited, recovery = excluded.recovery, updated_at = excluded.updated_at",
             params![repo, now.0, now.1, Self::now_ts()],
         )?;
-        Ok(before)
+        Ok((before, now))
     }
 
     pub fn push_vapid_key(&self) -> Result<Option<String>> {

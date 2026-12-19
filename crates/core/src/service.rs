@@ -419,7 +419,8 @@ impl DroverService {
             }
             None => cfg_all.repo.keys().cloned().collect(),
         };
-        let live_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed_lanes = self.lanes.list_lanes(None).ok();
+        let live_lanes = listed_lanes.clone().unwrap_or_default();
         let mut active_heavy: usize = 0;
         let mut held_serial: HashSet<String> = HashSet::new();
         for lane in live_lanes.iter().filter(|l| l.is_live()) {
@@ -440,11 +441,6 @@ impl DroverService {
             if cfg.paused {
                 continue;
             }
-            let asks_before: HashSet<String> = self
-                .with_store(|s| s.list_asks(Some(&name), true))?
-                .into_iter()
-                .map(|a| a.id)
-                .collect();
             let mut effective_cfg = cfg.clone();
             let heavy_full = effective_cfg.heavy && active_heavy >= cfg_all.max_heavy;
             let serial_busy = effective_cfg.serial.iter().any(|lk| held_serial.contains(lk));
@@ -452,8 +448,11 @@ impl DroverService {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
-            let rep = self.with_store(|store| {
-                drive_repo_with_context(
+            // The asks this drive opened: diffed under the same store lock as the drive itself, so an ask an API
+            // caller or an overlapping drive opens (and pushes) is never counted here too.
+            let (rep, opened) = self.with_store(|store| {
+                let before: HashSet<String> = store.list_asks(Some(&name), true)?.into_iter().map(|a| a.id).collect();
+                let rep = drive_repo_with_context(
                     &name,
                     &effective_cfg,
                     store,
@@ -464,8 +463,19 @@ impl DroverService {
                     &cfg_all.host_tools,
                     cfg_all.policy_file.as_deref(),
                     cfg_all.default_account.as_deref(),
-                )
+                );
+                let opened: Vec<AskRecord> = store
+                    .list_asks(Some(&name), true)?
+                    .into_iter()
+                    .filter(|a| !before.contains(&a.id))
+                    .collect();
+                Ok((rep, opened))
             })?;
+            // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+            for ask in &opened {
+                self.push_notify(&name, PushMessage::for_ask(ask));
+            }
+            let rep = rep?;
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
             if spawned {
                 if cfg.heavy {
@@ -492,35 +502,30 @@ impl DroverService {
                     );
                 }
             }
-            self.push_drive_alerts(&name, &rep, &asks_before, &live_lanes);
+            self.push_escalation_alerts(&name, &rep, listed_lanes.as_deref());
             reports.push(rep);
         }
         Ok(reports)
     }
 
-    /// Pushes asks the drive opened, and `repo` entering rate-limit or recovery mode.
-    pub(crate) fn push_drive_alerts(
-        &self,
-        repo: &str,
-        rep: &DriveReport,
-        asks_before: &HashSet<String>,
-        live_lanes: &[LaneInfo],
-    ) {
-        if let Ok(asks) = self.with_store(|s| s.list_asks(Some(repo), true)) {
-            for ask in asks.iter().filter(|a| !asks_before.contains(&a.id)) {
-                self.push_notify(repo, PushMessage::for_ask(ask));
-            }
-        }
-        let limited = live_lanes
-            .iter()
-            .filter(|l| l.repo.as_deref() == Some(repo) && l.state == "rate-limited")
-            .count();
-        let now = (limited > 0, rep.recovery_active);
-        let Ok(before) = self.with_store(|s| s.push_escalation_swap(repo, now)) else {
+    /// Pushes `repo` entering rate-limit or recovery mode, once per entry. `lanes` is `None` when shed couldn't be
+    /// listed: the rate-limit state is then kept as it was, so a hiccup doesn't re-alert an ongoing limit.
+    pub(crate) fn push_escalation_alerts(&self, repo: &str, rep: &DriveReport, lanes: Option<&[LaneInfo]>) {
+        let limited = lanes.map(|ls| {
+            ls.iter()
+                .filter(|l| l.repo.as_deref() == Some(repo) && l.state == "rate-limited")
+                .count()
+        });
+        let Ok((before, now)) =
+            self.with_store(|s| s.push_escalation_swap(repo, limited.map(|n| n > 0), rep.recovery_active))
+        else {
             return;
         };
         if now.0 && !before.0 {
-            let detail = format!("{limited} lane(s) rate-limited; new work waits until they recover");
+            let detail = format!(
+                "{} lane(s) rate-limited; new work waits until they recover",
+                limited.unwrap_or_default()
+            );
             self.push_notify(repo, PushMessage::for_escalation(repo, Escalation::RateLimit, &detail));
         }
         if now.1 && !before.1 {

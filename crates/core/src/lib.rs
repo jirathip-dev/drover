@@ -590,10 +590,22 @@ mod tests {
 
     fn push_service_on(
         store: Store,
-        lanes: Arc<FakeLaneRunner>,
+        lanes: Arc<dyn LaneRunner>,
         subject: Option<&str>,
     ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
-        let (svc, host, _) = demo_service(RepoConfig::default())?;
+        let (svc, fake, _) = push_fixture(store, lanes, subject, RepoConfig::default())?;
+        Ok((svc, fake))
+    }
+
+    /// [`push_service_on`] with `repo` settings for `demo`, also returning its host.
+    fn push_fixture(
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        subject: Option<&str>,
+        repo: RepoConfig,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>, FakeHost)> {
+        let (svc, host, _) = demo_service(repo)?;
+        let returned = host.clone();
         let mut cfg = svc.config_snapshot()?;
         cfg.push.subject = subject.map(ToString::to_string);
         let fake = Arc::new(crate::push::tests::FakeTransport::default());
@@ -606,7 +618,7 @@ mod tests {
         )
         .with_inline_push(fake.clone());
         svc.push_subscribe(&device("https://push.example/a")?, "test")?;
-        Ok((svc, fake))
+        Ok((svc, fake, returned))
     }
 
     fn device(endpoint: &str) -> Result<crate::push::PushSubscription> {
@@ -669,12 +681,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn push_fires_once_when_a_lane_becomes_rate_limited() -> Result<()> {
-        let lanes = Arc::new(FakeLaneRunner::new());
-        let (svc, fake) = push_service(lanes.clone(), Some("mailto:owner@example.com"))?;
-        svc.drive_now(Some("demo"), "test")?;
-        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+    /// Gives `demo` one rate-limited impl lane.
+    fn add_rate_limited_lane(lanes: &FakeLaneRunner) -> Result<()> {
         lanes.with_state(|s| {
             s.lanes.insert(
                 "drv-demo-9-impl".into(),
@@ -689,7 +697,16 @@ mod tests {
                     acp: None,
                 },
             );
-        })?;
+        })
+    }
+
+    #[test]
+    fn push_fires_once_when_a_lane_becomes_rate_limited() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake) = push_service(lanes.clone(), Some("mailto:owner@example.com"))?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        add_rate_limited_lane(&lanes)?;
         svc.drive_now(Some("demo"), "test")?;
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
@@ -736,7 +753,7 @@ mod tests {
             Arc::new(FakeLaneRunner::new()),
             Some("mailto:owner@example.com"),
         )?;
-        svc.push_drive_alerts("demo", &report, &HashSet::new(), &[]);
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
         assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
         drop(svc);
 
@@ -746,7 +763,7 @@ mod tests {
             Arc::new(FakeLaneRunner::new()),
             Some("mailto:owner@example.com"),
         )?;
-        svc.push_drive_alerts("demo", &report, &HashSet::new(), &[]);
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
         assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
         drop(svc);
         drop(std::fs::remove_file(&path));
@@ -754,26 +771,86 @@ mod tests {
     }
 
     #[test]
-    fn push_fires_for_drive_opened_asks_and_recovery_entry() -> Result<()> {
+    fn push_fires_once_for_an_ask_the_drive_opens_and_not_again_for_api_asks() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake, host) = push_fixture(
+            Store::open_memory()?,
+            lanes.clone(),
+            Some("mailto:owner@example.com"),
+            RepoConfig {
+                max_rounds: 1,
+                ..RepoConfig::default()
+            },
+        )?;
+        let issue = host.create_issue("Add widget", "Please add a widget", &[])?;
+
+        // An impl lane that ends without a PR at the round cap makes the drive open an owner ask.
+        svc.queue_add("demo", issue.number, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you"]);
+
+        // An ask opened through the API is pushed by `create_ask` alone; later drives don't push it again.
+        let _ = svc.create_ask("demo", Some(2), "owner", "Ship it?", &[], "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you", "demo#2 needs you"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_on_recovery_entry_once() -> Result<()> {
         let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
-        // An escalation ask written by the drive loop (straight to the store) is pushed once.
-        svc.with_store_ro(|s| s.create_ask("demo", Some(5), "escalate", "Round cap hit", &[], "drive"))??;
         let report = crate::drive::DriveReport {
             repo: "demo".into(),
             recovery_active: true,
             effective_cap: 1,
             ..Default::default()
         };
-        svc.push_drive_alerts("demo", &report, &HashSet::new(), &[]);
-        assert_eq!(
-            pushed_titles(&fake)?,
-            vec!["demo#5 needs you", "demo is in recovery mode"]
-        );
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
+        Ok(())
+    }
 
-        // Still in recovery with no new asks: nothing more.
-        let seen: HashSet<String> = svc.list_asks(Some("demo"), true)?.into_iter().map(|a| a.id).collect();
-        svc.push_drive_alerts("demo", &report, &seen, &[]);
-        assert_eq!(pushed_titles(&fake)?.len(), 2);
+    /// Lanes whose listing can be made to fail, as when the shed socket hiccups.
+    struct FlakyLanes {
+        inner: FakeLaneRunner,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl LaneRunner for FlakyLanes {
+        fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("shed unavailable");
+            }
+            self.inner.list_lanes(repo)
+        }
+        fn spawn_lane(&self, spec: &crate::shed::SpawnSpec) -> Result<crate::model::LaneInfo> {
+            self.inner.spawn_lane(spec)
+        }
+        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
+            self.inner.read_lane(name, lines)
+        }
+        fn close_lane(&self, name: &str) -> Result<()> {
+            self.inner.close_lane(name)
+        }
+    }
+
+    #[test]
+    fn a_failed_lane_listing_does_not_re_alert_an_ongoing_rate_limit() -> Result<()> {
+        let lanes = Arc::new(FlakyLanes {
+            inner: FakeLaneRunner::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (svc, fake) = push_service_on(Store::open_memory()?, lanes.clone(), Some("mailto:owner@example.com"))?;
+        add_rate_limited_lane(&lanes.inner)?;
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
         Ok(())
     }
 }
