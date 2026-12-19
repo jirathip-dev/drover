@@ -102,7 +102,7 @@ pub fn ensure_issue_worktree(
 
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
 /// has the repo's private names scrubbed.
-pub fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let (ok, tail) = run_check_command(cwd, check_cmd, &cfg.lane_env())?;
     Ok((ok, cfg.scrub(&tail)))
 }

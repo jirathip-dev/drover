@@ -144,7 +144,7 @@ fn acp_mcp_server(name: &str, entry: &Value) -> Result<Value> {
 /// The MCP servers named in `names`, read from `<cwd>/.mcp.json` and turned into ACP's shapes. No names gives no
 /// servers (the file is not read); a name the file lacks is an error, so a lane never starts without a server it
 /// was configured to have.
-pub fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
+pub(crate) fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -166,7 +166,7 @@ pub fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
 /// Why a Shed event should start a drive tick now, or `None` for an event drive need not react to: a lane's turn
 /// ended (`reply`), it ran `git push`, or its program exited. Replayed history never kicks.
 #[must_use]
-pub fn kick_reason(event: &Event) -> Option<&'static str> {
+pub(crate) fn kick_reason(event: &Event) -> Option<&'static str> {
     if event.replay {
         return None;
     }

@@ -1,7 +1,7 @@
 #![allow(clippy::print_stderr, reason = "daemon prints listening address to stderr")]
 
 pub mod api;
-pub mod kick;
+mod kick;
 pub mod mcp;
 pub mod ui;
 

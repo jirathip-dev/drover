@@ -389,7 +389,7 @@ impl RepoConfig {
 
     /// The `private_names` list as `$DROVER_PRIVATE_NAMES` takes it: trimmed, one per line, empties dropped.
     #[must_use]
-    pub fn private_names_env(&self) -> String {
+    pub(crate) fn private_names_env(&self) -> String {
         self.private_names
             .iter()
             .map(|n| n.trim())
@@ -401,7 +401,7 @@ impl RepoConfig {
     /// Variables every check run and lane of this repo gets: `[repo.<name>.env]`, then `$DROVER_PRIVATE_NAMES`
     /// when `private_names` is set (it wins over an `env` entry of the same name).
     #[must_use]
-    pub fn lane_env(&self) -> BTreeMap<String, String> {
+    pub(crate) fn lane_env(&self) -> BTreeMap<String, String> {
         let mut env = self.env.clone();
         let names = self.private_names_env();
         if !names.is_empty() {
@@ -412,7 +412,7 @@ impl RepoConfig {
 
     /// `text` with every private name (ASCII case-insensitive) replaced by `***`.
     #[must_use]
-    pub fn scrub(&self, text: &str) -> String {
+    pub(crate) fn scrub(&self, text: &str) -> String {
         scrub_names(text, &self.private_names)
     }
 
@@ -521,11 +521,11 @@ impl Config {
 }
 
 /// The variable check runs and lanes read the private-names list from.
-pub const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
+pub(crate) const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
 
 /// `text` with every non-blank name in `names` (trimmed, ASCII case-insensitive) replaced by `***`.
 #[must_use]
-pub fn scrub_names(text: &str, names: &[String]) -> String {
+pub(crate) fn scrub_names(text: &str, names: &[String]) -> String {
     let mut out = text.to_string();
     for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
         out = replace_ascii_ci(&out, name, "***");

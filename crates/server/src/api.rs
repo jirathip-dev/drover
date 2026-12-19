@@ -22,7 +22,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<()>,
     pub ui_dir: Option<PathBuf>,
     /// Drive kicks the daemon's drive loop acts on.
-    pub kicks: Arc<crate::kick::Kicks>,
+    pub(crate) kicks: Arc<crate::kick::Kicks>,
 }
 
 impl AppState {

@@ -7,7 +7,10 @@ use crate::db::{is_round_grant_answer, Store};
 use crate::drive::{anvil_pr_howto, WorktreeManager};
 use crate::host::RepoHost;
 use crate::model::IssueStage;
-use crate::shed::{follow_lane_events, kick_reason, lane_mcp_servers, LaneRunner, ShedRunner, SpawnSpec};
+use crate::service::DroverService;
+use crate::shed::{
+    follow_lane_events, kick_reason, lane_mcp_servers, FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec,
+};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use shed_client::fake::Server;
@@ -110,6 +113,30 @@ FOO = "bar"
     Ok(())
 }
 
+/// Put `issue` in review with a finished review lane that printed `out`, for the next drive tick to harvest.
+fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, out: &str) -> Result<()> {
+    let mut entry = svc
+        .with_store_ro(|s| s.queue_get("demo", issue))??
+        .ok_or_else(|| anyhow!("queue row missing"))?;
+    entry.stage = IssueStage::Review;
+    entry.lane = Some("drv-demo-1-review".into());
+    svc.with_store_ro(|s| s.queue_upsert(&entry))??;
+    lanes.spawn_lane(&SpawnSpec {
+        name: "drv-demo-1-review".into(),
+        repo: "demo".into(),
+        issue,
+        role: "review".into(),
+        cwd: PathBuf::from("/tmp"),
+        agent: "claude".into(),
+        model: None,
+        account: None,
+        prompt: String::new(),
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+    })?;
+    finish(lanes, "drv-demo-1-review", out)
+}
+
 /// Checks and lanes get `$DROVER_PRIVATE_NAMES`; the stored check tail, verdict tail, failure notes and the
 /// issue comment drive posts never carry a private name.
 #[test]
@@ -146,27 +173,12 @@ fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
         "{check_env:?}"
     );
 
-    let lane_out = "Initech's API is wrong here.\nVERDICT: FAIL";
-    let mut entry = svc
-        .with_store_ro(|s| s.queue_get("demo", issue.number))??
-        .ok_or_else(|| anyhow!("queue row missing"))?;
-    entry.stage = IssueStage::Review;
-    entry.lane = Some("drv-demo-1-review".into());
-    svc.with_store_ro(|s| s.queue_upsert(&entry))??;
-    lanes.spawn_lane(&SpawnSpec {
-        name: "drv-demo-1-review".into(),
-        repo: "demo".into(),
-        issue: issue.number,
-        role: "review".into(),
-        cwd: PathBuf::from("/tmp"),
-        agent: "claude".into(),
-        model: None,
-        account: None,
-        prompt: String::new(),
-        env: BTreeMap::new(),
-        mcp_servers: Vec::new(),
-    })?;
-    finish(&lanes, "drv-demo-1-review", lane_out)?;
+    finish_review_lane(
+        &svc,
+        &lanes,
+        issue.number,
+        "Initech's API is wrong here.\nVERDICT: FAIL",
+    )?;
     svc.drive_now(Some("demo"), "test")?;
 
     let events = serde_json::to_string(&svc.recent_events(Some("demo"), 100)?)?;

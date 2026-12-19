@@ -10,7 +10,7 @@ use tokio::sync::{broadcast, Notify};
 
 /// What the kicks gathered since the last tick ask to drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
+pub(crate) enum Target {
     /// Every repo.
     All,
     /// Only these repos.
@@ -19,14 +19,14 @@ pub enum Target {
 
 /// Kicks gathered until the drive loop takes them. Cheap to call from any thread.
 #[derive(Default)]
-pub struct Kicks {
+pub(crate) struct Kicks {
     pending: Mutex<Option<Target>>,
     notify: Notify,
 }
 
 impl Kicks {
     /// Ask for a drive tick of `repo` (every repo for `None`) and wake the drive loop.
-    pub fn kick(&self, repo: Option<&str>) {
+    pub(crate) fn kick(&self, repo: Option<&str>) {
         {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             *pending = Some(match (pending.take(), repo) {
@@ -42,19 +42,19 @@ impl Kicks {
     }
 
     /// Take what was gathered, leaving nothing pending.
-    pub fn take(&self) -> Option<Target> {
+    pub(crate) fn take(&self) -> Option<Target> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     /// Wait for the next kick (returns at once when one came since the last wait).
-    pub async fn notified(&self) {
+    pub(crate) async fn notified(&self) {
         self.notify.notified().await;
     }
 }
 
 /// Run the drive loop: a tick for each batch of kicks (gathered for `debounce`), and when `fallback` is set, a
 /// full tick at that interval as a safety net. A full tick also clears the kicks it covers.
-pub async fn drive_loop(
+pub(crate) async fn drive_loop(
     service: Arc<DroverService>,
     kicks: Arc<Kicks>,
     events_tx: broadcast::Sender<()>,
@@ -95,7 +95,7 @@ fn drive(svc: &DroverService, target: &Target, actor: &str) {
 
 /// Follow Shed's event stream for drover's lanes on a thread of its own, kicking the lane's repo when a turn
 /// ends, a lane pushes, or a lane exits. Reconnects every `retry` while Shed is down.
-pub fn spawn_shed_follower(socket: std::path::PathBuf, kicks: Arc<Kicks>, retry: Duration) {
+pub(crate) fn spawn_shed_follower(socket: std::path::PathBuf, kicks: Arc<Kicks>, retry: Duration) {
     std::thread::spawn(move || {
         drover_core::shed::follow_lane_events(&socket, retry, &|| true, &|repo, _reason| kicks.kick(repo));
     });
