@@ -382,6 +382,58 @@ mod tests {
         Ok(())
     }
 
+    /// Answering a drive escalation with "Give one more fix round" must grant that round: the next `decide`
+    /// spawns a fix instead of re-opening the same ask. A hand-made ask leaves `round` alone.
+    #[test]
+    fn one_more_round_answer_grants_a_fix_round() -> Result<()> {
+        let sha = "7".repeat(40);
+        let options = failed_review_escalation_options()?;
+        let store = Store::open_memory()?;
+        let mut entry = sample_entry(7, IssueStage::WaitingAsk);
+        entry.round = 3;
+        entry.pr_number = Some(70);
+        entry.head_sha = Some(sha.clone());
+        entry.last_verdict = Some("FAIL".into());
+        store.queue_upsert(&entry)?;
+        let ask = store.open_or_reuse_ask("demo", Some(7), "escalate", "Failed review", &options, "drover")?;
+        store.answer_ask(&ask.id, "1", "owner")?;
+        let requeued = store
+            .queue_get("demo", 7)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        assert_eq!(requeued.stage, IssueStage::Queued);
+        assert_eq!(requeued.round, 2);
+        let action = decide(
+            &IssueFacts {
+                entry: requeued,
+                pr: Some(green_pr(&sha)),
+                checks: CheckState::Pass,
+                lane_live: false,
+                open_ask: false,
+                integration: "staging".into(),
+                max_rounds: 3,
+                pre_impl: None,
+                verify: false,
+                behind: false,
+                overlap: None,
+            },
+            true,
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(action, FlowAction::SpawnFix { next_round: 3, .. }),
+            "expected fix round 3, got {action:?}"
+        );
+
+        // A hand-made ask (not drive's) requeues without touching `round`.
+        let mut manual = sample_entry(8, IssueStage::WaitingAsk);
+        manual.round = 3;
+        store.queue_upsert(&manual)?;
+        let hand_made = store.create_ask("demo", Some(8), "escalate", "Owner question", &options, "owner")?;
+        store.answer_ask(&hand_made.id, "1", "owner")?;
+        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.round), Some(3));
+        Ok(())
+    }
+
     #[test]
     fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
         let store = Store::open_memory()?;

@@ -387,13 +387,28 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
+        self.insert_ask(repo, issue, kind, question, options, actor, false)
+    }
+
+    /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
+    /// unmarked (and so never reused) by a crash between two writes.
+    fn insert_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+        drive_owned: bool,
+    ) -> Result<AskRecord> {
         let now = Self::now_ts();
         let next_n: i64 = self.conn.query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
         self.conn.execute(
-            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8)",
             params![
                 id,
                 repo,
@@ -401,7 +416,8 @@ impl Store {
                 kind,
                 question,
                 opts_json,
-                now
+                now,
+                drive_owned
             ],
         )?;
         self.append_event(
@@ -442,11 +458,8 @@ impl Store {
         if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
             return Ok(existing);
         }
-        let ask = self.create_ask(repo, issue, kind, question, options, actor)?;
-        // Only cards drive opened itself are reused; hand-made asks keep the default `drive_owned = 0`.
-        self.conn
-            .execute("UPDATE asks SET drive_owned = 1 WHERE id = ?1", params![ask.id])?;
-        Ok(ask)
+        // Only cards drive opened itself are reused; hand-made asks keep `drive_owned = 0`.
+        self.insert_ask(repo, issue, kind, question, options, actor, true)
     }
 
     /// The oldest open drive-owned ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
@@ -542,6 +555,10 @@ impl Store {
 
     /// Moves a `WaitingAsk` issue on after its ask is answered: a park answer parks it, any other answer
     /// requeues it. Issues in any other stage (e.g. a live impl or review lane) are left alone.
+    ///
+    /// Drive opens its asks once `max_rounds` is spent, so a non-park answer to one of drive's own asks
+    /// ("Give one more fix round", "Retry impl lane", ...) gives one round back. Without that, the requeued
+    /// issue is still out of rounds and the next tick opens the same ask again.
     fn apply_answer_to_queue(&self, ask: &AskRecord, resolved: &str, actor: &str, now: i64) -> Result<()> {
         let Some(issue_n) = ask.issue else {
             return Ok(());
@@ -565,12 +582,22 @@ impl Store {
                 &serde_json::json!({"ask": ask.id, "answer": resolved}),
             )?;
         } else {
+            if self.is_drive_owned(&ask.id)? {
+                entry.round = entry.round.saturating_sub(1);
+            }
             entry.stage = IssueStage::Queued;
             entry.waiting = None;
             entry.updated_at = now;
             self.queue_upsert(&entry)?;
         }
         Ok(())
+    }
+
+    fn is_drive_owned(&self, id: &str) -> Result<bool> {
+        let owned: i64 = self
+            .conn
+            .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))?;
+        Ok(owned != 0)
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
