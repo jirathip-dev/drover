@@ -16,6 +16,8 @@ pub fn router() -> Router<AppState> {
         .route("/board.css", get(board_css))
         .route("/app.js", get(app_js))
         .route("/scene.js", get(scene_js))
+        .route("/build.js", get(build_js))
+        .route("/{file}", get(root_file))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon-180.png", get(icon_180))
         .route("/icon-192.png", get(icon_192))
@@ -124,4 +126,15 @@ async fn scheme_asset(State(st): State<AppState>, Path(path): Path<String>) -> R
 
 async fn asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
     serve_rel(st.ui_dir.as_deref(), &path)
+}
+
+async fn build_js(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "build.js")
+}
+
+async fn root_file(State(st): State<AppState>, Path(file): Path<String>) -> Response {
+    if file.contains('/') || file.contains('\\') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_rel(st.ui_dir.as_deref(), &file)
 }
