@@ -27,6 +27,8 @@ pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fi
 #[serde(rename_all = "kebab-case")]
 pub enum IssueStage {
     Queued,
+    /// A time-boxed spike lane is researching the issue's question (drover#2): no PR, review or merge.
+    Spike,
     Design,
     Architect,
     Impl,
@@ -46,6 +48,7 @@ impl IssueStage {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Spike => "spike",
             Self::Design => "design",
             Self::Architect => "architect",
             Self::Impl => "impl",
@@ -64,6 +67,7 @@ impl IssueStage {
     #[must_use]
     pub fn parse(s: &str) -> Self {
         match s {
+            "spike" => Self::Spike,
             "design" => Self::Design,
             "architect" => Self::Architect,
             "impl" => Self::Impl,
@@ -84,7 +88,8 @@ impl IssueStage {
     pub fn is_in_flight(self) -> bool {
         matches!(
             self,
-            Self::Design
+            Self::Spike
+                | Self::Design
                 | Self::Architect
                 | Self::Impl
                 | Self::Checking
@@ -202,6 +207,65 @@ pub struct WorkflowState {
     /// The last update attempt conflicted at this head; the next round is a fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_conflict: Option<UpdateConflict>,
+    /// Set when the entry was queued as a spike (`queue add --spike`): it runs one time-boxed lane on a `wip/spike-*`
+    /// branch, never a PR, review or merge (drover#2, `docs/architecture/spike-lane.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spike: Option<SpikeState>,
+}
+
+/// Ask option that promotes a finished spike: its proposed issues are filed fresh.
+pub(crate) const SPIKE_PROMOTE_OPTION: &str = "Promote";
+/// Ask option that drops a finished spike: its branch is deleted.
+pub(crate) const SPIKE_DROP_OPTION: &str = "Drop";
+
+/// The owner's answer to a finished spike's promote-or-drop ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpikeDecision {
+    Promote,
+    Drop,
+}
+
+impl SpikeDecision {
+    /// The decision an ask answer names: it starts with `promote` or `drop` (trimmed, case-insensitive).
+    #[must_use]
+    pub(crate) fn from_answer(answer: &str) -> Option<Self> {
+        let a = answer.trim().to_ascii_lowercase();
+        if a.starts_with("promote") {
+            Some(Self::Promote)
+        } else if a.starts_with("drop") {
+            Some(Self::Drop)
+        } else {
+            None
+        }
+    }
+}
+
+/// Progress of one spike: its time box, branch, findings note and the owner's decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpikeState {
+    /// Wall-clock seconds the spike lane may run before it is told to wrap up.
+    pub timebox_secs: u64,
+    /// The prototype branch, `wip/spike-<slug>`.
+    pub branch: String,
+    /// When the spike lane was spawned (unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    /// When the time-is-up prompt was sent to the lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_at: Option<i64>,
+    /// The `## Spike findings` note posted on the issue; set once the spike lane is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<String>,
+    /// The prototype branch's last pushed commit when the note was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The owner's promote-or-drop answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<SpikeDecision>,
+    /// Issues filed so far by a promote, so a retried promote never files one twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed: Vec<u64>,
 }
 
 /// Merging the integration branch into the PR at `head` conflicted in `files`.

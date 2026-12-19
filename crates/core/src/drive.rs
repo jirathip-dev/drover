@@ -14,6 +14,7 @@ use crate::model::{
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::spike::SpikeCtx;
 use crate::worktree::{
     branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
     UpdateOutcome,
@@ -68,6 +69,16 @@ pub trait WorktreeManager: Send + Sync {
     ) -> Result<UpdateOutcome> {
         Ok(UpdateOutcome::UpToDate)
     }
+
+    /// The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
+    fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Delete remote branch `branch`; a branch that is already gone is fine. Default: nothing to do.
+    fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct GitWorktreeManager {
@@ -109,6 +120,14 @@ impl WorktreeManager for GitWorktreeManager {
     fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
         let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
         update_branch(cfg, &paths.worktree, branch, head)
+    }
+
+    fn remote_head(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
+        crate::worktree::remote_head(&self.work_dir, repo_name, cfg, branch)
+    }
+
+    fn delete_branch(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
+        crate::worktree::delete_remote_branch(&self.work_dir, repo_name, cfg, branch)
     }
 }
 
@@ -244,19 +263,19 @@ pub(crate) fn findings_section(entry: &QueueEntry, head: &str) -> String {
 }
 
 /// What every lane spawned for one repo shares.
-struct LaneCtx<'a> {
-    repo_name: &'a str,
-    cfg: &'a RepoConfig,
-    lanes: &'a dyn LaneRunner,
+pub(crate) struct LaneCtx<'a> {
+    pub(crate) repo_name: &'a str,
+    pub(crate) cfg: &'a RepoConfig,
+    pub(crate) lanes: &'a dyn LaneRunner,
     host_tools: &'a [HostToolConfig],
     policy_file: Option<&'a Path>,
-    store: &'a Store,
+    pub(crate) store: &'a Store,
     accounts: LaneAccounts<'a>,
 }
 
 impl LaneCtx<'_> {
     /// Repo conventions, host tools for `role`, and fleet policy, as a prompt section.
-    fn conventions(&self, role: &str, cwd: &Path) -> String {
+    pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
         format!(
             "{}{}{}",
             RepoConventions::load(cwd).prompt_section(),
@@ -266,7 +285,7 @@ impl LaneCtx<'_> {
     }
 
     /// Spawn the `role` lane for `issue`; reviewer roles use the review agent/model. Returns the lane name.
-    fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
+    pub(crate) fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
         let cfg = self.cfg;
         let (agent, model) = if reviewer {
             (
@@ -381,7 +400,7 @@ pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
 
 /// Close a merged issue on the host. A failure does not stop the merge bookkeeping, but it is logged as a
 /// `close-issue-failed` event and a report line so the still-open issue is visible.
-fn close_issue_best_effort(
+pub(crate) fn close_issue_best_effort(
     host: &dyn RepoHost,
     store: &Store,
     actor: &str,
@@ -873,6 +892,13 @@ pub fn drive_repo_with_context(
         .iter()
         .any(|s| cfg.roles.iter().any(|r| r.eq_ignore_ascii_case(s.as_str())));
 
+    let spike_ctx = SpikeCtx {
+        lane: &ctx,
+        host,
+        worktrees,
+        actor,
+    };
+
     let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
     for l in &live_lanes {
         lane_by_name.insert(l.name.clone(), l.clone());
@@ -896,12 +922,23 @@ pub fn drive_repo_with_context(
         }
         let tail_lines = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
             400
+        } else if entry.stage == IssueStage::Spike {
+            crate::spike::FINDINGS_TAIL_LINES
         } else {
             120
         };
         // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
         let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
-        if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+        if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
+            let (out, why) = match &read {
+                Ok(out) => (
+                    Some(out.as_str()),
+                    "the spike lane ended without a findings note".to_string(),
+                ),
+                Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
+            };
+            spike_ctx.finish(entry, out, &why, &mut report)?;
+        } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
             let out = read.unwrap_or_default();
             harvest_verdict(
                 host,
@@ -982,6 +1019,7 @@ pub fn drive_repo_with_context(
         now: Store::now_ts(),
     };
     watch_lanes(&watch, &mut entries, &lane_by_name, &mut report)?;
+    spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
     // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
     let open_asks = store.list_asks(Some(repo_name), true)?;
 
@@ -1036,10 +1074,16 @@ pub fn drive_repo_with_context(
             continue;
         }
 
-        let mut matched_pr = entry
-            .pr_number
-            .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
-            .or_else(|| match_pr_for_issue(entry.issue, &all_prs));
+        let is_spike = entry.workflow.spike.is_some();
+        // A spike never has a PR: one that mentions the issue is not its own, and must not move it on.
+        let mut matched_pr = if is_spike {
+            None
+        } else {
+            entry
+                .pr_number
+                .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
+                .or_else(|| match_pr_for_issue(entry.issue, &all_prs))
+        };
 
         if let Some(pr) = &matched_pr {
             let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
@@ -1076,7 +1120,7 @@ pub fn drive_repo_with_context(
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
 
-        let pre_impl = if pre_impl_enabled && matched_pr.is_none() && !lane_live {
+        let pre_impl = if pre_impl_enabled && !is_spike && matched_pr.is_none() && !lane_live {
             // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
             match host.get_issue(entry.issue) {
                 Ok(issue) => next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &issue.labels, &entry.workflow.done),
@@ -1613,6 +1657,18 @@ pub fn drive_repo_with_context(
                     &mut touched,
                 )?;
             }
+            FlowAction::SpawnSpike => {
+                let was_in_flight = entry.stage.is_in_flight();
+                spike_ctx.spawn(entry, &mut report)?;
+                if !was_in_flight && entry.stage.is_in_flight() {
+                    in_flight += 1;
+                }
+            }
+            FlowAction::FinishSpike => {
+                spike_ctx.finish(entry, None, "the spike lane disappeared", &mut report)?;
+            }
+            FlowAction::PromoteSpike => spike_ctx.promote(entry, &mut report)?,
+            FlowAction::DropSpike => spike_ctx.drop_spike(entry, &mut report)?,
             FlowAction::EscalateAsk { question, options } => {
                 let ask =
                     store.open_or_reuse_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;

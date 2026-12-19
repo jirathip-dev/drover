@@ -275,6 +275,10 @@ pub(crate) fn watch_lanes(
     w.store.lane_watch_prune()?;
     let mut listed: BTreeMap<String, Option<Vec<AccountInfo>>> = BTreeMap::new();
     for entry in entries.iter_mut() {
+        // A spike lane is never respawned on a stall or a quota stop: its time box ends it (drive.rs).
+        if entry.workflow.spike.is_some() {
+            continue;
+        }
         let Some(lane) = entry
             .lane
             .as_ref()

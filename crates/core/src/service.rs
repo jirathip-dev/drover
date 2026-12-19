@@ -290,6 +290,29 @@ impl DroverService {
         Ok(entry)
     }
 
+    /// Queue `issue` of `repo` as a spike (drover#2): a time-boxed lane on `wip/spike-<slug>` that answers the
+    /// question in the issue body, with no gates, review or PR. `timebox_secs` overrides the repo's
+    /// `spike_timebox_secs` (default 2h).
+    pub fn queue_add_spike(
+        &self,
+        repo: &str,
+        issue: u64,
+        timebox_secs: Option<u64>,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let cfg = self.read_cfg()?.repo(repo)?.clone();
+        let hi = self.verified_issue(repo, issue)?;
+        let spike = crate::model::SpikeState {
+            timebox_secs: timebox_secs.unwrap_or(cfg.spike_timebox_secs),
+            branch: crate::spike::branch_name(issue, &hi.title),
+            ..crate::model::SpikeState::default()
+        };
+        let entry =
+            self.with_store(|s| s.queue_add_spike(repo, issue, Some(&hi.title), Some(&hi.url), spike, actor))?;
+        self.kick(Some(repo), "spike queued");
+        Ok(entry)
+    }
+
     /// `issue` as the host has it, refused when it is a PR (every host numbers issues and PRs in one sequence, so
     /// a PR at that number means there is no issue there) or when the host has no such issue.
     pub(crate) fn verified_issue(&self, repo: &str, issue: u64) -> Result<HostIssue> {

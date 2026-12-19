@@ -50,6 +50,26 @@ A dry run unless `--yes`. Refuses to run when shed can't list lanes. Prunes:
   or (not queued) closed on the host; an open, unqueued issue keeps its branch;
 - remote `wip/` branches untouched for `--wip-days`, with no open PR.
 
+## `drover queue add <repo> <issue> --spike [--spike-timebox 2h]`
+
+Runs the issue as a spike: throwaway, time-boxed research whose deliverable is an answer, never merged code. The
+issue body states the question. REST (`POST /api/v1/queue` with `"spike": true`, optional `"spike_timebox_secs"`) and
+MCP (`drover_queue_add` with `spike`) start one too. Design: [architecture/spike-lane.md](architecture/spike-lane.md).
+
+- One lane (`drv-<repo>-<N>-spike`) works on `wip/spike-<N>-<slug>`. There are no gates, review, CI, PR or merge.
+  It counts toward `max_in_flight`, takes no heavy build slot, and is never nudged or respawned on a stall or quota
+  stop. The queue shows it in the `spike` stage.
+- Time box: `spike_timebox_secs` per repo (default 7200), or `--spike-timebox` for one spike. At its end drover sends
+  one wrap-up prompt; `spike_grace_secs` (default 600) later it closes the lane.
+- It always ends with a `## Spike findings` note on the issue (Question, Answer, Recommendation, Prototype, Proposed
+  issues, `ADR needed`) and one ask, `Promote` or `Drop`. When the lane left no note, drover writes one. Drover adds
+  the branch and its final sha.
+- **Promote** files the first 5 items fresh, not queued: an `architect`-labelled ADR issue first when `ADR needed:
+  yes`, then the proposed issues. The rest are listed on the spike issue. Each new issue links the branch for
+  reference only. The spike issue is closed and the branch kept until `drover clean` prunes it after `--wip-days`.
+- **Drop** deletes the branch and closes the issue.
+- A PR whose head is a `wip/spike-*` branch is never reviewed or merged.
+
 ## `drover triage <verb>`
 
 Issue verbs refuse, naming why, any issue with a live lane, an open PR, an open ask, or the `keep` label:

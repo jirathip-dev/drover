@@ -1,7 +1,8 @@
 use crate::model::{
-    CheckState, HostPr, IssueStage, QueueEntry, ONE_MORE_ROUND_OPTION, PARK_FOR_INSPECTION_OPTION, PARK_OPTION,
-    REBASE_ROUND_OPTION,
+    CheckState, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, ONE_MORE_ROUND_OPTION,
+    PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
 };
+use crate::spike::SPIKE_BRANCH_PREFIX;
 use drover_laws::issue::{admits, Class, Phase};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -144,6 +145,14 @@ pub enum FlowAction {
         options: Vec<String>,
     },
     MarkMerged,
+    /// Spawn the time-boxed spike lane on its `wip/spike-*` branch.
+    SpawnSpike,
+    /// The spike lane is gone without a harvested note: drover writes the findings note itself.
+    FinishSpike,
+    /// The owner promoted the spike: file its proposed issues fresh and close it.
+    PromoteSpike,
+    /// The owner dropped the spike: delete its branch and close it.
+    DropSpike,
 }
 
 /// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues
@@ -247,6 +256,11 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
+    // A spike never looks at a PR: it can't reach checks, review, verify, fix or merge.
+    if let Some(spike) = &e.workflow.spike {
+        return decide_spike(facts, spike, can_start_new);
+    }
+
     let Some(pr) = &facts.pr else {
         return start_work(facts, can_start_new);
     };
@@ -261,6 +275,16 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
     if pr.draft {
         return FlowAction::Wait {
             reason: format!("PR #{} is draft", pr.number),
+        };
+    }
+
+    // A spike's prototype branch is reference only, never merged, whoever opened the PR.
+    if pr.head_branch.starts_with(SPIKE_BRANCH_PREFIX) {
+        return FlowAction::Wait {
+            reason: format!(
+                "refused: PR #{} comes from spike branch `{}`, which is never merged",
+                pr.number, pr.head_branch
+            ),
         };
     }
 
@@ -498,6 +522,34 @@ pub(crate) fn find_overlap<S: BuildHasher>(
             .collect();
         (!files.is_empty()).then_some(Overlap { issue: p.issue, files })
     })
+}
+
+/// The next step of a spike entry: run the lane, write the note, ask promote-or-drop, then act on the answer.
+fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> FlowAction {
+    let e = &facts.entry;
+    match spike.decision {
+        Some(SpikeDecision::Promote) => return FlowAction::PromoteSpike,
+        Some(SpikeDecision::Drop) => return FlowAction::DropSpike,
+        None => {}
+    }
+    if spike.findings.is_some() {
+        return FlowAction::EscalateAsk {
+            question: format!(
+                "{}#{} spike finished: its findings note is on the issue. Promote it (file the proposed issues fresh) or drop it (delete `{}`)?",
+                e.repo, e.issue, spike.branch
+            ),
+            options: vec![SPIKE_PROMOTE_OPTION.into(), SPIKE_DROP_OPTION.into()],
+        };
+    }
+    if spike.started_at.is_some() {
+        return FlowAction::FinishSpike;
+    }
+    if !can_start_new && !e.stage.is_in_flight() {
+        return FlowAction::Wait {
+            reason: "in-flight cap reached".into(),
+        };
+    }
+    FlowAction::SpawnSpike
 }
 
 /// Start (or restart) work on an issue without an open PR: pending pre-impl stage first, then impl.

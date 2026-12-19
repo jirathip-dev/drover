@@ -152,11 +152,24 @@ struct QueueAddBody {
     repo: String,
     issue: u64,
     actor: Option<String>,
+    /// Queue it as a spike (drover#2).
+    #[serde(default)]
+    spike: bool,
+    /// A spike's time box in seconds; default: the repo's `spike_timebox_secs`.
+    #[serde(default)]
+    spike_timebox_secs: Option<u64>,
 }
 
 async fn queue_add(State(st): State<AppState>, Json(body): Json<QueueAddBody>) -> Result<Json<Value>, ApiError> {
     let item = blocking(&st, move |svc| {
-        svc.queue_add(&body.repo, body.issue, body.actor.as_deref().unwrap_or("http"))
+        let actor = body.actor.as_deref().unwrap_or("http");
+        if body.spike {
+            svc.queue_add_spike(&body.repo, body.issue, body.spike_timebox_secs, actor)
+        } else if body.spike_timebox_secs.is_some() {
+            Err(anyhow::anyhow!("`spike_timebox_secs` needs `\"spike\": true`"))
+        } else {
+            svc.queue_add(&body.repo, body.issue, actor)
+        }
     })
     .await?
     .map_err(ApiError::bad_request_from_err)?;

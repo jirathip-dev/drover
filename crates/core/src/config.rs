@@ -392,6 +392,14 @@ pub struct RepoConfig {
     /// (at most `max_rounds` times before an owner ask). `0` disables (default: 1200).
     #[serde(default = "default_stall_timeout_secs")]
     pub stall_timeout_secs: u64,
+    /// Wall-clock seconds a spike lane may run before drover tells it to wrap up (default: 7200, 2h).
+    /// `queue add --spike --spike-timebox <dur>` overrides it for one spike.
+    #[serde(default = "default_spike_timebox_secs")]
+    pub spike_timebox_secs: u64,
+    /// Seconds a spike lane gets after its wrap-up prompt before drover closes it and writes the note itself
+    /// (default: 600).
+    #[serde(default = "default_spike_grace_secs")]
+    pub spike_grace_secs: u64,
     /// Opt-in repeated-failure recovery mode (#3392).
     #[serde(default = "default_true")]
     pub auto_recovery: bool,
@@ -489,6 +497,8 @@ impl Default for RepoConfig {
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
             stall_timeout_secs: default_stall_timeout_secs(),
+            spike_timebox_secs: default_spike_timebox_secs(),
+            spike_grace_secs: default_spike_grace_secs(),
             auto_recovery: true,
             paused: false,
             update_before_review: true,
@@ -841,6 +851,14 @@ fn default_max_rounds() -> u32 {
 
 fn default_stall_timeout_secs() -> u64 {
     1200
+}
+
+fn default_spike_timebox_secs() -> u64 {
+    7200
+}
+
+fn default_spike_grace_secs() -> u64 {
+    600
 }
 
 fn default_true() -> bool {

@@ -101,6 +101,28 @@ pub fn ensure_issue_worktree(
     Ok(WorktreePaths { bare, worktree: wt })
 }
 
+/// The commit remote branch `branch` of `repo_name` points at (`git ls-remote`), or `None` when it does not exist.
+pub(crate) fn remote_head(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let refname = format!("refs/heads/{branch}");
+    let out = git_with_auth(cfg, &["ls-remote", "origin", &refname], Some(&bare))?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .find(|(_, r)| r.trim() == refname)
+        .map(|(sha, _)| sha.trim().to_string()))
+}
+
+/// Delete remote branch `branch` of `repo_name`; one that is already gone is left alone.
+pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
+    if remote_head(work_dir, repo_name, cfg, branch)?.is_none() {
+        return Ok(());
+    }
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    git_with_auth(cfg, &["push", "origin", "--delete", branch], Some(&bare))?;
+    Ok(())
+}
+
 /// Directory name of scheduled job `job`'s worktree: `job-<job>`, with anything but `[A-Za-z0-9_-]` turned into `_`.
 #[must_use]
 pub(crate) fn job_worktree_dir(job: &str) -> String {

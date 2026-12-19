@@ -232,6 +232,10 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
         "drover_queue_add" => {
             let repo = req_str(args, "repo")?;
             let issue = req_u64(args, "issue")?;
+            if args.get("spike").and_then(Value::as_bool).unwrap_or(false) {
+                let timebox = args.get("spike_timebox_secs").and_then(Value::as_u64);
+                return Ok(serde_json::to_value(svc.queue_add_spike(repo, issue, timebox, actor)?)?);
+            }
             Ok(serde_json::to_value(svc.queue_add(repo, issue, actor)?)?)
         }
         "drover_queue_remove" => {
@@ -378,13 +382,15 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "drover_queue_add",
-            "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover.",
+            "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover. With `spike`, run it as a time-boxed spike: one lane on `wip/spike-<slug>` with no gates, review or PR, ending in a findings note and a promote-or-drop ask.",
             &json!({
                 "type": "object",
                 "required": ["repo", "issue"],
                 "properties": {
                     "repo": {"type": "string"},
-                    "issue": {"type": "integer"}
+                    "issue": {"type": "integer"},
+                    "spike": {"type": "boolean", "description": "Run the issue as a spike (its body states the question)"},
+                    "spike_timebox_secs": {"type": "integer", "description": "Spike time box in seconds (default: the repo's spike_timebox_secs, 2h)"}
                 }
             }),
         ),

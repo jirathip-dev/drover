@@ -1,7 +1,8 @@
 use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::{
-    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, WorkflowState, APPROVE_STAGE_OPTION,
-    FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
+    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, SpikeDecision, SpikeState, WorkflowState,
+    APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION, ROUND_GRANT_ANSWERS,
+    ROUND_GRANT_PHRASES,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -431,6 +432,56 @@ impl Store {
             "queued",
             actor,
             &serde_json::json!({"position": pos, "title": title}),
+        )?;
+        self.queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("queue item missing after insert"))
+    }
+
+    /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
+    /// state is written with the row, so no drive tick can see it as a normal issue first. An issue already queued
+    /// as a spike is returned as it is; one queued normally is refused, as its lanes may already be running.
+    pub fn queue_add_spike(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        spike: SpikeState,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        if let Some(existing) = self.queue_get(repo, issue)? {
+            if existing.workflow.spike.is_some() {
+                return Ok(existing);
+            }
+            return Err(anyhow!(
+                "{repo}#{issue} is already queued as a normal issue ({}); `drover queue rm {repo} {issue}` first to run it as a spike",
+                existing.stage.as_str()
+            ));
+        }
+        let now = Self::now_ts();
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        let max_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        let pos = max_pos + 10;
+        let (branch, timebox) = (spike.branch.clone(), spike.timebox_secs);
+        let workflow = serde_json::to_string(&WorkflowState {
+            spike: Some(spike),
+            ..WorkflowState::default()
+        })?;
+        self.conn.execute(
+            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at, workflow)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
+            params![repo, issue_i64, pos, title, issue_url, now, workflow],
+        )?;
+        self.append_event(
+            repo,
+            Some(issue),
+            "queued",
+            actor,
+            &serde_json::json!({"position": pos, "title": title, "spike": {"branch": branch, "timebox_secs": timebox}}),
         )?;
         self.queue_get(repo, issue)?
             .ok_or_else(|| anyhow!("queue item missing after insert"))
@@ -925,6 +976,20 @@ impl Store {
         };
         if entry.stage != IssueStage::WaitingAsk {
             return Ok(());
+        }
+        if let Some(spike) = entry.workflow.spike.as_mut().filter(|sp| sp.findings.is_some()) {
+            // A finished spike's promote-or-drop ask: record the decision; drive files or deletes next tick.
+            // Any other answer re-asks, as a spike has no other way on.
+            if let Some(decision) = SpikeDecision::from_answer(resolved) {
+                spike.decision = Some(decision);
+                self.append_event(
+                    &ask.repo,
+                    Some(issue_n),
+                    "spike-decided",
+                    actor,
+                    &serde_json::json!({"ask": ask.id, "decision": decision}),
+                )?;
+            }
         }
         if is_park_answer(resolved) {
             entry.stage = IssueStage::Parked;

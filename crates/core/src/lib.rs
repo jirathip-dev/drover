@@ -28,6 +28,7 @@ pub mod waiting;
 pub mod webhook;
 pub use service::DroverService;
 pub mod shed;
+pub mod spike;
 pub mod worktree;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or
@@ -54,6 +55,7 @@ mod tests {
     mod parity;
     mod ratchet;
     mod review_findings;
+    mod spike;
     mod stage_approval;
     mod stage_rounds;
     mod update;

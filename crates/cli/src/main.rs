@@ -410,6 +410,13 @@ enum QueueCmd {
     Add {
         repo: String,
         issue: u64,
+        /// Run the issue as a spike: a time-boxed lane on `wip/spike-<slug>` with no gates, review or PR. It ends
+        /// with a findings note on the issue and one promote-or-drop ask; its code is never merged.
+        #[arg(long)]
+        spike: bool,
+        /// The spike's time box (`2h`, `90m`, or seconds); default: the repo's `spike_timebox_secs` (2h).
+        #[arg(long, requires = "spike", value_parser = drover_core::spike::parse_timebox)]
+        spike_timebox: Option<u64>,
     },
     Rm {
         repo: String,
@@ -841,8 +848,17 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            QueueCmd::Add { repo, issue } => {
-                let item = svc.queue_add(&repo, issue, "cli")?;
+            QueueCmd::Add {
+                repo,
+                issue,
+                spike,
+                spike_timebox,
+            } => {
+                let item = if spike {
+                    svc.queue_add_spike(&repo, issue, spike_timebox, "cli")?
+                } else {
+                    svc.queue_add(&repo, issue, "cli")?
+                };
                 print_json(&item)?;
             }
             QueueCmd::Rm { repo, issue } => {
