@@ -273,9 +273,41 @@ fn drover_release_ids<'e>(events: &'e [EventRecord], slug: &str, tag: &str) -> B
         .collect()
 }
 
-/// `gh api repos/<slug>/commits/<sha>` failed because GitHub doesn't have the commit (yet).
+/// `gh api repos/<slug>/commits/<sha>` failed because GitHub doesn't have the commit (yet). A 404 is ambiguous: a
+/// wrong repo name or a token without access also gives one, so it is checked by [`Pass::repo_reachable`] first.
 fn commit_not_found(err: &str) -> bool {
-    err.contains("HTTP 422") || err.contains("HTTP 404") || err.contains("No commit found")
+    err.contains("HTTP 422") || err.contains("No commit found")
+}
+
+/// The name GitHub gives an uploaded asset: it swaps characters outside `[A-Za-z0-9._+-]` (spaces, for one) for
+/// dots. Used only as a fallback when an asset has no label to match on.
+fn github_asset_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._+-".contains(c) {
+                c
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// `true` when `local` (a file name under the releases dir) is already among `assets`, however GitHub renamed it.
+fn asset_present(assets: &[GhAsset], local: &str) -> bool {
+    let renamed = github_asset_name(local);
+    assets
+        .iter()
+        .any(|a| a.label == local || a.name == local || a.name == renamed)
+}
+
+/// `gh release upload` argument for `path`: `path#<file name>`, so the asset's label keeps the local name even when
+/// GitHub renames the asset. gh splits at the first `#`, so a path holding one is passed bare.
+fn upload_arg(path: &str) -> String {
+    match Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()) {
+        Some(name) if !path.contains('#') => format!("{path}#{name}"),
+        _ => path.to_string(),
+    }
 }
 
 /// Tags that existed when `publish_releases` was first seen on `slug`; those are never published.
@@ -532,8 +564,15 @@ impl Pass<'_> {
             .gh(&strs(&["api", &format!("repos/{slug}/commits/{sha}"), "--jq", ".sha"]))
         {
             let msg = format!("{e:#}");
-            // Only GitHub saying it lacks the commit means "wait"; an auth, rate-limit or network failure is an error.
-            if !commit_not_found(&msg) {
+            // Only GitHub saying it lacks the commit means "wait"; an auth, rate-limit or network failure is an error,
+            // and so is a 404 for a repo GitHub won't show us (wrong name, lost token).
+            let pending = commit_not_found(&msg) || (msg.contains("HTTP 404") && self.repo_reachable(slug));
+            if !pending {
+                let e = if msg.contains("HTTP 404") {
+                    e.context(format!("repo {slug} not found on GitHub or the token can't read it"))
+                } else {
+                    e
+                };
                 return self.release_failed(slug, tag, sha, &e);
             }
             self.report(
@@ -549,6 +588,13 @@ impl Pass<'_> {
             Ok(url) => self.record_release(slug, tag, sha, Some(url), "created"),
             Err(e) => self.release_failed(slug, tag, sha, &e),
         }
+    }
+
+    /// GitHub shows `slug` to this token, so a 404 for one of its commits means the commit isn't there yet.
+    fn repo_reachable(&self, slug: &str) -> bool {
+        self.gh
+            .gh(&strs(&["api", &format!("repos/{slug}"), "--jq", ".full_name"]))
+            .is_ok()
     }
 
     fn view_release(&self, slug: &str, tag: &str) -> Result<GhReleaseView> {
@@ -581,13 +627,12 @@ impl Pass<'_> {
     /// draft. `true` when something was completed, `false` when there was nothing to do.
     fn complete_release(&self, m: &MirrorConfig, slug: &str, tag: &str, view: &GhReleaseView) -> Result<bool> {
         let assets = release_assets(m.releases_dir.as_deref(), tag);
-        let have: BTreeSet<&str> = view.assets.iter().map(|a| a.name.as_str()).collect();
         let missing: Vec<String> = assets
             .into_iter()
             .filter(|p| {
                 Path::new(p)
                     .file_name()
-                    .is_some_and(|n| !have.contains(n.to_string_lossy().as_ref()))
+                    .is_some_and(|n| !asset_present(&view.assets, n.to_string_lossy().as_ref()))
             })
             .collect();
         if missing.is_empty() && !view.is_draft {
@@ -595,7 +640,7 @@ impl Pass<'_> {
         }
         if !missing.is_empty() {
             let mut args = strs(&["release", "upload", tag]);
-            args.extend(missing);
+            args.extend(missing.iter().map(|p| upload_arg(p)));
             args.extend(strs(&["-R", slug]));
             self.gh.gh_upload(&args)?;
         }
@@ -693,6 +738,9 @@ struct GhCreatedRelease {
 #[derive(Deserialize)]
 struct GhAsset {
     name: String,
+    /// Set by drover's uploads to the local file name, which GitHub may have changed in `name`.
+    #[serde(default)]
+    label: String,
 }
 
 fn git_out(git_dir: &str, args: &[&str], timeout: Duration) -> Option<String> {
@@ -902,5 +950,23 @@ mod tests {
         ]);
         assert_eq!(got.get("ci").map(|r| r.database_id), Some(2));
         assert_eq!(got.get("nightly").map(|r| r.database_id), Some(5));
+    }
+
+    #[test]
+    fn asset_present_sees_assets_github_renamed() {
+        let asset = |name: &str, label: &str| GhAsset {
+            name: name.into(),
+            label: label.into(),
+        };
+        // Labelled by drover's upload, or (no label) matched by GitHub's renaming of spaces to dots.
+        assert!(asset_present(
+            &[asset("my.app.tar.gz", "my app.tar.gz")],
+            "my app.tar.gz"
+        ));
+        assert!(asset_present(&[asset("my.app.tar.gz", "")], "my app.tar.gz"));
+        assert!(asset_present(&[asset("app.tar.gz", "")], "app.tar.gz"));
+        assert!(!asset_present(&[asset("other.tar.gz", "")], "my app.tar.gz"));
+        assert_eq!(upload_arg("/r/v1/my app.tar.gz"), "/r/v1/my app.tar.gz#my app.tar.gz");
+        assert_eq!(upload_arg("/r/v1/a#b.zip"), "/r/v1/a#b.zip");
     }
 }

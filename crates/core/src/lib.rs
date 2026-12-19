@@ -1006,6 +1006,14 @@ mod tests {
         commit_missing: std::sync::atomic::AtomicBool,
         /// `gh api repos/../commits/<sha>` fails for a reason other than a missing commit.
         commit_probe_fails: std::sync::atomic::AtomicBool,
+        /// `gh api repos/../commits/<sha>` answers HTTP 404.
+        commit_404: std::sync::atomic::AtomicBool,
+        /// `gh api repos/o/r` answers HTTP 404 (wrong repo name or a token without access).
+        repo_missing: std::sync::atomic::AtomicBool,
+        /// `gh release edit --draft=false` fails.
+        edit_fails: std::sync::atomic::AtomicBool,
+        /// Assets uploaded per tag, as GitHub stores them: (name with spaces turned to dots, label).
+        assets: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>>,
         /// Creating a release fails before making anything.
         create_fails: std::sync::atomic::AtomicBool,
         /// While a create fails, a maintainer drafts their own release for the same tag.
@@ -1029,6 +1037,10 @@ mod tests {
                 ci_run_id: std::sync::atomic::AtomicU64::new(50),
                 commit_missing: std::sync::atomic::AtomicBool::new(false),
                 commit_probe_fails: std::sync::atomic::AtomicBool::new(false),
+                commit_404: std::sync::atomic::AtomicBool::new(false),
+                repo_missing: std::sync::atomic::AtomicBool::new(false),
+                edit_fails: std::sync::atomic::AtomicBool::new(false),
+                assets: std::sync::Mutex::new(BTreeMap::new()),
                 create_fails: std::sync::atomic::AtomicBool::new(false),
                 maintainer_drafts_during_failed_create: std::sync::atomic::AtomicBool::new(false),
                 upload_fails: std::sync::atomic::AtomicBool::new(false),
@@ -1081,9 +1093,35 @@ mod tests {
         fn release_view(&self, tag: &str) -> Result<String> {
             let r = self.releases.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
             let id = r.get(tag).ok_or_else(|| anyhow::anyhow!("release not found"))?;
-            Ok(format!(
-                r#"{{"id":"{id}","assets":[{{"name":"notes.txt"}}],"isDraft":true,"url":"https://github.com/o/r/releases/tag/{tag}"}}"#
-            ))
+            let stored = self.assets.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let mut assets = vec![serde_json::json!({ "name": "notes.txt" })];
+            for (name, label) in stored.get(tag).into_iter().flatten() {
+                assets.push(serde_json::json!({ "name": name, "label": label }));
+            }
+            Ok(serde_json::json!({
+                "id": id,
+                "assets": assets,
+                "isDraft": true,
+                "url": format!("https://github.com/o/r/releases/tag/{tag}"),
+            })
+            .to_string())
+        }
+
+        /// `gh release upload <tag> <path[#label]>... -R o/r`: GitHub stores each file with spaces turned to dots.
+        fn release_upload(&self, args: &[String]) -> Result<String> {
+            let tag = args.get(2).cloned().unwrap_or_default();
+            let mut stored = self.assets.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            for arg in args.iter().skip(3).take_while(|a| *a != "-R") {
+                let (path, label) = arg.split_once('#').unwrap_or((arg.as_str(), ""));
+                let file = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().replace(' ', "."));
+                stored
+                    .entry(tag.clone())
+                    .or_default()
+                    .push((file.unwrap_or_default(), label.to_string()));
+            }
+            Ok(String::new())
         }
 
         /// `gh api -X POST repos/o/r/releases -f tag_name=<tag> ...`: makes an empty draft and returns its id.
@@ -1137,12 +1175,27 @@ mod tests {
             if joined.starts_with("release upload") && self.upload_fails.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(anyhow::anyhow!("uploading app.tar.gz: connection reset"));
             }
-            if joined.starts_with("release upload") || joined.starts_with("release edit") {
+            if joined.starts_with("release upload") {
+                return self.release_upload(args);
+            }
+            if joined.starts_with("release edit") && self.edit_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("HTTP 502"));
+            }
+            if joined.starts_with("release edit") {
                 return Ok(String::new());
+            }
+            if joined == "api repos/o/r --jq .full_name" {
+                if self.repo_missing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 404: Not Found"));
+                }
+                return Ok("o/r\n".into());
             }
             if joined.starts_with("api repos/o/r/commits/") {
                 if self.commit_probe_fails.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(anyhow::anyhow!("HTTP 401: Bad credentials"));
+                }
+                if self.commit_404.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 404: Not Found"));
                 }
                 if self.commit_missing.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(anyhow::anyhow!("HTTP 422: No commit found"));
@@ -1246,6 +1299,20 @@ mod tests {
             mirror: vec![demo_mirror()],
             ..RepoConfig::default()
         })
+    }
+
+    /// The demo repo mirrored from `bare`, publishing releases with assets from `releases`, watching no CI runs.
+    fn release_dir_service(bare: &Path, releases: &Path) -> Result<DroverService> {
+        let (svc, _, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![crate::config::MirrorConfig {
+                watch: Some(Vec::new()),
+                releases_dir: Some(releases.to_path_buf()),
+                ..demo_mirror()
+            }],
+            ..RepoConfig::default()
+        })?;
+        Ok(svc)
     }
 
     fn gh_calls(gh: &FakeGh) -> Result<Vec<String>> {
@@ -1482,15 +1549,7 @@ mod tests {
             std::fs::write(releases.join(tag).join("notes.txt"), "n")?;
             std::fs::write(releases.join(tag).join("app.tar.gz"), "bin")?;
         }
-        let (svc, _, _) = demo_service(RepoConfig {
-            clone_url: Some(bare.to_string_lossy().into_owned()),
-            mirror: vec![crate::config::MirrorConfig {
-                watch: Some(Vec::new()),
-                releases_dir: Some(releases.clone()),
-                ..demo_mirror()
-            }],
-            ..RepoConfig::default()
-        })?;
+        let svc = release_dir_service(&bare, &releases)?;
         let gh = FakeGh::new();
         watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
         push_new_tag(&tmp, &bare, "v4.0", "Four")?;
@@ -1662,6 +1721,66 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 0);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_waits_on_a_404_only_while_the_repo_is_reachable() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v11", "Eleven")?;
+        gh.commit_404.store(true, SeqCst);
+
+        // The repo is there, so a 404 for the commit means the mirror push hasn't landed yet.
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v11" && r.status == "pending"), "{r:?}");
+
+        // A wrong repo name or a lost token also 404s: that is an error, not a release waiting forever.
+        gh.repo_missing.store(true, SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter()
+                .any(|r| r.target == "v11" && r.status == "error" && r.detail.contains("not found on GitHub")),
+            "{r:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_finishes_a_release_whose_asset_github_renamed() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let releases = tmp.join("releases");
+        std::fs::create_dir_all(releases.join("v12"))?;
+        std::fs::write(releases.join("v12").join("my app.tar.gz"), "bin")?;
+        let svc = release_dir_service(&bare, &releases)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v12", "Twelve")?;
+
+        // The upload lands (stored as `my.app.tar.gz`) but publishing fails, leaving drover's draft.
+        gh.edit_fails.store(true, SeqCst);
+        let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            first.iter().any(|r| r.target == "v12" && r.status == "error"),
+            "{first:?}"
+        );
+
+        // The next pass sees the renamed asset as present: it only publishes, never re-uploads.
+        gh.edit_fails.store(false, SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v12" && r.status == "published"), "{r:?}");
+        let calls = gh_calls(&gh)?;
+        let uploads = calls.iter().filter(|c| c.starts_with("release upload")).count();
+        assert_eq!(uploads, 1, "{calls:?}");
         drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
