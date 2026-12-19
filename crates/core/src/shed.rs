@@ -51,13 +51,16 @@ impl ShedRunner {
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| if t.live() { "running".into() } else { "exited".into() });
-        let turn_done = t.session.as_ref().and_then(|s| s.turn_ended).is_some()
-            && t.reported.as_ref().is_none_or(|r| {
-                !matches!(
+        let is_active_reported = t.reported.as_ref().is_some_and(|r| {
+            let bg_child_fallback =
+                r.state == "running" && r.note.as_deref().is_some_and(|n| n.starts_with("running: "));
+            !bg_child_fallback
+                && matches!(
                     r.state.as_str(),
                     "working" | "running" | "blocked" | "waiting-approval" | "rate-limited"
                 )
-            });
+        });
+        let turn_done = t.session.as_ref().and_then(|s| s.turn_ended).is_some() && !is_active_reported;
         let state = if !t.live() || matches!(flow_state.as_str(), "done" | "asleep" | "exited" | "gone") {
             flow_state
         } else if turn_done {
