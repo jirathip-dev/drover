@@ -280,6 +280,31 @@ fn harvest_pre_impl(
     Ok(())
 }
 
+/// After `entry`'s PR merged: close or unblock a rethink issue's children (see [`crate::rethink::on_merged`]).
+/// A failure is reported, never fatal to the drive tick: the merge already happened.
+fn close_rethink_children(
+    repo_name: &str,
+    store: &Store,
+    host: &dyn RepoHost,
+    entry: &QueueEntry,
+    pr_number: u64,
+    actor: &str,
+    report: &mut DriveReport,
+    touched: &mut HashSet<u64>,
+) {
+    let notes = entry.workflow.notes.get("architect").map(String::as_str);
+    match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, notes, actor) {
+        Ok(done) => {
+            report.actions.extend(done.actions);
+            touched.extend(done.touched);
+        }
+        Err(e) => report.actions.push(format!(
+            "{repo_name}#{}: rethink follow-through failed: {e}",
+            entry.issue
+        )),
+    }
+}
+
 pub fn drive_repo(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -424,8 +449,15 @@ pub fn drive_repo_with_context(
         .count();
 
     let snapshot_entries = entries.clone();
+    // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
+    let mut touched: HashSet<u64> = HashSet::new();
 
     for entry in &mut entries {
+        if touched.contains(&entry.issue) {
+            if let Some(fresh) = store.queue_get(repo_name, entry.issue)? {
+                *entry = fresh;
+            }
+        }
         if entry.stage.is_terminal() {
             continue;
         }
@@ -499,6 +531,7 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::MarkMerged => {
+                let pr_number = entry.pr_number;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -514,6 +547,18 @@ pub fn drive_repo_with_context(
                 report
                     .actions
                     .push(format!("{repo_name}#{}: marked merged", entry.issue));
+                if let Some(pr_number) = pr_number {
+                    close_rethink_children(
+                        repo_name,
+                        store,
+                        host,
+                        entry,
+                        pr_number,
+                        actor,
+                        &mut report,
+                        &mut touched,
+                    );
+                }
             }
             FlowAction::SpawnPreImpl { stage } => {
                 let role = stage.as_str();
@@ -814,6 +859,16 @@ pub fn drive_repo_with_context(
                     "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
                     entry.issue, cfg.integration
                 ));
+                close_rethink_children(
+                    repo_name,
+                    store,
+                    host,
+                    entry,
+                    pr_number,
+                    actor,
+                    &mut report,
+                    &mut touched,
+                );
             }
             FlowAction::EscalateAsk { question, options } => {
                 let ask = store.create_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;

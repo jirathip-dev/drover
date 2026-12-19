@@ -69,6 +69,7 @@ impl RepoHost for FakeHost {
                 state: "open".into(),
                 labels: labels.to_vec(),
                 url: format!("https://fake.local/repo/issues/{n}"),
+                created_at: crate::db::Store::now_ts(),
             };
             s.issues.insert(n, issue.clone());
             issue
@@ -78,6 +79,14 @@ impl RepoHost for FakeHost {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         self.with_state(|s| {
             s.comments.push((number, body.to_string()));
+        })
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        self.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&number) {
+                i.body = body.to_string();
+            }
         })
     }
 

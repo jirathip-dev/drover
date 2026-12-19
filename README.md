@@ -26,3 +26,20 @@ drover serve --bind 127.0.0.1:7780 --drive-secs 30 --ui-dir ~/Projects/drover-ui
 ```
 
 Managed on macOS via LaunchAgent `dev.drover.serve` (`~/Library/LaunchAgents/dev.drover.serve.plist`), storing config in `~/.config/drover/drover.toml` and state in `~/.local/state/drover/drover.db`.
+
+## Jobs
+
+`drover jobs ls [--repo <r>]` lists every job of a repo; `drover jobs run [--repo <r>] [--force]` runs the due ones (`drover serve` does this on its own). Two jobs are built in:
+
+- **`nightly`**: runs the full check on the integration branch daily when `local_nightly = true`, and files a `bug` issue when it fails.
+- **`rethink`**: on for every repo, daily. When 3 or more bugs or follow-ups land in one subsystem within 14 days, it files one `rethink: <repo> <subsystem>` issue for the architect stage, listing them, and blocks the idle ones on it. When that issue's PR merges, drover closes the blocked issues and ticks the follow-ups fixed. See [docs/jobs.md](docs/jobs.md).
+
+Override a built-in job key by key under the repo, for example:
+
+```toml
+[repo.my-repo.job.rethink]
+enabled = false        # switch it off
+# interval_secs = 3600 # or run it hourly
+```
+
+Other `[repo.<r>.job.<name>]` tables add jobs that run a `cmd`, or spawn an agent lane with `prompt`.

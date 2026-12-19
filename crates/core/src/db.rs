@@ -6,6 +6,69 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Every table and index of the state store (idempotent).
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+
+    CREATE TABLE IF NOT EXISTS queue_items (
+        repo TEXT NOT NULL,
+        issue INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'queued',
+        round INTEGER NOT NULL DEFAULT 0,
+        blocked_by TEXT NOT NULL DEFAULT '[]',
+        lane TEXT,
+        pr_number INTEGER,
+        pr_url TEXT,
+        issue_url TEXT,
+        title TEXT,
+        head_sha TEXT,
+        failed_heads TEXT NOT NULL DEFAULT '[]',
+        last_verdict TEXT,
+        waiting TEXT,
+        updated_at INTEGER NOT NULL,
+        workflow TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (repo, issue)
+    );
+    CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
+
+    CREATE TABLE IF NOT EXISTS asks (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        answer TEXT,
+        answered_by TEXT,
+        created_at INTEGER NOT NULL,
+        answered_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS agent_keys (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS followup_seen (
+        repo TEXT NOT NULL,
+        line TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        PRIMARY KEY (repo, line)
+    );";
+
 pub struct Store {
     conn: Connection,
 }
@@ -27,62 +90,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                data TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
-
-            CREATE TABLE IF NOT EXISTS queue_items (
-                repo TEXT NOT NULL,
-                issue INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                stage TEXT NOT NULL DEFAULT 'queued',
-                round INTEGER NOT NULL DEFAULT 0,
-                blocked_by TEXT NOT NULL DEFAULT '[]',
-                lane TEXT,
-                pr_number INTEGER,
-                pr_url TEXT,
-                issue_url TEXT,
-                title TEXT,
-                head_sha TEXT,
-                failed_heads TEXT NOT NULL DEFAULT '[]',
-                last_verdict TEXT,
-                waiting TEXT,
-                updated_at INTEGER NOT NULL,
-                workflow TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY (repo, issue)
-            );
-            CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
-
-            CREATE TABLE IF NOT EXISTS asks (
-                id TEXT PRIMARY KEY,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                question TEXT NOT NULL,
-                options TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                answer TEXT,
-                answered_by TEXT,
-                created_at INTEGER NOT NULL,
-                answered_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
-
-            CREATE TABLE IF NOT EXISTS agent_keys (
-                name TEXT PRIMARY KEY,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at INTEGER NOT NULL,
-                revoked_at INTEGER
-            );",
-        )?;
+        conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         Ok(Self { conn })
     }
@@ -92,6 +100,23 @@ impl Store {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+    }
+
+    /// When each follow-up digest line of `repo` was first seen, recording `now` for lines not seen before.
+    pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO followup_seen (repo, line, first_seen) VALUES (?1, ?2, ?3)",
+                params![repo, line, now],
+            )?;
+            out.push(self.conn.query_row(
+                "SELECT first_seen FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, line],
+                |r| r.get(0),
+            )?);
+        }
+        Ok(out)
     }
 
     pub fn append_event(

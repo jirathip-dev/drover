@@ -159,6 +159,12 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum JobsCmd {
+    /// List every job of one or all repos (built-in `nightly` and `rethink`, then configured jobs)
+    Ls {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Run due jobs now
     Run {
         #[arg(long)]
         repo: Option<String>,
@@ -537,6 +543,10 @@ async fn main() -> Result<()> {
             print_json(&res)?;
         }
         Cmd::Jobs { sub } => match sub {
+            JobsCmd::Ls { repo } => {
+                let res = drover_core::ops::list_jobs(&svc.config_snapshot()?, repo.as_deref())?;
+                print_json(&res)?;
+            }
             JobsCmd::Run { repo, force } => {
                 let res = svc.run_due_jobs(force, repo.as_deref(), "cli")?;
                 print_json(&res)?;

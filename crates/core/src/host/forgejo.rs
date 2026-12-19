@@ -81,6 +81,7 @@ impl ForgejoHost {
             state: r.state,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             url,
+            created_at: super::parse_rfc3339(&r.created_at).unwrap_or(0),
         }
     }
 
@@ -136,6 +137,12 @@ impl RepoHost for ForgejoHost {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         let payload = json!({ "body": body });
         let _: Value = self.request_json("POST", &format!("/issues/{number}/comments"), Some(&payload))?;
+        Ok(())
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let payload = json!({ "body": body });
+        let _: Value = self.request_json("PATCH", &format!("/issues/{number}"), Some(&payload))?;
         Ok(())
     }
 
@@ -224,6 +231,8 @@ struct FjIssue {
     labels: Vec<FjLabel>,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Deserialize)]

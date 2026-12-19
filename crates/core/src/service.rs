@@ -525,6 +525,24 @@ impl DroverService {
         self.with_store(|s| crate::ops::housekeep(&cfg_all, s, actor))
     }
 
+    /// Run the built-in `rethink` job for `repo` now (filing due rethink issues and blocking their children).
+    pub(crate) fn run_rethink(&self, repo: &str, actor: &str) -> Result<crate::rethink::RethinkReport> {
+        let cfg_all = self.read_cfg()?;
+        let rcfg = cfg_all.repo(repo)?;
+        let host = self.host(repo)?;
+        self.with_store(|s| {
+            crate::rethink::run(
+                repo,
+                rcfg,
+                s,
+                host.as_ref(),
+                self.lanes.as_ref(),
+                actor,
+                Store::now_ts(),
+            )
+        })
+    }
+
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
         crate::ops::run_due_jobs(self, force, repo, actor)
     }

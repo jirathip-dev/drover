@@ -45,6 +45,7 @@ impl GithubHost {
             state: i.state.to_ascii_lowercase(),
             labels: i.labels.into_iter().map(|l| l.name).collect(),
             url,
+            created_at: super::parse_rfc3339(&i.created_at).unwrap_or(0),
         }
     }
 
@@ -88,7 +89,7 @@ impl RepoHost for GithubHost {
             "--limit",
             "100",
             "--json",
-            "number,title,body,state,labels,url",
+            "number,title,body,state,labels,url,createdAt",
         ])?;
         let items: Vec<GhIssue> = serde_json::from_str(&raw)?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
@@ -103,7 +104,7 @@ impl RepoHost for GithubHost {
             "-R",
             &self.slug,
             "--json",
-            "number,title,body,state,labels,url",
+            "number,title,body,state,labels,url,createdAt",
         ])?;
         let item: GhIssue = serde_json::from_str(&raw)?;
         Ok(self.map_issue(item))
@@ -137,6 +138,12 @@ impl RepoHost for GithubHost {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         let n = number.to_string();
         let _ = Self::gh(&["issue", "comment", &n, "-R", &self.slug, "--body", body])?;
+        Ok(())
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let n = number.to_string();
+        let _ = Self::gh(&["issue", "edit", &n, "-R", &self.slug, "--body", body])?;
         Ok(())
     }
 
@@ -279,6 +286,8 @@ struct GhIssue {
     labels: Vec<GhLabel>,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Deserialize)]

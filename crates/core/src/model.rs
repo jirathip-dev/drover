@@ -88,6 +88,9 @@ pub struct HostIssue {
     pub state: String,
     pub labels: Vec<String>,
     pub url: String,
+    /// When the issue was opened (unix seconds; 0 when the host did not say).
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

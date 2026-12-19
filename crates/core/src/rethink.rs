@@ -1,0 +1,730 @@
+//! Built-in `rethink` job: a run of bugs in one subsystem becomes one architect issue.
+//!
+//! Over the last [`WINDOW_SECS`] of a repo, every bug issue (labelled `bug` or `repro`) and every new line
+//! on the repo's `follow-ups: <repo>` digest issue is one item. Each item belongs to the subsystems of the repo
+//! paths it names ([`subsystem_of`]). A subsystem with [`THRESHOLD`] or more items gets one
+//! `rethink: <repo> <subsystem>` issue, queued for the architect stage; the open issues it lists are blocked on it.
+//! When the rethink issue's PR merges, [`on_merged`] closes those children and ticks the digest lines.
+
+use crate::config::{RepoConfig, ScheduledJobConfig};
+use crate::db::Store;
+use crate::drive::match_pr_for_issue;
+use crate::host::RepoHost;
+use crate::model::{HostIssue, IssueStage, QueueEntry};
+use crate::shed::LaneRunner;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Job name (and `[repo.<r>.job.rethink]` override key).
+pub(crate) const JOB_NAME: &str = "rethink";
+/// How far back items count: 14 days.
+pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
+/// Items in one subsystem that make it due.
+pub(crate) const THRESHOLD: usize = 3;
+/// Issue labels that mark a bug issue.
+pub(crate) const BUG_LABELS: [&str; 2] = ["bug", "repro"];
+/// Title prefix of rethink issues.
+pub(crate) const TITLE_PREFIX: &str = "rethink: ";
+/// Title prefix of a repo's follow-up digest issue.
+pub(crate) const DIGEST_PREFIX: &str = "follow-ups: ";
+/// Heading of the architect/PR section naming children the design does not fix.
+const NOT_FIXED_HEADING: &str = "## not fixed";
+
+/// The built-in `rethink` job config of a repo: daily and on, overridden key by key by `[repo.<r>.job.rethink]`.
+#[must_use]
+pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
+    let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
+        kind: JOB_NAME.into(),
+        interval_secs: 86_400,
+        cmd: None,
+        prompt: None,
+        enabled: true,
+    });
+    job.kind = JOB_NAME.into();
+    job
+}
+
+#[must_use]
+pub(crate) fn rethink_title(repo: &str, subsystem: &str) -> String {
+    format!("{TITLE_PREFIX}{repo} {subsystem}")
+}
+
+#[must_use]
+pub(crate) fn digest_title(repo: &str) -> String {
+    format!("{DIGEST_PREFIX}{repo}")
+}
+
+/// Repo-relative file paths a text names (`crates/core/src/drive.rs`, `roles/jobs/x.toml:12`), without `:line`.
+#[must_use]
+pub(crate) fn repo_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split(|c: char| c.is_whitespace() || "()[]{}<>`\"',;|".contains(c)) {
+        if raw.contains("://") {
+            continue;
+        }
+        let token = raw.trim_end_matches(['.', ':']);
+        let token = token.strip_prefix("./").unwrap_or(token);
+        let path = strip_line_suffix(token);
+        if is_repo_path(path) && !out.iter().any(|p| p == path) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+/// Drop a trailing `:12`, `:12:4` or `#L12` from a path token.
+fn strip_line_suffix(token: &str) -> &str {
+    let token = token.split_once("#L").map_or(token, |(p, _)| p);
+    let mut path = token;
+    while let Some((head, tail)) = path.rsplit_once(':') {
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        path = head;
+    }
+    path
+}
+
+fn is_repo_path(path: &str) -> bool {
+    if path.starts_with('/') || !path.contains('/') {
+        return false;
+    }
+    if !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b)) {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return false;
+    }
+    segments
+        .last()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(stem, ext)| {
+            !stem.is_empty() && !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+fn strip_ext(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+fn is_test_path(rest: &[&str]) -> bool {
+    rest.contains(&"tests") || {
+        let stem = rest.last().map_or("", |n| strip_ext(n));
+        stem == "tests" || stem.ends_with("_test") || stem.ends_with("_tests")
+    }
+}
+
+/// The subsystem a repo path belongs to.
+///
+/// `crates/<c>/src/<m>…` → `<c>::<m>` (extension dropped); test files (`crates/<c>/tests/…`, `…/tests.rs`,
+/// `…_test.rs`) → `<c>::tests`; anything else → its first two path segments (`roles/jobs/x.toml` → `roles/jobs`).
+#[must_use]
+pub(crate) fn subsystem_of(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').collect();
+    if let ["crates", krate, rest @ ..] = segments.as_slice() {
+        if rest.len() > 1 && is_test_path(rest) {
+            return format!("{krate}::tests");
+        }
+        if let ["src", module, ..] = rest {
+            return format!("{krate}::{}", strip_ext(module));
+        }
+    }
+    match segments.as_slice() {
+        [first, second, _, ..] => format!("{first}/{second}"),
+        [first, second] => format!("{first}/{}", strip_ext(second)),
+        _ => path.to_string(),
+    }
+}
+
+fn subsystems_of(text: &str) -> BTreeSet<String> {
+    repo_paths(text).iter().map(|p| subsystem_of(p)).collect()
+}
+
+/// One bug issue or digest line the job counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Item {
+    /// Issue number, or `None` for a digest line.
+    pub(crate) issue: Option<u64>,
+    /// `#N title` for an issue; the digest line verbatim for a follow-up.
+    pub(crate) text: String,
+    /// Whether the issue is open (always false for digest lines).
+    pub(crate) open: bool,
+    pub(crate) subsystems: BTreeSet<String>,
+}
+
+impl Item {
+    fn key(&self) -> String {
+        self.issue.map_or_else(|| self.text.clone(), |n| format!("#{n}"))
+    }
+
+    fn render(&self, digest_url: &str) -> String {
+        if self.issue.is_some() {
+            format!("- {}", self.text)
+        } else {
+            format!("- {}{}", self.text, digest_link(digest_url))
+        }
+    }
+}
+
+fn digest_link(digest_url: &str) -> String {
+    format!(" ([follow-ups]({digest_url}))")
+}
+
+/// A subsystem with enough items for a rethink issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Due {
+    pub(crate) subsystem: String,
+    pub(crate) items: Vec<Item>,
+}
+
+/// An unticked digest line (`- [ ] …` or `- …`), without its list marker and checkbox.
+fn digest_line(line: &str) -> Option<&str> {
+    let rest = line
+        .trim()
+        .strip_prefix("- ")
+        .or_else(|| line.trim().strip_prefix("* "))?;
+    if rest.starts_with("[x]") || rest.starts_with("[X]") {
+        return None;
+    }
+    let rest = rest.strip_prefix("[ ]").unwrap_or(rest).trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Unticked lines of a follow-up digest body.
+#[must_use]
+pub(crate) fn digest_lines(body: &str) -> Vec<String> {
+    body.lines().filter_map(digest_line).map(ToString::to_string).collect()
+}
+
+fn is_bug(issue: &HostIssue) -> bool {
+    issue
+        .labels
+        .iter()
+        .any(|l| BUG_LABELS.iter().any(|b| l.eq_ignore_ascii_case(b)))
+}
+
+fn is_open(issue: &HostIssue) -> bool {
+    issue.state.eq_ignore_ascii_case("open")
+}
+
+/// Issue numbers listed (`- #N …`) in a rethink body.
+fn listed_issues(body: &str) -> Vec<u64> {
+    body.lines()
+        .filter_map(|l| l.trim().strip_prefix("- #"))
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// Every due subsystem of `repo`, most items first.
+///
+/// `issues` is every issue of the repo (open and closed); `followups` is each unticked digest line with when it
+/// was first seen. Items already listed in an open rethink issue never count, and an item claimed by one due
+/// subsystem is not counted again toward another in the same run.
+#[must_use]
+pub(crate) fn find_due(repo: &str, issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> Vec<Due> {
+    let cutoff = now.saturating_sub(WINDOW_SECS);
+    let open_rethinks: Vec<&HostIssue> = issues
+        .iter()
+        .filter(|i| is_open(i) && i.title.starts_with(TITLE_PREFIX))
+        .collect();
+    let open_titles: HashSet<&str> = open_rethinks.iter().map(|i| i.title.as_str()).collect();
+    let listed_nums: HashSet<u64> = open_rethinks.iter().flat_map(|i| listed_issues(&i.body)).collect();
+    let listed_in_open = |text: &str| open_rethinks.iter().any(|i| i.body.contains(text));
+
+    let mut items: Vec<Item> = issues
+        .iter()
+        .filter(|i| {
+            is_bug(i)
+                && i.created_at >= cutoff
+                && i.created_at > 0
+                && !i.title.starts_with(TITLE_PREFIX)
+                && !i.title.starts_with(DIGEST_PREFIX)
+                && !listed_nums.contains(&i.number)
+        })
+        .map(|i| Item {
+            issue: Some(i.number),
+            text: format!("#{} {}", i.number, i.title),
+            open: is_open(i),
+            subsystems: subsystems_of(&format!("{}\n{}", i.title, i.body)),
+        })
+        .collect();
+    items.extend(
+        followups
+            .iter()
+            .filter(|(line, seen)| *seen >= cutoff && !listed_in_open(line))
+            .map(|(line, _)| Item {
+                issue: None,
+                text: line.clone(),
+                open: false,
+                subsystems: subsystems_of(line),
+            }),
+    );
+
+    let mut by_sub: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+    for item in &items {
+        for sub in &item.subsystems {
+            by_sub.entry(sub.clone()).or_default().push(item.clone());
+        }
+    }
+    let mut ranked: Vec<(String, Vec<Item>)> = by_sub
+        .into_iter()
+        .filter(|(sub, list)| list.len() >= THRESHOLD && !open_titles.contains(rethink_title(repo, sub).as_str()))
+        .collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut due = Vec::new();
+    for (subsystem, list) in ranked {
+        let free: Vec<Item> = list.into_iter().filter(|i| !claimed.contains(&i.key())).collect();
+        if free.len() < THRESHOLD {
+            continue;
+        }
+        claimed.extend(free.iter().map(Item::key));
+        due.push(Due { subsystem, items: free });
+    }
+    due
+}
+
+/// The rethink issue body for a due subsystem.
+#[must_use]
+pub(crate) fn issue_body(due: &Due, digest_url: &str) -> String {
+    let list: Vec<String> = due.items.iter().map(|i| i.render(digest_url)).collect();
+    format!(
+        "Drover's `rethink` job found {n} bugs and follow-ups in `{sub}` within the last 14 days. Each was filed or queued on its own; together they point at one broken invariant.\n\n## Items\n{list}\n\n## Ask\nFind the one invariant these items all break, the design that makes this whole class of bug impossible, and which of the items it fixes. Name any listed issue the design does not fix under a `## Not fixed` heading as `#N`: drover unblocks those instead of closing them.\n\nWhen this issue's PR merges, drover closes each still-open issue above that it blocked (linking the PR) and ticks the follow-up lines fixed.",
+        n = due.items.len(),
+        sub = due.subsystem,
+        list = list.join("\n"),
+    )
+}
+
+/// The label that queues an issue for the architect stage.
+fn architect_label(cfg: &RepoConfig) -> String {
+    cfg.role_labels
+        .get("architect")
+        .and_then(|labels| labels.iter().find(|l| l.as_str() != "*"))
+        .cloned()
+        .unwrap_or_else(|| "architect".into())
+}
+
+/// What one `rethink` run did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RethinkReport {
+    /// `(issue number, subsystem)` of each rethink issue filed.
+    pub(crate) filed: Vec<(u64, String)>,
+    /// `(child, rethink issue)` blocks added.
+    pub(crate) blocked: Vec<(u64, u64)>,
+    /// Open children left alone because they have a live lane or an open PR.
+    pub(crate) left_alone: Vec<u64>,
+}
+
+impl RethinkReport {
+    #[must_use]
+    pub(crate) fn summary(&self) -> String {
+        if self.filed.is_empty() {
+            return "no subsystem due".into();
+        }
+        let filed: Vec<String> = self.filed.iter().map(|(n, s)| format!("#{n} {s}")).collect();
+        format!(
+            "filed {}; blocked {} child issue(s); left {} alone",
+            filed.join(", "),
+            self.blocked.len(),
+            self.left_alone.len()
+        )
+    }
+}
+
+/// Run the `rethink` job for one repo at `now`.
+pub(crate) fn run(
+    repo: &str,
+    cfg: &RepoConfig,
+    store: &Store,
+    host: &dyn RepoHost,
+    lanes: &dyn LaneRunner,
+    actor: &str,
+    now: i64,
+) -> Result<RethinkReport> {
+    let issues = host.list_issues(false)?;
+    let digest = issues.iter().find(|i| is_open(i) && i.title == digest_title(repo));
+    let followups = match digest {
+        Some(d) => {
+            let digest_body_lines = digest_lines(&d.body);
+            let seen = store.followup_first_seen(repo, &digest_body_lines, now)?;
+            digest_body_lines.into_iter().zip(seen).collect()
+        }
+        None => Vec::new(),
+    };
+    let digest_url = digest.map_or("", |d| d.url.as_str());
+    let mut report = RethinkReport::default();
+    let dues = find_due(repo, &issues, &followups, now);
+    if dues.is_empty() {
+        return Ok(report);
+    }
+    let prs = host.list_prs(true)?;
+    let live_lanes = lanes.list_lanes(Some(repo)).unwrap_or_default();
+    let busy =
+        |n: u64| live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live()) || match_pr_for_issue(n, &prs).is_some();
+    for due in dues {
+        let title = rethink_title(repo, &due.subsystem);
+        let filed = host.create_issue(&title, &issue_body(&due, digest_url), &[architect_label(cfg)])?;
+        store.queue_add(repo, filed.number, Some(&filed.title), Some(&filed.url), actor)?;
+        let keys: Vec<String> = due.items.iter().map(Item::key).collect();
+        store.append_event(
+            repo,
+            Some(filed.number),
+            "rethink-filed",
+            actor,
+            &json!({"subsystem": due.subsystem, "items": keys}),
+        )?;
+        report.filed.push((filed.number, due.subsystem.clone()));
+        for child in due.items.iter().filter(|i| i.open).filter_map(|i| i.issue) {
+            if busy(child) {
+                report.left_alone.push(child);
+                continue;
+            }
+            let child_issue = issues.iter().find(|i| i.number == child);
+            let entry = store.queue_add(
+                repo,
+                child,
+                child_issue.map(|i| i.title.as_str()),
+                child_issue.map(|i| i.url.as_str()),
+                actor,
+            )?;
+            let mut blockers = entry.blocked_by.clone();
+            blockers.push(filed.number);
+            store.queue_set_blockers(repo, child, &blockers, actor)?;
+            store.append_event(
+                repo,
+                Some(child),
+                "rethink-blocked",
+                actor,
+                &json!({"on": filed.number, "subsystem": due.subsystem}),
+            )?;
+            report.blocked.push((child, filed.number));
+        }
+    }
+    Ok(report)
+}
+
+/// `#N` issue numbers under every `## Not fixed` heading of `texts`.
+#[must_use]
+pub(crate) fn not_fixed(texts: &[&str]) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for text in texts {
+        let mut inside = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if is_heading(trimmed) {
+                inside = trimmed.eq_ignore_ascii_case(NOT_FIXED_HEADING);
+                continue;
+            }
+            if inside {
+                out.extend(issue_refs(trimmed));
+            }
+        }
+    }
+    out
+}
+
+/// A markdown heading line (`## Title`), as opposed to an issue ref (`#7`).
+fn is_heading(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(|marker| !marker.is_empty() && marker.chars().all(|c| c == '#'))
+}
+
+fn issue_refs(text: &str) -> Vec<u64> {
+    text.split('#')
+        .skip(1)
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// Digest lines a rethink body lists (lines ending with the follow-ups link).
+fn listed_lines(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| l.trim().strip_prefix("- "))
+        .filter_map(|rest| {
+            let idx = rest.rfind(" ([follow-ups](")?;
+            rest.get(..idx).map(ToString::to_string)
+        })
+        .collect()
+}
+
+/// Tick `lines` fixed in a digest body, citing `pr`. Returns the new body and how many lines were ticked.
+fn tick_lines(body: &str, lines: &[String], pr: u64) -> (String, usize) {
+    let mut ticked = 0;
+    let out: Vec<String> = body
+        .lines()
+        .map(|line| match digest_line(line) {
+            Some(text) if lines.iter().any(|l| l == text) => {
+                ticked += 1;
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                format!("{indent}- [x] {text} (fixed in #{pr})")
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    let mut joined = out.join("\n");
+    if body.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, ticked)
+}
+
+/// What [`on_merged`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MergeFollowThrough {
+    /// Drive-report lines.
+    pub(crate) actions: Vec<String>,
+    /// Queue entries changed (closed or unblocked); a caller holding a snapshot must reload them.
+    pub(crate) touched: Vec<u64>,
+}
+
+/// One merged rethink issue being followed through.
+struct Merged<'a> {
+    repo: &'a str,
+    store: &'a Store,
+    host: &'a dyn RepoHost,
+    issue: u64,
+    pr_number: u64,
+    actor: &'a str,
+}
+
+impl Merged<'_> {
+    fn event(&self, issue: u64, kind: &str, data: &serde_json::Value) -> Result<()> {
+        self.store
+            .append_event(self.repo, Some(issue), kind, self.actor, data)?;
+        Ok(())
+    }
+
+    /// Close `child` with one comment linking the PR (when still open) and take it out of the queue.
+    /// Returns whether it was closed now.
+    fn close_child(&self, child: &mut QueueEntry, pr_link: &str) -> Result<bool> {
+        let still_open = self.host.get_issue(child.issue).is_ok_and(|i| is_open(&i));
+        if still_open {
+            let why = format!(
+                "Closed as superseded by rethink #{}: fixed by PR {pr_link}.",
+                self.issue
+            );
+            self.host.comment_issue(child.issue, &why)?;
+            self.host.close_issue(child.issue)?;
+        }
+        child.stage = IssueStage::Closed;
+        child.waiting = None;
+        child.updated_at = Store::now_ts();
+        self.store.queue_upsert(child)?;
+        let data = json!({"rethink": self.issue, "pr": self.pr_number, "closed": still_open});
+        self.event(child.issue, "rethink-closed-child", &data)?;
+        Ok(still_open)
+    }
+
+    /// Tick the digest lines `body` lists. Returns the digest issue and how many lines were ticked.
+    fn tick_digest(&self, body: &str) -> Result<Option<(u64, usize)>> {
+        let lines = listed_lines(body);
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let title = digest_title(self.repo);
+        let Some(digest) = self.host.list_issues(true)?.into_iter().find(|i| i.title == title) else {
+            return Ok(None);
+        };
+        let (new_body, ticked) = tick_lines(&digest.body, &lines, self.pr_number);
+        if ticked == 0 {
+            return Ok(None);
+        }
+        self.host.edit_issue_body(digest.number, &new_body)?;
+        let data = json!({"rethink": self.issue, "pr": self.pr_number, "lines": ticked});
+        self.event(digest.number, "rethink-ticked", &data)?;
+        Ok(Some((digest.number, ticked)))
+    }
+}
+
+/// After `issue`'s PR merged: if it is a rethink issue, close each still-open child blocked on it (one comment
+/// linking the PR), unblock the children `notes` or the PR body list under `## Not fixed`, and tick its digest
+/// lines fixed.
+pub(crate) fn on_merged(
+    repo: &str,
+    store: &Store,
+    host: &dyn RepoHost,
+    issue: u64,
+    pr_number: u64,
+    notes: Option<&str>,
+    actor: &str,
+) -> Result<MergeFollowThrough> {
+    let mut out = MergeFollowThrough::default();
+    let rethink = host.get_issue(issue)?;
+    if !rethink.title.starts_with(TITLE_PREFIX) {
+        return Ok(out);
+    }
+    let m = Merged {
+        repo,
+        store,
+        host,
+        issue,
+        pr_number,
+        actor,
+    };
+    let pr = host.get_pr(pr_number).ok();
+    let pr_link = pr
+        .as_ref()
+        .map_or_else(|| format!("#{pr_number}"), |p| format!("#{pr_number} ({})", p.url));
+    let keep = not_fixed(&[notes.unwrap_or(""), pr.as_ref().map_or("", |p| p.body.as_str())]);
+    let children = store.queue_list(Some(repo), false)?;
+    for mut child in children.into_iter().filter(|e| e.blocked_by.contains(&issue)) {
+        child.blocked_by.retain(|b| *b != issue);
+        out.touched.push(child.issue);
+        if keep.contains(&child.issue) {
+            store.queue_upsert(&child)?;
+            m.event(child.issue, "rethink-unblocked", &json!({"rethink": issue}))?;
+            let n = child.issue;
+            out.actions
+                .push(format!("{repo}#{n}: unblocked (not fixed by rethink #{issue})"));
+        } else if m.close_child(&mut child, &pr_link)? {
+            let n = child.issue;
+            out.actions
+                .push(format!("{repo}#{n}: closed as superseded by rethink #{issue}"));
+        }
+    }
+    if let Some((digest, ticked)) = m.tick_digest(&rethink.body)? {
+        out.actions
+            .push(format!("{repo}#{digest}: ticked {ticked} follow-up line(s) fixed"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{digest_lines, find_due, not_fixed, repo_paths, subsystem_of, tick_lines, THRESHOLD, WINDOW_SECS};
+    use crate::model::HostIssue;
+
+    const NOW: i64 = 1_797_674_400;
+    const DAY: i64 = 86_400;
+
+    fn bug(number: u64, body: &str, age_days: i64) -> HostIssue {
+        HostIssue {
+            number,
+            title: format!("bug {number}"),
+            body: body.into(),
+            state: "open".into(),
+            labels: vec!["bug".into()],
+            url: format!("https://fake.local/repo/issues/{number}"),
+            created_at: NOW - age_days * DAY,
+        }
+    }
+
+    #[test]
+    fn subsystem_rule() {
+        assert_eq!(subsystem_of("crates/core/src/drive.rs"), "core::drive");
+        assert_eq!(subsystem_of("crates/core/src/serve/screens/x.rs"), "core::serve");
+        assert_eq!(subsystem_of("roles/jobs/x.toml"), "roles/jobs");
+        assert_eq!(subsystem_of("crates/cli/tests/drive.rs"), "cli::tests");
+        assert_eq!(subsystem_of("crates/laws/src/merge/tests.rs"), "laws::tests");
+        assert_eq!(subsystem_of("crates/core/Cargo.toml"), "crates/core");
+        assert_eq!(subsystem_of("docs/usage.md"), "docs/usage");
+    }
+
+    #[test]
+    fn finds_repo_paths_with_and_without_lines() {
+        let text = "Panics in `crates/core/src/drive.rs:120` and (roles/jobs/x.toml), see https://x.io/a/b.rs, \
+                    ./crates/core/src/db.rs#L4, not /etc/hosts.txt or plain words.";
+        assert_eq!(
+            repo_paths(text),
+            vec!["crates/core/src/drive.rs", "roles/jobs/x.toml", "crates/core/src/db.rs"]
+        );
+    }
+
+    #[test]
+    fn three_items_in_window_mixing_bugs_and_digest_lines_are_due() {
+        let issues = vec![
+            bug(1, "fails in crates/core/src/drive.rs", 1),
+            bug(2, "also crates/core/src/drive.rs:40 and crates/cli/tests/drive.rs", 13),
+        ];
+        let lines = vec![("drive loops at crates/core/src/drive.rs:99".to_string(), NOW - DAY)];
+        let due = find_due("demo", &issues, &lines, NOW);
+        assert_eq!(due.len(), 1);
+        let first = due.first().map(|d| (d.subsystem.as_str(), d.items.len()));
+        assert_eq!(first, Some(("core::drive", 3)));
+        // The test file is its own subsystem with one item, never counted toward core::drive's.
+        assert!(due.iter().all(|d| d.subsystem != "cli::tests"));
+    }
+
+    #[test]
+    fn two_items_or_items_older_than_the_window_are_not_due() {
+        let two = vec![
+            bug(1, "crates/core/src/drive.rs", 1),
+            bug(2, "crates/core/src/drive.rs", 2),
+        ];
+        assert_eq!(find_due("demo", &two, &[], NOW).len(), 0);
+
+        let mut old = two.clone();
+        old.push(bug(3, "crates/core/src/drive.rs", 15));
+        let stale_line = ("crates/core/src/drive.rs:1 x".to_string(), NOW - WINDOW_SECS - 1);
+        assert_eq!(find_due("demo", &old, &[stale_line], NOW).len(), 0);
+
+        let mut not_bug = two;
+        let mut feature = bug(4, "crates/core/src/drive.rs", 1);
+        feature.labels = vec!["feature".into()];
+        not_bug.push(feature);
+        assert_eq!(find_due("demo", &not_bug, &[], NOW).len(), 0);
+        assert_eq!(THRESHOLD, 3);
+    }
+
+    #[test]
+    fn open_rethink_blocks_a_second_and_its_items_never_count_again() {
+        let mut issues = vec![
+            bug(1, "crates/core/src/drive.rs", 1),
+            bug(2, "crates/core/src/drive.rs", 1),
+            bug(3, "crates/core/src/drive.rs crates/core/src/db.rs", 1),
+            bug(4, "crates/core/src/db.rs", 1),
+            bug(5, "crates/core/src/db.rs", 1),
+        ];
+        // Item #3 names both subsystems; claimed by the first due one (core::db), it never counts toward the other.
+        let due = find_due("demo", &issues, &[], NOW);
+        assert_eq!(
+            due.iter().map(|d| d.subsystem.as_str()).collect::<Vec<_>>(),
+            vec!["core::db"]
+        );
+
+        let mut open = bug(9, "## Items\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5", 0);
+        open.title = "rethink: demo core::db".into();
+        open.labels = vec!["architect".into()];
+        issues.push(open);
+        // core::db is open already; #3 is listed there, so core::drive has only two free items.
+        assert_eq!(find_due("demo", &issues, &[], NOW).len(), 0);
+        issues.push(bug(6, "crates/core/src/drive.rs", 1));
+        let due = find_due("demo", &issues, &[], NOW);
+        let keys: Vec<Option<u64>> = due.iter().flat_map(|d| d.items.iter().map(|i| i.issue)).collect();
+        assert_eq!(keys, vec![Some(1), Some(2), Some(6)]);
+    }
+
+    #[test]
+    fn digest_lines_skip_ticked_and_tick_cites_pr() {
+        let body = "Follow-ups\n- [ ] a crates/core/src/db.rs:1\n- [x] done\n- plain crates/core/src/db.rs:2\n";
+        assert_eq!(
+            digest_lines(body),
+            vec!["a crates/core/src/db.rs:1", "plain crates/core/src/db.rs:2"]
+        );
+        let (out, n) = tick_lines(body, &["a crates/core/src/db.rs:1".to_string()], 42);
+        assert_eq!(n, 1);
+        assert!(out.contains("- [x] a crates/core/src/db.rs:1 (fixed in #42)"));
+        assert!(out.contains("- plain crates/core/src/db.rs:2"));
+        assert!(out.ends_with('\n'));
+    }
+
+    #[test]
+    fn not_fixed_section_lists_issue_refs() {
+        let adr = "# ADR\n## Decision\nfix #1\n## Not fixed\n- #7 separate cause\n- #8\n## Notes\n#9";
+        let mut got: Vec<u64> = not_fixed(&[adr, ""]).into_iter().collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![7, 8]);
+    }
+}

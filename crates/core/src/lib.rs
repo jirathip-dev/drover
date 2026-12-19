@@ -6,6 +6,7 @@ pub mod host;
 pub mod model;
 pub mod ops;
 pub mod repo_ctx;
+pub(crate) mod rethink;
 pub mod service;
 pub mod webhook;
 pub use service::DroverService;
@@ -542,6 +543,189 @@ mod tests {
         let merged = fake_host.with_state(|s| s.merged_prs.clone())?;
         assert_eq!(merged.first().map(|m| m.0), Some(pr.number));
         assert_eq!(merged.first().map(|m| m.1.as_str()), Some(pr.head_sha.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_is_a_builtin_job_overridable_key_by_key() -> Result<()> {
+        let raw = "[repo.a]\nprovider = \"anvil\"\nslug = \"a\"\n\n\
+                   [repo.b]\nprovider = \"anvil\"\nslug = \"b\"\n[repo.b.job.rethink]\ninterval_secs = 3600\n\n\
+                   [repo.c]\nprovider = \"anvil\"\nslug = \"c\"\n[repo.c.job.rethink]\nenabled = false\n";
+        let cfg: Config = toml::from_str(raw)?;
+        let jobs = crate::ops::list_jobs(&cfg, None)?;
+        let rethink = |repo: &str| {
+            jobs.iter()
+                .find(|j| j.repo == repo && j.job == "rethink")
+                .map(|j| (j.interval_secs, j.enabled, j.builtin, j.kind.clone()))
+        };
+        assert_eq!(rethink("a"), Some((86_400, true, true, "rethink".to_string())));
+        assert_eq!(rethink("b"), Some((3600, true, true, "rethink".to_string())));
+        assert_eq!(rethink("c"), Some((86_400, false, true, "rethink".to_string())));
+        // An override is the built-in job, never also a configured agent job.
+        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 2);
+
+        // Switched off, the job runner skips it.
+        let mut off = BTreeMap::new();
+        let _ = off.insert(
+            "rethink".to_string(),
+            crate::config::ScheduledJobConfig {
+                enabled: false,
+                ..crate::rethink::job_config(&RepoConfig::default())
+            },
+        );
+        let (svc, _host, _lanes) = demo_service(RepoConfig {
+            job: off,
+            ..RepoConfig::default()
+        })?;
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .all(|r| r.job != "rethink"));
+        Ok(())
+    }
+
+    /// Bugs #1-#3 and #5 plus one digest line in `core::drive`; #3 has a live lane, #4 an open PR, #5 is closed.
+    fn seed_rethink(host: &FakeHost, lanes: &FakeLaneRunner) -> Result<()> {
+        let bug = strings(&["bug"]);
+        for n in 1..=5 {
+            let i = host.create_issue(&format!("bug {n}"), "panics in `crates/core/src/drive.rs:10`", &bug)?;
+            assert_eq!(i.number, n);
+        }
+        let old = host.create_issue("old bug", "crates/core/src/drive.rs", &bug)?;
+        host.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&old.number) {
+                i.created_at -= 20 * 86_400;
+            }
+            if let Some(i) = s.issues.get_mut(&5) {
+                i.state = "closed".into();
+            }
+        })?;
+        let _ = host.create_issue(
+            "follow-ups: demo",
+            "- [ ] drive retries forever at crates/core/src/drive.rs:300\n- [ ] db unrelated crates/core/src/db.rs:1\n",
+            &[],
+        )?;
+        let _ = lanes.spawn_lane(&crate::shed::SpawnSpec {
+            name: "drv-demo-3-impl".into(),
+            repo: "demo".into(),
+            issue: 3,
+            role: "impl".into(),
+            cwd: PathBuf::from("/tmp"),
+            agent: "claude".into(),
+            model: None,
+            account: None,
+            prompt: String::new(),
+            env: BTreeMap::new(),
+        })?;
+        let _ = host.create_pr("bug 4", "Fixes #4", "drover/issue-4", "staging")?;
+        Ok(())
+    }
+
+    fn issue_by_title(host: &FakeHost, prefix: &str) -> Result<Vec<crate::model::HostIssue>> {
+        host.with_state(|s| {
+            s.issues
+                .values()
+                .filter(|i| i.title.starts_with(prefix))
+                .cloned()
+                .collect()
+        })
+    }
+
+    #[test]
+    fn rethink_files_one_architect_issue_and_blocks_idle_children() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+
+        let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
+        assert!(reports.iter().any(|r| r.job == "rethink" && r.status == "pass"));
+        let filed = issue_by_title(&host, "rethink: ")?;
+        assert_eq!(filed.len(), 1);
+        let rethink = filed.first().ok_or_else(|| anyhow::anyhow!("no rethink issue"))?;
+        assert_eq!(rethink.title, "rethink: demo core::drive");
+        assert_eq!(rethink.labels, strings(&["architect"]));
+        for item in ["- #1 bug 1", "- #2 bug 2", "- #3 bug 3", "- #4 bug 4", "- #5 bug 5"] {
+            assert!(rethink.body.contains(item), "missing {item}");
+        }
+        assert!(rethink
+            .body
+            .contains("- drive retries forever at crates/core/src/drive.rs:300 ([follow-ups]("));
+        assert!(!rethink.body.contains("old bug") && !rethink.body.contains("db unrelated"));
+
+        let queue = svc.queue_list(Some("demo"), true)?;
+        let blocked_by = |n: u64| queue.iter().find(|e| e.issue == n).map(|e| e.blocked_by.clone());
+        assert!(blocked_by(rethink.number).is_some(), "rethink issue is queued");
+        assert_eq!(blocked_by(1), Some(vec![rethink.number]));
+        assert_eq!(blocked_by(2), Some(vec![rethink.number]));
+        assert_eq!(blocked_by(3), None, "live lane: left alone");
+        assert_eq!(blocked_by(4), None, "open PR: left alone");
+        assert_eq!(blocked_by(5), None, "closed: listed only");
+
+        // Never a second while one is open, and its items never count again.
+        let again = svc.run_rethink("demo", "test")?;
+        assert_eq!(again.filed.len(), 0);
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_merge_closes_blocked_children_ticks_lines_and_unblocks_not_fixed() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        let r = filed
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+
+        // Only the rethink issue runs: its children wait on it.
+        assert!(acted(
+            &svc.drive_now(Some("demo"), "test")?,
+            &format!("spawned impl lane drv-demo-{r}-impl")
+        ));
+        let pr = host.create_pr(
+            "rethink",
+            &format!("Fixes #{r}\n\n## Not fixed\n- #2 a different cause"),
+            &format!("drover/issue-{r}"),
+            "staging",
+        )?;
+        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "merged PR"));
+        assert!(acted(&reports, "demo#1: closed as superseded"));
+        assert!(acted(&reports, "demo#2: unblocked"));
+
+        let state = |n: u64| host.get_issue(n).map(|i| i.state);
+        assert_eq!(state(1)?, "closed");
+        assert_eq!(state(2)?, "open");
+        assert_eq!(state(3)?, "open", "a child with a live lane is never closed");
+        assert_eq!(state(4)?, "open", "a child with an open PR is never closed");
+        let comments = host.with_state(|s| s.comments.clone())?;
+        let on_one: Vec<&String> = comments.iter().filter(|(n, _)| *n == 1).map(|(_, c)| c).collect();
+        assert_eq!(on_one.len(), 1);
+        assert!(on_one.iter().all(|c| c.contains(&format!("PR #{}", pr.number))));
+
+        let queue = svc.queue_list(Some("demo"), true)?;
+        let entry = |n: u64| {
+            queue
+                .iter()
+                .find(|e| e.issue == n)
+                .map(|e| (e.stage, e.blocked_by.clone()))
+        };
+        assert_eq!(entry(1), Some((IssueStage::Closed, vec![])));
+        assert_eq!(entry(2).map(|e| e.1), Some(vec![]));
+        assert_ne!(entry(2).map(|e| e.0), Some(IssueStage::Closed));
+
+        let digest = issue_by_title(&host, "follow-ups: ")?;
+        let body = digest.first().map_or_default(|d| d.body.clone());
+        assert!(body.contains(&format!(
+            "- [x] drive retries forever at crates/core/src/drive.rs:300 (fixed in #{})",
+            pr.number
+        )));
+        assert!(body.contains("- [ ] db unrelated crates/core/src/db.rs:1"));
         Ok(())
     }
 

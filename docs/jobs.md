@@ -1,0 +1,83 @@
+# Jobs
+
+Jobs run on a timer per repo (`interval_secs`, 86400 by default). A job is due once that long has passed since
+its last `job-<name>` event. `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
+`drover serve` does so on its own. Paused repos skip jobs unless `--force` is given.
+
+## Built-in jobs
+
+| Job | Default | What it does |
+|---|---|---|
+| `nightly` | off (`local_nightly = true` turns it on) | Runs the full check on the integration branch; files a `bug` issue when it fails. |
+| `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
+
+A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
+`enabled = false` switches the job off:
+
+```toml
+[repo.drover.job.rethink]
+enabled = false
+```
+
+## `rethink`
+
+Small bugs in one area tend to land as one patch each, while the real problem is one broken invariant under all
+of them. `rethink` notices the run and asks an architect for that invariant instead of the next patch.
+
+### What counts
+
+Over the last 14 days of the repo, each of these is one item:
+
+- a **bug issue**: an issue labelled `bug` or `repro`, opened in the window (open or closed);
+- a **follow-up line**: an unticked list line (`- [ ] …` or `- …`) on the repo's open `follow-ups: <repo>`
+  digest issue, first seen by drover in the window. Drover records when it first sees each line, so on the first
+  run every existing line counts as new.
+
+An item already listed in an open `rethink:` issue never counts again.
+
+### Subsystems
+
+An item's subsystems come from the repo paths it names: file paths with a directory and an extension, in the
+issue title and body or the digest line, with any `:line`, `:line:col` or `#L12` dropped. URLs and absolute
+paths are not repo paths.
+
+| Path | Subsystem |
+|---|---|
+| `crates/core/src/drive.rs` | `core::drive` |
+| `crates/core/src/host/github.rs` | `core::host` |
+| `crates/laws/src/merge/tests.rs` (or any file under a crate's `tests/`) | `laws::tests` |
+| `roles/jobs/x.toml` | `roles/jobs` |
+
+So a file under a crate's `src/` maps to `<crate>::<module>`, its first path part under `src/` without the
+extension. Test files (under `tests/`, or named `tests.rs` or `*_test(s).rs`) are their crate's own `tests`
+subsystem, never the module they test. Any other path maps to its first two path parts. An item that names
+several subsystems counts once in each.
+
+### Threshold and the issue
+
+A subsystem with 3 or more items is due. For each due subsystem (most items first), the job files
+`rethink: <repo> <subsystem>` with the repo's architect label (the first `role_labels.architect` entry, else
+`architect`) and queues it. Its body lists every item (`#N title`, or the digest line with a link to the
+digest). It asks for the one invariant they all break, the design that makes the class impossible, and which
+items it fixes. Issues the design does not fix go under a `## Not fixed` heading as `#N`.
+
+No issue is filed while one with the same title is open. An item claimed by one due subsystem in a run is not
+counted toward another in the same run.
+
+### Children
+
+Each listed issue that is open and has no live lane and no open PR is blocked on the rethink issue. It is queued
+first if it is not in the queue, and a `rethink-blocked` event is logged. An open issue with a live lane or an
+open PR is listed but left alone. Closed issues and digest lines are only listed.
+
+### Closing
+
+When the rethink issue's PR merges (drover's merge, or a merge drover notices), drover:
+
+- closes each still-open issue blocked on it, with one comment linking the PR
+  (`Closed as superseded by rethink #R: fixed by PR #P (<url>).`);
+- unblocks, instead of closing, the children named under `## Not fixed` in the architect stage notes or the PR
+  body;
+- ticks each listed digest line fixed: `- [x] <line> (fixed in #P)`.
+
+Issues with a live lane or an open PR were never blocked, so they are never closed by this.
