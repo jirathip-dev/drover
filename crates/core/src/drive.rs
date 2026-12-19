@@ -499,6 +499,8 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::MarkMerged => {
+                // Best-effort: a PR merged outside drover still closes its issue on the host.
+                drop(host.close_issue(entry.issue));
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -784,6 +786,8 @@ pub fn drive_repo_with_context(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
                 ));
+                // Best-effort: hosts merging into a non-default branch do not auto-close `Fixes #N`.
+                drop(host.close_issue(entry.issue));
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;

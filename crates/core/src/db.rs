@@ -385,6 +385,9 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
+        if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
+            return Ok(existing);
+        }
         let now = Self::now_ts();
         let next_n: i64 = self.conn.query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
         let id = format!("q{next_n}");
@@ -422,6 +425,25 @@ impl Store {
             created_at: now,
             answered_at: None,
         })
+    }
+
+    /// The oldest open ask for the same `(repo, issue, kind)`, so repeated drive ticks reuse one card
+    /// instead of stacking duplicates. Fleet-wide asks (`issue: None`) are never deduplicated: several
+    /// distinct fleet questions of one kind can be open at once.
+    fn find_open_ask(&self, repo: &str, issue: Option<u64>, kind: &str) -> Result<Option<AskRecord>> {
+        let Some(issue_n) = issue else {
+            return Ok(None);
+        };
+        self.conn
+            .query_row(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                 FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open'
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                params![repo, i64::try_from(issue_n).unwrap_or(0), kind],
+                parse_ask_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Returns all open asks — BOTH per-issue and fleet-wide (`issue: None`) — consistently across
@@ -486,16 +508,7 @@ impl Store {
             actor,
             &serde_json::json!({"id": id, "answer": resolved}),
         )?;
-        if let Some(issue_n) = existing.issue {
-            if let Some(mut entry) = self.queue_get(&existing.repo, issue_n)? {
-                if entry.stage == IssueStage::WaitingAsk {
-                    entry.stage = IssueStage::Queued;
-                    entry.waiting = None;
-                    entry.updated_at = now;
-                    self.queue_upsert(&entry)?;
-                }
-            }
-        }
+        self.apply_answer_to_queue(&existing, &resolved, actor, now)?;
         Ok(AskRecord {
             status: "answered".into(),
             answer: Some(resolved),
@@ -503,6 +516,36 @@ impl Store {
             answered_at: Some(now),
             ..existing
         })
+    }
+
+    /// Moves the ask's issue on after an answer: a `"Park …"` answer parks it, any other answer requeues a
+    /// `WaitingAsk` issue.
+    fn apply_answer_to_queue(&self, ask: &AskRecord, resolved: &str, actor: &str, now: i64) -> Result<()> {
+        let Some(issue_n) = ask.issue else {
+            return Ok(());
+        };
+        let Some(mut entry) = self.queue_get(&ask.repo, issue_n)? else {
+            return Ok(());
+        };
+        if is_park_answer(resolved) && !entry.stage.is_terminal() {
+            entry.stage = IssueStage::Parked;
+            entry.waiting = Some(format!("parked by ask {}", ask.id));
+            entry.updated_at = now;
+            self.queue_upsert(&entry)?;
+            self.append_event(
+                &ask.repo,
+                Some(issue_n),
+                "parked",
+                actor,
+                &serde_json::json!({"ask": ask.id, "answer": resolved}),
+            )?;
+        } else if entry.stage == IssueStage::WaitingAsk {
+            entry.stage = IssueStage::Queued;
+            entry.waiting = None;
+            entry.updated_at = now;
+            self.queue_upsert(&entry)?;
+        }
+        Ok(())
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
@@ -556,6 +599,14 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+}
+
+/// An ask answer that parks the issue (e.g. the `"Park issue"` option), matched case-insensitively.
+fn is_park_answer(answer: &str) -> bool {
+    answer
+        .trim_start()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("park"))
 }
 
 fn hash_token(token: &str) -> String {

@@ -202,6 +202,146 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged.first().map(|m| m.0), Some(pr.number));
         assert_eq!(merged.first().map(|m| m.1.as_str()), Some(pr.head_sha.as_str()));
+        assert_eq!(issue_state(&fake_host, issue.number)?.as_deref(), Some("closed"));
+        Ok(())
+    }
+
+    fn issue_state(host: &FakeHost, number: u64) -> Result<Option<String>> {
+        host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
+    }
+
+    #[test]
+    fn mark_merged_closes_linked_issue_on_host() -> Result<()> {
+        let store = Store::open_memory()?;
+        let fake_host = FakeHost::new();
+        let issue = fake_host.create_issue("Merged elsewhere", "", &[])?;
+        store.queue_add("demo", issue.number, Some("Merged elsewhere"), None, "test")?;
+        let pr = fake_host.create_pr("Fix", "Fixes", "drover/issue-1", "staging")?;
+        fake_host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr.number) {
+                p.state = "merged".into();
+                p.issue = Some(issue.number);
+            }
+        })?;
+        // drover tracked the PR; someone merged it on the host outside drover.
+        let mut entry = store
+            .queue_get("demo", issue.number)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        entry.pr_number = Some(pr.number);
+        entry.stage = IssueStage::Review;
+        store.queue_upsert(&entry)?;
+        let cfg = RepoConfig {
+            slug: "demo".into(),
+            check_cmd: Some("cargo test".into()),
+            ..RepoConfig::default()
+        };
+        crate::drive::drive_repo(
+            "demo",
+            &cfg,
+            &store,
+            &fake_host,
+            &FakeLaneRunner::new(),
+            &DummyWorktree { checks_ok: true },
+            "daemon",
+        )?;
+        assert_eq!(
+            store.queue_get("demo", issue.number)?.map(|e| e.stage),
+            Some(IssueStage::Merged)
+        );
+        assert_eq!(issue_state(&fake_host, issue.number)?.as_deref(), Some("closed"));
+        Ok(())
+    }
+
+    fn waiting_ask(store: &Store, issue: u64) -> Result<crate::model::AskRecord> {
+        store.queue_add("demo", issue, Some("t"), None, "test")?;
+        let mut entry = store
+            .queue_get("demo", issue)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        entry.stage = IssueStage::WaitingAsk;
+        store.queue_upsert(&entry)?;
+        store.create_ask(
+            "demo",
+            Some(issue),
+            "recovery",
+            "Stuck: retry or park?",
+            &["Retry".into(), "Park issue".into()],
+            "drover",
+        )
+    }
+
+    #[test]
+    fn park_answer_parks_issue_and_other_answers_requeue() -> Result<()> {
+        let store = Store::open_memory()?;
+        let parked = waiting_ask(&store, 7)?;
+        store.answer_ask(&parked.id, "park ISSUE", "owner")?;
+        let entry = store.queue_get("demo", 7)?;
+        assert_eq!(entry.as_ref().map(|e| e.stage), Some(IssueStage::Parked));
+        assert!(entry.and_then(|e| e.waiting).is_some_and(|w| w.contains(&parked.id)));
+
+        let retried = waiting_ask(&store, 8)?;
+        store.answer_ask(&retried.id, "Retry", "owner")?;
+        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.stage), Some(IssueStage::Queued));
+        Ok(())
+    }
+
+    #[test]
+    fn open_ask_is_reused_for_same_repo_issue_kind() -> Result<()> {
+        let store = Store::open_memory()?;
+        let first = waiting_ask(&store, 9)?;
+        let again = store.create_ask("demo", Some(9), "recovery", "Stuck again?", &[], "drover")?;
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.question, first.question);
+        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 1);
+
+        // A different kind, or the same kind once the first is answered, opens a fresh ask.
+        let other = store.create_ask("demo", Some(9), "design", "Pick a design", &[], "drover")?;
+        assert_ne!(other.id, first.id);
+        store.answer_ask(&first.id, "Retry", "owner")?;
+        let fresh = store.create_ask("demo", Some(9), "recovery", "Stuck a third time?", &[], "drover")?;
+        assert_ne!(fresh.id, first.id);
+
+        // Fleet-wide asks (no issue) are never merged together.
+        let a = store.create_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
+        let b = store.create_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
+        assert_ne!(a.id, b.id);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_now_waits_for_the_drive_lock() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-drive-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        // Opened the way the CLI and daemon open it: the lock lives next to the state db.
+        let svc = Arc::new(DroverService::open(Config {
+            state_db: dir.join("drover.db"),
+            ..Config::default()
+        })?);
+        let lock_path = dir.join("drive.lock");
+
+        // Another holder (a separate open file description, as a second process would have) owns the lock.
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        holder.lock()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let svc2 = Arc::clone(&svc);
+        let worker = std::thread::spawn(move || {
+            let res = svc2.drive_now(None, "cli").map(|r| r.len());
+            tx.send(()).ok();
+            res
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "drive ran while the lock was held"
+        );
+        holder.unlock()?;
+        drop(holder);
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        let ran = worker.join().map_err(|_| anyhow::anyhow!("drive thread panicked"))??;
+        assert_eq!(ran, 0, "no repos configured");
+        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
