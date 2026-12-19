@@ -1,0 +1,7 @@
+about = "the laws' Kani proofs at the deep bounds (feature deep: longer names, more updates, verdicts and stages, unwind 9)"
+fix = "a law fails only at the deep bounds: rerun with -Z concrete-playback --concrete-playback=print for the counterexample and fix the code under crates/laws, not the proof"
+budget_secs = 1800
+when = "nightly"
+setup = ["rust"]
+run = "{tool:kani} kani -p drover-laws --features deep"
+paths = ["crates/laws/**"]
