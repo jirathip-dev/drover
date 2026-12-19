@@ -512,7 +512,11 @@ impl Store {
         drive_owned: bool,
     ) -> Result<AskRecord> {
         let now = Self::now_ts();
-        let next_n: i64 = self.conn.query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
+        let next_n: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(CASE WHEN id LIKE 'q%' THEN CAST(SUBSTR(id, 2) AS INTEGER) ELSE 0 END), 0) + 1 FROM asks",
+            [],
+            |r| r.get(0),
+        )?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
         self.conn.execute(
