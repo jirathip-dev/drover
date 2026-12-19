@@ -50,24 +50,38 @@ fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<St
     }
 }
 
-fn bare_has_branch(repo_cfg: &RepoConfig, branch: &str) -> bool {
+fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
     let url = repo_cfg.resolved_clone_url();
     let p = Path::new(&url);
     if !p.exists() {
-        return true;
+        return None;
     }
-    Command::new("git")
-        .args([
-            "--git-dir",
-            &url,
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let out = Command::new("git")
+        .args(["--git-dir", &url, "rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+fn last_mirrored_sha(svc: &DroverService, repo: &str, remote_url: &str, branch: &str) -> Option<String> {
+    svc.with_store_ro(|s| {
+        let evs = s.recent_events(Some(repo), 120).unwrap_or_default();
+        for ev in evs {
+            if ev.kind == "mirror-pushed"
+                && ev.data.get("remote_url").and_then(|v| v.as_str()) == Some(remote_url)
+                && ev.data.get("branch").and_then(|v| v.as_str()) == Some(branch)
+            {
+                return ev.data.get("sha").and_then(|v| v.as_str()).map(ToString::to_string);
+            }
+        }
+        None
+    })
+    .ok()
+    .flatten()
 }
 
 /// Push configured mirrors for one or all attached Anvil repos (with leak check).
@@ -93,7 +107,10 @@ pub fn sync_mirrors(
         let ah = AnvilHost::from_config(rcfg)?;
         for m in &rcfg.mirror {
             for br in resolve_mirror_branches(rcfg, &m.branch) {
-                if !bare_has_branch(rcfg, &br) {
+                let Some(head_sha) = bare_branch_sha(rcfg, &br) else {
+                    continue;
+                };
+                if last_mirrored_sha(svc, &name, &m.remote_url, &br).as_deref() == Some(head_sha.as_str()) {
                     continue;
                 }
                 match ah.trigger_mirror(&m.remote_url, &br, m.leak_check) {
