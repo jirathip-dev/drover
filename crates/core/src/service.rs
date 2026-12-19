@@ -1045,6 +1045,15 @@ impl DroverService {
         )
     }
 
+    /// Run the built-in `hotspots` job for `repo` now, over its `hotspots` job worktree at the integration tip.
+    pub(crate) fn run_hotspots(&self, repo: &str) -> Result<crate::hotspots::HotspotsReport> {
+        let cfg_all = self.read_cfg()?;
+        let rcfg = cfg_all.repo(repo)?;
+        let cwd = self.worktrees.prepare_job(repo, rcfg, crate::hotspots::JOB_NAME)?;
+        let host = self.host(repo)?;
+        crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, Store::now_ts())
+    }
+
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
         crate::ops::run_due_jobs(self, force, repo, actor)
     }

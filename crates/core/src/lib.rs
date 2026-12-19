@@ -7,6 +7,7 @@ pub mod drive;
 pub mod flow;
 pub mod heavy;
 pub mod host;
+pub(crate) mod hotspots;
 pub mod lessons;
 pub mod liveness;
 mod lockfile;
@@ -1236,7 +1237,8 @@ mod tests {
     #[test]
     fn rethink_is_a_builtin_job_overridable_key_by_key() -> Result<()> {
         let raw = "[repo.a]\nprovider = \"anvil\"\nslug = \"a\"\n\n\
-                   [repo.b]\nprovider = \"anvil\"\nslug = \"b\"\n[repo.b.job.rethink]\ninterval_secs = 3600\n\n\
+                   [repo.b]\nprovider = \"anvil\"\nslug = \"b\"\n[repo.b.job.rethink]\ninterval_secs = 3600\n\
+                   [repo.b.job.hotspots]\nenabled = false\n\n\
                    [repo.c]\nprovider = \"anvil\"\nslug = \"c\"\n[repo.c.job.rethink]\nenabled = false\n";
         let cfg: Config = toml::from_str(raw)?;
         let jobs = crate::ops::list_jobs(&cfg, None)?;
@@ -1248,8 +1250,15 @@ mod tests {
         assert_eq!(rethink("a"), Some((86_400, true, true, "rethink".to_string())));
         assert_eq!(rethink("b"), Some((3600, true, true, "rethink".to_string())));
         assert_eq!(rethink("c"), Some((86_400, false, true, "rethink".to_string())));
+        let hotspots = |repo: &str| {
+            jobs.iter()
+                .find(|j| j.repo == repo && j.job == "hotspots")
+                .map(|j| (j.interval_secs, j.enabled, j.builtin))
+        };
+        assert_eq!(hotspots("a"), Some((7 * 86_400, true, true)));
+        assert_eq!(hotspots("b"), Some((7 * 86_400, false, true)));
         // An override is the built-in job, never also a configured agent job.
-        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 2);
+        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 3);
 
         // Switched off, the job runner skips it.
         let mut off = BTreeMap::new();

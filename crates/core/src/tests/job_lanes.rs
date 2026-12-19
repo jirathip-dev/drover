@@ -15,7 +15,7 @@ use std::sync::Arc;
 fn agent_job() -> ScheduledJobConfig {
     ScheduledJobConfig {
         kind: "triage".into(),
-        interval_secs: 86_400,
+        interval_secs: None,
         cmd: None,
         prompt: Some("Triage the backlog.".into()),
         enabled: true,

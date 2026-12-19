@@ -41,12 +41,13 @@ pub(crate) const FOLLOW_THROUGH_PENDING: &str = "rethink follow-through pending"
 pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
         kind: JOB_NAME.into(),
-        interval_secs: 86_400,
+        interval_secs: Some(86_400),
         cmd: None,
         prompt: None,
         enabled: true,
     });
     job.kind = JOB_NAME.into();
+    job.interval_secs = job.interval_secs.or(Some(86_400));
     job
 }
 
@@ -322,7 +323,7 @@ pub(crate) fn issue_body(due: &Due, digest_url: &str) -> String {
 }
 
 /// The label that queues an issue for the architect stage.
-fn architect_label(cfg: &RepoConfig) -> String {
+pub(crate) fn architect_label(cfg: &RepoConfig) -> String {
     cfg.role_labels
         .get("architect")
         .and_then(|labels| labels.iter().find(|l| l.as_str() != "*"))

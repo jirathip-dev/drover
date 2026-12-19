@@ -140,9 +140,10 @@ pub struct ScheduledJobConfig {
     /// `nightly`, `triage`, `deps`, `advisory`, `prune`, `security`, `integration`, or `command`.
     #[serde(default = "default_job_kind")]
     pub kind: String,
-    /// Interval between runs in seconds (default: 86400 = daily).
-    #[serde(default = "default_job_interval")]
-    pub interval_secs: u64,
+    /// Interval between runs in seconds. Unset: the built-in job's own default, else 86400 (daily); see
+    /// [`ScheduledJobConfig::interval`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
     /// Optional shell command to run (for `command` or custom `nightly` jobs).
     #[serde(default)]
     pub cmd: Option<String>,
@@ -853,8 +854,12 @@ fn default_job_kind() -> String {
     "command".into()
 }
 
-fn default_job_interval() -> u64 {
-    86_400
+impl ScheduledJobConfig {
+    /// Interval between runs in seconds: `interval_secs`, else 86400 (daily).
+    #[must_use]
+    pub fn interval(&self) -> u64 {
+        self.interval_secs.unwrap_or(86_400)
+    }
 }
 
 fn default_flaky_retries() -> u32 {

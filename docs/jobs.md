@@ -33,6 +33,7 @@ Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes. 
 |---|---|---|
 | `nightly` | off (`local_nightly = true` turns it on) | Runs the full check on the integration branch; files a `bug` issue when it fails. |
 | `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
+| `hotspots` | on, weekly | Files an architect issue to split each file that many recent merges touched (below). |
 
 A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
 `enabled = false` switches the job off:
@@ -129,3 +130,23 @@ Issues with a live lane or an open PR were never blocked, so they are never clos
 If a step fails (the PR can't be fetched, or a child can't be looked up or closed), the children it didn't finish
 stay blocked and drover retries them on the next tick. A child's comment is posted only once across retries. A
 digest line that is ticked or removed and later comes back counts as new.
+
+## `hotspots`
+
+When parallel lanes keep editing the same big file, their PRs conflict and land one at a time. `hotspots` finds
+those files and asks for each one to be split, so that unrelated changes land in different files.
+
+Each run reads the first-parent log of `origin/<integration>` for the last 14 days, in the job's worktree. Each
+merge (or direct commit) on the branch is one touch for every file it changed. Merges that change more than 40
+files are sweeps (formatting passes, renames) and are not counted. Files that no longer exist at the tip are left
+out.
+
+A file is hot when at least 5 counted merges touched it. On a busy repo the bar rises to one in 20 counted
+merges. For each hot file (most-touched first), the job files `hotspot: <repo> <file>` with the repo's architect
+label (as `rethink` picks it). The body lists the merges and asks for a split along clean responsibility
+boundaries, or for the issue to be closed when the churn has one shared cause that splitting would not fix. The
+issue is filed but not queued.
+
+No issue is filed while one with the same title is open. After one is closed, only merges newer than that issue
+count, so a split that just landed is not refiled on the churn that led to it. If one file's filing fails, the
+run still files the others and is marked an error, so the next tick retries it.
