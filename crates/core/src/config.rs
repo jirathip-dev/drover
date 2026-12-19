@@ -29,6 +29,74 @@ pub struct MirrorConfig {
     pub branch: String,
     #[serde(default = "default_true")]
     pub leak_check: bool,
+    /// GitHub Actions runs to watch on this mirror: `"push"`, `"nightly"`, or `[]` to watch nothing.
+    /// Unset watches `push`, plus `nightly` unless the repo runs `local_nightly`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Vec<String>>,
+    /// Workflow file the `nightly` watch reads on this mirror (default `nightly.yml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nightly_workflow: Option<String>,
+    /// Publish GitHub Releases on this mirror for local tags whose commit is on a mirrored branch.
+    #[serde(default)]
+    pub publish_releases: bool,
+    /// Optional directory holding release assets as `<releases_dir>/<tag>/*`, uploaded with each new release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_dir: Option<PathBuf>,
+    /// Tag prefixes whose releases are marked as prereleases (e.g. `["build-staging-"]`); none by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerelease_prefixes: Vec<String>,
+}
+
+/// The CI watch kinds a mirror can name in `watch`.
+const MIRROR_WATCHES: [&str; 2] = ["push", "nightly"];
+
+impl MirrorConfig {
+    /// The watch kinds active on this mirror, given the owning repo's `local_nightly` setting.
+    #[must_use]
+    pub(crate) fn active_watches(&self, local_nightly: bool) -> Vec<&'static str> {
+        MIRROR_WATCHES
+            .into_iter()
+            .filter(|w| match &self.watch {
+                Some(list) => list.iter().any(|x| x == w),
+                None => *w == "push" || !local_nightly,
+            })
+            .collect()
+    }
+
+    /// `nightly` is watched only by default (neither `watch` nor `nightly_workflow` set), so a mirror without
+    /// the default workflow file is skipped rather than reported as an error every pass.
+    #[must_use]
+    pub(crate) fn nightly_is_implicit(&self) -> bool {
+        self.watch.is_none() && self.nightly_workflow.is_none()
+    }
+
+    /// Whether a release for `tag` is marked as a prerelease.
+    #[must_use]
+    pub(crate) fn is_prerelease(&self, tag: &str) -> bool {
+        self.prerelease_prefixes.iter().any(|p| tag.starts_with(p.as_str()))
+    }
+
+    /// The workflow file the `nightly` watch reads.
+    #[must_use]
+    pub(crate) fn nightly_workflow(&self) -> &str {
+        self.nightly_workflow.as_deref().unwrap_or("nightly.yml")
+    }
+
+    pub(crate) fn validate(&self, repo: &str) -> Result<()> {
+        let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
+        for w in self.watch.iter().flatten() {
+            if !MIRROR_WATCHES.contains(&w.as_str()) {
+                return Err(anyhow!("{at}: unknown watch `{w}` (expected `push` or `nightly`)"));
+            }
+        }
+        if self.nightly_workflow.as_deref().is_some_and(|w| w.trim().is_empty()) {
+            return Err(anyhow!("{at}: nightly_workflow is empty"));
+        }
+        if self.prerelease_prefixes.iter().any(String::is_empty) {
+            return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +167,15 @@ pub struct Config {
     pub max_heavy: usize,
     #[serde(default = "default_mirror_push_secs")]
     pub mirror_push_secs: u64,
+    /// Seconds between GitHub mirror watch passes (Actions runs + release publishing); `0` disables.
+    #[serde(default = "default_mirror_watch_secs")]
+    pub mirror_watch_secs: u64,
+    /// Seconds each `gh` or `git` call of a mirror watch pass may run before it is killed.
+    #[serde(default = "default_mirror_watch_timeout_secs")]
+    pub mirror_watch_timeout_secs: u64,
+    /// Seconds a `gh release upload` (which sends release assets) may run before it is killed.
+    #[serde(default = "default_mirror_upload_timeout_secs")]
+    pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
     #[serde(default)]
@@ -111,8 +188,40 @@ pub struct Config {
     pub host_tools: Vec<HostToolConfig>,
     #[serde(default)]
     pub webhook: Vec<WebhookConfig>,
+    /// Web Push (VAPID) alerts to subscribed browsers/PWAs.
+    #[serde(default, skip_serializing_if = "PushConfig::is_unset")]
+    pub push: PushConfig,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
+}
+
+/// `[push]`: without a `subject`, subscriptions are kept but nothing is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushConfig {
+    /// VAPID `sub` claim: `mailto:you@example.com` or an `https:` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// How long the push service keeps an undelivered alert (default 86400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl PushConfig {
+    #[must_use]
+    pub(crate) fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The VAPID subject, if alerts are on.
+    #[must_use]
+    pub(crate) fn active_subject(&self) -> Option<&str> {
+        self.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub(crate) fn ttl(&self) -> u64 {
+        self.ttl_secs.unwrap_or(86_400)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,12 +419,16 @@ impl Default for Config {
             bind: default_bind(),
             max_heavy: default_max_heavy(),
             mirror_push_secs: default_mirror_push_secs(),
+            mirror_watch_secs: default_mirror_watch_secs(),
+            mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
+            mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
             backup: None,
             default_account: None,
             policy_file: None,
             host_tools: Vec::new(),
             webhook: Vec::new(),
+            push: PushConfig::default(),
             repo: BTreeMap::new(),
         }
     }
@@ -333,7 +446,36 @@ impl Config {
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Reject config values serde accepts but drover cannot act on.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.mirror_watch_timeout_secs == 0 {
+            return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
+        }
+        if self.mirror_upload_timeout_secs == 0 {
+            return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
+        }
+        for (name, r) in &self.repo {
+            for m in &r.mirror {
+                m.validate(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Limit for each `gh` or `git` call of a mirror watch pass (at least one second).
+    #[must_use]
+    pub(crate) fn mirror_watch_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.mirror_watch_timeout_secs.max(1))
+    }
+
+    /// Limit for each release asset transfer of a mirror watch pass (at least one second).
+    #[must_use]
+    pub(crate) fn mirror_upload_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.mirror_upload_timeout_secs.max(1))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -343,6 +485,14 @@ impl Config {
         let body = toml::to_string_pretty(self)?;
         std::fs::write(path, body)?;
         Ok(())
+    }
+
+    /// The one named repo (checked to exist), or every configured repo.
+    pub(crate) fn target_repos(&self, repo: Option<&str>) -> Result<Vec<String>> {
+        match repo {
+            Some(r) => self.repo(r).map(|_| vec![r.to_string()]),
+            None => Ok(self.repo.keys().cloned().collect()),
+        }
     }
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
@@ -420,6 +570,18 @@ fn default_agent() -> String {
 
 fn default_mirror_push_secs() -> u64 {
     3600
+}
+
+fn default_mirror_watch_secs() -> u64 {
+    900
+}
+
+fn default_mirror_watch_timeout_secs() -> u64 {
+    120
+}
+
+fn default_mirror_upload_timeout_secs() -> u64 {
+    1800
 }
 
 fn default_worktree_budget_gb() -> u64 {

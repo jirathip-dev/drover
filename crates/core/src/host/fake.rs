@@ -22,6 +22,8 @@ pub struct FakeState {
     pub fail_close_issue: BTreeSet<u64>,
     /// Titles whose `create_issue` fails, as a host outage would.
     pub fail_create_issue: BTreeSet<String>,
+    /// `create_issue` fails for titles containing this.
+    pub fail_issue_title: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +79,9 @@ impl RepoHost for FakeHost {
         self.with_state(|s| {
             if s.fail_create_issue.contains(title) {
                 return Err(anyhow!("fake host: create_issue {title} failed"));
+            }
+            if s.fail_issue_title.as_deref().is_some_and(|f| title.contains(f)) {
+                return Err(anyhow!("fake create_issue failure for `{title}`"));
             }
             let n = s.next_number.max(1);
             s.next_number = n + 1;

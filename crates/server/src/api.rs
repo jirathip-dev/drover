@@ -68,9 +68,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
         .route("/api/v1/drive", post(drive_now))
         .route("/api/v1/ops/mirror-sync", post(ops_mirror_sync))
+        .route("/api/v1/ops/mirror-watch", post(ops_mirror_watch))
         .route("/api/v1/ops/housekeep", post(ops_housekeep))
         .route("/api/v1/ops/jobs-run", post(ops_jobs_run))
         .route("/api/v1/hooks/{repo}", post(hook_trigger))
+        .route("/api/v1/push/vapid-key", get(push_vapid_key))
+        .route("/api/v1/push/subscribe", post(push_subscribe).delete(push_unsubscribe))
         .route("/api/v1/stream", get(stream))
 }
 
@@ -290,6 +293,72 @@ async fn ask_answer(
     Ok(Json(v))
 }
 
+async fn push_vapid_key(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let key = st.service.push_vapid_public_key().map_err(ApiError::internal)?;
+    let enabled = st.service.push_enabled().map_err(ApiError::internal)?;
+    Ok(Json(json!({ "key": key, "enabled": enabled })))
+}
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+/// `PushSubscription.toJSON()` plus an optional device `label`.
+#[derive(Deserialize)]
+struct PushSubscribeBody {
+    endpoint: String,
+    keys: PushKeys,
+    label: Option<String>,
+    actor: Option<String>,
+}
+
+async fn push_subscribe(
+    State(st): State<AppState>,
+    Json(body): Json<PushSubscribeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = drover_core::push::PushSubscription {
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+        label: body.label.filter(|l| !l.trim().is_empty()),
+        created_at: 0,
+    };
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let saved = st
+        .service
+        .push_subscribe(&sub, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    let enabled = st.service.push_enabled().map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({
+        "subscribed": true,
+        "enabled": enabled,
+        "label": saved.label,
+        "created_at": saved.created_at,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribeBody {
+    endpoint: String,
+    actor: Option<String>,
+}
+
+async fn push_unsubscribe(
+    State(st): State<AppState>,
+    Json(body): Json<PushUnsubscribeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let removed = st
+        .service
+        .push_unsubscribe(&body.endpoint, actor)
+        .map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({ "removed": removed })))
+}
+
 #[derive(Deserialize)]
 struct EventsQuery {
     repo: Option<String>,
@@ -451,6 +520,21 @@ async fn ops_mirror_sync(State(st): State<AppState>, body: Option<Json<OpsRepoBo
     let repo = body.and_then(|b| b.0.repo);
     let svc = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || svc.sync_mirrors(repo.as_deref(), "http"))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(res).map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+async fn ops_mirror_watch(
+    State(st): State<AppState>,
+    body: Option<Json<OpsRepoBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = body.and_then(|b| b.0.repo);
+    let svc = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || svc.watch_mirrors(repo.as_deref(), "http"))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;

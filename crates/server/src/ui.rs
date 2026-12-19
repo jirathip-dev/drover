@@ -8,6 +8,7 @@ use axum::Router;
 use std::path::Path as FsPath;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const SW_JS: &str = include_str!("../web/sw.js");
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -16,6 +17,9 @@ pub fn router() -> Router<AppState> {
         .route("/board.css", get(board_css))
         .route("/app.js", get(app_js))
         .route("/scene.js", get(scene_js))
+        .route("/sw.js", get(sw_js))
+        .route("/build.js", get(build_js))
+        .route("/{file}", get(root_file))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon-180.png", get(icon_180))
         .route("/icon-192.png", get(icon_192))
@@ -94,6 +98,19 @@ async fn scene_js(State(st): State<AppState>) -> Response {
     serve_rel(st.ui_dir.as_deref(), "scene.js")
 }
 
+/// Served from the site root so its scope covers the whole UI; `--ui-dir`'s own `sw.js` wins.
+async fn sw_js(State(st): State<AppState>) -> Response {
+    let bytes = read_ui_file(st.ui_dir.as_deref(), "sw.js").unwrap_or_else(|| SW_JS.as_bytes().to_vec());
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn manifest(State(st): State<AppState>) -> Response {
     serve_rel(st.ui_dir.as_deref(), "manifest.webmanifest")
 }
@@ -124,4 +141,15 @@ async fn scheme_asset(State(st): State<AppState>, Path(path): Path<String>) -> R
 
 async fn asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
     serve_rel(st.ui_dir.as_deref(), &path)
+}
+
+async fn build_js(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "build.js")
+}
+
+async fn root_file(State(st): State<AppState>, Path(file): Path<String>) -> Response {
+    if file.contains('/') || file.contains('\\') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_rel(st.ui_dir.as_deref(), &file)
 }

@@ -1,4 +1,5 @@
 use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS};
+use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -17,6 +18,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         data TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
 
     CREATE TABLE IF NOT EXISTS queue_items (
         repo TEXT NOT NULL,
@@ -68,6 +70,27 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         line TEXT NOT NULL,
         first_seen INTEGER NOT NULL,
         PRIMARY KEY (repo, line)
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        label TEXT,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_vapid (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        private_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_escalations (
+        repo TEXT PRIMARY KEY,
+        rate_limited INTEGER NOT NULL,
+        recovery INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
     );";
 
 pub struct Store {
@@ -199,7 +222,7 @@ impl Store {
         Ok(None)
     }
 
-    pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
+    pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;
         let since_1d = now - day;
@@ -265,6 +288,22 @@ impl Store {
             for row in rows {
                 out.push(row?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Every event of `repo` whose kind is one of `kinds`, oldest first. Unlike [`Self::recent_events`] there is no
+    /// window, so state kept as events (handled runs, published releases) never ages out.
+    pub(crate) fn events_of_kinds(&self, repo: &str, kinds: &[&str]) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, ts, repo, issue, kind, actor, data
+             FROM events WHERE repo = ?1 AND kind IN (SELECT value FROM json_each(?2)) ORDER BY seq ASC",
+        )?;
+        let kinds_json = serde_json::to_string(kinds)?;
+        let rows = stmt.query_map(params![repo, kinds_json], parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -725,6 +764,94 @@ impl Store {
             params![now, name],
         )?;
         Ok(n > 0)
+    }
+
+    /// Adds or replaces the subscription for its endpoint.
+    pub fn push_subscribe(&self, sub: &PushSubscription) -> Result<PushSubscription> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label, created_at = excluded.created_at",
+            params![sub.endpoint, sub.p256dh, sub.auth, sub.label, now],
+        )?;
+        Ok(PushSubscription {
+            created_at: now,
+            ..sub.clone()
+        })
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])?;
+        Ok(n > 0)
+    }
+
+    pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT endpoint, p256dh, auth, label, created_at FROM push_subscriptions ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PushSubscription {
+                endpoint: r.get(0)?,
+                p256dh: r.get(1)?,
+                auth: r.get(2)?,
+                label: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// The stored VAPID private key (base64url scalar), storing `fresh` first if none exists yet.
+    pub(crate) fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO push_vapid (id, private_key, created_at) VALUES (1, ?1, ?2)",
+            params![fresh, Self::now_ts()],
+        )?;
+        self.push_vapid_key()?
+            .ok_or_else(|| anyhow!("VAPID key missing after insert"))
+    }
+
+    /// Stores `repo`'s (rate-limited, recovery) state and returns `(previous, stored)`; the previous state is
+    /// `(false, false)` if none, so an escalation push fires once on entry even across daemon restarts. A
+    /// `rate_limited` of `None` (unknown this tick) keeps the previous value.
+    pub(crate) fn push_escalation_swap(
+        &self,
+        repo: &str,
+        rate_limited: Option<bool>,
+        recovery: bool,
+    ) -> Result<((bool, bool), (bool, bool))> {
+        let before: (bool, bool) = self
+            .conn
+            .query_row(
+                "SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1",
+                params![repo],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let now = (rate_limited.unwrap_or(before.0), recovery);
+        self.conn.execute(
+            "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo) DO UPDATE SET
+                rate_limited = excluded.rate_limited, recovery = excluded.recovery, updated_at = excluded.updated_at",
+            params![repo, now.0, now.1, Self::now_ts()],
+        )?;
+        Ok((before, now))
+    }
+
+    pub fn push_vapid_key(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT private_key FROM push_vapid WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
     }
 }
 
