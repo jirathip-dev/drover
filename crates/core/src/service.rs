@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Send + Sync>;
 
+/// Asked to run a drive tick soon: `(repo, reason)`, `None` for every repo. The daemon installs one so a change
+/// made through the service (an answered ask, a new queue entry) is acted on without waiting for the next tick.
+pub type KickHook = Arc<dyn Fn(Option<&str>, &str) + Send + Sync>;
+
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
 pub struct DroverService {
     config: RwLock<Config>,
@@ -27,6 +31,7 @@ pub struct DroverService {
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
     /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
     drive_lock: Option<PathBuf>,
+    kick_hook: RwLock<Option<KickHook>>,
 }
 
 impl DroverService {
@@ -51,6 +56,7 @@ impl DroverService {
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
             drive_lock: Some(drive_lock_path(&config_state_db)),
+            kick_hook: RwLock::new(None),
         })
     }
 
@@ -70,6 +76,23 @@ impl DroverService {
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
             drive_lock: None,
+            kick_hook: RwLock::new(None),
+        }
+    }
+
+    /// Install the hook [`Self::kick`] calls, replacing any earlier one.
+    pub fn set_kick_hook(&self, hook: KickHook) {
+        if let Ok(mut g) = self.kick_hook.write() {
+            *g = Some(hook);
+        }
+    }
+
+    /// Ask for a drive tick of `repo` (every repo for `None`) soon. Without a hook (CLI, tests) nothing happens:
+    /// the next tick picks the change up.
+    pub fn kick(&self, repo: Option<&str>, reason: &str) {
+        let hook = self.kick_hook.read().ok().and_then(|g| g.clone());
+        if let Some(hook) = hook {
+            hook(repo, reason);
         }
     }
 
@@ -187,7 +210,9 @@ impl DroverService {
             Ok(hi) => (Some(hi.title), Some(hi.url)),
             Err(_) => (None, None),
         };
-        self.with_store(|s| s.queue_add(repo, issue, title.as_deref(), url.as_deref(), actor))
+        let entry = self.with_store(|s| s.queue_add(repo, issue, title.as_deref(), url.as_deref(), actor))?;
+        self.kick(Some(repo), "issue queued");
+        Ok(entry)
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
@@ -237,6 +262,7 @@ impl DroverService {
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);
         }
+        self.kick(Some(&ask.repo), "ask answered");
         Ok(ask)
     }
 

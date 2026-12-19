@@ -1,7 +1,10 @@
 use crate::model::LaneInfo;
 use anyhow::{anyhow, Context, Result};
-use shed_client::proto::{LsParams, Policy, ReadParams, RunParams, SendParams, TerminalInfo};
-use shed_client::{Calls, Shed};
+use serde_json::{json, Map, Value};
+use shed_client::proto::{
+    Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams, SendParams, TerminalInfo,
+};
+use shed_client::{Calls, Shed, Streamed};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,6 +25,8 @@ pub struct SpawnSpec {
     pub account: Option<String>,
     pub prompt: String,
     pub env: BTreeMap<String, String>,
+    /// The lane's MCP servers in ACP's shapes ([`lane_mcp_servers`]). The lane gets these and no others.
+    pub mcp_servers: Vec<Value>,
 }
 
 pub trait LaneRunner: Send + Sync {
@@ -96,6 +101,138 @@ fn resolve_acp_agent(agent: &str) -> String {
     }
 }
 
+/// The ACP session options for `acp`: Claude lanes load only the MCP servers drover passes (`strictMcpConfig`),
+/// never the user's global stdio servers from `~/.claude.json`, whose wrappers outlive the turn.
+fn acp_meta(acp: &str) -> Option<Map<String, Value>> {
+    if acp != "claude-acp" {
+        return None;
+    }
+    let mut meta = Map::new();
+    meta.insert("claudeCode".into(), json!({"options": {"strictMcpConfig": true}}));
+    Some(meta)
+}
+
+/// `{"K": "v"}` as ACP's `[{"name": "K", "value": "v"}]`.
+fn name_values(v: Option<&Value>) -> Value {
+    let pairs: Vec<Value> = v
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(k, val)| json!({"name": k, "value": val.as_str().map_or_else(|| val.to_string(), ToOwned::to_owned)}))
+        .collect();
+    Value::Array(pairs)
+}
+
+/// One `.mcp.json` entry in ACP's shape: stdio `{name, command, args, env}`, or `{type, name, url, headers}`.
+fn acp_mcp_server(name: &str, entry: &Value) -> Result<Value> {
+    let kind = entry.get("type").and_then(Value::as_str).unwrap_or("stdio");
+    if matches!(kind, "http" | "sse") {
+        let url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("MCP server `{name}`: {kind} server has no url"))?;
+        return Ok(json!({"type": kind, "name": name, "url": url, "headers": name_values(entry.get("headers"))}));
+    }
+    let command = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("MCP server `{name}`: stdio server has no command"))?;
+    let args = entry.get("args").cloned().unwrap_or_else(|| json!([]));
+    Ok(json!({"name": name, "command": command, "args": args, "env": name_values(entry.get("env"))}))
+}
+
+/// The MCP servers named in `names`, read from `<cwd>/.mcp.json` and turned into ACP's shapes. No names gives no
+/// servers (the file is not read); a name the file lacks is an error, so a lane never starts without a server it
+/// was configured to have.
+pub fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let src = cwd.join(".mcp.json");
+    let text = std::fs::read_to_string(&src).with_context(|| format!("reading {}", src.display()))?;
+    let all: Value = serde_json::from_str(&text).with_context(|| format!("{}: not JSON", src.display()))?;
+    names
+        .iter()
+        .map(|n| {
+            let entry = all
+                .get("mcpServers")
+                .and_then(|m| m.get(n))
+                .ok_or_else(|| anyhow!("MCP server `{n}` is not in {}", src.display()))?;
+            acp_mcp_server(n, entry)
+        })
+        .collect()
+}
+
+/// Why a Shed event should start a drive tick now, or `None` for an event drive need not react to: a lane's turn
+/// ended (`reply`), it ran `git push`, or its program exited. Replayed history never kicks.
+#[must_use]
+pub fn kick_reason(event: &Event) -> Option<&'static str> {
+    if event.replay {
+        return None;
+    }
+    match &event.kind {
+        EventKind::Reply { .. } => Some("lane turn ended"),
+        EventKind::Exited { .. } => Some("lane exited"),
+        EventKind::ToolCall {
+            title,
+            status,
+            raw_input,
+            ..
+        } if status == "completed" && is_git_push(title, raw_input.as_ref()) => Some("lane pushed"),
+        _ => None,
+    }
+}
+
+fn is_git_push(title: &str, raw_input: Option<&Value>) -> bool {
+    let command = raw_input
+        .and_then(|v| v.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    [title, command].iter().any(|t| t.contains("git push"))
+}
+
+/// Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for each event [`kick_reason`]
+/// names, `repo` being the lane's `repo` label. Reconnects after `retry` when the stream ends or Shed is down,
+/// resuming after the last event seen. Runs until `keep_going` returns false (checked at least every `retry`).
+pub fn follow_lane_events(
+    socket: &Path,
+    retry: Duration,
+    keep_going: &dyn Fn() -> bool,
+    kick: &dyn Fn(Option<&str>, &str),
+) {
+    let mut since: Option<u64> = None;
+    while keep_going() {
+        let mut labels = BTreeMap::new();
+        labels.insert(OWNER_LABEL_KEY.to_string(), OWNER_LABEL_VAL.to_string());
+        let params = EventsParams { labels, since };
+        if let Ok(stream) = Shed::at(socket).client("drover").events(&params) {
+            let mut stream = stream.tick(retry);
+            for item in stream.by_ref() {
+                match item {
+                    Streamed::Item(event) => {
+                        since = Some(event.seq);
+                        if let Some(reason) = kick_reason(&event) {
+                            kick(event.labels.get("repo").map(String::as_str), reason);
+                        }
+                    }
+                    // A gap: something may have finished unseen, so look now.
+                    Streamed::Reset(seq) => {
+                        since = Some(seq);
+                        kick(None, "shed events reset");
+                    }
+                    Streamed::Lagged(_) => kick(None, "shed events skipped"),
+                    Streamed::Quiet | Streamed::Skipped(_) => {}
+                }
+                if !keep_going() {
+                    return;
+                }
+            }
+            since = stream.since().or(since);
+        }
+        std::thread::sleep(retry);
+    }
+}
+
 impl LaneRunner for ShedRunner {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
         let mut labels = BTreeMap::new();
@@ -116,17 +253,20 @@ impl LaneRunner for ShedRunner {
         labels.insert("repo".to_string(), spec.repo.clone());
         labels.insert("issue".to_string(), spec.issue.to_string());
         labels.insert("role".to_string(), spec.role.clone());
+        let acp = resolve_acp_agent(&spec.agent);
 
         let params = RunParams {
             name: Some(spec.name.clone()),
             replace: true,
             labels,
             cwd: spec.cwd.clone(),
-            acp: Some(resolve_acp_agent(&spec.agent)),
+            acp: Some(acp.clone()),
             model: spec.model.clone(),
             account: spec.account.clone(),
             policy: Some(Policy::Allow),
             env: spec.env.clone(),
+            mcp_servers: spec.mcp_servers.clone(),
+            meta: acp_meta(&acp),
             ..RunParams::default()
         };
 

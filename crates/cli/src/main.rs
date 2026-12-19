@@ -359,6 +359,7 @@ async fn main() -> Result<()> {
                     review_agent: None,
                     review_model: None,
                     account: None,
+                    ..RepoConfig::default()
                 },
             );
             cfg.save(&cfg_path)?;

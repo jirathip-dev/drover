@@ -16,6 +16,8 @@ pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
 /// Every answer that gives a spent issue one more fix round (compared trimmed and case-insensitively). Any other
 /// non-park answer (free text, "Retry impl lane") requeues the issue without crediting a round.
 pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
+/// Lowercase phrases that mark an ask option as granting an extra fix round, whatever the rest of its wording.
+pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

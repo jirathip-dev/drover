@@ -15,6 +15,7 @@ pub mod worktree;
 
 #[cfg(test)]
 mod tests {
+    mod parity;
     mod update;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
@@ -43,7 +44,7 @@ mod tests {
             Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
         }
 
-        fn run_checks(&self, _cwd: &Path, _check_cmd: &str) -> Result<(bool, String)> {
+        fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
             Ok((self.checks_ok, if self.checks_ok { "ok".into() } else { "fail".into() }))
         }
     }
