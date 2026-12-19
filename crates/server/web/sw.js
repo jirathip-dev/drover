@@ -8,6 +8,8 @@ self.addEventListener('push', (e) => {
   e.waitUntil(self.registration.showNotification(j.title || 'drover', {
     body: j.body || '',
     tag: j.tag || undefined,
+    // A repeat alert under the same tag (a repo rate-limited again) should buzz again, not replace silently.
+    renotify: !!j.tag,
     data: j.url || '/',
   }));
 });
@@ -16,6 +18,11 @@ self.addEventListener('notificationclick', (e) => {
   const url = new URL(e.notification.data || '/', self.location.origin).href;
   e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((ws) => {
     const w = ws.find((c) => new URL(c.url).origin === self.location.origin);
-    return w ? w.navigate(url).then((n) => (n || w).focus()) : self.clients.openWindow(url);
+    if (!w) return self.clients.openWindow(url);
+    // Focus first, while the tap still counts as user activation. navigate() rejects for a tab this worker
+    // doesn't control (e.g. after a hard reload), so fall back to opening the alert's page.
+    return w.focus()
+      .then((f) => (f || w).navigate(url))
+      .catch(() => self.clients.openWindow(url));
   }));
 });
