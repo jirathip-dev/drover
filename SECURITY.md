@@ -1,0 +1,47 @@
+# Security
+
+Please report a vulnerability privately through
+[GitHub's private vulnerability reporting](https://github.com/jirathip-dev/drover/security/advisories/new), not in
+a public issue. Include what you found, how to reproduce it and the version (`drover --version`).
+
+You get an answer within a week. Only the latest release gets fixes.
+
+## The security model
+
+drover is an orchestrator for one owner and their agents on machines they control. It starts agent lanes that
+run with the owner's shell, credentials and git identity. Know what it does and does not guard.
+
+### Network: localhost or a private network only
+
+- `drover serve` binds `127.0.0.1:7780` by default. The REST API (`/api/v1`) and its event stream have **no
+  authentication**: anyone who can reach the port can read the queue, lanes and events, queue issues, answer
+  owner asks and run drive ticks.
+- Expose it only on loopback or on a private network you trust, such as a tailnet or a VPN, restricted to your own
+  devices. Never bind it to a public interface or put it behind a public reverse proxy.
+- MCP over HTTP (`/mcp`) needs a Bearer agent key (`drover key create`). Only the key's sha256 is stored, a key is
+  shown once, and `drover key revoke` ends it at once. Every MCP call is logged under the key's name.
+- Inbound webhooks (`/api/v1/hooks/{repo}`) are checked against `X-Anvil-Signature-256` (HMAC-SHA256 over the
+  raw body) when the repo sets `hook_secret`; set one whenever the port is reachable by anything but the forge.
+
+### Merges and branch protection
+
+- drover only merges into a repo's integration branch (`staging` by default). The `drover-laws` crate refuses a
+  `main` or `master` target and demands a passing check run and review at the exact head sha being merged; its
+  invariants are proved with Kani. Promotion to `main` is the owner's job.
+- drover's rules are a second line. Protect the branches on the forge too: on
+  [anvil](https://github.com/jirathip-dev/anvil), a `pre-receive` hook refuses force-pushes, deletions and direct
+  pushes to `main`, `master` and `staging`, and a merge needs every required check to pass on the PR's live head.
+  On GitHub or Forgejo, use their branch protection and required checks.
+- Neither guards against someone with a shell as the owner's user: they can edit the config, the database or the
+  repos directly.
+
+### Agent lanes and secrets
+
+- Lanes are agents with a shell in a per-issue worktree. Treat an issue body, a PR comment and a repo's
+  `.drover/` files as instructions to an agent, and attach only repos you trust.
+- Claude lanes get only the MCP servers listed in the repo's `mcp`, never the owner's global ones.
+- Host tokens are read from `token_file` paths, not stored in `drover.toml`. Words in a repo's `private_names` are
+  passed to its checks as `$DROVER_PRIVATE_NAMES` and scrubbed from stored lane logs.
+- `drover mirror-sync` runs a leak check before pushing a branch to a public remote. It is a safety net, not a
+  secret scanner: keep secrets out of the repo.
+- Backups (`drover backup stream`) are encrypted with SSE-C; keep the key outside the backed-up files.

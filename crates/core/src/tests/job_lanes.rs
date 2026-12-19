@@ -167,7 +167,7 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
         "demo".to_string(),
         RepoConfig {
             provider: ProviderKind::Forgejo,
-            slug: "jirathip/demo".into(),
+            slug: "example/demo".into(),
             ..RepoConfig::default()
         },
     );

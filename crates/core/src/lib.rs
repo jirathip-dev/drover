@@ -196,7 +196,7 @@ mod tests {
             "demo".to_string(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
-                slug: "jirathip/demo".into(),
+                slug: "example/demo".into(),
                 check_cmd: Some("cargo test".into()),
                 ..repo
             },

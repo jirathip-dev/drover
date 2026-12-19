@@ -201,7 +201,7 @@ mod tests {
             "demo".into(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
-                slug: "jirathip/demo".into(),
+                slug: "example/demo".into(),
                 check_cmd: Some("cargo test".into()),
                 max_in_flight: 2,
                 ..RepoConfig::default()
@@ -608,7 +608,7 @@ mod tests {
             "demo".into(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
-                slug: "jirathip/demo".into(),
+                slug: "example/demo".into(),
                 max_in_flight: 2,
                 ..RepoConfig::default()
             },
@@ -736,7 +736,7 @@ mod tests {
             "demo".into(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
-                slug: "jirathip/demo".into(),
+                slug: "example/demo".into(),
                 check_cmd: Some("cargo test".into()),
                 max_in_flight: 2,
                 ..RepoConfig::default()

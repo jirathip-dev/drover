@@ -145,8 +145,8 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
         s.accounts.insert(
             "claude".into(),
             vec![
-                acct("guyjrt", "at_limit"),
-                acct("jk", "signed_in"),
+                acct("alice", "at_limit"),
+                acct("bob", "signed_in"),
                 acct("old", "signed_out"),
             ],
         )
@@ -154,20 +154,20 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
     let issue = host.create_issue("Limited", "AC: done", &[])?;
     svc.queue_add("demo", issue.number, "test")?;
     svc.drive_now(Some("demo"), "test")?;
-    rate_limit(&lanes, "guyjrt")?;
+    rate_limit(&lanes, "alice")?;
 
     let rotated = svc.drive_now(Some("demo"), "test")?;
-    assert!(acted(&rotated, "rotated claude to account jk"), "{rotated:?}");
+    assert!(acted(&rotated, "rotated claude to account bob"), "{rotated:?}");
     assert!(acted(&rotated, "spawned impl lane"), "{rotated:?}");
     let account = lanes.with_state(|s| s.spawned.last().and_then(|sp| sp.account.clone()))?;
-    assert_eq!(account.as_deref(), Some("jk"));
+    assert_eq!(account.as_deref(), Some("bob"));
     let event = svc
         .recent_events(Some("demo"), 50)?
         .into_iter()
         .find(|e| e.kind == "account-rotated")
         .ok_or_else(|| anyhow!("no account-rotated event"))?;
-    assert_eq!(event.data.get("from").and_then(|v| v.as_str()), Some("guyjrt"));
-    assert_eq!(event.data.get("to").and_then(|v| v.as_str()), Some("jk"));
+    assert_eq!(event.data.get("from").and_then(|v| v.as_str()), Some("alice"));
+    assert_eq!(event.data.get("to").and_then(|v| v.as_str()), Some("bob"));
 
     // Status shows the active account and every account's quota for drover-ui.
     let status = svc.status()?;
@@ -176,8 +176,8 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
         .iter()
         .find(|a| a.provider == "claude")
         .ok_or_else(|| anyhow!("no claude accounts in status"))?;
-    assert_eq!(claude.active.as_deref(), Some("jk"));
-    assert_eq!(claude.rotation, vec!["guyjrt".to_string(), "jk".to_string()]);
+    assert_eq!(claude.active.as_deref(), Some("bob"));
+    assert_eq!(claude.rotation, vec!["alice".to_string(), "bob".to_string()]);
     assert_eq!(claude.accounts.len(), 3);
     let json = serde_json::to_value(&status)?;
     assert_eq!(
@@ -187,7 +187,7 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
     Ok(())
 }
 
-/// `demo` with `default_account = "guyjrt"` and `accounts = ["guyjrt", "jk", "work"]`.
+/// `demo` with `default_account = "alice"` and `accounts = ["alice", "bob", "work"]`.
 fn rotating_service() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
     let host = FakeHost::new();
     let lanes = Arc::new(FakeLaneRunner::new());
@@ -196,15 +196,15 @@ fn rotating_service() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> 
         "demo".to_string(),
         RepoConfig {
             provider: ProviderKind::Forgejo,
-            slug: "jirathip/demo".into(),
+            slug: "example/demo".into(),
             check_cmd: Some("cargo test".into()),
             ..RepoConfig::default()
         },
     );
     let cfg = Config {
         repo: repos,
-        default_account: Some("guyjrt".into()),
-        accounts: vec!["guyjrt".into(), "jk".into(), "work".into()],
+        default_account: Some("alice".into()),
+        accounts: vec!["alice".into(), "bob".into(), "work".into()],
         ..Config::default()
     };
     let host_clone = host.clone();
@@ -221,12 +221,12 @@ fn rotating_service() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> 
 #[test]
 fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom() -> Result<()> {
     let (svc, host, lanes) = rotating_service()?;
-    let mut jk_full = acct("jk", "signed_in");
-    jk_full.max_used_pct = Some(100);
+    let mut bob_full = acct("bob", "signed_in");
+    bob_full.max_used_pct = Some(100);
     lanes.with_state(|s| {
         s.accounts.insert(
             "claude".into(),
-            vec![acct("work", "signed_in"), acct("guyjrt", "signed_in"), jk_full],
+            vec![acct("work", "signed_in"), acct("alice", "signed_in"), bob_full],
         )
     })?;
     let issue = host.create_issue("Limited", "AC: done", &[])?;
@@ -236,11 +236,11 @@ fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom(
         lanes
             .with_state(|s| s.spawned.last().and_then(|sp| sp.account.clone()))?
             .as_deref(),
-        Some("guyjrt"),
+        Some("alice"),
         "default_account first"
     );
-    rate_limit(&lanes, "guyjrt")?;
-    // `jk` is next in the configured order but at 100%: `work` it is.
+    rate_limit(&lanes, "alice")?;
+    // `bob` is next in the configured order but at 100%: `work` it is.
     assert!(acted(
         &svc.drive_now(Some("demo"), "test")?,
         "rotated claude to account work"
@@ -250,7 +250,7 @@ fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom(
     lanes.with_state(|s| {
         s.accounts.insert(
             "claude".into(),
-            vec![acct("guyjrt", "at_limit"), acct("work", "at_limit")],
+            vec![acct("alice", "at_limit"), acct("work", "at_limit")],
         )
     })?;
     rate_limit(&lanes, "work")?;

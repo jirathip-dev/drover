@@ -356,35 +356,32 @@ mod tests {
 
     #[test]
     fn next_account_walks_the_order_from_the_current_one_and_skips_full_ones() {
-        let order: Vec<String> = ["guyjrt", "jk", "work"].map(String::from).to_vec();
+        let order: Vec<String> = ["alice", "bob", "work"].map(String::from).to_vec();
         let listed = vec![
-            acct("guyjrt", "at_limit", None),
-            acct("jk", "signed_in", Some(100)),
+            acct("alice", "at_limit", None),
+            acct("bob", "signed_in", Some(100)),
             acct("work", "signed_in", Some(10)),
         ];
-        assert_eq!(
-            next_account(&order, Some("guyjrt"), &listed, 0).as_deref(),
-            Some("work")
-        );
+        assert_eq!(next_account(&order, Some("alice"), &listed, 0).as_deref(), Some("work"));
         let all_free = vec![
-            acct("guyjrt", "signed_in", None),
-            acct("jk", "signed_in", None),
+            acct("alice", "signed_in", None),
+            acct("bob", "signed_in", None),
             acct("work", "signed_in", None),
         ];
         assert_eq!(
             next_account(&order, Some("work"), &all_free, 0).as_deref(),
-            Some("guyjrt"),
+            Some("alice"),
             "wraps"
         );
-        assert_eq!(next_account(&order, None, &all_free, 0).as_deref(), Some("guyjrt"));
-        assert_eq!(next_account(&order, Some("jk"), &listed, 0).as_deref(), Some("work"));
+        assert_eq!(next_account(&order, None, &all_free, 0).as_deref(), Some("alice"));
+        assert_eq!(next_account(&order, Some("bob"), &listed, 0).as_deref(), Some("work"));
         assert_eq!(
             next_account(&order, Some("work"), &listed, 0),
             None,
             "never the current account itself"
         );
         let unlisted = vec![acct("other", "signed_in", None)];
-        assert_eq!(next_account(&order, Some("guyjrt"), &unlisted, 0), None);
+        assert_eq!(next_account(&order, Some("alice"), &unlisted, 0), None);
     }
 
     #[test]

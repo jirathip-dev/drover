@@ -1068,3 +1068,42 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    const COMMANDS_DOC: &str = include_str!("../../../docs/commands.md");
+
+    /// Every subcommand path (`drover queue add`, `drover serve`, …) the CLI accepts.
+    fn command_paths() -> Vec<String> {
+        let mut paths = Vec::new();
+        for cmd in Cli::command().get_subcommands() {
+            let top = format!("drover {}", cmd.get_name());
+            let subs: Vec<String> = cmd
+                .get_subcommands()
+                .map(|s| format!("{top} {}", s.get_name()))
+                .collect();
+            if subs.is_empty() {
+                paths.push(top);
+            } else {
+                paths.extend(subs);
+            }
+        }
+        paths
+    }
+
+    #[test]
+    fn docs_cover_every_command() {
+        let missing: Vec<String> = command_paths()
+            .into_iter()
+            .filter(|p| !COMMANDS_DOC.contains(&format!("`{p}")))
+            .collect();
+        assert_eq!(
+            missing,
+            Vec::<String>::new(),
+            "docs/commands.md does not document these commands"
+        );
+    }
+}

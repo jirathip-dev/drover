@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>drover</title>
+  <clipPath id="tile"><rect width="512" height="512" rx="112"/></clipPath>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="#1f2a38"/>
+    <path d="M222 120 Q285 112 330 160 Q390 228 452 330 L424 326 Q366 248 318 200 Q272 156 224 146 Z" fill="#e6dcbf"/>
+    <path d="M215 138 L436 326 Q478 342 512 348 L512 512 L334 512 Q328 470 340 440 L298 428 L246 272 Z" fill="#c8995a"/>
+    <path d="M344 440 Q342 344 398 318 Q430 318 426 360 Q404 424 344 440 Z" fill="#b5864c" opacity=".6"/>
+    <path d="M176 104 L220 60 L226 128 Z" fill="#c8995a"/>
+    <path d="M194 100 L212 82 L214 106 Z" fill="#c9958b"/>
+    <path d="M215 138 Q150 162 106 190 Q64 220 60 264 Q62 302 104 310 Q182 304 250 272 L250 228 Z" fill="#c8995a"/>
+    <path d="M160 284 Q208 266 254 248 L266 282 Q222 290 186 292 Z" fill="#000" opacity=".25"/>
+    <path d="M104 232 Q72 242 62 266 Q66 304 120 312 L118 250 Z" fill="#c9958b"/>
+    <path d="M84 246 L146 180 L160 194 L98 258 Z" fill="#efe6d6"/>
+    <circle cx="88" cy="265" r="9" fill="#2a211c"/>
+    <circle cx="164" cy="193" r="13" fill="#1d1a17"/>
+    <path d="M150 176 Q172 134 216 120 Q236 128 220 146 Q192 180 150 176 Z" fill="#e6dcbf"/>
+  </g>
+</svg>

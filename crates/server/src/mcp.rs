@@ -599,3 +599,26 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::tool_definitions;
+    use serde_json::Value;
+
+    const MCP_DOC: &str = include_str!("../../../docs/mcp.md");
+
+    #[test]
+    fn docs_name_the_tool_count() {
+        let heading = format!("## The {} tools", tool_definitions().len());
+        assert!(MCP_DOC.contains(&heading), "docs/mcp.md lacks `{heading}`");
+    }
+
+    #[test]
+    fn docs_list_every_tool() {
+        for tool in tool_definitions() {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+            let row = format!("| `{name}` |");
+            assert!(MCP_DOC.contains(&row), "docs/mcp.md has no row for `{name}`");
+        }
+    }
+}

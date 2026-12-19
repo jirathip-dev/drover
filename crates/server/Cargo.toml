@@ -4,6 +4,7 @@ description = "Typed /api/v1 HTTP + SSE server, JSON-RPC MCP server (stdio & Str
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [lints]
