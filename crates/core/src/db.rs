@@ -385,9 +385,6 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
-        if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
-            return Ok(existing);
-        }
         let now = Self::now_ts();
         let next_n: i64 = self.conn.query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
         let id = format!("q{next_n}");
@@ -427,19 +424,37 @@ impl Store {
         })
     }
 
-    /// The oldest open ask for the same `(repo, issue, kind)`, so repeated drive ticks reuse one card
-    /// instead of stacking duplicates. Fleet-wide asks (`issue: None`) are never deduplicated: several
+    /// Drive's own asks: reuses the oldest open ask for the same `(repo, issue, kind)` so repeated drive
+    /// ticks keep one card instead of stacking duplicates, else opens a new one. Explicit asks from the CLI,
+    /// API and MCP go through [`Store::create_ask`] and are never merged into an existing card.
+    pub(crate) fn open_or_reuse_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
+            return Ok(existing);
+        }
+        self.create_ask(repo, issue, kind, question, options, actor)
+    }
+
+    /// The oldest open ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
     /// distinct fleet questions of one kind can be open at once.
     fn find_open_ask(&self, repo: &str, issue: Option<u64>, kind: &str) -> Result<Option<AskRecord>> {
         let Some(issue_n) = issue else {
             return Ok(None);
         };
+        let issue_i = i64::try_from(issue_n).map_err(|e| anyhow!("issue number {issue_n} out of range: {e}"))?;
         self.conn
             .query_row(
                 "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
                  FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open'
                  ORDER BY created_at ASC, rowid ASC LIMIT 1",
-                params![repo, i64::try_from(issue_n).unwrap_or(0), kind],
+                params![repo, issue_i, kind],
                 parse_ask_row,
             )
             .optional()
@@ -518,8 +533,8 @@ impl Store {
         })
     }
 
-    /// Moves the ask's issue on after an answer: a `"Park …"` answer parks it, any other answer requeues a
-    /// `WaitingAsk` issue.
+    /// Moves a `WaitingAsk` issue on after its ask is answered: a park answer parks it, any other answer
+    /// requeues it. Issues in any other stage (e.g. a live impl or review lane) are left alone.
     fn apply_answer_to_queue(&self, ask: &AskRecord, resolved: &str, actor: &str, now: i64) -> Result<()> {
         let Some(issue_n) = ask.issue else {
             return Ok(());
@@ -527,7 +542,10 @@ impl Store {
         let Some(mut entry) = self.queue_get(&ask.repo, issue_n)? else {
             return Ok(());
         };
-        if is_park_answer(resolved) && !entry.stage.is_terminal() {
+        if entry.stage != IssueStage::WaitingAsk {
+            return Ok(());
+        }
+        if is_park_answer(resolved) {
             entry.stage = IssueStage::Parked;
             entry.waiting = Some(format!("parked by ask {}", ask.id));
             entry.updated_at = now;
@@ -539,7 +557,7 @@ impl Store {
                 actor,
                 &serde_json::json!({"ask": ask.id, "answer": resolved}),
             )?;
-        } else if entry.stage == IssueStage::WaitingAsk {
+        } else {
             entry.stage = IssueStage::Queued;
             entry.waiting = None;
             entry.updated_at = now;
@@ -601,12 +619,11 @@ impl Store {
     }
 }
 
-/// An ask answer that parks the issue (e.g. the `"Park issue"` option), matched case-insensitively.
+/// An ask answer that parks the issue: exactly `"Park"` or the `"Park issue"` option, case-insensitive and
+/// trimmed. Free text that merely starts with "park" (e.g. "Parking lot is fine, use B") does not park.
 fn is_park_answer(answer: &str) -> bool {
-    answer
-        .trim_start()
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("park"))
+    let a = answer.trim();
+    a.eq_ignore_ascii_case("park") || a.eq_ignore_ascii_case("park issue")
 }
 
 fn hash_token(token: &str) -> String {

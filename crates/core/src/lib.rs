@@ -210,8 +210,8 @@ mod tests {
         host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
     }
 
-    #[test]
-    fn mark_merged_closes_linked_issue_on_host() -> Result<()> {
+    /// A tracked PR merged on the host outside drover, with `fail_close` making the host refuse to close.
+    fn drive_merged_elsewhere(fail_close: bool) -> Result<(Store, FakeHost, u64)> {
         let store = Store::open_memory()?;
         let fake_host = FakeHost::new();
         let issue = fake_host.create_issue("Merged elsewhere", "", &[])?;
@@ -222,8 +222,8 @@ mod tests {
                 p.state = "merged".into();
                 p.issue = Some(issue.number);
             }
+            s.fail_close_issue = fail_close;
         })?;
-        // drover tracked the PR; someone merged it on the host outside drover.
         let mut entry = store
             .queue_get("demo", issue.number)?
             .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
@@ -248,7 +248,28 @@ mod tests {
             store.queue_get("demo", issue.number)?.map(|e| e.stage),
             Some(IssueStage::Merged)
         );
-        assert_eq!(issue_state(&fake_host, issue.number)?.as_deref(), Some("closed"));
+        Ok((store, fake_host, issue.number))
+    }
+
+    #[test]
+    fn mark_merged_closes_linked_issue_on_host() -> Result<()> {
+        let (store, fake_host, issue) = drive_merged_elsewhere(false)?;
+        assert_eq!(issue_state(&fake_host, issue)?.as_deref(), Some("closed"));
+        assert!(!store
+            .recent_events(Some("demo"), 100)?
+            .iter()
+            .any(|e| e.kind == "close-issue-failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_merged_logs_a_failed_issue_close() -> Result<()> {
+        let (store, fake_host, issue) = drive_merged_elsewhere(true)?;
+        assert_eq!(issue_state(&fake_host, issue)?.as_deref(), Some("open"));
+        assert!(store
+            .recent_events(Some("demo"), 100)?
+            .iter()
+            .any(|e| e.kind == "close-issue-failed" && e.issue == Some(issue)));
         Ok(())
     }
 
@@ -278,32 +299,75 @@ mod tests {
         assert_eq!(entry.as_ref().map(|e| e.stage), Some(IssueStage::Parked));
         assert!(entry.and_then(|e| e.waiting).is_some_and(|w| w.contains(&parked.id)));
 
+        // The "Park issue" option picked by number parks too.
+        let by_number = waiting_ask(&store, 6)?;
+        store.answer_ask(&by_number.id, "2", "owner")?;
+        assert_eq!(store.queue_get("demo", 6)?.map(|e| e.stage), Some(IssueStage::Parked));
+
         let retried = waiting_ask(&store, 8)?;
         store.answer_ask(&retried.id, "Retry", "owner")?;
         assert_eq!(store.queue_get("demo", 8)?.map(|e| e.stage), Some(IssueStage::Queued));
+
+        // Free text that only starts with "park" is not a park answer.
+        let free_text = waiting_ask(&store, 5)?;
+        store.answer_ask(&free_text.id, "Parking lot is fine, use B", "owner")?;
+        assert_eq!(store.queue_get("demo", 5)?.map(|e| e.stage), Some(IssueStage::Queued));
         Ok(())
     }
 
     #[test]
-    fn open_ask_is_reused_for_same_repo_issue_kind() -> Result<()> {
+    fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
+        let store = Store::open_memory()?;
+        let ask = waiting_ask(&store, 4)?;
+        let mut entry = store
+            .queue_get("demo", 4)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        // The issue moved on (a live impl lane) before the owner answered.
+        entry.stage = IssueStage::Impl;
+        store.queue_upsert(&entry)?;
+        store.answer_ask(&ask.id, "Park issue", "owner")?;
+        assert_eq!(store.queue_get("demo", 4)?.map(|e| e.stage), Some(IssueStage::Impl));
+        Ok(())
+    }
+
+    #[test]
+    fn drive_asks_reuse_an_open_ask_for_same_repo_issue_kind() -> Result<()> {
         let store = Store::open_memory()?;
         let first = waiting_ask(&store, 9)?;
-        let again = store.create_ask("demo", Some(9), "recovery", "Stuck again?", &[], "drover")?;
+        let again = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck again?", &[], "drover")?;
         assert_eq!(again.id, first.id);
         assert_eq!(again.question, first.question);
         assert_eq!(store.list_asks(Some("demo"), true)?.len(), 1);
 
         // A different kind, or the same kind once the first is answered, opens a fresh ask.
-        let other = store.create_ask("demo", Some(9), "design", "Pick a design", &[], "drover")?;
+        let other = store.open_or_reuse_ask("demo", Some(9), "design", "Pick a design", &[], "drover")?;
         assert_ne!(other.id, first.id);
         store.answer_ask(&first.id, "Retry", "owner")?;
-        let fresh = store.create_ask("demo", Some(9), "recovery", "Stuck a third time?", &[], "drover")?;
+        let fresh = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck a third time?", &[], "drover")?;
         assert_ne!(fresh.id, first.id);
 
         // Fleet-wide asks (no issue) are never merged together.
-        let a = store.create_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
-        let b = store.create_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
+        let a = store.open_or_reuse_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
+        let b = store.open_or_reuse_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
         assert_ne!(a.id, b.id);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_asks_are_never_merged_into_an_open_ask() -> Result<()> {
+        let store = Store::open_memory()?;
+        let first = waiting_ask(&store, 3)?;
+        // CLI, `/api/v1/asks` and MCP call `create_ask`: a second question of the same kind keeps its own card.
+        let second = store.create_ask("demo", Some(3), "recovery", "A different question", &[], "owner")?;
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.question, "A different question");
+        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
+        store.answer_ask(&first.id, "Retry", "owner")?;
+        let open = store.list_asks(Some("demo"), true)?;
+        assert_eq!(
+            open.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec![second.id.as_str()]
+        );
         Ok(())
     }
 
