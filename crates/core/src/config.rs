@@ -190,6 +190,10 @@ pub struct Config {
     pub backup: Option<BackupConfig>,
     #[serde(default)]
     pub default_account: Option<String>,
+    /// Shed accounts to rotate through, in order, when a lane is rate-limited or out of quota (#23). Empty uses the
+    /// signed-in accounts `shed account ls` lists for the lane's provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<String>,
     #[serde(default)]
     pub policy_file: Option<PathBuf>,
     #[serde(default)]
@@ -352,6 +356,10 @@ pub struct RepoConfig {
     /// Max fix rounds before escalating to an owner ask (default: 3).
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
+    /// Seconds a live lane may go without new output before drover nudges it once, then closes and respawns it
+    /// (at most `max_rounds` times before an owner ask). `0` disables (default: 1200).
+    #[serde(default = "default_stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
     /// Opt-in repeated-failure recovery mode (#3392).
     #[serde(default = "default_true")]
     pub auto_recovery: bool,
@@ -436,6 +444,7 @@ impl Default for RepoConfig {
             check_cmd: None,
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
+            stall_timeout_secs: default_stall_timeout_secs(),
             auto_recovery: true,
             paused: false,
             update_before_review: true,
@@ -578,6 +587,7 @@ impl Default for Config {
             drive_lock_wait_ms: default_drive_lock_wait_ms(),
             backup: None,
             default_account: None,
+            accounts: Vec::new(),
             policy_file: None,
             host_tools: Vec::new(),
             webhook: Vec::new(),
@@ -763,6 +773,10 @@ fn default_max_heavy() -> usize {
 
 fn default_max_rounds() -> u32 {
     3
+}
+
+fn default_stall_timeout_secs() -> u64 {
+    1200
 }
 
 fn default_true() -> bool {

@@ -342,6 +342,7 @@ mod tests {
             cwd: String::new(),
             exit: None,
             acp: None,
+            account: None,
         }
     }
 

@@ -6,6 +6,7 @@ use crate::flow::{
 };
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
+use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
     CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE,
     PARK_OPTION,
@@ -233,7 +234,8 @@ struct LaneCtx<'a> {
     lanes: &'a dyn LaneRunner,
     host_tools: &'a [HostToolConfig],
     policy_file: Option<&'a Path>,
-    default_account: Option<&'a str>,
+    store: &'a Store,
+    accounts: LaneAccounts<'a>,
 }
 
 impl LaneCtx<'_> {
@@ -260,6 +262,7 @@ impl LaneCtx<'_> {
         };
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
+        let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
         self.lanes.spawn_lane(&SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
@@ -268,10 +271,7 @@ impl LaneCtx<'_> {
             cwd,
             agent,
             model,
-            account: cfg
-                .account
-                .clone()
-                .or_else(|| self.default_account.map(ToString::to_string)),
+            account,
             prompt,
             env: cfg.lane_env(),
             mcp_servers,
@@ -711,7 +711,18 @@ pub fn drive_repo(
     worktrees: &dyn WorktreeManager,
     actor: &str,
 ) -> Result<DriveReport> {
-    drive_repo_with_context(repo_name, cfg, store, host, lanes, worktrees, actor, &[], None, None)
+    drive_repo_with_context(
+        repo_name,
+        cfg,
+        store,
+        host,
+        lanes,
+        worktrees,
+        actor,
+        &[],
+        None,
+        LaneAccounts::default(),
+    )
 }
 
 #[allow(
@@ -728,7 +739,7 @@ pub fn drive_repo_with_context(
     actor: &str,
     host_tools: &[HostToolConfig],
     policy_file: Option<&Path>,
-    default_account: Option<&str>,
+    accounts: LaneAccounts<'_>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -749,7 +760,8 @@ pub fn drive_repo_with_context(
         lanes,
         host_tools,
         policy_file,
-        default_account,
+        store,
+        accounts,
     };
     let verify_enabled = cfg.roles.iter().any(|r| r.eq_ignore_ascii_case("verify"));
     let pre_impl_enabled = PreImplStage::ALL
@@ -768,6 +780,7 @@ pub fn drive_repo_with_context(
         };
         let Some(lane) = lane_by_name.get(&lane_name) else {
             // Lane disappeared from shed — clear stale reference so flow can recover.
+            store.lane_watch_forget(&lane_name)?;
             entry.lane = None;
             entry.updated_at = Store::now_ts();
             store.queue_upsert(entry)?;
@@ -835,12 +848,24 @@ pub fn drive_repo_with_context(
             )?;
         }
         drop(lanes.close_lane(&lane_name));
+        store.lane_watch_forget(&lane_name)?;
         entry.lane = None;
         entry.updated_at = Store::now_ts();
         store.queue_upsert(entry)?;
     }
 
-    // Listed after harvest: an ask a harvest just opened must stop this tick from respawning its lane.
+    // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
+    let watch = Watch {
+        repo_name,
+        cfg,
+        store,
+        lanes,
+        accounts,
+        actor,
+        now: Store::now_ts(),
+    };
+    watch_lanes(&watch, &mut entries, &lane_by_name, &mut report)?;
+    // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
     let open_asks = store.list_asks(Some(repo_name), true)?;
 
     // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.

@@ -22,6 +22,7 @@ fn lane(name: &str, issue: u64, state: &str) -> LaneInfo {
         cwd: String::new(),
         exit: None,
         acp: None,
+        account: None,
     }
 }
 

@@ -4,16 +4,17 @@ use crate::db::Store;
 use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::host::{build_host, civil_date, RepoHost};
+use crate::liveness::{rotation_order, LaneAccounts};
 use crate::model::{
-    AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr, IssueStage, LandHold,
-    LaneInfo, QueueEntry, RepoStatus, StatusSnapshot, FLEET_SCOPE,
+    AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr,
+    IssueStage, LandHold, LaneInfo, QueueEntry, RepoStatus, StatusSnapshot, FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
-use crate::shed::{LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -199,8 +200,28 @@ impl DroverService {
         Ok(arc)
     }
 
+    /// Each configured provider's accounts as Shed lists them, read outside the store lock; a provider Shed can't
+    /// list shows none.
+    fn list_accounts(&self) -> Result<Vec<(String, Vec<AccountInfo>)>> {
+        let cfg_all = self.read_cfg()?;
+        let providers: BTreeSet<String> = cfg_all
+            .repo
+            .values()
+            .flat_map(|r| std::iter::once(&r.agent).chain(r.review_agent.as_ref()))
+            .map(|a| provider_of(a))
+            .collect();
+        Ok(providers
+            .into_iter()
+            .map(|p| {
+                let listed = self.lanes.accounts(&p).unwrap_or_default();
+                (p, listed)
+            })
+            .collect())
+    }
+
     pub fn status(&self) -> Result<StatusSnapshot> {
         let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed_accounts = self.list_accounts()?;
         self.with_read_store(|store| {
             let all_asks = store.list_asks(None, true)?;
             let recent_events = store.recent_events(None, 30)?;
@@ -231,12 +252,14 @@ impl DroverService {
                     web_url: rcfg.web_base(),
                 });
             }
+            let accounts = account_summaries(store, &cfg_all, listed_accounts)?;
             Ok(StatusSnapshot {
                 now: Store::now_ts(),
                 repos,
                 active_lanes,
                 open_asks: all_asks,
                 recent_events,
+                accounts,
             })
         })
     }
@@ -706,7 +729,10 @@ impl DroverService {
                     actor,
                     &cfg_all.host_tools,
                     cfg_all.policy_file.as_deref(),
-                    cfg_all.default_account.as_deref(),
+                    LaneAccounts {
+                        default: cfg_all.default_account.as_deref(),
+                        rotation: &cfg_all.accounts,
+                    },
                 );
                 let opened: Vec<AskRecord> = store
                     .list_asks(Some(&name), true)?
@@ -1042,4 +1068,24 @@ fn acquire_drive_lock(path: &std::path::Path, wait: std::time::Duration) -> Resu
 
 fn active_in_flight_cap(cfg: &Config) -> usize {
     cfg.repo.values().filter(|r| !r.paused).map(|r| r.max_in_flight).sum()
+}
+
+/// `/api/v1/status`'s `accounts`: per provider, the account new lanes start on (the last rotation's pick, else
+/// `default_account`), the rotation order and what Shed lists.
+fn account_summaries(
+    store: &Store,
+    cfg: &Config,
+    listed: Vec<(String, Vec<AccountInfo>)>,
+) -> Result<Vec<AccountSummary>> {
+    listed
+        .into_iter()
+        .map(|(provider, accounts)| {
+            Ok(AccountSummary {
+                active: store.active_account(&provider)?.or_else(|| cfg.default_account.clone()),
+                rotation: rotation_order(&cfg.accounts, &accounts),
+                provider,
+                accounts,
+            })
+        })
+        .collect()
 }

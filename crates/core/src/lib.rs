@@ -7,6 +7,7 @@ pub mod drive;
 pub mod flow;
 pub mod host;
 pub mod lessons;
+pub mod liveness;
 mod lockfile;
 pub mod mirror_watch;
 pub mod model;
@@ -43,6 +44,7 @@ pub fn version_line() -> String {
 mod tests {
     mod events_page;
     mod job_lanes;
+    mod liveness;
     mod ops;
     mod parity;
     mod review_findings;
@@ -1917,6 +1919,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     exit: None,
                     acp: None,
+                    account: None,
                 },
             );
         })

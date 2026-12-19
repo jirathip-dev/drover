@@ -86,6 +86,17 @@ FOO = "bar"
 
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with `strictMcpConfig`.
 
+### Stalled lanes and account rotation
+
+```toml
+accounts = ["guyjrt", "jk", "work"]   # rotation order; empty: the signed-in accounts `shed account ls` lists
+
+[repo.my-repo]
+stall_timeout_secs = 1200             # 0 turns the stall watch off
+```
+
+Each drive tick fingerprints every live lane's recent output. A lane with no new output for `stall_timeout_secs` is nudged once; still silent a timeout later, it is closed and its stage respawned, at most `max_rounds` times before an owner ask (`lane-stalled` events). New output a timeout or more after the nudge or respawn counts as recovery: the lane's next silence is nudged again, and its respawn count starts over. A lane that reports `rate-limited` makes drover switch to the next account in `accounts` that Shed shows with headroom (signed in, no running limit, every usage window under 100%) and respawn it there (`account-rotated`). New lanes of that provider then start on the picked account, ahead of `[repo].account` and `default_account`. `/api/v1/status` lists each provider's active account, rotation order and quota under `accounts`.
+
 ## Operations
 
 | Command | What it does |

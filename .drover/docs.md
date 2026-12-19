@@ -6,3 +6,4 @@
 - `crates/cli`: Single `drover` binary; operations commands (`doctor`, `waiting`, `amend`, `land`, `clean`, `triage`, `lessons`) in `docs/operations.md`, backed by `crates/core/src/{doctor,waiting,amend,clean,triage,lessons}.rs`.
 - Releases and services (#17): `.github/workflows/{ci,release}.yml` publish `build-<sha7>` / `build-staging-<sha7>`. `crates/core/src/self_update.rs` (`drover self-update`) installs them, using `release.rs`. `timer.rs` (`drover timer`) writes the launchd/systemd jobs through `farrier-service`. `ui_sync.rs` keeps `ui_dir` on `ui_sync_repo`'s integration branch.
 - Jobs (`crates/core/src/ops.rs`): built-in `nightly` and `rethink` (`crates/core/src/rethink.rs`, see `docs/jobs.md`) plus configured `[repo.<r>.job.<name>]` jobs.
+- Lane liveness (#23): `crates/core/src/liveness.rs` nudges, respawns or escalates silent lanes (`stall_timeout_secs`) and rotates rate-limited lanes to the next Shed account with headroom (`accounts`).

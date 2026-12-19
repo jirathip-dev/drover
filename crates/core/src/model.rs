@@ -145,6 +145,9 @@ pub struct LaneInfo {
     pub cwd: String,
     pub exit: Option<i32>,
     pub acp: Option<String>,
+    /// The Shed account the lane runs on, when it was started on one by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl LaneInfo {
@@ -281,6 +284,51 @@ pub struct StatusSnapshot {
     pub active_lanes: Vec<LaneInfo>,
     pub open_asks: Vec<AskRecord>,
     pub recent_events: Vec<EventRecord>,
+    /// Per provider: the account new lanes start on and each account's quota (#23).
+    #[serde(default)]
+    pub accounts: Vec<AccountSummary>,
+}
+
+/// One Shed account and what Shed last read of its quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub name: String,
+    /// Shed's account flow state: `signed_out`, `signed_in`, `at_limit` or `switched`; `unknown` without one.
+    pub state: String,
+    /// While at its limit: when the limit ends, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_until: Option<u64>,
+    /// The fullest usage window's percentage used, when Shed has a reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_used_pct: Option<u32>,
+    /// Its end date is today or past, so Shed's `auto` skips it too.
+    #[serde(default)]
+    pub ending: bool,
+    /// Terminals on it now.
+    #[serde(default)]
+    pub runs: u32,
+}
+
+impl AccountInfo {
+    /// Signed in, not at a limit that is still running at `now`, and not at 100% of any usage window.
+    #[must_use]
+    pub(crate) fn has_headroom(&self, now: u64) -> bool {
+        self.state == "signed_in"
+            && !self.ending
+            && self.limited_until.is_none_or(|t| t <= now)
+            && self.max_used_pct.is_none_or(|p| p < 100)
+    }
+}
+
+/// `/api/v1/status`'s account section for one provider (an agent such as `claude`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub provider: String,
+    /// The account drover starts new lanes on: the last rotation's pick, else `default_account`.
+    pub active: Option<String>,
+    /// The rotation order: the configured `accounts`, else the signed-in accounts Shed lists.
+    pub rotation: Vec<String>,
+    pub accounts: Vec<AccountInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

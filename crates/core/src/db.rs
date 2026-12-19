@@ -99,6 +99,21 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS lane_watch (
+        lane TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        changed_at INTEGER NOT NULL,
+        nudged INTEGER NOT NULL DEFAULT 0,
+        respawns INTEGER NOT NULL DEFAULT 0,
+        since INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS active_accounts (
+        provider TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS land_holds (
         scope TEXT PRIMARY KEY,
         reason TEXT NOT NULL,
@@ -108,6 +123,17 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
 
 pub struct Store {
     conn: Connection,
+}
+
+/// What drover has seen of one live lane's output (#23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneWatch {
+    /// When its output fingerprint last changed (or it was nudged), unix seconds.
+    pub changed_at: i64,
+    /// It has been nudged since it was (re)spawned or last recovered.
+    pub nudged: bool,
+    /// Stall respawns of the lane under this name since it last recovered.
+    pub respawns: u32,
 }
 
 impl Store {
@@ -142,6 +168,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
 
@@ -991,6 +1018,111 @@ impl Store {
         Ok((before, now))
     }
 
+    /// Records lane `lane`'s output `fingerprint` at `now` and returns its watch: `changed_at` moves to `now` when the
+    /// fingerprint differs from the last one (or the lane is new).
+    ///
+    /// New output at least `recover_secs` after the lane was nudged or (re)spawned shows it working again past any
+    /// echo of the nudge itself: its nudge flag and respawn count reset, so a later silence starts over with a nudge
+    /// and a long-lived lane's quiet spells don't add up to an escalation.
+    pub(crate) fn lane_watch_observe(
+        &self,
+        lane: &str,
+        fingerprint: &str,
+        now: i64,
+        recover_secs: i64,
+    ) -> Result<LaneWatch> {
+        // SQLite evaluates every SET expression against the row as it was before the update.
+        self.conn.execute(
+            "INSERT INTO lane_watch (lane, fingerprint, changed_at, since) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(lane) DO UPDATE SET
+                nudged = CASE WHEN fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
+                    THEN 0 ELSE nudged END,
+                respawns = CASE WHEN fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
+                    THEN 0 ELSE respawns END,
+                changed_at = CASE WHEN fingerprint = excluded.fingerprint THEN changed_at ELSE excluded.changed_at END,
+                fingerprint = excluded.fingerprint",
+            params![lane, fingerprint, now, recover_secs],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT changed_at, nudged, respawns FROM lane_watch WHERE lane = ?1",
+                params![lane],
+                |r| {
+                    Ok(LaneWatch {
+                        changed_at: r.get(0)?,
+                        nudged: r.get(1)?,
+                        respawns: r.get(2)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    /// Sets `lane`'s last change and nudge flag, and counts its recovery from `changed_at`: a nudge at `now` makes its
+    /// silence, and the wait before new output counts as recovery, start from the nudge.
+    pub(crate) fn lane_watch_set(&self, lane: &str, changed_at: i64, nudged: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE lane_watch SET nudged = ?3, changed_at = ?2, since = ?2 WHERE lane = ?1",
+            params![lane, changed_at, nudged],
+        )?;
+        Ok(())
+    }
+
+    /// Counts one stall respawn of `lane` and starts its watch afresh for the lane that replaces it; returns the
+    /// respawns so far.
+    pub(crate) fn lane_watch_respawned(&self, lane: &str, now: i64) -> Result<u32> {
+        self.conn.execute(
+            "INSERT INTO lane_watch (lane, fingerprint, changed_at, nudged, respawns, since) VALUES (?1, '', ?2, 0, 1, ?2)
+             ON CONFLICT(lane) DO UPDATE SET
+                fingerprint = '', changed_at = ?2, nudged = 0, respawns = respawns + 1, since = ?2",
+            params![lane, now],
+        )?;
+        self.conn
+            .query_row("SELECT respawns FROM lane_watch WHERE lane = ?1", params![lane], |r| {
+                r.get(0)
+            })
+            .map_err(Into::into)
+    }
+
+    /// Forgets `lane`'s watch: it ended, was escalated, or moved account.
+    pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM lane_watch WHERE lane = ?1", params![lane])?;
+        Ok(())
+    }
+
+    /// Forgets every watch whose lane no queue entry holds any more, however the entry let go of it (harvest, park,
+    /// merge, a CLI verb), so a later lane under the same name starts with no nudge and no respawns.
+    pub(crate) fn lane_watch_prune(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM lane_watch WHERE lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The account the last rotation picked for `provider`, if any.
+    pub(crate) fn active_account(&self, provider: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT account FROM active_accounts WHERE provider = ?1",
+                params![provider],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Makes `account` the one new `provider` lanes start on.
+    pub(crate) fn set_active_account(&self, provider: &str, account: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO active_accounts (provider, account, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at",
+            params![provider, account, Self::now_ts()],
+        )?;
+        Ok(())
+    }
+
     pub fn push_vapid_key(&self) -> Result<Option<String>> {
         self.conn
             .query_row("SELECT private_key FROM push_vapid WHERE id = 1", [], |r| r.get(0))
@@ -1134,4 +1266,27 @@ fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
         created_at: r.get(9)?,
         answered_at: r.get(10)?,
     })
+}
+
+// Test-only helpers live at the end of the file: gatekeeper's test-sleeps gate treats every line after a file's
+// first `#[cfg(test)]` as test code.
+#[cfg(test)]
+impl Store {
+    /// Moves `lane`'s last change and its nudge or (re)spawn `secs` into the past.
+    pub(crate) fn lane_watch_backdate(&self, lane: &str, secs: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE lane_watch SET changed_at = changed_at - ?2, since = since - ?2 WHERE lane = ?1",
+            params![lane, secs],
+        )?;
+        Ok(())
+    }
+
+    /// Moves only `lane`'s last change `secs` into the past.
+    pub(crate) fn lane_watch_backdate_silence(&self, lane: &str, secs: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE lane_watch SET changed_at = changed_at - ?2 WHERE lane = ?1",
+            params![lane, secs],
+        )?;
+        Ok(())
+    }
 }

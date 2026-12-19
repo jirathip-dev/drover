@@ -1,0 +1,353 @@
+//! Silent lanes are nudged, respawned and escalated; rate-limited lanes move to an account with headroom (#23).
+
+use super::{acted, demo_service, DummyWorktree};
+use crate::config::{Config, ProviderKind, RepoConfig};
+use crate::db::Store;
+use crate::host::fake::FakeHost;
+use crate::host::RepoHost;
+use crate::liveness::fingerprint;
+use crate::model::{AccountInfo, IssueStage};
+use crate::service::DroverService;
+use crate::shed::FakeLaneRunner;
+use anyhow::{anyhow, Result};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const LANE: &str = "drv-demo-1-impl";
+
+/// Moves the impl lane's last output, and its nudge or spawn, `secs` into the past, as if it had been silent that
+/// long.
+fn backdate(svc: &DroverService, secs: i64) -> Result<()> {
+    svc.with_store_ro(|s| s.lane_watch_backdate(LANE, secs))?
+}
+
+/// Gives the impl lane new output.
+fn progress(lanes: &FakeLaneRunner, tail: &str) -> Result<()> {
+    lanes.with_state(|s| {
+        s.tails.insert(LANE.into(), tail.into());
+    })
+}
+
+fn stalled_actions(svc: &DroverService) -> Result<Vec<String>> {
+    Ok(svc
+        .recent_events(Some("demo"), 100)?
+        .into_iter()
+        .rev()
+        .filter(|e| e.kind == "lane-stalled")
+        .filter_map(|e| e.data.get("action").and_then(|a| a.as_str()).map(ToOwned::to_owned))
+        .collect())
+}
+
+fn spawned(lanes: &FakeLaneRunner) -> Result<usize> {
+    lanes.with_state(|s| s.spawned.len())
+}
+
+fn acct(name: &str, state: &str) -> AccountInfo {
+    AccountInfo {
+        name: name.into(),
+        state: state.into(),
+        limited_until: None,
+        max_used_pct: None,
+        ending: false,
+        runs: 0,
+    }
+}
+
+/// Marks the impl lane rate-limited on `account`.
+fn rate_limit(lanes: &FakeLaneRunner, account: &str) -> Result<()> {
+    lanes.with_state(|s| {
+        if let Some(l) = s.lanes.get_mut(LANE) {
+            l.state = "rate-limited".into();
+            l.account = Some(account.into());
+        }
+    })
+}
+
+#[test]
+fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        max_rounds: 1,
+        ..RepoConfig::default()
+    })?;
+    let issue = host.create_issue("Quiet", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
+
+    // Output within the timeout: nothing happens.
+    let quiet = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&quiet, "silent"), "{quiet:?}");
+
+    backdate(&svc, 1300)?;
+    let nudged = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&nudged, "silent 1300s, nudged"), "{nudged:?}");
+    assert_eq!(lanes.with_state(|s| s.sent.len())?, 1);
+    assert_eq!(spawned(&lanes)?, 1);
+
+    // Still silent a timeout after the nudge: closed and respawned in the same tick.
+    backdate(&svc, 1300)?;
+    let respawned = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&respawned, "closed for respawn 1/1"), "{respawned:?}");
+    assert!(acted(&respawned, "spawned impl lane"), "{respawned:?}");
+    assert_eq!(spawned(&lanes)?, 2);
+
+    // The respawned lane gets its own nudge, then max_rounds is spent: an owner ask.
+    svc.drive_now(Some("demo"), "test")?;
+    backdate(&svc, 1300)?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
+    backdate(&svc, 1300)?;
+    let escalated = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&escalated, "escalated ask"), "{escalated:?}");
+    assert_eq!(spawned(&lanes)?, 2, "no respawn past max_rounds");
+    let entry = svc
+        .with_store_ro(|s| s.queue_get("demo", issue.number))??
+        .ok_or_else(|| anyhow!("entry gone"))?;
+    assert_eq!(entry.stage, IssueStage::WaitingAsk);
+    assert!(lanes.with_state(|s| s.lanes.is_empty())?, "stalled lane closed");
+    assert_eq!(stalled_actions(&svc)?, vec!["nudge", "respawn", "nudge", "escalate"]);
+    Ok(())
+}
+
+#[test]
+fn a_stall_timeout_of_zero_never_touches_a_lane() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        stall_timeout_secs: 0,
+        ..RepoConfig::default()
+    })?;
+    let issue = host.create_issue("Quiet", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    backdate(&svc, 100_000)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(stalled_actions(&svc)?, Vec::<String>::new());
+    assert_eq!(lanes.with_state(|s| s.sent.len())?, 0);
+    Ok(())
+}
+
+#[test]
+fn new_output_keeps_a_lane_from_counting_as_silent() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Busy", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    backdate(&svc, 1300)?;
+    lanes.with_state(|s| s.tails.insert(LANE.into(), "compiling...".into()))?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(stalled_actions(&svc)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    lanes.with_state(|s| {
+        s.accounts.insert(
+            "claude".into(),
+            vec![
+                acct("guyjrt", "at_limit"),
+                acct("jk", "signed_in"),
+                acct("old", "signed_out"),
+            ],
+        )
+    })?;
+    let issue = host.create_issue("Limited", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    rate_limit(&lanes, "guyjrt")?;
+
+    let rotated = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&rotated, "rotated claude to account jk"), "{rotated:?}");
+    assert!(acted(&rotated, "spawned impl lane"), "{rotated:?}");
+    let account = lanes.with_state(|s| s.spawned.last().and_then(|sp| sp.account.clone()))?;
+    assert_eq!(account.as_deref(), Some("jk"));
+    let event = svc
+        .recent_events(Some("demo"), 50)?
+        .into_iter()
+        .find(|e| e.kind == "account-rotated")
+        .ok_or_else(|| anyhow!("no account-rotated event"))?;
+    assert_eq!(event.data.get("from").and_then(|v| v.as_str()), Some("guyjrt"));
+    assert_eq!(event.data.get("to").and_then(|v| v.as_str()), Some("jk"));
+
+    // Status shows the active account and every account's quota for drover-ui.
+    let status = svc.status()?;
+    let claude = status
+        .accounts
+        .iter()
+        .find(|a| a.provider == "claude")
+        .ok_or_else(|| anyhow!("no claude accounts in status"))?;
+    assert_eq!(claude.active.as_deref(), Some("jk"));
+    assert_eq!(claude.rotation, vec!["guyjrt".to_string(), "jk".to_string()]);
+    assert_eq!(claude.accounts.len(), 3);
+    let json = serde_json::to_value(&status)?;
+    assert_eq!(
+        json.pointer("/accounts/0/accounts/0/state").and_then(|v| v.as_str()),
+        Some("at_limit")
+    );
+    Ok(())
+}
+
+/// `demo` with `default_account = "guyjrt"` and `accounts = ["guyjrt", "jk", "work"]`.
+fn rotating_service() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
+    let host = FakeHost::new();
+    let lanes = Arc::new(FakeLaneRunner::new());
+    let mut repos = BTreeMap::new();
+    repos.insert(
+        "demo".to_string(),
+        RepoConfig {
+            provider: ProviderKind::Forgejo,
+            slug: "jirathip/demo".into(),
+            check_cmd: Some("cargo test".into()),
+            ..RepoConfig::default()
+        },
+    );
+    let cfg = Config {
+        repo: repos,
+        default_account: Some("guyjrt".into()),
+        accounts: vec!["guyjrt".into(), "jk".into(), "work".into()],
+        ..Config::default()
+    };
+    let host_clone = host.clone();
+    let svc = DroverService::with_components(
+        cfg,
+        Store::open_memory()?,
+        lanes.clone(),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+    );
+    Ok((svc, host, lanes))
+}
+
+#[test]
+fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom() -> Result<()> {
+    let (svc, host, lanes) = rotating_service()?;
+    let mut jk_full = acct("jk", "signed_in");
+    jk_full.max_used_pct = Some(100);
+    lanes.with_state(|s| {
+        s.accounts.insert(
+            "claude".into(),
+            vec![acct("work", "signed_in"), acct("guyjrt", "signed_in"), jk_full],
+        )
+    })?;
+    let issue = host.create_issue("Limited", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(
+        lanes
+            .with_state(|s| s.spawned.last().and_then(|sp| sp.account.clone()))?
+            .as_deref(),
+        Some("guyjrt"),
+        "default_account first"
+    );
+    rate_limit(&lanes, "guyjrt")?;
+    // `jk` is next in the configured order but at 100%: `work` it is.
+    assert!(acted(
+        &svc.drive_now(Some("demo"), "test")?,
+        "rotated claude to account work"
+    ));
+
+    // Every other account full: the lane waits on its limit, neither rotated nor counted as stalled.
+    lanes.with_state(|s| {
+        s.accounts.insert(
+            "claude".into(),
+            vec![acct("guyjrt", "at_limit"), acct("work", "at_limit")],
+        )
+    })?;
+    rate_limit(&lanes, "work")?;
+    let before = spawned(&lanes)?;
+    let waited = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&waited, "rotated"), "{waited:?}");
+    assert_eq!(spawned(&lanes)?, before);
+    assert_eq!(stalled_actions(&svc)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_lane_that_answers_its_nudge_is_nudged_again_before_any_respawn() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Answers", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    backdate(&svc, 1300)?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
+
+    // Output right after the nudge may be its echo: no recovery yet, so silence after it still respawns...
+    progress(&lanes, "drover: no output from this lane")?;
+    svc.drive_now(Some("demo"), "test")?;
+    // ...but output a timeout after the nudge is the lane working again.
+    backdate(&svc, 1300)?;
+    progress(&lanes, "compiling...")?;
+    let working = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&working, "silent"), "{working:?}");
+
+    backdate(&svc, 1300)?;
+    let quiet_again = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&quiet_again, "nudged"), "{quiet_again:?}");
+    assert_eq!(stalled_actions(&svc)?, vec!["nudge", "nudge"]);
+    assert_eq!(spawned(&lanes)?, 1, "never respawned");
+    Ok(())
+}
+
+#[test]
+fn output_that_only_echoes_the_nudge_does_not_save_a_silent_lane() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Echo", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    backdate(&svc, 1300)?;
+    svc.drive_now(Some("demo"), "test")?;
+    progress(&lanes, "drover: no output from this lane")?;
+    svc.drive_now(Some("demo"), "test")?;
+    // Shift only the silence since the echo, not the nudge: the echo came within a timeout of it.
+    svc.with_store_ro(|s| s.lane_watch_backdate_silence(LANE, 1300))??;
+    let respawned = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&respawned, "closed for respawn"), "{respawned:?}");
+    Ok(())
+}
+
+#[test]
+fn a_respawned_lane_that_recovers_gets_its_respawn_budget_back() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        max_rounds: 1,
+        ..RepoConfig::default()
+    })?;
+    let issue = host.create_issue("Hiccups", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    for round in 0..2 {
+        backdate(&svc, 1300)?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"), "round {round}");
+        backdate(&svc, 1300)?;
+        let respawned = svc.drive_now(Some("demo"), "test")?;
+        assert!(
+            acted(&respawned, "closed for respawn 1/1"),
+            "round {round}: {respawned:?}"
+        );
+        // The new lane works for longer than a timeout before its next quiet spell.
+        svc.drive_now(Some("demo"), "test")?;
+        backdate(&svc, 1300)?;
+        progress(&lanes, &format!("round {round} done"))?;
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(stalled_actions(&svc)?, vec!["nudge", "respawn", "nudge", "respawn"]);
+    Ok(())
+}
+
+#[test]
+fn a_lane_name_let_go_of_any_other_way_starts_a_fresh_watch() -> Result<()> {
+    let store = Store::open_memory()?;
+    let now = Store::now_ts();
+    store.lane_watch_observe(LANE, &fingerprint("running", ""), now, 1200)?;
+    store.lane_watch_set(LANE, now, true)?;
+    store.lane_watch_respawned(LANE, now)?;
+    store.lane_watch_set(LANE, now, true)?;
+    // No queue entry holds the lane (parked, merged, cleared by a CLI verb): its watch goes.
+    store.lane_watch_prune()?;
+    let fresh = store.lane_watch_observe(LANE, &fingerprint("running", ""), now, 1200)?;
+    assert!(!fresh.nudged);
+    assert_eq!(fresh.respawns, 0);
+    Ok(())
+}

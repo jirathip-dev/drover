@@ -1,4 +1,4 @@
-use crate::model::LaneInfo;
+use crate::model::{AccountInfo, LaneInfo};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
@@ -34,8 +34,45 @@ pub trait LaneRunner: Send + Sync {
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo>;
     fn read_lane(&self, name: &str, lines: usize) -> Result<String>;
     fn close_lane(&self, name: &str) -> Result<()>;
-    /// Type `text` into lane `name` as a new prompt (owner notes for a running lane).
+
+    /// Type `text` into lane `name` as a new prompt (owner notes, the stall nudge).
     fn send_lane(&self, name: &str, text: &str) -> Result<()>;
+
+    /// `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
+    fn accounts(&self, _provider: &str) -> Result<Vec<AccountInfo>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The Shed account provider for an agent: `claude` and `claude-acp` are both `claude`.
+#[must_use]
+pub(crate) fn provider_of(agent: &str) -> String {
+    let acp = resolve_acp_agent(agent);
+    acp.strip_suffix("-acp").map_or_else(|| acp.clone(), ToOwned::to_owned)
+}
+
+/// One `shed account ls` row as drover reads it.
+fn map_account(a: shed_client::proto::Account) -> AccountInfo {
+    let state = a
+        .flow
+        .as_ref()
+        .and_then(|f| serde_json::to_value(f.state).ok())
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "unknown".into());
+    AccountInfo {
+        name: a.name,
+        state,
+        limited_until: a.limited_until,
+        max_used_pct: a
+            .usage
+            .as_ref()
+            .and_then(|u| u.windows.iter().map(|w| w.used_pct).max()),
+        ending: a
+            .ends
+            .as_ref()
+            .is_some_and(|e| !matches!(e.phase, shed_client::proto::EndPhase::Ends)),
+        runs: a.runs,
+    }
 }
 
 pub struct ShedRunner {
@@ -90,6 +127,7 @@ impl ShedRunner {
             cwd: t.cwd.to_string_lossy().into_owned(),
             exit: t.exit,
             acp: t.acp,
+            account: t.account,
         }
     }
 }
@@ -314,6 +352,14 @@ impl LaneRunner for ShedRunner {
             })
             .with_context(|| format!("sending to shed lane `{name}`"))
     }
+
+    fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
+        let rows = self
+            .client()
+            .accounts(Some(provider))
+            .with_context(|| format!("listing shed `{provider}` accounts"))?;
+        Ok(rows.into_iter().map(map_account).collect())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -327,6 +373,8 @@ pub struct FakeLaneState {
     pub fail_list: bool,
     /// When set, `read_lane` fails, as a shed outage would.
     pub fail_read: bool,
+    /// `accounts`' rows, per provider.
+    pub accounts: BTreeMap<String, Vec<AccountInfo>>,
 }
 
 #[derive(Clone, Default)]
@@ -381,6 +429,7 @@ impl LaneRunner for FakeLaneRunner {
                 cwd: spec.cwd.to_string_lossy().into_owned(),
                 exit: None,
                 acp: Some(spec.agent.clone()),
+                account: spec.account.clone(),
             };
             s.lanes.insert(spec.name.clone(), info.clone());
             s.spawned.push(spec.clone());
@@ -410,6 +459,10 @@ impl LaneRunner for FakeLaneRunner {
                 Err(anyhow!("no lane `{name}`"))
             }
         })?
+    }
+
+    fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
+        self.with_state(|s| s.accounts.get(provider).cloned().unwrap_or_default())
     }
 }
 
