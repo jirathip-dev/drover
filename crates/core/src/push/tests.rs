@@ -117,6 +117,87 @@ fn validate_rejects_bad_subscriptions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn endpoint_targets_must_be_public() -> Result<()> {
+    for ok in [
+        "https://fcm.googleapis.com/fcm/send/abc",
+        "https://web.push.apple.com/QGx",
+        "https://updates.push.services.mozilla.com/wpush/v2/x",
+        "https://push.example:8443/x",
+        "https://8.8.8.8/x",
+        "https://[2606:4700::1111]/x",
+    ] {
+        assert!(Target::parse(ok).is_ok(), "{ok} refused");
+    }
+    for bad in [
+        "http://push.example/x",
+        "https://localhost/x",
+        "https://LOCALHOST./x",
+        "https://printer.local/x",
+        "https://metadata.google.internal/x",
+        "https://intranet/x",
+        "https://127.0.0.1/x",
+        "https://127.1/x",
+        "https://0x7f.1/x",
+        "https://2130706433/x",
+        "https://0.0.0.0/x",
+        "https://10.1.2.3/x",
+        "https://172.16.0.1/x",
+        "https://192.168.1.1/x",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://100.64.0.1/x",
+        "https://[::1]/x",
+        "https://[::ffff:127.0.0.1]/x",
+        "https://[fd00::1]/x",
+        "https://[fe80::1]/x",
+        "https://user:pw@push.example/x",
+        "https://push.example@127.0.0.1/x",
+        "https://push%2eexample/x",
+        "https://push.example:0/x",
+        "https://push.example:99999/x",
+        "https:///x",
+    ] {
+        assert!(Target::parse(bad).is_err(), "{bad} accepted");
+    }
+    let t = Target::parse("https://[2606:4700::1111]:444/x?y")?;
+    assert_eq!((t.host.as_str(), t.port), ("2606:4700::1111", 444));
+    Ok(())
+}
+
+#[test]
+fn resolve_refuses_non_public_addresses() -> Result<()> {
+    // IP literals resolve without DNS, so this exercises the post-resolution check offline.
+    let private = Target {
+        host: "127.0.0.1".into(),
+        port: 443,
+    };
+    assert!(private.resolve().is_err());
+    let public = Target {
+        host: "8.8.8.8".into(),
+        port: 443,
+    };
+    assert_eq!(public.resolve()?, "8.8.8.8".parse::<std::net::IpAddr>()?);
+    Ok(())
+}
+
+#[test]
+fn deliver_skips_a_stored_internal_endpoint() -> Result<()> {
+    let ua = key_from_b64(UA_PRIVATE)?;
+    let vapid = generate_key()?;
+    let transport = FakeTransport::default();
+    let msg = PushMessage {
+        title: "t".into(),
+        body: "b".into(),
+        url: "/".into(),
+        tag: "x".into(),
+    };
+    let subs = [ua_subscription(&ua, "https://169.254.169.254/latest")];
+    let report = deliver(&subs, &vapid, "mailto:a@example.com", 60, &msg, 0, &transport);
+    assert_eq!((report.sent, report.errors.len()), (0, 1));
+    assert!(transport.calls.lock().map_err(|_| anyhow!("poisoned"))?.is_empty());
+    Ok(())
+}
+
 /// One recorded post: endpoint, headers, encrypted body.
 pub(crate) type Call = (String, Vec<(String, String)>, Vec<u8>);
 

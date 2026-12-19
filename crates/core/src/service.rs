@@ -29,8 +29,6 @@ pub struct DroverService {
     push_transport: Arc<dyn PushTransport>,
     /// Send pushes on the calling thread instead of a background one (tests).
     push_inline: bool,
-    /// Last seen (rate-limited, recovery) per repo, so a push fires once on entering each state.
-    escalations: Mutex<HashMap<String, (bool, bool)>>,
 }
 
 impl DroverService {
@@ -55,7 +53,6 @@ impl DroverService {
             cached_hosts: Mutex::new(HashMap::new()),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
-            escalations: Mutex::new(HashMap::new()),
         })
     }
 
@@ -76,7 +73,6 @@ impl DroverService {
             cached_hosts: Mutex::new(HashMap::new()),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
-            escalations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -520,9 +516,8 @@ impl DroverService {
             .filter(|l| l.repo.as_deref() == Some(repo) && l.state == "rate-limited")
             .count();
         let now = (limited > 0, rep.recovery_active);
-        let before = match self.escalations.lock() {
-            Ok(mut g) => g.insert(repo.to_string(), now).unwrap_or_default(),
-            Err(_) => return,
+        let Ok(before) = self.with_store(|s| s.push_escalation_swap(repo, now)) else {
+            return;
         };
         if now.0 && !before.0 {
             let detail = format!("{limited} lane(s) rate-limited; new work waits until they recover");

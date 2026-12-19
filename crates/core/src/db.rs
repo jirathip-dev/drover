@@ -75,6 +75,13 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         private_key TEXT NOT NULL,
         created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_escalations (
+        repo TEXT PRIMARY KEY,
+        rate_limited INTEGER NOT NULL,
+        recovery INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
     );";
 
 pub struct Store {
@@ -624,6 +631,27 @@ impl Store {
         )?;
         self.push_vapid_key()?
             .ok_or_else(|| anyhow!("VAPID key missing after insert"))
+    }
+
+    /// Stores `repo`'s (rate-limited, recovery) state and returns the previous one (`(false, false)` if none), so an
+    /// escalation push fires once on entry even across daemon restarts.
+    pub(crate) fn push_escalation_swap(&self, repo: &str, now: (bool, bool)) -> Result<(bool, bool)> {
+        let before = self
+            .conn
+            .query_row(
+                "SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1",
+                params![repo],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo) DO UPDATE SET
+                rate_limited = excluded.rate_limited, recovery = excluded.recovery, updated_at = excluded.updated_at",
+            params![repo, now.0, now.1, Self::now_ts()],
+        )?;
+        Ok(before)
     }
 
     pub fn push_vapid_key(&self) -> Result<Option<String>> {

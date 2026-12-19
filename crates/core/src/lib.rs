@@ -585,13 +585,21 @@ mod tests {
         lanes: Arc<FakeLaneRunner>,
         subject: Option<&str>,
     ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
+        push_service_on(Store::open_memory()?, lanes, subject)
+    }
+
+    fn push_service_on(
+        store: Store,
+        lanes: Arc<FakeLaneRunner>,
+        subject: Option<&str>,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
         let (svc, host, _) = demo_service(RepoConfig::default())?;
         let mut cfg = svc.config_snapshot()?;
         cfg.push.subject = subject.map(ToString::to_string);
         let fake = Arc::new(crate::push::tests::FakeTransport::default());
         let svc = DroverService::with_components(
             cfg,
-            Store::open_memory()?,
+            store,
             lanes,
             Arc::new(DummyWorktree { checks_ok: true }),
             Arc::new(move |_| Ok(Box::new(host.clone()))),
@@ -685,6 +693,63 @@ mod tests {
         svc.drive_now(Some("demo"), "test")?;
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_subscribe_refuses_endpoints_on_the_daemons_own_network() -> Result<()> {
+        let (svc, _fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        for endpoint in [
+            "https://127.0.0.1/x",
+            "https://localhost:8080/x",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/x",
+            "https://10.0.0.5/x",
+            "https://2130706433/x",
+            "https://user@push.example/x",
+        ] {
+            assert!(
+                svc.push_subscribe(&device(endpoint)?, "test").is_err(),
+                "{endpoint} accepted"
+            );
+        }
+        assert_eq!(
+            svc.push_subscriptions()?.len(),
+            1,
+            "only the public test device is stored"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn escalation_push_is_not_repeated_after_a_restart() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-push-esc-test-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        let report = crate::drive::DriveReport {
+            repo: "demo".into(),
+            recovery_active: true,
+            effective_cap: 1,
+            ..Default::default()
+        };
+        let (svc, fake) = push_service_on(
+            Store::open(&path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Some("mailto:owner@example.com"),
+        )?;
+        svc.push_drive_alerts("demo", &report, &HashSet::new(), &[]);
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
+        drop(svc);
+
+        // Same database, fresh daemon, repo still in recovery: no second alert.
+        let (svc, fake) = push_service_on(
+            Store::open(&path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Some("mailto:owner@example.com"),
+        )?;
+        svc.push_drive_alerts("demo", &report, &HashSet::new(), &[]);
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        drop(svc);
+        drop(std::fs::remove_file(&path));
         Ok(())
     }
 

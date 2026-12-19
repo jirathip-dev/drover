@@ -14,6 +14,7 @@ use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::io::Write;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::process::{Command, Stdio};
 
 /// One browser/PWA push subscription (`PushSubscription.toJSON()` shape, keys base64url).
@@ -160,9 +161,7 @@ pub(crate) fn key_to_b64(k: &SecretKey) -> String {
 
 /// Checks a subscription the browser handed us before it is stored.
 pub(crate) fn validate(sub: &PushSubscription) -> Result<()> {
-    if !sub.endpoint.starts_with("https://") || sub.endpoint.chars().any(char::is_whitespace) {
-        bail!("endpoint must be an https:// URL");
-    }
+    let _ = Target::parse(&sub.endpoint)?;
     let p256dh = b64url_decode(&sub.p256dh).map_err(|e| anyhow!("p256dh: {e}"))?;
     if PublicKey::from_sec1_bytes(&p256dh).is_err() {
         bail!("p256dh is not a P-256 public key");
@@ -171,6 +170,116 @@ pub(crate) fn validate(sub: &PushSubscription) -> Result<()> {
         bail!("auth must be 16 bytes");
     }
     Ok(())
+}
+
+/// Where a push endpoint points: an `https://` URL whose host is a public name or a public IP literal.
+///
+/// Endpoints come from API callers, so anything that could reach the daemon's own network (loopback, private,
+/// link-local, cloud metadata, …) is refused here and again, after DNS, in [`Target::resolve`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// Host as curl sees it in the URL (IPv6 without brackets).
+    pub host: String,
+    pub port: u16,
+}
+
+impl Target {
+    pub(crate) fn parse(endpoint: &str) -> Result<Self> {
+        let bad = || anyhow!("endpoint must be an https:// URL on a public host");
+        let rest = endpoint.strip_prefix("https://").ok_or_else(bad)?;
+        if endpoint.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(bad());
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') || authority.contains('%') {
+            bail!("endpoint must not carry credentials or escapes in its host");
+        }
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let (h, tail) = v6.split_once(']').ok_or_else(bad)?;
+            (h, tail)
+        } else {
+            authority.split_once(':').map_or((authority, ""), |(h, p)| (h, p))
+        };
+        let port = match port.strip_prefix(':').unwrap_or(port) {
+            "" => 443,
+            p => p.parse::<u16>().map_err(|_| bad())?,
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || port == 0 {
+            return Err(bad());
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !is_public(ip) {
+                bail!("endpoint host {ip} is not a public address");
+            }
+        } else {
+            let labels: Vec<&str> = host.split('.').collect();
+            let tld = labels.last().copied().unwrap_or_default();
+            // A real push service is a dotted DNS name whose TLD starts with a letter. That also rules out the
+            // numeric shorthands curl and libc accept for IPs (`127.1`, `0x7f.1`, `2130706433`).
+            let label_ok = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if labels.len() < 2
+                || !labels.iter().all(label_ok)
+                || !tld.starts_with(|c: char| c.is_ascii_alphabetic())
+                || matches!(tld, "localhost" | "local" | "internal" | "lan" | "home" | "arpa")
+            {
+                bail!("endpoint host `{host}` is not a public DNS name");
+            }
+        }
+        Ok(Self { host, port })
+    }
+
+    /// Resolves the host and returns one address to pin curl to, refusing it if any address is not public
+    /// (so a name that points at the daemon's own network, or flips there later, is never posted to).
+    pub(crate) fn resolve(&self) -> Result<IpAddr> {
+        let addrs: Vec<IpAddr> = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolving push host {}", self.host))?
+            .map(|a| a.ip())
+            .collect();
+        if let Some(ip) = addrs.iter().find(|ip| !is_public(**ip)) {
+            bail!("push host {} resolves to non-public address {ip}", self.host);
+        }
+        addrs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow!("push host {} has no addresses", self.host))
+    }
+}
+
+/// Globally routable unicast only (a stable stand-in for the unstable `IpAddr::is_global`).
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments().first().copied().unwrap_or(0);
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || first == 0x2001 && v6.segments().get(1).copied() == Some(0x0db8)
+                || first == 0x0064
+                || first == 0)
+        }
+    }
 }
 
 fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
@@ -261,8 +370,20 @@ pub struct CurlTransport;
 
 impl PushTransport for CurlTransport {
     fn post(&self, endpoint: &str, headers: &[(String, String)], body: &[u8]) -> Result<u16> {
+        let target = Target::parse(endpoint)?;
+        let ip = target.resolve()?;
+        let pin = match ip {
+            IpAddr::V4(v4) => format!("{}:{}:{v4}", target.host, target.port),
+            IpAddr::V6(v6) => format!("{}:{}:[{v6}]", target.host, target.port),
+        };
         let mut cmd = Command::new("curl");
         cmd.args([
+            "--proto",
+            "=https",
+            "--noproxy",
+            "*",
+            "--resolve",
+            &pin,
             "-sS",
             "--max-time",
             "10",
@@ -323,6 +444,7 @@ pub(crate) fn deliver(
     let vapid_pub = b64url_encode(&public_bytes(vapid));
     for s in subs {
         let one = || -> Result<u16> {
+            let _ = Target::parse(&s.endpoint)?;
             let salt = <[u8; 16]>::try_generate().map_err(|e| anyhow!("system RNG: {e}"))?;
             let body = encrypt(
                 &b64url_decode(&s.p256dh)?,
