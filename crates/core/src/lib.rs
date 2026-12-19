@@ -105,6 +105,7 @@ mod tests {
 
         let pr = HostPr {
             number: 50,
+            issue: Some(5),
             title: "Fix #5".into(),
             body: String::new(),
             state: "open".into(),
@@ -157,6 +158,7 @@ mod tests {
                 heavy: false,
                 serial: Vec::new(),
                 roles: vec!["impl".into(), "rev".into()],
+                host_tools_skip: Vec::new(),
                 mirror: Vec::new(),
                 agent: "claude".into(),
                 model: None,
@@ -231,6 +233,111 @@ mod tests {
         assert_eq!(store.verify_agent_key(&tok)?.as_deref(), Some("t3-code"));
         assert!(store.revoke_agent_key("t3-code")?);
         assert_eq!(store.verify_agent_key(&tok)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn pr_matcher_prefers_pr_issue_ignores_closed_merged_and_foreign_mentions() {
+        let mk = |number: u64, issue: Option<u64>, state: &str, branch: &str, title: &str, body: &str| HostPr {
+            number,
+            issue,
+            title: title.into(),
+            body: body.into(),
+            state: state.into(),
+            head_branch: branch.into(),
+            head_sha: "b".repeat(40),
+            base_branch: "staging".into(),
+            mergeable: true,
+            draft: false,
+            url: format!("https://anvil.local/prs/{number}"),
+        };
+
+        let prs = vec![
+            // Historical merged PR mentioning #4920 in body (must NOT match #4920)
+            mk(4922, Some(4919), "merged", "issue-4919", "Other (#4919)", "Related #4920"),
+            // Closed PR mentioning #4901 in body (must NOT match #4901)
+            mk(5000, Some(3791), "closed", "issue-3791", "Closed PR", "Touches #4901 and #4887"),
+            // Open PR belonging to #5007 that mentions #5009 in title (must NOT match #5009)
+            mk(5010, Some(5007), "open", "issue-5007", "Work for #5007 (see #5009)", ""),
+            // Open PR with title #49010 (must NOT substring-match #4901)
+            mk(6000, None, "open", "misc-branch", "Fix #49010", ""),
+            // Legitimate open PR owned by #4901 via `issue` field
+            mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
+        ];
+
+        assert_eq!(crate::drive::match_pr_for_issue(4920, &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(4887, &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(5009, &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(4901, &prs).map(|p| p.number), Some(5099));
+    }
+
+    #[test]
+    fn paused_repo_skips_mark_merged_and_run_checks() -> Result<()> {
+        let store = Store::open_memory()?;
+        store.queue_add("synergy-apps", 5009, Some("Open issue"), None, "test")?;
+
+        let fake_host = FakeHost::new();
+        let pr = fake_host.create_pr("Fix #5009", "Closes #5009", "issue-5009", "staging")?;
+        fake_host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr.number) {
+                p.state = "merged".into();
+                p.issue = Some(5009);
+            }
+        })?;
+
+        let cfg = RepoConfig {
+            provider: ProviderKind::Anvil,
+            slug: "synergy-apps".into(),
+            api_url: None,
+            web_url: None,
+            clone_url: None,
+            token_file: None,
+            integration: "staging".into(),
+            check_cmd: Some("cargo test".into()),
+            max_in_flight: 4,
+            max_rounds: 3,
+            auto_recovery: true,
+            paused: true,
+            heavy: false,
+            serial: Vec::new(),
+            roles: vec!["impl".into(), "rev".into()],
+            host_tools_skip: Vec::new(),
+            mirror: Vec::new(),
+            agent: "claude".into(),
+            model: None,
+            review_agent: None,
+            review_model: None,
+        };
+
+        let rep = crate::drive::drive_repo(
+            "synergy-apps",
+            &cfg,
+            &store,
+            &fake_host,
+            &FakeLaneRunner::new(),
+            &DummyWorktree { checks_ok: true },
+            "daemon",
+        )?;
+        assert!(rep.actions.is_empty());
+        let rows = store.queue_list(Some("synergy-apps"), true)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stage, IssueStage::Queued);
+        assert_eq!(rows[0].pr_number, None);
+        Ok(())
+    }
+
+    #[test]
+    fn gatekeeper_wrapper_resolves_to_run_check() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-gk-test-{}", std::process::id()));
+        let gk = dir.join(".gatekeeper");
+        std::fs::create_dir_all(&gk)?;
+        std::fs::write(gk.join("run"), "#!/bin/sh\n")?;
+        let conv = crate::repo_ctx::RepoConventions::load(&dir);
+        assert_eq!(
+            conv.resolve_check_cmd(None, &dir).as_deref(),
+            Some("./.gatekeeper/run check")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

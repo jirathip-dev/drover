@@ -1,6 +1,6 @@
-use crate::config::{ProviderKind, RepoConfig};
+use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::host::anvil::AnvilHost;
-use crate::repo_ctx::RepoConventions;
+use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::db::Store;
 use crate::flow::{
     decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts,
@@ -44,27 +44,59 @@ impl WorktreeManager for GitWorktreeManager {
     }
 }
 
+fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
+    let needle = format!("#{issue}");
+    let bytes = title.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = title[start..].find(&needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + needle.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
+/// Strictly match an OPEN PR to an issue:
+/// 1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
+/// 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
+/// 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
+/// 4. Exact `#<N>` token in title (word-bounded; never arbitrary PR body mentions).
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
     let open_prs: Vec<&HostPr> = prs
         .iter()
         .filter(|p| p.state.eq_ignore_ascii_case("open"))
         .collect();
+
+    if let Some(pr) = open_prs.iter().find(|p| p.issue == Some(issue)) {
+        return Some((*pr).clone());
+    }
+
+    let unowned: Vec<&HostPr> = open_prs
+        .into_iter()
+        .filter(|p| p.issue.is_none())
+        .collect();
+
     let branch_markers = [
         format!("issue-{issue}"),
         format!("drover/{issue}"),
         format!("fix/{issue}"),
         format!("feat/{issue}"),
     ];
-    if let Some(pr) = open_prs.iter().find(|p| {
+    if let Some(pr) = unowned.iter().find(|p| {
         let b = p.head_branch.to_ascii_lowercase();
         branch_markers.iter().any(|m| b == *m || b.ends_with(&format!("/{m}")))
     }) {
         return Some((*pr).clone());
     }
-    let tag = format!("#{issue}");
-    open_prs
+
+    unowned
         .iter()
-        .find(|p| p.title.contains(&tag))
+        .find(|p| title_mentions_issue_exact(&p.title, issue))
         .map(|p| (*p).clone())
 }
 
@@ -96,6 +128,21 @@ pub fn drive_repo(
     lanes: &dyn LaneRunner,
     worktrees: &dyn WorktreeManager,
     actor: &str,
+) -> Result<DriveReport> {
+    drive_repo_with_context(repo_name, cfg, store, host, lanes, worktrees, actor, &[], None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn drive_repo_with_context(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: &Store,
+    host: &dyn RepoHost,
+    lanes: &dyn LaneRunner,
+    worktrees: &dyn WorktreeManager,
+    actor: &str,
+    host_tools: &[HostToolConfig],
+    policy_file: Option<&Path>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -179,9 +226,11 @@ pub fn drive_repo(
             .or_else(|| match_pr_for_issue(entry.issue, &all_prs));
 
         if let Some(pr) = &matched_pr {
-            if pr.state.eq_ignore_ascii_case("closed") {
+            let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
+            if pr.state.eq_ignore_ascii_case("closed") || foreign_issue {
                 entry.pr_number = None;
                 entry.pr_url = None;
+                entry.head_sha = None;
                 matched_pr = match_pr_for_issue(entry.issue, &all_prs);
             }
         }
@@ -265,7 +314,12 @@ pub fn drive_repo(
                     .as_ref()
                     .map(|i| i.body.clone())
                     .unwrap_or_default();
-                let conv_section = RepoConventions::load(&cwd).prompt_section();
+                let conv_section = format!(
+                    "{}{}{}",
+                    RepoConventions::load(&cwd).prompt_section(),
+                    host_tools_prompt_section(host_tools, repo_name, "impl", &cfg.host_tools_skip, &cwd),
+                    policy_prompt_section(policy_file),
+                );
                 let prompt = format!(
                     "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\nWhen finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
                     entry.issue, cfg.integration, cfg.integration, entry.issue
@@ -302,11 +356,14 @@ pub fn drive_repo(
                     .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
-                let branch_chk = matched_pr.as_ref().map(|p| p.head_branch.clone()).unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
-                let cwd_chk = worktrees.prepare(repo_name, cfg, entry.issue, &branch_chk)?;
-                let conv_chk = RepoConventions::load(&cwd_chk);
-                let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd_chk);
-                let Some(check_cmd) = resolved_cmd.as_deref() else {
+                let branch = matched_pr
+                    .as_ref()
+                    .map(|p| p.head_branch.clone())
+                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let conv_chk = RepoConventions::load(&cwd);
+                let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
+                let Some(base_check_cmd) = resolved_cmd.as_deref() else {
                     // No local check_cmd configured — mark status pass so review can proceed.
                     let _ = host.post_commit_status(
                         &head_sha,
@@ -323,12 +380,29 @@ pub fn drive_repo(
                         .push(format!("{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)", entry.issue));
                     continue;
                 };
-                let branch = matched_pr
-                    .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
-                let (ok, tail) = worktrees.run_checks(&cwd, check_cmd)?;
+                let effective_cmd = if (base_check_cmd.starts_with("./.gatekeeper/run check")
+                    || base_check_cmd.starts_with("gatekeeper check"))
+                    && !base_check_cmd.contains("--pr-body")
+                {
+                    let body_rel = "target/gatekeeper/pr-body.md";
+                    let body_path = cwd.join(body_rel);
+                    if let Some(parent) = body_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let pr_body = matched_pr.as_ref().map(|p| p.body.as_str()).unwrap_or("");
+                    let _ = std::fs::write(&body_path, pr_body);
+                    let safe_head = head_sha.replace('\'', "");
+                    let safe_base = cfg.integration.replace('\'', "");
+                    let base_flag = if base_check_cmd.contains("--base") {
+                        String::new()
+                    } else {
+                        format!(" --base 'origin/{safe_base}'")
+                    };
+                    format!("GATEKEEPER_HEAD='{safe_head}' {base_check_cmd}{base_flag} --pr-body {body_rel}")
+                } else {
+                    base_check_cmd.to_string()
+                };
+                let (ok, tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
                 let _ = host.post_commit_status(&head_sha, state, "drover/checks", desc);
@@ -362,7 +436,18 @@ pub fn drive_repo(
                 let lane_name = default_lane_name(repo_name, entry.issue, "review");
                 let diff = host.pr_diff(pr_number).unwrap_or_default();
                 let diff_excerpt: String = diff.chars().take(12_000).collect();
-                let conv_section = RepoConventions::load(&cwd).prompt_section();
+                let extra_verify = if cfg.roles.iter().any(|r| r == "verify") {
+                    "\n## Verification role\nAlso verify acceptance criteria, runtime behaviour, and regression tests before issuing a verdict.\n"
+                } else {
+                    ""
+                };
+                let conv_section = format!(
+                    "{}{}{}{}",
+                    RepoConventions::load(&cwd).prompt_section(),
+                    host_tools_prompt_section(host_tools, repo_name, "rev", &cfg.host_tools_skip, &cwd),
+                    policy_prompt_section(policy_file),
+                    extra_verify,
+                );
                 let prompt = format!(
                     "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\n{conv_section}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{diff_excerpt}\n```",
                     entry.issue
@@ -410,7 +495,12 @@ pub fn drive_repo(
                     .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let lane_name = default_lane_name(repo_name, entry.issue, "fix");
-                let conv_section = RepoConventions::load(&cwd).prompt_section();
+                let conv_section = format!(
+                    "{}{}{}",
+                    RepoConventions::load(&cwd).prompt_section(),
+                    host_tools_prompt_section(host_tools, repo_name, "fix", &cfg.host_tools_skip, &cwd),
+                    policy_prompt_section(policy_file),
+                );
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{conv_section}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue

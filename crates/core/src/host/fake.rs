@@ -98,6 +98,7 @@ impl RepoHost for FakeHost {
             let sha = format!("{:040x}", n);
             let pr = HostPr {
                 number: n,
+                issue: None,
                 title: title.to_string(),
                 body: body.to_string(),
                 state: "open".into(),

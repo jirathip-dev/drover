@@ -95,6 +95,7 @@ impl AnvilHost {
         let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing pr number"))?;
         Ok(HostPr {
             number,
+            issue: v.get("issue").and_then(Value::as_u64),
             title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
             body: v.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
             state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),

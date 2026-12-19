@@ -114,6 +114,7 @@ impl ForgejoHost {
         };
         HostPr {
             number: r.number,
+            issue: None,
             title: r.title,
             body: r.body.unwrap_or_default(),
             state,

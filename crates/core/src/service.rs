@@ -1,6 +1,6 @@
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
-use crate::drive::{drive_repo, DriveReport, GitWorktreeManager, WorktreeManager};
+use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::host::{build_host, RepoHost};
 use crate::model::{
@@ -455,7 +455,7 @@ impl DroverService {
             }
             let host = self.host(&name)?;
             let rep = self.with_store(|store| {
-                drive_repo(
+                drive_repo_with_context(
                     &name,
                     &effective_cfg,
                     store,
@@ -463,6 +463,8 @@ impl DroverService {
                     self.lanes.as_ref(),
                     self.worktrees.as_ref(),
                     actor,
+                    &cfg_all.host_tools,
+                    cfg_all.policy_file.as_deref(),
                 )
             })?;
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));

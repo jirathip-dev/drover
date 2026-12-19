@@ -60,6 +60,7 @@ impl GithubHost {
         let mergeable = !matches!(p.mergeable.as_deref(), Some("CONFLICTING"));
         HostPr {
             number: p.number,
+            issue: None,
             title: p.title,
             body: p.body.unwrap_or_default(),
             state: p.state.to_ascii_lowercase(),

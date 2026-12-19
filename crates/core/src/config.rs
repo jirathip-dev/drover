@@ -40,6 +40,20 @@ pub struct WebhookConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostToolConfig {
+    pub bin: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub detect: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub fleets: Vec<String>,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_state_db")]
     pub state_db: PathBuf,
@@ -51,6 +65,10 @@ pub struct Config {
     pub bind: String,
     #[serde(default = "default_max_heavy")]
     pub max_heavy: usize,
+    #[serde(default)]
+    pub policy_file: Option<PathBuf>,
+    #[serde(default)]
+    pub host_tools: Vec<HostToolConfig>,
     #[serde(default)]
     pub webhook: Vec<WebhookConfig>,
     #[serde(default)]
@@ -101,6 +119,8 @@ pub struct RepoConfig {
     /// Enabled workflow roles (defaults to `["impl", "rev"]`; can include `design`, `architect`, `verify`).
     #[serde(default = "default_roles")]
     pub roles: Vec<String>,
+    #[serde(default)]
+    pub host_tools_skip: Vec<String>,
     /// External git mirrors to push (with leak check) after merges.
     #[serde(default)]
     pub mirror: Vec<MirrorConfig>,
@@ -192,6 +212,8 @@ impl Default for Config {
             shed_socket: default_shed_socket(),
             bind: default_bind(),
             max_heavy: default_max_heavy(),
+            policy_file: None,
+            host_tools: Vec::new(),
             webhook: Vec::new(),
             repo: BTreeMap::new(),
         }

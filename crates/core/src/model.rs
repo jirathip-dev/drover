@@ -81,6 +81,8 @@ pub enum CheckState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostPr {
     pub number: u64,
+    #[serde(default)]
+    pub issue: Option<u64>,
     pub title: String,
     pub body: String,
     pub state: String,

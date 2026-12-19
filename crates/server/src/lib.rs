@@ -111,6 +111,7 @@ mod tests {
                 heavy: false,
                 serial: Vec::new(),
                 roles: vec!["impl".into(), "rev".into()],
+                host_tools_skip: Vec::new(),
                 mirror: Vec::new(),
                 agent: "claude".into(),
                 model: None,
