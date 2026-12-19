@@ -539,4 +539,120 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("showNotification"));
         Ok(())
     }
+
+    /// Parks the first `run_checks` call until released, like a minutes-long Gatekeeper, Kani or Xcode check.
+    struct GatedChecks {
+        entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl WorktreeManager for GatedChecks {
+        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
+            Ok(PathBuf::from("/tmp/noop"))
+        }
+        fn run_checks(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<(bool, String)> {
+            let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
+            if let Some(tx) = entered {
+                tx.send(())?;
+                let rx = self.release.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+                rx.recv_timeout(Duration::from_secs(60))?;
+            }
+            Ok((true, "ok".into()))
+        }
+        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
+            Ok(PathBuf::from("/tmp/noop"))
+        }
+    }
+
+    type ParkedDrive = (
+        Arc<DroverService>,
+        std::thread::JoinHandle<Result<Vec<drover_core::drive::DriveReport>>>,
+        std::sync::mpsc::Sender<()>,
+    );
+
+    /// A file-backed service whose drive is parked inside `run_checks`, holding the store, until the returned
+    /// sender fires.
+    fn parked_drive(db: &std::path::Path) -> Result<ParkedDrive> {
+        let mut cfg = Config::default();
+        cfg.repo.insert(
+            "demo".into(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "jirathip/demo".into(),
+                check_cmd: Some("cargo test".into()),
+                max_in_flight: 2,
+                ..RepoConfig::default()
+            },
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(GatedChecks {
+            entered: std::sync::Mutex::new(None),
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let fake_host = FakeHost::new();
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let host = fake_host.clone();
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open(db)?,
+            lanes.clone(),
+            gate.clone(),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        // An issue whose impl lane finished with a PR: the next drive runs its checks.
+        let issue = fake_host.create_issue("Add widget", "Please add a widget", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        fake_host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
+        lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
+        *gate.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some(entered_tx);
+        let driver = Arc::clone(&svc);
+        let drive = std::thread::spawn(move || driver.drive_now(Some("demo"), "test"));
+        entered_rx.recv_timeout(Duration::from_secs(30))?;
+        Ok((svc, drive, release_tx))
+    }
+
+    /// While a drive holds the store through a slow check, the dashboard reads still answer at once (#43).
+    #[tokio::test]
+    async fn read_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-slow-drive-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("state.db");
+        let (svc, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
+
+        let (app, _) = build_router(Arc::clone(&svc));
+        for uri in [
+            "/api/v1/health",
+            "/api/v1/status",
+            "/api/v1/events",
+            "/api/v1/queue",
+            "/api/v1/asks",
+            "/api/v1/stats",
+        ] {
+            // Behind the drive's store lock these would wait the whole check out; well under a second is "at once".
+            let answered = tokio::time::timeout(Duration::from_secs(1), call(&app, "GET", uri, None)).await;
+            let (code, body) = answered.map_err(|_| anyhow::anyhow!("{uri} hung behind the drive"))??;
+            assert_eq!(code, StatusCode::OK, "{uri}: {body}");
+            if uri == "/api/v1/queue" {
+                assert_eq!(body.as_array().map_or(0, Vec::len), 1, "{body}");
+            }
+        }
+
+        release.send(())?;
+        let reports = drive.join().map_err(|_| anyhow::anyhow!("drive panicked"))??;
+        let checked = reports
+            .iter()
+            .flat_map(|r| &r.actions)
+            .any(|a| a.contains("checks passed"));
+        assert!(checked, "{reports:?}");
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
 }

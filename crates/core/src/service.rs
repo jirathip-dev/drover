@@ -28,6 +28,9 @@ pub struct DroverService {
     config: RwLock<Config>,
     config_path: Option<PathBuf>,
     store: Arc<Mutex<Store>>,
+    /// Query-only connection for the dashboard reads, so they never wait on `store` while a drive holds it
+    /// through minutes of checks. `None` (in-memory store) reads through `store`.
+    read_store: Option<Mutex<Store>>,
     lanes: Arc<dyn LaneRunner>,
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
@@ -47,6 +50,7 @@ impl DroverService {
 
     pub fn open_with_path(config: Config, config_path: Option<PathBuf>) -> Result<Self> {
         let store = Store::open(&config.state_db)?;
+        let read_store = store.reader()?.map(Mutex::new);
         let config_state_db = config.state_db.clone();
         let lanes: Arc<dyn LaneRunner> = Arc::new(ShedRunner::new(config.shed_socket.clone()));
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
@@ -57,6 +61,7 @@ impl DroverService {
             config: RwLock::new(config),
             config_path,
             store: Arc::new(Mutex::new(store)),
+            read_store,
             lanes,
             worktrees,
             host_factory,
@@ -75,10 +80,13 @@ impl DroverService {
         worktrees: Arc<dyn WorktreeManager>,
         host_factory: HostFactory,
     ) -> Self {
+        // A reader that fails to open only costs the split: reads fall back to `store`.
+        let read_store = store.reader().ok().flatten().map(Mutex::new);
         Self {
             config: RwLock::new(config),
             config_path: None,
             store: Arc::new(Mutex::new(store)),
+            read_store,
             lanes,
             worktrees,
             host_factory,
@@ -117,6 +125,16 @@ impl DroverService {
 
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         let guard = self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        f(&guard)
+    }
+
+    /// [`Self::with_store`] for read-only work: on the query-only connection when there is one, so a drive
+    /// holding `store` through slow checks never stalls it.
+    pub(crate) fn with_read_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        let Some(reader) = &self.read_store else {
+            return self.with_store(f);
+        };
+        let guard = reader.lock().map_err(|_| anyhow!("read store lock poisoned"))?;
         f(&guard)
     }
 
@@ -183,7 +201,7 @@ impl DroverService {
 
     pub fn status(&self) -> Result<StatusSnapshot> {
         let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
-        self.with_store(|store| {
+        self.with_read_store(|store| {
             let all_asks = store.list_asks(None, true)?;
             let recent_events = store.recent_events(None, 30)?;
             let mut repos = Vec::new();
@@ -224,7 +242,7 @@ impl DroverService {
     }
 
     pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
-        self.with_store(|s| s.queue_list(repo, include_terminal))
+        self.with_read_store(|s| s.queue_list(repo, include_terminal))
     }
 
     /// Queue `issue` of `repo`, after checking on the host that it is an issue that exists: a PR number or a
@@ -437,7 +455,7 @@ impl DroverService {
     }
 
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
-        self.with_store(|s| s.list_asks(repo, open_only))
+        self.with_read_store(|s| s.list_asks(repo, open_only))
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
@@ -450,7 +468,7 @@ impl DroverService {
     }
 
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
-        self.with_store(|s| s.recent_events(repo, limit))
+        self.with_read_store(|s| s.recent_events(repo, limit))
     }
 
     /// See [`Store::list_events`].
@@ -461,7 +479,7 @@ impl DroverService {
         kinds: &[String],
         limit: usize,
     ) -> Result<Vec<EventRecord>> {
-        self.with_store(|s| s.list_events(repo, before_seq, kinds, limit))
+        self.with_read_store(|s| s.list_events(repo, before_seq, kinds, limit))
     }
 
     pub fn list_all_issues(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<FleetIssue>> {
@@ -473,7 +491,7 @@ impl DroverService {
             }
             None => cfg_all.repo.iter().map(|(k, v)| (k.clone(), v.paused)).collect(),
         };
-        let queue_entries = self.with_store(|s| s.queue_list(repo, false))?;
+        let queue_entries = self.with_read_store(|s| s.queue_list(repo, false))?;
         let mut qmap: std::collections::HashMap<(String, u64), QueueEntry> = std::collections::HashMap::new();
         for q in queue_entries {
             qmap.insert((q.repo.clone(), q.issue), q);
@@ -532,7 +550,7 @@ impl DroverService {
     pub fn stats(&self) -> Result<DashboardStats> {
         let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
         let busy = active_lanes.iter().filter(|l| l.is_live()).count();
-        self.with_store(|store| {
+        self.with_read_store(|store| {
             let now = Store::now_ts();
             let (merged_7d, merged_daily, done_today, avg_rounds_ev) = store.merged_stats(now)?;
             let asks = store.list_asks(None, true)?;
@@ -865,7 +883,7 @@ impl DroverService {
     }
 
     pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
-        self.with_store(|s| s.verify_agent_key(token))
+        self.with_read_store(|s| s.verify_agent_key(token))
     }
 
     pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {

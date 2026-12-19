@@ -124,6 +124,18 @@ impl Store {
         Self::init(conn)
     }
 
+    /// A second, query-only connection to this store's database file, so reads never queue behind a writer
+    /// holding this one (WAL lets them run side by side). `None` for an in-memory store, which has no file.
+    pub(crate) fn reader(&self) -> Result<Option<Self>> {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let conn = Connection::open(path).with_context(|| format!("opening sqlite reader {path}"))?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Some(Self { conn }))
+    }
+
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;

@@ -50,6 +50,18 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Runs `f` on the blocking pool: service calls take the store lock or shell out, and must never park the async
+/// workers that serve `/api/v1/health`, the UI assets and the event stream. The outer error is a panicked task.
+async fn blocking<T: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce(&DroverService) -> anyhow::Result<T> + Send + 'static,
+) -> Result<anyhow::Result<T>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    tokio::task::spawn_blocking(move || f(&svc))
+        .await
+        .map_err(ApiError::internal)
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/health", get(health))
@@ -86,7 +98,7 @@ async fn health() -> Json<Value> {
 }
 
 async fn stats(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let s = st.service.stats().map_err(ApiError::internal)?;
+    let s = blocking(&st, DroverService::stats).await?.map_err(ApiError::internal)?;
     let v = serde_json::to_value(s).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
@@ -110,7 +122,9 @@ async fn all_issues_list(State(st): State<AppState>, Query(q): Query<AllIssuesQu
 }
 
 async fn status(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let snap = st.service.status().map_err(ApiError::internal)?;
+    let snap = blocking(&st, DroverService::status)
+        .await?
+        .map_err(ApiError::internal)?;
     let v = serde_json::to_value(snap).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
@@ -122,10 +136,11 @@ struct QueueQuery {
 }
 
 async fn queue_list(State(st): State<AppState>, Query(q): Query<QueueQuery>) -> Result<Json<Value>, ApiError> {
-    let items = st
-        .service
-        .queue_list(q.repo.as_deref(), q.all.unwrap_or(false))
-        .map_err(ApiError::internal)?;
+    let items = blocking(&st, move |svc| {
+        svc.queue_list(q.repo.as_deref(), q.all.unwrap_or(false))
+    })
+    .await?
+    .map_err(ApiError::internal)?;
     let v = serde_json::to_value(items).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
@@ -138,11 +153,11 @@ struct QueueAddBody {
 }
 
 async fn queue_add(State(st): State<AppState>, Json(body): Json<QueueAddBody>) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let item = st
-        .service
-        .queue_add(&body.repo, body.issue, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    let item = blocking(&st, move |svc| {
+        svc.queue_add(&body.repo, body.issue, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     let v = serde_json::to_value(item).map_err(ApiError::internal)?;
     Ok(Json(v))
@@ -158,9 +173,8 @@ async fn queue_remove(
     State(st): State<AppState>,
     Path((repo, issue)): Path<(String, u64)>,
 ) -> Result<Json<Value>, ApiError> {
-    let removed = st
-        .service
-        .queue_remove(&repo, issue, "http")
+    let removed = blocking(&st, move |svc| svc.queue_remove(&repo, issue, "http"))
+        .await?
         .map_err(ApiError::internal)?;
     st.notify();
     Ok(Json(json!({ "removed": removed })))
@@ -177,10 +191,11 @@ async fn queue_reorder(
     Path(repo): Path<String>,
     Json(body): Json<ReorderBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    st.service
-        .queue_reorder(&repo, &body.order, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    blocking(&st, move |svc| {
+        svc.queue_reorder(&repo, &body.order, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     Ok(Json(json!({ "ok": true })))
 }
@@ -196,10 +211,11 @@ async fn queue_blockers(
     Path((repo, issue)): Path<(String, u64)>,
     Json(body): Json<BlockersBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    st.service
-        .queue_set_blockers(&repo, issue, &body.blockers, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    blocking(&st, move |svc| {
+        svc.queue_set_blockers(&repo, issue, &body.blockers, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     Ok(Json(json!({ "ok": true })))
 }
@@ -210,7 +226,9 @@ struct RepoFilter {
 }
 
 async fn lanes_list(State(st): State<AppState>, Query(q): Query<RepoFilter>) -> Result<Json<Value>, ApiError> {
-    let lanes = st.service.list_lanes(q.repo.as_deref()).map_err(ApiError::internal)?;
+    let lanes = blocking(&st, move |svc| svc.list_lanes(q.repo.as_deref()))
+        .await?
+        .map_err(ApiError::internal)?;
     let v = serde_json::to_value(lanes).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
@@ -225,9 +243,9 @@ async fn lane_tail(
     Path(name): Path<String>,
     Query(q): Query<TailQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let tail = st
-        .service
-        .read_lane_tail(&name, q.lines.unwrap_or(120))
+    let lane = name.clone();
+    let tail = blocking(&st, move |svc| svc.read_lane_tail(&lane, q.lines.unwrap_or(120)))
+        .await?
         .map_err(ApiError::internal)?;
     Ok(Json(json!({ "name": name, "tail": tail })))
 }
@@ -239,9 +257,8 @@ struct AsksQuery {
 }
 
 async fn asks_list(State(st): State<AppState>, Query(q): Query<AsksQuery>) -> Result<Json<Value>, ApiError> {
-    let asks = st
-        .service
-        .list_asks(q.repo.as_deref(), q.open.unwrap_or(true))
+    let asks = blocking(&st, move |svc| svc.list_asks(q.repo.as_deref(), q.open.unwrap_or(true)))
+        .await?
         .map_err(ApiError::internal)?;
     let v = serde_json::to_value(asks).map_err(ApiError::internal)?;
     Ok(Json(v))
@@ -262,12 +279,13 @@ async fn ask_create(State(st): State<AppState>, Json(body): Json<AskCreateBody>)
     if body.question.trim().is_empty() {
         return Err(ApiError::bad_request("question is required"));
     }
-    let kind = body.kind.as_deref().unwrap_or("owner");
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let ask = st
-        .service
-        .create_ask(&body.repo, body.issue, kind, &body.question, &body.options, actor)
-        .map_err(ApiError::internal)?;
+    let ask = blocking(&st, move |svc| {
+        let kind = body.kind.as_deref().unwrap_or("owner");
+        let actor = body.actor.as_deref().unwrap_or("http");
+        svc.create_ask(&body.repo, body.issue, kind, &body.question, &body.options, actor)
+    })
+    .await?
+    .map_err(ApiError::internal)?;
     st.notify();
     let v = serde_json::to_value(ask).map_err(ApiError::internal)?;
     Ok(Json(v))
@@ -287,19 +305,20 @@ async fn ask_answer(
     if body.choice.trim().is_empty() {
         return Err(ApiError::bad_request("choice is required"));
     }
-    let actor = body.actor.as_deref().unwrap_or("owner");
-    let ask = st
-        .service
-        .answer_ask(&id, &body.choice, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    let ask = blocking(&st, move |svc| {
+        svc.answer_ask(&id, &body.choice, body.actor.as_deref().unwrap_or("owner"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     let v = serde_json::to_value(ask).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
 async fn push_vapid_key(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let key = st.service.push_vapid_public_key().map_err(ApiError::internal)?;
-    let enabled = st.service.push_enabled().map_err(ApiError::internal)?;
+    let (key, enabled) = blocking(&st, |svc| Ok((svc.push_vapid_public_key()?, svc.push_enabled()?)))
+        .await?
+        .map_err(ApiError::internal)?;
     Ok(Json(json!({ "key": key, "enabled": enabled })))
 }
 
@@ -329,12 +348,13 @@ async fn push_subscribe(
         label: body.label.filter(|l| !l.trim().is_empty()),
         created_at: 0,
     };
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let saved = st
-        .service
-        .push_subscribe(&sub, actor)
+    let actor = body.actor.unwrap_or_else(|| "http".into());
+    let saved = blocking(&st, move |svc| svc.push_subscribe(&sub, &actor))
+        .await?
         .map_err(ApiError::bad_request_from_err)?;
-    let enabled = st.service.push_enabled().map_err(ApiError::internal)?;
+    let enabled = blocking(&st, DroverService::push_enabled)
+        .await?
+        .map_err(ApiError::internal)?;
     st.notify();
     Ok(Json(json!({
         "subscribed": true,
@@ -354,11 +374,11 @@ async fn push_unsubscribe(
     State(st): State<AppState>,
     Json(body): Json<PushUnsubscribeBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let removed = st
-        .service
-        .push_unsubscribe(&body.endpoint, actor)
-        .map_err(ApiError::internal)?;
+    let removed = blocking(&st, move |svc| {
+        svc.push_unsubscribe(&body.endpoint, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::internal)?;
     st.notify();
     Ok(Json(json!({ "removed": removed })))
 }
@@ -418,11 +438,11 @@ async fn repo_pause(
     Path(repo): Path<String>,
     Json(body): Json<RepoPauseBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let info = st
-        .service
-        .set_repo_paused(&repo, body.paused, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    let info = blocking(&st, move |svc| {
+        svc.set_repo_paused(&repo, body.paused, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     let v = serde_json::to_value(info).map_err(ApiError::internal)?;
     Ok(Json(v))
@@ -535,7 +555,9 @@ async fn hook_trigger(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let cfg = st.service.config_snapshot().map_err(ApiError::internal)?;
+    let cfg = blocking(&st, DroverService::config_snapshot)
+        .await?
+        .map_err(ApiError::internal)?;
     let rcfg = cfg
         .repo
         .get(&repo)

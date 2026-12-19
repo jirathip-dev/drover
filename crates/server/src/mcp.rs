@@ -80,7 +80,13 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
         )
             .into_response();
     };
-    let key_name = match st.service.verify_agent_key(token) {
+    let svc = Arc::clone(&st.service);
+    let token = token.to_string();
+    let verified = tokio::task::spawn_blocking(move || svc.verify_agent_key(&token))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+    let key_name = match verified {
         Ok(Some(name)) => name,
         Ok(None) => {
             return (
