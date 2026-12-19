@@ -1,0 +1,530 @@
+//! Pre-merge update lane and multi-PR file-overlap predictor (#8).
+
+use super::{acted, demo_service_with, finish, green_pr, sample_entry};
+use crate::config::RepoConfig;
+use crate::drive::WorktreeManager;
+use crate::flow::{decide, find_overlap, FlowAction, IssueFacts, Overlap};
+use crate::host::RepoHost;
+use crate::model::{CheckState, IssueStage, QueueEntry, StageVerdict, UpdateConflict};
+use crate::worktree::{BranchFacts, UpdateOutcome};
+use anyhow::{anyhow, Result};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+fn sha(c: char) -> String {
+    c.to_string().repeat(40)
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(ToString::to_string).collect()
+}
+
+fn with_pr(issue: u64, stage: IssueStage) -> QueueEntry {
+    let mut e = sample_entry(issue, stage);
+    e.pr_number = Some(issue * 10);
+    e
+}
+
+fn touched(rows: &[(u64, &[&str])]) -> HashMap<u64, Vec<String>> {
+    rows.iter().map(|(i, f)| (*i, strings(f))).collect()
+}
+
+#[test]
+fn overlap_holds_only_behind_an_earlier_live_peer_sharing_files() {
+    let me = with_pr(5, IssueStage::Checking);
+    let early = with_pr(2, IssueStage::Review);
+    let later = with_pr(9, IssueStage::Review);
+    let files = touched(&[
+        (5, &["src/a.rs", "src/b.rs"]),
+        (2, &["src/b.rs", "src/c.rs", "src/a.rs"]),
+        (9, &["src/a.rs"]),
+    ]);
+    let none = HashSet::new();
+    let entries = vec![me.clone(), early.clone(), later.clone()];
+
+    assert_eq!(
+        find_overlap(&me, &entries, &files, &none),
+        Some(Overlap {
+            issue: 2,
+            files: strings(&["src/a.rs", "src/b.rs"]),
+        })
+    );
+    // The earlier PR is never held by a later one.
+    assert_eq!(find_overlap(&early, &entries, &files, &none), None);
+    // Disjoint files: no hold.
+    let disjoint = touched(&[(5, &["src/a.rs"]), (2, &["src/z.rs"])]);
+    assert_eq!(find_overlap(&me, &entries, &disjoint, &none), None);
+    // No open PR for `me`: nothing to predict.
+    assert_eq!(
+        find_overlap(&me, &entries, &touched(&[(2, &["src/a.rs"])]), &none),
+        None
+    );
+
+    // A peer that cannot land soon never holds anyone.
+    for stage in [
+        IssueStage::Merged,
+        IssueStage::Closed,
+        IssueStage::Parked,
+        IssueStage::WaitingAsk,
+    ] {
+        let mut stuck = early.clone();
+        stuck.stage = stage;
+        assert_eq!(
+            find_overlap(&me, &[me.clone(), stuck], &files, &none),
+            None,
+            "{stage:?}"
+        );
+    }
+    let asked: HashSet<u64> = [2].into_iter().collect();
+    assert_eq!(find_overlap(&me, &entries, &files, &asked), None);
+    // A peer blocked on `me` would deadlock: ignore it.
+    let mut blocked = early;
+    blocked.blocked_by = vec![5];
+    assert_eq!(find_overlap(&me, &[me.clone(), blocked], &files, &none), None);
+}
+
+#[test]
+fn overlap_picks_the_earliest_overlapping_peer_by_queue_position() {
+    let me = with_pr(7, IssueStage::Checking);
+    let mut first = with_pr(4, IssueStage::Fix);
+    first.position = 1;
+    let mut second = with_pr(3, IssueStage::Review);
+    second.position = 2;
+    let files = touched(&[(7, &["x.rs"]), (4, &["x.rs"]), (3, &["x.rs"])]);
+    let got = find_overlap(&me, &[second, me.clone(), first], &files, &HashSet::new());
+    assert_eq!(got.map(|o| o.issue), Some(4));
+}
+
+struct Case {
+    entry: QueueEntry,
+    head: String,
+    checks: CheckState,
+    verify: bool,
+    behind: bool,
+    overlap: Option<Overlap>,
+}
+
+impl Case {
+    fn new(head: char) -> Self {
+        let mut entry = sample_entry(7, IssueStage::Checking);
+        entry.pr_number = Some(70);
+        Self {
+            entry,
+            head: sha(head),
+            checks: CheckState::Pass,
+            verify: false,
+            behind: false,
+            overlap: None,
+        }
+    }
+
+    fn reviewed(mut self, pass: bool) -> Self {
+        self.entry.head_sha = Some(self.head.clone());
+        self.entry.last_verdict = Some(if pass { "PASS" } else { "FAIL" }.into());
+        self
+    }
+
+    fn decide(&self) -> FlowAction {
+        decide(
+            &IssueFacts {
+                entry: self.entry.clone(),
+                pr: Some(green_pr(&self.head)),
+                checks: self.checks,
+                lane_live: false,
+                open_ask: false,
+                integration: "staging".into(),
+                max_rounds: 3,
+                pre_impl: None,
+                verify: self.verify,
+                behind: self.behind,
+                overlap: self.overlap.clone(),
+            },
+            true,
+            &HashSet::new(),
+        )
+    }
+}
+
+#[test]
+fn stale_base_schedules_update_before_checks_and_review_lanes() {
+    let head = sha('a');
+    let update = FlowAction::Update {
+        pr_number: 70,
+        head_sha: head.clone(),
+    };
+    // Behind and unreviewed: update first, whether checks have run yet or not.
+    for checks in [CheckState::None, CheckState::Pass] {
+        let case = Case {
+            checks,
+            behind: true,
+            ..Case::new('a')
+        };
+        assert_eq!(case.decide(), update, "{checks:?}");
+    }
+    // Up to date: the usual checks then review.
+    let fresh = Case {
+        checks: CheckState::None,
+        ..Case::new('a')
+    };
+    assert!(matches!(fresh.decide(), FlowAction::RunChecks { .. }));
+    assert!(matches!(Case::new('a').decide(), FlowAction::SpawnReview { .. }));
+    // Pending or failing checks keep their own handling.
+    let pending = Case {
+        checks: CheckState::Pending,
+        behind: true,
+        ..Case::new('a')
+    };
+    assert!(matches!(pending.decide(), FlowAction::Wait { .. }));
+    let failing = Case {
+        checks: CheckState::Fail,
+        behind: true,
+        ..Case::new('a')
+    };
+    assert!(matches!(failing.decide(), FlowAction::SpawnFix { .. }));
+    // Reviewed and nothing left to verify: a stale base does not block the merge.
+    let done = Case {
+        behind: true,
+        ..Case::new('a')
+    }
+    .reviewed(true);
+    assert!(matches!(done.decide(), FlowAction::Merge { .. }));
+    // A failed review goes to fix, not update.
+    let failed = Case {
+        behind: true,
+        ..Case::new('a')
+    }
+    .reviewed(false);
+    assert!(matches!(failed.decide(), FlowAction::SpawnFix { .. }));
+}
+
+#[test]
+fn overlap_holds_review_ahead_of_update() -> Result<()> {
+    let held = Case {
+        behind: true,
+        overlap: Some(Overlap {
+            issue: 2,
+            files: strings(&["src/a.rs"]),
+        }),
+        ..Case::new('a')
+    };
+    let FlowAction::Wait { reason } = held.decide() else {
+        return Err(anyhow!("expected hold"));
+    };
+    assert!(reason.contains("#2") && reason.contains("src/a.rs"), "{reason}");
+    // A finished review is never held: overlap only orders review lanes.
+    let reviewed = Case {
+        overlap: held.overlap.clone(),
+        ..Case::new('a')
+    }
+    .reviewed(true);
+    assert!(matches!(reviewed.decide(), FlowAction::Merge { .. }));
+    Ok(())
+}
+
+#[test]
+fn update_conflict_at_head_becomes_a_fix_round_then_an_ask() -> Result<()> {
+    let mut case = Case::new('a');
+    case.entry.workflow.update_conflict = Some(UpdateConflict {
+        head: sha('a'),
+        files: strings(&["src/a.rs", "Cargo.lock"]),
+    });
+    let FlowAction::SpawnFix { reason, next_round, .. } = case.decide() else {
+        return Err(anyhow!("expected fix"));
+    };
+    assert_eq!(next_round, 1);
+    assert_eq!(reason, "merging origin/staging conflicts in src/a.rs, Cargo.lock");
+    case.entry.round = 3;
+    assert!(matches!(case.decide(), FlowAction::EscalateAsk { .. }));
+    // A conflict recorded at an older head no longer applies.
+    let mut moved = Case::new('b');
+    moved.entry.workflow.update_conflict = case.entry.workflow.update_conflict.clone();
+    assert!(matches!(moved.decide(), FlowAction::SpawnReview { .. }));
+    Ok(())
+}
+
+#[test]
+fn verify_runs_at_the_reviewed_head_without_an_update() -> Result<()> {
+    // drover-laws walks no pure update once a verdict sits at the head, so an update between
+    // review and verify would force a second review: verify the reviewed head as it is.
+    let mut case = Case {
+        behind: true,
+        verify: true,
+        ..Case::new('a')
+    }
+    .reviewed(true);
+    assert!(matches!(case.decide(), FlowAction::SpawnVerify { ref head_sha, .. } if *head_sha == sha('a')));
+    case.entry.workflow.verify = Some(StageVerdict {
+        sha: sha('a'),
+        pass: true,
+    });
+    let FlowAction::Merge { grant, .. } = case.decide() else {
+        return Err(anyhow!("expected merge"));
+    };
+    assert_eq!(grant.head().to_string(), sha('a'));
+    Ok(())
+}
+
+/// Worktree manager whose branch facts and update result the test scripts.
+#[derive(Default)]
+struct ScriptedWorktree {
+    facts: Mutex<HashMap<String, BranchFacts>>,
+    outcome: Mutex<Option<UpdateOutcome>>,
+    updated: Mutex<Vec<(String, String)>>,
+}
+
+impl ScriptedWorktree {
+    fn set_behind(&self, head: &str, behind: bool) -> Result<()> {
+        let mut facts = self.facts.lock().map_err(|_| anyhow!("poisoned"))?;
+        facts.insert(
+            head.to_string(),
+            BranchFacts {
+                behind,
+                files: strings(&["src/lib.rs"]),
+            },
+        );
+        Ok(())
+    }
+
+    fn set_outcome(&self, outcome: UpdateOutcome) -> Result<()> {
+        *self.outcome.lock().map_err(|_| anyhow!("poisoned"))? = Some(outcome);
+        Ok(())
+    }
+}
+
+impl WorktreeManager for ScriptedWorktree {
+    fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(format!("/tmp/drv-update-test-{issue}")))
+    }
+
+    fn run_checks(&self, _cwd: &Path, _check_cmd: &str) -> Result<(bool, String)> {
+        Ok((true, "ok".into()))
+    }
+
+    fn branch_facts(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        heads: &[String],
+    ) -> Result<HashMap<String, BranchFacts>> {
+        let facts = self.facts.lock().map_err(|_| anyhow!("poisoned"))?;
+        Ok(heads
+            .iter()
+            .filter_map(|h| facts.get(h).map(|f| (h.clone(), f.clone())))
+            .collect())
+    }
+
+    fn update(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        _issue: u64,
+        branch: &str,
+        head: &str,
+    ) -> Result<UpdateOutcome> {
+        self.updated
+            .lock()
+            .map_err(|_| anyhow!("poisoned"))?
+            .push((branch.to_string(), head.to_string()));
+        self.outcome
+            .lock()
+            .map_err(|_| anyhow!("poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("no scripted outcome"))
+    }
+}
+
+#[test]
+fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
+    let wt = Arc::new(ScriptedWorktree::default());
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    let issue = host.create_issue("Add widget", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+
+    // Behind staging: drover merges staging in before running checks or review.
+    let new_head = sha('e');
+    wt.set_behind(&pr.head_sha, true)?;
+    wt.set_outcome(UpdateOutcome::Updated { head: new_head.clone() })?;
+    assert!(acted(
+        &svc.drive_now(Some("demo"), "test")?,
+        "pure-update with origin/staging"
+    ));
+    let updated = wt.updated.lock().map_err(|_| anyhow!("poisoned"))?.clone();
+    assert_eq!(updated, vec![("drover/issue-1".to_string(), pr.head_sha.clone())]);
+
+    // The host now reports the pushed merge as the PR head; it is current.
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha.clone_from(&new_head);
+        }
+    })?;
+    wt.set_behind(&new_head, false)?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    let review_prompt = lanes.with_state(|s| {
+        s.spawned
+            .iter()
+            .find(|l| l.role == "review")
+            .map_or_default(|l| l.prompt.clone())
+    })?;
+    assert!(review_prompt.contains(&new_head), "review must target the updated head");
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "merged PR"));
+    let merged = host.with_state(|s| s.merged_prs.clone())?;
+    assert_eq!(merged.first().map(|m| m.1.clone()), Some(new_head));
+    Ok(())
+}
+
+#[test]
+fn drive_turns_update_conflict_into_fix_round_naming_files() -> Result<()> {
+    let wt = Arc::new(ScriptedWorktree::default());
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    let issue = host.create_issue("Add widget", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+
+    wt.set_behind(&pr.head_sha, true)?;
+    wt.set_outcome(UpdateOutcome::Conflict {
+        files: strings(&["src/lib.rs"]),
+    })?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "update-conflict"));
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned fix round 1"));
+    let fix_prompt = lanes.with_state(|s| {
+        s.spawned
+            .iter()
+            .find(|l| l.role == "fix")
+            .map_or_default(|l| l.prompt.clone())
+    })?;
+    assert!(fix_prompt.contains("merging origin/staging conflicts in src/lib.rs"));
+    Ok(())
+}
+
+#[test]
+fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
+    let wt = Arc::new(ScriptedWorktree::default());
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    for title in ["First", "Second"] {
+        let issue = host.create_issue(title, "AC", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+    }
+    svc.drive_now(Some("demo"), "test")?;
+    let first = host.create_pr("First", "Fixes #1", "drover/issue-1", "staging")?;
+    let second = host.create_pr("Second", "Fixes #2", "drover/issue-2", "staging")?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+    finish(&lanes, "drv-demo-2-impl", "done")?;
+    // Both touch src/lib.rs; neither is behind.
+    wt.set_behind(&first.head_sha, false)?;
+    wt.set_behind(&second.head_sha, false)?;
+
+    svc.drive_now(Some("demo"), "test")?;
+    let reports = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spawned review lane drv-demo-1-review"));
+    assert!(!acted(&reports, "drv-demo-2-review"));
+    let entries = svc.queue_list(Some("demo"), true)?;
+    let waiting = entries.iter().find(|e| e.issue == 2).and_then(|e| e.waiting.clone());
+    assert!(waiting.is_some_and(|w| w.contains("held behind #1")));
+    Ok(())
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()?;
+    if !out.status.success() {
+        return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Commit `content` to `file` on `branch` (reset to `from`, unless empty) in `seed` and push it.
+fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str) -> Result<String> {
+    if !from.is_empty() {
+        git(seed, &["checkout", "-q", "-B", branch, from])?;
+    }
+    std::fs::write(seed.join(file), content)?;
+    git(seed, &["add", file])?;
+    git(seed, &["commit", "-q", "-m", &format!("{branch}: {file}")])?;
+    git(
+        seed,
+        &["push", "-q", "-f", "origin", &format!("HEAD:refs/heads/{branch}")],
+    )?;
+    git(seed, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
+    use crate::worktree::{branch_facts, ensure_issue_worktree, update_branch};
+    let tmp = std::env::temp_dir().join(format!("drover-update-git-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
+    std::fs::create_dir_all(&seed)?;
+    git(
+        &tmp,
+        &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+    )?;
+    git(&seed, &["init", "-q", "-b", "staging"])?;
+    git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+    let base = push_change(&seed, "staging", "", "a.txt", "one\n")?;
+    let clean = push_change(&seed, "drover/issue-1", &base, "b.txt", "pr one\n")?;
+    let clash = push_change(&seed, "drover/issue-2", &base, "a.txt", "pr two\n")?;
+    push_change(&seed, "staging", &base, "a.txt", "staging moved\n")?;
+
+    let cfg = RepoConfig {
+        clone_url: Some(origin.to_string_lossy().into_owned()),
+        integration: "staging".into(),
+        ..RepoConfig::default()
+    };
+    let unknown = sha('d');
+    let facts = branch_facts(&work, "demo", &cfg, &[clean.clone(), clash.clone(), unknown.clone()])?;
+    let expect = |behind, files: &[&str]| {
+        Some(BranchFacts {
+            behind,
+            files: strings(files),
+        })
+    };
+    assert_eq!(facts.get(&clean).cloned(), expect(true, &["b.txt"]));
+    assert_eq!(facts.get(&clash).cloned(), expect(true, &["a.txt"]));
+    assert!(!facts.contains_key(&unknown));
+
+    // Clean merge: pushed, keeps the PR head as a parent, and is no longer behind.
+    let wt1 = ensure_issue_worktree(&work, "demo", &cfg, 1, "drover/issue-1")?.worktree;
+    let UpdateOutcome::Updated { head } = update_branch(&cfg, &wt1, "drover/issue-1", &clean)? else {
+        return Err(anyhow!("expected a pushed merge"));
+    };
+    assert_eq!(git(&origin, &["rev-parse", "refs/heads/drover/issue-1"])?, head);
+    git(&wt1, &["merge-base", "--is-ancestor", &clean, &head])?;
+    let after = branch_facts(&work, "demo", &cfg, std::slice::from_ref(&head))?;
+    assert_eq!(after.get(&head).cloned(), expect(false, &["b.txt"]));
+    assert_eq!(
+        update_branch(&cfg, &wt1, "drover/issue-1", &head)?,
+        UpdateOutcome::UpToDate
+    );
+
+    // Conflicting merge: aborted, files named, worktree left clean, nothing pushed.
+    let wt2 = ensure_issue_worktree(&work, "demo", &cfg, 2, "drover/issue-2")?.worktree;
+    let got = update_branch(&cfg, &wt2, "drover/issue-2", &clash)?;
+    assert_eq!(
+        got,
+        UpdateOutcome::Conflict {
+            files: strings(&["a.txt"])
+        }
+    );
+    assert_eq!(git(&wt2, &["status", "--porcelain"])?, "");
+    assert_eq!(git(&origin, &["rev-parse", "refs/heads/drover/issue-2"])?, clash);
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
