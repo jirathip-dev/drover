@@ -10,11 +10,12 @@ use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::rethink;
 use crate::service::DroverService;
-use crate::shed::{LaneRunner, SpawnSpec};
+use crate::shed::{lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::worktree::run_repo_check;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -382,9 +383,11 @@ fn is_job_lane(lane: &LaneInfo) -> bool {
     lane.issue == Some(0)
 }
 
-/// Close every finished scheduled job lane in `listed`, logging a `lane-ended` event with the end of its output.
-/// Returns the closed lanes' names. A lane that fails to close is left for the next pass, without an event.
+/// Close every finished scheduled job lane in `listed`, logging a `lane-ended` event with the end of its output
+/// (scrubbed of the repo's private names). Returns the closed lanes' names. A lane that fails to close is left for
+/// the next pass, without an event.
 pub(crate) fn harvest_job_lanes(
+    cfg: &Config,
     lanes: &dyn LaneRunner,
     store: &Store,
     listed: &[LaneInfo],
@@ -397,6 +400,7 @@ pub(crate) fn harvest_job_lanes(
             continue;
         }
         let repo = lane.repo.as_deref().unwrap_or("drover");
+        let tail = cfg.repo.get(repo).map_or(tail.clone(), |r| r.scrub(&tail));
         let skip = tail.trim().chars().count().saturating_sub(1200);
         let tail: String = tail.trim().chars().skip(skip).collect();
         store.append_event(
@@ -466,7 +470,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         })
                     })
                     .unwrap_or_else(|| "true".into());
-                worktrees.run_checks(&cwd, &cmd)
+                run_repo_check(rcfg, &cwd, &cmd)
             })();
             match res {
                 Ok((true, tail)) => {
@@ -548,7 +552,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
             if let Some(cmd) = &jcfg.cmd {
                 let run_res = worktrees
                     .prepare_job(&name, rcfg, jname)
-                    .and_then(|cwd| worktrees.run_checks(&cwd, cmd));
+                    .and_then(|cwd| run_repo_check(rcfg, &cwd, cmd));
                 let (status, detail) = match run_res {
                     Ok((true, tail)) => ("pass".into(), tail),
                     Ok((false, tail)) => ("fail".into(), tail),
@@ -585,6 +589,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                     )
                 });
                 let spawn_res = worktrees.prepare_job(&name, rcfg, jname).and_then(|cwd| {
+                    let mcp_servers = lane_mcp_servers(&cwd, &rcfg.mcp)?;
                     svc.spawn_job_lane(&SpawnSpec {
                         name: lane_name.clone(),
                         repo: name.clone(),
@@ -595,7 +600,8 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         model: rcfg.model.clone(),
                         account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
                         prompt,
-                        env: BTreeMap::new(),
+                        env: rcfg.lane_env(),
+                        mcp_servers,
                     })
                 });
                 let (status, detail) = match spawn_res {

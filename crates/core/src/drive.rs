@@ -8,7 +8,7 @@ use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, PARK_OPTION};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
-use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
+use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
 use crate::worktree::{
     branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
     UpdateOutcome,
@@ -30,7 +30,8 @@ pub struct DriveReport {
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
-    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)>;
+    /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
+    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
 
     /// The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
@@ -68,8 +69,8 @@ impl WorktreeManager for GitWorktreeManager {
         Ok(paths.worktree)
     }
 
-    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
-        run_check_command(cwd, check_cmd)
+    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        run_check_command(cwd, check_cmd, env)
     }
 
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
@@ -255,6 +256,7 @@ impl LaneCtx<'_> {
             (cfg.agent.clone(), cfg.model.clone())
         };
         let name = default_lane_name(self.repo_name, issue, role);
+        let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         self.lanes.spawn_lane(&SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
@@ -268,10 +270,35 @@ impl LaneCtx<'_> {
                 .clone()
                 .or_else(|| self.default_account.map(ToString::to_string)),
             prompt,
-            env: BTreeMap::new(),
+            env: cfg.lane_env(),
+            mcp_servers,
         })?;
         Ok(name)
     }
+}
+
+/// The impl prompt's Anvil PR step: `anvil prs create`, or the same fields sent by `POST`
+/// to `/api/v1/repos/{repo}/prs`, with `"issue": <N>` so Anvil links the PR to its issue.
+pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue: u64) -> String {
+    let base = cfg
+        .api_url
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:7781")
+        .trim_end_matches('/');
+    let repo = cfg.slug.rsplit('/').next().unwrap_or(&cfg.slug);
+    let body = json!({
+        "head_branch": branch,
+        "base_branch": cfg.integration,
+        "title": title,
+        "body": format!("Fixes #{issue}"),
+        "issue": issue,
+    })
+    .to_string()
+    .replace('\'', "'\\''");
+    format!(
+        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with `anvil prs create` (head `{branch}`, base `{}`, `--issue {issue}`) or its API:\n`curl -sS -X POST {base}/api/v1/repos/{repo}/prs -H 'Content-Type: application/json' -d '{body}'`\nKeep `\"issue\": {issue}` so Anvil links the PR to the issue. Exit cleanly once the PR is created.",
+        cfg.integration
+    )
 }
 
 fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
@@ -678,7 +705,8 @@ pub fn drive_repo_with_context(
         } else {
             120
         };
-        let read = lanes.read_lane(&lane_name, tail_lines);
+        // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
+        let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
             let out = read.unwrap_or_default();
             harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
@@ -951,10 +979,7 @@ pub fn drive_repo_with_context(
                 let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
                 let conv_section = format!("{}{}", ctx.conventions("impl", &cwd), stage_notes_section(entry));
                 let pr_howto = if cfg.provider == ProviderKind::Anvil {
-                    format!(
-                        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with:\n`anvil pr create --repo {repo_name} --head {branch} --base {} --title \"{title}\" --body \"Fixes #{}\" --issue {}`\nExit cleanly once the PR is created.",
-                        cfg.integration, entry.issue, entry.issue
-                    )
+                    anvil_pr_howto(cfg, &branch, &title, entry.issue)
                 } else {
                     format!(
                         "When finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
@@ -1026,10 +1051,11 @@ pub fn drive_repo_with_context(
                 } else {
                     base_check_cmd.to_string()
                 };
-                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                let check_env = cfg.lane_env();
+                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                 if !ok && cfg.ci_flaky_retries > 0 {
                     for _ in 0..cfg.ci_flaky_retries {
-                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                         ok = retry_ok;
                         tail = retry_tail;
                         if ok {
@@ -1037,6 +1063,7 @@ pub fn drive_repo_with_context(
                         }
                     }
                 }
+                let tail = cfg.scrub(&tail);
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
                 drop(host.post_commit_status(&head_sha, state, "drover/checks", desc));

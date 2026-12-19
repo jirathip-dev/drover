@@ -1,5 +1,6 @@
 use crate::config::{ProviderKind, RepoConfig};
 use anyhow::{anyhow, Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -175,9 +176,18 @@ fn configure_lane_hygiene(bare: &Path, wt: &Path) {
     }
 }
 
-pub fn run_check_command(cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+/// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
+/// has the repo's private names scrubbed.
+pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+    let (ok, tail) = run_check_command(cwd, check_cmd, &cfg.lane_env())?;
+    Ok((ok, cfg.scrub(&tail)))
+}
+
+/// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
+pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
     let out = Command::new("sh")
         .args(["-lc", check_cmd])
+        .envs(env)
         .current_dir(cwd)
         .output()
         .with_context(|| format!("running check_cmd `{check_cmd}` in {}", cwd.display()))?;

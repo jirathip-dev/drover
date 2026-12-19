@@ -33,7 +33,6 @@ crates/core/src/shed.rs: pub const OWNER_LABEL_VAL: no other crate names it
 crates/core/src/shed.rs: pub fn default_lane_name: no other crate names it
 crates/core/src/shed.rs: pub fn finish_lane: only tests name it
 crates/core/src/shed.rs: pub fn shed_socket_exists: no other crate names it
-crates/core/src/webhook.rs: pub fn hmac_sha256_hex: no other crate names it
 crates/core/src/worktree.rs: pub fn ensure_bare: no other crate names it
 crates/core/src/worktree.rs: pub fn ensure_issue_worktree: no other crate names it
 crates/core/src/worktree.rs: pub fn run_check_command: no other crate names it

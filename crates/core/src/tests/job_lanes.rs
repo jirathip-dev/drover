@@ -195,6 +195,7 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
         account: None,
         prompt: String::new(),
         env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
     };
     let _ = lanes.spawn_lane(&spec("drv-demo-job-audit", &live_wt))?;
     let _ = lanes.spawn_lane(&spec("drv-demo-job-docs", &tmp.join("demo/job-docs")))?;
@@ -207,5 +208,26 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     let live: Vec<String> = lanes.list_lanes(Some("demo"))?.into_iter().map(|l| l.name).collect();
     assert_eq!(live, vec!["drv-demo-job-audit".to_string()]);
     drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn a_harvested_job_lane_tail_is_scrubbed_of_private_names() -> Result<()> {
+    let (svc, _host, lanes) = demo_service(RepoConfig {
+        private_names: vec!["Acme Corp".into()],
+        ..three_jobs(1)
+    })?;
+    let _ = svc.run_due_jobs(false, Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-job-audit", "Filed #3 about Acme Corp billing.")?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    let ended = lane_ended_events(&svc)?;
+    let tail = ended
+        .first()
+        .and_then(|d| d.get("tail"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(tail.contains("Filed #3"), "{ended:?}");
+    assert!(!tail.to_lowercase().contains("acme"), "{tail}");
     Ok(())
 }

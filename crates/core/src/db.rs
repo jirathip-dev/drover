@@ -1,4 +1,7 @@
-use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS};
+use crate::model::{
+    AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS,
+    ROUND_GRANT_PHRASES,
+};
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -697,7 +700,7 @@ impl Store {
                 &serde_json::json!({"ask": ask.id, "answer": resolved}),
             )?;
         } else {
-            if is_round_grant_answer(resolved) && self.is_drive_owned(&ask.id)? {
+            if is_round_grant_answer(resolved, &ask.options) && self.is_drive_owned(&ask.id)? {
                 entry.round = entry.round.saturating_sub(1);
             }
             entry.stage = IssueStage::Queued;
@@ -866,11 +869,22 @@ fn is_park_answer(answer: &str) -> bool {
     PARK_ANSWERS.iter().any(|p| a.eq_ignore_ascii_case(p))
 }
 
-/// An ask answer that grants one more fix round: exactly one of [`ROUND_GRANT_ANSWERS`], case-insensitive and
-/// trimmed.
-fn is_round_grant_answer(answer: &str) -> bool {
+/// An ask answer that grants one more fix round (compared trimmed and case-insensitively): one of
+/// [`ROUND_GRANT_ANSWERS`], or one of the ask's own `options` that offers an extra round (it names a "more fix
+/// round" or "another fix round", as reworded or older drive cards do). Free text is never a grant, even when it
+/// mentions a round, so an issue only runs past `max_rounds` when the owner picks a round-granting option.
+pub(crate) fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
     let a = answer.trim();
-    ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g))
+    if ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g)) {
+        return true;
+    }
+    let offers_round = |o: &str| {
+        let lower = o.to_ascii_lowercase();
+        ROUND_GRANT_PHRASES.iter().any(|p| lower.contains(p))
+    };
+    options
+        .iter()
+        .any(|o| o.trim().eq_ignore_ascii_case(a) && offers_round(o))
 }
 
 fn hash_token(token: &str) -> String {

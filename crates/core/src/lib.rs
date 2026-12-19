@@ -18,6 +18,7 @@ pub mod worktree;
 #[cfg(test)]
 mod tests {
     mod job_lanes;
+    mod parity;
     mod review_findings;
     mod update;
 
@@ -47,7 +48,7 @@ mod tests {
             Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
         }
 
-        fn run_checks(&self, _cwd: &Path, _check_cmd: &str) -> Result<(bool, String)> {
+        fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
             Ok((self.checks_ok, if self.checks_ok { "ok".into() } else { "fail".into() }))
         }
 
@@ -1180,6 +1181,7 @@ mod tests {
             account: None,
             prompt: String::new(),
             env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
         })?;
         let _ = host.create_pr("bug 4", "Fixes #4", "drover/issue-4", "staging")?;
         Ok(())
