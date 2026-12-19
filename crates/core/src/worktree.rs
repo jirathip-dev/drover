@@ -289,24 +289,25 @@ mod hygiene_tests {
     use super::*;
 
     #[test]
-    fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() {
+    fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() -> Result<()> {
         let root = std::env::temp_dir().join(format!("drover-hygiene-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&root));
         let bare = root.join("repo.git");
         let wt = root.join("issue-1");
-        std::fs::create_dir_all(&bare).expect("mkdir bare");
-        std::fs::create_dir_all(&wt).expect("mkdir wt");
+        std::fs::create_dir_all(&bare)?;
+        std::fs::create_dir_all(&wt)?;
 
         configure_lane_hygiene(&bare, &wt);
         configure_lane_hygiene(&bare, &wt);
 
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(wt.join(".claude/settings.local.json")).expect("read settings"),
-        )
-        .expect("parse settings");
-        assert_eq!(settings["includeCoAuthoredBy"], serde_json::Value::Bool(false));
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(wt.join(".claude/settings.local.json"))?)?;
+        assert_eq!(
+            settings.get("includeCoAuthoredBy"),
+            Some(&serde_json::Value::Bool(false))
+        );
 
-        let exclude = std::fs::read_to_string(bare.join("info/exclude")).expect("read exclude");
+        let exclude = std::fs::read_to_string(bare.join("info/exclude"))?;
         assert_eq!(
             exclude
                 .lines()
@@ -315,5 +316,6 @@ mod hygiene_tests {
             1
         );
         drop(std::fs::remove_dir_all(&root));
+        Ok(())
     }
 }
