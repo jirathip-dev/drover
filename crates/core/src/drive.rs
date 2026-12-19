@@ -924,7 +924,37 @@ pub fn drive_repo_with_context(
             }
             FlowAction::Merge { pr_number, grant } => {
                 let sha_str = grant.head().to_string();
-                host.merge_pr(pr_number, &grant)?;
+                if let Err(err) = host.merge_pr(pr_number, &grant) {
+                    let msg = format!("{err:#}");
+                    store.append_event(
+                        repo_name,
+                        Some(entry.issue),
+                        "merge-failed",
+                        actor,
+                        &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
+                    )?;
+                    let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                    let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                    let prompt = format!(
+                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\nPush the resolved branch to `{branch}`.",
+                        entry.issue,
+                        cfg.integration,
+                        ctx.conventions("fix", &cwd),
+                    );
+                    let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
+                    entry.stage = IssueStage::Fix;
+                    entry.round += 1;
+                    entry.lane = Some(lane_name.clone());
+                    entry.waiting = Some("merge conflict — rebasing".into());
+                    entry.last_verdict = None;
+                    entry.updated_at = Store::now_ts();
+                    store.queue_upsert(entry)?;
+                    report.actions.push(format!(
+                        "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
+                        entry.issue
+                    ));
+                    continue;
+                }
                 drop(host.comment_issue(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
