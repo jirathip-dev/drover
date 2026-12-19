@@ -1,0 +1,20 @@
+[package]
+name = "drover-v2-core"
+description = "Lean agent-lane workflow engine: flow, queue, recovery, RepoHost (Forgejo/GitHub), shed, SQLite projections"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+drover-laws.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shed-client.workspace = true
+toml.workspace = true

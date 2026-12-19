@@ -1,0 +1,409 @@
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use drover_v2_core::DroverService;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub service: Arc<DroverService>,
+    pub events_tx: broadcast::Sender<()>,
+}
+
+impl AppState {
+    pub fn notify(&self) {
+        let _ = self.events_tx.send(());
+    }
+}
+
+pub struct ApiError(pub StatusCode, pub String);
+
+impl ApiError {
+    pub fn internal(err: anyhow::Error) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    }
+
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/status", get(status))
+        .route("/api/v1/queue", get(queue_list).post(queue_add))
+        .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
+        .route("/api/v1/queue/{repo}/reorder", post(queue_reorder))
+        .route(
+            "/api/v1/queue/{repo}/{issue}/blockers",
+            post(queue_blockers),
+        )
+        .route("/api/v1/lanes", get(lanes_list))
+        .route("/api/v1/lanes/{name}/tail", get(lane_tail))
+        .route("/api/v1/asks", get(asks_list).post(ask_create))
+        .route("/api/v1/asks/{id}/answer", post(ask_answer))
+        .route("/api/v1/events", get(events_list))
+        .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
+        .route("/api/v1/repos/{repo}/prs", get(prs_list))
+        .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
+        .route("/api/v1/drive", post(drive_now))
+        .route("/api/v1/stream", get(stream))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+async fn status(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let snap = st.service.status().map_err(ApiError::internal)?;
+    let v = serde_json::to_value(snap).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct QueueQuery {
+    repo: Option<String>,
+    all: Option<bool>,
+}
+
+async fn queue_list(
+    State(st): State<AppState>,
+    Query(q): Query<QueueQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let items = st
+        .service
+        .queue_list(q.repo.as_deref(), q.all.unwrap_or(false))
+        .map_err(ApiError::internal)?;
+    let v = serde_json::to_value(items).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct QueueAddBody {
+    repo: String,
+    issue: u64,
+    actor: Option<String>,
+}
+
+async fn queue_add(
+    State(st): State<AppState>,
+    Json(body): Json<QueueAddBody>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let item = st
+        .service
+        .queue_add(&body.repo, body.issue, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    let v = serde_json::to_value(item).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+impl ApiError {
+    fn bad_request_from_err(err: anyhow::Error) -> Self {
+        Self(StatusCode::BAD_REQUEST, err.to_string())
+    }
+}
+
+async fn queue_remove(
+    State(st): State<AppState>,
+    Path((repo, issue)): Path<(String, u64)>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = st
+        .service
+        .queue_remove(&repo, issue, "http")
+        .map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({ "removed": removed })))
+}
+
+#[derive(Deserialize)]
+struct ReorderBody {
+    order: Vec<u64>,
+    actor: Option<String>,
+}
+
+async fn queue_reorder(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Json(body): Json<ReorderBody>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.actor.as_deref().unwrap_or("http");
+    st.service
+        .queue_reorder(&repo, &body.order, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct BlockersBody {
+    blockers: Vec<u64>,
+    actor: Option<String>,
+}
+
+async fn queue_blockers(
+    State(st): State<AppState>,
+    Path((repo, issue)): Path<(String, u64)>,
+    Json(body): Json<BlockersBody>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.actor.as_deref().unwrap_or("http");
+    st.service
+        .queue_set_blockers(&repo, issue, &body.blockers, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RepoFilter {
+    repo: Option<String>,
+}
+
+async fn lanes_list(
+    State(st): State<AppState>,
+    Query(q): Query<RepoFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let lanes = st
+        .service
+        .list_lanes(q.repo.as_deref())
+        .map_err(ApiError::internal)?;
+    let v = serde_json::to_value(lanes).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TailQuery {
+    lines: Option<usize>,
+}
+
+async fn lane_tail(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<TailQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let tail = st
+        .service
+        .read_lane_tail(&name, q.lines.unwrap_or(120))
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "name": name, "tail": tail })))
+}
+
+#[derive(Deserialize)]
+struct AsksQuery {
+    repo: Option<String>,
+    open: Option<bool>,
+}
+
+async fn asks_list(
+    State(st): State<AppState>,
+    Query(q): Query<AsksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let asks = st
+        .service
+        .list_asks(q.repo.as_deref(), q.open.unwrap_or(true))
+        .map_err(ApiError::internal)?;
+    let v = serde_json::to_value(asks).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct AskCreateBody {
+    repo: String,
+    issue: Option<u64>,
+    kind: Option<String>,
+    question: String,
+    #[serde(default)]
+    options: Vec<String>,
+    actor: Option<String>,
+}
+
+async fn ask_create(
+    State(st): State<AppState>,
+    Json(body): Json<AskCreateBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.question.trim().is_empty() {
+        return Err(ApiError::bad_request("question is required"));
+    }
+    let kind = body.kind.as_deref().unwrap_or("owner");
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let ask = st
+        .service
+        .create_ask(&body.repo, body.issue, kind, &body.question, &body.options, actor)
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(ask).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct AskAnswerBody {
+    choice: String,
+    actor: Option<String>,
+}
+
+async fn ask_answer(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AskAnswerBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.choice.trim().is_empty() {
+        return Err(ApiError::bad_request("choice is required"));
+    }
+    let actor = body.actor.as_deref().unwrap_or("owner");
+    let ask = st
+        .service
+        .answer_ask(&id, &body.choice, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    let v = serde_json::to_value(ask).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    repo: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn events_list(
+    State(st): State<AppState>,
+    Query(q): Query<EventsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let evs = st
+        .service
+        .recent_events(q.repo.as_deref(), q.limit.unwrap_or(60).min(500))
+        .map_err(ApiError::internal)?;
+    let v = serde_json::to_value(evs).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct OpenFilter {
+    open: Option<bool>,
+}
+
+async fn issues_list(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Query(q): Query<OpenFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let open = q.open.unwrap_or(true);
+    let issues = tokio::task::spawn_blocking(move || svc.list_issues(&repo, open))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::bad_request_from_err)?;
+    let v = serde_json::to_value(issues).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct IssueCreateBody {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    enqueue: bool,
+    actor: Option<String>,
+}
+
+async fn issue_create(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Json(body): Json<IssueCreateBody>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let actor = body.actor.unwrap_or_else(|| "http".into());
+    let issue = tokio::task::spawn_blocking(move || {
+        svc.create_issue(&repo, &body.title, &body.body, &body.labels, body.enqueue, &actor)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.into()))?
+    .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    let v = serde_json::to_value(issue).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+async fn prs_list(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Query(q): Query<OpenFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let open = q.open.unwrap_or(true);
+    let prs = tokio::task::spawn_blocking(move || svc.list_prs(&repo, open))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::bad_request_from_err)?;
+    let v = serde_json::to_value(prs).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+async fn pr_diff(
+    State(st): State<AppState>,
+    Path((repo, number)): Path<(String, u64)>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let diff = tokio::task::spawn_blocking(move || svc.pr_diff(&repo, number))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::bad_request_from_err)?;
+    Ok(Json(json!({ "diff": diff })))
+}
+
+#[derive(Deserialize, Default)]
+struct DriveBody {
+    repo: Option<String>,
+}
+
+async fn drive_now(
+    State(st): State<AppState>,
+    body: Option<Json<DriveBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = body.and_then(|b| b.0.repo);
+    let svc = Arc::clone(&st.service);
+    let reports = tokio::task::spawn_blocking(move || svc.drive_now(repo.as_deref(), "http"))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(reports).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+async fn stream(
+    State(st): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = st.events_tx.subscribe();
+    let initial = tokio_stream::once(Ok(Event::default().event("update").data("init")));
+    let updates = BroadcastStream::new(rx).filter_map(|res| match res {
+        Ok(()) => Some(Ok(Event::default().event("update").data("tick"))),
+        Err(_) => None,
+    });
+    Sse::new(initial.chain(updates)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}

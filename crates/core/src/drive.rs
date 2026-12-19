@@ -1,0 +1,471 @@
+use crate::config::RepoConfig;
+use crate::db::Store;
+use crate::flow::{
+    decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts,
+};
+use crate::host::RepoHost;
+use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry};
+use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
+use crate::worktree::{ensure_issue_worktree, run_check_command};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveReport {
+    pub repo: String,
+    pub actions: Vec<String>,
+    pub recovery_active: bool,
+    pub effective_cap: usize,
+    pub in_flight: usize,
+}
+
+pub trait WorktreeManager: Send + Sync {
+    fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
+    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)>;
+}
+
+pub struct GitWorktreeManager {
+    pub work_dir: PathBuf,
+}
+
+impl WorktreeManager for GitWorktreeManager {
+    fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
+        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
+        Ok(paths.worktree)
+    }
+
+    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+        run_check_command(cwd, check_cmd)
+    }
+}
+
+pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
+    let branch_markers = [
+        format!("issue-{issue}"),
+        format!("drover/{issue}"),
+        format!("fix/{issue}"),
+        format!("feat/{issue}"),
+    ];
+    if let Some(pr) = prs.iter().find(|p| {
+        let b = p.head_branch.to_ascii_lowercase();
+        branch_markers.iter().any(|m| b == *m || b.ends_with(&format!("/{m}")))
+    }) {
+        return Some(pr.clone());
+    }
+    let tag = format!("#{issue}");
+    prs.iter()
+        .find(|p| p.title.contains(&tag) || p.body.contains(&tag))
+        .cloned()
+}
+
+pub fn parse_review_verdict(output: &str) -> Option<&str> {
+    for line in output.lines().rev() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("VERDICT: PASS") || upper == "PASS" {
+            return Some("PASS");
+        }
+        if upper.contains("VERDICT: FAIL") || upper == "FAIL" {
+            return Some("FAIL");
+        }
+    }
+    None
+}
+
+fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
+    if !sha.is_empty() && !entry.failed_heads.iter().any(|h| h.eq_ignore_ascii_case(sha)) {
+        entry.failed_heads.push(sha.to_string());
+    }
+}
+
+pub fn drive_repo(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: &Store,
+    host: &dyn RepoHost,
+    lanes: &dyn LaneRunner,
+    worktrees: &dyn WorktreeManager,
+    actor: &str,
+) -> Result<DriveReport> {
+    let mut report = DriveReport {
+        repo: repo_name.to_string(),
+        ..DriveReport::default()
+    };
+
+    let mut entries = store.queue_list(Some(repo_name), true)?;
+    let all_prs = host.list_prs(false)?;
+    let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
+    let open_asks = store.list_asks(Some(repo_name), true)?;
+
+    let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
+    for l in &live_lanes {
+        lane_by_name.insert(l.name.clone(), l.clone());
+    }
+
+    // Harvest finished review lanes before making new decisions.
+    for entry in &mut entries {
+        if entry.stage == IssueStage::Review {
+            if let Some(lane_name) = entry.lane.clone() {
+                if let Some(lane) = lane_by_name.get(&lane_name) {
+                    if !lane.is_live() {
+                        let out = lanes.read_lane(&lane_name, 120).unwrap_or_default();
+                        if let Some(v) = parse_review_verdict(&out) {
+                            entry.last_verdict = Some(v.to_string());
+                            if v == "FAIL" {
+                                if let Some(sha) = entry.head_sha.clone() {
+                                    record_failed_head(entry, &sha);
+                                }
+                            }
+                            entry.lane = None;
+                            entry.updated_at = Store::now_ts();
+                            store.queue_upsert(entry)?;
+                            store.append_event(
+                                repo_name,
+                                Some(entry.issue),
+                                "review-verdict",
+                                actor,
+                                &json!({"verdict": v, "head_sha": entry.head_sha}),
+                            )?;
+                            report
+                                .actions
+                                .push(format!("{repo_name}#{}: harvested review verdict {v}", entry.issue));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let done_issues: HashSet<u64> = entries
+        .iter()
+        .filter(|e| e.stage.is_terminal())
+        .map(|e| e.issue)
+        .collect();
+
+    let (effective_cap, recovery_active) =
+        effective_in_flight_cap(cfg.max_in_flight, cfg.auto_recovery, cfg.paused, &entries);
+    report.effective_cap = effective_cap;
+    report.recovery_active = recovery_active;
+
+    let mut in_flight = entries
+        .iter()
+        .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
+        .count();
+
+    let snapshot_entries = entries.clone();
+
+    for entry in &mut entries {
+        if entry.stage.is_terminal() {
+            continue;
+        }
+
+        let matched_pr = entry
+            .pr_number
+            .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
+            .or_else(|| match_pr_for_issue(entry.issue, &all_prs));
+
+        if let Some(pr) = &matched_pr {
+            entry.pr_number = Some(pr.number);
+            entry.pr_url = Some(pr.url.clone());
+            if entry.head_sha.as_deref() != Some(pr.head_sha.as_str())
+                && entry.stage != IssueStage::Review
+            {
+                // Head moved — invalidate old verdict.
+                entry.last_verdict = None;
+            }
+        }
+
+        let checks = match &matched_pr {
+            Some(pr) if pr.state.eq_ignore_ascii_case("open") => {
+                host.pr_checks(pr).unwrap_or(CheckState::None)
+            }
+            _ => CheckState::None,
+        };
+
+        let lane_live = entry
+            .lane
+            .as_ref()
+            .and_then(|name| lane_by_name.get(name))
+            .is_some_and(LaneInfo::is_live);
+
+        let open_ask = open_asks.iter().any(|a| a.issue == Some(entry.issue));
+
+        let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
+        let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
+
+        let facts = IssueFacts {
+            entry: entry.clone(),
+            pr: matched_pr.clone(),
+            checks,
+            lane_live,
+            open_ask,
+            integration: cfg.integration.clone(),
+            max_rounds: cfg.max_rounds,
+        };
+
+        let action = decide(&facts, can_start_new, &done_issues);
+        match action {
+            FlowAction::Wait { reason } => {
+                if entry.waiting.as_deref() != Some(reason.as_str()) {
+                    entry.waiting = Some(reason);
+                    entry.updated_at = Store::now_ts();
+                    store.queue_upsert(entry)?;
+                }
+            }
+            FlowAction::MarkMerged => {
+                entry.stage = IssueStage::Merged;
+                entry.waiting = None;
+                entry.lane = None;
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "merged",
+                    actor,
+                    &json!({"pr": entry.pr_number}),
+                )?;
+                report
+                    .actions
+                    .push(format!("{repo_name}#{}: marked merged", entry.issue));
+            }
+            FlowAction::SpawnImpl => {
+                let branch = format!("drover/issue-{}", entry.issue);
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let lane_name = default_lane_name(repo_name, entry.issue, "impl");
+                let issue_obj = host.get_issue(entry.issue).ok();
+                let title = issue_obj
+                    .as_ref()
+                    .map(|i| i.title.clone())
+                    .or_else(|| entry.title.clone())
+                    .unwrap_or_else(|| format!("Issue #{}", entry.issue));
+                let body = issue_obj
+                    .as_ref()
+                    .map(|i| i.body.clone())
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n\nWhen finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
+                    entry.issue, cfg.integration, cfg.integration, entry.issue
+                );
+                lanes.spawn_lane(&SpawnSpec {
+                    name: lane_name.clone(),
+                    repo: repo_name.to_string(),
+                    issue: entry.issue,
+                    role: "impl".into(),
+                    cwd,
+                    agent: cfg.agent.clone(),
+                    model: cfg.model.clone(),
+                    prompt,
+                    env: BTreeMap::new(),
+                })?;
+                if !entry.stage.is_in_flight() {
+                    in_flight += 1;
+                }
+                entry.stage = IssueStage::Impl;
+                entry.lane = Some(lane_name.clone());
+                entry.waiting = None;
+                entry.title = Some(title);
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "spawn-impl",
+                    actor,
+                    &json!({"lane": lane_name, "branch": branch}),
+                )?;
+                report
+                    .actions
+                    .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
+            }
+            FlowAction::RunChecks { pr_number, head_sha } => {
+                let Some(check_cmd) = cfg.check_cmd.as_deref() else {
+                    // No local check_cmd configured — mark status pass so review can proceed.
+                    let _ = host.post_commit_status(
+                        &head_sha,
+                        "success",
+                        "drover/checks",
+                        "no check_cmd configured",
+                    );
+                    entry.stage = IssueStage::Checking;
+                    entry.head_sha = Some(head_sha.clone());
+                    entry.updated_at = Store::now_ts();
+                    store.queue_upsert(entry)?;
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)", entry.issue));
+                    continue;
+                };
+                let branch = matched_pr
+                    .as_ref()
+                    .map(|p| p.head_branch.clone())
+                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let (ok, tail) = worktrees.run_checks(&cwd, check_cmd)?;
+                let state = if ok { "success" } else { "failure" };
+                let desc = if ok { "checks passed" } else { "checks failed" };
+                let _ = host.post_commit_status(&head_sha, state, "drover/checks", desc);
+                if !ok {
+                    record_failed_head(entry, &head_sha);
+                }
+                entry.stage = IssueStage::Checking;
+                entry.head_sha = Some(head_sha.clone());
+                entry.waiting = if ok { None } else { Some("checks failed".into()) };
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    if ok { "checks-pass" } else { "checks-fail" },
+                    actor,
+                    &json!({"pr": pr_number, "head_sha": head_sha, "tail": tail}),
+                )?;
+                report.actions.push(format!(
+                    "{repo_name}#{}: PR #{pr_number} checks {}",
+                    entry.issue,
+                    if ok { "passed" } else { "failed" }
+                ));
+            }
+            FlowAction::SpawnReview { pr_number, head_sha } => {
+                let branch = matched_pr
+                    .as_ref()
+                    .map(|p| p.head_branch.clone())
+                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let lane_name = default_lane_name(repo_name, entry.issue, "review");
+                let diff = host.pr_diff(pr_number).unwrap_or_default();
+                let diff_excerpt: String = diff.chars().take(12_000).collect();
+                let prompt = format!(
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{diff_excerpt}\n```",
+                    entry.issue
+                );
+                let agent = cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone());
+                let model = cfg.review_model.clone().or_else(|| cfg.model.clone());
+                lanes.spawn_lane(&SpawnSpec {
+                    name: lane_name.clone(),
+                    repo: repo_name.to_string(),
+                    issue: entry.issue,
+                    role: "review".into(),
+                    cwd,
+                    agent,
+                    model,
+                    prompt,
+                    env: BTreeMap::new(),
+                })?;
+                entry.stage = IssueStage::Review;
+                entry.head_sha = Some(head_sha.clone());
+                entry.lane = Some(lane_name.clone());
+                entry.waiting = None;
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "spawn-review",
+                    actor,
+                    &json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
+                )?;
+                report.actions.push(format!(
+                    "{repo_name}#{}: spawned review lane {lane_name} for PR #{pr_number}",
+                    entry.issue
+                ));
+            }
+            FlowAction::SpawnFix {
+                pr_number,
+                head_sha,
+                next_round,
+                reason,
+            } => {
+                let branch = matched_pr
+                    .as_ref()
+                    .map(|p| p.head_branch.clone())
+                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let lane_name = default_lane_name(repo_name, entry.issue, "fix");
+                let prompt = format!(
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\nFix the issue, run tests, and push to `{branch}`.",
+                    entry.issue
+                );
+                lanes.spawn_lane(&SpawnSpec {
+                    name: lane_name.clone(),
+                    repo: repo_name.to_string(),
+                    issue: entry.issue,
+                    role: "fix".into(),
+                    cwd,
+                    agent: cfg.agent.clone(),
+                    model: cfg.model.clone(),
+                    prompt,
+                    env: BTreeMap::new(),
+                })?;
+                record_failed_head(entry, &head_sha);
+                entry.stage = IssueStage::Fix;
+                entry.round = next_round;
+                entry.head_sha = Some(head_sha);
+                entry.last_verdict = None;
+                entry.lane = Some(lane_name.clone());
+                entry.waiting = Some(reason.clone());
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "spawn-fix",
+                    actor,
+                    &json!({"pr": pr_number, "round": next_round, "reason": reason, "lane": lane_name}),
+                )?;
+                report.actions.push(format!(
+                    "{repo_name}#{}: spawned fix round {next_round} ({reason})",
+                    entry.issue
+                ));
+            }
+            FlowAction::Merge { pr_number, grant } => {
+                let sha_str = grant.head().to_string();
+                host.merge_pr(pr_number, &grant)?;
+                let _ = host.comment_issue(
+                    entry.issue,
+                    &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
+                );
+                entry.stage = IssueStage::Merged;
+                entry.waiting = None;
+                entry.lane = None;
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "merged",
+                    actor,
+                    &json!({"pr": pr_number, "head_sha": sha_str, "integration": cfg.integration}),
+                )?;
+                report.actions.push(format!(
+                    "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
+                    entry.issue, cfg.integration
+                ));
+            }
+            FlowAction::EscalateAsk { question, options } => {
+                let ask = store.create_ask(
+                    repo_name,
+                    Some(entry.issue),
+                    "escalate",
+                    &question,
+                    &options,
+                    actor,
+                )?;
+                entry.stage = IssueStage::WaitingAsk;
+                entry.waiting = Some(format!("ask {}", ask.id));
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                report.actions.push(format!(
+                    "{repo_name}#{}: escalated ask {}",
+                    entry.issue, ask.id
+                ));
+            }
+        }
+    }
+
+    report.in_flight = in_flight;
+    Ok(report)
+}

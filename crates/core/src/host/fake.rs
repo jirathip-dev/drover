@@ -1,0 +1,145 @@
+use crate::host::RepoHost;
+use crate::model::{CheckState, HostIssue, HostPr};
+use anyhow::{anyhow, Result};
+use drover_laws::merge::MayMerge;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Default)]
+pub struct FakeState {
+    pub next_number: u64,
+    pub issues: BTreeMap<u64, HostIssue>,
+    pub prs: BTreeMap<u64, HostPr>,
+    pub diffs: BTreeMap<u64, String>,
+    pub checks: BTreeMap<String, CheckState>,
+    pub comments: Vec<(u64, String)>,
+    pub merged_prs: Vec<(u64, String)>,
+}
+
+#[derive(Clone, Default)]
+pub struct FakeHost {
+    pub state: Arc<Mutex<FakeState>>,
+}
+
+impl FakeHost {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FakeState {
+                next_number: 1,
+                ..FakeState::default()
+            })),
+        }
+    }
+
+    pub fn with_state<R>(&self, f: impl FnOnce(&mut FakeState) -> R) -> Result<R> {
+        let mut guard = self.state.lock().map_err(|_| anyhow!("fake host lock poisoned"))?;
+        Ok(f(&mut guard))
+    }
+}
+
+impl RepoHost for FakeHost {
+    fn provider_name(&self) -> &'static str { "fake" }
+
+    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
+        self.with_state(|s| {
+            s.issues.values().filter(|i| !open_only || i.state == "open").cloned().collect()
+        })
+    }
+
+    fn get_issue(&self, number: u64) -> Result<HostIssue> {
+        self.with_state(|s| s.issues.get(&number).cloned())?
+            .ok_or_else(|| anyhow!("issue #{number} not found"))
+    }
+
+    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
+        self.with_state(|s| {
+            let n = s.next_number.max(1);
+            s.next_number = n + 1;
+            let issue = HostIssue {
+                number: n,
+                title: title.to_string(),
+                body: body.to_string(),
+                state: "open".into(),
+                labels: labels.to_vec(),
+                url: format!("https://fake.local/repo/issues/{n}"),
+            };
+            s.issues.insert(n, issue.clone());
+            issue
+        })
+    }
+
+    fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
+        self.with_state(|s| { s.comments.push((number, body.to_string())); })
+    }
+
+    fn close_issue(&self, number: u64) -> Result<()> {
+        self.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&number) {
+                i.state = "closed".into();
+            }
+        })
+    }
+
+    fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
+        self.with_state(|s| {
+            s.prs.values().filter(|p| !open_only || p.state == "open").cloned().collect()
+        })
+    }
+
+    fn get_pr(&self, number: u64) -> Result<HostPr> {
+        self.with_state(|s| s.prs.get(&number).cloned())?
+            .ok_or_else(|| anyhow!("PR #{number} not found"))
+    }
+
+    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
+        self.with_state(|s| {
+            let n = s.next_number.max(1);
+            s.next_number = n + 1;
+            let sha = format!("{:040x}", n);
+            let pr = HostPr {
+                number: n,
+                title: title.to_string(),
+                body: body.to_string(),
+                state: "open".into(),
+                head_branch: head.to_string(),
+                head_sha: sha,
+                base_branch: base.to_string(),
+                mergeable: true,
+                draft: false,
+                url: format!("https://fake.local/repo/pulls/{n}"),
+            };
+            s.prs.insert(n, pr.clone());
+            pr
+        })
+    }
+
+    fn pr_diff(&self, number: u64) -> Result<String> {
+        self.with_state(|s| {
+            s.diffs.get(&number).cloned()
+                .unwrap_or_else(|| format!("diff --git a/file.rs b/file.rs\n+// pr #{number}\n"))
+        })
+    }
+
+    fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
+        self.with_state(|s| s.checks.get(&pr.head_sha).copied().unwrap_or(CheckState::None))
+    }
+
+    fn post_commit_status(&self, sha: &str, state: &str, _context: &str, _description: &str) -> Result<()> {
+        let cs = match state {
+            "success" => CheckState::Pass,
+            "failure" | "error" => CheckState::Fail,
+            "pending" => CheckState::Pending,
+            _ => CheckState::None,
+        };
+        self.with_state(|s| { s.checks.insert(sha.to_string(), cs); })
+    }
+
+    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+        self.with_state(|s| {
+            if let Some(pr) = s.prs.get_mut(&pr_number) {
+                pr.state = "merged".into();
+            }
+            s.merged_prs.push((pr_number, grant.head().to_string()));
+        })
+    }
+}

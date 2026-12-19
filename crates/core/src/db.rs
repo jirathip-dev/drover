@@ -1,0 +1,606 @@
+use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry};
+use anyhow::{anyhow, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening sqlite db {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                repo TEXT NOT NULL,
+                issue INTEGER,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+
+            CREATE TABLE IF NOT EXISTS queue_items (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                stage TEXT NOT NULL DEFAULT 'queued',
+                round INTEGER NOT NULL DEFAULT 0,
+                blocked_by TEXT NOT NULL DEFAULT '[]',
+                lane TEXT,
+                pr_number INTEGER,
+                pr_url TEXT,
+                issue_url TEXT,
+                title TEXT,
+                head_sha TEXT,
+                failed_heads TEXT NOT NULL DEFAULT '[]',
+                last_verdict TEXT,
+                waiting TEXT,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (repo, issue)
+            );
+            CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
+
+            CREATE TABLE IF NOT EXISTS asks (
+                id TEXT PRIMARY KEY,
+                repo TEXT NOT NULL,
+                issue INTEGER,
+                kind TEXT NOT NULL,
+                question TEXT NOT NULL,
+                options TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                answer TEXT,
+                answered_by TEXT,
+                created_at INTEGER NOT NULL,
+                answered_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS agent_keys (
+                name TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn now_ts() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    pub fn append_event(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        actor: &str,
+        data: &Value,
+    ) -> Result<EventRecord> {
+        let ts = Self::now_ts();
+        let json = serde_json::to_string(data)?;
+        self.conn.execute(
+            "INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ts, repo, issue.map(|n| i64::try_from(n).unwrap_or(0)), kind, actor, json],
+        )?;
+        let seq = self.conn.last_insert_rowid();
+        Ok(EventRecord {
+            seq,
+            ts,
+            repo: repo.to_string(),
+            issue,
+            kind: kind.to_string(),
+            actor: actor.to_string(),
+            data: data.clone(),
+        })
+    }
+
+    pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
+        let lim = i64::try_from(limit.min(500)).unwrap_or(100);
+        let mut out = Vec::new();
+        if let Some(r) = repo {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, ts, repo, issue, kind, actor, data
+                 FROM events WHERE repo = ?1 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![r, lim], parse_event_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, ts, repo, issue, kind, actor, data
+                 FROM events ORDER BY seq DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], parse_event_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn queue_add(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let now = Self::now_ts();
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        if let Some(existing) = self.queue_get(repo, issue)? {
+            return Ok(existing);
+        }
+        let max_pos: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+                params![repo],
+                |r| r.get(0),
+            )?;
+        let pos = max_pos + 10;
+        self.conn.execute(
+            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+            params![repo, issue_i64, pos, title, issue_url, now],
+        )?;
+        self.append_event(
+            repo,
+            Some(issue),
+            "queued",
+            actor,
+            &serde_json::json!({"position": pos, "title": title}),
+        )?;
+        self.queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("queue item missing after insert"))
+    }
+
+    pub fn queue_get(&self, repo: &str, issue: u64) -> Result<Option<QueueEntry>> {
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        let mut stmt = self.conn.prepare(
+            "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
+                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+             FROM queue_items WHERE repo = ?1 AND issue = ?2",
+        )?;
+        stmt.query_row(params![repo, issue_i64], parse_queue_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
+        let mut out = Vec::new();
+        let filter = if include_terminal {
+            ""
+        } else {
+            " AND stage NOT IN ('merged', 'closed')"
+        };
+        if let Some(r) = repo {
+            let sql = format!(
+                "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
+                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                 FROM queue_items WHERE repo = ?1{filter} ORDER BY position ASC, issue ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![r], parse_queue_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let sql = format!(
+                "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
+                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                 FROM queue_items WHERE 1=1{filter} ORDER BY repo ASC, position ASC, issue ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], parse_queue_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn queue_upsert(&self, entry: &QueueEntry) -> Result<()> {
+        let blocked = serde_json::to_string(&entry.blocked_by)?;
+        let failed = serde_json::to_string(&entry.failed_heads)?;
+        self.conn.execute(
+            "INSERT INTO queue_items (
+                repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
+                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(repo, issue) DO UPDATE SET
+                position = excluded.position,
+                stage = excluded.stage,
+                round = excluded.round,
+                blocked_by = excluded.blocked_by,
+                lane = excluded.lane,
+                pr_number = excluded.pr_number,
+                pr_url = excluded.pr_url,
+                issue_url = COALESCE(excluded.issue_url, queue_items.issue_url),
+                title = COALESCE(excluded.title, queue_items.title),
+                head_sha = excluded.head_sha,
+                failed_heads = excluded.failed_heads,
+                last_verdict = excluded.last_verdict,
+                waiting = excluded.waiting,
+                updated_at = excluded.updated_at",
+            params![
+                entry.repo,
+                i64::try_from(entry.issue).unwrap_or(0),
+                entry.position,
+                entry.stage.as_str(),
+                i64::from(entry.round),
+                blocked,
+                entry.lane,
+                entry.pr_number.map(|n| i64::try_from(n).unwrap_or(0)),
+                entry.pr_url,
+                entry.issue_url,
+                entry.title,
+                entry.head_sha,
+                failed,
+                entry.last_verdict,
+                entry.waiting,
+                entry.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        let n = self.conn.execute(
+            "DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue_i64],
+        )?;
+        if n > 0 {
+            self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?;
+        }
+        Ok(n > 0)
+    }
+
+    pub fn queue_reorder(&self, repo: &str, ordered_issues: &[u64], actor: &str) -> Result<()> {
+        let now = Self::now_ts();
+        for (idx, &issue) in ordered_issues.iter().enumerate() {
+            let pos = i64::try_from((idx + 1) * 10).unwrap_or(10);
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            self.conn.execute(
+                "UPDATE queue_items SET position = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
+                params![pos, now, repo, issue_i64],
+            )?;
+        }
+        self.append_event(
+            repo,
+            None,
+            "queue-reordered",
+            actor,
+            &serde_json::json!({"order": ordered_issues}),
+        )?;
+        Ok(())
+    }
+
+    pub fn queue_set_blockers(
+        &self,
+        repo: &str,
+        issue: u64,
+        blockers: &[u64],
+        actor: &str,
+    ) -> Result<()> {
+        let mut entry = self
+            .queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
+        entry.blocked_by = blockers.to_vec();
+        entry.blocked_by.sort_unstable();
+        entry.blocked_by.dedup();
+        entry.updated_at = Self::now_ts();
+        self.queue_upsert(&entry)?;
+        self.append_event(
+            repo,
+            Some(issue),
+            "blockers-updated",
+            actor,
+            &serde_json::json!({"blocked_by": entry.blocked_by}),
+        )?;
+        Ok(())
+    }
+
+    pub fn create_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        let now = Self::now_ts();
+        let next_n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
+        let id = format!("q{next_n}");
+        let opts_json = serde_json::to_string(options)?;
+        self.conn.execute(
+            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            params![
+                id,
+                repo,
+                issue.map(|n| i64::try_from(n).unwrap_or(0)),
+                kind,
+                question,
+                opts_json,
+                now
+            ],
+        )?;
+        self.append_event(
+            repo,
+            issue,
+            "ask-opened",
+            actor,
+            &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options}),
+        )?;
+        Ok(AskRecord {
+            id,
+            repo: repo.to_string(),
+            issue,
+            kind: kind.to_string(),
+            question: question.to_string(),
+            options: options.to_vec(),
+            status: "open".to_string(),
+            answer: None,
+            answered_by: None,
+            created_at: now,
+            answered_at: None,
+        })
+    }
+
+    /// Returns all open asks — BOTH per-issue and fleet-wide (`issue: None`) — consistently across
+    /// CLI, `/api/v1/asks`, MCP, and UI (fixes v1's `#3406` hidden thread-ask bug by design).
+    pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
+        let mut out = Vec::new();
+        let status_sql = if open_only { " AND status = 'open'" } else { "" };
+        if let Some(r) = repo {
+            let sql = format!(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                 FROM asks WHERE repo = ?1{status_sql} ORDER BY created_at ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![r], parse_ask_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let sql = format!(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                 FROM asks WHERE 1=1{status_sql} ORDER BY created_at ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], parse_ask_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
+        let now = Self::now_ts();
+        let existing: AskRecord = self
+            .conn
+            .query_row(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                 FROM asks WHERE id = ?1",
+                params![id],
+                parse_ask_row,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("ask `{id}` not found"))?;
+        if existing.status != "open" {
+            return Err(anyhow!("ask `{id}` is already {}", existing.status));
+        }
+        let resolved = choice
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| existing.options.get(i))
+            .cloned()
+            .unwrap_or_else(|| choice.to_string());
+        self.conn.execute(
+            "UPDATE asks SET status = 'answered', answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4",
+            params![resolved, actor, now, id],
+        )?;
+        self.append_event(
+            &existing.repo,
+            existing.issue,
+            "ask-answered",
+            actor,
+            &serde_json::json!({"id": id, "answer": resolved}),
+        )?;
+        if let Some(issue_n) = existing.issue {
+            if let Some(mut entry) = self.queue_get(&existing.repo, issue_n)? {
+                if entry.stage == IssueStage::WaitingAsk {
+                    entry.stage = IssueStage::Queued;
+                    entry.waiting = None;
+                    entry.updated_at = now;
+                    self.queue_upsert(&entry)?;
+                }
+            }
+        }
+        Ok(AskRecord {
+            status: "answered".into(),
+            answer: Some(resolved),
+            answered_by: Some(actor.to_string()),
+            answered_at: Some(now),
+            ..existing
+        })
+    }
+
+    pub fn create_agent_key(&self, name: &str) -> Result<String> {
+        let now = Self::now_ts();
+        let raw_token = generate_token(name, now);
+        let hash = hash_token(&raw_token);
+        self.conn.execute(
+            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, NULL)
+             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at, revoked_at = NULL",
+            params![name, hash, now],
+        )?;
+        Ok(raw_token)
+    }
+
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+        let hash = hash_token(token);
+        self.conn
+            .query_row(
+                "SELECT name FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, created_at, revoked_at FROM agent_keys ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AgentKeyInfo {
+                name: r.get(0)?,
+                created_at: r.get(1)?,
+                revoked_at: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
+        let now = Self::now_ts();
+        let n = self.conn.execute(
+            "UPDATE agent_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+            params![now, name],
+        )?;
+        Ok(n > 0)
+    }
+}
+
+fn hash_token(token: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    let bytes = h.finalize();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn generate_token(name: &str, now: i64) -> String {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(format!("{name}:{now}:{pid}:{nanos}").as_bytes());
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 32];
+        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
+            h.update(buf);
+        }
+    }
+    let bytes = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("dv2_{hex}")
+}
+
+fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
+    let issue_opt: Option<i64> = r.get(3)?;
+    let data_raw: String = r.get(6)?;
+    let data = serde_json::from_str(&data_raw).unwrap_or(Value::Null);
+    Ok(EventRecord {
+        seq: r.get(0)?,
+        ts: r.get(1)?,
+        repo: r.get(2)?,
+        issue: issue_opt.and_then(|n| u64::try_from(n).ok()),
+        kind: r.get(4)?,
+        actor: r.get(5)?,
+        data,
+    })
+}
+
+fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
+    let issue_i64: i64 = r.get(1)?;
+    let stage_s: String = r.get(3)?;
+    let round_i64: i64 = r.get(4)?;
+    let blocked_raw: String = r.get(5)?;
+    let pr_opt: Option<i64> = r.get(7)?;
+    let failed_raw: String = r.get(12)?;
+    Ok(QueueEntry {
+        repo: r.get(0)?,
+        issue: u64::try_from(issue_i64).unwrap_or(0),
+        position: r.get(2)?,
+        stage: IssueStage::parse(&stage_s),
+        round: u32::try_from(round_i64).unwrap_or(0),
+        blocked_by: serde_json::from_str(&blocked_raw).unwrap_or_default(),
+        lane: r.get(6)?,
+        pr_number: pr_opt.and_then(|n| u64::try_from(n).ok()),
+        pr_url: r.get(8)?,
+        issue_url: r.get(9)?,
+        title: r.get(10)?,
+        head_sha: r.get(11)?,
+        failed_heads: serde_json::from_str(&failed_raw).unwrap_or_default(),
+        last_verdict: r.get(13)?,
+        waiting: r.get(14)?,
+        updated_at: r.get(15)?,
+    })
+}
+
+fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
+    let issue_opt: Option<i64> = r.get(2)?;
+    let opts_raw: String = r.get(5)?;
+    Ok(AskRecord {
+        id: r.get(0)?,
+        repo: r.get(1)?,
+        issue: issue_opt.and_then(|n| u64::try_from(n).ok()),
+        kind: r.get(3)?,
+        question: r.get(4)?,
+        options: serde_json::from_str(&opts_raw).unwrap_or_default(),
+        status: r.get(6)?,
+        answer: r.get(7)?,
+        answered_by: r.get(8)?,
+        created_at: r.get(9)?,
+        answered_at: r.get(10)?,
+    })
+}

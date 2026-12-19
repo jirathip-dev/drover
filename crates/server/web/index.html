@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Drover v2</title>
+<style>
+  :root {
+    --bg: #0c0e12; --panel: #141821; --border: #232938;
+    --fg: #e6ebf5; --muted: #8b95aa; --accent: #6ea8fe;
+    --ok: #3fb950; --warn: #d29922; --err: #f85149; --pill: #1d2330;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { position: sticky; top: 0; z-index: 10; background: rgba(12,14,18,.92); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: 12px 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .repos { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .repo-chip { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 8px; }
+  .repo-chip .cap { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--pill); color: var(--muted); }
+  .badge.ok { background: rgba(63,185,80,.15); color: var(--ok); }
+  .badge.warn { background: rgba(210,153,34,.18); color: var(--warn); }
+  .badge.err { background: rgba(248,81,73,.18); color: var(--err); }
+  .badge.accent { background: rgba(110,168,254,.18); color: var(--accent); }
+  button { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 11px; font: inherit; font-size: 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #0b1220; border-color: var(--accent); font-weight: 600; }
+  nav { display: flex; gap: 6px; padding: 10px 18px 0; border-bottom: 1px solid var(--border); background: var(--bg); }
+  .tab { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 12px; color: var(--muted); font-weight: 500; }
+  .tab.active { color: var(--fg); border-bottom-color: var(--accent); }
+  main { max-width: 1080px; margin: 0 auto; padding: 16px 18px 40px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; margin-bottom: 10px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .meta { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  input, select { background: #0e1117; color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 9px; font: inherit; font-size: 13px; }
+  pre { background: #0a0c10; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; max-height: 360px; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 10px 0 0; white-space: pre-wrap; }
+  .empty { color: var(--muted); padding: 28px 12px; text-align: center; border: 1px dashed var(--border); border-radius: 10px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span id="dot" class="dot"></span>Drover v2</div>
+  <div id="repos" class="repos"></div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <select id="repoFilter"><option value="">All repos</option></select>
+    <button id="driveBtn" class="primary">Drive now</button>
+  </div>
+</header>
+<nav>
+  <button class="tab active" data-tab="asks">Asks <span id="cnt-asks" class="badge">0</span></button>
+  <button class="tab" data-tab="lanes">Lanes <span id="cnt-lanes" class="badge">0</span></button>
+  <button class="tab" data-tab="queue">Queue <span id="cnt-queue" class="badge">0</span></button>
+  <button class="tab" data-tab="events">Events <span id="cnt-events" class="badge">0</span></button>
+</nav>
+<main id="view"></main>
+<script>
+let activeTab = "asks";
+let filterRepo = "";
+let snap = null;
+let queueItems = [];
+let openTail = null;
+let tailCache = {};
+
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;" }[c]));
+const relTime = ts => {
+  if (!ts) return "";
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (d < 60) return `${d}s ago`;
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return `${Math.floor(d / 86400)}d ago`;
+};
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+async function refresh() {
+  const [s, q] = await Promise.all([
+    api("/api/v1/status"),
+    api("/api/v1/queue?all=false")
+  ]);
+  snap = s;
+  queueItems = q;
+  renderHeader();
+  renderBody();
+}
+
+function repoWeb(name) {
+  const r = (snap?.repos || []).find(x => x.name === name);
+  return r ? r.web_url : "";
+}
+
+function renderHeader() {
+  const repos = snap?.repos || [];
+  const sel = document.getElementById("repoFilter");
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">All repos (${repos.length})</option>` +
+    repos.map(r => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join("");
+  sel.value = cur;
+
+  document.getElementById("repos").innerHTML = repos.map(r => `
+    <span class="repo-chip">
+      <a href="${esc(r.web_url)}" target="_blank" rel="noreferrer"><strong>${esc(r.name)}</strong></a>
+      <span class="cap">${r.in_flight}/${r.effective_cap}${r.recovery_active ? " rec" : ""}</span>
+      ${r.paused ? `<span class="badge warn">paused</span>` : ""}
+      ${r.open_asks ? `<span class="badge accent">${r.open_asks} ask</span>` : ""}
+    </span>
+  `).join("");
+
+  const asks = filtered(snap?.open_asks || []);
+  const lanes = filtered(snap?.active_lanes || []);
+  const queue = filtered(queueItems || []);
+  const evs = filtered(snap?.recent_events || []);
+  document.getElementById("cnt-asks").textContent = asks.length;
+  document.getElementById("cnt-lanes").textContent = lanes.length;
+  document.getElementById("cnt-queue").textContent = queue.length;
+  document.getElementById("cnt-events").textContent = evs.length;
+}
+
+function filtered(arr) {
+  if (!filterRepo) return arr;
+  return arr.filter(x => x.repo === filterRepo);
+}
+
+function stageBadge(stage) {
+  const cls = stage === "merged" ? "ok" : (stage === "parked" || stage === "fix" ? "err" : (stage === "queued" ? "" : "accent"));
+  return `<span class="badge ${cls}">${esc(stage)}</span>`;
+}
+
+function renderBody() {
+  const el = document.getElementById("view");
+  if (!snap) { el.innerHTML = `<div class="empty">Loading...</div>`; return; }
+
+  if (activeTab === "asks") {
+    const asks = filtered(snap.open_asks || []);
+    if (!asks.length) { el.innerHTML = `<div class="empty">No open asks. Everything is flowing.</div>`; return; }
+    el.innerHTML = asks.map(a => {
+      const base = repoWeb(a.repo);
+      const issueLink = a.issue
+        ? (base ? `<a href="${esc(base)}/issues/${a.issue}" target="_blank" rel="noreferrer">#${a.issue}</a>` : `#${a.issue}`)
+        : `<span class="badge accent">fleet / repo-wide</span>`;
+      const opts = (a.options || []).map(o =>
+        `<button onclick="answerAsk(&quot;${esc(a.id)}&quot;, &quot;${esc(o)}&quot;)">${esc(o)}</button>`
+      ).join("");
+      return `
+        <div class="card">
+          <div class="row">
+            <div class="meta"><strong>${esc(a.repo)}</strong> ${issueLink} <span class="badge warn">${esc(a.kind)}</span> <span>${relTime(a.created_at)}</span></div>
+            <span class="meta">${esc(a.id)}</span>
+          </div>
+          <div style="margin-top:8px;white-space:pre-wrap">${esc(a.question)}</div>
+          <div class="opts">
+            ${opts}
+            <input id="ans-${esc(a.id)}" placeholder="Custom answer..." style="flex:1;min-width:160px" />
+            <button class="primary" onclick="answerAskInput(&quot;${esc(a.id)}&quot;)">Reply</button>
+          </div>
+        </div>`;
+    }).join("");
+    return;
+  }
+
+  if (activeTab === "lanes") {
+    const lanes = filtered(snap.active_lanes || []);
+    if (!lanes.length) { el.innerHTML = `<div class="empty">No active shed lanes.</div>`; return; }
+    el.innerHTML = lanes.map(l => `
+      <div class="card">
+        <div class="row">
+          <div>
+            <strong>${esc(l.name)}</strong>
+            <span class="badge ${l.state === "running" || l.state === "working" || l.state === "idle" ? "ok" : "warn"}">${esc(l.state)}</span>
+            ${l.role ? `<span class="badge accent">${esc(l.role)}</span>` : ""}
+          </div>
+          <div class="meta">
+            ${l.repo ? `<span>${esc(l.repo)}${l.issue ? ` #${l.issue}` : ""}</span>` : ""}
+            <button onclick="toggleTail(&quot;${esc(l.name)}&quot;)">${openTail === l.name ? "Hide tail" : "View tail"}</button>
+          </div>
+        </div>
+        ${openTail === l.name ? `<pre>${esc(tailCache[l.name] ?? "Loading...")}</pre>` : ""}
+      </div>
+    `).join("");
+    return;
+  }
+
+  if (activeTab === "queue") {
+    const items = filtered(queueItems || []);
+    const repos = snap.repos || [];
+    const form = repos.length ? `
+      <div class="bar">
+        <select id="qRepo">${repos.map(r => `<option value="${esc(r.name)}"${r.name === filterRepo ? " selected" : ""}>${esc(r.name)}</option>`).join("")}</select>
+        <input id="qIssue" type="number" min="1" placeholder="Issue #" style="width:110px" />
+        <button class="primary" onclick="enqueueIssue()">Enqueue issue</button>
+      </div>` : "";
+    if (!items.length) { el.innerHTML = form + `<div class="empty">Queue is empty.</div>`; return; }
+    el.innerHTML = form + items.map(it => {
+      const base = repoWeb(it.repo);
+      const issueUrl = it.issue_url || (base ? `${base}/issues/${it.issue}` : "");
+      const prLink = it.pr_number ? (base ? `<a href="${esc(base)}/pulls/${it.pr_number}" target="_blank" rel="noreferrer">PR #${it.pr_number}</a>` : `PR #${it.pr_number}`) : "";
+      const blockers = (it.blocked_by || []).length ? `<span class="badge warn">blocked by ${it.blocked_by.map(b => `#${b}`).join(", ")}</span>` : "";
+      return `
+        <div class="card">
+          <div class="row">
+            <div>
+              <strong>${esc(it.repo)}</strong>
+              ${issueUrl ? `<a href="${esc(issueUrl)}" target="_blank" rel="noreferrer">#${it.issue}</a>` : `#${it.issue}`}
+              ${it.title ? `<span>${esc(it.title)}</span>` : ""}
+            </div>
+            <div class="meta">
+              ${stageBadge(it.stage)}
+              ${prLink}
+              ${blockers}
+              ${it.round ? `<span class="badge">r${it.round}</span>` : ""}
+              <button onclick="removeQueue(&quot;${esc(it.repo)}&quot;, ${it.issue})">Remove</button>
+            </div>
+          </div>
+          ${it.waiting ? `<div class="meta" style="color:var(--err);margin-top:6px">${esc(it.waiting)}</div>` : ""}
+        </div>`;
+    }).join("");
+    return;
+  }
+
+  const evs = filtered(snap.recent_events || []);
+  if (!evs.length) { el.innerHTML = `<div class="empty">No events yet.</div>`; return; }
+  el.innerHTML = evs.map(e => `
+    <div class="card" style="padding:9px 13px">
+      <div class="row">
+        <div class="meta">
+          <span class="badge accent">${esc(e.kind)}</span>
+          <strong>${esc(e.repo)}</strong>
+          ${e.issue ? `<span>#${e.issue}</span>` : ""}
+          <span>by ${esc(e.actor)}</span>
+        </div>
+        <span class="meta">${relTime(e.ts)}</span>
+      </div>
+      ${e.data && Object.keys(e.data).length ? `<div class="meta" style="margin-top:4px;font-family:ui-monospace,monospace">${esc(JSON.stringify(e.data))}</div>` : ""}
+    </div>
+  `).join("");
+}
+
+window.answerAsk = async (id, choice) => {
+  await api(`/api/v1/asks/${encodeURIComponent(id)}/answer`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ choice, actor: "owner-ui" })
+  });
+  await refresh();
+};
+
+window.answerAskInput = async id => {
+  const v = document.getElementById(`ans-${id}`)?.value?.trim();
+  if (!v) return;
+  await window.answerAsk(id, v);
+};
+
+window.toggleTail = async name => {
+  if (openTail === name) { openTail = null; renderBody(); return; }
+  openTail = name;
+  renderBody();
+  try {
+    const res = await api(`/api/v1/lanes/${encodeURIComponent(name)}/tail?lines=120`);
+    tailCache[name] = res.tail || "(empty)";
+  } catch (e) {
+    tailCache[name] = `Error: ${e.message}`;
+  }
+  renderBody();
+};
+
+window.enqueueIssue = async () => {
+  const repo = document.getElementById("qRepo").value;
+  const issue = Number(document.getElementById("qIssue").value);
+  if (!repo || !issue) return;
+  await api("/api/v1/queue", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ repo, issue, actor: "owner-ui" })
+  });
+  await refresh();
+};
+
+window.removeQueue = async (repo, issue) => {
+  await api(`/api/v1/queue/${encodeURIComponent(repo)}/${issue}`, { method: "DELETE" });
+  await refresh();
+};
+
+document.querySelectorAll(".tab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeTab = btn.dataset.tab;
+    renderBody();
+  });
+});
+
+document.getElementById("repoFilter").addEventListener("change", e => {
+  filterRepo = e.target.value;
+  renderHeader();
+  renderBody();
+});
+
+document.getElementById("driveBtn").addEventListener("click", async () => {
+  const btn = document.getElementById("driveBtn");
+  btn.disabled = true;
+  try {
+    await api("/api/v1/drive", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repo: filterRepo || null })
+    });
+    await refresh();
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function connectSse() {
+  const dot = document.getElementById("dot");
+  const es = new EventSource("/api/v1/stream");
+  es.onopen = () => dot.classList.add("live");
+  es.addEventListener("update", () => refresh().catch(() => {}));
+  es.onerror = () => {
+    dot.classList.remove("live");
+    es.close();
+    setTimeout(connectSse, 4000);
+  };
+}
+
+refresh().catch(() => {});
+connectSse();
+setInterval(() => refresh().catch(() => {}), 15000);
+</script>
+</body>
+</html>
