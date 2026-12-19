@@ -561,7 +561,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "drover_mirror_watch",
-            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on staging/main, and publish GitHub Releases where `publish_releases = true`.",
+            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, and publish GitHub Releases where `publish_releases = true`.",
             &json!({
                 "type": "object",
                 "properties": {"repo": {"type": "string"}}

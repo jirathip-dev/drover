@@ -18,12 +18,17 @@ use std::time::{Duration, Instant};
 
 /// Runs of each workflow read per branch and watch.
 const RUNS_PER_READ: &str = "30";
-/// GitHub run conclusions that count as a red run (a cancelled run is usually superseded, so it is not red).
+/// GitHub run conclusions that count as a red run.
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
-/// Event kinds that hold the watch's durable state (handled red runs, release baselines, outcomes and failures).
-const STATE_KINDS: [&str; 4] = [
+/// Conclusions that say nothing about the code (a cancelled run is usually superseded): they never hide an older
+/// red or green run.
+const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
+/// Event kinds that hold the watch's durable state (handled red runs, release baselines, attempts, outcomes and
+/// failures).
+const STATE_KINDS: [&str; 5] = [
     "mirror-ci-red",
     "release-baseline",
+    "release-create-attempt",
     "release-published",
     "release-publish-failed",
 ];
@@ -157,23 +162,17 @@ struct GhRun {
     url: String,
 }
 
-/// The newest completed run of each workflow, by workflow name.
+/// The newest completed run of each workflow that has a verdict (not cancelled or skipped), by workflow name.
 fn latest_completed(mut runs: Vec<GhRun>) -> BTreeMap<String, GhRun> {
     runs.sort_by_key(|r| std::cmp::Reverse(r.database_id));
     let mut out = BTreeMap::new();
     for r in runs {
-        if r.status == "completed" && !out.contains_key(&r.workflow_name) {
+        if r.status == "completed"
+            && !NO_VERDICT.contains(&r.conclusion.as_str())
+            && !out.contains_key(&r.workflow_name)
+        {
             out.insert(r.workflow_name.clone(), r);
         }
-    }
-    out
-}
-
-/// The branches watched on every mirror: the integration branch, then `main`.
-fn watched_branches(rcfg: &RepoConfig) -> Vec<String> {
-    let mut out = vec![rcfg.integration.clone()];
-    if rcfg.integration != "main" {
-        out.push("main".into());
     }
     out
 }
@@ -195,6 +194,34 @@ fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, kind: &str, m: &Mirror
     ]));
     let raw = gh.gh(&args)?;
     serde_json::from_str(&raw).with_context(|| format!("parsing `gh run list` for {slug}@{branch}"))
+}
+
+#[derive(Deserialize)]
+struct GhWorkflow {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+}
+
+/// Whether the mirror has a workflow `wf` (a file name like `nightly.yml`, or a workflow name), enabled or not.
+fn has_workflow(gh: &dyn GhRunner, slug: &str, wf: &str) -> Result<bool> {
+    let raw = gh.gh(&strs(&[
+        "workflow",
+        "list",
+        "-R",
+        slug,
+        "--all",
+        "--limit",
+        "1000",
+        "--json",
+        "name,path",
+    ]))?;
+    let flows: Vec<GhWorkflow> =
+        serde_json::from_str(&raw).with_context(|| format!("parsing `gh workflow list` for {slug}"))?;
+    Ok(flows
+        .iter()
+        .any(|f| f.name == wf || Path::new(&f.path).file_name().is_some_and(|n| n == wf)))
 }
 
 fn issue_title(repo: &str, workflow: &str, branch: &str) -> String {
@@ -316,9 +343,39 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// `false` when the default-on `nightly` watch has no workflow to read on this mirror (reported as skipped).
+    fn nightly_present(&mut self, m: &MirrorConfig, slug: &str) -> bool {
+        if !m.nightly_is_implicit() {
+            // Named explicitly: a missing workflow is a config error and is reported as one.
+            return true;
+        }
+        let wf = m.nightly_workflow();
+        match has_workflow(self.gh, slug, wf) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.report(
+                    slug,
+                    "nightly",
+                    "",
+                    "skipped",
+                    format!("no `{wf}` workflow on the mirror"),
+                );
+                false
+            }
+            Err(e) => {
+                self.report(slug, "nightly", "", "error", format!("{e:#}"));
+                false
+            }
+        }
+    }
+
     fn watch_ci(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str) {
         for kind in m.active_watches(rcfg.local_nightly) {
-            for branch in watched_branches(rcfg) {
+            if kind == "nightly" && !self.nightly_present(m, slug) {
+                continue;
+            }
+            // Only the branches this mirror pushes have runs on GitHub.
+            for branch in resolve_mirror_branches(rcfg, &m.branch) {
                 let runs = match read_runs(self.gh, slug, &branch, kind, m) {
                     Ok(runs) => runs,
                     Err(e) => {
@@ -421,10 +478,14 @@ impl Pass<'_> {
         (tag, sha): (&str, &str),
     ) -> Result<()> {
         if existing.contains(tag) {
-            // A `gh release create` whose asset upload failed leaves a draft or partial release behind.
+            if !release_event(&self.events, "release-create-attempt", slug, tag, None) {
+                // Made by someone else (e.g. a maintainer's draft): never touched.
+                return self.record_release(slug, tag, sha, None, "release already on GitHub, not made by drover");
+            }
+            // Our `gh release create` whose asset upload failed leaves a draft or partial release behind.
             return match self.complete_release(m, slug, tag) {
-                Ok(Some(url)) => self.record_release(slug, tag, sha, "published", url),
-                Ok(None) => self.record_release(slug, tag, sha, "skipped", "release already on GitHub".into()),
+                Ok(Some(url)) => self.record_release(slug, tag, sha, Some(url), "completed"),
+                Ok(None) => self.record_release(slug, tag, sha, None, "release already complete on GitHub"),
                 Err(e) => self.release_failed(slug, tag, sha, &e),
             };
         }
@@ -442,8 +503,15 @@ impl Pass<'_> {
             );
             return Ok(());
         }
+        // Recorded first so a release left half-made by this call is known to be drover's and finished later.
+        if !release_event(&self.events, "release-create-attempt", slug, tag, None) {
+            self.append_state(
+                "release-create-attempt",
+                json!({ "mirror": slug, "tag": tag, "sha": sha }),
+            )?;
+        }
         match self.create_release(bare, m, slug, (tag, sha)) {
-            Ok(url) => self.record_release(slug, tag, sha, "published", url),
+            Ok(url) => self.record_release(slug, tag, sha, Some(url), "created"),
             Err(e) => self.release_failed(slug, tag, sha, &e),
         }
     }
@@ -501,12 +569,14 @@ impl Pass<'_> {
         Ok(Some(view.url))
     }
 
-    fn record_release(&mut self, slug: &str, tag: &str, sha: &str, status: &str, detail: String) -> Result<()> {
+    /// Mark `tag` done: `published` with its `url`, else `skipped` for `reason`.
+    fn record_release(&mut self, slug: &str, tag: &str, sha: &str, url: Option<String>, reason: &str) -> Result<()> {
+        let status = if url.is_some() { "published" } else { "skipped" };
         self.append_state(
             "release-published",
-            json!({ "mirror": slug, "tag": tag, "sha": sha, "status": status, "url": detail }),
+            json!({ "mirror": slug, "tag": tag, "sha": sha, "status": status, "url": url, "reason": reason }),
         )?;
-        self.report(slug, "release", tag, status, detail);
+        self.report(slug, "release", tag, status, url.unwrap_or_else(|| reason.to_string()));
         Ok(())
     }
 
@@ -517,7 +587,7 @@ impl Pass<'_> {
         let mut args = strs(&["release", "create", tag]);
         args.extend(release_assets(m.releases_dir.as_deref(), tag));
         args.extend(strs(&["-R", slug, "--title", tag, "--notes", &notes, "--target", sha]));
-        if tag.starts_with("build-staging-") {
+        if m.is_prerelease(tag) {
             args.push("--prerelease".into());
         }
         let out = self.gh.gh(&args)?;
@@ -685,6 +755,7 @@ mod tests {
             nightly_workflow: None,
             publish_releases: false,
             releases_dir: None,
+            prerelease_prefixes: Vec::new(),
         }
     }
 
@@ -716,6 +787,12 @@ mod tests {
         assert_eq!(mirror(Some(&["nightly"])).active_watches(true), vec!["nightly"]);
         assert_eq!(mirror(Some(&[])).active_watches(false), Vec::<&str>::new());
         assert_eq!(mirror(None).nightly_workflow(), "nightly.yml");
+        assert!(mirror(None).nightly_is_implicit());
+        assert!(!mirror(Some(&["nightly"])).nightly_is_implicit());
+        let mut m = mirror(None);
+        m.prerelease_prefixes = strs(&["build-staging-"]);
+        assert!(m.is_prerelease("build-staging-42") && !m.is_prerelease("v1.0"));
+        assert!(!mirror(None).is_prerelease("build-staging-42"));
     }
 
     #[test]
@@ -745,8 +822,11 @@ mod tests {
             run(3, "ci", "in_progress", ""),
             run(2, "ci", "completed", "success"),
             run(5, "nightly", "completed", "failure"),
+            // A newer cancelled or skipped run doesn't hide the red one before it.
+            run(6, "nightly", "completed", "cancelled"),
+            run(7, "nightly", "completed", "skipped"),
         ]);
         assert_eq!(got.get("ci").map(|r| r.database_id), Some(2));
-        assert_eq!(got.get("nightly").map(|r| r.conclusion.as_str()), Some("failure"));
+        assert_eq!(got.get("nightly").map(|r| r.database_id), Some(5));
     }
 }

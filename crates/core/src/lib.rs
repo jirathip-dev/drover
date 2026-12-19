@@ -592,6 +592,8 @@ mod tests {
         extra_red: std::sync::atomic::AtomicBool,
         /// Every tag already has a release on GitHub, left as a draft with no assets.
         draft_exists: std::sync::atomic::AtomicBool,
+        /// The mirror has no `nightly.yml` workflow.
+        no_nightly_workflow: std::sync::atomic::AtomicBool,
     }
 
     impl FakeGh {
@@ -603,6 +605,39 @@ mod tests {
                 create_fails: std::sync::atomic::AtomicBool::new(false),
                 extra_red: std::sync::atomic::AtomicBool::new(false),
                 draft_exists: std::sync::atomic::AtomicBool::new(false),
+                no_nightly_workflow: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        /// `gh run list` for the branch and watch kind in `args`.
+        fn run_list(&self, args: &[String]) -> String {
+            let has = |a: &str| args.iter().any(|x| x == a);
+            let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
+            if has("--workflow") && has("main") {
+                r#"[{"databaseId":70,"workflowName":"nightly","status":"completed","conclusion":"failure","headSha":"abc","url":"https://gh/run/70"}]"#.to_string()
+            } else if has("--workflow") {
+                "[]".to_string()
+            } else if has("staging") {
+                let lint = if self.extra_red.load(std::sync::atomic::Ordering::SeqCst) {
+                    r#",{"databaseId":60,"workflowName":"lint","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/60"}"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"[{{"databaseId":{id},"workflowName":"ci","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/{id}"}},
+                       {{"databaseId":99,"workflowName":"ci","status":"in_progress","conclusion":"","headSha":"x","url":""}}{lint}]"#
+                )
+            } else {
+                r#"[{"databaseId":40,"workflowName":"ci","status":"completed","conclusion":"success","headSha":"abc","url":""}]"#.to_string()
+            }
+        }
+
+        /// `gh workflow list`.
+        fn workflow_list(&self) -> String {
+            if self.no_nightly_workflow.load(std::sync::atomic::Ordering::SeqCst) {
+                r#"[{"name":"ci","path":".github/workflows/ci.yml"}]"#.into()
+            } else {
+                r#"[{"name":"ci","path":".github/workflows/ci.yml"},{"name":"nightly","path":".github/workflows/nightly.yml"}]"#.into()
             }
         }
     }
@@ -612,33 +647,17 @@ mod tests {
             if let Ok(mut c) = self.calls.lock() {
                 c.push(args.to_vec());
             }
-            let has = |a: &str| args.iter().any(|x| x == a);
             let joined = args.join(" ");
             if joined.starts_with("run list") {
-                let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
-                let body = if has("--workflow") && has("main") {
-                    r#"[{"databaseId":70,"workflowName":"nightly","status":"completed","conclusion":"failure","headSha":"abc","url":"https://gh/run/70"}]"#.to_string()
-                } else if has("--workflow") {
-                    "[]".to_string()
-                } else if has("staging") {
-                    let lint = if self.extra_red.load(std::sync::atomic::Ordering::SeqCst) {
-                        r#",{"databaseId":60,"workflowName":"lint","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/60"}"#
-                    } else {
-                        ""
-                    };
-                    format!(
-                        r#"[{{"databaseId":{id},"workflowName":"ci","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/{id}"}},
-                           {{"databaseId":99,"workflowName":"ci","status":"in_progress","conclusion":"","headSha":"x","url":""}}{lint}]"#
-                    )
-                } else {
-                    r#"[{"databaseId":40,"workflowName":"ci","status":"completed","conclusion":"success","headSha":"abc","url":""}]"#.to_string()
-                };
-                return Ok(body);
+                return Ok(self.run_list(args));
+            }
+            if joined.starts_with("workflow list") {
+                return Ok(self.workflow_list());
             }
             let drafts = self.draft_exists.load(std::sync::atomic::Ordering::SeqCst);
             if joined.starts_with("release list") {
                 return Ok(if drafts {
-                    r#"[{"tagName":"v1.0"},{"tagName":"v4.0"}]"#.into()
+                    r#"[{"tagName":"v1.0"},{"tagName":"v4.0"},{"tagName":"v5.0"}]"#.into()
                 } else {
                     "[]".into()
                 });
@@ -732,29 +751,41 @@ mod tests {
         git(&work, &["rev-parse", "HEAD"])
     }
 
+    /// A GitHub mirror of `bare` pushing both staging and main, with default watches and release publishing.
+    fn demo_mirror() -> crate::config::MirrorConfig {
+        crate::config::MirrorConfig {
+            remote_url: "https://github.com/o/r.git".into(),
+            branch: "*".into(),
+            leak_check: true,
+            watch: None,
+            nightly_workflow: None,
+            publish_releases: true,
+            releases_dir: None,
+            prerelease_prefixes: Vec::new(),
+        }
+    }
+
     fn demo_mirror_service(bare: &Path) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
         demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),
-            mirror: vec![crate::config::MirrorConfig {
-                remote_url: "https://github.com/o/r.git".into(),
-                branch: "main".into(),
-                leak_check: true,
-                watch: None,
-                nightly_workflow: None,
-                publish_releases: true,
-                releases_dir: None,
-            }],
+            mirror: vec![demo_mirror()],
             ..RepoConfig::default()
         })
     }
 
-    fn release_creates(gh: &FakeGh) -> Result<Vec<String>> {
+    fn gh_calls(gh: &FakeGh) -> Result<Vec<String>> {
         Ok(gh
             .calls
             .lock()
             .map_err(|_| anyhow::anyhow!("poisoned"))?
             .iter()
             .map(|c| c.join(" "))
+            .collect())
+    }
+
+    fn release_creates(gh: &FakeGh) -> Result<Vec<String>> {
+        Ok(gh_calls(gh)?
+            .into_iter()
             .filter(|c| c.starts_with("release create"))
             .collect())
     }
@@ -940,23 +971,22 @@ mod tests {
     }
 
     #[test]
-    fn mirror_watch_completes_a_half_published_release() -> Result<()> {
+    fn mirror_watch_completes_only_its_own_half_published_release() -> Result<()> {
         use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let releases = tmp.join("releases");
-        std::fs::create_dir_all(releases.join("v4.0"))?;
-        std::fs::write(releases.join("v4.0/notes.txt"), "n")?;
-        std::fs::write(releases.join("v4.0/app.tar.gz"), "bin")?;
+        for tag in ["v4.0", "v5.0"] {
+            std::fs::create_dir_all(releases.join(tag))?;
+            std::fs::write(releases.join(tag).join("notes.txt"), "n")?;
+            std::fs::write(releases.join(tag).join("app.tar.gz"), "bin")?;
+        }
         let (svc, _, _) = demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),
             mirror: vec![crate::config::MirrorConfig {
-                remote_url: "https://github.com/o/r.git".into(),
-                branch: "main".into(),
-                leak_check: true,
                 watch: Some(Vec::new()),
-                nightly_workflow: None,
-                publish_releases: true,
                 releases_dir: Some(releases.clone()),
+                ..demo_mirror()
             }],
             ..RepoConfig::default()
         })?;
@@ -964,29 +994,99 @@ mod tests {
         watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
         push_new_tag(&tmp, &bare, "v4.0", "Four")?;
 
-        // A previous `gh release create` made the release but its asset upload failed, leaving a draft.
-        gh.draft_exists.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Drover's `gh release create` fails part-way (asset upload), leaving a draft behind.
+        gh.create_fails.store(true, SeqCst);
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(release_creates(&gh)?.len(), 1);
+
+        // Meanwhile a maintainer drafts a release by hand for a new tag drover never tried.
+        push_new_tag(&tmp, &bare, "v5.0", "Five")?;
+        gh.create_fails.store(false, SeqCst);
+        gh.draft_exists.store(true, SeqCst);
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(r.iter().any(|r| r.target == "v4.0" && r.status == "published"), "{r:?}");
-        let calls: Vec<String> = gh
-            .calls
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned"))?
-            .iter()
-            .map(|c| c.join(" "))
-            .collect();
+        assert!(r.iter().any(|r| r.target == "v5.0" && r.status == "skipped"), "{r:?}");
+        let calls = gh_calls(&gh)?;
         let uploads: Vec<&String> = calls.iter().filter(|c| c.starts_with("release upload")).collect();
         assert_eq!(uploads.len(), 1, "{calls:?}");
         let upload = uploads.first().map_or("", |s| s.as_str());
         assert!(
-            upload.contains("app.tar.gz") && !upload.contains("notes.txt"),
-            "only the missing asset: {upload}"
+            upload.starts_with("release upload v4.0") && upload.contains("app.tar.gz") && !upload.contains("notes.txt"),
+            "only drover's release, only the missing asset: {upload}"
         );
         assert!(
             calls.iter().any(|c| c == "release edit v4.0 -R o/r --draft=false"),
             "{calls:?}"
         );
-        assert_eq!(release_creates(&gh)?.len(), 0);
+        assert!(
+            calls.iter().all(|c| !c.contains("v5.0") || c.starts_with("api ")),
+            "the hand-made v5.0 draft is left alone: {calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+
+        // A skipped release keeps a real `url` field (none) and says why in `reason`.
+        let skipped = svc
+            .recent_events(Some("demo"), 500)?
+            .into_iter()
+            .find(|e| e.kind == "release-published" && e.data.get("tag").and_then(|v| v.as_str()) == Some("v5.0"))
+            .ok_or_else(|| anyhow::anyhow!("no v5.0 record"))?;
+        assert_eq!(skipped.data.get("url"), Some(&serde_json::Value::Null));
+        assert!(skipped
+            .data
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.contains("not made by drover")));
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_skips_a_default_nightly_watch_without_its_workflow() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        gh.no_nightly_workflow.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().all(|r| r.status != "error"), "{r:?}");
+        assert!(r.iter().any(|r| r.kind == "nightly" && r.status == "skipped"), "{r:?}");
+        assert!(
+            gh_calls(&gh)?.iter().all(|c| !c.contains("--workflow")),
+            "no nightly run list without the workflow"
+        );
+        // The push watch still files the red `ci` run.
+        let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, vec!["nightly: demo `ci` failed on staging".to_string()]);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_reads_only_the_branches_the_mirror_pushes() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![crate::config::MirrorConfig {
+                branch: "main".into(),
+                ..demo_mirror()
+            }],
+            ..RepoConfig::default()
+        })?;
+        let gh = FakeGh::new();
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        let run_lists: Vec<String> = gh_calls(&gh)?
+            .into_iter()
+            .filter(|c| c.starts_with("run list"))
+            .collect();
+        assert!(
+            !run_lists.is_empty() && run_lists.iter().all(|c| c.contains("--branch main")),
+            "{run_lists:?}"
+        );
+        assert!(r.iter().all(|r| !r.target.ends_with("@staging")), "{r:?}");
+        let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, vec!["nightly: demo `nightly` failed on main".to_string()]);
         drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }

@@ -42,6 +42,9 @@ pub struct MirrorConfig {
     /// Optional directory holding release assets as `<releases_dir>/<tag>/*`, uploaded with each new release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub releases_dir: Option<PathBuf>,
+    /// Tag prefixes whose releases are marked as prereleases (e.g. `["build-staging-"]`); none by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerelease_prefixes: Vec<String>,
 }
 
 /// The CI watch kinds a mirror can name in `watch`.
@@ -60,6 +63,19 @@ impl MirrorConfig {
             .collect()
     }
 
+    /// `nightly` is watched only by default (neither `watch` nor `nightly_workflow` set), so a mirror without
+    /// the default workflow file is skipped rather than reported as an error every pass.
+    #[must_use]
+    pub(crate) fn nightly_is_implicit(&self) -> bool {
+        self.watch.is_none() && self.nightly_workflow.is_none()
+    }
+
+    /// Whether a release for `tag` is marked as a prerelease.
+    #[must_use]
+    pub(crate) fn is_prerelease(&self, tag: &str) -> bool {
+        self.prerelease_prefixes.iter().any(|p| tag.starts_with(p.as_str()))
+    }
+
     /// The workflow file the `nightly` watch reads.
     #[must_use]
     pub(crate) fn nightly_workflow(&self) -> &str {
@@ -75,6 +91,9 @@ impl MirrorConfig {
         }
         if self.nightly_workflow.as_deref().is_some_and(|w| w.trim().is_empty()) {
             return Err(anyhow!("{at}: nightly_workflow is empty"));
+        }
+        if self.prerelease_prefixes.iter().any(String::is_empty) {
+            return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));
         }
         Ok(())
     }
