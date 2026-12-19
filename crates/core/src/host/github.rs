@@ -6,6 +6,18 @@ use drover_laws::merge::MayMerge;
 use serde::Deserialize;
 use std::process::Command;
 
+/// A failed `gh` run: the full error, and its stderr alone.
+struct GhFailure {
+    error: anyhow::Error,
+    stderr: String,
+}
+
+/// Whether `gh issue create` failed because a `--label` doesn't exist (`could not add label: 'x' not found`).
+fn is_missing_label(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("label") && s.contains("not found")
+}
+
 pub struct GithubHost {
     slug: String,
     web_base: String,
@@ -20,16 +32,20 @@ impl GithubHost {
     }
 
     fn gh(args: &[&str]) -> Result<String> {
+        Self::gh_output(args)?.map_err(|e| e.error)
+    }
+
+    /// Run `gh`: `Ok(stdout)`, or the failure with its bare stderr (kept apart from the args, which may echo it).
+    fn gh_output(args: &[&str]) -> Result<std::result::Result<String, GhFailure>> {
         let out = Command::new("gh").args(args).output().context("running gh CLI")?;
         if !out.status.success() {
-            return Err(anyhow!(
-                "gh {} failed ({}): {}",
-                args.join(" "),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Ok(Err(GhFailure {
+                error: anyhow!("gh {} failed ({}): {stderr}", args.join(" "), out.status),
+                stderr,
+            }));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Ok(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
     fn map_issue(&self, i: GhIssue) -> HostIssue {
@@ -45,6 +61,7 @@ impl GithubHost {
             state: i.state.to_ascii_lowercase(),
             labels: i.labels.into_iter().map(|l| l.name).collect(),
             url,
+            created_at: super::parse_rfc3339(&i.created_at).unwrap_or(0),
         }
     }
 
@@ -71,13 +88,14 @@ impl GithubHost {
     }
 }
 
-impl RepoHost for GithubHost {
-    fn provider_name(&self) -> &'static str {
-        "github"
-    }
+/// `--limit` of a bounded `gh issue/pr list`: one page, for the per-tick callers.
+const GH_PAGE_LIMIT: &str = "100";
+/// `--limit` of [`RepoHost::list_all_issues`]: gh pages through the API itself up to this many, so it is set far
+/// past any real repo to list the whole history (a listing cut at 100 drops old issues the rethink job must see).
+const GH_ALL_LIMIT: &str = "1000000";
 
-    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
-        let state = if open_only { "open" } else { "all" };
+impl GithubHost {
+    fn issue_list(&self, state: &str, limit: &str) -> Result<Vec<HostIssue>> {
         let raw = Self::gh(&[
             "issue",
             "list",
@@ -86,12 +104,26 @@ impl RepoHost for GithubHost {
             "--state",
             state,
             "--limit",
-            "100",
+            limit,
             "--json",
-            "number,title,body,state,labels,url",
+            "number,title,body,state,labels,url,createdAt",
         ])?;
         let items: Vec<GhIssue> = serde_json::from_str(&raw)?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
+    }
+}
+
+impl RepoHost for GithubHost {
+    fn provider_name(&self) -> &'static str {
+        "github"
+    }
+
+    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
+        self.issue_list(if open_only { "open" } else { "all" }, GH_PAGE_LIMIT)
+    }
+
+    fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
+        self.issue_list("all", GH_ALL_LIMIT)
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
@@ -103,7 +135,7 @@ impl RepoHost for GithubHost {
             "-R",
             &self.slug,
             "--json",
-            "number,title,body,state,labels,url",
+            "number,title,body,state,labels,url,createdAt",
         ])?;
         let item: GhIssue = serde_json::from_str(&raw)?;
         Ok(self.map_issue(item))
@@ -125,7 +157,19 @@ impl RepoHost for GithubHost {
             args.push(l.clone());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let url = Self::gh(&arg_refs)?.trim().to_string();
+        let url = match Self::gh_output(&arg_refs)? {
+            Ok(url) => url,
+            // `gh issue create --label` refuses a label the repo lacks: create the missing ones once, then retry.
+            Err(f) if !labels.is_empty() && is_missing_label(&f.stderr) => {
+                for l in labels {
+                    // An existing label fails here harmlessly; any real fault resurfaces on the retry.
+                    drop(Self::gh(&["label", "create", l, "-R", &self.slug]));
+                }
+                Self::gh(&arg_refs)?
+            }
+            Err(f) => return Err(f.error),
+        };
+        let url = url.trim().to_string();
         let number = url
             .rsplit('/')
             .next()
@@ -137,6 +181,12 @@ impl RepoHost for GithubHost {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         let n = number.to_string();
         let _ = Self::gh(&["issue", "comment", &n, "-R", &self.slug, "--body", body])?;
+        Ok(())
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let n = number.to_string();
+        let _ = Self::gh(&["issue", "edit", &n, "-R", &self.slug, "--body", body])?;
         Ok(())
     }
 
@@ -156,7 +206,7 @@ impl RepoHost for GithubHost {
             "--state",
             state,
             "--limit",
-            "100",
+            GH_PAGE_LIMIT,
             "--json",
             "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
         ])?;
@@ -270,6 +320,7 @@ struct GhLabel {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GhIssue {
     number: u64,
     title: String,
@@ -279,6 +330,8 @@ struct GhIssue {
     labels: Vec<GhLabel>,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Deserialize)]
@@ -310,4 +363,35 @@ struct GhCheck {
     status: Option<String>,
     conclusion: Option<String>,
     state: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_missing_label, GhIssue, GithubHost};
+    use anyhow::Result;
+
+    #[test]
+    fn a_missing_label_is_told_apart_from_other_create_failures() {
+        assert!(is_missing_label("could not add label: 'architect' not found"));
+        assert!(!is_missing_label("HTTP 401: Bad credentials"));
+        assert!(!is_missing_label(
+            "GraphQL: Could not resolve to a Repository (repository)"
+        ));
+    }
+
+    #[test]
+    fn gh_issue_json_keeps_created_at() -> Result<()> {
+        // Shape of `gh issue list --json number,title,body,state,labels,url,createdAt`.
+        let raw = r#"[{"number":7,"title":"t","body":"b","state":"OPEN","labels":[{"name":"bug"}],
+            "url":"https://github.com/o/r/issues/7","createdAt":"2026-12-01T10:00:00Z"}]"#;
+        let items: Vec<GhIssue> = serde_json::from_str(raw)?;
+        let host = GithubHost {
+            slug: "o/r".to_string(),
+            web_base: "https://github.com/o/r".to_string(),
+        };
+        let issues: Vec<_> = items.into_iter().map(|i| host.map_issue(i)).collect();
+        let created: Vec<i64> = issues.iter().map(|i| i.created_at).collect();
+        assert_eq!(created, vec![1_796_119_200]);
+        Ok(())
+    }
 }

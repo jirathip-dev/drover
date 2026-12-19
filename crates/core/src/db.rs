@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Tables `Store::init` creates when missing.
+/// Every table and index of the state store (idempotent).
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -65,6 +65,13 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         revoked_at INTEGER
     );
 
+    CREATE TABLE IF NOT EXISTS followup_seen (
+        repo TEXT NOT NULL,
+        line TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        PRIMARY KEY (repo, line)
+    );
+
     CREATE TABLE IF NOT EXISTS push_subscriptions (
         endpoint TEXT PRIMARY KEY,
         p256dh TEXT NOT NULL,
@@ -120,6 +127,37 @@ impl Store {
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
     }
 
+    /// When each follow-up digest line of `repo` was first seen, recording `now` for lines not seen before.
+    ///
+    /// `lines` is the digest's whole unticked list: a line no longer in it (ticked or removed) is forgotten, so if
+    /// it comes back with the same text it counts as new instead of reusing a first-seen time outside the window.
+    pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
+        let known: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT line FROM followup_seen WHERE repo = ?1")?;
+            let rows = stmt.query_map(params![repo], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for gone in known.iter().filter(|k| !lines.contains(k)) {
+            self.conn.execute(
+                "DELETE FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, gone],
+            )?;
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO followup_seen (repo, line, first_seen) VALUES (?1, ?2, ?3)",
+                params![repo, line, now],
+            )?;
+            out.push(self.conn.query_row(
+                "SELECT first_seen FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, line],
+                |r| r.get(0),
+            )?);
+        }
+        Ok(out)
+    }
+
     pub fn append_event(
         &self,
         repo: &str,
@@ -151,6 +189,37 @@ impl Store {
             actor: actor.to_string(),
             data: data.clone(),
         })
+    }
+
+    /// Whether `repo` has an event of `kind` on `issue`.
+    pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, i64::try_from(issue)?, kind],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// When `repo`'s job event `kind` (`job-<name>`) last recorded a completed run, over the whole event log.
+    ///
+    /// A run that errored (`"status": "error"` or an `"error"` key) is not a completed run: it is skipped, so the
+    /// job is retried instead of waiting out its interval. A run that completed with findings still counts.
+    pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
+        let mut rows = stmt.query(params![repo, kind])?;
+        while let Some(row) = rows.next()? {
+            let ts: i64 = row.get(0)?;
+            let data: String = row.get(1)?;
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            let errored = v.get("status").and_then(Value::as_str) == Some("error") || v.get("error").is_some();
+            if !errored {
+                return Ok(Some(ts));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
