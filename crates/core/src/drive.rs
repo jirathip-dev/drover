@@ -163,38 +163,85 @@ pub fn drive_repo_with_context(
         lane_by_name.insert(l.name.clone(), l.clone());
     }
 
-    // Harvest finished review lanes before making new decisions.
+    // Harvest finished lanes (review, impl, fix) before making new decisions.
     for entry in &mut entries {
+        let Some(lane_name) = entry.lane.clone() else {
+            continue;
+        };
+        let Some(lane) = lane_by_name.get(&lane_name) else {
+            // Lane disappeared from shed — clear stale reference so flow can recover.
+            entry.lane = None;
+            entry.updated_at = Store::now_ts();
+            store.queue_upsert(entry)?;
+            continue;
+        };
+        if lane.is_live() {
+            continue;
+        }
+        let out = lanes.read_lane(&lane_name, 120).unwrap_or_default();
         if entry.stage == IssueStage::Review {
-            if let Some(lane_name) = entry.lane.clone() {
-                if let Some(lane) = lane_by_name.get(&lane_name) {
-                    if !lane.is_live() {
-                        let out = lanes.read_lane(&lane_name, 120).unwrap_or_default();
-                        if let Some(v) = parse_review_verdict(&out) {
-                            entry.last_verdict = Some(v.to_string());
-                            if v == "FAIL" {
-                                if let Some(sha) = entry.head_sha.clone() {
-                                    record_failed_head(entry, &sha);
-                                }
-                            }
-                            entry.lane = None;
-                            entry.updated_at = Store::now_ts();
-                            store.queue_upsert(entry)?;
-                            store.append_event(
-                                repo_name,
-                                Some(entry.issue),
-                                "review-verdict",
-                                actor,
-                                &json!({"verdict": v, "head_sha": entry.head_sha}),
-                            )?;
-                            report
-                                .actions
-                                .push(format!("{repo_name}#{}: harvested review verdict {v}", entry.issue));
-                        }
+            if let Some(v) = parse_review_verdict(&out) {
+                entry.last_verdict = Some(v.to_string());
+                if v == "FAIL" {
+                    if let Some(sha) = entry.head_sha.clone() {
+                        record_failed_head(entry, &sha);
                     }
                 }
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "review-verdict",
+                    actor,
+                    &json!({"verdict": v, "head_sha": entry.head_sha}),
+                )?;
+                report
+                    .actions
+                    .push(format!("{repo_name}#{}: harvested review verdict {v}", entry.issue));
+            } else {
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "lane-ended",
+                    actor,
+                    &json!({"lane": lane_name, "stage": "review", "note": "no verdict emitted"}),
+                )?;
             }
+        } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
+            let has_open_pr = entry
+                .pr_number
+                .and_then(|n| all_prs.iter().find(|p| p.number == n && p.state.eq_ignore_ascii_case("open")))
+                .is_some()
+                || match_pr_for_issue(entry.issue, &all_prs).is_some();
+            if entry.stage == IssueStage::Impl && !has_open_pr {
+                entry.round += 1;
+                if entry.round >= cfg.max_rounds {
+                    let _ = store.create_ask(
+                        repo_name,
+                        Some(entry.issue),
+                        "owner",
+                        &format!(
+                            "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
+                            entry.issue, entry.round
+                        ),
+                        &["Retry impl lane".into(), "Park issue".into()],
+                        actor,
+                    );
+                    entry.stage = IssueStage::WaitingAsk;
+                    entry.waiting = Some("waiting on owner ask".into());
+                }
+            }
+            store.append_event(
+                repo_name,
+                Some(entry.issue),
+                "lane-ended",
+                actor,
+                &json!({"lane": lane_name, "stage": entry.stage.as_str(), "has_open_pr": has_open_pr}),
+            )?;
         }
+        let _ = lanes.close_lane(&lane_name);
+        entry.lane = None;
+        entry.updated_at = Store::now_ts();
+        store.queue_upsert(entry)?;
     }
 
     let done_issues: HashSet<u64> = entries
@@ -320,9 +367,20 @@ pub fn drive_repo_with_context(
                     host_tools_prompt_section(host_tools, repo_name, "impl", &cfg.host_tools_skip, &cwd),
                     policy_prompt_section(policy_file),
                 );
+                let pr_howto = if cfg.provider == ProviderKind::Anvil {
+                    format!(
+                        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with:\n`anvil pr create --repo {repo_name} --head {branch} --base {} --title \"{title}\" --body \"Fixes #{}\" --issue {}`\nExit cleanly once the PR is created.",
+                        cfg.integration, entry.issue, entry.issue
+                    )
+                } else {
+                    format!(
+                        "When finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
+                        cfg.integration, entry.issue
+                    )
+                };
                 let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\nWhen finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
-                    entry.issue, cfg.integration, cfg.integration, entry.issue
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}",
+                    entry.issue, cfg.integration
                 );
                 lanes.spawn_lane(&SpawnSpec {
                     name: lane_name.clone(),

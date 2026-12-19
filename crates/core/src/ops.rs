@@ -221,9 +221,8 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
             let Some(repo_name) = rdir.file_name().into_string().ok() else {
                 continue;
             };
-            let base_clone = repo_path.join("base");
-            let wt_root = repo_path.join("worktrees");
-            let Ok(wts) = std::fs::read_dir(&wt_root) else {
+            let base_clone = repo_path.join("repo.git");
+            let Ok(wts) = std::fs::read_dir(&repo_path) else {
                 continue;
             };
             for wt_entry in wts.flatten() {
@@ -234,6 +233,9 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
                 let Some(name) = wt_entry.file_name().into_string().ok() else {
                     continue;
                 };
+                if name == "repo.git" || !name.starts_with("issue-") {
+                    continue;
+                }
                 if let Some(num_s) = name.strip_prefix("issue-") {
                     if let Ok(issue_num) = num_s.parse::<u64>() {
                         if !active_keys.contains(&(repo_name.clone(), issue_num)) {

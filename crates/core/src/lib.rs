@@ -354,8 +354,8 @@ mod tests {
     fn housekeep_prunes_completed_worktrees() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("drover-hk-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let active_wt = tmp.join("demo/worktrees/issue-10");
-        let done_wt = tmp.join("demo/worktrees/issue-99");
+        let active_wt = tmp.join("demo/issue-10");
+        let done_wt = tmp.join("demo/issue-99");
         std::fs::create_dir_all(&active_wt)?;
         std::fs::create_dir_all(&done_wt)?;
         std::fs::write(done_wt.join("junk.txt"), "old")?;

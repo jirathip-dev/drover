@@ -55,8 +55,11 @@ impl RepoConventions {
         if worktree.join(".gatekeeper/run").exists() {
             return Some("./.gatekeeper/run check".into());
         }
-        if self.has_gatekeeper {
+        if self.has_gatekeeper && bin_on_path("gatekeeper") {
             return Some("gatekeeper check".into());
+        }
+        if worktree.join("Cargo.toml").exists() {
+            return Some("cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace".into());
         }
         None
     }

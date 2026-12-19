@@ -108,7 +108,10 @@ pub struct LaneInfo {
 
 impl LaneInfo {
     pub fn is_live(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "running" | "working" | "idle" | "asleep")
+        matches!(
+            self.state.as_str(),
+            "starting" | "running" | "working" | "blocked" | "waiting-approval" | "rate-limited"
+        )
     }
 }
 

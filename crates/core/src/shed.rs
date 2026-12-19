@@ -48,10 +48,21 @@ impl ShedRunner {
     }
 
     fn map_terminal(t: TerminalInfo) -> LaneInfo {
-        let state = serde_json::to_value(t.flow.state)
+        let flow_state = serde_json::to_value(t.flow.state)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| if t.live() { "running".into() } else { "exited".into() });
+        let state = if !t.live() || matches!(flow_state.as_str(), "done" | "asleep" | "exited" | "gone") {
+            flow_state
+        } else if let Some(rep) = t.reported.as_ref() {
+            if rep.state.is_empty() {
+                flow_state
+            } else {
+                rep.state.clone()
+            }
+        } else {
+            flow_state
+        };
         LaneInfo {
             name: t.name,
             repo: t.labels.get("repo").cloned(),
