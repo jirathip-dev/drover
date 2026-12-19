@@ -588,6 +588,10 @@ mod tests {
         commit_missing: std::sync::atomic::AtomicBool,
         /// `gh release create` fails.
         create_fails: std::sync::atomic::AtomicBool,
+        /// Staging also has a red `lint` push run.
+        extra_red: std::sync::atomic::AtomicBool,
+        /// Every tag already has a release on GitHub, left as a draft with no assets.
+        draft_exists: std::sync::atomic::AtomicBool,
     }
 
     impl FakeGh {
@@ -597,6 +601,8 @@ mod tests {
                 ci_run_id: std::sync::atomic::AtomicU64::new(50),
                 commit_missing: std::sync::atomic::AtomicBool::new(false),
                 create_fails: std::sync::atomic::AtomicBool::new(false),
+                extra_red: std::sync::atomic::AtomicBool::new(false),
+                draft_exists: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -615,17 +621,36 @@ mod tests {
                 } else if has("--workflow") {
                     "[]".to_string()
                 } else if has("staging") {
+                    let lint = if self.extra_red.load(std::sync::atomic::Ordering::SeqCst) {
+                        r#",{"databaseId":60,"workflowName":"lint","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/60"}"#
+                    } else {
+                        ""
+                    };
                     format!(
                         r#"[{{"databaseId":{id},"workflowName":"ci","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/{id}"}},
-                           {{"databaseId":99,"workflowName":"ci","status":"in_progress","conclusion":"","headSha":"x","url":""}}]"#
+                           {{"databaseId":99,"workflowName":"ci","status":"in_progress","conclusion":"","headSha":"x","url":""}}{lint}]"#
                     )
                 } else {
                     r#"[{"databaseId":40,"workflowName":"ci","status":"completed","conclusion":"success","headSha":"abc","url":""}]"#.to_string()
                 };
                 return Ok(body);
             }
+            let drafts = self.draft_exists.load(std::sync::atomic::Ordering::SeqCst);
             if joined.starts_with("release list") {
-                return Ok("[]".into());
+                return Ok(if drafts {
+                    r#"[{"tagName":"v1.0"},{"tagName":"v4.0"}]"#.into()
+                } else {
+                    "[]".into()
+                });
+            }
+            if joined.starts_with("release view") {
+                let tag = args.get(2).cloned().unwrap_or_default();
+                return Ok(format!(
+                    r#"{{"assets":[{{"name":"notes.txt"}}],"isDraft":true,"url":"https://github.com/o/r/releases/tag/{tag}"}}"#
+                ));
+            }
+            if joined.starts_with("release upload") || joined.starts_with("release edit") {
+                return Ok(String::new());
             }
             if joined.starts_with("api repos/o/r/commits/") {
                 if self.commit_missing.load(std::sync::atomic::Ordering::SeqCst) {
@@ -876,6 +901,106 @@ mod tests {
         );
         assert_eq!(release_creates(&gh)?.len(), 1);
         drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_one_failed_filing_does_not_hide_other_workflows() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        gh.extra_red.store(true, std::sync::atomic::Ordering::SeqCst);
+        fake_host.with_state(|s| s.fail_issue_title = Some("`ci`".into()))?;
+
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter().any(|r| r.target == "ci@staging" && r.status == "error"),
+            "the error names the workflow: {r:?}"
+        );
+        assert!(
+            r.iter().any(|r| r.target == "lint@staging" && r.status == "filed"),
+            "{r:?}"
+        );
+        let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
+        assert!(
+            titles.contains(&"nightly: demo `lint` failed on staging".to_string()),
+            "{titles:?}"
+        );
+
+        // The failed one isn't marked handled, so the next pass files it.
+        fake_host.with_state(|s| s.fail_issue_title = None)?;
+        let again = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            again.iter().any(|r| r.target == "ci@staging" && r.status == "filed"),
+            "{again:?}"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_completes_a_half_published_release() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let releases = tmp.join("releases");
+        std::fs::create_dir_all(releases.join("v4.0"))?;
+        std::fs::write(releases.join("v4.0/notes.txt"), "n")?;
+        std::fs::write(releases.join("v4.0/app.tar.gz"), "bin")?;
+        let (svc, _, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![crate::config::MirrorConfig {
+                remote_url: "https://github.com/o/r.git".into(),
+                branch: "main".into(),
+                leak_check: true,
+                watch: Some(Vec::new()),
+                nightly_workflow: None,
+                publish_releases: true,
+                releases_dir: Some(releases.clone()),
+            }],
+            ..RepoConfig::default()
+        })?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v4.0", "Four")?;
+
+        // A previous `gh release create` made the release but its asset upload failed, leaving a draft.
+        gh.draft_exists.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v4.0" && r.status == "published"), "{r:?}");
+        let calls: Vec<String> = gh
+            .calls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        let uploads: Vec<&String> = calls.iter().filter(|c| c.starts_with("release upload")).collect();
+        assert_eq!(uploads.len(), 1, "{calls:?}");
+        let upload = uploads.first().map_or("", |s| s.as_str());
+        assert!(
+            upload.contains("app.tar.gz") && !upload.contains("notes.txt"),
+            "only the missing asset: {upload}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "release edit v4.0 -R o/r --draft=false"),
+            "{calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_pass_lock_excludes_a_second_pass() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-mw-lock-{}.lock", std::process::id()));
+        let held = crate::mirror_watch::pass_lock(&path)?;
+        let other = std::fs::File::options().write(true).open(&path)?;
+        assert!(other.try_lock().is_err(), "a second pass must wait");
+        drop(held);
+        assert!(other.try_lock().is_ok(), "free once the first pass ends");
+        drop(other);
+        drop(std::fs::remove_file(&path));
         Ok(())
     }
 

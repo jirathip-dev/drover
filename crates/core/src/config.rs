@@ -66,7 +66,7 @@ impl MirrorConfig {
         self.nightly_workflow.as_deref().unwrap_or("nightly.yml")
     }
 
-    fn validate(&self, repo: &str) -> Result<()> {
+    pub(crate) fn validate(&self, repo: &str) -> Result<()> {
         let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
         for w in self.watch.iter().flatten() {
             if !MIRROR_WATCHES.contains(&w.as_str()) {
@@ -151,6 +151,9 @@ pub struct Config {
     /// Seconds between GitHub mirror watch passes (Actions runs + release publishing); `0` disables.
     #[serde(default = "default_mirror_watch_secs")]
     pub mirror_watch_secs: u64,
+    /// Seconds each `gh` or `git` call of a mirror watch pass may run before it is killed.
+    #[serde(default = "default_mirror_watch_timeout_secs")]
+    pub mirror_watch_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
     #[serde(default)]
@@ -355,6 +358,7 @@ impl Default for Config {
             max_heavy: default_max_heavy(),
             mirror_push_secs: default_mirror_push_secs(),
             mirror_watch_secs: default_mirror_watch_secs(),
+            mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
             backup: None,
             default_account: None,
@@ -384,12 +388,21 @@ impl Config {
 
     /// Reject config values serde accepts but drover cannot act on.
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.mirror_watch_timeout_secs == 0 {
+            return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
+        }
         for (name, r) in &self.repo {
             for m in &r.mirror {
                 m.validate(name)?;
             }
         }
         Ok(())
+    }
+
+    /// Limit for each `gh` or `git` call of a mirror watch pass (at least one second).
+    #[must_use]
+    pub(crate) fn mirror_watch_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.mirror_watch_timeout_secs.max(1))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -488,6 +501,10 @@ fn default_mirror_push_secs() -> u64 {
 
 fn default_mirror_watch_secs() -> u64 {
     900
+}
+
+fn default_mirror_watch_timeout_secs() -> u64 {
+    120
 }
 
 fn default_worktree_budget_gb() -> u64 {

@@ -526,7 +526,12 @@ impl DroverService {
         repo: Option<&str>,
         actor: &str,
     ) -> Result<Vec<crate::mirror_watch::MirrorWatchReport>> {
-        crate::mirror_watch::watch_mirrors(self, &crate::mirror_watch::GhCli, repo, actor)
+        let cfg = self.read_cfg()?;
+        let _lock = crate::mirror_watch::pass_lock(&crate::mirror_watch::lock_path(&cfg))?;
+        let gh = crate::mirror_watch::GhCli {
+            timeout: cfg.mirror_watch_timeout(),
+        };
+        crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
     }
 
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {

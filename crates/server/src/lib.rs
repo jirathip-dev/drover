@@ -76,7 +76,10 @@ pub async fn serve(
             });
         }
 
-        let watch_secs = service.config_snapshot().map_or(900, |c| c.mirror_watch_secs);
+        let watch_secs = service.config_snapshot().map_or_else(
+            |_| drover_core::config::Config::default().mirror_watch_secs,
+            |c| c.mirror_watch_secs,
+        );
         if watch_secs > 0 {
             let svc = Arc::clone(&service);
             let tx = events_tx.clone();
@@ -87,7 +90,18 @@ pub async fn serve(
                 loop {
                     interval.tick().await;
                     let s = Arc::clone(&svc);
-                    drop(tokio::task::spawn_blocking(move || s.watch_mirrors(None, "daemon")).await);
+                    match tokio::task::spawn_blocking(move || s.watch_mirrors(None, "daemon")).await {
+                        Ok(Ok(reports)) => {
+                            for r in reports.iter().filter(|r| r.status == "error") {
+                                eprintln!(
+                                    "mirror watch {} {} {} {}: {}",
+                                    r.repo, r.mirror, r.kind, r.target, r.detail
+                                );
+                            }
+                        }
+                        Ok(Err(e)) => eprintln!("mirror watch pass failed: {e:#}"),
+                        Err(e) => eprintln!("mirror watch pass panicked: {e}"),
+                    }
                     drop(tx.send(()));
                 }
             });

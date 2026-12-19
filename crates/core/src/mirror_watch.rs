@@ -1,7 +1,7 @@
 //! GitHub mirror watch (#9): read GitHub Actions runs on watched mirrors, file an Anvil `nightly` bug when a
 //! watched workflow goes red on the integration branch or `main`, and publish GitHub Releases for local tags.
 
-use crate::config::{MirrorConfig, RepoConfig};
+use crate::config::{Config, MirrorConfig, RepoConfig};
 use crate::model::EventRecord;
 use crate::ops::{bare_branch_sha, resolve_mirror_branches};
 use crate::service::DroverService;
@@ -9,8 +9,12 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Runs of each workflow read per branch and watch.
 const RUNS_PER_READ: &str = "30";
@@ -29,12 +33,66 @@ pub trait GhRunner: Send + Sync {
     fn gh(&self, args: &[String]) -> Result<String>;
 }
 
-/// The real `gh` binary on `PATH`.
-pub struct GhCli;
+/// How often a running `gh` or `git` call is polled for exit.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Run `cmd` with captured output, killing it if it hasn't finished within `timeout`.
+fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if start.elapsed() >= timeout {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(anyhow!("timed out after {}s", timeout.as_secs()));
+        }
+        std::thread::sleep(POLL);
+    };
+    // A leftover grandchild can hold a pipe open after the child exits; never wait past the deadline for it.
+    let collect = |rx: &mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(timeout.saturating_sub(start.elapsed()).max(POLL))
+            .map_err(|_| anyhow!("output not closed within {}s", timeout.as_secs()))
+    };
+    Ok(Output {
+        status,
+        stdout: collect(&stdout)?,
+        stderr: collect(&stderr)?,
+    })
+}
+
+/// Read a child pipe to the end on its own thread.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            if p.read_to_end(&mut buf).is_err() {
+                buf.clear();
+            }
+        }
+        drop(tx.send(buf));
+    });
+    rx
+}
+
+/// The real `gh` binary on `PATH`; each call is killed after `timeout`.
+pub struct GhCli {
+    pub timeout: Duration,
+}
 
 impl GhRunner for GhCli {
     fn gh(&self, args: &[String]) -> Result<String> {
-        let out = Command::new("gh").args(args).output().context("running gh CLI")?;
+        let out = run_capture(Command::new("gh").args(args), self.timeout)
+            .with_context(|| format!("running gh {}", args.first().map_or("", String::as_str)))?;
         if !out.status.success() {
             return Err(anyhow!(
                 "gh {} failed ({}): {}",
@@ -182,6 +240,8 @@ struct Pass<'a> {
     repo: &'a str,
     actor: &'a str,
     events: Vec<EventRecord>,
+    /// Limit for each `git` call.
+    timeout: Duration,
     /// Open issue titles on the repo's own host, read once per pass when a red run needs them.
     open_titles: Option<BTreeMap<String, u64>>,
     reports: Vec<MirrorWatchReport>,
@@ -259,18 +319,21 @@ impl Pass<'_> {
     fn watch_ci(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str) {
         for kind in m.active_watches(rcfg.local_nightly) {
             for branch in watched_branches(rcfg) {
-                let res = read_runs(self.gh, slug, &branch, kind, m).and_then(|runs| {
-                    for (wf, run) in latest_completed(runs) {
-                        if RED.contains(&run.conclusion.as_str()) {
-                            self.red_run(slug, kind, &branch, &run)?;
-                        } else {
-                            self.report(slug, kind, &format!("{wf}@{branch}"), "green", run.conclusion.clone());
-                        }
+                let runs = match read_runs(self.gh, slug, &branch, kind, m) {
+                    Ok(runs) => runs,
+                    Err(e) => {
+                        self.report(slug, kind, &branch, "error", format!("{e:#}"));
+                        continue;
                     }
-                    Ok(())
-                });
-                if let Err(e) = res {
-                    self.report(slug, kind, &branch, "error", format!("{e:#}"));
+                };
+                // Each workflow is handled on its own: one failing filing must not hide the others.
+                for (wf, run) in latest_completed(runs) {
+                    let target = format!("{wf}@{branch}");
+                    if !RED.contains(&run.conclusion.as_str()) {
+                        self.report(slug, kind, &target, "green", run.conclusion.clone());
+                    } else if let Err(e) = self.red_run(slug, kind, &branch, &run) {
+                        self.report(slug, kind, &target, "error", format!("{e:#}"));
+                    }
                 }
             }
         }
@@ -302,7 +365,7 @@ impl Pass<'_> {
         if heads.is_empty() {
             return Ok(());
         }
-        let tags = local_tags(&bare)?;
+        let tags = local_tags(&bare, self.timeout)?;
         // First pass with publishing on: remember the tags that already exist so only later tags are published.
         let Some(baseline) = release_baseline(&self.events, slug) else {
             self.append_state("release-baseline", json!({ "mirror": slug, "tags": tags }))?;
@@ -323,10 +386,11 @@ impl Pass<'_> {
             let Some(sha) = git_out(
                 &bare,
                 &["rev-parse", "--verify", &format!("refs/tags/{tag}^{{commit}}")],
+                self.timeout,
             ) else {
                 continue;
             };
-            if heads.iter().any(|h| is_ancestor(&bare, &sha, h)) {
+            if heads.iter().any(|h| is_ancestor(&bare, &sha, h, self.timeout)) {
                 candidates.push((tag, sha));
             }
         }
@@ -357,8 +421,12 @@ impl Pass<'_> {
         (tag, sha): (&str, &str),
     ) -> Result<()> {
         if existing.contains(tag) {
-            self.record_release(slug, tag, sha, "skipped", "release already on GitHub".into())?;
-            return Ok(());
+            // A `gh release create` whose asset upload failed leaves a draft or partial release behind.
+            return match self.complete_release(m, slug, tag) {
+                Ok(Some(url)) => self.record_release(slug, tag, sha, "published", url),
+                Ok(None) => self.record_release(slug, tag, sha, "skipped", "release already on GitHub".into()),
+                Err(e) => self.release_failed(slug, tag, sha, &e),
+            };
         }
         // `--target <sha>` needs the commit on GitHub; until the mirror push lands, wait for a later pass.
         if let Err(e) = self
@@ -375,20 +443,62 @@ impl Pass<'_> {
             return Ok(());
         }
         match self.create_release(bare, m, slug, (tag, sha)) {
-            Ok(url) => self.record_release(slug, tag, sha, "published", url)?,
-            Err(e) => {
-                let msg = format!("{e:#}");
-                // Retried every pass, but logged once per tag and commit so the event log doesn't fill up.
-                if !release_event(&self.events, "release-publish-failed", slug, tag, Some(sha)) {
-                    self.append_state(
-                        "release-publish-failed",
-                        json!({ "mirror": slug, "tag": tag, "sha": sha, "error": msg }),
-                    )?;
-                }
-                self.report(slug, "release", tag, "error", msg);
-            }
+            Ok(url) => self.record_release(slug, tag, sha, "published", url),
+            Err(e) => self.release_failed(slug, tag, sha, &e),
         }
+    }
+
+    /// Retried every pass, but logged once per tag and commit so the event log doesn't fill up.
+    fn release_failed(&mut self, slug: &str, tag: &str, sha: &str, e: &anyhow::Error) -> Result<()> {
+        let msg = format!("{e:#}");
+        if !release_event(&self.events, "release-publish-failed", slug, tag, Some(sha)) {
+            self.append_state(
+                "release-publish-failed",
+                json!({ "mirror": slug, "tag": tag, "sha": sha, "error": msg }),
+            )?;
+        }
+        self.report(slug, "release", tag, "error", msg);
         Ok(())
+    }
+
+    /// Finish a release already on GitHub: upload local assets it lacks and publish it if still a draft.
+    /// `Some(url)` when something was completed, `None` when there was nothing to do.
+    fn complete_release(&self, m: &MirrorConfig, slug: &str, tag: &str) -> Result<Option<String>> {
+        let assets = release_assets(m.releases_dir.as_deref(), tag);
+        let raw = self.gh.gh(&strs(&[
+            "release",
+            "view",
+            tag,
+            "-R",
+            slug,
+            "--json",
+            "assets,isDraft,url",
+        ]))?;
+        let view: GhReleaseView =
+            serde_json::from_str(&raw).with_context(|| format!("parsing `gh release view {tag}` for {slug}"))?;
+        let have: BTreeSet<&str> = view.assets.iter().map(|a| a.name.as_str()).collect();
+        let missing: Vec<String> = assets
+            .into_iter()
+            .filter(|p| {
+                Path::new(p)
+                    .file_name()
+                    .is_some_and(|n| !have.contains(n.to_string_lossy().as_ref()))
+            })
+            .collect();
+        if missing.is_empty() && !view.is_draft {
+            return Ok(None);
+        }
+        if !missing.is_empty() {
+            let mut args = strs(&["release", "upload", tag]);
+            args.extend(missing);
+            args.extend(strs(&["-R", slug]));
+            self.gh.gh(&args)?;
+        }
+        if view.is_draft {
+            self.gh
+                .gh(&strs(&["release", "edit", tag, "-R", slug, "--draft=false"]))?;
+        }
+        Ok(Some(view.url))
     }
 
     fn record_release(&mut self, slug: &str, tag: &str, sha: &str, status: &str, detail: String) -> Result<()> {
@@ -401,7 +511,7 @@ impl Pass<'_> {
     }
 
     fn create_release(&self, bare: &str, m: &MirrorConfig, slug: &str, (tag, sha): (&str, &str)) -> Result<String> {
-        let notes = git_out(bare, &["tag", "-l", "--format=%(contents)", tag])
+        let notes = git_out(bare, &["tag", "-l", "--format=%(contents)", tag], self.timeout)
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("Release {tag}"));
         let mut args = strs(&["release", "create", tag]);
@@ -425,28 +535,41 @@ struct GhRelease {
     tag_name: String,
 }
 
-fn git_out(git_dir: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(args)
-        .output()
-        .ok()?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhReleaseView {
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+}
+
+fn git_out(git_dir: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let out = run_capture(Command::new("git").arg("--git-dir").arg(git_dir).args(args), timeout).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn is_ancestor(git_dir: &str, sha: &str, head: &str) -> bool {
-    Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(["merge-base", "--is-ancestor", sha, head])
-        .status()
-        .is_ok_and(|s| s.success())
+fn is_ancestor(git_dir: &str, sha: &str, head: &str, timeout: Duration) -> bool {
+    run_capture(
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(git_dir)
+            .args(["merge-base", "--is-ancestor", sha, head]),
+        timeout,
+    )
+    .is_ok_and(|o| o.status.success())
 }
 
-fn local_tags(git_dir: &str) -> Result<Vec<String>> {
+fn local_tags(git_dir: &str, timeout: Duration) -> Result<Vec<String>> {
     let raw = git_out(
         git_dir,
         &[
@@ -455,6 +578,7 @@ fn local_tags(git_dir: &str) -> Result<Vec<String>> {
             "--format=%(refname:short)",
             "refs/tags",
         ],
+        timeout,
     )
     .ok_or_else(|| anyhow!("listing tags in {git_dir}"))?;
     Ok(raw.lines().filter(|l| !l.is_empty()).map(String::from).collect())
@@ -478,7 +602,30 @@ fn release_assets(dir: Option<&Path>, tag: &str) -> Vec<String> {
     files.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
+/// Lock file that serialises watch passes across processes (daemon, CLI, HTTP and MCP), next to the state db.
+#[must_use]
+pub(crate) fn lock_path(cfg: &Config) -> PathBuf {
+    cfg.state_db.with_extension("mirror-watch.lock")
+}
+
+/// Block until no other watch pass holds `path`; the lock is released when the returned file is dropped.
+/// Held for the whole pass so a second pass reads the first one's state and never files the same bug twice.
+pub(crate) fn pass_lock(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let f = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    f.lock().with_context(|| format!("locking {}", path.display()))?;
+    Ok(f)
+}
+
 /// One watch pass over every GitHub mirror of one or all repos: CI watches, then release publishing.
+/// Callers outside tests hold [`pass_lock`] for the duration.
 pub fn watch_mirrors(
     svc: &DroverService,
     gh: &dyn GhRunner,
@@ -500,6 +647,7 @@ pub fn watch_mirrors(
             repo: &name,
             actor,
             events,
+            timeout: cfg_all.mirror_watch_timeout(),
             open_titles: None,
             reports: Vec::new(),
         };
@@ -507,6 +655,11 @@ pub fn watch_mirrors(
             let Some(slug) = github_slug(&m.remote_url) else {
                 continue;
             };
+            // Config edited in memory (not via `Config::load`) is checked here too.
+            if let Err(e) = m.validate(&name) {
+                pass.report(&slug, "config", "", "error", format!("{e:#}"));
+                continue;
+            }
             pass.watch_ci(rcfg, m, &slug);
             if m.publish_releases {
                 if let Err(e) = pass.publish_releases(rcfg, m, &slug) {
@@ -563,6 +716,18 @@ mod tests {
         assert_eq!(mirror(Some(&["nightly"])).active_watches(true), vec!["nightly"]);
         assert_eq!(mirror(Some(&[])).active_watches(false), Vec::<&str>::new());
         assert_eq!(mirror(None).nightly_workflow(), "nightly.yml");
+    }
+
+    #[test]
+    fn run_capture_kills_a_hung_command() {
+        // `tail -f` never exits on its own, so this returns only if the timeout kills it.
+        let res = run_capture(
+            Command::new("tail").args(["-f", "/dev/null"]),
+            Duration::from_millis(200),
+        );
+        assert!(res.is_err_and(|e| e.to_string().contains("timed out")));
+        let ok = run_capture(Command::new("git").arg("--version"), Duration::from_secs(30));
+        assert!(ok.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("git")));
     }
 
     #[test]
