@@ -119,13 +119,58 @@ impl Store {
         })
     }
 
+    pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
+        let day: i64 = 86_400;
+        let since_7d = now - 7 * day;
+        let since_1d = now - day;
+        let mut stmt = self.conn.prepare(
+            "SELECT ts, data FROM events WHERE kind = 'merged' AND ts >= ?1 ORDER BY ts ASC",
+        )?;
+        let rows = stmt.query_map(params![since_7d], |r| {
+            let ts: i64 = r.get(0)?;
+            let data: String = r.get(1)?;
+            Ok((ts, data))
+        })?;
+        let mut daily = vec![0usize; 7];
+        let mut total = 0usize;
+        let mut today = 0usize;
+        let mut rounds_sum = 0.0f64;
+        let mut rounds_n = 0usize;
+        for row in rows {
+            let (ts, data_raw) = row?;
+            total += 1;
+            if ts >= since_1d {
+                today += 1;
+            }
+            let age_days = ((now - ts).max(0) / day).min(6);
+            let idx = usize::try_from(6 - age_days).unwrap_or(6);
+            if let Some(slot) = daily.get_mut(idx) {
+                *slot += 1;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&data_raw) {
+                if let Some(r) = v.get("round").and_then(Value::as_u64) {
+                    if r > 0 {
+                        rounds_sum += r as f64;
+                        rounds_n += 1;
+                    }
+                }
+            }
+        }
+        let avg_rounds = if rounds_n > 0 {
+            ((rounds_sum / rounds_n as f64) * 10.0).round() / 10.0
+        } else {
+            1.0
+        };
+        Ok((total, daily, today, avg_rounds))
+    }
+
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
         let lim = i64::try_from(limit.min(500)).unwrap_or(100);
         let mut out = Vec::new();
         if let Some(r) = repo {
             let mut stmt = self.conn.prepare(
                 "SELECT seq, ts, repo, issue, kind, actor, data
-                 FROM events WHERE repo = ?1 ORDER BY seq DESC LIMIT ?2",
+                 FROM events WHERE repo = ?1 ORDER BY ts DESC, seq DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![r, lim], parse_event_row)?;
             for row in rows {
@@ -134,7 +179,7 @@ impl Store {
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT seq, ts, repo, issue, kind, actor, data
-                 FROM events ORDER BY seq DESC LIMIT ?1",
+                 FROM events ORDER BY ts DESC, seq DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![lim], parse_event_row)?;
             for row in rows {

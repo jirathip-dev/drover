@@ -188,3 +188,39 @@ pub struct StatusSnapshot {
     pub open_asks: Vec<AskRecord>,
     pub recent_events: Vec<EventRecord>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetIssue {
+    pub repo: String,
+    pub paused: bool,
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub labels: Vec<String>,
+    pub url: String,
+    pub queued: bool,
+    pub stage: Option<IssueStage>,
+    pub round: u32,
+    pub pr_number: Option<u64>,
+    pub lane: Option<String>,
+    pub blocked_by: Vec<u64>,
+    pub waiting: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardStats {
+    pub merged_7d: usize,
+    pub merged_daily: Vec<usize>,
+    pub done_today: usize,
+    pub busy: usize,
+    pub approval: usize,
+    pub owner: usize,
+    pub rate_limited: usize,
+    pub rounds_per_issue: f64,
+    pub in_flight: usize,
+    pub in_flight_cap: usize,
+    pub needs_you: usize,
+    pub in_progress: usize,
+    pub queued: usize,
+}

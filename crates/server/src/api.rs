@@ -50,6 +50,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/status", get(status))
+        .route("/api/v1/stats", get(stats))
+        .route("/api/v1/issues", get(all_issues_list))
         .route("/api/v1/queue", get(queue_list).post(queue_add))
         .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
         .route("/api/v1/queue/{repo}/reorder", post(queue_reorder))
@@ -72,6 +74,33 @@ pub fn router() -> Router<AppState> {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true }))
+}
+
+async fn stats(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let s = st.service.stats().map_err(ApiError::internal)?;
+    let v = serde_json::to_value(s).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct AllIssuesQuery {
+    repo: Option<String>,
+    open: Option<bool>,
+}
+
+async fn all_issues_list(
+    State(st): State<AppState>,
+    Query(q): Query<AllIssuesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let open = q.open.unwrap_or(true);
+    let repo = q.repo;
+    let issues = tokio::task::spawn_blocking(move || svc.list_all_issues(repo.as_deref(), open))
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::bad_request_from_err)?;
+    let v = serde_json::to_value(issues).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
 }
 
 async fn status(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -292,7 +321,7 @@ async fn events_list(
 ) -> Result<Json<Value>, ApiError> {
     let evs = st
         .service
-        .recent_events(q.repo.as_deref(), q.limit.unwrap_or(60).min(500))
+        .recent_events(q.repo.as_deref(), q.limit.unwrap_or(150).min(500))
         .map_err(ApiError::internal)?;
     let v = serde_json::to_value(evs).map_err(|e| ApiError::internal(e.into()))?;
     Ok(Json(v))

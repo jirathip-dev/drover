@@ -4,8 +4,8 @@ use crate::drive::{drive_repo, DriveReport, GitWorktreeManager, WorktreeManager}
 use crate::flow::effective_in_flight_cap;
 use crate::host::{build_host, RepoHost};
 use crate::model::{
-    AgentKeyInfo, AskRecord, EventRecord, HostIssue, HostPr, LaneInfo, QueueEntry, RepoStatus,
-    StatusSnapshot,
+    AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr,
+    IssueStage, LaneInfo, QueueEntry, RepoStatus, StatusSnapshot,
 };
 use crate::shed::{LaneRunner, ShedRunner};
 use crate::webhook;
@@ -205,6 +205,137 @@ impl DroverService {
 
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
         self.with_store(|s| s.recent_events(repo, limit))
+    }
+
+    pub fn list_all_issues(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<FleetIssue>> {
+        let targets: Vec<(String, bool)> = match repo {
+            Some(r) => {
+                let cfg = self.config.repo(r)?;
+                vec![(r.to_string(), cfg.paused)]
+            }
+            None => self
+                .config
+                .repo
+                .iter()
+                .map(|(k, v)| (k.clone(), v.paused))
+                .collect(),
+        };
+        let queue_entries = self.with_store(|s| s.queue_list(repo, false))?;
+        let mut qmap: std::collections::HashMap<(String, u64), QueueEntry> =
+            std::collections::HashMap::new();
+        for q in queue_entries {
+            qmap.insert((q.repo.clone(), q.issue), q);
+        }
+        let hosts: Vec<(String, bool, Arc<dyn RepoHost>)> = targets
+            .into_iter()
+            .filter_map(|(name, paused)| self.host(&name).ok().map(|h| (name, paused, h)))
+            .collect();
+
+        let results: Vec<(String, bool, Vec<HostIssue>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = hosts
+                .into_iter()
+                .map(|(name, paused, h)| {
+                    s.spawn(move || {
+                        let list = h.list_issues(open_only).unwrap_or_default();
+                        (name, paused, list)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+
+        let mut out = Vec::new();
+        for (name, paused, list) in results {
+            for hi in list {
+                let q = qmap.get(&(name.clone(), hi.number));
+                out.push(FleetIssue {
+                    repo: name.clone(),
+                    paused,
+                    number: hi.number,
+                    title: hi.title,
+                    body: hi.body,
+                    state: hi.state,
+                    labels: hi.labels,
+                    url: hi.url,
+                    queued: q.is_some(),
+                    stage: q.map(|x| x.stage),
+                    round: q.map_or(0, |x| x.round),
+                    pr_number: q.and_then(|x| x.pr_number),
+                    lane: q.and_then(|x| x.lane.clone()),
+                    blocked_by: q.map_or_else(Vec::new, |x| x.blocked_by.clone()),
+                    waiting: q.and_then(|x| x.waiting.clone()),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.queued
+                .cmp(&a.queued)
+                .then_with(|| a.paused.cmp(&b.paused))
+                .then_with(|| b.number.cmp(&a.number))
+                .then_with(|| a.repo.cmp(&b.repo))
+        });
+        Ok(out)
+    }
+
+    pub fn stats(&self) -> Result<DashboardStats> {
+        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let busy = active_lanes.iter().filter(|l| l.is_live()).count();
+        self.with_store(|store| {
+            let now = Store::now_ts();
+            let (merged_7d, merged_daily, done_today, avg_rounds_ev) = store.merged_stats(now)?;
+            let asks = store.list_asks(None, true)?;
+            let approval = asks.iter().filter(|a| a.kind == "approval").count();
+            let owner = asks.iter().filter(|a| a.kind == "owner" || a.kind == "synergy").count();
+            let entries = store.queue_list(None, false)?;
+            let rate_limited = entries
+                .iter()
+                .filter(|e| {
+                    e.waiting
+                        .as_deref()
+                        .is_some_and(|w| w.to_lowercase().contains("rate") || w.to_lowercase().contains("limit"))
+                })
+                .count();
+            let in_progress = entries.iter().filter(|e| e.stage.is_in_flight()).count();
+            let queued = entries.iter().filter(|e| e.stage == IssueStage::Queued).count();
+            let in_flight = entries
+                .iter()
+                .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
+                .count();
+            let in_flight_cap: usize = self.config.repo.values().map(|r| r.max_in_flight).sum();
+            let rounds_per_issue = if avg_rounds_ev > 1.0 {
+                avg_rounds_ev
+            } else {
+                let active_rounds: Vec<f64> = entries
+                    .iter()
+                    .filter(|e| e.round > 0)
+                    .map(|e| f64::from(e.round))
+                    .collect();
+                if active_rounds.is_empty() {
+                    avg_rounds_ev
+                } else {
+                    let sum: f64 = active_rounds.iter().sum();
+                    ((sum / active_rounds.len() as f64) * 10.0).round() / 10.0
+                }
+            };
+            Ok(DashboardStats {
+                merged_7d,
+                merged_daily,
+                done_today,
+                busy,
+                approval,
+                owner,
+                rate_limited,
+                rounds_per_issue,
+                in_flight,
+                in_flight_cap,
+                needs_you: asks.len(),
+                in_progress,
+                queued,
+            })
+        })
     }
 
     pub fn list_issues(&self, repo: &str, open_only: bool) -> Result<Vec<HostIssue>> {
