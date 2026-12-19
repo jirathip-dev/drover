@@ -275,11 +275,26 @@ pub struct RepoStatus {
     pub queued: usize,
     pub open_asks: usize,
     pub web_url: String,
+    /// Fix rounds before escalating to an owner ask (`round N/max_rounds`).
+    #[serde(default)]
+    pub max_rounds: u32,
+    /// The repo shares the fleet-wide heavy build slots.
+    #[serde(default)]
+    pub heavy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub now: i64,
+    /// Heavy build slots across every `heavy = true` repo: `{active, max, holders}`.
+    #[serde(default)]
+    pub heavy: crate::heavy::HeavySlots,
+    /// `heavy.active`, flat for simple clients.
+    #[serde(default)]
+    pub heavy_in_flight: usize,
+    /// `heavy.max`, flat for simple clients.
+    #[serde(default)]
+    pub heavy_cap: usize,
     pub repos: Vec<RepoStatus>,
     pub active_lanes: Vec<LaneInfo>,
     pub open_asks: Vec<AskRecord>,

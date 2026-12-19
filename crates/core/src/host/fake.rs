@@ -28,6 +28,8 @@ pub struct FakeState {
     pub fail_list_prs: bool,
     /// Issues whose `edit_issue_body` fails, as a host outage would.
     pub fail_edit_issue: BTreeSet<u64>,
+    /// When set, `merge_pr` fails with this error, as a merge conflict would.
+    pub fail_merge: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -222,6 +224,9 @@ impl RepoHost for FakeHost {
     }
 
     fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+        if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
+            return Err(anyhow!("{err}"));
+        }
         self.with_state(|s| {
             if let Some(pr) = s.prs.get_mut(&pr_number) {
                 pr.state = "merged".into();

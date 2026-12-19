@@ -3,6 +3,7 @@ use crate::config::{Config, RepoConfig};
 use crate::db::Store;
 use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
+use crate::heavy::HeavySlots;
 use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::model::{
@@ -250,11 +251,17 @@ impl DroverService {
                     queued: entries.len(),
                     open_asks,
                     web_url: rcfg.web_base(),
+                    max_rounds: rcfg.max_rounds,
+                    heavy: rcfg.heavy,
                 });
             }
+            let heavy = HeavySlots::from_lanes(&cfg_all, &active_lanes);
             let accounts = account_summaries(store, &cfg_all, listed_accounts)?;
             Ok(StatusSnapshot {
                 now: Store::now_ts(),
+                heavy_in_flight: heavy.active,
+                heavy_cap: heavy.max,
+                heavy,
                 repos,
                 active_lanes,
                 open_asks: all_asks,
@@ -688,14 +695,11 @@ impl DroverService {
             }
         }
         let live_lanes = listed_lanes.clone().unwrap_or_default();
-        let mut active_heavy: usize = 0;
+        let mut heavy_slots = HeavySlots::from_lanes(&cfg_all, &live_lanes);
         let mut held_serial: HashSet<String> = HashSet::new();
         for lane in live_lanes.iter().filter(|l| l.is_live()) {
             if let Some(rname) = lane.repo.as_deref() {
                 if let Some(rcfg) = cfg_all.repo.get(rname) {
-                    if rcfg.heavy {
-                        active_heavy += 1;
-                    }
                     for lk in &rcfg.serial {
                         held_serial.insert(lk.clone());
                     }
@@ -709,9 +713,8 @@ impl DroverService {
                 continue;
             }
             let mut effective_cfg = cfg.clone();
-            let heavy_full = effective_cfg.heavy && active_heavy >= cfg_all.max_heavy;
             let serial_busy = effective_cfg.serial.iter().any(|lk| held_serial.contains(lk));
-            if heavy_full || serial_busy {
+            if serial_busy {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
@@ -733,6 +736,7 @@ impl DroverService {
                         default: cfg_all.default_account.as_deref(),
                         rotation: &cfg_all.accounts,
                     },
+                    cfg.heavy.then_some(&mut heavy_slots),
                 );
                 let opened: Vec<AskRecord> = store
                     .list_asks(Some(&name), true)?
@@ -771,9 +775,6 @@ impl DroverService {
             }
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
             if spawned {
-                if cfg.heavy {
-                    active_heavy += 1;
-                }
                 for lk in &cfg.serial {
                     held_serial.insert(lk.clone());
                 }

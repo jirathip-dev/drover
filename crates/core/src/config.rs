@@ -163,8 +163,14 @@ pub struct Config {
     pub shed_socket: PathBuf,
     #[serde(default = "default_bind")]
     pub bind: String,
-    #[serde(default = "default_max_heavy")]
-    pub max_heavy: usize,
+    /// Heavy build slots shared by every `heavy = true` repo: building impl/fix lanes and check runs of heavy repos
+    /// past this many wait with `heavy build slot busy` (default: 2; `0` pauses heavy builds, as `max_heavy = 0`
+    /// always did). Read through [`Config::heavy_cap`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heavy_in_flight: Option<usize>,
+    /// Old name of `max_heavy_in_flight`, used only when that is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heavy: Option<usize>,
     #[serde(default = "default_mirror_push_secs")]
     pub mirror_push_secs: u64,
     /// Seconds between GitHub mirror watch passes (Actions runs + release publishing); `0` disables.
@@ -372,7 +378,7 @@ pub struct RepoConfig {
     /// Hold a PR's review while an earlier-queued open PR touches the same files (default: on).
     #[serde(default = "default_true")]
     pub serialize_overlaps: bool,
-    /// Mark repo builds as heavy (subject to global `max_heavy` cap).
+    /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.
     #[serde(default)]
     pub heavy: bool,
     /// Named serial locks (repos sharing a lock do not spawn conflicting lanes concurrently).
@@ -577,7 +583,8 @@ impl Default for Config {
             work_dir: default_work_dir(),
             shed_socket: default_shed_socket(),
             bind: default_bind(),
-            max_heavy: default_max_heavy(),
+            max_heavy_in_flight: None,
+            max_heavy: None,
             mirror_push_secs: default_mirror_push_secs(),
             mirror_watch_secs: default_mirror_watch_secs(),
             mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
@@ -680,6 +687,14 @@ impl Config {
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
+    }
+
+    /// Heavy build slots in force: `max_heavy_in_flight`, else the old `max_heavy`, else the default of 2.
+    #[must_use]
+    pub(crate) fn heavy_cap(&self) -> usize {
+        self.max_heavy_in_flight
+            .or(self.max_heavy)
+            .unwrap_or_else(default_max_heavy)
     }
 }
 

@@ -86,6 +86,19 @@ FOO = "bar"
 
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with `strictMcpConfig`.
 
+### Heavy build slots
+
+Repos with big builds (Rust, Xcode, Swift) can share a fleet-wide limit, so several of them never build at the same time and run the host out of memory:
+
+```toml
+max_heavy_in_flight = 1   # top level; default 2; 0 pauses heavy builds (old name `max_heavy` still works)
+
+[repo.my-app]
+heavy = true
+```
+
+Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. A heavy repo's local check run needs a free slot but does not keep it, and a repo with no check command never waits for one. When no slot is free, the issue waits with `heavy build slot busy`, even when a dependency override would let it pass its repo's `max_in_flight`. Review, verify, design and architect lanes never take a slot. `GET /api/v1/status` reports `heavy: {active, max, holders}` (plus flat `heavy_in_flight` / `heavy_cap`), and each repo's `heavy` and `max_rounds`.
+
 ### Stalled lanes and account rotation
 
 ```toml

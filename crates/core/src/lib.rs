@@ -5,6 +5,7 @@ pub mod db;
 pub mod doctor;
 pub mod drive;
 pub mod flow;
+pub mod heavy;
 pub mod host;
 pub mod lessons;
 pub mod liveness;
@@ -43,6 +44,7 @@ pub fn version_line() -> String {
 #[cfg(test)]
 mod tests {
     mod events_page;
+    mod heavy_slots;
     mod job_lanes;
     mod liveness;
     mod ops;

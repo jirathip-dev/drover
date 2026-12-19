@@ -4,6 +4,7 @@ use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction,
     IssueFacts, PreImplStage,
 };
+use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
@@ -702,6 +703,18 @@ fn run_update(
     Ok(())
 }
 
+/// Record that `lane` of `repo` now holds a heavy slot (a no-op outside heavy repos).
+fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str, issue: u64) {
+    if let Some(slots) = heavy {
+        slots.take(HeavyHolder {
+            repo: repo.to_string(),
+            issue: Some(issue),
+            lane: lane.to_string(),
+            role: role.to_string(),
+        });
+    }
+}
+
 pub fn drive_repo(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -722,6 +735,7 @@ pub fn drive_repo(
         &[],
         None,
         LaneAccounts::default(),
+        None,
     )
 }
 
@@ -740,6 +754,7 @@ pub fn drive_repo_with_context(
     host_tools: &[HostToolConfig],
     policy_file: Option<&Path>,
     accounts: LaneAccounts<'_>,
+    mut heavy: Option<&mut HeavySlots>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -993,7 +1008,12 @@ pub fn drive_repo_with_context(
             },
         };
 
-        let action = decide(&facts, can_start_new, &done_issues);
+        // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
+        let decided = decide(&facts, can_start_new, &done_issues);
+        let action = match heavy.as_deref() {
+            Some(slots) => slots.gate(decided),
+            None => decided,
+        };
         match action {
             FlowAction::Wait { reason } => {
                 if entry.waiting.as_deref() != Some(reason.as_str()) {
@@ -1105,6 +1125,7 @@ pub fn drive_repo_with_context(
                     entry.issue, cfg.integration
                 );
                 let lane_name = ctx.spawn(entry.issue, "impl", cwd, prompt, false)?;
+                hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
                 if !entry.stage.is_in_flight() {
                     in_flight += 1;
                 }
@@ -1143,6 +1164,15 @@ pub fn drive_repo_with_context(
                     ));
                     continue;
                 };
+                if heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                    // A check command will build: in a heavy repo it needs a free slot, which it does not keep.
+                    if entry.waiting.as_deref() != Some(HEAVY_WAIT) {
+                        entry.waiting = Some(HEAVY_WAIT.into());
+                        entry.updated_at = Store::now_ts();
+                        store.queue_upsert(entry)?;
+                    }
+                    continue;
+                }
                 let effective_cmd = if (base_check_cmd.starts_with("./.gatekeeper/run check")
                     || base_check_cmd.starts_with("gatekeeper check"))
                     && !base_check_cmd.contains("--pr-body")
@@ -1293,6 +1323,7 @@ pub fn drive_repo_with_context(
                     ctx.conventions("fix", &cwd),
                 );
                 let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
+                hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
                 record_failed_head(entry, &head_sha);
                 entry.stage = IssueStage::Fix;
                 entry.round = next_round;
@@ -1330,14 +1361,32 @@ pub fn drive_repo_with_context(
                 }
                 let sha_str = grant.head().to_string();
                 if let Err(err) = host.merge_pr(pr_number, &grant) {
+                    // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
+                    // logs nothing until the issue moves on.
+                    let already_waiting = entry.waiting.as_deref() == Some(HEAVY_WAIT);
                     let msg = format!("{err:#}");
-                    store.append_event(
-                        repo_name,
-                        Some(entry.issue),
-                        "merge-failed",
-                        actor,
-                        &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
-                    )?;
+                    if !already_waiting {
+                        store.append_event(
+                            repo_name,
+                            Some(entry.issue),
+                            "merge-failed",
+                            actor,
+                            &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
+                        )?;
+                    }
+                    if heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                        // The merge is retried next tick; the rebase lane waits for a slot like any fix lane.
+                        if !already_waiting {
+                            entry.waiting = Some(HEAVY_WAIT.into());
+                            entry.updated_at = Store::now_ts();
+                            store.queue_upsert(entry)?;
+                            report.actions.push(format!(
+                                "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits for a heavy build slot",
+                                entry.issue
+                            ));
+                        }
+                        continue;
+                    }
                     let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                     let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                     let prompt = format!(
@@ -1347,6 +1396,7 @@ pub fn drive_repo_with_context(
                         ctx.conventions("fix", &cwd),
                     );
                     let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
+                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
                     entry.stage = IssueStage::Fix;
                     entry.round += 1;
                     entry.lane = Some(lane_name.clone());
