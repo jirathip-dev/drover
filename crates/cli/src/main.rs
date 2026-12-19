@@ -5,7 +5,7 @@
 )]
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
 use drover_core::DroverService;
 use std::collections::BTreeMap;
@@ -149,17 +149,48 @@ enum Cmd {
         /// Background drive interval in seconds (0 disables automatic ticks)
         #[arg(long, default_value_t = 30)]
         drive_secs: u64,
-        /// Optional external UI dist directory (e.g. drover-ui/dist)
+        /// External UI dist directory (e.g. drover-ui/dist); default: `ui_dir` in the config
         #[arg(long)]
         ui_dir: Option<PathBuf>,
     },
     /// Run MCP JSON-RPC server over stdio
     Mcp,
+    /// Install the release build of the channel's head (and the UI's), swap it in, restart `dev.drover.serve`
+    SelfUpdate {
+        /// Say what would install; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Branch to follow instead of `[self_update] channel` (`main` or `staging`)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Binary to replace (default: this one)
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        /// Swap the binary but do not restart `dev.drover.serve`
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// Install or check drover's launchd/systemd jobs (`dev.drover.serve`, `dev.drover.backup`)
+    Timer {
+        #[command(subcommand)]
+        sub: TimerCmd,
+    },
     /// Manage revocable Bearer agent keys for Streamable HTTP /mcp
     Key {
         #[command(subcommand)]
         sub: KeyCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum TimerCmd {
+    /// Write and load each job; idempotent. A job file with other contents is kept unless `--force`
+    Install {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Each job's files against this build, and whether it is loaded (exit 1 when one is not current)
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -296,9 +327,68 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
     Ok(())
 }
 
+/// This binary, resolved through symlinks: what the jobs run and `self-update` replaces.
+fn this_exe() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.canonicalize()?)
+}
+
+fn print_timer(rows: &[drover_core::timer::JobRow], json: bool) -> Result<()> {
+    if json {
+        return print_json(&rows);
+    }
+    for r in rows {
+        let mark = if r.ok() { "✓" } else { "✗" };
+        let pid = r.pid.map_or_else(String::new, |p| format!(" pid={p}"));
+        let refused = r
+            .refused
+            .as_deref()
+            .map_or_else(String::new, |w| format!(" refused={w}"));
+        println!(
+            "{mark} {:<18} files={:<8} loaded={}{pid}{refused} {}",
+            r.label, r.files, r.loaded, r.note
+        );
+    }
+    Ok(())
+}
+
+fn timer(sub: &TimerCmd, cfg: &Config, cfg_path: &std::path::Path, json: bool) -> Result<()> {
+    let exe = this_exe()?;
+    let rows = match sub {
+        TimerCmd::Install { force } => drover_core::timer::install(cfg, cfg_path, &exe, *force)?,
+        TimerCmd::Status => drover_core::timer::status(cfg, cfg_path, &exe)?,
+    };
+    print_timer(&rows, json)?;
+    if !rows.iter().all(drover_core::timer::JobRow::ok) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn self_update(
+    cfg: &Config,
+    cfg_path: &std::path::Path,
+    opts: &drover_core::self_update::UpdateOpts,
+    json: bool,
+) -> Result<()> {
+    let rep = drover_core::self_update::run(cfg, cfg_path, opts);
+    if json {
+        print_json(&rep)?;
+    } else {
+        for l in &rep.lines {
+            println!("{l}");
+        }
+    }
+    if !rep.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    // `drover <version> (<sha>)`: `self-update` reads the commit back from a downloaded binary.
+    let version: &'static str = drover_core::version_line().leak();
+    let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches())?;
     let cfg_path = cli.config.unwrap_or_else(Config::default_path);
 
     match cli.cmd {
@@ -380,6 +470,30 @@ async fn main() -> Result<()> {
         Config::default()
     };
     let bind_default = cfg.bind.clone();
+    let ui_dir_default = cfg.ui_dir.clone();
+    // Neither opens the state DB: a self-update must not migrate it before the new build is checked.
+    match cli.cmd {
+        Cmd::SelfUpdate {
+            dry_run,
+            channel,
+            exe,
+            no_restart,
+        } => {
+            let exe = match exe {
+                Some(e) => e.canonicalize()?,
+                None => this_exe()?,
+            };
+            let opts = drover_core::self_update::UpdateOpts {
+                exe,
+                dry_run,
+                channel,
+                restart: !no_restart,
+            };
+            return self_update(&cfg, &cfg_path, &opts, cli.json);
+        }
+        Cmd::Timer { sub } => return timer(&sub, &cfg, &cfg_path, cli.json),
+        _ => {}
+    }
     let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
 
     match cli.cmd {
@@ -584,7 +698,7 @@ async fn main() -> Result<()> {
             ui_dir,
         } => {
             let addr = bind.unwrap_or(bind_default);
-            drover_server::serve(svc, &addr, drive_secs, ui_dir).await?;
+            drover_server::serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default)).await?;
         }
         Cmd::Mcp => {
             drover_server::mcp::serve_stdio(&svc)?;
@@ -609,7 +723,7 @@ async fn main() -> Result<()> {
                 println!("revoked={ok}");
             }
         },
-        Cmd::Init | Cmd::Attach { .. } => {}
+        Cmd::Init | Cmd::Attach { .. } | Cmd::SelfUpdate { .. } | Cmd::Timer { .. } => {}
     }
 
     Ok(())

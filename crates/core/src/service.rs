@@ -486,7 +486,7 @@ impl DroverService {
                 }
                 rep
             });
-            let rep = match rep {
+            let mut rep = match rep {
                 Ok(rep) => rep,
                 Err(err) => {
                     drop(self.append_event(
@@ -499,6 +499,13 @@ impl DroverService {
                     continue;
                 }
             };
+            // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
+            if let Some((dir, synced)) = crate::ui_sync::check(&cfg_all, &name) {
+                match self.with_store(|s| crate::ui_sync::record(s, &name, actor, &dir, &synced)) {
+                    Ok(line) => rep.actions.extend(line),
+                    Err(e) => rep.actions.push(format!("{name}: ui_dir sync not logged: {e:#}")),
+                }
+            }
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
             if spawned {
                 if cfg.heavy {

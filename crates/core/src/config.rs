@@ -191,8 +191,99 @@ pub struct Config {
     /// Web Push (VAPID) alerts to subscribed browsers/PWAs.
     #[serde(default, skip_serializing_if = "PushConfig::is_unset")]
     pub push: PushConfig,
+    /// The `drover-ui` dist directory `drover serve` serves when `--ui-dir` is not given; `drover self-update`
+    /// installs a UI release here and `ui_sync_repo` pulls the git checkout that holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_dir: Option<PathBuf>,
+    /// The attached repo (e.g. `drover-ui`) whose integration-branch merges are pulled into `ui_dir`'s checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_sync_repo: Option<String>,
+    /// `drover self-update`: where drover's (and optionally the UI's) release builds come from.
+    #[serde(default, skip_serializing_if = "SelfUpdateConfig::is_default")]
+    pub self_update: SelfUpdateConfig,
+    /// `drover timer install`: the launchd/systemd jobs' settings.
+    #[serde(default, skip_serializing_if = "ServiceConfig::is_default")]
+    pub service: ServiceConfig,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
+}
+
+/// `[self_update]`: which branch's release builds install, and from where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfUpdateConfig {
+    /// Branch whose head build installs: `main` reads `build-<sha7>`, another `build-<branch>-<sha7>`.
+    #[serde(default = "default_main")]
+    pub channel: String,
+    /// drover's own builds.
+    #[serde(default = "ReleaseSource::drover")]
+    pub drover: ReleaseSource,
+    /// The UI's builds (`drover-ui-dist.tar.gz`), installed into `ui_dir`; unset leaves the UI alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<ReleaseSource>,
+    /// Seconds the restarted serve has to answer `/api/v1/health` with the new build before it is rolled back.
+    #[serde(default = "default_health_timeout_secs")]
+    pub health_timeout_secs: u64,
+    /// Seconds each `git`, `gh` or `tar` call may run before it is killed.
+    #[serde(default = "default_mirror_upload_timeout_secs")]
+    pub fetch_timeout_secs: u64,
+}
+
+impl Default for SelfUpdateConfig {
+    fn default() -> Self {
+        Self {
+            channel: default_main(),
+            drover: ReleaseSource::drover(),
+            ui: None,
+            health_timeout_secs: default_health_timeout_secs(),
+            fetch_timeout_secs: default_mirror_upload_timeout_secs(),
+        }
+    }
+}
+
+impl SelfUpdateConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One attached repo's release builds: a local `<releases_dir>/<tag>/` is read first, then its GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSource {
+    /// The attached repo whose branch head names the build.
+    pub repo: String,
+    /// GitHub `owner/repo` holding the releases; unset uses the repo's first GitHub mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// A local directory of `<tag>/<asset>` and `<tag>/SHA256SUMS`, read before GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_dir: Option<PathBuf>,
+}
+
+impl ReleaseSource {
+    fn drover() -> Self {
+        Self {
+            repo: "drover".into(),
+            github: None,
+            releases_dir: None,
+        }
+    }
+}
+
+/// `[service]`: the per-user jobs `drover timer install` writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// The jobs' `PATH`; unset uses the binary's folder, `~/.cargo/bin`, Homebrew and the system folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `drover serve --drive-secs` in the serve job; unset keeps serve's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_secs: Option<u64>,
+}
+
+impl ServiceConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// `[push]`: without a `subject`, subscriptions are kept but nothing is sent.
@@ -429,6 +520,10 @@ impl Default for Config {
             host_tools: Vec::new(),
             webhook: Vec::new(),
             push: PushConfig::default(),
+            ui_dir: None,
+            ui_sync_repo: None,
+            self_update: SelfUpdateConfig::default(),
+            service: ServiceConfig::default(),
             repo: BTreeMap::new(),
         }
     }
@@ -446,6 +541,10 @@ impl Config {
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
+        cfg.ui_dir = cfg.ui_dir.as_deref().map(expand_tilde);
+        for src in std::iter::once(&mut cfg.self_update.drover).chain(cfg.self_update.ui.as_mut()) {
+            src.releases_dir = src.releases_dir.as_deref().map(expand_tilde);
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -462,6 +561,18 @@ impl Config {
             for m in &r.mirror {
                 m.validate(name)?;
             }
+        }
+        if let Some(r) = &self.ui_sync_repo {
+            self.repo(r).with_context(|| "ui_sync_repo")?;
+            if self.ui_dir.is_none() {
+                return Err(anyhow!("ui_sync_repo `{r}` needs ui_dir"));
+            }
+        }
+        if self.self_update.channel.trim().is_empty() {
+            return Err(anyhow!("self_update.channel is empty"));
+        }
+        if self.self_update.fetch_timeout_secs == 0 || self.self_update.health_timeout_secs == 0 {
+            return Err(anyhow!("self_update timeouts must be greater than 0"));
         }
         Ok(())
     }
@@ -582,6 +693,10 @@ fn default_mirror_watch_timeout_secs() -> u64 {
 
 fn default_mirror_upload_timeout_secs() -> u64 {
     1800
+}
+
+fn default_health_timeout_secs() -> u64 {
+    30
 }
 
 fn default_worktree_budget_gb() -> u64 {

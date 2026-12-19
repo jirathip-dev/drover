@@ -5,7 +5,7 @@ Lean workflow-lane orchestrator:
 - **`crates/laws`** — `no_std`, Kani-verified merge & issue invariants (`MayMerge` proof token, `staging`-only merge gate).
 - **`crates/core`** — Flow engine (`#3392` opt-in recovery cap + dependency deadlock escape), `RepoHost` adapters for **Anvil**, **GitHub**, and **Forgejo**, `shed-client` lane runner, `.drover/` & `.gatekeeper/` repo context, HMAC-SHA256 webhooks, git bare/worktree manager, SQLite WAL state store with fleet-wide asks (`#3406`) and SHA-256 revocable agent keys.
 - **`crates/server`** — Typed `/api/v1` + SSE `/api/v1/stream`, JSON-RPC 2.0 MCP server (stdio + Bearer-authenticated Streamable HTTP `POST /mcp`), and static UI serving (`--ui-dir`, e.g. `drover-ui/dist`) with embedded fallback.
-- **`crates/cli`** — Single `drover` binary (`init`, `attach`, `status`, `queue`, `issues`, `prs`, `lanes`, `asks`, `events`, `drive`, `serve`, `mcp`, `key`).
+- **`crates/cli`** — Single `drover` binary (`init`, `attach`, `status`, `queue`, `issues`, `prs`, `lanes`, `asks`, `events`, `drive`, `serve`, `mcp`, `key`, `self-update`, `timer`).
 
 No embedded git forge (hosted separately by `anvil`), no `agent-threads`, no Blocks SDUI. Point it at any Anvil, GitHub, or Forgejo repository and connect any MCP-capable agent (T3 Code, Cooee, Claude Code, Codex).
 
@@ -25,7 +25,41 @@ drover key create t3-code
 drover serve --bind 127.0.0.1:7780 --drive-secs 30 --ui-dir ~/Projects/drover-ui/dist
 ```
 
-Managed on macOS via LaunchAgent `dev.drover.serve` (`~/Library/LaunchAgents/dev.drover.serve.plist`), storing config in `~/.config/drover/drover.toml` and state in `~/.local/state/drover/drover.db`.
+Config lives in `~/.config/drover/drover.toml`, state in `~/.local/state/drover/drover.db`.
+
+## Services, releases and self-update
+
+`drover timer install [--force]` writes and loads drover's per-user jobs. On macOS they are LaunchAgent plists, on Linux `systemctl --user` units. `dev.drover.serve` runs `drover serve`, kept alive and logging to `serve.log` beside the state DB. `dev.drover.backup` runs `drover backup stream` when `[backup]` is set. Installing again changes nothing. A job file with other contents is kept unless you pass `--force`. `drover timer status` shows each job's files (`same`, `differs`, `missing`) and whether it is loaded. It exits 1 when a job is not current.
+
+After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`, `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`. A push to `staging` publishes the prerelease `build-staging-<sha7>`. `drover --version` names the build's commit.
+
+`drover self-update [--dry-run] [--channel staging] [--no-restart]` installs the build of the channel's head:
+
+1. It downloads the build to `drover.new`.
+2. It checks the file against `SHA256SUMS` and checks that `--version` names the expected commit.
+3. It keeps the old binary as `drover.old` and swaps the new one in with one rename.
+4. It restarts `dev.drover.serve`. If the serve does not answer `/api/v1/health` with the new commit in time, the old binary is put back.
+
+A build that is not published yet is reported as waiting, not as an error.
+
+```toml
+ui_dir = "~/Projects/drover-ui/dist"   # what `drover serve` serves when --ui-dir is not given
+ui_sync_repo = "drover-ui"             # after each drive, fast-forward ui_dir's git checkout to the repo's integration branch
+
+[self_update]
+channel = "main"                       # or "staging"
+# health_timeout_secs = 30
+
+[self_update.drover]
+repo = "drover"                        # its head on `channel` names the build
+# github = "owner/drover"              # default: the repo's first GitHub mirror (read with `gh release download`)
+# releases_dir = "~/forge/releases/drover"   # <tag>/<asset> read before GitHub
+
+[self_update.ui]                       # optional: install drover-ui-dist.tar.gz into ui_dir
+repo = "drover-ui"
+```
+
+`ui_sync_repo` and `[self_update.ui]` are two ways to keep the UI current. Use one: `self-update` leaves a `ui_dir` that is inside a git checkout to `ui_sync_repo`.
 
 ## Jobs
 

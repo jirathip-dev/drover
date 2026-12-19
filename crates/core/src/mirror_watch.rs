@@ -47,7 +47,7 @@ pub trait GhRunner: Send + Sync {
 const POLL: Duration = Duration::from_millis(50);
 
 /// Run `cmd` with captured output, killing it if it hasn't finished within `timeout`.
-fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+pub(crate) fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
