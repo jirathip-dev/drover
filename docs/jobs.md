@@ -5,6 +5,28 @@ its last completed run (its last `job-<name>` event that is not an error). A run
 next tick. `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
 `drover serve` does so on its own. Paused repos skip jobs unless `--force` is given.
 
+## Where jobs run
+
+Each job runs in its own worktree, `<work_dir>/<repo>/job-<name>`, detached at `origin/<integration>`. A clean
+job worktree moves to the latest integration head on each run, and jobs never share a checkout. `drover
+housekeep` keeps job worktrees between runs and removes them only to stay under `worktree_budget_gb`. It never
+removes a worktree that a live lane is using.
+
+## Agent job lanes
+
+A job with a `prompt` and no `cmd` spawns an agent lane (`drv-<repo>-job-<name>`). At most `max_job_lanes` of them
+run at once per repo (default 1). A due job past the cap reports `deferred` and stays due, so a later tick starts
+it once a lane ends. A job whose previous lane is still running is never spawned again over it. If shed can't
+list lanes, no job lane spawns that tick.
+
+```toml
+[repo.drover]
+max_job_lanes = 2
+```
+
+Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes. Each closed lane logs a
+`lane-ended` event with its `job` name and the end of its output (`tail`).
+
 ## Built-in jobs
 
 | Job | Default | What it does |

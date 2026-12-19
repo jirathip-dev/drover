@@ -360,6 +360,7 @@ async fn main() -> Result<()> {
                     nightly_cmd: None,
                     ci_flaky_retries: 1,
                     job: BTreeMap::new(),
+                    max_job_lanes: 1,
                     agent,
                     model,
                     review_agent: None,

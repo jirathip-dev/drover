@@ -301,6 +301,10 @@ impl WorktreeManager for ScriptedWorktree {
         Ok((true, "ok".into()))
     }
 
+    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(format!("/tmp/drv-update-test-job-{job}")))
+    }
+
     fn branch_facts(
         &self,
         _repo_name: &str,

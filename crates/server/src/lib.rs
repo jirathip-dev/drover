@@ -190,6 +190,9 @@ mod tests {
         ) -> Result<(bool, String)> {
             Ok((true, "ok".into()))
         }
+        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
+            Ok(PathBuf::from("/tmp/noop"))
+        }
     }
 
     fn test_service() -> Result<Arc<DroverService>> {

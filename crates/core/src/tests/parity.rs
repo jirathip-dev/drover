@@ -50,6 +50,10 @@ impl WorktreeManager for RecordingWorktree {
             "error: test acme_corp_fixture leaked Acme Corp into the log".into(),
         ))
     }
+
+    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
+        Ok(self.dir.clone())
+    }
 }
 
 fn private_repo() -> RepoConfig {

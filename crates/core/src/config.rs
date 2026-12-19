@@ -295,6 +295,9 @@ pub struct RepoConfig {
     pub ci_flaky_retries: u32,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
+    /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
+    #[serde(default = "default_max_job_lanes")]
+    pub max_job_lanes: usize,
     /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -352,6 +355,7 @@ impl Default for RepoConfig {
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
             job: BTreeMap::new(),
+            max_job_lanes: default_max_job_lanes(),
             agent: default_agent(),
             model: None,
             account: None,
@@ -631,6 +635,10 @@ fn default_main() -> String {
 
 fn default_cap() -> usize {
     4
+}
+
+fn default_max_job_lanes() -> usize {
+    1
 }
 
 fn default_max_heavy() -> usize {
