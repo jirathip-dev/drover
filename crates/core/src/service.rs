@@ -288,6 +288,17 @@ impl DroverService {
         self.with_store(|s| s.recent_events(repo, limit))
     }
 
+    /// See [`Store::list_events`].
+    pub fn list_events(
+        &self,
+        repo: Option<&str>,
+        before_seq: Option<i64>,
+        kinds: &[String],
+        limit: usize,
+    ) -> Result<Vec<EventRecord>> {
+        self.with_store(|s| s.list_events(repo, before_seq, kinds, limit))
+    }
+
     pub fn list_all_issues(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<FleetIssue>> {
         let cfg_all = self.read_cfg()?;
         let targets: Vec<(String, bool)> = match repo {

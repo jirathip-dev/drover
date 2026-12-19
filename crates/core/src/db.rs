@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Most events one [`Store::list_events`] call returns.
+pub const MAX_EVENTS_PAGE: usize = 500;
+
 /// Every table and index of the state store (idempotent).
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -270,27 +273,52 @@ impl Store {
         Ok((total, daily, today, avg_rounds))
     }
 
+    /// The latest `limit` events (at most 500), newest first. Shorthand for [`Self::list_events`] with no cursor or
+    /// kind filter.
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
-        let lim = i64::try_from(limit.min(500)).unwrap_or(100);
-        let mut out = Vec::new();
+        self.list_events(repo, None, &[], limit)
+    }
+
+    /// Up to `limit` events (at most 500), newest `seq` first. Ordering is by `seq` alone (it used to be `ts`, then
+    /// `seq`); `seq` is assigned on insert, so this is append order even if a clock steps back. `before_seq` pages back: only events with a `seq`
+    /// strictly below it are returned, so passing the last `seq` of one page fetches the next. A non-empty `kinds`
+    /// keeps only events of those kinds.
+    pub fn list_events(
+        &self,
+        repo: Option<&str>,
+        before_seq: Option<i64>,
+        kinds: &[String],
+        limit: usize,
+    ) -> Result<Vec<EventRecord>> {
+        let lim = i64::try_from(limit.min(MAX_EVENTS_PAGE)).unwrap_or(100);
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        // Clauses are added only when set so SQLite can use the (repo, seq) index.
         if let Some(r) = repo {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, issue, kind, actor, data
-                 FROM events WHERE repo = ?1 ORDER BY ts DESC, seq DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![r, lim], parse_event_row)?;
-            for row in rows {
-                out.push(row?);
-            }
+            clauses.push("repo = ?");
+            args.push(r.to_string().into());
+        }
+        if let Some(seq) = before_seq {
+            clauses.push("seq < ?");
+            args.push(seq.into());
+        }
+        if !kinds.is_empty() {
+            clauses.push("kind IN (SELECT value FROM json_each(?))");
+            args.push(serde_json::to_string(kinds)?.into());
+        }
+        args.push(lim.into());
+        let filter = if clauses.is_empty() {
+            String::new()
         } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, issue, kind, actor, data
-                 FROM events ORDER BY ts DESC, seq DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![lim], parse_event_row)?;
-            for row in rows {
-                out.push(row?);
-            }
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql =
+            format!("SELECT seq, ts, repo, issue, kind, actor, data FROM events {filter} ORDER BY seq DESC LIMIT ?");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }

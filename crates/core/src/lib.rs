@@ -34,6 +34,7 @@ pub fn version_line() -> String {
 
 #[cfg(test)]
 mod tests {
+    mod events_page;
     mod job_lanes;
     mod parity;
     mod review_findings;
