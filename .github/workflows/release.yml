@@ -1,0 +1,105 @@
+name: release
+# #17 (ported from v1): after ci ends green on a push to main or staging, build drover for macOS (aarch64) and Linux
+# (x86_64) and publish a GitHub release with both binaries and SHA256SUMS: build-<sha7> on main (kept),
+# build-staging-<sha7> on staging (a prerelease, pruned after 14 days). Each binary is built with DROVER_BUILD_SHA, so
+# `drover --version` names its commit; `drover self-update` checks that and SHA256SUMS before it swaps a binary in.
+# A failed build publishes nothing: self-update keeps waiting for the tag rather than finding a partial release.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main, staging]
+
+permissions:
+  contents: read
+
+# One publish per commit at a time; a re-run waits for the first instead of racing it to the same tag.
+concurrency:
+  group: release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+env:
+  SHA: ${{ github.event.workflow_run.head_sha }}
+  BRANCH: ${{ github.event.workflow_run.head_branch }}
+
+jobs:
+  build:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DROVER_BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+      - name: build
+        run: |
+          cargo build --release --locked -p drover --target "$TARGET"
+          mkdir -p dist
+          cp "target/$TARGET/release/drover" "dist/drover-$TARGET"
+      - name: version names the commit
+        run: |
+          said=$("dist/drover-$TARGET" --version)
+          echo "$said"
+          [ "$said" = "drover $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1) ($SHA)" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: drover-${{ matrix.target }}
+          path: dist/drover-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum drover-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: publish
+        working-directory: dist
+        run: |
+          s=$(printf %.7s "$SHA")
+          if [ "$BRANCH" = main ]; then tag="build-$s" kind=--latest; else tag="build-$BRANCH-$s" kind=--prerelease; fi
+          # A new release stays a draft until every asset is up; a re-run on the same sha replaces its assets.
+          set -- drover-* SHA256SUMS
+          if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" -R "$REPO" --clobber "$@"
+          else
+            gh release create "$tag" -R "$REPO" --draft --target "$SHA" --title "$tag" --notes "drover $BRANCH @ $SHA"
+            gh release upload "$tag" -R "$REPO" --clobber "$@"
+          fi
+          gh release edit "$tag" -R "$REPO" --draft=false "$kind"
+      - name: prune staging prereleases over 14 days old
+        if: env.BRANCH == 'staging'
+        run: |
+          cut=$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh release list -R "$REPO" --limit 1000 --json tagName,isPrerelease,createdAt \
+            --jq ".[] | select(.isPrerelease and (.tagName | startswith(\"build-staging-\")) and .createdAt < \"$cut\") | .tagName" |
+            while read -r t; do
+              gh release delete "$t" -R "$REPO" --cleanup-tag -y || echo "::error::could not delete $t"
+            done || echo "::error::pruning failed"
