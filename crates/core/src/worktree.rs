@@ -122,3 +122,118 @@ pub fn run_check_command(cwd: &Path, check_cmd: &str) -> Result<(bool, String)> 
         .join("\n");
     Ok((out.status.success(), tail))
 }
+
+/// What git knows about one PR head relative to `origin/<integration>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchFacts {
+    /// `origin/<integration>` has commits the head lacks.
+    pub behind: bool,
+    /// Files the PR changes since its merge base with `origin/<integration>`.
+    pub files: Vec<String>,
+}
+
+/// Result of merging `origin/<integration>` into a PR branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// A merge commit was pushed; the PR's new head.
+    Updated { head: String },
+    /// The branch already contains `origin/<integration>`.
+    UpToDate,
+    /// The merge conflicted in these files and was aborted.
+    Conflict { files: Vec<String> },
+}
+
+/// Refresh `origin/*` once, then read [`BranchFacts`] for each head SHA. Heads git cannot resolve are left out.
+pub(crate) fn branch_facts(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    heads: &[String],
+) -> Result<std::collections::HashMap<String, BranchFacts>> {
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let integration = format!("origin/{}", cfg.integration);
+    let mut out = std::collections::HashMap::new();
+    for head in heads {
+        let Ok(count) = git_with_auth(
+            cfg,
+            &["rev-list", "--count", &format!("{head}..{integration}")],
+            Some(&bare),
+        ) else {
+            continue;
+        };
+        let Ok(files) = git_with_auth(
+            cfg,
+            &["diff", "--name-only", &format!("{integration}...{head}")],
+            Some(&bare),
+        ) else {
+            continue;
+        };
+        out.insert(
+            head.clone(),
+            BranchFacts {
+                behind: count.trim().parse::<u64>().is_ok_and(|n| n > 0),
+                files: non_empty_lines(&files),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn non_empty_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Merge `origin/<integration>` into `branch` at `head` in the clean worktree `cwd` and push it.
+/// `cwd` must come from [`ensure_issue_worktree`], which has just refreshed `origin/*`.
+///
+/// A merge (not a rebase) never rewrites pushed history, so no force-push is needed.
+pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
+    let dirty = git_with_auth(cfg, &["status", "--porcelain"], Some(cwd))?;
+    if !dirty.trim().is_empty() {
+        return Err(anyhow!("worktree {} has uncommitted changes", cwd.display()));
+    }
+    git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
+    let base = format!("origin/{}", cfg.integration);
+    let msg = format!("Merge {base} into {branch}");
+    let merged = git_with_auth(
+        cfg,
+        &[
+            "-c",
+            "user.name=drover",
+            "-c",
+            "user.email=drover@localhost",
+            "merge",
+            "--no-edit",
+            "-m",
+            &msg,
+            &base,
+        ],
+        Some(cwd),
+    );
+    if let Err(err) = merged {
+        let files = git_with_auth(cfg, &["diff", "--name-only", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
+        drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
+        let files = non_empty_lines(&files);
+        return if files.is_empty() {
+            Err(err)
+        } else {
+            Ok(UpdateOutcome::Conflict { files })
+        };
+    }
+    let new_head = git_with_auth(cfg, &["rev-parse", "HEAD"], Some(cwd))?
+        .trim()
+        .to_string();
+    if new_head.eq_ignore_ascii_case(head) {
+        return Ok(UpdateOutcome::UpToDate);
+    }
+    git_with_auth(
+        cfg,
+        &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+        Some(cwd),
+    )?;
+    Ok(UpdateOutcome::Updated { head: new_head })
+}

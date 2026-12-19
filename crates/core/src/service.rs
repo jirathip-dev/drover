@@ -329,7 +329,7 @@ impl DroverService {
                 .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
                 .count();
             let cfg_all = self.read_cfg()?;
-            let in_flight_cap: usize = cfg_all.repo.values().map(|r| r.max_in_flight).sum();
+            let in_flight_cap = active_in_flight_cap(&cfg_all);
             let rounds_per_issue = if avg_rounds_ev > 1.0 {
                 avg_rounds_ev
             } else {
@@ -429,7 +429,7 @@ impl DroverService {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
-            let rep = self.with_store(|store| {
+            let rep = match self.with_store(|store| {
                 drive_repo_with_context(
                     &name,
                     &effective_cfg,
@@ -442,7 +442,19 @@ impl DroverService {
                     cfg_all.policy_file.as_deref(),
                     cfg_all.default_account.as_deref(),
                 )
-            })?;
+            }) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    drop(self.append_event(
+                        &name,
+                        None,
+                        "drive-error",
+                        actor,
+                        &serde_json::json!({ "error": format!("{err:#}") }),
+                    ));
+                    continue;
+                }
+            };
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
             if spawned {
                 if cfg.heavy {
@@ -543,4 +555,8 @@ impl DroverService {
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
         crate::ops::run_due_jobs(self, force, repo, actor)
     }
+}
+
+fn active_in_flight_cap(cfg: &Config) -> usize {
+    cfg.repo.values().filter(|r| !r.paused).map(|r| r.max_in_flight).sum()
 }
