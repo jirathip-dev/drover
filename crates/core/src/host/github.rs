@@ -6,6 +6,18 @@ use drover_laws::merge::MayMerge;
 use serde::Deserialize;
 use std::process::Command;
 
+/// A failed `gh` run: the full error, and its stderr alone.
+struct GhFailure {
+    error: anyhow::Error,
+    stderr: String,
+}
+
+/// Whether `gh issue create` failed because a `--label` doesn't exist (`could not add label: 'x' not found`).
+fn is_missing_label(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("label") && s.contains("not found")
+}
+
 pub struct GithubHost {
     slug: String,
     web_base: String,
@@ -20,16 +32,20 @@ impl GithubHost {
     }
 
     fn gh(args: &[&str]) -> Result<String> {
+        Self::gh_output(args)?.map_err(|e| e.error)
+    }
+
+    /// Run `gh`: `Ok(stdout)`, or the failure with its bare stderr (kept apart from the args, which may echo it).
+    fn gh_output(args: &[&str]) -> Result<std::result::Result<String, GhFailure>> {
         let out = Command::new("gh").args(args).output().context("running gh CLI")?;
         if !out.status.success() {
-            return Err(anyhow!(
-                "gh {} failed ({}): {}",
-                args.join(" "),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Ok(Err(GhFailure {
+                error: anyhow!("gh {} failed ({}): {stderr}", args.join(" "), out.status),
+                stderr,
+            }));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Ok(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
     fn map_issue(&self, i: GhIssue) -> HostIssue {
@@ -141,7 +157,19 @@ impl RepoHost for GithubHost {
             args.push(l.clone());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let url = Self::gh(&arg_refs)?.trim().to_string();
+        let url = match Self::gh_output(&arg_refs)? {
+            Ok(url) => url,
+            // `gh issue create --label` refuses a label the repo lacks: create the missing ones once, then retry.
+            Err(f) if !labels.is_empty() && is_missing_label(&f.stderr) => {
+                for l in labels {
+                    // An existing label fails here harmlessly; any real fault resurfaces on the retry.
+                    drop(Self::gh(&["label", "create", l, "-R", &self.slug]));
+                }
+                Self::gh(&arg_refs)?
+            }
+            Err(f) => return Err(f.error),
+        };
+        let url = url.trim().to_string();
         let number = url
             .rsplit('/')
             .next()
@@ -339,8 +367,17 @@ struct GhCheck {
 
 #[cfg(test)]
 mod tests {
-    use super::{GhIssue, GithubHost};
+    use super::{is_missing_label, GhIssue, GithubHost};
     use anyhow::Result;
+
+    #[test]
+    fn a_missing_label_is_told_apart_from_other_create_failures() {
+        assert!(is_missing_label("could not add label: 'architect' not found"));
+        assert!(!is_missing_label("HTTP 401: Bad credentials"));
+        assert!(!is_missing_label(
+            "GraphQL: Could not resolve to a Repository (repository)"
+        ));
+    }
 
     #[test]
     fn gh_issue_json_keeps_created_at() -> Result<()> {

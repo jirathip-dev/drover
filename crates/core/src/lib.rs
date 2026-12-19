@@ -966,6 +966,125 @@ mod tests {
         Ok(())
     }
 
+    fn design_repo() -> RepoConfig {
+        RepoConfig {
+            roles: strings(&["impl", "rev", "design"]),
+            ..RepoConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_design_lane_with_unreadable_or_empty_output_is_respawned_not_marked_done() -> Result<()> {
+        let (svc, host, lanes) = demo_service(design_repo())?;
+        let issue = host.create_issue("Add gadget", "AC: gadget works", &strings(&["design"]))?;
+        svc.queue_add("demo", issue.number, "test")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
+
+        // The lane ended but shed can't read its output.
+        lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
+        lanes.with_state(|s| s.fail_read = true)?;
+        // The same tick respawns the stage instead of starting impl without its notes.
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "design stage left undone (lane output unreadable"));
+        assert!(acted(&reports, "spawned design lane"), "{reports:?}");
+        assert!(!acted(&reports, "spawned impl lane"));
+        let entry = |n: u64| -> Result<Option<crate::model::QueueEntry>> {
+            Ok(svc.queue_list(Some("demo"), true)?.into_iter().find(|e| e.issue == n))
+        };
+        let e = entry(1)?.ok_or_else(|| anyhow::anyhow!("#1 not queued"))?;
+        assert!(e.workflow.done.is_empty(), "{:?}", e.workflow.done);
+        lanes.with_state(|s| s.fail_read = false)?;
+
+        // This time the lane ends with no output at all.
+        lanes.finish_lane("drv-demo-1-design", 0, "  \n")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "design stage left undone (no notes emitted)"));
+        assert!(acted(&reports, "spawned design lane"), "{reports:?}");
+        assert!(!acted(&reports, "spawned impl lane"));
+        assert!(entry(1)?.is_some_and(|e| e.workflow.done.is_empty()));
+
+        // A lane with notes finally completes the stage and hands them to impl.
+        lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "harvested design stage"));
+        assert!(acted(&reports, "spawned impl lane"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_issue_lookup_waits_instead_of_skipping_the_design_stage() -> Result<()> {
+        let (svc, host, lanes) = demo_service(design_repo())?;
+        let issue = host.create_issue("Add gadget", "AC: gadget works", &strings(&["design"]))?;
+        svc.queue_add("demo", issue.number, "test")?;
+        host.with_state(|s| s.fail_get_issue.insert(issue.number))?;
+        for _ in 0..2 {
+            let reports = svc.drive_now(Some("demo"), "test")?;
+            assert!(acted(&reports, "issue lookup failed, waiting for the next tick"));
+            assert!(!acted(&reports, "spawned"), "{reports:?}");
+        }
+        assert!(lanes.with_state(|s| s.spawned.is_empty())?);
+
+        host.with_state(|s| s.fail_get_issue.clear())?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_files_nothing_without_the_architect_role() -> Result<()> {
+        // Default roles (`impl`, `rev`): the architect stage never runs, so a rethink issue would close its
+        // children on a design nobody wrote.
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        let report = svc.run_rethink("demo", "test")?;
+        assert!(report.filed.is_empty() && report.blocked.is_empty(), "{report:?}");
+        assert!(report.skipped.is_some());
+        let job = svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .into_iter()
+            .find(|r| r.job == "rethink")
+            .ok_or_else(|| anyhow::anyhow!("no rethink run"))?;
+        assert_eq!(job.status, "pass", "a skip is not an error to retry: {}", job.detail);
+        assert!(job.detail.contains("architect"), "{}", job.detail);
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 0);
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.blocked_by.is_empty()), "no child is blocked");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_keeps_children_a_long_architect_note_lists_as_not_fixed_near_its_top() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let r = svc
+            .run_rethink("demo", "test")?
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+        // The section sits far above the last 12,000 characters the notes keep.
+        let filler = "Step: keep retries bounded by the round counter.\n".repeat(300);
+        let notes = format!("## Not fixed\n- #2 a different cause\n\n## Plan\n{filler}");
+        assert!(notes.len() > 12_000, "the notes are cut to 12,000 characters");
+        rethink_through_architect(&svc, &lanes, r, &notes)?;
+
+        let _ = host.create_pr(
+            "rethink",
+            &format!("Fixes #{r}"),
+            &format!("drover/issue-{r}"),
+            "staging",
+        )?;
+        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "merged PR"));
+        assert!(acted(&reports, "demo#1: closed as superseded"));
+        assert!(acted(&reports, "demo#2: unblocked"), "{reports:?}");
+        assert_eq!(host.get_issue(2)?.state, "open");
+        Ok(())
+    }
+
     #[test]
     fn rethink_is_a_builtin_job_overridable_key_by_key() -> Result<()> {
         let raw = "[repo.a]\nprovider = \"anvil\"\nslug = \"a\"\n\n\
@@ -1001,6 +1120,32 @@ mod tests {
             .run_due_jobs(false, Some("demo"), "test")?
             .iter()
             .all(|r| r.job != "rethink"));
+        Ok(())
+    }
+
+    /// A repo with the `architect` role, which the `rethink` job needs.
+    fn rethink_repo() -> RepoConfig {
+        RepoConfig {
+            roles: strings(&["impl", "rev", "architect"]),
+            ..RepoConfig::default()
+        }
+    }
+
+    /// Drive rethink issue `r` through its architect stage (lane output `notes`) until its impl lane is spawned.
+    fn rethink_through_architect(svc: &DroverService, lanes: &FakeLaneRunner, r: u64, notes: &str) -> Result<()> {
+        assert!(acted(
+            &svc.drive_now(Some("demo"), "test")?,
+            &format!("spawned architect lane drv-demo-{r}-architect")
+        ));
+        lanes.finish_lane(&format!("drv-demo-{r}-architect"), 0, notes)?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "harvested architect stage"));
+        if !acted(&reports, &format!("spawned impl lane drv-demo-{r}-impl")) {
+            assert!(acted(
+                &svc.drive_now(Some("demo"), "test")?,
+                &format!("spawned impl lane drv-demo-{r}-impl")
+            ));
+        }
         Ok(())
     }
 
@@ -1053,7 +1198,7 @@ mod tests {
 
     #[test]
     fn rethink_files_one_architect_issue_and_blocks_idle_children() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
 
         let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
@@ -1089,7 +1234,7 @@ mod tests {
 
     #[test]
     fn rethink_files_nothing_when_the_lane_listing_fails() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         lanes.with_state(|s| s.fail_list = true)?;
         assert!(svc.run_rethink("demo", "test").is_err());
@@ -1105,7 +1250,7 @@ mod tests {
 
     #[test]
     fn rethink_merge_closes_blocked_children_ticks_lines_and_unblocks_not_fixed() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         let filed = svc.run_rethink("demo", "test")?;
         let r = filed
@@ -1115,10 +1260,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
 
         // Only the rethink issue runs: its children wait on it.
-        assert!(acted(
-            &svc.drive_now(Some("demo"), "test")?,
-            &format!("spawned impl lane drv-demo-{r}-impl")
-        ));
+        rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
         let pr = host.create_pr(
             "rethink",
             &format!("Fixes #{r}\n\n## Not fixed\n- #2 a different cause"),
@@ -1167,7 +1309,7 @@ mod tests {
 
     #[test]
     fn rethink_child_stays_blocked_and_open_when_the_host_lookup_fails_then_retries() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         let filed = svc.run_rethink("demo", "test")?;
         let r = filed
@@ -1175,10 +1317,7 @@ mod tests {
             .first()
             .map(|f| f.0)
             .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
-        assert!(acted(
-            &svc.drive_now(Some("demo"), "test")?,
-            &format!("spawned impl lane drv-demo-{r}-impl")
-        ));
+        rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
         let _ = host.create_pr(
             "rethink",
             &format!("Fixes #{r}"),
@@ -1237,7 +1376,7 @@ mod tests {
 
     #[test]
     fn rethink_resumes_a_filing_cut_off_after_the_issue_was_created() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         // A run created the issue and marked it drover's own, then failed before queueing it or blocking anything.
         let cut = host.create_issue(
@@ -1272,7 +1411,7 @@ mod tests {
 
     #[test]
     fn rethink_never_resumes_an_issue_drover_did_not_file() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         // Written by a person (or filed before a state reset): no `rethink-created` mark.
         let human = host.create_issue(
@@ -1291,7 +1430,7 @@ mod tests {
 
     #[test]
     fn rethink_files_the_other_subsystems_when_one_filing_fails_and_retries_it() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         let bug = strings(&["bug"]);
         for n in 0..3 {
@@ -1336,7 +1475,7 @@ mod tests {
 
     #[test]
     fn a_job_run_far_back_in_the_event_log_still_counts() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         assert!(svc
             .run_due_jobs(false, Some("demo"), "test")?
@@ -1382,12 +1521,12 @@ mod tests {
         r: u64,
         pr: u64,
     ) -> Result<crate::rethink::MergeFollowThrough> {
-        svc.with_store_ro(|s| crate::rethink::on_merged("demo", s, host, r, pr, None, "test"))?
+        svc.with_store_ro(|s| crate::rethink::on_merged("demo", s, host, r, pr, &[], "test"))?
     }
 
     #[test]
     fn rethink_merge_closes_nothing_when_the_pr_lookup_fails() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         let (r, pr) = rethink_with_pr(
             &host,
             &lanes,
@@ -1416,7 +1555,7 @@ mod tests {
 
     #[test]
     fn rethink_retried_close_posts_one_comment_and_ticks_every_digest() -> Result<()> {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
         let (r, pr) = rethink_with_pr(&host, &lanes, &svc, "Fixes #{r}")?;
         let line = "drive retries forever at crates/core/src/drive.rs:300";
         let second = host.create_issue("follow-ups: demo", &format!("- [ ] {line}\n"), &[])?;

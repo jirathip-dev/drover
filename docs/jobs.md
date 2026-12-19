@@ -57,6 +57,11 @@ several subsystems counts once in each.
 
 ### Threshold and the issue
 
+The job needs the `architect` role in the repo's `roles` (the default is `["impl", "rev"]`). Without it a run
+files nothing and reports `skipped`: the rethink issue would go straight to impl, and its merge would close the
+children on a design that never ran. GitHub labels the issue with `gh issue create --label`; drover creates the
+label first if the repo lacks it.
+
 A subsystem with 3 or more items is due. For each due subsystem (most items first), the job files
 `rethink: <repo> <subsystem>` with the repo's architect label (the first `role_labels.architect` entry, else
 `architect`) and queues it. Its body lists every item (`#N title`, or the digest line with a link to the
@@ -92,7 +97,8 @@ When the rethink issue's PR merges (drover's merge, or a merge drover notices), 
 - closes each still-open issue blocked on it, with one comment linking the PR
   (`Closed as superseded by rethink #R: fixed by PR #P (<url>).`);
 - unblocks, instead of closing, the children named under `Not fixed` in the architect stage notes or the PR
-  body;
+  body. The architect notes are read in full for this, before they are cut to the last 12,000 characters
+  kept for the issue comment and impl prompt;
 - ticks each listed digest line fixed on every open `follow-ups: <repo>` issue: `- [x] <line> (fixed in #P)`.
   A listed line that no open digest still has is reported in the drive output.
 

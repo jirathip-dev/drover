@@ -158,6 +158,10 @@ fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
 /// Max characters of a pre-impl stage's notes kept for the issue comment and impl prompt.
 const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 
+/// `workflow.notes` key holding the `## Not fixed` refs of the architect lane's whole output, parsed before its notes
+/// are cut to [`STAGE_NOTES_MAX_CHARS`]: a section near the top of a long note must still keep those children open.
+pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
+
 /// What every lane spawned for one repo shares.
 struct LaneCtx<'a> {
     repo_name: &'a str,
@@ -325,20 +329,56 @@ fn harvest_verdict(
 }
 
 /// Record a finished design/architect lane: mark the stage done, keep its notes, and post them on the issue.
+///
+/// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event), so the next
+/// tick spawns it again: an impl lane must never start without the notes, and a rethink issue's children must never
+/// be closed on a design nobody wrote.
 fn harvest_pre_impl(
     host: &dyn RepoHost,
     store: &Store,
     actor: &str,
     entry: &mut QueueEntry,
-    out: &str,
+    out: Result<String>,
     report: &mut DriveReport,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
-    let notes = tail_chars(out, STAGE_NOTES_MAX_CHARS);
-    if !notes.is_empty() {
-        drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
-        entry.workflow.notes.insert(stage.to_string(), notes);
+    let out = match out {
+        Ok(out) if !out.trim().is_empty() => out,
+        other => {
+            let why = other.map_or_else(
+                |e| format!("lane output unreadable: {e:#}"),
+                |_| "no notes emitted".into(),
+            );
+            store.append_event(
+                &entry.repo,
+                Some(entry.issue),
+                "stage-empty",
+                actor,
+                &json!({"stage": stage, "note": why}),
+            )?;
+            report.actions.push(format!(
+                "{}#{}: {stage} stage left undone ({why}); respawning next tick",
+                entry.repo, entry.issue
+            ));
+            return Ok(());
+        }
+    };
+    if entry.stage == IssueStage::Architect {
+        let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out.as_str()]).into_iter().collect();
+        keep.sort_unstable();
+        if keep.is_empty() {
+            entry.workflow.notes.remove(ARCHITECT_NOT_FIXED_NOTE);
+        } else {
+            let refs: Vec<String> = keep.iter().map(|n| format!("- #{n}")).collect();
+            entry.workflow.notes.insert(
+                ARCHITECT_NOT_FIXED_NOTE.into(),
+                format!("## Not fixed\n{}", refs.join("\n")),
+            );
+        }
     }
+    let notes = tail_chars(&out, STAGE_NOTES_MAX_CHARS);
+    drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
+    entry.workflow.notes.insert(stage.to_string(), notes);
     if !entry.workflow.done.iter().any(|d| d == stage) {
         entry.workflow.done.push(stage.to_string());
     }
@@ -372,8 +412,11 @@ fn close_rethink_children(
     report: &mut DriveReport,
     touched: &mut HashSet<u64>,
 ) -> Result<()> {
-    let notes = entry.workflow.notes.get("architect").map(String::as_str);
-    let failures = match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, notes, actor) {
+    let notes: Vec<&str> = ["architect", ARCHITECT_NOT_FIXED_NOTE]
+        .iter()
+        .filter_map(|k| entry.workflow.notes.get(*k).map(String::as_str))
+        .collect();
+    let failures = match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, &notes, actor) {
         Ok(done) => {
             report.actions.extend(done.actions);
             touched.extend(done.touched);
@@ -565,11 +608,12 @@ pub fn drive_repo_with_context(
         } else {
             120
         };
-        let out = lanes.read_lane(&lane_name, tail_lines).unwrap_or_default();
+        let read = lanes.read_lane(&lane_name, tail_lines);
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            let out = read.unwrap_or_default();
             harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            harvest_pre_impl(host, store, actor, entry, &out, &mut report)?;
+            harvest_pre_impl(host, store, actor, entry, read, &mut report)?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
             let has_open_pr = entry
                 .pr_number
@@ -704,8 +748,17 @@ pub fn drive_repo_with_context(
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
 
         let pre_impl = if pre_impl_enabled && matched_pr.is_none() && !lane_live {
-            let labels = host.get_issue(entry.issue).map_or_default(|i| i.labels);
-            next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &labels, &entry.workflow.done)
+            // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
+            match host.get_issue(entry.issue) {
+                Ok(issue) => next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &issue.labels, &entry.workflow.done),
+                Err(e) => {
+                    report.actions.push(format!(
+                        "{repo_name}#{}: issue lookup failed, waiting for the next tick: {e:#}",
+                        entry.issue
+                    ));
+                    continue;
+                }
+            }
         } else {
             None
         };

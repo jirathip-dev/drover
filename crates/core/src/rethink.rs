@@ -213,9 +213,11 @@ fn is_open(issue: &HostIssue) -> bool {
     issue.state.eq_ignore_ascii_case("open")
 }
 
-/// Issue numbers listed (`- #N …`) in a rethink body.
+/// Issue numbers listed (`- #N …`) in a rethink body. A digest line (ending with the follow-ups link) is never an
+/// issue, even when its text starts with `#N`.
 fn listed_issues(body: &str) -> Vec<u64> {
     body.lines()
+        .filter(|l| !l.contains(" ([follow-ups]("))
         .filter_map(|l| l.trim().strip_prefix("- #"))
         .filter_map(|rest| {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -341,6 +343,8 @@ pub(crate) struct RethinkReport {
     /// Steps that failed (one subsystem's filing or one resume); the rest of the run went on. Non-empty marks the
     /// run errored, so the job is retried.
     pub(crate) errors: Vec<String>,
+    /// Why the run did nothing at all (the repo has no `architect` role), if it didn't.
+    pub(crate) skipped: Option<String>,
 }
 
 impl RethinkReport {
@@ -351,6 +355,9 @@ impl RethinkReport {
         } else {
             format!("; failed: {}", self.errors.join("; "))
         };
+        if let Some(why) = &self.skipped {
+            return format!("skipped: {why}");
+        }
         if self.filed.is_empty() && self.resumed.is_empty() {
             return format!("no subsystem due{errors}");
         }
@@ -455,6 +462,9 @@ impl Filing<'_> {
 /// [`FILED_EVENT`]): its items are listed, so they never count again, and only this resume blocks its children. Then
 /// files each due subsystem. A failing resume or filing is recorded in [`RethinkReport::errors`] and the rest go on;
 /// only a failed listing (issues, PRs, lanes) fails the whole run.
+///
+/// A repo without the `architect` role files nothing (and lists nothing): its rethink issue would go straight to an
+/// impl lane, and the merge would close every blocked child on a design that never ran.
 pub(crate) fn run(
     repo: &str,
     cfg: &RepoConfig,
@@ -464,6 +474,12 @@ pub(crate) fn run(
     actor: &str,
     now: i64,
 ) -> Result<RethinkReport> {
+    if !cfg.roles.iter().any(|r| r.eq_ignore_ascii_case("architect")) {
+        return Ok(RethinkReport {
+            skipped: Some("the `architect` role is not in `roles`".into()),
+            ..RethinkReport::default()
+        });
+    }
     let issues = host.list_all_issues()?;
     let digest = issues.iter().find(|i| is_open(i) && i.title == digest_title(repo));
     let followups = match digest {
@@ -725,7 +741,7 @@ impl Merged<'_> {
 }
 
 /// After `issue`'s PR merged: if it is a rethink issue, close each still-open child blocked on it (one comment
-/// linking the PR), unblock the children `notes` or the PR body list under `## Not fixed`, and tick its digest
+/// linking the PR), unblock the children any of `notes` or the PR body lists under `## Not fixed`, and tick its digest
 /// lines fixed. A failing child or digest step is recorded in [`MergeFollowThrough::failures`] and the rest go on;
 /// the failed children keep their blocker, so calling this again retries only them.
 pub(crate) fn on_merged(
@@ -734,7 +750,7 @@ pub(crate) fn on_merged(
     host: &dyn RepoHost,
     issue: u64,
     pr_number: u64,
-    notes: Option<&str>,
+    notes: &[&str],
     actor: &str,
 ) -> Result<MergeFollowThrough> {
     let mut out = MergeFollowThrough::default();
@@ -754,7 +770,9 @@ pub(crate) fn on_merged(
     // (retried next tick, children kept blocked), never read as "nothing to keep" and close them all.
     let pr = host.get_pr(pr_number)?;
     let pr_link = format!("#{pr_number} ({})", pr.url);
-    let keep = not_fixed(&[notes.unwrap_or(""), pr.body.as_str()]);
+    let mut texts = notes.to_vec();
+    texts.push(pr.body.as_str());
+    let keep = not_fixed(&texts);
     let children = store.queue_list(Some(repo), false)?;
     for mut child in children.into_iter().filter(|e| e.blocked_by.contains(&issue)) {
         child.blocked_by.retain(|b| *b != issue);
@@ -960,6 +978,16 @@ mod tests {
         assert!(out.contains("- [x] a crates/core/src/db.rs:1 (fixed in #42)"));
         assert!(out.contains("- plain crates/core/src/db.rs:2"));
         assert!(out.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_digest_line_starting_with_an_issue_ref_is_never_a_listed_issue() {
+        let body = "## Items\n- #1 bug 1\n- #9 was flaky again at crates/a.rs:1 ([follow-ups](https://x/7))\n";
+        assert_eq!(super::listed_issues(body), vec![1]);
+        assert_eq!(
+            super::listed_lines(body),
+            vec!["#9 was flaky again at crates/a.rs:1".to_string()]
+        );
     }
 
     #[test]
