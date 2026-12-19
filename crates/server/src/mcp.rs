@@ -325,6 +325,10 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
             let repo = opt_str(args, "repo");
             Ok(serde_json::to_value(svc.sync_mirrors(repo, actor)?)?)
         }
+        "drover_mirror_watch" => {
+            let repo = opt_str(args, "repo");
+            Ok(serde_json::to_value(svc.watch_mirrors(repo, actor)?)?)
+        }
         "drover_housekeep" => Ok(serde_json::to_value(svc.housekeep(actor)?)?),
         "drover_jobs_run" => {
             let repo = opt_str(args, "repo");
@@ -550,6 +554,14 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_mirror_sync",
             "Push configured external git mirrors (GitHub, GitLab, Azure) with leak checking.",
+            &json!({
+                "type": "object",
+                "properties": {"repo": {"type": "string"}}
+            }),
+        ),
+        tool_def(
+            "drover_mirror_watch",
+            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, and publish GitHub Releases where `publish_releases = true`.",
             &json!({
                 "type": "object",
                 "properties": {"repo": {"type": "string"}}

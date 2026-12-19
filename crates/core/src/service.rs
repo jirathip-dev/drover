@@ -539,6 +539,21 @@ impl DroverService {
         crate::ops::sync_mirrors(self, repo, actor)
     }
 
+    /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs and publish releases.
+    pub fn watch_mirrors(
+        &self,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::mirror_watch::MirrorWatchReport>> {
+        let cfg = self.read_cfg()?;
+        let _lock = crate::mirror_watch::pass_lock(&crate::mirror_watch::lock_path(&cfg))?;
+        let gh = crate::mirror_watch::GhCli {
+            timeout: cfg.mirror_watch_timeout(),
+            upload_timeout: cfg.mirror_upload_timeout(),
+        };
+        crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
+    }
+
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         self.with_store(|s| crate::ops::housekeep(&cfg_all, s, actor))
