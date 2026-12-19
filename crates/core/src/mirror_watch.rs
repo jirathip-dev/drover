@@ -16,8 +16,13 @@ use std::process::Command;
 const RUNS_PER_READ: &str = "30";
 /// GitHub run conclusions that count as a red run (a cancelled run is usually superseded, so it is not red).
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
-/// Events scanned for already-handled runs and releases.
-const EVENT_SCAN: usize = 500;
+/// Event kinds that hold the watch's durable state (handled red runs, release baselines, outcomes and failures).
+const STATE_KINDS: [&str; 4] = [
+    "mirror-ci-red",
+    "release-baseline",
+    "release-published",
+    "release-publish-failed",
+];
 
 /// Calls the GitHub CLI; swapped for a scripted fake in tests.
 pub trait GhRunner: Send + Sync {
@@ -51,7 +56,7 @@ pub struct MirrorWatchReport {
     pub kind: String,
     /// `<workflow>@<branch>` for CI watches, the tag for releases.
     pub target: String,
-    /// `green`, `filed`, `open`, `seen`, `published`, `skipped` or `error`.
+    /// `green`, `filed`, `open`, `seen`, `published`, `skipped`, `pending` or `error`.
     pub status: String,
     pub detail: String,
 }
@@ -146,12 +151,29 @@ fn run_seen(events: &[EventRecord], slug: &str, run_id: u64) -> bool {
     })
 }
 
-fn release_done(events: &[EventRecord], slug: &str, tag: &str) -> bool {
+fn release_event(events: &[EventRecord], kind: &str, slug: &str, tag: &str, sha: Option<&str>) -> bool {
     events.iter().any(|e| {
-        e.kind == "release-published"
+        e.kind == kind
             && e.data.get("mirror").and_then(|v| v.as_str()) == Some(slug)
             && e.data.get("tag").and_then(|v| v.as_str()) == Some(tag)
+            && sha.is_none_or(|s| e.data.get("sha").and_then(|v| v.as_str()) == Some(s))
     })
+}
+
+/// Tags that existed when `publish_releases` was first seen on `slug`; those are never published.
+fn release_baseline(events: &[EventRecord], slug: &str) -> Option<BTreeSet<String>> {
+    events
+        .iter()
+        .find(|e| e.kind == "release-baseline" && e.data.get("mirror").and_then(|v| v.as_str()) == Some(slug))
+        .map(|e| {
+            e.data
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str().map(String::from))
+                .collect()
+        })
 }
 
 struct Pass<'a> {
@@ -254,6 +276,20 @@ impl Pass<'_> {
         }
     }
 
+    fn append_state(&mut self, kind: &str, data: serde_json::Value) -> Result<()> {
+        self.svc.append_event(self.repo, None, kind, self.actor, &data)?;
+        self.events.push(EventRecord {
+            seq: 0,
+            ts: 0,
+            repo: self.repo.to_string(),
+            issue: None,
+            kind: kind.into(),
+            actor: self.actor.to_string(),
+            data,
+        });
+        Ok(())
+    }
+
     fn publish_releases(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str) -> Result<()> {
         let bare = rcfg.resolved_clone_url();
         if !Path::new(&bare).exists() {
@@ -266,9 +302,22 @@ impl Pass<'_> {
         if heads.is_empty() {
             return Ok(());
         }
+        let tags = local_tags(&bare)?;
+        // First pass with publishing on: remember the tags that already exist so only later tags are published.
+        let Some(baseline) = release_baseline(&self.events, slug) else {
+            self.append_state("release-baseline", json!({ "mirror": slug, "tags": tags }))?;
+            self.report(
+                slug,
+                "release",
+                "",
+                "skipped",
+                format!("baseline: {} existing tag(s) not published", tags.len()),
+            );
+            return Ok(());
+        };
         let mut candidates = Vec::new();
-        for tag in local_tags(&bare)? {
-            if release_done(&self.events, slug, &tag) {
+        for tag in tags {
+            if baseline.contains(&tag) || release_event(&self.events, "release-published", slug, &tag, None) {
                 continue;
             }
             let Some(sha) = git_out(
@@ -293,35 +342,59 @@ impl Pass<'_> {
             .map(|r| r.tag_name)
             .collect();
         for (tag, sha) in candidates {
-            if existing.contains(&tag) {
-                self.record_release(slug, &tag, &sha, "skipped", "release already on GitHub".into())?;
-                continue;
-            }
-            match self.create_release(&bare, m, slug, (&tag, &sha)) {
-                Ok(url) => self.record_release(slug, &tag, &sha, "published", url)?,
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    self.svc.append_event(
-                        self.repo,
-                        None,
+            self.publish_one(&bare, m, slug, &existing, (&tag, &sha))?;
+        }
+        Ok(())
+    }
+
+    /// Publish one candidate tag unless GitHub already has its release or doesn't have its commit yet.
+    fn publish_one(
+        &mut self,
+        bare: &str,
+        m: &MirrorConfig,
+        slug: &str,
+        existing: &BTreeSet<String>,
+        (tag, sha): (&str, &str),
+    ) -> Result<()> {
+        if existing.contains(tag) {
+            self.record_release(slug, tag, sha, "skipped", "release already on GitHub".into())?;
+            return Ok(());
+        }
+        // `--target <sha>` needs the commit on GitHub; until the mirror push lands, wait for a later pass.
+        if let Err(e) = self
+            .gh
+            .gh(&strs(&["api", &format!("repos/{slug}/commits/{sha}"), "--jq", ".sha"]))
+        {
+            self.report(
+                slug,
+                "release",
+                tag,
+                "pending",
+                format!("commit {sha} not on mirror yet: {e:#}"),
+            );
+            return Ok(());
+        }
+        match self.create_release(bare, m, slug, (tag, sha)) {
+            Ok(url) => self.record_release(slug, tag, sha, "published", url)?,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                // Retried every pass, but logged once per tag and commit so the event log doesn't fill up.
+                if !release_event(&self.events, "release-publish-failed", slug, tag, Some(sha)) {
+                    self.append_state(
                         "release-publish-failed",
-                        self.actor,
-                        &json!({ "mirror": slug, "tag": tag, "sha": sha, "error": msg }),
+                        json!({ "mirror": slug, "tag": tag, "sha": sha, "error": msg }),
                     )?;
-                    self.report(slug, "release", &tag, "error", msg);
                 }
+                self.report(slug, "release", tag, "error", msg);
             }
         }
         Ok(())
     }
 
     fn record_release(&mut self, slug: &str, tag: &str, sha: &str, status: &str, detail: String) -> Result<()> {
-        self.svc.append_event(
-            self.repo,
-            None,
+        self.append_state(
             "release-published",
-            self.actor,
-            &json!({ "mirror": slug, "tag": tag, "sha": sha, "status": status, "url": detail }),
+            json!({ "mirror": slug, "tag": tag, "sha": sha, "status": status, "url": detail }),
         )?;
         self.report(slug, "release", tag, status, detail);
         Ok(())
@@ -420,7 +493,7 @@ pub fn watch_mirrors(
         if rcfg.mirror.is_empty() || (rcfg.paused && repo.is_none()) {
             continue;
         }
-        let events = svc.with_store_ro(|s| s.recent_events(Some(&name), EVENT_SCAN))??;
+        let events = svc.with_store_ro(|s| s.events_of_kinds(&name, &STATE_KINDS))??;
         let mut pass = Pass {
             svc,
             gh,
