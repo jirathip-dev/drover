@@ -366,12 +366,30 @@ async fn push_unsubscribe(
 struct EventsQuery {
     repo: Option<String>,
     limit: Option<usize>,
+    /// Page back: only events with a `seq` strictly below this.
+    before_seq: Option<i64>,
+    /// Comma-separated event kinds to keep, e.g. `review-verdict,verify-verdict`.
+    kind: Option<String>,
+}
+
+/// The kinds of a comma-separated `kind` query value; blanks are dropped, so an empty value filters nothing.
+fn parse_kinds(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 async fn events_list(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
-    let evs = st
-        .service
-        .recent_events(q.repo.as_deref(), q.limit.unwrap_or(150).min(500))
+    let kinds = parse_kinds(q.kind.as_deref());
+    let limit = q.limit.unwrap_or(100).min(drover_core::db::MAX_EVENTS_PAGE);
+    let svc = Arc::clone(&st.service);
+    let repo = q.repo;
+    let evs = tokio::task::spawn_blocking(move || svc.list_events(repo.as_deref(), q.before_seq, &kinds, limit))
+        .await
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     let v = serde_json::to_value(evs).map_err(ApiError::internal)?;
     Ok(Json(v))
