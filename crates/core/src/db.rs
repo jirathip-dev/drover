@@ -987,19 +987,26 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         position: r.get(2)?,
         stage: IssueStage::parse(&stage_s),
         round: u32::try_from(round_i64).unwrap_or(0),
-        blocked_by: serde_json::from_str(&blocked_raw).unwrap_or_default(),
+        blocked_by: json_column(5, &blocked_raw)?,
         lane: r.get(6)?,
         pr_number: pr_opt.and_then(|n| u64::try_from(n).ok()),
         pr_url: r.get(8)?,
         issue_url: r.get(9)?,
         title: r.get(10)?,
         head_sha: r.get(11)?,
-        failed_heads: serde_json::from_str(&failed_raw).unwrap_or_default(),
+        failed_heads: json_column(12, &failed_raw)?,
         last_verdict: r.get(13)?,
         waiting: r.get(14)?,
         updated_at: r.get(15)?,
-        workflow: serde_json::from_str(&workflow_raw).unwrap_or_default(),
+        workflow: json_column(16, &workflow_raw)?,
     })
+}
+
+/// Decode queue row column `idx`, stored as JSON. A corrupt value is an error, never an empty default: the next
+/// upsert of a defaulted entry would overwrite the stored state (workflow notes, blockers, failed heads).
+fn json_column<T: serde::de::DeserializeOwned>(idx: usize, raw: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(raw)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e)))
 }
 
 fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {

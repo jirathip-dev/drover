@@ -182,6 +182,10 @@ pub struct Config {
     /// runs the drive tick they ask for, so a burst runs one tick.
     #[serde(default = "default_kick_debounce_ms")]
     pub kick_debounce_ms: u64,
+    /// Milliseconds a drive tick waits for another drive (a CLI `drover drive` or the daemon) to release
+    /// `drive.lock` before it gives up with an error; `0` tries once. A slow drive never stalls the daemon.
+    #[serde(default = "default_drive_lock_wait_ms")]
+    pub drive_lock_wait_ms: u64,
     #[serde(default)]
     pub backup: Option<BackupConfig>,
     #[serde(default)]
@@ -571,6 +575,7 @@ impl Default for Config {
             mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
             kick_debounce_ms: default_kick_debounce_ms(),
+            drive_lock_wait_ms: default_drive_lock_wait_ms(),
             backup: None,
             default_account: None,
             policy_file: None,
@@ -798,6 +803,10 @@ fn default_worktree_budget_gb() -> u64 {
 
 fn default_kick_debounce_ms() -> u64 {
     500
+}
+
+fn default_drive_lock_wait_ms() -> u64 {
+    30_000
 }
 
 fn default_sync_interval() -> String {

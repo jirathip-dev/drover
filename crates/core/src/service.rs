@@ -454,7 +454,12 @@ impl DroverService {
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
-        let _drive_guard = self.drive_lock.as_deref().map(acquire_drive_lock).transpose()?;
+        let wait = std::time::Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
+        let _drive_guard = self
+            .drive_lock
+            .as_deref()
+            .map(|p| acquire_drive_lock(p, wait))
+            .transpose()?;
         let cfg_all = self.read_cfg()?;
         let targets: Vec<String> = match repo {
             Some(r) => {
@@ -830,8 +835,9 @@ fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("drive.lock"), |d| d.join("drive.lock"))
 }
 
-/// Blocks until this process holds the exclusive advisory lock on `path`; released when the file drops.
-fn acquire_drive_lock(path: &std::path::Path) -> Result<std::fs::File> {
+/// Takes the exclusive advisory lock on `path`, waiting at most `wait` for another holder to release it; released
+/// when the file drops. A still-held lock after `wait` is an error, so a slow drive never stalls the caller.
+fn acquire_drive_lock(path: &std::path::Path, wait: std::time::Duration) -> Result<std::fs::File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -841,9 +847,14 @@ fn acquire_drive_lock(path: &std::path::Path) -> Result<std::fs::File> {
         .write(true)
         .open(path)
         .map_err(|e| anyhow!("open drive lock {}: {e}", path.display()))?;
-    file.lock()
-        .map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))?;
-    Ok(file)
+    if crate::lockfile::lock_within(&file, wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))? {
+        return Ok(file);
+    }
+    Err(anyhow!(
+        "drive lock {} still held by another drive after {} ms; skipping this drive",
+        path.display(),
+        wait.as_millis()
+    ))
 }
 
 fn active_in_flight_cap(cfg: &Config) -> usize {

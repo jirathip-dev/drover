@@ -3,6 +3,7 @@ pub mod db;
 pub mod drive;
 pub mod flow;
 pub mod host;
+mod lockfile;
 pub mod mirror_watch;
 pub mod model;
 pub mod ops;
@@ -38,6 +39,7 @@ mod tests {
     mod job_lanes;
     mod parity;
     mod review_findings;
+    mod stage_rounds;
     mod update;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
@@ -642,6 +644,71 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         let ran = worker.join().map_err(|_| anyhow::anyhow!("drive thread panicked"))??;
         assert_eq!(ran, 0, "no repos configured");
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn drive_now_gives_up_on_a_held_drive_lock_after_its_bounded_wait() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-drive-lock-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let svc = DroverService::open(Config {
+            state_db: dir.join("drover.db"),
+            drive_lock_wait_ms: 200,
+            ..Config::default()
+        })?;
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("drive.lock"))?;
+        holder.lock()?;
+
+        // Returns (rather than blocking until the holder lets go) with an error naming the held lock.
+        let Err(err) = svc.drive_now(None, "daemon") else {
+            return Err(anyhow::anyhow!("drive ran while another drive held the lock"));
+        };
+        assert!(
+            err.to_string().contains("still held by another drive after 200 ms"),
+            "{err:#}"
+        );
+
+        // Free again: the next drive takes the lock at once.
+        holder.unlock()?;
+        assert_eq!(svc.drive_now(None, "daemon")?.len(), 0);
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_queue_json_column_is_an_error_not_a_reset() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-corrupt-row-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("drover.db");
+        let store = Store::open(&db)?;
+        let mut entry = sample_entry(9, IssueStage::Design);
+        entry.workflow.done.push("design".into());
+        store.queue_upsert(&entry)?;
+
+        for (column, bad) in [
+            ("workflow", "{not json"),
+            ("blocked_by", "[1,"),
+            ("failed_heads", "oops"),
+        ] {
+            let raw = rusqlite::Connection::open(&db)?;
+            raw.execute(&format!("UPDATE queue_items SET {column} = ?1 WHERE issue = 9"), [bad])?;
+            let err = store
+                .queue_get("demo", 9)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("corrupt {column} parsed as a default"))?;
+            assert!(format!("{err:#}").contains("Conversion error"), "{column}: {err:#}");
+            assert!(store.queue_list(Some("demo"), true).is_err(), "{column}");
+            // Restore the row so the next column is tested on its own.
+            store.queue_upsert(&entry)?;
+        }
+        // The stored workflow survived: nothing was reset to an empty default.
+        let back = store.queue_get("demo", 9)?.ok_or_else(|| anyhow::anyhow!("row gone"))?;
+        assert_eq!(back.workflow.done, vec!["design".to_string()]);
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }

@@ -369,6 +369,7 @@ fn harvest_verdict(
     entry: &mut QueueEntry,
     lane_name: &str,
     out: &str,
+    max_rounds: u32,
     report: &mut DriveReport,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
@@ -378,9 +379,9 @@ fn harvest_verdict(
             Some(entry.issue),
             "lane-ended",
             actor,
-            &json!({"lane": lane_name, "stage": stage, "note": "no verdict emitted"}),
+            &json!({"lane": lane_name, "stage": stage, "note": "no verdict emitted", "round": entry.round.saturating_add(1)}),
         )?;
-        return Ok(());
+        return count_failed_lane_round(store, actor, entry, lane_name, "no verdict emitted", max_rounds, report);
     };
     if entry.stage == IssueStage::Verify {
         entry.workflow.verify = entry
@@ -425,17 +426,65 @@ fn harvest_verdict(
     Ok(())
 }
 
+/// Count a stage lane (design, architect, review, verify) that ended without its result as a failed round.
+///
+/// The stage stays where it is, so the next tick spawns the lane again; once `max_rounds` attempts are spent the
+/// issue waits on an owner ask instead of respawning forever. Retrying from that ask allows one more attempt.
+fn count_failed_lane_round(
+    store: &Store,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    why: &str,
+    max_rounds: u32,
+    report: &mut DriveReport,
+) -> Result<()> {
+    let stage = entry.stage.as_str();
+    entry.round = entry.round.saturating_add(1);
+    if entry.round < max_rounds {
+        report.actions.push(format!(
+            "{}#{}: {stage} stage left undone ({why}); round {}/{max_rounds}, respawning next tick",
+            entry.repo, entry.issue, entry.round
+        ));
+        return Ok(());
+    }
+    let ask = store.open_or_reuse_ask(
+        &entry.repo,
+        Some(entry.issue),
+        "owner",
+        &format!(
+            "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {} round(s) — how should we proceed?",
+            entry.repo, entry.issue, entry.round
+        ),
+        &[format!("Retry {stage} lane"), PARK_OPTION.into()],
+        actor,
+    )?;
+    report.actions.push(format!(
+        "{}#{}: {stage} stage left undone ({why}); {} round(s) spent, escalated ask {}",
+        entry.repo, entry.issue, entry.round, ask.id
+    ));
+    entry.stage = IssueStage::WaitingAsk;
+    entry.waiting = Some(format!("ask {}", ask.id));
+    Ok(())
+}
+
 /// Record a finished design/architect lane: mark the stage done, keep its notes, and post them on the issue.
 ///
-/// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event), so the next
-/// tick spawns it again: an impl lane must never start without the notes, and a rethink issue's children must never
-/// be closed on a design nobody wrote.
+/// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event) and counts
+/// as a failed round (see [`count_failed_lane_round`]): an impl lane must never start without the notes, and a
+/// rethink issue's children must never be closed on a design nobody wrote.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, host comments, entry and report"
+)]
 fn harvest_pre_impl(
     host: &dyn RepoHost,
     store: &Store,
     actor: &str,
     entry: &mut QueueEntry,
+    lane_name: &str,
     out: Result<String>,
+    max_rounds: u32,
     report: &mut DriveReport,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
@@ -451,13 +500,9 @@ fn harvest_pre_impl(
                 Some(entry.issue),
                 "stage-empty",
                 actor,
-                &json!({"stage": stage, "note": why}),
+                &json!({"stage": stage, "note": why, "round": entry.round.saturating_add(1)}),
             )?;
-            report.actions.push(format!(
-                "{}#{}: {stage} stage left undone ({why}); respawning next tick",
-                entry.repo, entry.issue
-            ));
-            return Ok(());
+            return count_failed_lane_round(store, actor, entry, lane_name, &why, max_rounds, report);
         }
     };
     if entry.stage == IssueStage::Architect {
@@ -665,7 +710,6 @@ pub fn drive_repo_with_context(
     let mut entries = store.queue_list(Some(repo_name), true)?;
     let all_prs = host.list_prs(false)?;
     let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
-    let open_asks = store.list_asks(Some(repo_name), true)?;
 
     let ctx = LaneCtx {
         repo_name,
@@ -709,9 +753,19 @@ pub fn drive_repo_with_context(
         let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
             let out = read.unwrap_or_default();
-            harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
+            harvest_verdict(
+                host,
+                store,
+                repo_name,
+                actor,
+                entry,
+                &lane_name,
+                &out,
+                cfg.max_rounds,
+                &mut report,
+            )?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            harvest_pre_impl(host, store, actor, entry, read, &mut report)?;
+            harvest_pre_impl(host, store, actor, entry, &lane_name, read, cfg.max_rounds, &mut report)?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
             let has_open_pr = entry
                 .pr_number
@@ -753,6 +807,9 @@ pub fn drive_repo_with_context(
         entry.updated_at = Store::now_ts();
         store.queue_upsert(entry)?;
     }
+
+    // Listed after harvest: an ask a harvest just opened must stop this tick from respawning its lane.
+    let open_asks = store.list_asks(Some(repo_name), true)?;
 
     // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
     let mut touched: HashSet<u64> = HashSet::new();
