@@ -315,7 +315,7 @@ async fn main() -> Result<()> {
         Config::default()
     };
     let bind_default = cfg.bind.clone();
-    let svc = Arc::new(DroverService::open(cfg)?);
+    let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
 
     match cli.cmd {
         Cmd::Status => {

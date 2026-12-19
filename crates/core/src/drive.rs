@@ -45,22 +45,27 @@ impl WorktreeManager for GitWorktreeManager {
 }
 
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
+    let open_prs: Vec<&HostPr> = prs
+        .iter()
+        .filter(|p| p.state.eq_ignore_ascii_case("open"))
+        .collect();
     let branch_markers = [
         format!("issue-{issue}"),
         format!("drover/{issue}"),
         format!("fix/{issue}"),
         format!("feat/{issue}"),
     ];
-    if let Some(pr) = prs.iter().find(|p| {
+    if let Some(pr) = open_prs.iter().find(|p| {
         let b = p.head_branch.to_ascii_lowercase();
         branch_markers.iter().any(|m| b == *m || b.ends_with(&format!("/{m}")))
     }) {
-        return Some(pr.clone());
+        return Some((*pr).clone());
     }
     let tag = format!("#{issue}");
-    prs.iter()
-        .find(|p| p.title.contains(&tag) || p.body.contains(&tag))
-        .cloned()
+    open_prs
+        .iter()
+        .find(|p| p.title.contains(&tag))
+        .map(|p| (*p).clone())
 }
 
 pub fn parse_review_verdict(output: &str) -> Option<&str> {
@@ -96,6 +101,10 @@ pub fn drive_repo(
         repo: repo_name.to_string(),
         ..DriveReport::default()
     };
+
+    if cfg.paused {
+        return Ok(report);
+    }
 
     let mut entries = store.queue_list(Some(repo_name), true)?;
     let all_prs = host.list_prs(false)?;
@@ -164,10 +173,18 @@ pub fn drive_repo(
             continue;
         }
 
-        let matched_pr = entry
+        let mut matched_pr = entry
             .pr_number
             .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
             .or_else(|| match_pr_for_issue(entry.issue, &all_prs));
+
+        if let Some(pr) = &matched_pr {
+            if pr.state.eq_ignore_ascii_case("closed") {
+                entry.pr_number = None;
+                entry.pr_url = None;
+                matched_pr = match_pr_for_issue(entry.issue, &all_prs);
+            }
+        }
 
         if let Some(pr) = &matched_pr {
             entry.pr_number = Some(pr.number);
@@ -248,8 +265,9 @@ pub fn drive_repo(
                     .as_ref()
                     .map(|i| i.body.clone())
                     .unwrap_or_default();
+                let conv_section = RepoConventions::load(&cwd).prompt_section();
                 let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n\nWhen finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\nWhen finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
                     entry.issue, cfg.integration, cfg.integration, entry.issue
                 );
                 lanes.spawn_lane(&SpawnSpec {
@@ -344,8 +362,9 @@ pub fn drive_repo(
                 let lane_name = default_lane_name(repo_name, entry.issue, "review");
                 let diff = host.pr_diff(pr_number).unwrap_or_default();
                 let diff_excerpt: String = diff.chars().take(12_000).collect();
+                let conv_section = RepoConventions::load(&cwd).prompt_section();
                 let prompt = format!(
-                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{diff_excerpt}\n```",
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\n{conv_section}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{diff_excerpt}\n```",
                     entry.issue
                 );
                 let agent = cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone());
@@ -391,8 +410,9 @@ pub fn drive_repo(
                     .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let lane_name = default_lane_name(repo_name, entry.issue, "fix");
+                let conv_section = RepoConventions::load(&cwd).prompt_section();
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\nFix the issue, run tests, and push to `{branch}`.",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{conv_section}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue
                 );
                 lanes.spawn_lane(&SpawnSpec {

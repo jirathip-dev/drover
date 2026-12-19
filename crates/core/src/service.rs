@@ -10,14 +10,16 @@ use crate::model::{
 use crate::shed::{LaneRunner, ShedRunner};
 use crate::webhook;
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
 pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Send + Sync>;
 
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
 pub struct DroverService {
-    pub config: Config,
+    config: RwLock<Config>,
+    config_path: Option<PathBuf>,
     store: Mutex<Store>,
     lanes: Arc<dyn LaneRunner>,
     worktrees: Arc<dyn WorktreeManager>,
@@ -27,6 +29,10 @@ pub struct DroverService {
 
 impl DroverService {
     pub fn open(config: Config) -> Result<Self> {
+        Self::open_with_path(config, None)
+    }
+
+    pub fn open_with_path(config: Config, config_path: Option<PathBuf>) -> Result<Self> {
         let store = Store::open(&config.state_db)?;
         let lanes: Arc<dyn LaneRunner> = Arc::new(ShedRunner::new(config.shed_socket.clone()));
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
@@ -34,7 +40,8 @@ impl DroverService {
         });
         let host_factory: HostFactory = Arc::new(build_host);
         Ok(Self {
-            config,
+            config: RwLock::new(config),
+            config_path,
             store: Mutex::new(store),
             lanes,
             worktrees,
@@ -51,7 +58,8 @@ impl DroverService {
         host_factory: HostFactory,
     ) -> Self {
         Self {
-            config,
+            config: RwLock::new(config),
+            config_path: None,
             store: Mutex::new(store),
             lanes,
             worktrees,
@@ -68,6 +76,44 @@ impl DroverService {
         f(&guard)
     }
 
+    fn read_cfg(&self) -> Result<Config> {
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| anyhow!("config lock poisoned"))
+    }
+
+    pub fn set_repo_paused(&self, repo_name: &str, paused: bool, actor: &str) -> Result<RepoStatus> {
+        {
+            let mut guard = self
+                .config
+                .write()
+                .map_err(|_| anyhow!("config lock poisoned"))?;
+            let rcfg = guard
+                .repo
+                .get_mut(repo_name)
+                .ok_or_else(|| anyhow!("unknown repo `{repo_name}`"))?;
+            rcfg.paused = paused;
+            if let Some(path) = &self.config_path {
+                guard.save(path)?;
+            }
+        }
+        self.with_store(|s| {
+            s.append_event(
+                repo_name,
+                None,
+                if paused { "repo-paused" } else { "repo-resumed" },
+                actor,
+                &serde_json::json!({ "paused": paused }),
+            )
+        })?;
+        let snap = self.status()?;
+        snap.repos
+            .into_iter()
+            .find(|r| r.name == repo_name)
+            .ok_or_else(|| anyhow!("repo `{repo_name}` missing after update"))
+    }
+
     fn host(&self, repo_name: &str) -> Result<Arc<dyn RepoHost>> {
         {
             let guard = self
@@ -78,7 +124,8 @@ impl DroverService {
                 return Ok(Arc::clone(h));
             }
         }
-        let cfg = self.config.repo(repo_name)?;
+        let cfg_all = self.read_cfg()?;
+        let cfg = cfg_all.repo(repo_name)?;
         let boxed = (self.host_factory)(cfg)?;
         let arc: Arc<dyn RepoHost> = Arc::from(boxed);
         let mut guard = self
@@ -95,7 +142,8 @@ impl DroverService {
             let all_asks = store.list_asks(None, true)?;
             let recent_events = store.recent_events(None, 30)?;
             let mut repos = Vec::new();
-            for (name, rcfg) in &self.config.repo {
+            let cfg_all = self.read_cfg()?;
+            for (name, rcfg) in &cfg_all.repo {
                 let entries = store.queue_list(Some(name), false)?;
                 let (effective_cap, recovery_active) = effective_in_flight_cap(
                     rcfg.max_in_flight,
@@ -139,7 +187,7 @@ impl DroverService {
     }
 
     pub fn queue_add(&self, repo: &str, issue: u64, actor: &str) -> Result<QueueEntry> {
-        let _ = self.config.repo(repo)?;
+        let _ = self.read_cfg()?.repo(repo)?;
         let (title, url) = match self.host(repo).and_then(|h| h.get_issue(issue)) {
             Ok(hi) => (Some(hi.title), Some(hi.url)),
             Err(_) => (None, None),
@@ -152,7 +200,7 @@ impl DroverService {
     }
 
     pub fn queue_reorder(&self, repo: &str, order: &[u64], actor: &str) -> Result<()> {
-        let _ = self.config.repo(repo)?;
+        let _ = self.read_cfg()?.repo(repo)?;
         self.with_store(|s| s.queue_reorder(repo, order, actor))
     }
 
@@ -163,7 +211,7 @@ impl DroverService {
         blockers: &[u64],
         actor: &str,
     ) -> Result<()> {
-        let _ = self.config.repo(repo)?;
+        let _ = self.read_cfg()?.repo(repo)?;
         self.with_store(|s| s.queue_set_blockers(repo, issue, blockers, actor))
     }
 
@@ -185,8 +233,8 @@ impl DroverService {
         actor: &str,
     ) -> Result<AskRecord> {
         let ask = self.with_store(|s| s.create_ask(repo, issue, kind, question, options, actor))?;
-        if let Ok(v) = serde_json::to_value(&ask) {
-            webhook::dispatch(&self.config.webhook, "ask.opened", repo, v);
+        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
+            webhook::dispatch(&cfg_all.webhook, "ask.opened", repo, v);
         }
         Ok(ask)
     }
@@ -197,8 +245,8 @@ impl DroverService {
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
         let ask = self.with_store(|s| s.answer_ask(id, choice, actor))?;
-        if let Ok(v) = serde_json::to_value(&ask) {
-            webhook::dispatch(&self.config.webhook, "ask.answered", &ask.repo, v);
+        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
+            webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, v);
         }
         Ok(ask)
     }
@@ -208,13 +256,13 @@ impl DroverService {
     }
 
     pub fn list_all_issues(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<FleetIssue>> {
+        let cfg_all = self.read_cfg()?;
         let targets: Vec<(String, bool)> = match repo {
             Some(r) => {
-                let cfg = self.config.repo(r)?;
+                let cfg = cfg_all.repo(r)?;
                 vec![(r.to_string(), cfg.paused)]
             }
-            None => self
-                .config
+            None => cfg_all
                 .repo
                 .iter()
                 .map(|(k, v)| (k.clone(), v.paused))
@@ -304,7 +352,8 @@ impl DroverService {
                 .iter()
                 .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
                 .count();
-            let in_flight_cap: usize = self.config.repo.values().map(|r| r.max_in_flight).sum();
+            let cfg_all = self.read_cfg()?;
+            let in_flight_cap: usize = cfg_all.repo.values().map(|r| r.max_in_flight).sum();
             let rounds_per_issue = if avg_rounds_ev > 1.0 {
                 avg_rounds_ev
             } else {
@@ -369,21 +418,46 @@ impl DroverService {
     }
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
+        let cfg_all = self.read_cfg()?;
         let targets: Vec<String> = match repo {
             Some(r) => {
-                let _ = self.config.repo(r)?;
+                let _ = cfg_all.repo(r)?;
                 vec![r.to_string()]
             }
-            None => self.config.repo.keys().cloned().collect(),
+            None => cfg_all.repo.keys().cloned().collect(),
         };
+        let live_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let mut active_heavy: usize = 0;
+        let mut held_serial: HashSet<String> = HashSet::new();
+        for lane in live_lanes.iter().filter(|l| l.is_live()) {
+            if let Some(rname) = lane.repo.as_deref() {
+                if let Some(rcfg) = cfg_all.repo.get(rname) {
+                    if rcfg.heavy {
+                        active_heavy += 1;
+                    }
+                    for lk in &rcfg.serial {
+                        held_serial.insert(lk.clone());
+                    }
+                }
+            }
+        }
         let mut reports = Vec::new();
         for name in targets {
-            let cfg = self.config.repo(&name)?;
+            let cfg = cfg_all.repo(&name)?;
+            if cfg.paused {
+                continue;
+            }
+            let mut effective_cfg = cfg.clone();
+            let heavy_full = effective_cfg.heavy && active_heavy >= cfg_all.max_heavy;
+            let serial_busy = effective_cfg.serial.iter().any(|lk| held_serial.contains(lk));
+            if heavy_full || serial_busy {
+                effective_cfg.max_in_flight = 0;
+            }
             let host = self.host(&name)?;
             let rep = self.with_store(|store| {
                 drive_repo(
                     &name,
-                    cfg,
+                    &effective_cfg,
                     store,
                     host.as_ref(),
                     self.lanes.as_ref(),
@@ -391,11 +465,20 @@ impl DroverService {
                     actor,
                 )
             })?;
+            let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
+            if spawned {
+                if cfg.heavy {
+                    active_heavy += 1;
+                }
+                for lk in &cfg.serial {
+                    held_serial.insert(lk.clone());
+                }
+            }
             for act in &rep.actions {
                 if act.contains("merged PR #") {
-                    webhook::dispatch(&self.config.webhook, "pr.merged", &name, serde_json::json!({ "summary": act }));
+                    webhook::dispatch(&cfg_all.webhook, "pr.merged", &name, serde_json::json!({ "summary": act }));
                 } else if act.contains("escalated ask") {
-                    webhook::dispatch(&self.config.webhook, "ask.opened", &name, serde_json::json!({ "summary": act }));
+                    webhook::dispatch(&cfg_all.webhook, "ask.opened", &name, serde_json::json!({ "summary": act }));
                 }
             }
             reports.push(rep);

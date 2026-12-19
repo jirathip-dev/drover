@@ -64,6 +64,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/asks", get(asks_list).post(ask_create))
         .route("/api/v1/asks/{id}/answer", post(ask_answer))
         .route("/api/v1/events", get(events_list))
+        .route("/api/v1/repos/{repo}/pause", post(repo_pause))
         .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
         .route("/api/v1/repos/{repo}/prs", get(prs_list))
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
@@ -330,6 +331,27 @@ async fn events_list(
 #[derive(Deserialize)]
 struct OpenFilter {
     open: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RepoPauseBody {
+    paused: bool,
+    actor: Option<String>,
+}
+
+async fn repo_pause(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Json(body): Json<RepoPauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let info = st
+        .service
+        .set_repo_paused(&repo, body.paused, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    let v = serde_json::to_value(info).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(Json(v))
 }
 
 async fn issues_list(

@@ -156,6 +156,15 @@ pub fn decide(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64
     if pr.state.eq_ignore_ascii_case("merged") {
         return FlowAction::MarkMerged;
     }
+    if pr.state.eq_ignore_ascii_case("closed") {
+        return if can_start_new || e.stage.is_in_flight() {
+            FlowAction::SpawnImpl
+        } else {
+            FlowAction::Wait {
+                reason: "in-flight cap reached".into(),
+            }
+        };
+    }
 
     if pr.draft {
         return FlowAction::Wait {

@@ -337,6 +337,14 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
             let pr = req_u64(args, "pr")?;
             Ok(json!({ "diff": svc.pr_diff(repo, pr)? }))
         }
+        "drover_repo_pause" => {
+            let repo = req_str(args, "repo")?;
+            let paused = args
+                .get("paused")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| anyhow::anyhow!("missing boolean `paused`"))?;
+            Ok(serde_json::to_value(svc.set_repo_paused(repo, paused, actor)?)?)
+        }
         "drover_drive" => {
             let repo = opt_str(args, "repo");
             Ok(serde_json::to_value(svc.drive_now(repo, actor)?)?)
@@ -537,6 +545,18 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "repo": {"type": "string"},
                     "pr": {"type": "integer"}
+                }
+            }),
+        ),
+        tool_def(
+            "drover_repo_pause",
+            "Pause or resume autonomous workflow scheduling for an attached repository.",
+            json!({
+                "type": "object",
+                "required": ["repo", "paused"],
+                "properties": {
+                    "repo": {"type": "string"},
+                    "paused": {"type": "boolean"}
                 }
             }),
         ),
