@@ -104,6 +104,8 @@ pub struct Config {
     #[serde(default)]
     pub backup: Option<BackupConfig>,
     #[serde(default)]
+    pub default_account: Option<String>,
+    #[serde(default)]
     pub policy_file: Option<PathBuf>,
     #[serde(default)]
     pub host_tools: Vec<HostToolConfig>,
@@ -176,11 +178,46 @@ pub struct RepoConfig {
     /// Optional model override for impl/fix lanes.
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
     /// Optional agent/model override for review lanes.
     #[serde(default)]
     pub review_agent: Option<String>,
     #[serde(default)]
     pub review_model: Option<String>,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::Anvil,
+            slug: String::new(),
+            api_url: None,
+            web_url: None,
+            token_file: None,
+            clone_url: None,
+            integration: default_integration(),
+            check_cmd: None,
+            max_in_flight: default_cap(),
+            max_rounds: default_max_rounds(),
+            auto_recovery: true,
+            paused: false,
+            heavy: false,
+            serial: Vec::new(),
+            roles: default_roles(),
+            host_tools_skip: Vec::new(),
+            mirror: Vec::new(),
+            local_nightly: false,
+            nightly_cmd: None,
+            ci_flaky_retries: default_flaky_retries(),
+            job: BTreeMap::new(),
+            agent: default_agent(),
+            model: None,
+            account: None,
+            review_agent: None,
+            review_model: None,
+        }
+    }
 }
 
 impl RepoConfig {
@@ -262,6 +299,7 @@ impl Default for Config {
             mirror_push_secs: default_mirror_push_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
             backup: None,
+            default_account: None,
             policy_file: None,
             host_tools: Vec::new(),
             webhook: Vec::new(),

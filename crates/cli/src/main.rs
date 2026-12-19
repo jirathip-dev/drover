@@ -350,6 +350,7 @@ async fn main() -> Result<()> {
                     model,
                     review_agent: None,
                     review_model: None,
+                    account: None,
                 },
             );
             cfg.save(&cfg_path)?;

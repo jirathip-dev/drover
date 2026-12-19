@@ -19,6 +19,7 @@ pub struct SpawnSpec {
     pub cwd: PathBuf,
     pub agent: String,
     pub model: Option<String>,
+    pub account: Option<String>,
     pub prompt: String,
     pub env: BTreeMap<String, String>,
 }
@@ -111,6 +112,7 @@ impl LaneRunner for ShedRunner {
             cwd: spec.cwd.clone(),
             acp: Some(resolve_acp_agent(&spec.agent)),
             model: spec.model.clone(),
+            account: spec.account.clone(),
             policy: Some(Policy::Allow),
             env: spec.env.clone(),
             ..RunParams::default()

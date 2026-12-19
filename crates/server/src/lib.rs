@@ -130,7 +130,6 @@ mod tests {
     use drover_core::host::RepoHost;
     use drover_core::shed::FakeLaneRunner;
     use serde_json::{json, Value};
-    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use tower::ServiceExt;
 
@@ -151,29 +150,9 @@ mod tests {
             RepoConfig {
                 provider: ProviderKind::Forgejo,
                 slug: "jirathip/demo".into(),
-                api_url: Some("http://127.0.0.1:3300".into()),
-                web_url: Some("https://mini.ts.net:3443".into()),
-                token_file: None,
-                clone_url: None,
-                integration: "staging".into(),
-                check_cmd: None,
-                max_in_flight: 4,
-                max_rounds: 3,
-                auto_recovery: true,
-                paused: false,
-                heavy: false,
-                serial: Vec::new(),
-                roles: vec!["impl".into(), "rev".into()],
-                host_tools_skip: Vec::new(),
-                mirror: Vec::new(),
-                local_nightly: false,
-                nightly_cmd: None,
-                ci_flaky_retries: 1,
-                job: BTreeMap::new(),
-                agent: "claude".into(),
-                model: None,
-                review_agent: None,
-                review_model: None,
+                check_cmd: Some("cargo test".into()),
+                max_in_flight: 2,
+                ..RepoConfig::default()
             },
         );
         let store = Store::open_memory()?;

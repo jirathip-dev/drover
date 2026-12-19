@@ -440,6 +440,7 @@ impl DroverService {
                     actor,
                     &cfg_all.host_tools,
                     cfg_all.policy_file.as_deref(),
+                    cfg_all.default_account.as_deref(),
                 )
             })?;
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));

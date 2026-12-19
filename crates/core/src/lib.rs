@@ -138,29 +138,9 @@ mod tests {
             RepoConfig {
                 provider: ProviderKind::Forgejo,
                 slug: "jirathip/demo".into(),
-                api_url: None,
-                web_url: None,
-                clone_url: None,
-                token_file: None,
-                integration: "staging".into(),
                 check_cmd: Some("cargo test".into()),
                 max_in_flight: 2,
-                max_rounds: 3,
-                auto_recovery: true,
-                paused: false,
-                heavy: false,
-                serial: Vec::new(),
-                roles: vec!["impl".into(), "rev".into()],
-                host_tools_skip: Vec::new(),
-                mirror: Vec::new(),
-                local_nightly: false,
-                nightly_cmd: None,
-                ci_flaky_retries: 1,
-                job: BTreeMap::new(),
-                agent: "claude".into(),
-                model: None,
-                review_agent: None,
-                review_model: None,
+                ..RepoConfig::default()
             },
         );
         let cfg = Config {
@@ -306,31 +286,10 @@ mod tests {
         })?;
 
         let cfg = RepoConfig {
-            provider: ProviderKind::Anvil,
             slug: "demo-apps".into(),
-            api_url: None,
-            web_url: None,
-            clone_url: None,
-            token_file: None,
-            integration: "staging".into(),
             check_cmd: Some("cargo test".into()),
-            max_in_flight: 4,
-            max_rounds: 3,
-            auto_recovery: true,
             paused: true,
-            heavy: false,
-            serial: Vec::new(),
-            roles: vec!["impl".into(), "rev".into()],
-            host_tools_skip: Vec::new(),
-            mirror: Vec::new(),
-            local_nightly: false,
-            nightly_cmd: None,
-            ci_flaky_retries: 1,
-            job: BTreeMap::new(),
-            agent: "claude".into(),
-            model: None,
-            review_agent: None,
-            review_model: None,
+            ..RepoConfig::default()
         };
 
         let rep = crate::drive::drive_repo(

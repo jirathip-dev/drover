@@ -454,6 +454,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         cwd: paths.worktree,
                         agent: rcfg.agent.clone(),
                         model: rcfg.model.clone(),
+                        account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
                         prompt,
                         env: BTreeMap::new(),
                     })

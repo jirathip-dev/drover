@@ -123,7 +123,7 @@ pub fn drive_repo(
     worktrees: &dyn WorktreeManager,
     actor: &str,
 ) -> Result<DriveReport> {
-    drive_repo_with_context(repo_name, cfg, store, host, lanes, worktrees, actor, &[], None)
+    drive_repo_with_context(repo_name, cfg, store, host, lanes, worktrees, actor, &[], None, None)
 }
 
 #[allow(
@@ -140,6 +140,7 @@ pub fn drive_repo_with_context(
     actor: &str,
     host_tools: &[HostToolConfig],
     policy_file: Option<&Path>,
+    default_account: Option<&str>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -384,6 +385,7 @@ pub fn drive_repo_with_context(
                     cwd,
                     agent: cfg.agent.clone(),
                     model: cfg.model.clone(),
+                    account: cfg.account.clone().or_else(|| default_account.map(ToString::to_string)),
                     prompt,
                     env: BTreeMap::new(),
                 })?;
@@ -518,6 +520,7 @@ pub fn drive_repo_with_context(
                     cwd,
                     agent,
                     model,
+                    account: cfg.account.clone().or_else(|| default_account.map(ToString::to_string)),
                     prompt,
                     env: BTreeMap::new(),
                 })?;
@@ -568,6 +571,7 @@ pub fn drive_repo_with_context(
                     cwd,
                     agent: cfg.agent.clone(),
                     model: cfg.model.clone(),
+                    account: cfg.account.clone().or_else(|| default_account.map(ToString::to_string)),
                     prompt,
                     env: BTreeMap::new(),
                 })?;
