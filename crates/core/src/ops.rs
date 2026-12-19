@@ -6,15 +6,16 @@
 use crate::config::{expand_tilde, home_dir, Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::anvil::AnvilHost;
+use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::rethink;
 use crate::service::DroverService;
-use crate::shed::SpawnSpec;
-use crate::worktree::{ensure_issue_worktree, run_check_command};
+use crate::shed::{lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::worktree::run_repo_check;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -34,6 +35,9 @@ pub struct HousekeepReport {
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub budget_bytes: u64,
+    /// Finished scheduled job lanes closed by this pass.
+    #[serde(default)]
+    pub harvested_job_lanes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,13 +222,17 @@ fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
 }
 
 /// Remove completed/orphaned issue worktrees and enforce `worktree_budget_gb`.
-pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepReport> {
+///
+/// `live_cwds` are the working directories of live lanes: they are never removed. Scheduled job worktrees
+/// (`job-<name>`) are reused run to run, so only the budget removes them.
+pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
     let budget_bytes = cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024);
     let mut rep = HousekeepReport {
         removed_worktrees: Vec::new(),
         bytes_before: 0,
         bytes_after: 0,
         budget_bytes,
+        harvested_job_lanes: Vec::new(),
     };
     if !cfg.work_dir.exists() {
         return Ok(rep);
@@ -256,7 +264,10 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
                 let Some(name) = wt_entry.file_name().into_string().ok() else {
                     continue;
                 };
-                if name == "repo.git" || !name.starts_with("issue-") {
+                if name == "repo.git"
+                    || !(name.starts_with("issue-") || name.starts_with("job-"))
+                    || live_cwds.contains(&wt_path)
+                {
                     continue;
                 }
                 if let Some(num_s) = name.strip_prefix("issue-") {
@@ -367,10 +378,66 @@ fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, for
     }
 }
 
+/// Whether `lane` is a scheduled job lane: drover spawns those with issue `0`.
+fn is_job_lane(lane: &LaneInfo) -> bool {
+    lane.issue == Some(0)
+}
+
+/// Close every finished scheduled job lane in `listed`, logging a `lane-ended` event with the end of its output
+/// (scrubbed of the repo's private names). Returns the closed lanes' names. A lane that fails to close is left for
+/// the next pass, without an event.
+pub(crate) fn harvest_job_lanes(
+    cfg: &Config,
+    lanes: &dyn LaneRunner,
+    store: &Store,
+    listed: &[LaneInfo],
+    actor: &str,
+) -> Result<Vec<String>> {
+    let mut closed = Vec::new();
+    for lane in listed.iter().filter(|l| is_job_lane(l) && !l.is_live()) {
+        let tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
+        if lanes.close_lane(&lane.name).is_err() {
+            continue;
+        }
+        let repo = lane.repo.as_deref().unwrap_or("drover");
+        let tail = cfg.repo.get(repo).map_or(tail.clone(), |r| r.scrub(&tail));
+        let skip = tail.trim().chars().count().saturating_sub(1200);
+        let tail: String = tail.trim().chars().skip(skip).collect();
+        store.append_event(
+            repo,
+            None,
+            "lane-ended",
+            actor,
+            &json!({
+                "lane": lane.name,
+                "job": lane.role,
+                "state": lane.state,
+                "exit": lane.exit,
+                "tail": tail,
+            }),
+        )?;
+        closed.push(lane.name.clone());
+    }
+    Ok(closed)
+}
+
 /// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
+///
+/// Finished job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
+/// `max_job_lanes` live job lanes per repo: a due job past the cap reports `deferred` and stays due, so the next
+/// tick starts it once a slot frees up.
 pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<JobRunReport>> {
     let cfg_all = svc.config_snapshot()?;
     let targets = cfg_all.target_repos(repo)?;
+    let worktrees = svc.worktrees();
+
+    // `None` when shed can't list lanes: then no agent job spawns, as drover can't tell how many already run.
+    let listed = svc.list_lanes(None).ok();
+    if let Some(all) = &listed {
+        drop(svc.harvest_listed_job_lanes(all, actor));
+    }
+    let live_job_lanes: Option<Vec<LaneInfo>> =
+        listed.map(|all| all.into_iter().filter(|l| is_job_lane(l) && l.is_live()).collect());
 
     let mut reports = Vec::new();
     for name in targets {
@@ -378,28 +445,32 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
         if rcfg.paused && !force {
             continue;
         }
+        let mut repo_job_lanes: Option<Vec<String>> = live_job_lanes.as_ref().map(|all| {
+            all.iter()
+                .filter(|l| l.repo.as_deref() == Some(name.as_str()))
+                .map(|l| l.name.clone())
+                .collect()
+        });
 
         // 1. Built-in local_nightly check
         if rcfg.local_nightly && svc.with_store_ro(|s| job_is_due(s, &name, "nightly", 86_400, force))? {
-            let branch = format!("origin/{}", rcfg.integration);
             let res = (|| -> Result<(bool, String)> {
-                let paths = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch)?;
-                let conv = RepoConventions::load(&paths.worktree);
+                let cwd = worktrees.prepare_job(&name, rcfg, "nightly")?;
+                let conv = RepoConventions::load(&cwd);
                 let cmd = rcfg
                     .nightly_cmd
                     .clone()
                     .or_else(|| {
-                        conv.resolve_check_cmd(rcfg.check_cmd.as_deref(), &paths.worktree)
-                            .map(|c| {
-                                if c == "./.gatekeeper/run check" {
-                                    "./.gatekeeper/run check --all".into()
-                                } else {
-                                    c
-                                }
-                            })
+                        conv.resolve_check_cmd(rcfg.check_cmd.as_deref(), &cwd).map(|c| {
+                            if c == "./.gatekeeper/run check" {
+                                "./.gatekeeper/run check --all".into()
+                            } else {
+                                c
+                            }
+                        })
                     })
                     .unwrap_or_else(|| "true".into());
-                run_check_command(&paths.worktree, &cmd)
+                run_repo_check(rcfg, &cwd, &cmd)
             })();
             match res {
                 Ok((true, tail)) => {
@@ -479,9 +550,9 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 continue;
             }
             if let Some(cmd) = &jcfg.cmd {
-                let branch = format!("origin/{}", rcfg.integration);
-                let run_res = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch)
-                    .and_then(|p| run_check_command(&p.worktree, cmd));
+                let run_res = worktrees
+                    .prepare_job(&name, rcfg, jname)
+                    .and_then(|cwd| run_repo_check(rcfg, &cwd, cmd));
                 let (status, detail) = match run_res {
                     Ok((true, tail)) => ("pass".into(), tail),
                     Ok((false, tail)) => ("fail".into(), tail),
@@ -501,29 +572,45 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                     detail,
                 });
             } else {
-                let branch = format!("origin/{}", rcfg.integration);
+                let lane_name = format!("drv-{name}-job-{jname}");
+                if let Some(wait) = job_lane_wait(repo_job_lanes.as_deref(), &lane_name, rcfg.max_job_lanes) {
+                    reports.push(JobRunReport {
+                        repo: name.clone(),
+                        job: jname.clone(),
+                        status: "deferred".into(),
+                        detail: wait,
+                    });
+                    continue;
+                }
                 let prompt = jcfg.prompt.clone().unwrap_or_else(|| {
                     format!(
                         "Run scheduled `{}` job (`{}`) for repository `{name}` on `{}`. File clear, actionable Anvil issues for real findings and exit cleanly.",
                         jname, jcfg.kind, rcfg.integration
                     )
                 });
-                let spawn_res = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch).and_then(|paths| {
+                let spawn_res = worktrees.prepare_job(&name, rcfg, jname).and_then(|cwd| {
+                    let mcp_servers = lane_mcp_servers(&cwd, &rcfg.mcp)?;
                     svc.spawn_job_lane(&SpawnSpec {
-                        name: format!("drv-{name}-job-{jname}"),
+                        name: lane_name.clone(),
                         repo: name.clone(),
                         issue: 0,
                         role: jname.clone(),
-                        cwd: paths.worktree,
+                        cwd,
                         agent: rcfg.agent.clone(),
                         model: rcfg.model.clone(),
                         account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
                         prompt,
-                        env: BTreeMap::new(),
+                        env: rcfg.lane_env(),
+                        mcp_servers,
                     })
                 });
                 let (status, detail) = match spawn_res {
-                    Ok(lane) => ("spawned".into(), lane.name),
+                    Ok(lane) => {
+                        if let Some(running) = repo_job_lanes.as_mut() {
+                            running.push(lane.name.clone());
+                        }
+                        ("spawned".into(), lane.name)
+                    }
                     Err(e) => ("error".into(), e.to_string()),
                 };
                 drop(svc.append_event(
@@ -543,6 +630,26 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
         }
     }
     Ok(reports)
+}
+
+/// Why agent job lane `lane_name` must wait, or `None` when it may spawn now. `running` lists the repo's live job
+/// lanes (`None`: unknown, as when shed can't list them). A job whose previous lane is still live always waits:
+/// spawning it again would replace that lane mid-run.
+fn job_lane_wait(running: Option<&[String]>, lane_name: &str, max_job_lanes: usize) -> Option<String> {
+    let Some(running) = running else {
+        return Some("shed lane listing failed; not spawning job lanes blind".into());
+    };
+    if running.iter().any(|l| l == lane_name) {
+        return Some(format!("previous lane {lane_name} is still running"));
+    }
+    if running.len() >= max_job_lanes {
+        return Some(format!(
+            "{} of {max_job_lanes} job lane(s) running ({}); starting next tick",
+            running.len(),
+            running.join(", ")
+        ));
+    }
+    None
 }
 
 /// Generate `~/.config/drover/backup/litestream.yml` replicating `drover.db` + `extra_dbs` (e.g. `anvil.db`) to R2.

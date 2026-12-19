@@ -8,9 +8,10 @@ use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, PARK_OPTION};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
-use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
+use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
 use crate::worktree::{
-    branch_facts, ensure_issue_worktree, run_check_command, update_branch, BranchFacts, UpdateOutcome,
+    branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
+    UpdateOutcome,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,11 @@ pub struct DriveReport {
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
-    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)>;
+    /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
+    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
+
+    /// The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
+    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
 
     /// [`BranchFacts`] for each open PR head, keyed by head SHA. Default: none known.
     fn branch_facts(
@@ -64,8 +69,12 @@ impl WorktreeManager for GitWorktreeManager {
         Ok(paths.worktree)
     }
 
-    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
-        run_check_command(cwd, check_cmd)
+    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        run_check_command(cwd, check_cmd, env)
+    }
+
+    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
+        Ok(ensure_job_worktree(&self.work_dir, repo_name, cfg, job)?.worktree)
     }
 
     fn branch_facts(
@@ -162,6 +171,58 @@ const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 /// are cut to [`STAGE_NOTES_MAX_CHARS`]: a section near the top of a long note must still keep those children open.
 pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
 
+/// `workflow.notes` key holding the findings of the last failed review, verify or check run, for the next fix prompt.
+pub(crate) const LAST_FAILURE_NOTE: &str = "last_failure";
+
+/// `workflow.notes` key holding the head SHA [`LAST_FAILURE_NOTE`] was found at.
+pub(crate) const LAST_FAILURE_HEAD_NOTE: &str = "last_failure_head";
+
+/// Max characters of a failed review's output kept as its findings.
+const FINDINGS_MAX_CHARS: usize = 3000;
+
+/// Keep `findings` (what failed at `head`) for the next fix round.
+pub(crate) fn record_findings(entry: &mut QueueEntry, head: Option<&str>, findings: &str) {
+    if findings.trim().is_empty() {
+        return;
+    }
+    entry
+        .workflow
+        .notes
+        .insert(LAST_FAILURE_NOTE.into(), findings.trim().to_string());
+    match head {
+        Some(h) => entry
+            .workflow
+            .notes
+            .insert(LAST_FAILURE_HEAD_NOTE.into(), h.to_string()),
+        None => entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE),
+    };
+}
+
+fn clear_findings(entry: &mut QueueEntry) {
+    entry.workflow.notes.remove(LAST_FAILURE_NOTE);
+    entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
+}
+
+/// The fix-prompt section quoting the findings recorded at `head`. Findings from another head are stale (a later
+/// push was already checked or reviewed again), so they are left out.
+pub(crate) fn findings_section(entry: &QueueEntry, head: &str) -> String {
+    let Some(findings) = entry.workflow.notes.get(LAST_FAILURE_NOTE) else {
+        return String::new();
+    };
+    if entry
+        .workflow
+        .notes
+        .get(LAST_FAILURE_HEAD_NOTE)
+        .is_some_and(|h| !h.eq_ignore_ascii_case(head))
+    {
+        return String::new();
+    }
+    format!(
+        "\n## Findings to fix\nThe failed run at this head reported the points below. Address every one of them, \
+         and say in your final message how each was fixed.\n\n{findings}\n"
+    )
+}
+
 /// What every lane spawned for one repo shares.
 struct LaneCtx<'a> {
     repo_name: &'a str,
@@ -195,6 +256,7 @@ impl LaneCtx<'_> {
             (cfg.agent.clone(), cfg.model.clone())
         };
         let name = default_lane_name(self.repo_name, issue, role);
+        let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         self.lanes.spawn_lane(&SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
@@ -208,10 +270,35 @@ impl LaneCtx<'_> {
                 .clone()
                 .or_else(|| self.default_account.map(ToString::to_string)),
             prompt,
-            env: BTreeMap::new(),
+            env: cfg.lane_env(),
+            mcp_servers,
         })?;
         Ok(name)
     }
+}
+
+/// The impl prompt's Anvil PR step: `anvil prs create`, or the same fields sent by `POST`
+/// to `/api/v1/repos/{repo}/prs`, with `"issue": <N>` so Anvil links the PR to its issue.
+pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue: u64) -> String {
+    let base = cfg
+        .api_url
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:7781")
+        .trim_end_matches('/');
+    let repo = cfg.slug.rsplit('/').next().unwrap_or(&cfg.slug);
+    let body = json!({
+        "head_branch": branch,
+        "base_branch": cfg.integration,
+        "title": title,
+        "body": format!("Fixes #{issue}"),
+        "issue": issue,
+    })
+    .to_string()
+    .replace('\'', "'\\''");
+    format!(
+        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with `anvil prs create` (head `{branch}`, base `{}`, `--issue {issue}`) or its API:\n`curl -sS -X POST {base}/api/v1/repos/{repo}/prs -H 'Content-Type: application/json' -d '{body}'`\nKeep `\"issue\": {issue}` so Anvil links the PR to the issue. Exit cleanly once the PR is created.",
+        cfg.integration
+    )
 }
 
 fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
@@ -303,17 +390,27 @@ fn harvest_verdict(
     } else {
         entry.last_verdict = Some(v.to_string());
     }
-    let findings = tail_chars(out, 3000);
+    let findings = tail_chars(out, FINDINGS_MAX_CHARS);
     if v == "FAIL" {
-        if let Some(sha) = entry.head_sha.clone() {
-            record_failed_head(entry, &sha);
+        let head = entry.head_sha.clone();
+        if let Some(sha) = &head {
+            record_failed_head(entry, sha);
         }
         if !findings.is_empty() {
-            entry.workflow.notes.insert("last_failure".into(), findings.clone());
-            drop(host.comment_issue(entry.issue, &format!("### {stage} verdict: FAIL\n\n{findings}")));
+            record_findings(entry, head.as_deref(), &findings);
+            let at = match (entry.pr_number, head.as_deref()) {
+                (Some(pr), Some(h)) => format!(" on PR #{pr} at `{h}`"),
+                (Some(pr), None) => format!(" on PR #{pr}"),
+                (None, Some(h)) => format!(" at `{h}`"),
+                (None, None) => String::new(),
+            };
+            drop(host.comment_issue(
+                entry.issue,
+                &format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}"),
+            ));
         }
     } else {
-        entry.workflow.notes.remove("last_failure");
+        clear_findings(entry);
     }
     store.append_event(
         repo_name,
@@ -608,7 +705,8 @@ pub fn drive_repo_with_context(
         } else {
             120
         };
-        let read = lanes.read_lane(&lane_name, tail_lines);
+        // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
+        let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
             let out = read.unwrap_or_default();
             harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
@@ -881,10 +979,7 @@ pub fn drive_repo_with_context(
                 let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
                 let conv_section = format!("{}{}", ctx.conventions("impl", &cwd), stage_notes_section(entry));
                 let pr_howto = if cfg.provider == ProviderKind::Anvil {
-                    format!(
-                        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with:\n`anvil pr create --repo {repo_name} --head {branch} --base {} --title \"{title}\" --body \"Fixes #{}\" --issue {}`\nExit cleanly once the PR is created.",
-                        cfg.integration, entry.issue, entry.issue
-                    )
+                    anvil_pr_howto(cfg, &branch, &title, entry.issue)
                 } else {
                     format!(
                         "When finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
@@ -956,10 +1051,11 @@ pub fn drive_repo_with_context(
                 } else {
                     base_check_cmd.to_string()
                 };
-                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                let check_env = cfg.lane_env();
+                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                 if !ok && cfg.ci_flaky_retries > 0 {
                     for _ in 0..cfg.ci_flaky_retries {
-                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                         ok = retry_ok;
                         tail = retry_tail;
                         if ok {
@@ -967,11 +1063,17 @@ pub fn drive_repo_with_context(
                         }
                     }
                 }
+                let tail = cfg.scrub(&tail);
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
                 drop(host.post_commit_status(&head_sha, state, "drover/checks", desc));
                 if !ok {
                     record_failed_head(entry, &head_sha);
+                    record_findings(
+                        entry,
+                        Some(&head_sha),
+                        &format!("Check command `{effective_cmd}` failed:\n```\n{}\n```", tail.trim()),
+                    );
                 }
                 entry.stage = IssueStage::Checking;
                 entry.head_sha = Some(head_sha.clone());
@@ -1069,11 +1171,7 @@ pub fn drive_repo_with_context(
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
-                let failure_notes = entry
-                    .workflow
-                    .notes
-                    .get("last_failure")
-                    .map_or_default(|n| format!("\n## Latest review/check findings\n{n}\n"));
+                let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue,

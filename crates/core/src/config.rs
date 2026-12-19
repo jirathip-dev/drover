@@ -178,6 +178,10 @@ pub struct Config {
     pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
+    /// Milliseconds the daemon gathers event kicks (Shed lane events, Anvil webhooks, answered asks) before it
+    /// runs the drive tick they ask for, so a burst runs one tick.
+    #[serde(default = "default_kick_debounce_ms")]
+    pub kick_debounce_ms: u64,
     #[serde(default)]
     pub backup: Option<BackupConfig>,
     #[serde(default)]
@@ -382,6 +386,9 @@ pub struct RepoConfig {
     pub ci_flaky_retries: u32,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
+    /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
+    #[serde(default = "default_max_job_lanes")]
+    pub max_job_lanes: usize,
     /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -395,6 +402,21 @@ pub struct RepoConfig {
     pub review_agent: Option<String>,
     #[serde(default)]
     pub review_model: Option<String>,
+    /// Names that must never appear in this repo's public output (client and employer names). Given to check runs
+    /// and lanes as `$DROVER_PRIVATE_NAMES` (one per line), scrubbed from stored check and lane logs, never shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_names: Vec<String>,
+    /// Extra variables for this repo's check runs and lanes (`[repo.<name>.env]`). Never shown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// MCP servers each lane gets, by name from the worktree's `.mcp.json`. Lanes get only these, never the
+    /// user's global MCP servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+    /// Secret Anvil signs this repo's webhook deliveries with (`X-Anvil-Signature-256`); unset accepts unsigned
+    /// deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_secret: Option<String>,
 }
 
 impl Default for RepoConfig {
@@ -424,11 +446,16 @@ impl Default for RepoConfig {
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
             job: BTreeMap::new(),
+            max_job_lanes: default_max_job_lanes(),
             agent: default_agent(),
             model: None,
             account: None,
             review_agent: None,
             review_model: None,
+            private_names: Vec::new(),
+            env: BTreeMap::new(),
+            mcp: Vec::new(),
+            hook_secret: None,
         }
     }
 }
@@ -487,6 +514,35 @@ impl RepoConfig {
         }
     }
 
+    /// The `private_names` list as `$DROVER_PRIVATE_NAMES` takes it: trimmed, one per line, empties dropped.
+    #[must_use]
+    pub(crate) fn private_names_env(&self) -> String {
+        self.private_names
+            .iter()
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Variables every check run and lane of this repo gets: `[repo.<name>.env]`, then `$DROVER_PRIVATE_NAMES`
+    /// when `private_names` is set (it wins over an `env` entry of the same name).
+    #[must_use]
+    pub(crate) fn lane_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        let names = self.private_names_env();
+        if !names.is_empty() {
+            env.insert(PRIVATE_NAMES_ENV.to_string(), names);
+        }
+        env
+    }
+
+    /// `text` with every private name (ASCII case-insensitive) replaced by `***`.
+    #[must_use]
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        scrub_names(text, &self.private_names)
+    }
+
     pub fn load_token(&self) -> Result<Option<String>> {
         let Some(p) = &self.token_file else {
             return Ok(None);
@@ -514,6 +570,7 @@ impl Default for Config {
             mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
             mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
+            kick_debounce_ms: default_kick_debounce_ms(),
             backup: None,
             default_account: None,
             policy_file: None,
@@ -611,6 +668,38 @@ impl Config {
     }
 }
 
+/// The variable check runs and lanes read the private-names list from.
+pub(crate) const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
+
+/// `text` with every non-blank name in `names` (trimmed, ASCII case-insensitive) replaced by `***`.
+#[must_use]
+pub(crate) fn scrub_names(text: &str, names: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        out = replace_ascii_ci(&out, name, "***");
+    }
+    out
+}
+
+/// Replace each ASCII case-insensitive match of `needle` in `hay`. ASCII lowercasing keeps byte offsets, so the
+/// match offsets in the lowered copy are char boundaries of `hay` too.
+fn replace_ascii_ci(hay: &str, needle: &str, with: &str) -> String {
+    let (lower_hay, lower_needle) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    let mut out = String::with_capacity(hay.len());
+    let mut last = 0;
+    for (idx, m) in lower_hay.match_indices(&lower_needle) {
+        if let Some(kept) = hay.get(last..idx) {
+            out.push_str(kept);
+        }
+        out.push_str(with);
+        last = idx + m.len();
+    }
+    if let Some(rest) = hay.get(last..) {
+        out.push_str(rest);
+    }
+    out
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
@@ -659,6 +748,10 @@ fn default_cap() -> usize {
     4
 }
 
+fn default_max_job_lanes() -> usize {
+    1
+}
+
 fn default_max_heavy() -> usize {
     2
 }
@@ -701,6 +794,10 @@ fn default_health_timeout_secs() -> u64 {
 
 fn default_worktree_budget_gb() -> u64 {
     120
+}
+
+fn default_kick_debounce_ms() -> u64 {
+    500
 }
 
 fn default_sync_interval() -> String {

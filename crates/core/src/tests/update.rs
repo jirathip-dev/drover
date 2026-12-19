@@ -8,7 +8,7 @@ use crate::host::RepoHost;
 use crate::model::{CheckState, IssueStage, QueueEntry, StageVerdict, UpdateConflict};
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::{anyhow, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -297,8 +297,12 @@ impl WorktreeManager for ScriptedWorktree {
         Ok(PathBuf::from(format!("/tmp/drv-update-test-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str) -> Result<(bool, String)> {
+    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         Ok((true, "ok".into()))
+    }
+
+    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(format!("/tmp/drv-update-test-job-{job}")))
     }
 
     fn branch_facts(

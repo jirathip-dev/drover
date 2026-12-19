@@ -61,6 +61,30 @@ repo = "drover-ui"
 
 `ui_sync_repo` and `[self_update.ui]` are two ways to keep the UI current. Use one: `self-update` leaves a `ui_dir` that is inside a git checkout to `ui_sync_repo`.
 
+### Event-driven drive
+
+`drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays as a safety fallback):
+
+- **Shed lane events**: a lane's turn ends (`reply`), it runs `git push`, or it exits.
+- **Anvil webhooks**: `POST /api/v1/hooks/{repo}` (register with `anvil webhook add --repo <repo> http://127.0.0.1:7780/api/v1/hooks/<repo>`). When `hook_secret` is set, deliveries must carry a matching `X-Anvil-Signature-256`.
+- **Changes through drover**: an answered ask or a newly queued issue.
+
+Kicks that arrive within `kick_debounce_ms` (default 500) run as one tick.
+
+### Per-repo lane settings
+
+```toml
+[repo.my-repo]
+private_names = ["Client Co"]   # $DROVER_PRIVATE_NAMES for checks and lanes; scrubbed from stored logs
+mcp = ["docs"]                  # the only MCP servers lanes get, from the worktree's .mcp.json
+hook_secret = "…"               # optional Anvil webhook signing secret
+
+[repo.my-repo.env]              # extra variables for check runs and lanes
+FOO = "bar"
+```
+
+Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with `strictMcpConfig`.
+
 ## Jobs
 
 `drover jobs ls [--repo <r>]` lists every job of a repo; `drover jobs run [--repo <r>] [--force]` runs the due ones (`drover serve` does this on its own). Two jobs are built in:

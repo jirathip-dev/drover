@@ -1,0 +1,9 @@
+about = "L3: a merged issue never reopens; only an explicit revert of its landing applies to it"
+fix = "Kani found an event other than Unland admitted on a merged issue: fix admits in crates/laws/src/issue.rs, not the proof; changing the law itself is the owner's decision (Law: trailer)"
+budget_secs = 20
+setup = ["rust"]
+run = "{tool:kani} kani -p drover-laws --exact --harness proofs::merged_stays::only_a_revert_reopens"
+paths = ["crates/laws/Cargo.toml", "crates/laws/src/lib.rs", "crates/laws/src/issue.rs", "crates/laws/src/proofs/mod.rs", "crates/laws/src/proofs/merged_stays.rs"]
+
+[law]
+holds = ["crates/laws/src/proofs/merged_stays.rs"]
