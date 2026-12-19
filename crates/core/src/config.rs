@@ -150,6 +150,12 @@ pub struct RepoConfig {
     /// Pause scheduling new work for this repo.
     #[serde(default)]
     pub paused: bool,
+    /// Before a review lane, merge `origin/<integration>` into a PR branch that is behind it (default: on).
+    #[serde(default = "default_true")]
+    pub update_before_review: bool,
+    /// Hold a PR's review while an earlier-queued open PR touches the same files (default: on).
+    #[serde(default = "default_true")]
+    pub serialize_overlaps: bool,
     /// Mark repo builds as heavy (subject to global `max_heavy` cap).
     #[serde(default)]
     pub heavy: bool,
@@ -206,6 +212,8 @@ impl Default for RepoConfig {
             max_rounds: default_max_rounds(),
             auto_recovery: true,
             paused: false,
+            update_before_review: true,
+            serialize_overlaps: true,
             heavy: false,
             serial: Vec::new(),
             roles: default_roles(),

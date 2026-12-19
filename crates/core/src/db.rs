@@ -1,4 +1,4 @@
-use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry};
+use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS};
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -51,7 +51,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         answer TEXT,
         answered_by TEXT,
         created_at INTEGER NOT NULL,
-        answered_at INTEGER
+        answered_at INTEGER,
+        drive_owned INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
 
@@ -92,6 +93,7 @@ impl Store {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
+        add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
 
@@ -434,13 +436,28 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
+        self.insert_ask(repo, issue, kind, question, options, actor, false)
+    }
+
+    /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
+    /// unmarked (and so never reused) by a crash between two writes.
+    fn insert_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+        drive_owned: bool,
+    ) -> Result<AskRecord> {
         let now = Self::now_ts();
         let next_n: i64 = self.conn.query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
         self.conn.execute(
-            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8)",
             params![
                 id,
                 repo,
@@ -448,7 +465,8 @@ impl Store {
                 kind,
                 question,
                 opts_json,
-                now
+                now,
+                drive_owned
             ],
         )?;
         self.append_event(
@@ -471,6 +489,45 @@ impl Store {
             created_at: now,
             answered_at: None,
         })
+    }
+
+    /// Drive's own asks: reuses the oldest open drive-owned ask for the same `(repo, issue, kind)` so repeated
+    /// drive ticks keep one card instead of stacking duplicates, else opens a new drive-owned one. Explicit asks
+    /// from the CLI, API and MCP go through [`Store::create_ask`]: they are never merged into an existing card,
+    /// and drive never takes one over.
+    pub(crate) fn open_or_reuse_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
+            return Ok(existing);
+        }
+        // Only cards drive opened itself are reused; hand-made asks keep `drive_owned = 0`.
+        self.insert_ask(repo, issue, kind, question, options, actor, true)
+    }
+
+    /// The oldest open drive-owned ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
+    /// distinct fleet questions of one kind can be open at once.
+    fn find_open_ask(&self, repo: &str, issue: Option<u64>, kind: &str) -> Result<Option<AskRecord>> {
+        let Some(issue_n) = issue else {
+            return Ok(None);
+        };
+        let issue_i = i64::try_from(issue_n).map_err(|e| anyhow!("issue number {issue_n} out of range: {e}"))?;
+        self.conn
+            .query_row(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                 FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open' AND drive_owned = 1
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                params![repo, issue_i, kind],
+                parse_ask_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Returns all open asks — BOTH per-issue and fleet-wide (`issue: None`) — consistently across
@@ -535,16 +592,7 @@ impl Store {
             actor,
             &serde_json::json!({"id": id, "answer": resolved}),
         )?;
-        if let Some(issue_n) = existing.issue {
-            if let Some(mut entry) = self.queue_get(&existing.repo, issue_n)? {
-                if entry.stage == IssueStage::WaitingAsk {
-                    entry.stage = IssueStage::Queued;
-                    entry.waiting = None;
-                    entry.updated_at = now;
-                    self.queue_upsert(&entry)?;
-                }
-            }
-        }
+        self.apply_answer_to_queue(&existing, &resolved, actor, now)?;
         Ok(AskRecord {
             status: "answered".into(),
             answer: Some(resolved),
@@ -552,6 +600,58 @@ impl Store {
             answered_at: Some(now),
             ..existing
         })
+    }
+
+    /// Moves a `WaitingAsk` issue on after its ask is answered: a park answer parks it, any other answer
+    /// requeues it. Issues in any other stage (e.g. a live impl or review lane) are left alone.
+    ///
+    /// Drive opens its escalations once `max_rounds` is spent, so picking one of their round-granting options
+    /// ([`ROUND_GRANT_ANSWERS`]) on one of drive's own asks gives exactly one round back. Without that, the
+    /// requeued issue is still out of rounds and the next tick opens the same ask again. Any other answer (free
+    /// text, "Retry impl lane", a hand-made ask) requeues without crediting a round, so an issue only runs past
+    /// `max_rounds` when the owner explicitly grants a round.
+    fn apply_answer_to_queue(&self, ask: &AskRecord, resolved: &str, actor: &str, now: i64) -> Result<()> {
+        let Some(issue_n) = ask.issue else {
+            return Ok(());
+        };
+        let Some(mut entry) = self.queue_get(&ask.repo, issue_n)? else {
+            return Ok(());
+        };
+        if entry.stage != IssueStage::WaitingAsk {
+            return Ok(());
+        }
+        if is_park_answer(resolved) {
+            entry.stage = IssueStage::Parked;
+            entry.waiting = Some(format!("parked by ask {}", ask.id));
+            entry.updated_at = now;
+            self.queue_upsert(&entry)?;
+            self.append_event(
+                &ask.repo,
+                Some(issue_n),
+                "parked",
+                actor,
+                &serde_json::json!({"ask": ask.id, "answer": resolved}),
+            )?;
+        } else {
+            if is_round_grant_answer(resolved) && self.is_drive_owned(&ask.id)? {
+                entry.round = entry.round.saturating_sub(1);
+            }
+            entry.stage = IssueStage::Queued;
+            entry.waiting = None;
+            entry.updated_at = now;
+            self.queue_upsert(&entry)?;
+        }
+        Ok(())
+    }
+
+    /// Whether drive opened ask `id`. A missing row or NULL flag counts as hand-made, never an error, so an
+    /// answer can always move the issue out of `WaitingAsk`.
+    fn is_drive_owned(&self, id: &str) -> Result<bool> {
+        let owned: Option<Option<i64>> = self
+            .conn
+            .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(owned.flatten().is_some_and(|o| o != 0))
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
@@ -605,6 +705,20 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+}
+
+/// An ask answer that parks the issue: exactly one of [`PARK_ANSWERS`], case-insensitive and trimmed. Free text
+/// that merely starts with "park" (e.g. "Parking lot is fine, use B") does not park.
+fn is_park_answer(answer: &str) -> bool {
+    let a = answer.trim();
+    PARK_ANSWERS.iter().any(|p| a.eq_ignore_ascii_case(p))
+}
+
+/// An ask answer that grants one more fix round: exactly one of [`ROUND_GRANT_ANSWERS`], case-insensitive and
+/// trimmed.
+fn is_round_grant_answer(answer: &str) -> bool {
+    let a = answer.trim();
+    ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g))
 }
 
 fn hash_token(token: &str) -> String {

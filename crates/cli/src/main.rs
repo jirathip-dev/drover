@@ -343,6 +343,8 @@ async fn main() -> Result<()> {
                     max_rounds: 3,
                     auto_recovery: true,
                     paused,
+                    update_before_review: true,
+                    serialize_overlaps: true,
                     heavy,
                     serial: Vec::new(),
                     roles: vec!["impl".into(), "rev".into()],

@@ -1,7 +1,10 @@
-use crate::model::{CheckState, HostPr, IssueStage, QueueEntry};
+use crate::model::{
+    CheckState, HostPr, IssueStage, QueueEntry, ONE_MORE_ROUND_OPTION, PARK_FOR_INSPECTION_OPTION, PARK_OPTION,
+    REBASE_ROUND_OPTION,
+};
 use drover_laws::issue::{admits, Class, Phase};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::str::FromStr;
 
@@ -18,6 +21,17 @@ pub struct IssueFacts {
     pub pre_impl: Option<PreImplStage>,
     /// `verify` role enabled: merge needs a second drover-laws verdict stage.
     pub verify: bool,
+    /// The PR head is behind `origin/<integration>` and `update_before_review` is on.
+    pub behind: bool,
+    /// An earlier-queued open PR touches the same files and `serialize_overlaps` is on.
+    pub overlap: Option<Overlap>,
+}
+
+/// An earlier-queued open PR that changes some of the same files as this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlap {
+    pub issue: u64,
+    pub files: Vec<String>,
 }
 
 /// Optional stage that runs before the impl lane.
@@ -85,6 +99,11 @@ pub enum FlowAction {
     },
     SpawnImpl,
     RunChecks {
+        pr_number: u64,
+        head_sha: String,
+    },
+    /// Merge `origin/<integration>` into the PR branch before its review lane.
+    Update {
         pr_number: u64,
         head_sha: String,
     },
@@ -232,23 +251,29 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
     }
 
     if !pr.mergeable {
-        let next_round = e.round + 1;
-        return if next_round > facts.max_rounds {
-            FlowAction::EscalateAsk {
-                question: format!(
-                    "{}#{} (PR #{}) has merge conflicts with `{}` after {} rounds",
-                    e.repo, e.issue, pr.number, facts.integration, e.round
-                ),
-                options: vec!["Rebase in another fix round".into(), "Park issue".into()],
-            }
-        } else {
-            FlowAction::SpawnFix {
-                pr_number: pr.number,
-                head_sha: pr.head_sha.clone(),
-                next_round,
-                reason: format!("merge conflict with {}", facts.integration),
-            }
-        };
+        return fix_or_escalate(
+            facts,
+            pr,
+            format!("merge conflict with {}", facts.integration),
+            &format!("has merge conflicts with `{}`", facts.integration),
+        );
+    }
+    if let Some(conflict) = e
+        .workflow
+        .update_conflict
+        .as_ref()
+        .filter(|c| c.head.eq_ignore_ascii_case(&pr.head_sha))
+    {
+        let files = conflict.files.join(", ");
+        return fix_or_escalate(
+            facts,
+            pr,
+            format!("merging origin/{} conflicts in {files}", facts.integration),
+            &format!("conflicts with `origin/{}` in {files}", facts.integration),
+        );
+    }
+    if let Some(action) = before_review_lane(facts, pr) {
+        return action;
     }
 
     match facts.checks {
@@ -271,10 +296,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                         "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
-                    options: vec![
-                        "Give one more fix round".into(),
-                        "Park issue for owner inspection".into(),
-                    ],
+                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
                 };
             }
             return FlowAction::SpawnFix {
@@ -295,18 +317,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
     };
 
     let verdicts = stage_verdicts(facts);
-
-    let merge_facts = Facts {
-        base: pr.base_branch.as_bytes(),
-        integration: facts.integration.as_bytes(),
-        head,
-        evidence: Evidence::Reviewed {
-            updates: &[],
-            verdicts: &verdicts,
-            stages: if facts.verify { 2 } else { 1 },
-            ci_green: facts.checks == CheckState::Pass,
-        },
-    };
+    let merge_facts = laws_facts(facts, pr, head, &verdicts, facts.checks == CheckState::Pass);
 
     match grant(&merge_facts) {
         Ok(may_merge) => FlowAction::Merge {
@@ -348,10 +359,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                         "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
-                    options: vec![
-                        "Give one more fix round".into(),
-                        "Park issue for owner inspection".into(),
-                    ],
+                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
                 }
             } else {
                 FlowAction::SpawnFix {
@@ -366,6 +374,116 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             reason: "checks not green".into(),
         },
     }
+}
+
+/// A fix round for `reason`, or an owner ask once `max_rounds` is spent. `problem` completes the ask's question.
+fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
+    let e = &facts.entry;
+    let next_round = e.round + 1;
+    if next_round > facts.max_rounds {
+        FlowAction::EscalateAsk {
+            question: format!(
+                "{}#{} (PR #{}) {problem} after {} rounds",
+                e.repo, e.issue, pr.number, e.round
+            ),
+            options: vec![REBASE_ROUND_OPTION.into(), PARK_OPTION.into()],
+        }
+    } else {
+        FlowAction::SpawnFix {
+            pr_number: pr.number,
+            head_sha: pr.head_sha.clone(),
+            next_round,
+            reason,
+        }
+    }
+}
+
+/// When the next verdict lane is a review: hold it behind an overlapping earlier PR, or first
+/// update a branch that is behind `origin/<integration>`, so the review lands on a current head.
+///
+/// Verify is never preceded by an update: drover-laws walks no pure update once a verdict sits at
+/// the head, so updating between review and verify would cost a second review round.
+fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
+    if !matches!(facts.checks, CheckState::None | CheckState::Pass) {
+        return None;
+    }
+    let head = Sha::from_str(&pr.head_sha).ok()?;
+    let verdicts = stage_verdicts(facts);
+    let needs_review = matches!(
+        grant(&laws_facts(facts, pr, head, &verdicts, true)),
+        Err(Refused::NoVerdict
+            | Refused::StaleVerdict {
+                stage: None | Some(REVIEW_STAGE)
+            })
+    );
+    if !needs_review {
+        return None;
+    }
+    if let Some(o) = &facts.overlap {
+        return Some(FlowAction::Wait {
+            reason: format!(
+                "held behind #{} (both PRs change {}); review waits until it lands",
+                o.issue,
+                o.files.join(", ")
+            ),
+        });
+    }
+    facts.behind.then(|| FlowAction::Update {
+        pr_number: pr.number,
+        head_sha: pr.head_sha.clone(),
+    })
+}
+
+fn laws_facts<'a>(
+    facts: &'a IssueFacts,
+    pr: &'a HostPr,
+    head: Sha,
+    verdicts: &'a [Verdict],
+    ci_green: bool,
+) -> Facts<'a> {
+    Facts {
+        base: pr.base_branch.as_bytes(),
+        integration: facts.integration.as_bytes(),
+        head,
+        evidence: Evidence::Reviewed {
+            updates: &[],
+            verdicts,
+            stages: if facts.verify { 2 } else { 1 },
+            ci_green,
+        },
+    }
+}
+
+/// The earliest-queued other open PR that changes some of `me`'s files, if review should wait for it.
+///
+/// `touched` maps each issue with an open PR to the files it changes. A peer counts only while it can
+/// still land: not terminal, parked, waiting on an ask, or blocked on `me` (which would deadlock).
+#[must_use]
+pub(crate) fn find_overlap<S: BuildHasher>(
+    me: &QueueEntry,
+    entries: &[QueueEntry],
+    touched: &HashMap<u64, Vec<String>, S>,
+    asked: &HashSet<u64, S>,
+) -> Option<Overlap> {
+    let mine: BTreeSet<&String> = touched.get(&me.issue)?.iter().collect();
+    let mut peers: Vec<&QueueEntry> = entries
+        .iter()
+        .filter(|p| p.issue != me.issue && (p.position, p.issue) < (me.position, me.issue))
+        .filter(|p| !p.stage.is_terminal() && !matches!(p.stage, IssueStage::Parked | IssueStage::WaitingAsk))
+        .filter(|p| !asked.contains(&p.issue) && !p.blocked_by.contains(&me.issue))
+        .collect();
+    peers.sort_by_key(|p| (p.position, p.issue));
+    peers.into_iter().find_map(|p| {
+        let files: Vec<String> = touched
+            .get(&p.issue)?
+            .iter()
+            .filter(|f| mine.contains(f))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (!files.is_empty()).then_some(Overlap { issue: p.issue, files })
+    })
 }
 
 /// Start (or restart) work on an issue without an open PR: pending pre-impl stage first, then impl.

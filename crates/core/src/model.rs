@@ -2,6 +2,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Ask option that parks the issue, offered by drover's stuck-lane and conflict asks.
+pub(crate) const PARK_OPTION: &str = "Park issue";
+/// Ask option that parks the issue, offered by drover's failed-checks and failed-review escalations.
+pub(crate) const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
+/// Every answer that parks an issue (compared trimmed and case-insensitively). Each park option drover offers
+/// must be listed here, or picking it requeues the issue instead.
+pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
+/// Ask option that grants a fix round, offered by drover's failed-checks and failed-review escalations.
+pub(crate) const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
+/// Ask option that grants a fix round, offered by drover's conflict escalation.
+pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
+/// Every answer that gives a spent issue one more fix round (compared trimmed and case-insensitively). Any other
+/// non-park answer (free text, "Retry impl lane") requeues the issue without crediting a round.
+pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IssueStage {
@@ -175,6 +190,16 @@ pub struct WorkflowState {
     /// Latest verify-lane verdict (drover-laws check stage 1).
     #[serde(default)]
     pub verify: Option<StageVerdict>,
+    /// The last update attempt conflicted at this head; the next round is a fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_conflict: Option<UpdateConflict>,
+}
+
+/// Merging the integration branch into the PR at `head` conflicted in `files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConflict {
+    pub head: String,
+    pub files: Vec<String>,
 }
 
 /// A verdict given at one head SHA.

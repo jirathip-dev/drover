@@ -1,15 +1,17 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::flow::{
-    decide, effective_in_flight_cap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction, IssueFacts,
-    PreImplStage,
+    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction,
+    IssueFacts, PreImplStage,
 };
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict};
+use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, PARK_OPTION};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
-use crate::worktree::{ensure_issue_worktree, run_check_command};
+use crate::worktree::{
+    branch_facts, ensure_issue_worktree, run_check_command, update_branch, BranchFacts, UpdateOutcome,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +30,28 @@ pub struct DriveReport {
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
     fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)>;
+
+    /// [`BranchFacts`] for each open PR head, keyed by head SHA. Default: none known.
+    fn branch_facts(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        _heads: &[String],
+    ) -> Result<HashMap<String, BranchFacts>> {
+        Ok(HashMap::new())
+    }
+
+    /// Merge `origin/<integration>` into the PR branch at `head` and push it. Default: nothing to do.
+    fn update(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        _issue: u64,
+        _branch: &str,
+        _head: &str,
+    ) -> Result<UpdateOutcome> {
+        Ok(UpdateOutcome::UpToDate)
+    }
 }
 
 pub struct GitWorktreeManager {
@@ -42,6 +66,20 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
         run_check_command(cwd, check_cmd)
+    }
+
+    fn branch_facts(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        heads: &[String],
+    ) -> Result<HashMap<String, BranchFacts>> {
+        branch_facts(&self.work_dir, repo_name, cfg, heads)
+    }
+
+    fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
+        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
+        update_branch(cfg, &paths.worktree, branch, head)
     }
 }
 
@@ -202,6 +240,31 @@ fn stage_notes_section(entry: &QueueEntry) -> String {
     out
 }
 
+/// Close a merged issue on the host. A failure does not stop the merge bookkeeping, but it is logged as a
+/// `close-issue-failed` event and a report line so the still-open issue is visible.
+fn close_issue_best_effort(
+    host: &dyn RepoHost,
+    store: &Store,
+    actor: &str,
+    entry: &QueueEntry,
+    report: &mut DriveReport,
+) -> Result<()> {
+    if let Err(e) = host.close_issue(entry.issue) {
+        store.append_event(
+            &entry.repo,
+            Some(entry.issue),
+            "close-issue-failed",
+            actor,
+            &json!({"error": e.to_string()}),
+        )?;
+        report.actions.push(format!(
+            "{}#{}: closing the issue on the host failed: {e}",
+            entry.repo, entry.issue
+        ));
+    }
+    Ok(())
+}
+
 /// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
 fn harvest_verdict(
     store: &Store,
@@ -326,6 +389,90 @@ fn follow_through_pending(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
+/// [`BranchFacts`] per issue for every queued issue with an open PR, when an update or overlap rule is on.
+fn open_pr_facts(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    entries: &[QueueEntry],
+    all_prs: &[HostPr],
+    worktrees: &dyn WorktreeManager,
+) -> HashMap<u64, BranchFacts> {
+    if !cfg.update_before_review && !cfg.serialize_overlaps {
+        return HashMap::new();
+    }
+    let heads: Vec<(u64, String)> = entries
+        .iter()
+        .filter(|e| !e.stage.is_terminal())
+        .filter_map(|e| {
+            let pr = e
+                .pr_number
+                .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
+                .or_else(|| match_pr_for_issue(e.issue, all_prs))?;
+            pr.state.eq_ignore_ascii_case("open").then_some((e.issue, pr.head_sha))
+        })
+        .collect();
+    if heads.is_empty() {
+        return HashMap::new();
+    }
+    let shas: Vec<String> = heads.iter().map(|(_, h)| h.clone()).collect();
+    let by_head = worktrees.branch_facts(repo_name, cfg, &shas).unwrap_or_default();
+    heads
+        .into_iter()
+        .filter_map(|(issue, head)| by_head.get(&head).cloned().map(|f| (issue, f)))
+        .collect()
+}
+
+/// Run a [`FlowAction::Update`]: move the entry to the pushed merge, or record the conflict the next fix round resolves.
+fn run_update(
+    ctx: &LaneCtx,
+    store: &Store,
+    worktrees: &dyn WorktreeManager,
+    actor: &str,
+    entry: &mut QueueEntry,
+    branch: &str,
+    (pr_number, head_sha): (u64, String),
+    report: &mut DriveReport,
+) -> Result<()> {
+    let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
+    let (kind, note) = match worktrees.update(repo_name, ctx.cfg, entry.issue, branch, &head_sha) {
+        Ok(UpdateOutcome::Updated { head }) => {
+            entry.workflow.update_conflict = None;
+            entry.stage = IssueStage::Checking;
+            entry.head_sha = Some(head.clone());
+            entry.last_verdict = None;
+            entry.waiting = None;
+            ("pure-update", json!({"pr": pr_number, "from": head_sha, "to": head}))
+        }
+        Ok(UpdateOutcome::UpToDate) => ("update-noop", json!({"pr": pr_number, "head_sha": head_sha})),
+        Ok(UpdateOutcome::Conflict { files }) => {
+            entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
+            entry.workflow.update_conflict = Some(UpdateConflict {
+                head: head_sha.clone(),
+                files: files.clone(),
+            });
+            (
+                "update-conflict",
+                json!({"pr": pr_number, "head_sha": head_sha, "files": files}),
+            )
+        }
+        Err(err) => {
+            entry.waiting = Some(format!("update with {base} failed: {err}"));
+            (
+                "update-failed",
+                json!({"pr": pr_number, "head_sha": head_sha, "error": err.to_string()}),
+            )
+        }
+    };
+    entry.updated_at = Store::now_ts();
+    store.queue_upsert(entry)?;
+    store.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+    report.actions.push(format!(
+        "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
+        entry.issue
+    ));
+    Ok(())
+}
+
 pub fn drive_repo(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -424,7 +571,7 @@ pub fn drive_repo_with_context(
             if entry.stage == IssueStage::Impl && !has_open_pr {
                 entry.round += 1;
                 if entry.round >= cfg.max_rounds {
-                    drop(store.create_ask(
+                    drop(store.open_or_reuse_ask(
                         repo_name,
                         Some(entry.issue),
                         "owner",
@@ -432,7 +579,7 @@ pub fn drive_repo_with_context(
                             "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
                             entry.issue, entry.round
                         ),
-                        &["Retry impl lane".into(), "Park issue".into()],
+                        &["Retry impl lane".into(), PARK_OPTION.into()],
                         actor,
                     ));
                     entry.stage = IssueStage::WaitingAsk;
@@ -490,6 +637,9 @@ pub fn drive_repo_with_context(
         .count();
 
     let snapshot_entries = entries.clone();
+    let pr_facts = open_pr_facts(repo_name, cfg, &entries, &all_prs, worktrees);
+    let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, f)| (*i, f.files.clone())).collect();
+    let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
 
     for entry in &mut entries {
         if touched.contains(&entry.issue) {
@@ -558,6 +708,12 @@ pub fn drive_repo_with_context(
             max_rounds: cfg.max_rounds,
             pre_impl,
             verify: verify_enabled,
+            behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|f| f.behind),
+            overlap: if cfg.serialize_overlaps {
+                find_overlap(entry, &snapshot_entries, &pr_files, &asked)
+            } else {
+                None
+            },
         };
 
         let action = decide(&facts, can_start_new, &done_issues);
@@ -571,6 +727,8 @@ pub fn drive_repo_with_context(
             }
             FlowAction::MarkMerged => {
                 let pr_number = entry.pr_number;
+                // Best-effort: a PR merged outside drover still closes its issue on the host.
+                close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -768,6 +926,19 @@ pub fn drive_repo_with_context(
                     if ok { "passed" } else { "failed" }
                 ));
             }
+            FlowAction::Update { pr_number, head_sha } => {
+                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                run_update(
+                    &ctx,
+                    store,
+                    worktrees,
+                    actor,
+                    entry,
+                    &branch,
+                    (pr_number, head_sha),
+                    &mut report,
+                )?;
+            }
             FlowAction::SpawnReview { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
@@ -845,6 +1016,7 @@ pub fn drive_repo_with_context(
                 entry.head_sha = Some(head_sha);
                 entry.last_verdict = None;
                 entry.workflow.verify = None;
+                entry.workflow.update_conflict = None;
                 entry.lane = Some(lane_name.clone());
                 entry.waiting = Some(reason.clone());
                 entry.updated_at = Store::now_ts();
@@ -863,11 +1035,43 @@ pub fn drive_repo_with_context(
             }
             FlowAction::Merge { pr_number, grant } => {
                 let sha_str = grant.head().to_string();
-                host.merge_pr(pr_number, &grant)?;
+                if let Err(err) = host.merge_pr(pr_number, &grant) {
+                    let msg = format!("{err:#}");
+                    store.append_event(
+                        repo_name,
+                        Some(entry.issue),
+                        "merge-failed",
+                        actor,
+                        &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
+                    )?;
+                    let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                    let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                    let prompt = format!(
+                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\nPush the resolved branch to `{branch}`.",
+                        entry.issue,
+                        cfg.integration,
+                        ctx.conventions("fix", &cwd),
+                    );
+                    let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
+                    entry.stage = IssueStage::Fix;
+                    entry.round += 1;
+                    entry.lane = Some(lane_name.clone());
+                    entry.waiting = Some("merge conflict — rebasing".into());
+                    entry.last_verdict = None;
+                    entry.updated_at = Store::now_ts();
+                    store.queue_upsert(entry)?;
+                    report.actions.push(format!(
+                        "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
+                        entry.issue
+                    ));
+                    continue;
+                }
                 drop(host.comment_issue(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
                 ));
+                // Best-effort: hosts merging into a non-default branch do not auto-close `Fixes #N`.
+                close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -910,7 +1114,8 @@ pub fn drive_repo_with_context(
                 )?;
             }
             FlowAction::EscalateAsk { question, options } => {
-                let ask = store.create_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
+                let ask =
+                    store.open_or_reuse_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
                 entry.stage = IssueStage::WaitingAsk;
                 entry.waiting = Some(format!("ask {}", ask.id));
                 entry.updated_at = Store::now_ts();
