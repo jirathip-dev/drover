@@ -29,6 +29,8 @@ pub struct DroverService {
     push_transport: Arc<dyn PushTransport>,
     /// Send pushes on the calling thread instead of a background one (tests).
     push_inline: bool,
+    /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
+    drive_lock: Option<PathBuf>,
 }
 
 impl DroverService {
@@ -38,6 +40,7 @@ impl DroverService {
 
     pub fn open_with_path(config: Config, config_path: Option<PathBuf>) -> Result<Self> {
         let store = Store::open(&config.state_db)?;
+        let config_state_db = config.state_db.clone();
         let lanes: Arc<dyn LaneRunner> = Arc::new(ShedRunner::new(config.shed_socket.clone()));
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
             work_dir: config.work_dir.clone(),
@@ -53,6 +56,7 @@ impl DroverService {
             cached_hosts: Mutex::new(HashMap::new()),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
+            drive_lock: Some(drive_lock_path(&config_state_db)),
         })
     }
 
@@ -73,6 +77,7 @@ impl DroverService {
             cached_hosts: Mutex::new(HashMap::new()),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
+            drive_lock: None,
         }
     }
 
@@ -347,7 +352,7 @@ impl DroverService {
                 .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
                 .count();
             let cfg_all = self.read_cfg()?;
-            let in_flight_cap: usize = cfg_all.repo.values().map(|r| r.max_in_flight).sum();
+            let in_flight_cap = active_in_flight_cap(&cfg_all);
             let rounds_per_issue = if avg_rounds_ev > 1.0 {
                 avg_rounds_ev
             } else {
@@ -411,6 +416,8 @@ impl DroverService {
     }
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
+        // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
+        let _drive_guard = self.drive_lock.as_deref().map(acquire_drive_lock).transpose()?;
         let cfg_all = self.read_cfg()?;
         let targets: Vec<String> = match repo {
             Some(r) => {
@@ -450,7 +457,7 @@ impl DroverService {
             let host = self.host(&name)?;
             // The asks this drive opened: diffed under the same store lock as the drive itself, so an ask an API
             // caller or an overlapping drive opens (and pushes) is never counted here too.
-            let (rep, opened) = self.with_store(|store| {
+            let drive = self.with_store(|store| {
                 let before: HashSet<String> = store.list_asks(Some(&name), true)?.into_iter().map(|a| a.id).collect();
                 let rep = drive_repo_with_context(
                     &name,
@@ -470,12 +477,28 @@ impl DroverService {
                     .filter(|a| !before.contains(&a.id))
                     .collect();
                 Ok((rep, opened))
-            })?;
-            // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
-            for ask in &opened {
-                self.push_notify(&name, PushMessage::for_ask(ask));
-            }
-            let rep = rep?;
+            });
+            // One repo's failure is logged and skipped so the other repos still drive.
+            let rep = drive.and_then(|(rep, opened)| {
+                // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+                for ask in &opened {
+                    self.push_notify(&name, PushMessage::for_ask(ask));
+                }
+                rep
+            });
+            let rep = match rep {
+                Ok(rep) => rep,
+                Err(err) => {
+                    drop(self.append_event(
+                        &name,
+                        None,
+                        "drive-error",
+                        actor,
+                        &serde_json::json!({ "error": format!("{err:#}") }),
+                    ));
+                    continue;
+                }
+            };
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
             if spawned {
                 if cfg.heavy {
@@ -685,4 +708,32 @@ fn record_delivery(store: &Store, repo: &str, msg: &PushMessage, report: &Delive
         }),
     )?;
     Ok(())
+}
+
+/// `<state_dir>/drive.lock`, next to the state database.
+fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
+    state_db
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("drive.lock"), |d| d.join("drive.lock"))
+}
+
+/// Blocks until this process holds the exclusive advisory lock on `path`; released when the file drops.
+fn acquire_drive_lock(path: &std::path::Path) -> Result<std::fs::File> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| anyhow!("open drive lock {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+fn active_in_flight_cap(cfg: &Config) -> usize {
+    cfg.repo.values().filter(|r| !r.paused).map(|r| r.max_in_flight).sum()
 }
