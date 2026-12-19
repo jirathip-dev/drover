@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn drive_asks_reuse_an_open_ask_for_same_repo_issue_kind() -> Result<()> {
         let store = Store::open_memory()?;
-        let first = waiting_ask(&store, 9)?;
+        let first = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck: retry or park?", &[], "drover")?;
         let again = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck again?", &[], "drover")?;
         assert_eq!(again.id, first.id);
         assert_eq!(again.question, first.question);
@@ -403,6 +403,44 @@ mod tests {
         let a = store.open_or_reuse_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
         let b = store.open_or_reuse_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
         assert_ne!(a.id, b.id);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_never_takes_over_an_ask_opened_by_hand() -> Result<()> {
+        let store = Store::open_memory()?;
+        // A person opens an ask by hand (CLI, `/api/v1/asks` or MCP) with the same `(repo, issue, kind)` drive uses.
+        let manual = store.create_ask("demo", Some(5), "escalate", "Should we split this issue?", &[], "cli")?;
+        let drive = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review — proceed?", &[], "drover")?;
+        assert_ne!(drive.id, manual.id, "drive must not reuse a hand-made ask");
+        assert_eq!(drive.question, "Failed review — proceed?");
+        // Drive still dedups against its own card.
+        let again = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review again?", &[], "drover")?;
+        assert_eq!(again.id, drive.id);
+        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_owned_column_is_added_to_an_old_asks_table() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-asks-migrate-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        {
+            let conn = rusqlite::Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE asks (id TEXT PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, kind TEXT NOT NULL,
+                 question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', answer TEXT,
+                 answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER);
+                 INSERT INTO asks (id, repo, issue, kind, question, options, created_at)
+                 VALUES ('q1', 'demo', 2, 'escalate', 'Old card', '[]', 0);",
+            )?;
+        }
+        let store = Store::open(&path)?;
+        // Rows from before the column existed are treated as hand-made and never reused.
+        let drive = store.open_or_reuse_ask("demo", Some(2), "escalate", "New card", &[], "drover")?;
+        assert_ne!(drive.id, "q1");
+        drop(store);
+        drop(std::fs::remove_file(&path));
         Ok(())
     }
 

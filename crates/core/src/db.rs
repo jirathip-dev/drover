@@ -72,7 +72,8 @@ impl Store {
                 answer TEXT,
                 answered_by TEXT,
                 created_at INTEGER NOT NULL,
-                answered_at INTEGER
+                answered_at INTEGER,
+                drive_owned INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
 
@@ -84,6 +85,7 @@ impl Store {
             );",
         )?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
+        add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
 
@@ -424,9 +426,10 @@ impl Store {
         })
     }
 
-    /// Drive's own asks: reuses the oldest open ask for the same `(repo, issue, kind)` so repeated drive
-    /// ticks keep one card instead of stacking duplicates, else opens a new one. Explicit asks from the CLI,
-    /// API and MCP go through [`Store::create_ask`] and are never merged into an existing card.
+    /// Drive's own asks: reuses the oldest open drive-owned ask for the same `(repo, issue, kind)` so repeated
+    /// drive ticks keep one card instead of stacking duplicates, else opens a new drive-owned one. Explicit asks
+    /// from the CLI, API and MCP go through [`Store::create_ask`]: they are never merged into an existing card,
+    /// and drive never takes one over.
     pub(crate) fn open_or_reuse_ask(
         &self,
         repo: &str,
@@ -439,10 +442,14 @@ impl Store {
         if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
             return Ok(existing);
         }
-        self.create_ask(repo, issue, kind, question, options, actor)
+        let ask = self.create_ask(repo, issue, kind, question, options, actor)?;
+        // Only cards drive opened itself are reused; hand-made asks keep the default `drive_owned = 0`.
+        self.conn
+            .execute("UPDATE asks SET drive_owned = 1 WHERE id = ?1", params![ask.id])?;
+        Ok(ask)
     }
 
-    /// The oldest open ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
+    /// The oldest open drive-owned ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
     /// distinct fleet questions of one kind can be open at once.
     fn find_open_ask(&self, repo: &str, issue: Option<u64>, kind: &str) -> Result<Option<AskRecord>> {
         let Some(issue_n) = issue else {
@@ -452,7 +459,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
-                 FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open'
+                 FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open' AND drive_owned = 1
                  ORDER BY created_at ASC, rowid ASC LIMIT 1",
                 params![repo, issue_i, kind],
                 parse_ask_row,
