@@ -530,6 +530,7 @@ impl DroverService {
         let _lock = crate::mirror_watch::pass_lock(&crate::mirror_watch::lock_path(&cfg))?;
         let gh = crate::mirror_watch::GhCli {
             timeout: cfg.mirror_watch_timeout(),
+            upload_timeout: cfg.mirror_upload_timeout(),
         };
         crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
     }

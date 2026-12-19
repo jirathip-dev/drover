@@ -36,6 +36,11 @@ const STATE_KINDS: [&str; 5] = [
 /// Calls the GitHub CLI; swapped for a scripted fake in tests.
 pub trait GhRunner: Send + Sync {
     fn gh(&self, args: &[String]) -> Result<String>;
+
+    /// A call that sends release assets (`gh release create` / `gh release upload`), which can take far longer.
+    fn gh_upload(&self, args: &[String]) -> Result<String> {
+        self.gh(args)
+    }
 }
 
 /// How often a running `gh` or `git` call is polled for exit.
@@ -89,25 +94,34 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
-/// The real `gh` binary on `PATH`; each call is killed after `timeout`.
+/// The real `gh` binary on `PATH`; each call is killed after `timeout`, asset transfers after `upload_timeout`.
 pub struct GhCli {
     pub timeout: Duration,
+    pub upload_timeout: Duration,
 }
 
 impl GhRunner for GhCli {
     fn gh(&self, args: &[String]) -> Result<String> {
-        let out = run_capture(Command::new("gh").args(args), self.timeout)
-            .with_context(|| format!("running gh {}", args.first().map_or("", String::as_str)))?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "gh {} failed ({}): {}",
-                args.first().map_or("", String::as_str),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        gh_with_timeout(args, self.timeout)
     }
+
+    fn gh_upload(&self, args: &[String]) -> Result<String> {
+        gh_with_timeout(args, self.upload_timeout)
+    }
+}
+
+fn gh_with_timeout(args: &[String], timeout: Duration) -> Result<String> {
+    let out = run_capture(Command::new("gh").args(args), timeout)
+        .with_context(|| format!("running gh {}", args.first().map_or("", String::as_str)))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "gh {} failed ({}): {}",
+            args.first().map_or("", String::as_str),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +257,25 @@ fn release_event(events: &[EventRecord], kind: &str, slug: &str, tag: &str, sha:
             && e.data.get("tag").and_then(|v| v.as_str()) == Some(tag)
             && sha.is_none_or(|s| e.data.get("sha").and_then(|v| v.as_str()) == Some(s))
     })
+}
+
+/// GitHub release ids drover's own failed `gh release create` calls left behind for `tag` on `slug`.
+fn drover_release_ids<'e>(events: &'e [EventRecord], slug: &str, tag: &str) -> BTreeSet<&'e str> {
+    events
+        .iter()
+        .filter(|e| {
+            e.kind == "release-create-attempt"
+                && e.data.get("mirror").and_then(|v| v.as_str()) == Some(slug)
+                && e.data.get("tag").and_then(|v| v.as_str()) == Some(tag)
+        })
+        .filter_map(|e| e.data.get("release_id").and_then(|v| v.as_str()))
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// `gh api repos/<slug>/commits/<sha>` failed because GitHub doesn't have the commit (yet).
+fn commit_not_found(err: &str) -> bool {
+    err.contains("HTTP 422") || err.contains("HTTP 404") || err.contains("No commit found")
 }
 
 /// Tags that existed when `publish_releases` was first seen on `slug`; those are never published.
@@ -478,14 +511,18 @@ impl Pass<'_> {
         (tag, sha): (&str, &str),
     ) -> Result<()> {
         if existing.contains(tag) {
-            if !release_event(&self.events, "release-create-attempt", slug, tag, None) {
+            let view = match self.view_release(slug, tag) {
+                Ok(v) => v,
+                Err(e) => return self.release_failed(slug, tag, sha, &e),
+            };
+            if !drover_release_ids(&self.events, slug, tag).contains(view.id.as_str()) {
                 // Made by someone else (e.g. a maintainer's draft): never touched.
                 return self.record_release(slug, tag, sha, None, "release already on GitHub, not made by drover");
             }
             // Our `gh release create` whose asset upload failed leaves a draft or partial release behind.
-            return match self.complete_release(m, slug, tag) {
-                Ok(Some(url)) => self.record_release(slug, tag, sha, Some(url), "completed"),
-                Ok(None) => self.record_release(slug, tag, sha, None, "release already complete on GitHub"),
+            return match self.complete_release(m, slug, tag, &view) {
+                Ok(true) => self.record_release(slug, tag, sha, Some(view.url), "completed"),
+                Ok(false) => self.record_release(slug, tag, sha, None, "release already complete on GitHub"),
                 Err(e) => self.release_failed(slug, tag, sha, &e),
             };
         }
@@ -494,26 +531,50 @@ impl Pass<'_> {
             .gh
             .gh(&strs(&["api", &format!("repos/{slug}/commits/{sha}"), "--jq", ".sha"]))
         {
+            let msg = format!("{e:#}");
+            // Only GitHub saying it lacks the commit means "wait"; an auth, rate-limit or network failure is an error.
+            if !commit_not_found(&msg) {
+                return self.release_failed(slug, tag, sha, &e);
+            }
             self.report(
                 slug,
                 "release",
                 tag,
                 "pending",
-                format!("commit {sha} not on mirror yet: {e:#}"),
+                format!("commit {sha} not on mirror yet: {msg}"),
             );
             return Ok(());
         }
-        // Recorded first so a release left half-made by this call is known to be drover's and finished later.
-        if !release_event(&self.events, "release-create-attempt", slug, tag, None) {
-            self.append_state(
-                "release-create-attempt",
-                json!({ "mirror": slug, "tag": tag, "sha": sha }),
-            )?;
-        }
         match self.create_release(bare, m, slug, (tag, sha)) {
             Ok(url) => self.record_release(slug, tag, sha, Some(url), "created"),
-            Err(e) => self.release_failed(slug, tag, sha, &e),
+            Err(e) => {
+                // A create that fails part-way (asset upload, timeout) can leave a draft behind. Remember that
+                // release by its id, so a later pass finishes it, and only it: a release someone else makes for
+                // this tag afterwards has another id and is never touched.
+                if let Ok(view) = self.view_release(slug, tag) {
+                    if !view.id.is_empty() {
+                        self.append_state(
+                            "release-create-attempt",
+                            json!({ "mirror": slug, "tag": tag, "sha": sha, "release_id": view.id }),
+                        )?;
+                    }
+                }
+                self.release_failed(slug, tag, sha, &e)
+            }
         }
+    }
+
+    fn view_release(&self, slug: &str, tag: &str) -> Result<GhReleaseView> {
+        let raw = self.gh.gh(&strs(&[
+            "release",
+            "view",
+            tag,
+            "-R",
+            slug,
+            "--json",
+            "id,assets,isDraft,url",
+        ]))?;
+        serde_json::from_str(&raw).with_context(|| format!("parsing `gh release view {tag}` for {slug}"))
     }
 
     /// Retried every pass, but logged once per tag and commit so the event log doesn't fill up.
@@ -529,21 +590,10 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Finish a release already on GitHub: upload local assets it lacks and publish it if still a draft.
-    /// `Some(url)` when something was completed, `None` when there was nothing to do.
-    fn complete_release(&self, m: &MirrorConfig, slug: &str, tag: &str) -> Result<Option<String>> {
+    /// Finish drover's release `view`, already on GitHub: upload local assets it lacks and publish it if still a
+    /// draft. `true` when something was completed, `false` when there was nothing to do.
+    fn complete_release(&self, m: &MirrorConfig, slug: &str, tag: &str, view: &GhReleaseView) -> Result<bool> {
         let assets = release_assets(m.releases_dir.as_deref(), tag);
-        let raw = self.gh.gh(&strs(&[
-            "release",
-            "view",
-            tag,
-            "-R",
-            slug,
-            "--json",
-            "assets,isDraft,url",
-        ]))?;
-        let view: GhReleaseView =
-            serde_json::from_str(&raw).with_context(|| format!("parsing `gh release view {tag}` for {slug}"))?;
         let have: BTreeSet<&str> = view.assets.iter().map(|a| a.name.as_str()).collect();
         let missing: Vec<String> = assets
             .into_iter()
@@ -554,19 +604,19 @@ impl Pass<'_> {
             })
             .collect();
         if missing.is_empty() && !view.is_draft {
-            return Ok(None);
+            return Ok(false);
         }
         if !missing.is_empty() {
             let mut args = strs(&["release", "upload", tag]);
             args.extend(missing);
             args.extend(strs(&["-R", slug]));
-            self.gh.gh(&args)?;
+            self.gh.gh_upload(&args)?;
         }
         if view.is_draft {
             self.gh
                 .gh(&strs(&["release", "edit", tag, "-R", slug, "--draft=false"]))?;
         }
-        Ok(Some(view.url))
+        Ok(true)
     }
 
     /// Mark `tag` done: `published` with its `url`, else `skipped` for `reason`.
@@ -581,16 +631,21 @@ impl Pass<'_> {
     }
 
     fn create_release(&self, bare: &str, m: &MirrorConfig, slug: &str, (tag, sha): (&str, &str)) -> Result<String> {
-        let notes = git_out(bare, &["tag", "-l", "--format=%(contents)", tag], self.timeout)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("Release {tag}"));
+        // Subject and body only: `%(contents)` would also carry a signed tag's PGP signature block.
+        let notes = git_out(
+            bare,
+            &["tag", "-l", "--format=%(contents:subject)%0a%0a%(contents:body)", tag],
+            self.timeout,
+        )
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Release {tag}"));
         let mut args = strs(&["release", "create", tag]);
         args.extend(release_assets(m.releases_dir.as_deref(), tag));
         args.extend(strs(&["-R", slug, "--title", tag, "--notes", &notes, "--target", sha]));
         if m.is_prerelease(tag) {
             args.push("--prerelease".into());
         }
-        let out = self.gh.gh(&args)?;
+        let out = self.gh.gh_upload(&args)?;
         Ok(out
             .lines()
             .map(str::trim)
@@ -608,6 +663,8 @@ struct GhRelease {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhReleaseView {
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     assets: Vec<GhAsset>,
     #[serde(default)]
@@ -645,7 +702,7 @@ fn local_tags(git_dir: &str, timeout: Duration) -> Result<Vec<String>> {
         &[
             "for-each-ref",
             "--sort=creatordate",
-            "--format=%(refname:short)",
+            "--format=%(refname:lstrip=2)",
             "refs/tags",
         ],
         timeout,

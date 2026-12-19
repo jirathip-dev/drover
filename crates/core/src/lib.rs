@@ -586,12 +586,18 @@ mod tests {
         ci_run_id: std::sync::atomic::AtomicU64,
         /// The mirror doesn't have any commit yet (`gh api repos/../commits/<sha>` fails).
         commit_missing: std::sync::atomic::AtomicBool,
-        /// `gh release create` fails.
+        /// `gh api repos/../commits/<sha>` fails for a reason other than a missing commit.
+        commit_probe_fails: std::sync::atomic::AtomicBool,
+        /// `gh release create` fails before making anything.
         create_fails: std::sync::atomic::AtomicBool,
+        /// `gh release create` makes a draft (holding `notes.txt` only), then fails uploading the rest.
+        create_leaves_draft: std::sync::atomic::AtomicBool,
         /// Staging also has a red `lint` push run.
         extra_red: std::sync::atomic::AtomicBool,
-        /// Every tag already has a release on GitHub, left as a draft with no assets.
-        draft_exists: std::sync::atomic::AtomicBool,
+        /// Releases on GitHub: tag -> release id (each a draft holding `notes.txt`).
+        releases: std::sync::Mutex<BTreeMap<String, String>>,
+        /// Calls made through `gh_upload` (the long asset-transfer timeout).
+        upload_calls: std::sync::Mutex<Vec<String>>,
         /// The mirror has no `nightly.yml` workflow.
         no_nightly_workflow: std::sync::atomic::AtomicBool,
     }
@@ -602,9 +608,12 @@ mod tests {
                 calls: std::sync::Mutex::new(Vec::new()),
                 ci_run_id: std::sync::atomic::AtomicU64::new(50),
                 commit_missing: std::sync::atomic::AtomicBool::new(false),
+                commit_probe_fails: std::sync::atomic::AtomicBool::new(false),
                 create_fails: std::sync::atomic::AtomicBool::new(false),
+                create_leaves_draft: std::sync::atomic::AtomicBool::new(false),
                 extra_red: std::sync::atomic::AtomicBool::new(false),
-                draft_exists: std::sync::atomic::AtomicBool::new(false),
+                releases: std::sync::Mutex::new(BTreeMap::new()),
+                upload_calls: std::sync::Mutex::new(Vec::new()),
                 no_nightly_workflow: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -633,6 +642,41 @@ mod tests {
         }
 
         /// `gh workflow list`.
+        /// A maintainer's hand-made draft release for `tag`.
+        fn add_release(&self, tag: &str, id: &str) -> Result<()> {
+            self.releases
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?
+                .insert(tag.into(), id.into());
+            Ok(())
+        }
+
+        fn release_list(&self) -> Result<String> {
+            let r = self.releases.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let tags: Vec<serde_json::Value> = r.keys().map(|t| serde_json::json!({ "tagName": t })).collect();
+            Ok(serde_json::Value::Array(tags).to_string())
+        }
+
+        fn release_view(&self, tag: &str) -> Result<String> {
+            let r = self.releases.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let id = r.get(tag).ok_or_else(|| anyhow::anyhow!("release not found"))?;
+            Ok(format!(
+                r#"{{"id":"{id}","assets":[{{"name":"notes.txt"}}],"isDraft":true,"url":"https://github.com/o/r/releases/tag/{tag}"}}"#
+            ))
+        }
+
+        fn release_create(&self, tag: &str) -> Result<String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.create_fails.load(SeqCst) {
+                return Err(anyhow::anyhow!("HTTP 502"));
+            }
+            if self.create_leaves_draft.load(SeqCst) {
+                self.add_release(tag, &format!("RE_drover_{tag}"))?;
+                return Err(anyhow::anyhow!("uploading app.tar.gz: connection reset"));
+            }
+            Ok(format!("https://github.com/o/r/releases/tag/{tag}\n"))
+        }
+
         fn workflow_list(&self) -> String {
             if self.no_nightly_workflow.load(std::sync::atomic::Ordering::SeqCst) {
                 r#"[{"name":"ci","path":".github/workflows/ci.yml"}]"#.into()
@@ -654,37 +698,36 @@ mod tests {
             if joined.starts_with("workflow list") {
                 return Ok(self.workflow_list());
             }
-            let drafts = self.draft_exists.load(std::sync::atomic::Ordering::SeqCst);
+            let tag = args.get(2).cloned().unwrap_or_default();
             if joined.starts_with("release list") {
-                return Ok(if drafts {
-                    r#"[{"tagName":"v1.0"},{"tagName":"v4.0"},{"tagName":"v5.0"}]"#.into()
-                } else {
-                    "[]".into()
-                });
+                return self.release_list();
             }
             if joined.starts_with("release view") {
-                let tag = args.get(2).cloned().unwrap_or_default();
-                return Ok(format!(
-                    r#"{{"assets":[{{"name":"notes.txt"}}],"isDraft":true,"url":"https://github.com/o/r/releases/tag/{tag}"}}"#
-                ));
+                return self.release_view(&tag);
             }
             if joined.starts_with("release upload") || joined.starts_with("release edit") {
                 return Ok(String::new());
             }
             if joined.starts_with("api repos/o/r/commits/") {
+                if self.commit_probe_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 401: Bad credentials"));
+                }
                 if self.commit_missing.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(anyhow::anyhow!("HTTP 422: No commit found"));
                 }
                 return Ok("sha\n".into());
             }
             if joined.starts_with("release create") {
-                if self.create_fails.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(anyhow::anyhow!("HTTP 502"));
-                }
-                let tag = args.get(2).cloned().unwrap_or_default();
-                return Ok(format!("https://github.com/o/r/releases/tag/{tag}\n"));
+                return self.release_create(&tag);
             }
             Err(anyhow::anyhow!("unexpected gh call: {joined}"))
+        }
+
+        fn gh_upload(&self, args: &[String]) -> Result<String> {
+            if let Ok(mut c) = self.upload_calls.lock() {
+                c.push(args.join(" "));
+            }
+            self.gh(args)
         }
     }
 
@@ -970,6 +1013,37 @@ mod tests {
         Ok(())
     }
 
+    /// Asset transfers (create with assets, upload) went through the long upload timeout; quick calls didn't.
+    fn assert_long_timeout_for_asset_transfers(gh: &FakeGh) -> Result<()> {
+        let long = gh.upload_calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
+        assert_eq!(long.len(), 2, "{long:?}");
+        assert!(
+            long.first().is_some_and(|c| c.starts_with("release create v4.0")),
+            "{long:?}"
+        );
+        assert!(
+            long.get(1).is_some_and(|c| c.starts_with("release upload v4.0")),
+            "{long:?}"
+        );
+        Ok(())
+    }
+
+    /// A skipped release keeps a real `url` field (none) and says why in `reason`.
+    fn assert_skipped_record(svc: &DroverService, tag: &str) -> Result<()> {
+        let skipped = svc
+            .recent_events(Some("demo"), 500)?
+            .into_iter()
+            .find(|e| e.kind == "release-published" && e.data.get("tag").and_then(|v| v.as_str()) == Some(tag))
+            .ok_or_else(|| anyhow::anyhow!("no {tag} record"))?;
+        assert_eq!(skipped.data.get("url"), Some(&serde_json::Value::Null));
+        assert!(skipped
+            .data
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.contains("not made by drover")));
+        Ok(())
+    }
+
     #[test]
     fn mirror_watch_completes_only_its_own_half_published_release() -> Result<()> {
         use crate::mirror_watch::watch_mirrors;
@@ -995,14 +1069,14 @@ mod tests {
         push_new_tag(&tmp, &bare, "v4.0", "Four")?;
 
         // Drover's `gh release create` fails part-way (asset upload), leaving a draft behind.
-        gh.create_fails.store(true, SeqCst);
+        gh.create_leaves_draft.store(true, SeqCst);
         watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert_eq!(release_creates(&gh)?.len(), 1);
 
         // Meanwhile a maintainer drafts a release by hand for a new tag drover never tried.
         push_new_tag(&tmp, &bare, "v5.0", "Five")?;
-        gh.create_fails.store(false, SeqCst);
-        gh.draft_exists.store(true, SeqCst);
+        gh.create_leaves_draft.store(false, SeqCst);
+        gh.add_release("v5.0", "RE_maintainer")?;
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(r.iter().any(|r| r.target == "v4.0" && r.status == "published"), "{r:?}");
         assert!(r.iter().any(|r| r.target == "v5.0" && r.status == "skipped"), "{r:?}");
@@ -1019,23 +1093,100 @@ mod tests {
             "{calls:?}"
         );
         assert!(
-            calls.iter().all(|c| !c.contains("v5.0") || c.starts_with("api ")),
+            calls
+                .iter()
+                .all(|c| !c.contains("v5.0") || c.starts_with("api ") || c.starts_with("release view")),
             "the hand-made v5.0 draft is left alone: {calls:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 1);
+        assert_long_timeout_for_asset_transfers(&gh)?;
+        assert_skipped_record(&svc, "v5.0")?;
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
 
-        // A skipped release keeps a real `url` field (none) and says why in `reason`.
-        let skipped = svc
-            .recent_events(Some("demo"), 500)?
-            .into_iter()
-            .find(|e| e.kind == "release-published" && e.data.get("tag").and_then(|v| v.as_str()) == Some("v5.0"))
-            .ok_or_else(|| anyhow::anyhow!("no v5.0 record"))?;
-        assert_eq!(skipped.data.get("url"), Some(&serde_json::Value::Null));
-        assert!(skipped
-            .data
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .is_some_and(|r| r.contains("not made by drover")));
+    #[test]
+    fn mirror_watch_never_completes_a_release_it_did_not_leave_behind() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v7.0", "Seven")?;
+        push_new_tag(&tmp, &bare, "v8.0", "Eight")?;
+
+        // v7.0: create fails before making anything. v8.0: create leaves a draft behind.
+        gh.create_fails.store(true, SeqCst);
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(release_creates(&gh)?.len(), 2);
+        gh.create_fails.store(false, SeqCst);
+
+        // A maintainer then drafts v7.0 by hand, and replaces drover's v8.0 draft with their own.
+        gh.add_release("v7.0", "RE_maintainer_7")?;
+        gh.add_release("v8.0", "RE_maintainer_8")?;
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        for tag in ["v7.0", "v8.0"] {
+            assert!(
+                r.iter()
+                    .any(|r| r.target == tag && r.status == "skipped" && r.detail.contains("not made by drover")),
+                "{tag}: {r:?}"
+            );
+        }
+        let calls = gh_calls(&gh)?;
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("release upload") && !c.starts_with("release edit")),
+            "someone else's release is never touched: {calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 2);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_publishes_a_tag_named_like_a_branch_without_its_signature() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+                                                         // `v9` is both a tag and a branch, so `%(refname:short)` would print `tags/v9`.
+        let signed = "Nine\n\nBody text\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----";
+        let sha = push_new_tag(&tmp, &bare, "v9", signed)?;
+        git(
+            &tmp.join("work"),
+            &["push", "-q", &bare.to_string_lossy(), "main:refs/heads/v9"],
+        )?;
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v9" && r.status == "published"), "{r:?}");
+        let creates = release_creates(&gh)?;
+        let create = creates.first().map_or("", String::as_str);
+        assert!(create.starts_with("release create v9 "), "{create}");
+        assert!(create.contains(&format!("--target {sha}")), "{create}");
+        assert!(create.contains("--notes Nine\n\nBody text "), "{create}");
+        assert!(!create.contains("PGP SIGNATURE"), "{create}");
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_reports_a_failed_commit_probe_as_an_error() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v10", "Ten")?;
+        gh.commit_probe_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter()
+                .any(|r| r.target == "v10" && r.status == "error" && r.detail.contains("Bad credentials")),
+            "{r:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
         drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }

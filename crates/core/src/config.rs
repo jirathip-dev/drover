@@ -173,6 +173,9 @@ pub struct Config {
     /// Seconds each `gh` or `git` call of a mirror watch pass may run before it is killed.
     #[serde(default = "default_mirror_watch_timeout_secs")]
     pub mirror_watch_timeout_secs: u64,
+    /// Seconds a `gh release create` or `gh release upload` (which send release assets) may run before it is killed.
+    #[serde(default = "default_mirror_upload_timeout_secs")]
+    pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
     #[serde(default)]
@@ -378,6 +381,7 @@ impl Default for Config {
             mirror_push_secs: default_mirror_push_secs(),
             mirror_watch_secs: default_mirror_watch_secs(),
             mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
+            mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
             backup: None,
             default_account: None,
@@ -410,6 +414,9 @@ impl Config {
         if self.mirror_watch_timeout_secs == 0 {
             return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
         }
+        if self.mirror_upload_timeout_secs == 0 {
+            return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
+        }
         for (name, r) in &self.repo {
             for m in &r.mirror {
                 m.validate(name)?;
@@ -422,6 +429,12 @@ impl Config {
     #[must_use]
     pub(crate) fn mirror_watch_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.mirror_watch_timeout_secs.max(1))
+    }
+
+    /// Limit for each release asset transfer of a mirror watch pass (at least one second).
+    #[must_use]
+    pub(crate) fn mirror_upload_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.mirror_upload_timeout_secs.max(1))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -524,6 +537,10 @@ fn default_mirror_watch_secs() -> u64 {
 
 fn default_mirror_watch_timeout_secs() -> u64 {
     120
+}
+
+fn default_mirror_upload_timeout_secs() -> u64 {
+    1800
 }
 
 fn default_worktree_budget_gb() -> u64 {
