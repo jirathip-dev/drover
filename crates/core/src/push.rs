@@ -163,8 +163,9 @@ pub(crate) fn key_to_b64(k: &SecretKey) -> String {
 pub(crate) fn validate(sub: &PushSubscription) -> Result<()> {
     let _ = Target::parse(&sub.endpoint)?;
     let p256dh = b64url_decode(&sub.p256dh).map_err(|e| anyhow!("p256dh: {e}"))?;
-    if PublicKey::from_sec1_bytes(&p256dh).is_err() {
-        bail!("p256dh is not a P-256 public key");
+    // RFC 8291 §3.4 mixes the 65-byte uncompressed point into the key info; a compressed key would not decrypt.
+    if p256dh.len() != 65 || PublicKey::from_sec1_bytes(&p256dh).is_err() {
+        bail!("p256dh is not an uncompressed P-256 public key");
     }
     if b64url_decode(&sub.auth).map_err(|e| anyhow!("auth: {e}"))?.len() != 16 {
         bail!("auth must be 16 bytes");
@@ -371,19 +372,54 @@ pub struct CurlTransport;
 impl PushTransport for CurlTransport {
     fn post(&self, endpoint: &str, headers: &[(String, String)], body: &[u8]) -> Result<u16> {
         let target = Target::parse(endpoint)?;
-        let ip = target.resolve()?;
-        let pin = match ip {
-            IpAddr::V4(v4) => format!("{}:{}:{v4}", target.host, target.port),
-            IpAddr::V6(v6) => format!("{}:{}:[{v6}]", target.host, target.port),
+        // An IP literal was already checked by `parse` and needs no DNS (and curl can't parse a `--resolve`
+        // entry for a bare IPv6 host); a name is resolved, checked, and pinned.
+        let pin = if target.host.parse::<IpAddr>().is_ok() {
+            None
+        } else {
+            Some(target.resolve()?)
         };
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "--proto",
-            "=https",
-            "--noproxy",
-            "*",
-            "--resolve",
-            &pin,
+        let mut child = Command::new("curl")
+            .args(curl_args(&target, pin, endpoint, headers))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawning curl for web push")?;
+        // Reap curl even when it exits before reading the whole body.
+        let written = child.stdin.take().map(|mut stdin| stdin.write_all(body));
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("curl: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        written.transpose().context("writing web push body to curl")?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0))
+    }
+}
+
+/// curl's arguments for one push: HTTPS only, no proxy, URL globbing off (so `[1-9]` or `{a,b}` in a stored
+/// endpoint is sent literally, once), and the host pinned to `pin` when it is a resolved DNS name.
+pub(crate) fn curl_args(
+    target: &Target,
+    pin: Option<IpAddr>,
+    endpoint: &str,
+    headers: &[(String, String)],
+) -> Vec<String> {
+    let mut args: Vec<String> = ["--proto", "=https", "--noproxy", "*", "--globoff"]
+        .map(String::from)
+        .to_vec();
+    if let Some(ip) = pin {
+        let addr = match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        args.extend([
+            "--resolve".to_string(),
+            format!("{}:{}:{addr}", target.host, target.port),
+        ]);
+    }
+    args.extend(
+        [
             "-sS",
             "--max-time",
             "10",
@@ -395,24 +431,14 @@ impl PushTransport for CurlTransport {
             "%{http_code}",
             "--data-binary",
             "@-",
-        ]);
-        for (k, v) in headers {
-            cmd.args(["-H", &format!("{k}: {v}")]);
-        }
-        cmd.arg(endpoint)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().context("spawning curl for web push")?;
-        // Reap curl even when it exits before reading the whole body.
-        let written = child.stdin.take().map(|mut stdin| stdin.write_all(body));
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            bail!("curl: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        written.transpose().context("writing web push body to curl")?;
-        Ok(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0))
+        ]
+        .map(String::from),
+    );
+    for (k, v) in headers {
+        args.extend(["-H".to_string(), format!("{k}: {v}")]);
     }
+    args.push(endpoint.to_string());
+    args
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

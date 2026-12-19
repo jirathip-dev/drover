@@ -339,3 +339,49 @@ fn encrypt_refuses_oversized_plaintext() -> Result<()> {
     assert!(encrypt(&p256dh, &auth, &[b'a'; MAX_PLAINTEXT + 1], &eph, &[0; 16]).is_err());
     Ok(())
 }
+
+#[test]
+fn curl_never_globs_and_pins_only_dns_names() -> Result<()> {
+    let flag = |args: &[String], f: &str| args.iter().position(|a| a == f);
+    let value = |args: &[String], f: &str| flag(args, f).and_then(|i| args.get(i + 1)).cloned();
+
+    let glob = "https://push.example/[1-100000]";
+    let ip: IpAddr = "203.0.113.9".parse()?;
+    let args = curl_args(&Target::parse(glob)?, Some(ip), glob, &[]);
+    assert!(
+        flag(&args, "--globoff").is_some(),
+        "a `[1-N]` endpoint must not fan out: {args:?}"
+    );
+    assert_eq!(args.last().map(String::as_str), Some(glob));
+    assert_eq!(
+        value(&args, "--resolve").as_deref(),
+        Some("push.example:443:203.0.113.9")
+    );
+
+    let v6: IpAddr = "2606:4700::1111".parse()?;
+    let args = curl_args(
+        &Target::parse("https://push.example:8443/x")?,
+        Some(v6),
+        "https://push.example:8443/x",
+        &[],
+    );
+    assert_eq!(
+        value(&args, "--resolve").as_deref(),
+        Some("push.example:8443:[2606:4700::1111]")
+    );
+
+    // An IP-literal host (already checked public) gets no `--resolve`, which curl can't parse for bare IPv6.
+    let literal = "https://[2606:4700::1111]/x";
+    let args = curl_args(&Target::parse(literal)?, None, literal, &[]);
+    assert!(flag(&args, "--resolve").is_none(), "{args:?}");
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_a_compressed_p256dh() -> Result<()> {
+    let ua = key_from_b64(UA_PRIVATE)?;
+    let mut sub = ua_subscription(&ua, "https://push.example/ep");
+    sub.p256dh = b64url_encode(ua.public_key().to_sec1_point(true).as_bytes());
+    assert!(validate(&sub).is_err(), "RFC 8291 needs the uncompressed 65-byte key");
+    Ok(())
+}
