@@ -6,7 +6,7 @@ use crate::flow::{
 };
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict};
+use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, PARK_OPTION};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
 use crate::worktree::{ensure_issue_worktree, run_check_command};
@@ -411,7 +411,7 @@ pub fn drive_repo_with_context(
                             "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
                             entry.issue, entry.round
                         ),
-                        &["Retry impl lane".into(), "Park issue".into()],
+                        &["Retry impl lane".into(), PARK_OPTION.into()],
                         actor,
                     ));
                     entry.stage = IssueStage::WaitingAsk;

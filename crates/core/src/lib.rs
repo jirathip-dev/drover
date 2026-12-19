@@ -315,6 +315,59 @@ mod tests {
         Ok(())
     }
 
+    /// The options of a real failed-review escalation (round 3 of 3), as `decide` builds them.
+    fn failed_review_escalation_options() -> Result<Vec<String>> {
+        let sha = "7".repeat(40);
+        let mut entry = sample_entry(7, IssueStage::Review);
+        entry.round = 3;
+        entry.pr_number = Some(70);
+        entry.head_sha = Some(sha.clone());
+        entry.last_verdict = Some("FAIL".into());
+        let action = decide(
+            &IssueFacts {
+                entry,
+                pr: Some(green_pr(&sha)),
+                checks: CheckState::Pass,
+                lane_live: false,
+                open_ask: false,
+                integration: "staging".into(),
+                max_rounds: 3,
+                pre_impl: None,
+                verify: false,
+            },
+            true,
+            &HashSet::new(),
+        );
+        match action {
+            FlowAction::EscalateAsk { options, .. } => Ok(options),
+            other => Err(anyhow::anyhow!("expected an escalation, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn escalation_park_option_parks_the_issue() -> Result<()> {
+        let options = failed_review_escalation_options()?;
+        let park = options
+            .iter()
+            .position(|o| o.to_ascii_lowercase().starts_with("park"))
+            .ok_or_else(|| anyhow::anyhow!("escalation offers no park option: {options:?}"))?;
+        let store = Store::open_memory()?;
+        for (issue, answer) in [
+            (3, options.get(park).cloned().unwrap_or_default()),
+            (2, (park + 1).to_string()),
+        ] {
+            store.queue_upsert(&sample_entry(issue, IssueStage::WaitingAsk))?;
+            let ask = store.create_ask("demo", Some(issue), "escalate", "Failed review", &options, "drover")?;
+            store.answer_ask(&ask.id, &answer, "owner")?;
+            assert_eq!(
+                store.queue_get("demo", issue)?.map(|e| e.stage),
+                Some(IssueStage::Parked),
+                "answer {answer:?} should park"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
         let store = Store::open_memory()?;

@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Ask option that parks the issue, offered by drover's stuck-lane and conflict asks.
+pub const PARK_OPTION: &str = "Park issue";
+/// Ask option that parks the issue, offered by drover's failed-checks and failed-review escalations.
+pub const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
+/// Every answer that parks an issue (compared trimmed and case-insensitively). Each park option drover offers
+/// must be listed here, or picking it requeues the issue instead.
+pub const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IssueStage {

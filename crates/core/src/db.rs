@@ -1,4 +1,4 @@
-use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry};
+use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS};
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -619,11 +619,11 @@ impl Store {
     }
 }
 
-/// An ask answer that parks the issue: exactly `"Park"` or the `"Park issue"` option, case-insensitive and
-/// trimmed. Free text that merely starts with "park" (e.g. "Parking lot is fine, use B") does not park.
+/// An ask answer that parks the issue: exactly one of [`PARK_ANSWERS`], case-insensitive and trimmed. Free text
+/// that merely starts with "park" (e.g. "Parking lot is fine, use B") does not park.
 fn is_park_answer(answer: &str) -> bool {
     let a = answer.trim();
-    a.eq_ignore_ascii_case("park") || a.eq_ignore_ascii_case("park issue")
+    PARK_ANSWERS.iter().any(|p| a.eq_ignore_ascii_case(p))
 }
 
 fn hash_token(token: &str) -> String {
