@@ -8,13 +8,30 @@ pub mod mirror_watch;
 pub mod model;
 pub mod ops;
 pub mod push;
+pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
+pub mod self_update;
 pub mod service;
+pub mod timer;
+pub(crate) mod ui_sync;
 pub mod webhook;
 pub use service::DroverService;
 pub mod shed;
 pub mod worktree;
+
+/// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or
+/// `unknown` for a local build, which `drover self-update` always replaces.
+pub const BUILD_SHA: &str = match option_env!("DROVER_BUILD_SHA") {
+    Some(s) => s,
+    None => "unknown",
+};
+
+/// `drover --version`'s text after the name: `<version> (<sha>)`, which `self-update` reads back from a download.
+#[must_use]
+pub fn version_line() -> String {
+    format!("{} ({BUILD_SHA})", env!("CARGO_PKG_VERSION"))
+}
 
 #[cfg(test)]
 mod tests {

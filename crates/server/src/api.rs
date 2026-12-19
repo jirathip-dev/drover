@@ -80,8 +80,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/stream", get(stream))
 }
 
+/// `sha` names the build serving, so `drover self-update` can tell the restarted serve from the old one.
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "sha": drover_core::BUILD_SHA }))
 }
 
 async fn stats(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {

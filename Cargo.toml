@@ -45,6 +45,7 @@ clap = { version = "4", features = ["derive"] }
 drover-laws = { path = "crates/laws" }
 drover-core = { path = "crates/core" }
 drover-server = { path = "crates/server" }
+farrier-service = "0.1"
 hkdf = "0.13.0"
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
