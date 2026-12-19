@@ -324,6 +324,9 @@ pub struct JobInfo {
     pub interval_secs: u64,
     pub enabled: bool,
     pub builtin: bool,
+    /// A ratchet job: `drover ratchet ls` shows its skip line or held values.
+    #[serde(default)]
+    pub ratchet: bool,
 }
 
 /// Every job of one or all repos, with built-in jobs' overrides applied.
@@ -342,6 +345,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
             interval_secs: 86_400,
             enabled: rcfg.local_nightly,
             builtin: true,
+            ratchet: false,
         });
         for (job, builtin) in [
             (rethink::JOB_NAME, rethink::job_config(rcfg)),
@@ -354,6 +358,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
                 kind: builtin.kind,
                 enabled: builtin.enabled,
                 builtin: true,
+                ratchet: false,
             });
         }
         for (jname, jcfg) in rcfg.job.iter().filter(|(j, _)| !is_builtin_job(j)) {
@@ -364,6 +369,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
                 interval_secs: jcfg.interval(),
                 enabled: jcfg.enabled,
                 builtin: false,
+                ratchet: jcfg.ratchet,
             });
         }
     }
@@ -580,6 +586,24 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 continue;
             }
             if !svc.with_store_ro(|s| job_is_due(s, &name, jname, jcfg.interval(), force))? {
+                continue;
+            }
+            if jcfg.ratchet {
+                let (status, detail) = crate::ratchet::job::run(svc, &name, rcfg, jname, jcfg, actor)
+                    .unwrap_or_else(|e| ("error".into(), format!("{e:#}")));
+                drop(svc.append_event(
+                    &name,
+                    None,
+                    &format!("job-{jname}"),
+                    actor,
+                    &json!({ "kind": jcfg.kind, "status": status, "detail": detail, "ratchet": true }),
+                ));
+                reports.push(JobRunReport {
+                    repo: name.clone(),
+                    job: jname.clone(),
+                    status,
+                    detail,
+                });
                 continue;
             }
             if let Some(cmd) = &jcfg.cmd {

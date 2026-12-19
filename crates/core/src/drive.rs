@@ -51,6 +51,12 @@ pub trait WorktreeManager: Send + Sync {
         Ok(HashMap::new())
     }
 
+    /// The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
+    /// Default: none, so the part applies its rules to no measured rows.
+    fn ratchet_lab(&self, _cfg: &RepoConfig, _cwd: &Path) -> Option<Box<dyn crate::ratchet::check::Lab>> {
+        None
+    }
+
     /// Merge `origin/<integration>` into the PR branch at `head` and push it. Default: nothing to do.
     fn update(
         &self,
@@ -89,6 +95,15 @@ impl WorktreeManager for GitWorktreeManager {
         heads: &[String],
     ) -> Result<HashMap<String, BranchFacts>> {
         branch_facts(&self.work_dir, repo_name, cfg, heads)
+    }
+
+    fn ratchet_lab(&self, cfg: &RepoConfig, cwd: &Path) -> Option<Box<dyn crate::ratchet::check::Lab>> {
+        Some(Box::new(crate::ratchet::lab::GitLab::new(
+            cwd,
+            &cfg.integration,
+            cfg.ratchet_measure_max_minutes,
+            cfg.ratchet_check_max_minutes,
+        )))
     }
 
     fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
@@ -1309,6 +1324,25 @@ pub fn drive_repo_with_context(
                         }
                     }
                 }
+                if ok {
+                    // The `ratchet` part: after a green check, on the same head, so a refusal is a red check.
+                    let pr_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                    let part = crate::ratchet::check::Pr {
+                        repo: repo_name,
+                        issue: entry.issue,
+                        head_sha: &head_sha,
+                        body: pr_body,
+                    };
+                    let mut lab = worktrees.ratchet_lab(cfg, &cwd);
+                    let outcome = crate::ratchet::check::run(store, &part, lab.as_deref_mut(), actor)?;
+                    if outcome.ran {
+                        ok = outcome.ok();
+                        // Green rows are already `ratchet-row` events: only a red part goes into the tail.
+                        if !ok {
+                            tail = format!("{tail}\n{}", outcome.report());
+                        }
+                    }
+                }
                 let tail = cfg.scrub(&tail);
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
@@ -1548,6 +1582,26 @@ pub fn drive_repo_with_context(
                     "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
                     entry.issue, cfg.integration
                 ));
+                let merged_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                match crate::ratchet::store::on_merge(
+                    store,
+                    repo_name,
+                    entry.issue,
+                    pr_number,
+                    &sha_str,
+                    merged_body,
+                    actor,
+                ) {
+                    Ok(moved) if !moved.is_empty() => report.actions.push(format!(
+                        "{repo_name}#{}: ratchet moved {}",
+                        entry.issue,
+                        moved.join(", ")
+                    )),
+                    Ok(_) => {}
+                    Err(e) => report
+                        .actions
+                        .push(format!("{repo_name}#{}: ratchet not recorded: {e:#}", entry.issue)),
+                }
                 close_rethink_children(
                     repo_name,
                     store,

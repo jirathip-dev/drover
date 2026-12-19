@@ -171,6 +171,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: LessonsCmd,
     },
+    /// Ratchet jobs: held values, a lane's own before/after, and filing ideas (`docs/ratchet.md`)
+    Ratchet {
+        #[command(subcommand)]
+        sub: RatchetCmd,
+    },
     /// Run due scheduled/nightly jobs
     Jobs {
         #[command(subcommand)]
@@ -333,6 +338,43 @@ enum TimerCmd {
     Status,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFileKind {
+    /// An idea bigger than one PR: an architect issue queued by its share of the goal
+    Idea,
+}
+
+#[derive(Subcommand)]
+enum RatchetCmd {
+    /// Each ratchet job of a repo: its skip line, or each metric's held value
+    Ls { repo: String },
+    /// Measure a job's metrics in a checkout (default: this directory); records nothing
+    Measure {
+        repo: String,
+        #[arg(long)]
+        job: String,
+        #[arg(long)]
+        metric: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// File from a ratchet job's issue
+    File {
+        repo: String,
+        /// The ratchet job's issue this lane works
+        from: u64,
+        #[arg(long, value_enum)]
+        kind: CliFileKind,
+        /// The idea's estimated share of the goal: `40x`, `50%` or `all`
+        #[arg(long)]
+        share: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body_file: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 enum JobsCmd {
     /// List every job of one or all repos (built-in `nightly` and `rethink`, then configured jobs)
@@ -460,6 +502,31 @@ enum KeyCmd {
     Create { name: String },
     Ls,
     Revoke { name: String },
+}
+
+fn print_ratchet_ls(lines: &[drover_core::ratchet::job::JobLine]) {
+    if lines.is_empty() {
+        println!("no ratchet jobs (set ratchet = true on a [repo.<r>.job.<name>])");
+    }
+    for l in lines {
+        let every = format!("{}d", l.every_secs / 86_400);
+        if let Some(skip) = &l.skip {
+            println!("{:<12} {every:<4} {skip}", l.job);
+            continue;
+        }
+        let held: Vec<String> = l
+            .held
+            .iter()
+            .map(|h| format!("{} {}{}", h.metric, h.value, if h.slipped { " (slipped)" } else { "" }))
+            .collect();
+        let issue = l.last_issue.map_or_else(String::new, |n| format!("last #{n}  "));
+        let held = if held.is_empty() {
+            "no held value yet".into()
+        } else {
+            held.join(", ")
+        };
+        println!("{:<12} {every:<4} {issue}{held}", l.job);
+    }
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
@@ -1007,6 +1074,58 @@ async fn main() -> Result<()> {
             print_triage(&rep, cli.json)?;
         }
 
+        Cmd::Ratchet { sub } => match sub {
+            RatchetCmd::Ls { repo } => {
+                let lines = drover_core::ratchet::job::ls(&svc, &repo)?;
+                if cli.json {
+                    print_json(&lines)?;
+                } else {
+                    print_ratchet_ls(&lines);
+                }
+            }
+            RatchetCmd::Measure { repo, job, metric, dir } => {
+                let max = svc.config_snapshot()?.repo(&repo)?.ratchet_measure_max_minutes;
+                let dir = match dir {
+                    Some(d) => d,
+                    None => std::env::current_dir()?,
+                };
+                let lines = drover_core::ratchet::job::measure(&dir, &job, metric.as_deref(), max)?;
+                if cli.json {
+                    print_json(&lines)?;
+                } else {
+                    for l in &lines {
+                        println!(
+                            "{} {}: {} {} (band {:.1}%, runs {:?})",
+                            l.job, l.metric, l.median, l.unit, l.band_pct, l.values
+                        );
+                    }
+                }
+            }
+            RatchetCmd::File {
+                repo,
+                from,
+                kind: CliFileKind::Idea,
+                share,
+                title,
+                body_file,
+            } => {
+                let body = std::fs::read_to_string(&body_file)?;
+                let filed = drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
+                if cli.json {
+                    print_json(&filed)?;
+                } else {
+                    let place = if filed.ahead {
+                        "ahead of the other ideas"
+                    } else {
+                        "after the whole-goal ideas"
+                    };
+                    println!(
+                        "filed #{} ({} idea, {}): queued {place}",
+                        filed.issue, filed.job, filed.share
+                    );
+                }
+            }
+        },
         Cmd::Jobs { sub } => match sub {
             JobsCmd::Ls { repo } => {
                 let res = drover_core::ops::list_jobs(&svc.config_snapshot()?, repo.as_deref())?;

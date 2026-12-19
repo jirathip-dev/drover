@@ -19,6 +19,8 @@ fn agent_job() -> ScheduledJobConfig {
         cmd: None,
         prompt: Some("Triage the backlog.".into()),
         enabled: true,
+        ratchet: false,
+        playbook: None,
     }
 }
 

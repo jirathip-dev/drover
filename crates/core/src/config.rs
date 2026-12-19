@@ -152,6 +152,31 @@ pub struct ScheduledJobConfig {
     pub prompt: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// A ratchet job (`docs/ratchet.md`): its recipe resolves first and no recipe is a quiet skip; a recipe files
+    /// one issue a run with the held values and the shared ratchet prompt.
+    #[serde(default)]
+    pub ratchet: bool,
+    /// The playbook mark on the issue a ratchet job files: `perf` or `refactor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<Playbook>,
+}
+
+/// A ratchet job issue's playbook. `perf`: its PR's baseline is the `ratchet` check part's row (`NO_BASELINE`
+/// without one). `refactor`: behaviour kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Playbook {
+    Perf,
+    Refactor,
+}
+
+impl Playbook {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Perf => "perf",
+            Self::Refactor => "refactor",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +439,12 @@ pub struct RepoConfig {
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
     #[serde(default = "default_max_job_lanes")]
     pub max_job_lanes: usize,
+    /// The most one ratchet measure run may take, in minutes (a metric's `budget_secs` is capped by it).
+    #[serde(default = "default_ratchet_measure_max_minutes")]
+    pub ratchet_measure_max_minutes: u64,
+    /// The most all of one PR check's ratchet measure runs may take together, in minutes; past it the part fails.
+    #[serde(default = "default_ratchet_check_max_minutes")]
+    pub ratchet_check_max_minutes: u64,
     /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -474,6 +505,8 @@ impl Default for RepoConfig {
             ci_flaky_retries: default_flaky_retries(),
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
+            ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
+            ratchet_check_max_minutes: default_ratchet_check_max_minutes(),
             agent: default_agent(),
             model: None,
             account: None,
@@ -784,6 +817,14 @@ fn default_main() -> String {
 
 fn default_cap() -> usize {
     4
+}
+
+fn default_ratchet_measure_max_minutes() -> u64 {
+    30
+}
+
+fn default_ratchet_check_max_minutes() -> u64 {
+    60
 }
 
 fn default_max_job_lanes() -> usize {

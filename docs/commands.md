@@ -80,6 +80,9 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 |---|---|
 | `drover jobs ls [--repo r]` | Every job of one or all repos: the built-ins, then configured jobs ([jobs](jobs.md)) |
 | `drover jobs run [--repo r] [--force]` | Runs the due jobs now; `--force` runs them all, even in paused repos |
+| `drover ratchet ls <repo>` | Each ratchet job of a repo: its skip line, or each metric's held value ([ratchet](ratchet.md)) |
+| `drover ratchet measure <repo> --job j [--metric m] [--dir d]` | Measures a job's metrics in a checkout (default: this directory); records nothing |
+| `drover ratchet file <repo> <from> --kind idea --share s --title t --body-file f` | Files an idea from a ratchet job's issue, queued by its share of the goal (`40x`, `50%` or `all`) |
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
 | `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |

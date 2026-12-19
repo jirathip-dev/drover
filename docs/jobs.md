@@ -27,6 +27,12 @@ max_job_lanes = 2
 Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes. Each closed lane logs a
 `lane-ended` event with its `job` name and the end of its output (`tail`).
 
+## Ratchet jobs
+
+A configured job with `ratchet = true` is a ratchet job: a weekly goal with a number drover measures and that may
+only improve. It files one issue a run instead of spawning a job lane, and skips quietly without a recipe. See
+[ratchet.md](ratchet.md).
+
 ## Built-in jobs
 
 | Job | Default | What it does |
@@ -71,7 +77,7 @@ paths are not repo paths.
 | `crates/core/src/drive.rs` | `core::drive` |
 | `crates/core/src/host/github.rs` | `core::host` |
 | `crates/laws/src/merge/tests.rs` (or any file under a crate's `tests/`) | `laws::tests` |
-| `roles/jobs/x.toml` | `roles/jobs` |
+| `roles/ratchet.md` | `roles/ratchet.md` |
 
 So a file under a crate's `src/` maps to `<crate>::<module>`, its first path part under `src/` without the
 extension. Test files (under `tests/`, or named `tests.rs` or `*_test(s).rs`) are their crate's own `tests`

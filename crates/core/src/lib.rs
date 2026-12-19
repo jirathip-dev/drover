@@ -15,6 +15,7 @@ pub mod mirror_watch;
 pub mod model;
 pub mod ops;
 pub mod push;
+pub mod ratchet;
 pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
@@ -50,6 +51,7 @@ mod tests {
     mod liveness;
     mod ops;
     mod parity;
+    mod ratchet;
     mod review_findings;
     mod stage_approval;
     mod stage_rounds;

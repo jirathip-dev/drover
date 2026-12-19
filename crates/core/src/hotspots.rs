@@ -43,6 +43,8 @@ pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
         cmd: None,
         prompt: None,
         enabled: true,
+        ratchet: false,
+        playbook: None,
     });
     job.kind = JOB_NAME.into();
     job.interval_secs = job.interval_secs.or(Some(INTERVAL_SECS));

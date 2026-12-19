@@ -388,6 +388,19 @@ impl Store {
         Ok(out)
     }
 
+    /// Every event of `kind` on any repo, oldest first.
+    pub(crate) fn events_of_kind_all_repos(&self, kind: &str) -> Result<Vec<EventRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, ts, repo, issue, kind, actor, data FROM events WHERE kind = ?1 ORDER BY seq ASC")?;
+        let rows = stmt.query_map(params![kind], parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn queue_add(
         &self,
         repo: &str,
