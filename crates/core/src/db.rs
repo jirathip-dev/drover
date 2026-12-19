@@ -279,7 +279,8 @@ impl Store {
         self.list_events(repo, None, &[], limit)
     }
 
-    /// Up to `limit` events (at most 500), newest `seq` first. `before_seq` pages back: only events with a `seq`
+    /// Up to `limit` events (at most 500), newest `seq` first. Ordering is by `seq` alone (it used to be `ts`, then
+    /// `seq`); `seq` is assigned on insert, so this is append order even if a clock steps back. `before_seq` pages back: only events with a `seq`
     /// strictly below it are returned, so passing the last `seq` of one page fetches the next. A non-empty `kinds`
     /// keeps only events of those kinds.
     pub fn list_events(

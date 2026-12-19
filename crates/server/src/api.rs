@@ -363,6 +363,9 @@ async fn push_unsubscribe(
     Ok(Json(json!({ "removed": removed })))
 }
 
+/// Events `GET /api/v1/events` returns when the request has no `limit`.
+const DEFAULT_EVENTS_PAGE: usize = 150;
+
 #[derive(Deserialize)]
 struct EventsQuery {
     repo: Option<String>,
@@ -385,7 +388,10 @@ fn parse_kinds(raw: Option<&str>) -> Vec<String> {
 
 async fn events_list(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
     let kinds = parse_kinds(q.kind.as_deref());
-    let limit = q.limit.unwrap_or(100).min(drover_core::db::MAX_EVENTS_PAGE);
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_EVENTS_PAGE)
+        .min(drover_core::db::MAX_EVENTS_PAGE);
     let svc = Arc::clone(&st.service);
     let repo = q.repo;
     let evs = tokio::task::spawn_blocking(move || svc.list_events(repo.as_deref(), q.before_seq, &kinds, limit))

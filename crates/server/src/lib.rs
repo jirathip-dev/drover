@@ -479,6 +479,20 @@ mod tests {
         Ok(())
     }
 
+    /// Without `limit`, `GET /api/v1/events` returns the latest 150 events, as before #31.
+    #[tokio::test]
+    async fn events_endpoint_defaults_to_150_events() -> Result<()> {
+        let svc = test_service()?;
+        for _ in 0..160 {
+            svc.append_event("demo", Some(1), "merged", "test", &json!({}))?;
+        }
+        let (app, _) = build_router(Arc::clone(&svc));
+        let (code, v) = call(&app, "GET", "/api/v1/events", None).await?;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v.as_array().map_or(0, Vec::len), 150);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn push_endpoints_store_and_remove_subscriptions() -> Result<()> {
         let svc = test_service()?;
