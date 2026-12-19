@@ -118,7 +118,7 @@ fn validate_rejects_bad_subscriptions() -> Result<()> {
 }
 
 #[test]
-fn endpoint_targets_must_be_public() -> Result<()> {
+fn endpoint_targets_must_be_public() {
     for ok in [
         "https://fcm.googleapis.com/fcm/send/abc",
         "https://web.push.apple.com/QGx",
@@ -162,6 +162,10 @@ fn endpoint_targets_must_be_public() -> Result<()> {
     ] {
         assert!(Target::parse(bad).is_err(), "{bad} accepted");
     }
+}
+
+#[test]
+fn pinned_host_is_the_name_curl_reads() -> Result<()> {
     // The pinned host must be the name curl reads from the URL, or curl skips `--resolve` and looks it up
     // again (a DNS-rebinding bypass). Only ASCII case may differ; curl matches `--resolve` case-insensitively.
     for url in [
