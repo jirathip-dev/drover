@@ -1,7 +1,8 @@
 # Jobs
 
 Jobs run on a timer per repo (`interval_secs`, 86400 by default). A job is due once that long has passed since
-its last `job-<name>` event. `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
+its last completed run (its last `job-<name>` event that is not an error). A run that errored is retried on the
+next tick. `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
 `drover serve` does so on its own. Paused repos skip jobs unless `--force` is given.
 
 ## Built-in jobs
@@ -60,7 +61,8 @@ A subsystem with 3 or more items is due. For each due subsystem (most items firs
 `rethink: <repo> <subsystem>` with the repo's architect label (the first `role_labels.architect` entry, else
 `architect`) and queues it. Its body lists every item (`#N title`, or the digest line with a link to the
 digest). It asks for the one invariant they all break, the design that makes the class impossible, and which
-items it fixes. Issues the design does not fix go under a `## Not fixed` heading as `#N`.
+items it fixes. Issues the design does not fix go under a `Not fixed` heading as `#N`: any heading level or a
+bold line (`## Not fixed`, `### Not fixed:`, `**Not fixed**`), in any case.
 
 No issue is filed while one with the same title is open. An item claimed by one due subsystem in a run is not
 counted toward another in the same run.
@@ -71,9 +73,17 @@ Each listed issue that is open and has no live lane and no open PR is blocked on
 first if it is not in the queue, and a `rethink-blocked` event is logged. An open issue with a live lane or an
 open PR is listed but left alone. Closed issues and digest lines are only listed.
 
-Filing ends with a `rethink-filed` event. If a run fails after creating the issue but before that event (say,
-while blocking a child), the next run finds the open `rethink:` issue without it and finishes the job: it queues
-the issue and blocks the idle open issues its body lists. It never files a second issue for the same items.
+Creating the issue logs a `rethink-created` event, and filing ends with a `rethink-filed` event. If a run fails
+between the two (say, while blocking a child), the next run finds the open issue with the first event but not the
+second, and finishes the job: it queues the issue and blocks the idle open issues its body lists. It never files a
+second issue for the same items. An open `rethink:` issue without `rethink-created` (written by a person, or filed
+before the state database was reset) is never queued or used to block anything.
+
+If one subsystem's filing fails, the run still files the others, then reports the failure and is marked an error,
+so the next tick retries it.
+
+The job reads the repo's whole issue history (every page). Other listings (the drive loop, `drover issues ls`) read
+one page.
 
 ### Closing
 
@@ -81,7 +91,7 @@ When the rethink issue's PR merges (drover's merge, or a merge drover notices), 
 
 - closes each still-open issue blocked on it, with one comment linking the PR
   (`Closed as superseded by rethink #R: fixed by PR #P (<url>).`);
-- unblocks, instead of closing, the children named under `## Not fixed` in the architect stage notes or the PR
+- unblocks, instead of closing, the children named under `Not fixed` in the architect stage notes or the PR
   body;
 - ticks each listed digest line fixed on every open `follow-ups: <repo>` issue: `- [x] <line> (fixed in #P)`.
   A listed line that no open digest still has is reported in the drive output.

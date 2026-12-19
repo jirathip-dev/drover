@@ -178,6 +178,27 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// When `repo`'s job event `kind` (`job-<name>`) last recorded a completed run, over the whole event log.
+    ///
+    /// A run that errored (`"status": "error"` or an `"error"` key) is not a completed run: it is skipped, so the
+    /// job is retried instead of waiting out its interval. A run that completed with findings still counts.
+    pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
+        let mut rows = stmt.query(params![repo, kind])?;
+        while let Some(row) = rows.next()? {
+            let ts: i64 = row.get(0)?;
+            let data: String = row.get(1)?;
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            let errored = v.get("status").and_then(Value::as_str) == Some("error") || v.get("error").is_some();
+            if !errored {
+                return Ok(Some(ts));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;

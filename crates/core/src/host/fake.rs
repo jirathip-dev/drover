@@ -20,6 +20,8 @@ pub struct FakeState {
     pub fail_get_pr: BTreeSet<u64>,
     /// Issues whose `close_issue` fails, as a host outage would.
     pub fail_close_issue: BTreeSet<u64>,
+    /// Titles whose `create_issue` fails, as a host outage would.
+    pub fail_create_issue: BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -73,6 +75,9 @@ impl RepoHost for FakeHost {
 
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
         self.with_state(|s| {
+            if s.fail_create_issue.contains(title) {
+                return Err(anyhow!("fake host: create_issue {title} failed"));
+            }
             let n = s.next_number.max(1);
             s.next_number = n + 1;
             let issue = HostIssue {
@@ -85,8 +90,8 @@ impl RepoHost for FakeHost {
                 created_at: crate::db::Store::now_ts(),
             };
             s.issues.insert(n, issue.clone());
-            issue
-        })
+            Ok(issue)
+        })?
     }
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {

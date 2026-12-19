@@ -367,12 +367,9 @@ fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, for
     }
     let kind = format!("job-{job_name}");
     let now = Store::now_ts();
-    let Ok(events) = store.recent_events(Some(repo), 200) else {
-        return true;
-    };
-    match events.into_iter().find(|e| e.kind == kind) {
-        Some(ev) => now.saturating_sub(ev.ts) >= i64::try_from(interval_secs).unwrap_or(86_400),
-        None => true,
+    match store.last_job_run_ts(repo, &kind) {
+        Ok(Some(ts)) => now.saturating_sub(ts) >= i64::try_from(interval_secs).unwrap_or(86_400),
+        Ok(None) | Err(_) => true,
     }
 }
 
@@ -465,6 +462,8 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
             && svc.with_store_ro(|s| job_is_due(s, &name, rethink::JOB_NAME, rethink_job.interval_secs, force))?
         {
             let (status, detail) = match svc.run_rethink(&name, actor) {
+                // A step that failed part-way marks the run errored, so it is retried rather than waiting a day.
+                Ok(rep) if !rep.errors.is_empty() => ("error".to_string(), rep.summary()),
                 Ok(rep) => ("pass".to_string(), rep.summary()),
                 Err(e) => ("error".to_string(), e.to_string()),
             };

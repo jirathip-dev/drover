@@ -11,7 +11,13 @@ use serde_json::Value;
 
 pub trait RepoHost: Send + Sync {
     fn provider_name(&self) -> &'static str;
+    /// Recent issues, as one bounded host page: what the drive loop, asks and listings need every tick.
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>>;
+    /// Every issue of the repo, open and closed, however many pages that is. Costly on a big repo: only for
+    /// infrequent jobs (the daily `rethink`) that must see the whole history, never a per-tick path.
+    fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
+        self.list_issues(false)
+    }
     fn get_issue(&self, number: u64) -> Result<HostIssue>;
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue>;
     fn comment_issue(&self, number: u64, body: &str) -> Result<()>;

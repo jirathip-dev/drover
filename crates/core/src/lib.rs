@@ -1239,11 +1239,18 @@ mod tests {
     fn rethink_resumes_a_filing_cut_off_after_the_issue_was_created() -> Result<()> {
         let (svc, host, lanes) = demo_service(RepoConfig::default())?;
         seed_rethink(&host, &lanes)?;
-        // A run created the issue, then failed before queueing it or blocking anything.
+        // A run created the issue and marked it drover's own, then failed before queueing it or blocking anything.
         let cut = host.create_issue(
             "rethink: demo core::drive",
             "## Items\n- #1 bug 1\n- #2 bug 2\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5\n",
             &strings(&["architect"]),
+        )?;
+        svc.append_event(
+            "demo",
+            Some(cut.number),
+            "rethink-created",
+            "test",
+            &serde_json::json!({}),
         )?;
 
         let report = svc.run_rethink("demo", "test")?;
@@ -1260,6 +1267,89 @@ mod tests {
         // Settled once: the next run neither resumes it again nor stacks blockers.
         let again = svc.run_rethink("demo", "test")?;
         assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_never_resumes_an_issue_drover_did_not_file() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        // Written by a person (or filed before a state reset): no `rethink-created` mark.
+        let human = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n- #2 bug 2\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert!(report.resumed.is_empty() && report.blocked.is_empty(), "{report:?}");
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.issue != human.number), "not queued");
+        assert!(queue.iter().all(|e| e.blocked_by.is_empty()), "no child blocked");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_files_the_other_subsystems_when_one_filing_fails_and_retries_it() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        let bug = strings(&["bug"]);
+        for n in 0..3 {
+            let _ = host.create_issue(&format!("db bug {n}"), "crates/core/src/db.rs:9", &bug)?;
+        }
+        host.with_state(|s| s.fail_create_issue.insert("rethink: demo core::db".into()))?;
+
+        let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
+        let job = reports
+            .iter()
+            .find(|r| r.job == "rethink")
+            .ok_or_else(|| anyhow::anyhow!("no rethink run"))?;
+        assert_eq!(job.status, "error");
+        assert!(
+            job.detail.contains("filed #") && job.detail.contains("core::drive"),
+            "{}",
+            job.detail
+        );
+        assert!(job.detail.contains("failed: core::db"), "{}", job.detail);
+        assert_eq!(
+            issue_by_title(&host, "rethink: ")?.len(),
+            1,
+            "core::drive was still filed"
+        );
+
+        // The errored run does not count as done: the next tick retries and files the failed subsystem.
+        host.with_state(|s| s.fail_create_issue.clear())?;
+        let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
+        let job = reports
+            .iter()
+            .find(|r| r.job == "rethink")
+            .ok_or_else(|| anyhow::anyhow!("not retried"))?;
+        assert_eq!(job.status, "pass", "{}", job.detail);
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 2);
+        // A completed run is the last one for a day.
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .all(|r| r.job != "rethink"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_run_far_back_in_the_event_log_still_counts() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .any(|r| r.job == "rethink"));
+        // Far more events than any recent-events window since the run.
+        for n in 0..600 {
+            svc.append_event("demo", Some(n), "noise", "test", &serde_json::json!({}))?;
+        }
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .all(|r| r.job != "rethink"));
         Ok(())
     }
 

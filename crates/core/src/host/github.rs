@@ -72,17 +72,14 @@ impl GithubHost {
     }
 }
 
-/// `--limit` for `gh issue/pr list`: gh pages through the API itself up to this many, so it is set far past any
-/// real repo to list the whole history (a listing cut at 100 drops old issues the rethink job must see).
-const GH_LIST_LIMIT: &str = "1000000";
+/// `--limit` of a bounded `gh issue/pr list`: one page, for the per-tick callers.
+const GH_PAGE_LIMIT: &str = "100";
+/// `--limit` of [`RepoHost::list_all_issues`]: gh pages through the API itself up to this many, so it is set far
+/// past any real repo to list the whole history (a listing cut at 100 drops old issues the rethink job must see).
+const GH_ALL_LIMIT: &str = "1000000";
 
-impl RepoHost for GithubHost {
-    fn provider_name(&self) -> &'static str {
-        "github"
-    }
-
-    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
-        let state = if open_only { "open" } else { "all" };
+impl GithubHost {
+    fn issue_list(&self, state: &str, limit: &str) -> Result<Vec<HostIssue>> {
         let raw = Self::gh(&[
             "issue",
             "list",
@@ -91,12 +88,26 @@ impl RepoHost for GithubHost {
             "--state",
             state,
             "--limit",
-            GH_LIST_LIMIT,
+            limit,
             "--json",
             "number,title,body,state,labels,url,createdAt",
         ])?;
         let items: Vec<GhIssue> = serde_json::from_str(&raw)?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
+    }
+}
+
+impl RepoHost for GithubHost {
+    fn provider_name(&self) -> &'static str {
+        "github"
+    }
+
+    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
+        self.issue_list(if open_only { "open" } else { "all" }, GH_PAGE_LIMIT)
+    }
+
+    fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
+        self.issue_list("all", GH_ALL_LIMIT)
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
@@ -167,7 +178,7 @@ impl RepoHost for GithubHost {
             "--state",
             state,
             "--limit",
-            GH_LIST_LIMIT,
+            GH_PAGE_LIMIT,
             "--json",
             "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
         ])?;
