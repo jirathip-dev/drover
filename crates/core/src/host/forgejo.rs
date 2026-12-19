@@ -35,24 +35,13 @@ impl ForgejoHost {
     fn request_raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<String> {
         let url = format!("{}/api/v1/repos/{}{}", self.api_base, self.slug, path);
         let mut cmd = Command::new("curl");
-        cmd.args([
-            "-sS",
-            "-f",
-            "-X",
-            method,
-            "-H",
-            "Accept: application/json",
-            "-K",
-            "-",
-        ]);
+        cmd.args(["-sS", "-f", "-X", method, "-H", "Accept: application/json", "-K", "-"]);
         if let Some(payload) = body {
             cmd.args(["-H", "Content-Type: application/json", "-d"]);
             cmd.arg(serde_json::to_string(payload)?);
         }
         cmd.arg(&url);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd.spawn().context("spawning curl for Forgejo API")?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -74,15 +63,9 @@ impl ForgejoHost {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    fn request_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-    ) -> Result<T> {
+    fn request_json<T: for<'de> Deserialize<'de>>(&self, method: &str, path: &str, body: Option<&Value>) -> Result<T> {
         let raw = self.request_raw(method, path, body)?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("parsing Forgejo response for {method} {path}"))
+        serde_json::from_str(&raw).with_context(|| format!("parsing Forgejo response for {method} {path}"))
     }
 
     fn map_issue(&self, r: FjIssue) -> HostIssue {
@@ -98,6 +81,7 @@ impl ForgejoHost {
             state: r.state,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             url,
+            created_at: super::parse_rfc3339(&r.created_at).unwrap_or(0),
         }
     }
 
@@ -107,11 +91,7 @@ impl ForgejoHost {
         } else {
             r.html_url
         };
-        let state = if r.merged {
-            "merged".into()
-        } else {
-            r.state
-        };
+        let state = if r.merged { "merged".into() } else { r.state };
         HostPr {
             number: r.number,
             issue: None,
@@ -135,10 +115,21 @@ impl RepoHost for ForgejoHost {
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         let state = if open_only { "open" } else { "all" };
-        let items: Vec<FjIssue> = self.request_json(
-            "GET",
-            &format!("/issues?type=issues&state={state}&limit=100"),
-            None,
+        let items: Vec<FjIssue> =
+            self.request_json("GET", &format!("/issues?type=issues&state={state}&limit=100"), None)?;
+        Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
+    }
+
+    fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
+        let items: Vec<FjIssue> = super::collect_pages(
+            |i: &FjIssue| i.number,
+            |page| {
+                self.request_json(
+                    "GET",
+                    &format!("/issues?type=issues&state=all&limit=100&page={page}"),
+                    None,
+                )
+            },
         )?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
     }
@@ -159,8 +150,13 @@ impl RepoHost for ForgejoHost {
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         let payload = json!({ "body": body });
-        let _: Value =
-            self.request_json("POST", &format!("/issues/{number}/comments"), Some(&payload))?;
+        let _: Value = self.request_json("POST", &format!("/issues/{number}/comments"), Some(&payload))?;
+        Ok(())
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let payload = json!({ "body": body });
+        let _: Value = self.request_json("PATCH", &format!("/issues/{number}"), Some(&payload))?;
         Ok(())
     }
 
@@ -170,10 +166,16 @@ impl RepoHost for ForgejoHost {
         Ok(())
     }
 
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        // Forgejo takes label names here (ids too); a name the repo lacks is an error, not a new label.
+        let payload = json!({ "labels": labels });
+        let _: Value = self.request_json("POST", &format!("/issues/{number}/labels"), Some(&payload))?;
+        Ok(())
+    }
+
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         let state = if open_only { "open" } else { "all" };
-        let items: Vec<FjPr> =
-            self.request_json("GET", &format!("/pulls?state={state}&limit=100"), None)?;
+        let items: Vec<FjPr> = self.request_json("GET", &format!("/pulls?state={state}&limit=100"), None)?;
         Ok(items.into_iter().map(|p| self.map_pr(p)).collect())
     }
 
@@ -193,6 +195,12 @@ impl RepoHost for ForgejoHost {
         Ok(self.map_pr(item))
     }
 
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        let payload = super::pr_edit_payload(title, body);
+        let _: Value = self.request_json("PATCH", &format!("/pulls/{pr_number}"), Some(&payload))?;
+        Ok(())
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         self.request_raw("GET", &format!("/pulls/{number}.diff"), None)
     }
@@ -201,11 +209,7 @@ impl RepoHost for ForgejoHost {
         if pr.head_sha.is_empty() {
             return Ok(CheckState::None);
         }
-        let status: FjCombinedStatus = self.request_json(
-            "GET",
-            &format!("/commits/{}/status", pr.head_sha),
-            None,
-        )?;
+        let status: FjCombinedStatus = self.request_json("GET", &format!("/commits/{}/status", pr.head_sha), None)?;
         let count = status.total_count.unwrap_or(status.statuses.len());
         if count == 0 {
             return Ok(CheckState::None);
@@ -218,13 +222,7 @@ impl RepoHost for ForgejoHost {
         }
     }
 
-    fn post_commit_status(
-        &self,
-        sha: &str,
-        state: &str,
-        context: &str,
-        description: &str,
-    ) -> Result<()> {
+    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
         let payload = json!({
             "state": state,
             "context": context,
@@ -260,6 +258,8 @@ struct FjIssue {
     labels: Vec<FjLabel>,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Deserialize)]

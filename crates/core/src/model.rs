@@ -1,13 +1,40 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Ask option that parks the issue, offered by drover's stuck-lane and conflict asks.
+pub(crate) const PARK_OPTION: &str = "Park issue";
+/// Ask option that parks the issue, offered by drover's failed-checks and failed-review escalations.
+pub(crate) const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
+/// Every answer that parks an issue (compared trimmed and case-insensitively). Each park option drover offers
+/// must be listed here, or picking it requeues the issue instead.
+pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
+/// Ask option that grants a fix round, offered by drover's failed-checks and failed-review escalations.
+pub(crate) const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
+/// Ask option that grants a fix round, offered by drover's conflict escalation.
+pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
+/// Every answer that gives a spent issue one more fix round (compared trimmed and case-insensitively). Any other
+/// non-park answer (free text, "Retry impl lane") requeues the issue without crediting a round.
+pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
+/// Stage approval ask option that marks a finished `design` / `architect` stage approved, so the next stage runs.
+pub(crate) const APPROVE_STAGE_OPTION: &str = "Approve and continue";
+/// Stage approval ask option that reruns the stage; free-text answers do the same, with the text as feedback.
+pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
+/// Lowercase phrases that mark an ask option as granting an extra fix round, whatever the rest of its wording.
+pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IssueStage {
     Queued,
+    /// A time-boxed spike lane is researching the issue's question (drover#2): no PR, review or merge.
+    Spike,
+    Design,
+    Architect,
     Impl,
     Checking,
     Review,
+    Verify,
     Fix,
     ReadyToMerge,
     Merged,
@@ -17,12 +44,17 @@ pub enum IssueStage {
 }
 
 impl IssueStage {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Spike => "spike",
+            Self::Design => "design",
+            Self::Architect => "architect",
             Self::Impl => "impl",
             Self::Checking => "checking",
             Self::Review => "review",
+            Self::Verify => "verify",
             Self::Fix => "fix",
             Self::ReadyToMerge => "ready-to-merge",
             Self::Merged => "merged",
@@ -32,11 +64,16 @@ impl IssueStage {
         }
     }
 
+    #[must_use]
     pub fn parse(s: &str) -> Self {
         match s {
+            "spike" => Self::Spike,
+            "design" => Self::Design,
+            "architect" => Self::Architect,
             "impl" => Self::Impl,
             "checking" => Self::Checking,
             "review" => Self::Review,
+            "verify" => Self::Verify,
             "fix" => Self::Fix,
             "ready-to-merge" => Self::ReadyToMerge,
             "merged" => Self::Merged,
@@ -47,13 +84,23 @@ impl IssueStage {
         }
     }
 
+    #[must_use]
     pub fn is_in_flight(self) -> bool {
         matches!(
             self,
-            Self::Impl | Self::Checking | Self::Review | Self::Fix | Self::ReadyToMerge
+            Self::Spike
+                | Self::Design
+                | Self::Architect
+                | Self::Impl
+                | Self::Checking
+                | Self::Review
+                | Self::Verify
+                | Self::Fix
+                | Self::ReadyToMerge
         )
     }
 
+    #[must_use]
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Merged | Self::Closed)
     }
@@ -67,6 +114,9 @@ pub struct HostIssue {
     pub state: String,
     pub labels: Vec<String>,
     pub url: String,
+    /// When the issue was opened (unix seconds; 0 when the host did not say).
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +154,13 @@ pub struct LaneInfo {
     pub cwd: String,
     pub exit: Option<i32>,
     pub acp: Option<String>,
+    /// The Shed account the lane runs on, when it was started on one by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl LaneInfo {
+    #[must_use]
     pub fn is_live(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -133,6 +187,99 @@ pub struct QueueEntry {
     pub last_verdict: Option<String>,
     pub waiting: Option<String>,
     pub updated_at: i64,
+    /// Optional workflow-stage progress (design/architect notes, verify verdict).
+    #[serde(default)]
+    pub workflow: WorkflowState,
+}
+
+/// Progress through the optional `design` / `architect` / `verify` stages of one issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowState {
+    /// Pre-impl stages (`design`, `architect`) already run for this issue.
+    #[serde(default)]
+    pub done: Vec<String>,
+    /// Notes each pre-impl stage produced, handed to the impl lane.
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
+    /// Latest verify-lane verdict (drover-laws check stage 1).
+    #[serde(default)]
+    pub verify: Option<StageVerdict>,
+    /// The last update attempt conflicted at this head; the next round is a fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_conflict: Option<UpdateConflict>,
+    /// Set when the entry was queued as a spike (`queue add --spike`): it runs one time-boxed lane on a `wip/spike-*`
+    /// branch, never a PR, review or merge (drover#2, `docs/architecture/spike-lane.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spike: Option<SpikeState>,
+}
+
+/// Ask option that promotes a finished spike: its proposed issues are filed fresh.
+pub(crate) const SPIKE_PROMOTE_OPTION: &str = "Promote";
+/// Ask option that drops a finished spike: its branch is deleted.
+pub(crate) const SPIKE_DROP_OPTION: &str = "Drop";
+
+/// The owner's answer to a finished spike's promote-or-drop ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpikeDecision {
+    Promote,
+    Drop,
+}
+
+impl SpikeDecision {
+    /// The decision an ask answer names: it starts with `promote` or `drop` (trimmed, case-insensitive).
+    #[must_use]
+    pub(crate) fn from_answer(answer: &str) -> Option<Self> {
+        let a = answer.trim().to_ascii_lowercase();
+        if a.starts_with("promote") {
+            Some(Self::Promote)
+        } else if a.starts_with("drop") {
+            Some(Self::Drop)
+        } else {
+            None
+        }
+    }
+}
+
+/// Progress of one spike: its time box, branch, findings note and the owner's decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpikeState {
+    /// Wall-clock seconds the spike lane may run before it is told to wrap up.
+    pub timebox_secs: u64,
+    /// The prototype branch, `wip/spike-<slug>`.
+    pub branch: String,
+    /// When the spike lane was spawned (unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    /// When the time-is-up prompt was sent to the lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_at: Option<i64>,
+    /// The `## Spike findings` note posted on the issue; set once the spike lane is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<String>,
+    /// The prototype branch's last pushed commit when the note was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The owner's promote-or-drop answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<SpikeDecision>,
+    /// Issues filed so far by a promote, so a retried promote never files one twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed: Vec<u64>,
+}
+
+/// Merging the integration branch into the PR at `head` conflicted in `files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConflict {
+    pub head: String,
+    pub files: Vec<String>,
+}
+
+/// A verdict given at one head SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageVerdict {
+    pub sha: String,
+    pub pass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +295,10 @@ pub struct AskRecord {
     pub answered_by: Option<String>,
     pub created_at: i64,
     pub answered_at: Option<i64>,
+    /// Image files attached to the ask (a stage approval ask's `docs/design/*.png` mockups), as absolute paths.
+    /// Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +310,19 @@ pub struct EventRecord {
     pub kind: String,
     pub actor: String,
     pub data: Value,
+}
+
+/// The `drover land pause` scope that holds merges in every repo.
+pub const FLEET_SCOPE: &str = "*";
+
+/// A `drover land pause`: merges in `scope` (a repo, or [`FLEET_SCOPE`]) wait until it is resumed. Lanes keep
+/// working; only the final merge is held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandHold {
+    pub scope: String,
+    pub reason: String,
+    pub actor: String,
+    pub since: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,15 +347,75 @@ pub struct RepoStatus {
     pub queued: usize,
     pub open_asks: usize,
     pub web_url: String,
+    /// Fix rounds before escalating to an owner ask (`round N/max_rounds`).
+    #[serde(default)]
+    pub max_rounds: u32,
+    /// The repo shares the fleet-wide heavy build slots.
+    #[serde(default)]
+    pub heavy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub now: i64,
+    /// Heavy build slots across every `heavy = true` repo: `{active, max, holders}`.
+    #[serde(default)]
+    pub heavy: crate::heavy::HeavySlots,
+    /// `heavy.active`, flat for simple clients.
+    #[serde(default)]
+    pub heavy_in_flight: usize,
+    /// `heavy.max`, flat for simple clients.
+    #[serde(default)]
+    pub heavy_cap: usize,
     pub repos: Vec<RepoStatus>,
     pub active_lanes: Vec<LaneInfo>,
     pub open_asks: Vec<AskRecord>,
     pub recent_events: Vec<EventRecord>,
+    /// Per provider: the account new lanes start on and each account's quota (#23).
+    #[serde(default)]
+    pub accounts: Vec<AccountSummary>,
+}
+
+/// One Shed account and what Shed last read of its quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub name: String,
+    /// Shed's account flow state: `signed_out`, `signed_in`, `at_limit` or `switched`; `unknown` without one.
+    pub state: String,
+    /// While at its limit: when the limit ends, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_until: Option<u64>,
+    /// The fullest usage window's percentage used, when Shed has a reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_used_pct: Option<u32>,
+    /// Its end date is today or past, so Shed's `auto` skips it too.
+    #[serde(default)]
+    pub ending: bool,
+    /// Terminals on it now.
+    #[serde(default)]
+    pub runs: u32,
+}
+
+impl AccountInfo {
+    /// Signed in, not at a limit that is still running at `now`, and not at 100% of any usage window.
+    #[must_use]
+    pub(crate) fn has_headroom(&self, now: u64) -> bool {
+        self.state == "signed_in"
+            && !self.ending
+            && self.limited_until.is_none_or(|t| t <= now)
+            && self.max_used_pct.is_none_or(|p| p < 100)
+    }
+}
+
+/// `/api/v1/status`'s account section for one provider (an agent such as `claude`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub provider: String,
+    /// The account drover starts new lanes on: the last rotation's pick, else `default_account`.
+    pub active: Option<String>,
+    /// The rotation order: the configured `accounts`, else the signed-in accounts Shed lists.
+    pub rotation: Vec<String>,
+    pub accounts: Vec<AccountInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

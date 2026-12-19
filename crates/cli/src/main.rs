@@ -1,13 +1,23 @@
-use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI binary prints user-facing output to stdout/stderr"
+)]
+
+use anyhow::{Context, Result};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
+use drover_core::triage::{CloseWhy, TriageReport};
 use drover_core::DroverService;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "drover", about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration")]
+#[command(
+    name = "drover",
+    about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration"
+)]
 struct Cli {
     /// Path to drover.toml (defaults to ~/.config/drover/drover.toml)
     #[arg(long, global = true)]
@@ -111,8 +121,61 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Prune completed/idle worktrees and enforce worktree_budget_gb
+    /// Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases
+    MirrorWatch {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Prune completed/idle worktrees and enforce `worktree_budget_gb`
     Housekeep,
+    /// Check this host is ready: shed, accounts, Anvil, Gatekeeper, backup, worktrees (exit 1 on a failed row)
+    Doctor,
+    /// Explain why each queued or in-flight issue is waiting, who it waits on, and what moves it
+    Waiting {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Add an owner note to a queued or in-flight issue (issue body, later prompts, and its live lane)
+    Amend {
+        repo: String,
+        issue: u64,
+        /// One line: the change to the spec
+        text: String,
+        /// Replace the earlier notes instead of adding to them
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Pause or resume PR merges (lanes keep working), per repo or fleet-wide
+    Land {
+        #[command(subcommand)]
+        sub: LandCmd,
+    },
+    /// Prune dead lanes, orphan worktrees, and stale `drover/issue-*` / `wip/` remote branches (dry run unless --yes)
+    Clean {
+        #[arg(long)]
+        repo: Option<String>,
+        /// Remove what the dry run lists
+        #[arg(long)]
+        yes: bool,
+        /// Days a `wip/` branch may sit untouched before it is pruned
+        #[arg(long, default_value_t = drover_core::clean::WIP_STALE_DAYS)]
+        wip_days: u64,
+    },
+    /// Safe issue and follow-up-digest hygiene; never touches an issue with a live lane, open PR, open ask or `keep`
+    Triage {
+        #[command(subcommand)]
+        sub: TriageCmd,
+    },
+    /// Check `.drover/rules.md` and `.drover/lessons/*.md`
+    Lessons {
+        #[command(subcommand)]
+        sub: LessonsCmd,
+    },
+    /// Ratchet jobs: held values, a lane's own before/after, and filing ideas (`docs/ratchet.md`)
+    Ratchet {
+        #[command(subcommand)]
+        sub: RatchetCmd,
+    },
     /// Run due scheduled/nightly jobs
     Jobs {
         #[command(subcommand)]
@@ -135,12 +198,32 @@ enum Cmd {
         /// Background drive interval in seconds (0 disables automatic ticks)
         #[arg(long, default_value_t = 30)]
         drive_secs: u64,
-        /// Optional external UI dist directory (e.g. drover-ui/dist)
+        /// External UI dist directory (e.g. drover-ui/dist); default: `ui_dir` in the config
         #[arg(long)]
         ui_dir: Option<PathBuf>,
     },
     /// Run MCP JSON-RPC server over stdio
     Mcp,
+    /// Install the release build of the channel's head (and the UI's), swap it in, restart `dev.drover.serve`
+    SelfUpdate {
+        /// Say what would install; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Branch to follow instead of `[self_update] channel` (`main` or `staging`)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Binary to replace (default: this one)
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        /// Swap the binary but do not restart `dev.drover.serve`
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// Install or check drover's launchd/systemd jobs (`dev.drover.serve`, `dev.drover.backup`)
+    Timer {
+        #[command(subcommand)]
+        sub: TimerCmd,
+    },
     /// Manage revocable Bearer agent keys for Streamable HTTP /mcp
     Key {
         #[command(subcommand)]
@@ -149,7 +232,157 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum LandCmd {
+    /// Hold merges in REPO, or in every repo without one
+    Pause {
+        repo: Option<String>,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Release the hold on REPO, or the fleet-wide hold without one
+    Resume { repo: Option<String> },
+    /// List the holds in place
+    Status,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCloseWhy {
+    Done,
+    Duplicate,
+    Superseded,
+}
+
+impl From<CliCloseWhy> for CloseWhy {
+    fn from(w: CliCloseWhy) -> Self {
+        match w {
+            CliCloseWhy::Done => Self::Done,
+            CliCloseWhy::Duplicate => Self::Duplicate,
+            CliCloseWhy::Superseded => Self::Superseded,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TriageCmd {
+    /// Close an issue as done, a duplicate, or superseded, citing evidence
+    Close {
+        repo: String,
+        issue: u64,
+        #[arg(long, value_enum)]
+        why: CliCloseWhy,
+        /// `#N`, an https URL, or (for done) a commit sha on the integration branch
+        #[arg(long)]
+        evidence: String,
+    },
+    /// Fold an issue's `## Amendments` into a new current spec read from FILE
+    Fold {
+        repo: String,
+        issue: u64,
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    /// Add labels to an issue
+    Label {
+        repo: String,
+        issue: u64,
+        #[arg(required = true)]
+        labels: Vec<String>,
+    },
+    /// Drop a duplicate follow-up digest line
+    Dedupe {
+        repo: String,
+        /// The line to keep (or a unique part of it)
+        #[arg(long)]
+        line: String,
+        /// The duplicate line to drop
+        #[arg(long)]
+        dup: String,
+    },
+    /// Drop follow-up digest lines dated more than DAYS ago
+    Age {
+        repo: String,
+        #[arg(long, default_value_t = drover_core::triage::MAX_AGE_DAYS)]
+        days: u64,
+    },
+    /// File a bug-tagged digest line as its own issue and queue it
+    Promote {
+        repo: String,
+        #[arg(long)]
+        line: String,
+    },
+    /// Gather stray `follow-up …` issues into the follow-ups digest
+    Gather { repo: String },
+}
+
+#[derive(Subcommand)]
+enum LessonsCmd {
+    /// Lint the rules and lessons (exit 1 on a problem); with --run, run their checks too
+    Check {
+        /// Repo root
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Also run each rule's check command with `sh -c` at the root, as you: only on a repo you trust
+        #[arg(long)]
+        run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TimerCmd {
+    /// Write and load each job; idempotent. A job file with other contents is kept unless `--force`
+    Install {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Each job's files against this build, and whether it is loaded (exit 1 when one is not current)
+    Status,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFileKind {
+    /// An idea bigger than one PR: an architect issue queued by its share of the goal
+    Idea,
+}
+
+#[derive(Subcommand)]
+enum RatchetCmd {
+    /// Each ratchet job of a repo: its skip line, or each metric's held value
+    Ls { repo: String },
+    /// Measure a job's metrics in a checkout (default: this directory); records nothing
+    Measure {
+        repo: String,
+        #[arg(long)]
+        job: String,
+        #[arg(long)]
+        metric: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// File from a ratchet job's issue
+    File {
+        repo: String,
+        /// The ratchet job's issue this lane works
+        from: u64,
+        #[arg(long, value_enum)]
+        kind: CliFileKind,
+        /// The idea's estimated share of the goal: `40x`, `50%` or `all`
+        #[arg(long)]
+        share: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body_file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum JobsCmd {
+    /// List every job of one or all repos (built-in `nightly` and `rethink`, then configured jobs)
+    Ls {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Run due jobs now
     Run {
         #[arg(long)]
         repo: Option<String>,
@@ -162,7 +395,7 @@ enum JobsCmd {
 enum BackupCmd {
     /// Write ~/.config/drover/backup/litestream.yml
     Install,
-    /// Stream drover.db + extra_dbs to R2 with SSE-C encryption
+    /// Stream drover.db + `extra_dbs` to R2 with SSE-C encryption
     Stream,
 }
 
@@ -177,6 +410,13 @@ enum QueueCmd {
     Add {
         repo: String,
         issue: u64,
+        /// Run the issue as a spike: a time-boxed lane on `wip/spike-<slug>` with no gates, review or PR. It ends
+        /// with a findings note on the issue and one promote-or-drop ask; its code is never merged.
+        #[arg(long)]
+        spike: bool,
+        /// The spike's time box (`2h`, `90m`, or seconds); default: the repo's `spike_timebox_secs` (2h).
+        #[arg(long, requires = "spike", value_parser = drover_core::spike::parse_timebox)]
+        spike_timebox: Option<u64>,
     },
     Rm {
         repo: String,
@@ -223,6 +463,18 @@ enum PrsCmd {
     Diff {
         repo: String,
         number: u64,
+    },
+    /// Replace a pull request's body and/or title on the host
+    Edit {
+        repo: String,
+        number: u64,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read the new body from this file
+        #[arg(long)]
+        body_file: Option<PathBuf>,
     },
 }
 
@@ -271,14 +523,174 @@ enum KeyCmd {
     Revoke { name: String },
 }
 
+fn print_ratchet_ls(lines: &[drover_core::ratchet::job::JobLine]) {
+    if lines.is_empty() {
+        println!("no ratchet jobs (set ratchet = true on a [repo.<r>.job.<name>])");
+    }
+    for l in lines {
+        let every = format!("{}d", l.every_secs / 86_400);
+        if let Some(skip) = &l.skip {
+            println!("{:<12} {every:<4} {skip}", l.job);
+            continue;
+        }
+        let held: Vec<String> = l
+            .held
+            .iter()
+            .map(|h| format!("{} {}{}", h.metric, h.value, if h.slipped { " (slipped)" } else { "" }))
+            .collect();
+        let issue = l.last_issue.map_or_else(String::new, |n| format!("last #{n}  "));
+        let held = if held.is_empty() {
+            "no held value yet".into()
+        } else {
+            held.join(", ")
+        };
+        println!("{:<12} {every:<4} {issue}{held}", l.job);
+    }
+}
+
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(val)?);
     Ok(())
 }
 
+/// `3h`, `2d`: a short age for `drover waiting`.
+fn age(secs: i64) -> String {
+    match secs {
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+fn print_triage(rep: &TriageReport, json: bool) -> Result<()> {
+    if json {
+        return print_json(rep);
+    }
+    if rep.changed.is_empty() && rep.left.is_empty() {
+        println!("{} {}: nothing to do", rep.repo, rep.verb);
+    }
+    for c in &rep.changed {
+        println!("{} {}", rep.repo, c);
+    }
+    for l in &rep.left {
+        println!("{} left {}", rep.repo, l);
+    }
+    Ok(())
+}
+
+fn print_lessons(rep: &drover_core::lessons::LessonReport) {
+    use drover_core::lessons::Outcome;
+    if rep.files.is_empty() {
+        println!("no .drover/rules.md or .drover/lessons/");
+    }
+    for f in &rep.files {
+        let path = f.path.display();
+        if f.problems.is_empty() {
+            println!("ok   {path}");
+        }
+        for p in &f.problems {
+            println!("FAIL {path}: {p}");
+        }
+        for c in &f.checks {
+            let mode = if c.check.active { "active" } else { "shadow" };
+            let label = format!("{path}:{} {} ({mode})", c.check.line, c.check.name);
+            match c.outcome {
+                Outcome::Pass => println!("ok   {label}"),
+                Outcome::Fail => println!("FAIL {label}\n{}", c.output.trim_end()),
+                Outcome::WouldFail => println!("would-fail {label}\n{}", c.output.trim_end()),
+                Outcome::NotRun => println!("--   {label}: not run (pass --run)"),
+            }
+        }
+    }
+}
+
+fn print_clean(rep: &drover_core::clean::CleanReport) {
+    let verb = if rep.dry_run { "would prune" } else { "pruned" };
+    for (kind, items) in [
+        ("lane", &rep.lanes),
+        ("worktree", &rep.worktrees),
+        ("branch", &rep.branches),
+    ] {
+        for i in items {
+            match &i.error {
+                Some(e) => println!("{} {kind} {}: failed: {e}", i.repo, i.target),
+                None if i.done || rep.dry_run => println!("{} {verb} {kind} {}: {}", i.repo, i.target, i.why),
+                None => {}
+            }
+        }
+    }
+    for i in &rep.held {
+        println!("{} kept {}: {}", i.repo, i.target, i.why);
+    }
+    if rep.lanes.is_empty() && rep.worktrees.is_empty() && rep.branches.is_empty() {
+        println!("nothing to prune");
+    } else if rep.dry_run {
+        println!("dry run: nothing changed; pass --yes to remove");
+    }
+}
+
+/// This binary, resolved through symlinks: what the jobs run and `self-update` replaces.
+fn this_exe() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.canonicalize()?)
+}
+
+fn print_timer(rows: &[drover_core::timer::JobRow], json: bool) -> Result<()> {
+    if json {
+        return print_json(&rows);
+    }
+    for r in rows {
+        let mark = if r.ok() { "✓" } else { "✗" };
+        let pid = r.pid.map_or_else(String::new, |p| format!(" pid={p}"));
+        let refused = r
+            .refused
+            .as_deref()
+            .map_or_else(String::new, |w| format!(" refused={w}"));
+        println!(
+            "{mark} {:<18} files={:<8} loaded={}{pid}{refused} {}",
+            r.label, r.files, r.loaded, r.note
+        );
+    }
+    Ok(())
+}
+
+fn timer(sub: &TimerCmd, cfg: &Config, cfg_path: &std::path::Path, json: bool) -> Result<()> {
+    let exe = this_exe()?;
+    let rows = match sub {
+        TimerCmd::Install { force } => drover_core::timer::install(cfg, cfg_path, &exe, *force)?,
+        TimerCmd::Status => drover_core::timer::status(cfg, cfg_path, &exe)?,
+    };
+    print_timer(&rows, json)?;
+    if !rows.iter().all(drover_core::timer::JobRow::ok) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn self_update(
+    cfg: &Config,
+    cfg_path: &std::path::Path,
+    opts: &drover_core::self_update::UpdateOpts,
+    json: bool,
+) -> Result<()> {
+    let rep = drover_core::self_update::run(cfg, cfg_path, opts);
+    if json {
+        print_json(&rep)?;
+    } else {
+        for l in &rep.lines {
+            println!("{l}");
+        }
+    }
+    if !rep.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    // `drover <version> (<sha>)`: `self-update` reads the commit back from a downloaded binary.
+    let version: &'static str = drover_core::version_line().leak();
+    let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches())?;
     let cfg_path = cli.config.unwrap_or_else(Config::default_path);
 
     match cli.cmd {
@@ -328,23 +740,43 @@ async fn main() -> Result<()> {
                     max_rounds: 3,
                     auto_recovery: true,
                     paused,
+                    update_before_review: true,
+                    serialize_overlaps: true,
                     heavy,
                     serial: Vec::new(),
                     roles: vec!["impl".into(), "rev".into()],
-                host_tools_skip: Vec::new(),
+                    role_labels: BTreeMap::new(),
+                    host_tools_skip: Vec::new(),
                     mirror: Vec::new(),
-                local_nightly: false,
-                nightly_cmd: None,
-                ci_flaky_retries: 1,
-                job: BTreeMap::new(),
+                    local_nightly: false,
+                    nightly_cmd: None,
+                    ci_flaky_retries: 1,
+                    job: BTreeMap::new(),
+                    max_job_lanes: 1,
                     agent,
                     model,
                     review_agent: None,
                     review_model: None,
+                    account: None,
+                    ..RepoConfig::default()
                 },
             );
             cfg.save(&cfg_path)?;
             println!("Attached repo `{name}` ({slug}) in {}", cfg_path.display());
+            return Ok(());
+        }
+        Cmd::Lessons {
+            sub: LessonsCmd::Check { root, run },
+        } => {
+            let rep = drover_core::lessons::check_repo(&root, run)?;
+            if cli.json {
+                print_json(&rep)?;
+            } else {
+                print_lessons(&rep);
+            }
+            if !rep.ok {
+                std::process::exit(1);
+            }
             return Ok(());
         }
         _ => {}
@@ -356,6 +788,30 @@ async fn main() -> Result<()> {
         Config::default()
     };
     let bind_default = cfg.bind.clone();
+    let ui_dir_default = cfg.ui_dir.clone();
+    // Neither opens the state DB: a self-update must not migrate it before the new build is checked.
+    match cli.cmd {
+        Cmd::SelfUpdate {
+            dry_run,
+            channel,
+            exe,
+            no_restart,
+        } => {
+            let exe = match exe {
+                Some(e) => e.canonicalize()?,
+                None => this_exe()?,
+            };
+            let opts = drover_core::self_update::UpdateOpts {
+                exe,
+                dry_run,
+                channel,
+                restart: !no_restart,
+            };
+            return self_update(&cfg, &cfg_path, &opts, cli.json);
+        }
+        Cmd::Timer { sub } => return timer(&sub, &cfg, &cfg_path, cli.json),
+        _ => {}
+    }
     let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
 
     match cli.cmd {
@@ -404,8 +860,17 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            QueueCmd::Add { repo, issue } => {
-                let item = svc.queue_add(&repo, issue, "cli")?;
+            QueueCmd::Add {
+                repo,
+                issue,
+                spike,
+                spike_timebox,
+            } => {
+                let item = if spike {
+                    svc.queue_add_spike(&repo, issue, spike_timebox, "cli")?
+                } else {
+                    svc.queue_add(&repo, issue, "cli")?
+                };
                 print_json(&item)?;
             }
             QueueCmd::Rm { repo, issue } => {
@@ -416,11 +881,7 @@ async fn main() -> Result<()> {
                 svc.queue_reorder(&repo, &issues, "cli")?;
                 println!("reordered `{repo}`");
             }
-            QueueCmd::Blockers {
-                repo,
-                issue,
-                blockers,
-            } => {
+            QueueCmd::Blockers { repo, issue, blockers } => {
                 svc.queue_set_blockers(&repo, issue, &blockers, "cli")?;
                 println!("updated blockers for {repo} #{issue}");
             }
@@ -465,6 +926,30 @@ async fn main() -> Result<()> {
                 let diff = svc.pr_diff(&repo, number)?;
                 println!("{diff}");
             }
+            PrsCmd::Edit {
+                repo,
+                number,
+                title,
+                body,
+                body_file,
+            } => {
+                let body = match body_file {
+                    Some(path) => Some(
+                        std::fs::read_to_string(&path)
+                            .with_context(|| format!("reading --body-file {}", path.display()))?,
+                    ),
+                    None => body,
+                };
+                let (pr, warnings) = svc.edit_pr(&repo, number, title.as_deref(), body.as_deref(), "cli")?;
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
+                match (&pr, cli.json) {
+                    (_, true) => print_json(&pr)?,
+                    (Some(pr), false) => println!("PR #{} updated ({})", pr.number, pr.url),
+                    (None, false) => println!("PR #{number} updated"),
+                }
+            }
         },
         Cmd::Lanes { sub } => match sub {
             LanesCmd::Ls { repo } => {
@@ -491,10 +976,7 @@ async fn main() -> Result<()> {
                     print_json(&asks)?;
                 } else {
                     for a in asks {
-                        let scope = a
-                            .issue
-                            .map(|n| format!("#{n}"))
-                            .unwrap_or_else(|| "fleet".into());
+                        let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
                         println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
                     }
                 }
@@ -528,11 +1010,179 @@ async fn main() -> Result<()> {
             let res = svc.sync_mirrors(repo.as_deref(), "cli")?;
             print_json(&res)?;
         }
+        Cmd::MirrorWatch { repo } => {
+            let res = svc.watch_mirrors(repo.as_deref(), "cli")?;
+            print_json(&res)?;
+        }
         Cmd::Housekeep => {
             let res = svc.housekeep("cli")?;
             print_json(&res)?;
         }
+        Cmd::Doctor => {
+            let rep = svc.doctor()?;
+            if cli.json {
+                print_json(&rep)?;
+            } else {
+                for c in &rep.checks {
+                    let fix = c.fix.as_deref().map_or_else(String::new, |f| format!(" → {f}"));
+                    println!("{} {} — {}{fix}", c.status.mark(), c.name, c.detail);
+                }
+            }
+            if !rep.ok() {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Waiting { repo } => {
+            let rows = svc.waiting(repo.as_deref())?;
+            if cli.json {
+                print_json(&rows)?;
+            } else if rows.is_empty() {
+                println!("nothing queued or in flight");
+            } else {
+                for r in rows {
+                    let next = r.next.as_deref().map_or_else(String::new, |n| format!(" → {n}"));
+                    println!(
+                        "{} #{} {}: {} ({}, {}){next}",
+                        r.repo,
+                        r.issue,
+                        r.who,
+                        r.why,
+                        r.stage.as_str(),
+                        age(r.age_secs)
+                    );
+                }
+            }
+        }
+        Cmd::Amend {
+            repo,
+            issue,
+            text,
+            replace,
+        } => {
+            let rep = svc.amend(&repo, issue, &text, replace, "cli")?;
+            if cli.json {
+                print_json(&rep)?;
+            } else {
+                let lane = match (&rep.lane_notified, &rep.lane_error) {
+                    (Some(l), _) => format!("; sent to lane {l}"),
+                    (None, Some(e)) => format!("; sending to its lane failed: {e}"),
+                    (None, None) => String::new(),
+                };
+                println!("{repo} #{issue}: amended{lane}");
+            }
+        }
+        Cmd::Land { sub } => {
+            let holds = match sub {
+                LandCmd::Pause { repo, reason } => svc.land_set_paused(repo.as_deref(), true, &reason, "cli")?,
+                LandCmd::Resume { repo } => svc.land_set_paused(repo.as_deref(), false, "", "cli")?,
+                LandCmd::Status => svc.land_holds()?,
+            };
+            if cli.json {
+                print_json(&holds)?;
+            } else if holds.is_empty() {
+                println!("landing: on everywhere");
+            } else {
+                for h in holds {
+                    let scope = if h.scope == drover_core::model::FLEET_SCOPE {
+                        "fleet-wide".to_string()
+                    } else {
+                        h.scope.clone()
+                    };
+                    let why = if h.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", h.reason)
+                    };
+                    println!("landing paused {scope} by {}{why}", h.actor);
+                }
+            }
+        }
+        Cmd::Clean { repo, yes, wip_days } => {
+            let rep = svc.clean(repo.as_deref(), yes, wip_days, "cli")?;
+            if cli.json {
+                print_json(&rep)?;
+            } else {
+                print_clean(&rep);
+            }
+        }
+        Cmd::Triage { sub } => {
+            let rep = match sub {
+                TriageCmd::Close {
+                    repo,
+                    issue,
+                    why,
+                    evidence,
+                } => svc.triage_close(&repo, issue, why.into(), &evidence, "cli")?,
+                TriageCmd::Fold { repo, issue, spec } => {
+                    let text = std::fs::read_to_string(&spec)?;
+                    svc.triage_fold(&repo, issue, &text, "cli")?
+                }
+                TriageCmd::Label { repo, issue, labels } => svc.triage_label(&repo, issue, &labels, "cli")?,
+                TriageCmd::Dedupe { repo, line, dup } => svc.triage_dedupe(&repo, &line, &dup, "cli")?,
+                TriageCmd::Age { repo, days } => svc.triage_age(&repo, days, "cli")?,
+                TriageCmd::Promote { repo, line } => svc.triage_promote(&repo, &line, "cli")?,
+                TriageCmd::Gather { repo } => svc.triage_gather(&repo, "cli")?,
+            };
+            print_triage(&rep, cli.json)?;
+        }
+
+        Cmd::Ratchet { sub } => match sub {
+            RatchetCmd::Ls { repo } => {
+                let lines = drover_core::ratchet::job::ls(&svc, &repo)?;
+                if cli.json {
+                    print_json(&lines)?;
+                } else {
+                    print_ratchet_ls(&lines);
+                }
+            }
+            RatchetCmd::Measure { repo, job, metric, dir } => {
+                let max = svc.config_snapshot()?.repo(&repo)?.ratchet_measure_max_minutes;
+                let dir = match dir {
+                    Some(d) => d,
+                    None => std::env::current_dir()?,
+                };
+                let lines = drover_core::ratchet::job::measure(&dir, &job, metric.as_deref(), max)?;
+                if cli.json {
+                    print_json(&lines)?;
+                } else {
+                    for l in &lines {
+                        println!(
+                            "{} {}: {} {} (band {:.1}%, runs {:?})",
+                            l.job, l.metric, l.median, l.unit, l.band_pct, l.values
+                        );
+                    }
+                }
+            }
+            RatchetCmd::File {
+                repo,
+                from,
+                kind: CliFileKind::Idea,
+                share,
+                title,
+                body_file,
+            } => {
+                let body = std::fs::read_to_string(&body_file)?;
+                let filed = drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
+                if cli.json {
+                    print_json(&filed)?;
+                } else {
+                    let place = if filed.ahead {
+                        "ahead of the other ideas"
+                    } else {
+                        "after the whole-goal ideas"
+                    };
+                    println!(
+                        "filed #{} ({} idea, {}): queued {place}",
+                        filed.issue, filed.job, filed.share
+                    );
+                }
+            }
+        },
         Cmd::Jobs { sub } => match sub {
+            JobsCmd::Ls { repo } => {
+                let res = drover_core::ops::list_jobs(&svc.config_snapshot()?, repo.as_deref())?;
+                print_json(&res)?;
+            }
             JobsCmd::Run { repo, force } => {
                 let res = svc.run_due_jobs(force, repo.as_deref(), "cli")?;
                 print_json(&res)?;
@@ -553,12 +1203,16 @@ async fn main() -> Result<()> {
             let reps = svc.drive_now(repo.as_deref(), "cli")?;
             print_json(&reps)?;
         }
-        Cmd::Serve { bind, drive_secs, ui_dir } => {
+        Cmd::Serve {
+            bind,
+            drive_secs,
+            ui_dir,
+        } => {
             let addr = bind.unwrap_or(bind_default);
-            drover_server::serve(svc, &addr, drive_secs, ui_dir).await?;
+            drover_server::serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default)).await?;
         }
         Cmd::Mcp => {
-            drover_server::mcp::serve_stdio(svc)?;
+            drover_server::mcp::serve_stdio(&svc)?;
         }
         Cmd::Key { sub } => match sub {
             KeyCmd::Create { name } => {
@@ -571,10 +1225,7 @@ async fn main() -> Result<()> {
                     print_json(&keys)?;
                 } else {
                     for k in keys {
-                        println!(
-                            "{:<20} created={} revoked={:?}",
-                            k.name, k.created_at, k.revoked_at
-                        );
+                        println!("{:<20} created={} revoked={:?}", k.name, k.created_at, k.revoked_at);
                     }
                 }
             }
@@ -583,8 +1234,90 @@ async fn main() -> Result<()> {
                 println!("revoked={ok}");
             }
         },
-        Cmd::Init | Cmd::Attach { .. } => {}
+        Cmd::Init | Cmd::Attach { .. } | Cmd::Lessons { .. } | Cmd::SelfUpdate { .. } | Cmd::Timer { .. } => {}
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Cmd, PrsCmd};
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn prs_edit_takes_a_body_or_a_body_file_not_both() {
+        let parsed = Cli::try_parse_from([
+            "drover",
+            "prs",
+            "edit",
+            "demo",
+            "7",
+            "--body-file",
+            "b.md",
+            "--title",
+            "t",
+        ]);
+        let edit = parsed.ok().map(|c| c.cmd);
+        assert!(
+            matches!(
+                &edit,
+                Some(Cmd::Prs {
+                    sub: PrsCmd::Edit {
+                        number: 7,
+                        body: None,
+                        body_file: Some(_),
+                        title: Some(_),
+                        ..
+                    }
+                })
+            ),
+            "parsed as an edit with a body file and a title"
+        );
+        let both = Cli::try_parse_from([
+            "drover",
+            "prs",
+            "edit",
+            "demo",
+            "7",
+            "--body",
+            "b",
+            "--body-file",
+            "b.md",
+        ]);
+        assert!(both.is_err(), "--body and --body-file conflict");
+    }
+
+    const COMMANDS_DOC: &str = include_str!("../../../docs/commands.md");
+
+    /// Every subcommand path (`drover queue add`, `drover serve`, …) the CLI accepts.
+    fn command_paths() -> Vec<String> {
+        let mut paths = Vec::new();
+        for cmd in Cli::command().get_subcommands() {
+            let top = format!("drover {}", cmd.get_name());
+            let subs: Vec<String> = cmd
+                .get_subcommands()
+                .map(|s| format!("{top} {}", s.get_name()))
+                .collect();
+            if subs.is_empty() {
+                paths.push(top);
+            } else {
+                paths.extend(subs);
+            }
+        }
+        paths
+    }
+
+    #[test]
+    fn docs_cover_every_command() {
+        let missing: Vec<String> = command_paths()
+            .into_iter()
+            .filter(|p| !COMMANDS_DOC.contains(&format!("`{p}")))
+            .collect();
+        assert_eq!(
+            missing,
+            Vec::<String>::new(),
+            "docs/commands.md does not document these commands"
+        );
+    }
 }

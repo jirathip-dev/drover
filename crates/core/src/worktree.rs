@@ -1,5 +1,6 @@
 use crate::config::{ProviderKind, RepoConfig};
 use anyhow::{anyhow, Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +9,7 @@ pub struct WorktreePaths {
     pub worktree: PathBuf,
 }
 
-fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new("git");
     if cfg.provider == ProviderKind::Forgejo {
         if let Some(tok) = cfg.load_token()? {
@@ -43,11 +44,11 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
         git_with_auth(cfg, &["clone", "--bare", &url, &bare_s], None)?;
     }
     // Always refresh refs/remotes/origin/* so `origin/<integration>` and pushed PR branches exist.
-    let _ = git_with_auth(
+    drop(git_with_auth(
         cfg,
         &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
         Some(&bare),
-    );
+    ));
     Ok(bare)
 }
 
@@ -68,7 +69,17 @@ pub fn ensure_issue_worktree(
     let local_branch = branch.strip_prefix("origin/").unwrap_or(branch);
     let base_ref = format!("origin/{}", cfg.integration);
 
-    if !wt.exists() {
+    if wt.exists() {
+        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
+        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt)).is_ok_and(|s| s.trim().is_empty());
+        if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
+            drop(git_with_auth(
+                cfg,
+                &["checkout", "-B", local_branch, &remote_branch],
+                Some(&wt),
+            ));
+        }
+    } else {
         let wt_s = wt.to_string_lossy().into_owned();
         let start = if git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&bare)).is_ok() {
             remote_branch.clone()
@@ -85,21 +96,145 @@ pub fn ensure_issue_worktree(
         if add.is_err() {
             git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, "HEAD"], Some(&bare))?;
         }
-    } else {
-        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
-        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt))
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(false);
-        if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
-            let _ = git_with_auth(cfg, &["checkout", "-B", local_branch, &remote_branch], Some(&wt));
-        }
     }
+    configure_lane_hygiene(&bare, &wt);
     Ok(WorktreePaths { bare, worktree: wt })
 }
 
-pub fn run_check_command(cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+/// The commit remote branch `branch` of `repo_name` points at (`git ls-remote`), or `None` when it does not exist.
+pub(crate) fn remote_head(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let refname = format!("refs/heads/{branch}");
+    let out = git_with_auth(cfg, &["ls-remote", "origin", &refname], Some(&bare))?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .find(|(_, r)| r.trim() == refname)
+        .map(|(sha, _)| sha.trim().to_string()))
+}
+
+/// Delete remote branch `branch` of `repo_name`; one that is already gone is left alone.
+pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
+    if remote_head(work_dir, repo_name, cfg, branch)?.is_none() {
+        return Ok(());
+    }
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    git_with_auth(cfg, &["push", "origin", "--delete", branch], Some(&bare))?;
+    Ok(())
+}
+
+/// Directory name of scheduled job `job`'s worktree: `job-<job>`, with anything but `[A-Za-z0-9_-]` turned into `_`.
+#[must_use]
+pub(crate) fn job_worktree_dir(job: &str) -> String {
+    let safe: String = job
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("job-{safe}")
+}
+
+/// Scheduled job `job`'s own worktree, `<work_dir>/<repo>/job-<job>`, detached at `origin/<integration>`.
+///
+/// Each job gets its own directory, so jobs never share (or fight over) one checkout. A clean existing worktree is
+/// moved to the latest `origin/<integration>`; a dirty one is left as the last run left it.
+pub(crate) fn ensure_job_worktree(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    job: &str,
+) -> Result<WorktreePaths> {
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let wt = work_dir.join(repo_name).join(job_worktree_dir(job));
+    let base_ref = format!("origin/{}", cfg.integration);
+    if wt.exists() {
+        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt)).is_ok_and(|s| s.trim().is_empty());
+        if clean {
+            drop(git_with_auth(cfg, &["checkout", "--detach", &base_ref], Some(&wt)));
+        }
+    } else {
+        let wt_s = wt.to_string_lossy().into_owned();
+        let start = if git_with_auth(cfg, &["rev-parse", "--verify", &base_ref], Some(&bare)).is_ok() {
+            base_ref
+        } else {
+            cfg.integration.clone()
+        };
+        git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, &start], Some(&bare))?;
+    }
+    configure_lane_hygiene(&bare, &wt);
+    Ok(WorktreePaths { bare, worktree: wt })
+}
+
+fn configure_lane_hygiene(bare: &Path, wt: &Path) {
+    let claude_dir = wt.join(".claude");
+    if std::fs::create_dir_all(&claude_dir).is_ok() {
+        let settings_path = claude_dir.join("settings.local.json");
+        let mut obj = std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+            .unwrap_or_default();
+        obj.insert("includeCoAuthoredBy".into(), serde_json::Value::Bool(false));
+        if let Ok(text) = serde_json::to_string_pretty(&obj) {
+            drop(std::fs::write(&settings_path, format!("{text}\n")));
+        }
+    }
+    let exclude = bare.join("info").join("exclude");
+    if let Some(parent) = exclude.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // Lane-local files: a committed `.drover/pr-body.md` would reach every later lane's PR body.
+    let missing: Vec<&str> = LANE_LOCAL_FILES
+        .iter()
+        .copied()
+        .filter(|f| !existing.lines().any(|l| l.trim() == *f))
+        .collect();
+    if !missing.is_empty() {
+        let mut next = existing;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        for f in missing {
+            next.push_str(f);
+            next.push('\n');
+        }
+        drop(std::fs::write(&exclude, next));
+    }
+}
+
+/// Files each lane worktree keeps to itself, never committed: listed in the bare repo's `info/exclude`.
+const LANE_LOCAL_FILES: [&str; 2] = [".claude/settings.local.json", crate::drive::LANE_PR_BODY];
+
+/// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
+/// has the repo's private names scrubbed.
+pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+    let (ok, tail) = run_check_command(cwd, check_cmd, &cfg.lane_env())?;
+    Ok((ok, cfg.scrub(&tail)))
+}
+
+/// The variable [`run_check_command`] hands the caller's `PATH` to its shell in.
+const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
+
+/// The `sh -lc` script for `check_cmd`: it first puts drover's own `PATH` (in [`CHECK_PATH_ENV`]) back in front.
+/// A login shell's profile can reorder `PATH` (macOS `path_helper` moves `/usr/bin` first, so `python3` is the
+/// system 3.9 without `tomllib` instead of Homebrew's), and the check must see the tools drover was started with.
+fn check_script(check_cmd: &str) -> String {
+    format!("if [ -n \"${CHECK_PATH_ENV}\" ]; then PATH=\"${CHECK_PATH_ENV}:$PATH\"; export PATH; fi\n{check_cmd}")
+}
+
+/// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
+/// The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
+pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
     let out = Command::new("sh")
-        .args(["-lc", check_cmd])
+        .args(["-lc", &check_script(check_cmd)])
+        .envs(env)
+        .envs(path.map(|p| (CHECK_PATH_ENV, p)))
         .current_dir(cwd)
         .output()
         .with_context(|| format!("running check_cmd `{check_cmd}` in {}", cwd.display()))?;
@@ -119,4 +254,256 @@ pub fn run_check_command(cwd: &Path, check_cmd: &str) -> Result<(bool, String)> 
         .collect::<Vec<_>>()
         .join("\n");
     Ok((out.status.success(), tail))
+}
+
+/// What git knows about one PR head relative to `origin/<integration>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchFacts {
+    /// `origin/<integration>` has commits the head lacks.
+    pub behind: bool,
+    /// Files the PR changes since its merge base with `origin/<integration>`.
+    pub files: Vec<String>,
+}
+
+/// Result of merging `origin/<integration>` into a PR branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// A merge commit was pushed; the PR's new head.
+    Updated { head: String },
+    /// The branch already contains `origin/<integration>`.
+    UpToDate,
+    /// The merge conflicted in these files and was aborted.
+    Conflict { files: Vec<String> },
+}
+
+/// Refresh `origin/*` once, then read [`BranchFacts`] for each head SHA. Heads git cannot resolve are left out.
+pub(crate) fn branch_facts(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    heads: &[String],
+) -> Result<std::collections::HashMap<String, BranchFacts>> {
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let integration = format!("origin/{}", cfg.integration);
+    let mut out = std::collections::HashMap::new();
+    for head in heads {
+        let Ok(count) = git_with_auth(
+            cfg,
+            &["rev-list", "--count", &format!("{head}..{integration}")],
+            Some(&bare),
+        ) else {
+            continue;
+        };
+        let Ok(files) = git_with_auth(
+            cfg,
+            &["diff", "--name-only", &format!("{integration}...{head}")],
+            Some(&bare),
+        ) else {
+            continue;
+        };
+        out.insert(
+            head.clone(),
+            BranchFacts {
+                behind: count.trim().parse::<u64>().is_ok_and(|n| n > 0),
+                files: non_empty_lines(&files),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn non_empty_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Merge `origin/<integration>` into `branch` at `head` in the clean worktree `cwd` and push it.
+/// `cwd` must come from [`ensure_issue_worktree`], which has just refreshed `origin/*`.
+///
+/// A merge (not a rebase) never rewrites pushed history, so no force-push is needed.
+pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
+    let dirty = git_with_auth(cfg, &["status", "--porcelain"], Some(cwd))?;
+    if !dirty.trim().is_empty() {
+        return Err(anyhow!("worktree {} has uncommitted changes", cwd.display()));
+    }
+    git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
+    let base = format!("origin/{}", cfg.integration);
+    let msg = format!("Merge {base} into {branch}");
+    let has_name = git_with_auth(cfg, &["config", "--get", "user.name"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
+    let has_email =
+        git_with_auth(cfg, &["config", "--get", "user.email"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
+    let merged = if has_name && has_email {
+        git_with_auth(cfg, &["merge", "--no-edit", "-m", &msg, &base], Some(cwd))
+    } else {
+        git_with_auth(
+            cfg,
+            &[
+                "-c",
+                "user.name=drover",
+                "-c",
+                "user.email=drover@localhost",
+                "merge",
+                "--no-edit",
+                "-m",
+                &msg,
+                &base,
+            ],
+            Some(cwd),
+        )
+    };
+    if let Err(err) = merged {
+        let files = git_with_auth(cfg, &["diff", "--name-only", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
+        drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
+        let files = non_empty_lines(&files);
+        return if files.is_empty() {
+            Err(err)
+        } else {
+            Ok(UpdateOutcome::Conflict { files })
+        };
+    }
+    let new_head = git_with_auth(cfg, &["rev-parse", "HEAD"], Some(cwd))?
+        .trim()
+        .to_string();
+    if new_head.eq_ignore_ascii_case(head) {
+        return Ok(UpdateOutcome::UpToDate);
+    }
+    git_with_auth(
+        cfg,
+        &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+        Some(cwd),
+    )?;
+    Ok(UpdateOutcome::Updated { head: new_head })
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("drover-hygiene-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let bare = root.join("repo.git");
+        let wt = root.join("issue-1");
+        std::fs::create_dir_all(&bare)?;
+        std::fs::create_dir_all(&wt)?;
+
+        configure_lane_hygiene(&bare, &wt);
+        configure_lane_hygiene(&bare, &wt);
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(wt.join(".claude/settings.local.json"))?)?;
+        assert_eq!(
+            settings.get("includeCoAuthoredBy"),
+            Some(&serde_json::Value::Bool(false))
+        );
+
+        let exclude = std::fs::read_to_string(bare.join("info/exclude"))?;
+        for file in [".claude/settings.local.json", ".drover/pr-body.md"] {
+            assert_eq!(exclude.lines().filter(|l| l.trim() == file).count(), 1, "{file}");
+        }
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod check_path_tests {
+    use super::*;
+
+    /// A `python3` first on the caller's `PATH` is the one the check runs, even after the login profile (macOS
+    /// `path_helper` puts `/usr/bin` first).
+    #[test]
+    fn a_check_runs_the_callers_path_first() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-check-path-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::write(bin.join("python3"), "#!/bin/sh\necho brew-python\n")?;
+        let status = Command::new("chmod").arg("+x").arg(bin.join("python3")).status()?;
+        assert!(status.success());
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
+        let (ok, tail) = run_check_command(&dir, "python3", &env)?;
+        assert!(ok, "{tail}");
+        assert_eq!(tail.trim(), "brew-python");
+        let (ok, tail) = run_check_command(&dir, "exit 3", &env)?;
+        assert!(!ok, "{tail}");
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod job_worktree_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = Command::new("git").args(args).current_dir(dir).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn commit(dir: &Path, msg: &str) -> Result<String> {
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ],
+        )?;
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn job_dir_names_are_safe() {
+        assert_eq!(job_worktree_dir("deps-audit"), "job-deps-audit");
+        assert_eq!(job_worktree_dir("../x y"), "job-___x_y");
+    }
+
+    #[test]
+    fn each_job_gets_its_own_worktree_at_the_integration_head() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("drover-job-wt-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let src = root.join("src");
+        std::fs::create_dir_all(&src)?;
+        git(&src, &["init", "-q", "-b", "staging"])?;
+        let head = commit(&src, "one")?;
+        let cfg = RepoConfig {
+            clone_url: Some(src.to_string_lossy().into_owned()),
+            ..RepoConfig::default()
+        };
+        let work = root.join("work");
+
+        let a = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
+        let b = ensure_job_worktree(&work, "demo", &cfg, "docs")?;
+        assert_eq!(a.worktree, work.join("demo/job-audit"));
+        assert_eq!(b.worktree, work.join("demo/job-docs"));
+        assert!(
+            !work.join("demo/issue-0").exists(),
+            "jobs never use the issue-0 worktree"
+        );
+        assert_eq!(git(&a.worktree, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(git(&b.worktree, &["rev-parse", "HEAD"])?, head);
+
+        // A later run moves a clean job worktree to the new integration head.
+        let next = commit(&src, "two")?;
+        let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
+        assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
 }

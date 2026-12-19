@@ -1,4 +1,10 @@
-use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry};
+use crate::flow::{stage_feedback_key, PreImplStage};
+use crate::model::{
+    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, SpikeDecision, SpikeState, WorkflowState,
+    APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION, ROUND_GRANT_ANSWERS,
+    ROUND_GRANT_PHRASES,
+};
+use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -6,8 +12,131 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Most events one [`Store::list_events`] call returns.
+pub const MAX_EVENTS_PAGE: usize = 500;
+
+/// Every table and index of the state store (idempotent).
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
+
+    CREATE TABLE IF NOT EXISTS queue_items (
+        repo TEXT NOT NULL,
+        issue INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'queued',
+        round INTEGER NOT NULL DEFAULT 0,
+        blocked_by TEXT NOT NULL DEFAULT '[]',
+        lane TEXT,
+        pr_number INTEGER,
+        pr_url TEXT,
+        issue_url TEXT,
+        title TEXT,
+        head_sha TEXT,
+        failed_heads TEXT NOT NULL DEFAULT '[]',
+        last_verdict TEXT,
+        waiting TEXT,
+        updated_at INTEGER NOT NULL,
+        workflow TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (repo, issue)
+    );
+    CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
+
+    CREATE TABLE IF NOT EXISTS asks (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        answer TEXT,
+        answered_by TEXT,
+        created_at INTEGER NOT NULL,
+        answered_at INTEGER,
+        drive_owned INTEGER NOT NULL DEFAULT 0,
+        images TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS agent_keys (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS followup_seen (
+        repo TEXT NOT NULL,
+        line TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        PRIMARY KEY (repo, line)
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        label TEXT,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_vapid (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        private_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_escalations (
+        repo TEXT PRIMARY KEY,
+        rate_limited INTEGER NOT NULL,
+        recovery INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS lane_watch (
+        lane TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        changed_at INTEGER NOT NULL,
+        nudged INTEGER NOT NULL DEFAULT 0,
+        respawns INTEGER NOT NULL DEFAULT 0,
+        since INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS active_accounts (
+        provider TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS land_holds (
+        scope TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        since INTEGER NOT NULL
+    );";
+
 pub struct Store {
     conn: Connection,
+}
+
+/// What drover has seen of one live lane's output (#23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneWatch {
+    /// When its output fingerprint last changed (or it was nudged), unix seconds.
+    pub changed_at: i64,
+    /// It has been nudged since it was (re)spawned or last recovered.
+    pub nudged: bool,
+    /// Stall respawns of the lane under this name since it last recovered.
+    pub respawns: u32,
 }
 
 impl Store {
@@ -15,8 +144,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening sqlite db {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("opening sqlite db {}", path.display()))?;
         Self::init(conn)
     }
 
@@ -25,72 +153,65 @@ impl Store {
         Self::init(conn)
     }
 
+    /// A second, query-only connection to this store's database file, so reads never queue behind a writer
+    /// holding this one (WAL lets them run side by side). `None` for an in-memory store, which has no file.
+    pub(crate) fn reader(&self) -> Result<Option<Self>> {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let conn = Connection::open(path).with_context(|| format!("opening sqlite reader {path}"))?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Some(Self { conn }))
+    }
+
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                data TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
-
-            CREATE TABLE IF NOT EXISTS queue_items (
-                repo TEXT NOT NULL,
-                issue INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                stage TEXT NOT NULL DEFAULT 'queued',
-                round INTEGER NOT NULL DEFAULT 0,
-                blocked_by TEXT NOT NULL DEFAULT '[]',
-                lane TEXT,
-                pr_number INTEGER,
-                pr_url TEXT,
-                issue_url TEXT,
-                title TEXT,
-                head_sha TEXT,
-                failed_heads TEXT NOT NULL DEFAULT '[]',
-                last_verdict TEXT,
-                waiting TEXT,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (repo, issue)
-            );
-            CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
-
-            CREATE TABLE IF NOT EXISTS asks (
-                id TEXT PRIMARY KEY,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                question TEXT NOT NULL,
-                options TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                answer TEXT,
-                answered_by TEXT,
-                created_at INTEGER NOT NULL,
-                answered_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
-
-            CREATE TABLE IF NOT EXISTS agent_keys (
-                name TEXT PRIMARY KEY,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at INTEGER NOT NULL,
-                revoked_at INTEGER
-            );",
-        )?;
+        conn.execute_batch(SCHEMA)?;
+        add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
+        add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
+        add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
 
+    #[must_use]
     pub fn now_ts() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-            .unwrap_or(0)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+    }
+
+    /// When each follow-up digest line of `repo` was first seen, recording `now` for lines not seen before.
+    ///
+    /// `lines` is the digest's whole unticked list: a line no longer in it (ticked or removed) is forgotten, so if
+    /// it comes back with the same text it counts as new instead of reusing a first-seen time outside the window.
+    pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
+        let known: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT line FROM followup_seen WHERE repo = ?1")?;
+            let rows = stmt.query_map(params![repo], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for gone in known.iter().filter(|k| !lines.contains(k)) {
+            self.conn.execute(
+                "DELETE FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, gone],
+            )?;
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO followup_seen (repo, line, first_seen) VALUES (?1, ?2, ?3)",
+                params![repo, line, now],
+            )?;
+            out.push(self.conn.query_row(
+                "SELECT first_seen FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, line],
+                |r| r.get(0),
+            )?);
+        }
+        Ok(out)
     }
 
     pub fn append_event(
@@ -105,7 +226,14 @@ impl Store {
         let json = serde_json::to_string(data)?;
         self.conn.execute(
             "INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![ts, repo, issue.map(|n| i64::try_from(n).unwrap_or(0)), kind, actor, json],
+            params![
+                ts,
+                repo,
+                issue.map(|n| i64::try_from(n).unwrap_or(0)),
+                kind,
+                actor,
+                json
+            ],
         )?;
         let seq = self.conn.last_insert_rowid();
         Ok(EventRecord {
@@ -119,13 +247,44 @@ impl Store {
         })
     }
 
-    pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
+    /// Whether `repo` has an event of `kind` on `issue`.
+    pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, i64::try_from(issue)?, kind],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// When `repo`'s job event `kind` (`job-<name>`) last recorded a completed run, over the whole event log.
+    ///
+    /// A run that errored (`"status": "error"` or an `"error"` key) is not a completed run: it is skipped, so the
+    /// job is retried instead of waiting out its interval. A run that completed with findings still counts.
+    pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
+        let mut rows = stmt.query(params![repo, kind])?;
+        while let Some(row) = rows.next()? {
+            let ts: i64 = row.get(0)?;
+            let data: String = row.get(1)?;
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            let errored = v.get("status").and_then(Value::as_str) == Some("error") || v.get("error").is_some();
+            if !errored {
+                return Ok(Some(ts));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;
         let since_1d = now - day;
-        let mut stmt = self.conn.prepare(
-            "SELECT ts, data FROM events WHERE kind = 'merged' AND ts >= ?1 ORDER BY ts ASC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE kind = 'merged' AND ts >= ?1 ORDER BY ts ASC")?;
         let rows = stmt.query_map(params![since_7d], |r| {
             let ts: i64 = r.get(0)?;
             let data: String = r.get(1)?;
@@ -150,41 +309,95 @@ impl Store {
             if let Ok(v) = serde_json::from_str::<Value>(&data_raw) {
                 if let Some(r) = v.get("round").and_then(Value::as_u64) {
                     if r > 0 {
-                        rounds_sum += r as f64;
+                        rounds_sum += f64::from(u32::try_from(r).unwrap_or(u32::MAX));
                         rounds_n += 1;
                     }
                 }
             }
         }
         let avg_rounds = if rounds_n > 0 {
-            ((rounds_sum / rounds_n as f64) * 10.0).round() / 10.0
+            ((rounds_sum / f64::from(u32::try_from(rounds_n).unwrap_or(1))) * 10.0).round() / 10.0
         } else {
             1.0
         };
         Ok((total, daily, today, avg_rounds))
     }
 
+    /// The latest `limit` events (at most 500), newest first. Shorthand for [`Self::list_events`] with no cursor or
+    /// kind filter.
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
-        let lim = i64::try_from(limit.min(500)).unwrap_or(100);
-        let mut out = Vec::new();
+        self.list_events(repo, None, &[], limit)
+    }
+
+    /// Up to `limit` events (at most 500), newest `seq` first. Ordering is by `seq` alone (it used to be `ts`, then
+    /// `seq`); `seq` is assigned on insert, so this is append order even if a clock steps back. `before_seq` pages back: only events with a `seq`
+    /// strictly below it are returned, so passing the last `seq` of one page fetches the next. A non-empty `kinds`
+    /// keeps only events of those kinds.
+    pub fn list_events(
+        &self,
+        repo: Option<&str>,
+        before_seq: Option<i64>,
+        kinds: &[String],
+        limit: usize,
+    ) -> Result<Vec<EventRecord>> {
+        let lim = i64::try_from(limit.min(MAX_EVENTS_PAGE)).unwrap_or(100);
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        // Clauses are added only when set so SQLite can use the (repo, seq) index.
         if let Some(r) = repo {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, issue, kind, actor, data
-                 FROM events WHERE repo = ?1 ORDER BY ts DESC, seq DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![r, lim], parse_event_row)?;
-            for row in rows {
-                out.push(row?);
-            }
+            clauses.push("repo = ?");
+            args.push(r.to_string().into());
+        }
+        if let Some(seq) = before_seq {
+            clauses.push("seq < ?");
+            args.push(seq.into());
+        }
+        if !kinds.is_empty() {
+            clauses.push("kind IN (SELECT value FROM json_each(?))");
+            args.push(serde_json::to_string(kinds)?.into());
+        }
+        args.push(lim.into());
+        let filter = if clauses.is_empty() {
+            String::new()
         } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, issue, kind, actor, data
-                 FROM events ORDER BY ts DESC, seq DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![lim], parse_event_row)?;
-            for row in rows {
-                out.push(row?);
-            }
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql =
+            format!("SELECT seq, ts, repo, issue, kind, actor, data FROM events {filter} ORDER BY seq DESC LIMIT ?");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Every event of `repo` whose kind is one of `kinds`, oldest first. Unlike [`Self::recent_events`] there is no
+    /// window, so state kept as events (handled runs, published releases) never ages out.
+    pub(crate) fn events_of_kinds(&self, repo: &str, kinds: &[&str]) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, ts, repo, issue, kind, actor, data
+             FROM events WHERE repo = ?1 AND kind IN (SELECT value FROM json_each(?2)) ORDER BY seq ASC",
+        )?;
+        let kinds_json = serde_json::to_string(kinds)?;
+        let rows = stmt.query_map(params![repo, kinds_json], parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Every event of `kind` on any repo, oldest first.
+    pub(crate) fn events_of_kind_all_repos(&self, kind: &str) -> Result<Vec<EventRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, ts, repo, issue, kind, actor, data FROM events WHERE kind = ?1 ORDER BY seq ASC")?;
+        let rows = stmt.query_map(params![kind], parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -202,13 +415,11 @@ impl Store {
         if let Some(existing) = self.queue_get(repo, issue)? {
             return Ok(existing);
         }
-        let max_pos: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
-                params![repo],
-                |r| r.get(0),
-            )?;
+        let max_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
         let pos = max_pos + 10;
         self.conn.execute(
             "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
@@ -226,11 +437,61 @@ impl Store {
             .ok_or_else(|| anyhow!("queue item missing after insert"))
     }
 
+    /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
+    /// state is written with the row, so no drive tick can see it as a normal issue first. An issue already queued
+    /// as a spike is returned as it is; one queued normally is refused, as its lanes may already be running.
+    pub fn queue_add_spike(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        spike: SpikeState,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        if let Some(existing) = self.queue_get(repo, issue)? {
+            if existing.workflow.spike.is_some() {
+                return Ok(existing);
+            }
+            return Err(anyhow!(
+                "{repo}#{issue} is already queued as a normal issue ({}); `drover queue rm {repo} {issue}` first to run it as a spike",
+                existing.stage.as_str()
+            ));
+        }
+        let now = Self::now_ts();
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        let max_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        let pos = max_pos + 10;
+        let (branch, timebox) = (spike.branch.clone(), spike.timebox_secs);
+        let workflow = serde_json::to_string(&WorkflowState {
+            spike: Some(spike),
+            ..WorkflowState::default()
+        })?;
+        self.conn.execute(
+            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at, workflow)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
+            params![repo, issue_i64, pos, title, issue_url, now, workflow],
+        )?;
+        self.append_event(
+            repo,
+            Some(issue),
+            "queued",
+            actor,
+            &serde_json::json!({"position": pos, "title": title, "spike": {"branch": branch, "timebox_secs": timebox}}),
+        )?;
+        self.queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("queue item missing after insert"))
+    }
+
     pub fn queue_get(&self, repo: &str, issue: u64) -> Result<Option<QueueEntry>> {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let mut stmt = self.conn.prepare(
             "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
              FROM queue_items WHERE repo = ?1 AND issue = ?2",
         )?;
         stmt.query_row(params![repo, issue_i64], parse_queue_row)
@@ -248,7 +509,7 @@ impl Store {
         if let Some(r) = repo {
             let sql = format!(
                 "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
                  FROM queue_items WHERE repo = ?1{filter} ORDER BY position ASC, issue ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -259,7 +520,7 @@ impl Store {
         } else {
             let sql = format!(
                 "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
+                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
                  FROM queue_items WHERE 1=1{filter} ORDER BY repo ASC, position ASC, issue ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -274,11 +535,12 @@ impl Store {
     pub fn queue_upsert(&self, entry: &QueueEntry) -> Result<()> {
         let blocked = serde_json::to_string(&entry.blocked_by)?;
         let failed = serde_json::to_string(&entry.failed_heads)?;
+        let workflow = serde_json::to_string(&entry.workflow)?;
         self.conn.execute(
             "INSERT INTO queue_items (
                 repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url,
-                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(repo, issue) DO UPDATE SET
                 position = excluded.position,
                 stage = excluded.stage,
@@ -293,7 +555,8 @@ impl Store {
                 failed_heads = excluded.failed_heads,
                 last_verdict = excluded.last_verdict,
                 waiting = excluded.waiting,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                workflow = excluded.workflow",
             params![
                 entry.repo,
                 i64::try_from(entry.issue).unwrap_or(0),
@@ -311,9 +574,50 @@ impl Store {
                 entry.last_verdict,
                 entry.waiting,
                 entry.updated_at,
+                workflow,
             ],
         )?;
         Ok(())
+    }
+
+    /// Re-read entry `repo#issue` and let `f` change its `workflow`, then write back only `workflow` and
+    /// `updated_at`, all inside one `BEGIN IMMEDIATE` transaction. A caller that read the entry earlier (and
+    /// then made slow host calls) can't revert the stage, lane or PR that drive set in between. `None` when the
+    /// entry is gone; an `Err` from `f` rolls back.
+    pub(crate) fn queue_update_workflow<R>(
+        &self,
+        repo: &str,
+        issue: u64,
+        f: impl FnOnce(&QueueEntry, &mut WorkflowState) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<Option<R>> {
+            let Some(entry) = self.queue_get(repo, issue)? else {
+                return Ok(None);
+            };
+            let mut wf = entry.workflow.clone();
+            let out = f(&entry, &mut wf)?;
+            self.conn.execute(
+                "UPDATE queue_items SET workflow = ?3, updated_at = ?4 WHERE repo = ?1 AND issue = ?2",
+                params![
+                    repo,
+                    i64::try_from(issue).unwrap_or(0),
+                    serde_json::to_string(&wf)?,
+                    Self::now_ts()
+                ],
+            )?;
+            Ok(Some(out))
+        })();
+        match res {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                drop(self.conn.execute_batch("ROLLBACK"));
+                Err(e)
+            }
+        }
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
@@ -348,13 +652,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn queue_set_blockers(
-        &self,
-        repo: &str,
-        issue: u64,
-        blockers: &[u64],
-        actor: &str,
-    ) -> Result<()> {
+    pub fn queue_set_blockers(&self, repo: &str, issue: u64, blockers: &[u64], actor: &str) -> Result<()> {
         let mut entry = self
             .queue_get(repo, issue)?
             .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
@@ -373,6 +671,87 @@ impl Store {
         Ok(())
     }
 
+    /// Park (`parked`) a `queued` issue so drive skips it, or return a `parked` one to `queued`. Returns whether
+    /// the stage changed: asking for the stage it already has is a no-op. Any other stage (in flight, waiting on
+    /// an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
+    pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
+        let mut entry = self
+            .queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
+        let (from, to) = if parked {
+            (IssueStage::Queued, IssueStage::Parked)
+        } else {
+            (IssueStage::Parked, IssueStage::Queued)
+        };
+        if entry.stage == to {
+            return Ok(false);
+        }
+        if entry.stage != from {
+            return Err(anyhow!(
+                "{repo}#{issue} is {}, not {}",
+                entry.stage.as_str(),
+                from.as_str()
+            ));
+        }
+        entry.stage = to;
+        entry.waiting = parked.then(|| format!("parked by {actor}"));
+        entry.updated_at = Self::now_ts();
+        self.queue_upsert(&entry)?;
+        let kind = if parked { "parked" } else { "unparked" };
+        self.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
+        Ok(true)
+    }
+
+    /// Hold (`held`) or release PR merges for `scope`: a repo name, or [`FLEET_SCOPE`] for every repo. Returns
+    /// whether anything changed; a hold already in place keeps its first reason and time.
+    pub(crate) fn land_hold_set(&self, scope: &str, held: bool, reason: &str, actor: &str) -> Result<bool> {
+        let n = if held {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO land_holds (scope, reason, actor, since) VALUES (?1, ?2, ?3, ?4)",
+                params![scope, reason, actor, Self::now_ts()],
+            )?
+        } else {
+            self.conn
+                .execute("DELETE FROM land_holds WHERE scope = ?1", params![scope])?
+        };
+        if n > 0 {
+            let kind = if held { "land-paused" } else { "land-resumed" };
+            let repo = if scope == FLEET_SCOPE { "drover" } else { scope };
+            self.append_event(
+                repo,
+                None,
+                kind,
+                actor,
+                &serde_json::json!({"scope": scope, "reason": reason}),
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Every merge hold in place, fleet-wide first.
+    pub fn land_holds(&self) -> Result<Vec<LandHold>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope, reason, actor, since FROM land_holds ORDER BY scope = ?1 DESC, scope ASC")?;
+        let rows = stmt.query_map(params![FLEET_SCOPE], |r| {
+            Ok(LandHold {
+                scope: r.get(0)?,
+                reason: r.get(1)?,
+                actor: r.get(2)?,
+                since: r.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// The hold stopping `repo`'s merges, if any: the fleet-wide one wins over the repo's own.
+    pub(crate) fn land_hold_for(&self, repo: &str) -> Result<Option<LandHold>> {
+        Ok(self
+            .land_holds()?
+            .into_iter()
+            .find(|h| h.scope == FLEET_SCOPE || h.scope == repo))
+    }
+
     pub fn create_ask(
         &self,
         repo: &str,
@@ -382,15 +761,35 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
+        self.insert_ask(repo, issue, kind, question, options, &[], actor, false)
+    }
+
+    /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
+    /// unmarked (and so never reused) by a crash between two writes.
+    #[allow(clippy::too_many_arguments, reason = "one column per argument of the asks row")]
+    fn insert_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        images: &[String],
+        actor: &str,
+        drive_owned: bool,
+    ) -> Result<AskRecord> {
         let now = Self::now_ts();
-        let next_n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
+        let next_n: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(CASE WHEN id LIKE 'q%' THEN CAST(SUBSTR(id, 2) AS INTEGER) ELSE 0 END), 0) + 1 FROM asks",
+            [],
+            |r| r.get(0),
+        )?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
+        let images_json = serde_json::to_string(images)?;
         self.conn.execute(
-            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned, images)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9)",
             params![
                 id,
                 repo,
@@ -398,7 +797,9 @@ impl Store {
                 kind,
                 question,
                 opts_json,
-                now
+                now,
+                drive_owned,
+                images_json
             ],
         )?;
         self.append_event(
@@ -406,7 +807,7 @@ impl Store {
             issue,
             "ask-opened",
             actor,
-            &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options}),
+            &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options, "images": images}),
         )?;
         Ok(AskRecord {
             id,
@@ -420,7 +821,79 @@ impl Store {
             answered_by: None,
             created_at: now,
             answered_at: None,
+            images: images.to_vec(),
         })
+    }
+
+    /// Drive's own asks: reuses the oldest open drive-owned ask for the same `(repo, issue, kind)` so repeated
+    /// drive ticks keep one card instead of stacking duplicates, else opens a new drive-owned one. Explicit asks
+    /// from the CLI, API and MCP go through [`Store::create_ask`]: they are never merged into an existing card,
+    /// and drive never takes one over.
+    pub(crate) fn open_or_reuse_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
+            return Ok(existing);
+        }
+        // Only cards drive opened itself are reused; hand-made asks keep `drive_owned = 0`.
+        self.insert_ask(repo, issue, kind, question, options, &[], actor, true)
+    }
+
+    /// Drive's owner approval ask for a finished `design` / `architect` stage (`kind` is the stage name), with
+    /// its mockup `images` attached. Like [`Store::open_or_reuse_ask`], an open card for the same stage is reused.
+    pub fn open_stage_approval_ask(
+        &self,
+        repo: &str,
+        issue: u64,
+        stage: PreImplStage,
+        question: &str,
+        images: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        let kind = stage.as_str();
+        if let Some(existing) = self.find_open_ask(repo, Some(issue), kind)? {
+            return Ok(existing);
+        }
+        let options = [APPROVE_STAGE_OPTION, REQUEST_REVISIONS_OPTION, PARK_OPTION].map(String::from);
+        self.insert_ask(repo, Some(issue), kind, question, &options, images, actor, true)
+    }
+
+    /// Ask `id`, open or answered.
+    pub(crate) fn get_ask(&self, id: &str) -> Result<Option<AskRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                 FROM asks WHERE id = ?1",
+                params![id],
+                parse_ask_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The oldest open drive-owned ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
+    /// distinct fleet questions of one kind can be open at once.
+    fn find_open_ask(&self, repo: &str, issue: Option<u64>, kind: &str) -> Result<Option<AskRecord>> {
+        let Some(issue_n) = issue else {
+            return Ok(None);
+        };
+        let issue_i = i64::try_from(issue_n).map_err(|e| anyhow!("issue number {issue_n} out of range: {e}"))?;
+        self.conn
+            .query_row(
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                 FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open' AND drive_owned = 1
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                params![repo, issue_i, kind],
+                parse_ask_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Returns all open asks — BOTH per-issue and fleet-wide (`issue: None`) — consistently across
@@ -430,7 +903,7 @@ impl Store {
         let status_sql = if open_only { " AND status = 'open'" } else { "" };
         if let Some(r) = repo {
             let sql = format!(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
                  FROM asks WHERE repo = ?1{status_sql} ORDER BY created_at ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -440,7 +913,7 @@ impl Store {
             }
         } else {
             let sql = format!(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
+                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
                  FROM asks WHERE 1=1{status_sql} ORDER BY created_at ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -454,16 +927,7 @@ impl Store {
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
         let now = Self::now_ts();
-        let existing: AskRecord = self
-            .conn
-            .query_row(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at
-                 FROM asks WHERE id = ?1",
-                params![id],
-                parse_ask_row,
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("ask `{id}` not found"))?;
+        let existing = self.get_ask(id)?.ok_or_else(|| anyhow!("ask `{id}` not found"))?;
         if existing.status != "open" {
             return Err(anyhow!("ask `{id}` is already {}", existing.status));
         }
@@ -485,16 +949,7 @@ impl Store {
             actor,
             &serde_json::json!({"id": id, "answer": resolved}),
         )?;
-        if let Some(issue_n) = existing.issue {
-            if let Some(mut entry) = self.queue_get(&existing.repo, issue_n)? {
-                if entry.stage == IssueStage::WaitingAsk {
-                    entry.stage = IssueStage::Queued;
-                    entry.waiting = None;
-                    entry.updated_at = now;
-                    self.queue_upsert(&entry)?;
-                }
-            }
-        }
+        self.apply_answer_to_queue(&existing, &resolved, actor, now)?;
         Ok(AskRecord {
             status: "answered".into(),
             answer: Some(resolved),
@@ -502,6 +957,118 @@ impl Store {
             answered_at: Some(now),
             ..existing
         })
+    }
+
+    /// Moves a `WaitingAsk` issue on after its ask is answered: a park answer parks it, any other answer
+    /// requeues it. Issues in any other stage (e.g. a live impl or review lane) are left alone.
+    ///
+    /// Drive opens its escalations once `max_rounds` is spent, so picking one of their round-granting options
+    /// ([`ROUND_GRANT_ANSWERS`]) on one of drive's own asks gives exactly one round back. Without that, the
+    /// requeued issue is still out of rounds and the next tick opens the same ask again. Any other answer (free
+    /// text, "Retry impl lane", a hand-made ask) requeues without crediting a round, so an issue only runs past
+    /// `max_rounds` when the owner explicitly grants a round.
+    fn apply_answer_to_queue(&self, ask: &AskRecord, resolved: &str, actor: &str, now: i64) -> Result<()> {
+        let Some(issue_n) = ask.issue else {
+            return Ok(());
+        };
+        let Some(mut entry) = self.queue_get(&ask.repo, issue_n)? else {
+            return Ok(());
+        };
+        if entry.stage != IssueStage::WaitingAsk {
+            return Ok(());
+        }
+        if let Some(spike) = entry.workflow.spike.as_mut().filter(|sp| sp.findings.is_some()) {
+            // A finished spike's promote-or-drop ask: record the decision; drive files or deletes next tick.
+            // Any other answer re-asks, as a spike has no other way on.
+            if let Some(decision) = SpikeDecision::from_answer(resolved) {
+                spike.decision = Some(decision);
+                self.append_event(
+                    &ask.repo,
+                    Some(issue_n),
+                    "spike-decided",
+                    actor,
+                    &serde_json::json!({"ask": ask.id, "decision": decision}),
+                )?;
+            }
+        }
+        if is_park_answer(resolved) {
+            entry.stage = IssueStage::Parked;
+            entry.waiting = Some(format!("parked by ask {}", ask.id));
+            entry.updated_at = now;
+            self.queue_upsert(&entry)?;
+            self.append_event(
+                &ask.repo,
+                Some(issue_n),
+                "parked",
+                actor,
+                &serde_json::json!({"ask": ask.id, "answer": resolved}),
+            )?;
+        } else {
+            if is_round_grant_answer(resolved, &ask.options) && self.is_drive_owned(&ask.id)? {
+                entry.round = entry.round.saturating_sub(1);
+            }
+            if let Some(stage) =
+                PreImplStage::from_role(&ask.kind).filter(|_| ask.options.iter().any(|o| o == APPROVE_STAGE_OPTION))
+            {
+                if self.is_drive_owned(&ask.id)? {
+                    self.apply_stage_approval(&mut entry, stage, ask, resolved, actor)?;
+                }
+            }
+            entry.stage = IssueStage::Queued;
+            entry.waiting = None;
+            entry.updated_at = now;
+            self.queue_upsert(&entry)?;
+        }
+        Ok(())
+    }
+
+    /// A stage approval answer: approval keeps the stage done, so the next stage (or impl) runs. Any other non-park
+    /// answer reopens the stage and keeps the owner's feedback (`<stage>-feedback` note) for the rerun's prompt.
+    fn apply_stage_approval(
+        &self,
+        entry: &mut QueueEntry,
+        stage: PreImplStage,
+        ask: &AskRecord,
+        resolved: &str,
+        actor: &str,
+    ) -> Result<()> {
+        let name = stage.as_str();
+        if resolved.trim().eq_ignore_ascii_case(APPROVE_STAGE_OPTION) {
+            self.append_event(
+                &ask.repo,
+                Some(entry.issue),
+                "stage-approved",
+                actor,
+                &serde_json::json!({"stage": name, "ask": ask.id}),
+            )?;
+            return Ok(());
+        }
+        let feedback = if resolved.trim().eq_ignore_ascii_case(REQUEST_REVISIONS_OPTION) {
+            "The owner requested revisions without further detail: review and improve the previous notes.".to_string()
+        } else {
+            resolved.trim().to_string()
+        };
+        entry.workflow.done.retain(|d| !d.eq_ignore_ascii_case(name));
+        entry.workflow.notes.insert(stage_feedback_key(stage), feedback);
+        entry.round = 0;
+        self.append_event(
+            &ask.repo,
+            Some(entry.issue),
+            "stage-revisions-requested",
+            actor,
+            &serde_json::json!({"stage": name, "ask": ask.id, "answer": resolved}),
+        )?;
+        Ok(())
+    }
+
+    /// Whether drive opened ask `id`. A missing row or NULL flag counts as hand-made, never an error, so an
+    /// answer can always move the issue out of `WaitingAsk`.
+    fn is_drive_owned(&self, id: &str) -> Result<bool> {
+        let owned: Option<Option<i64>> = self
+            .conn
+            .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(owned.flatten().is_some_and(|o| o != 0))
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
@@ -555,6 +1122,224 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+
+    /// Adds or replaces the subscription for its endpoint.
+    pub fn push_subscribe(&self, sub: &PushSubscription) -> Result<PushSubscription> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label, created_at = excluded.created_at",
+            params![sub.endpoint, sub.p256dh, sub.auth, sub.label, now],
+        )?;
+        Ok(PushSubscription {
+            created_at: now,
+            ..sub.clone()
+        })
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])?;
+        Ok(n > 0)
+    }
+
+    pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT endpoint, p256dh, auth, label, created_at FROM push_subscriptions ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PushSubscription {
+                endpoint: r.get(0)?,
+                p256dh: r.get(1)?,
+                auth: r.get(2)?,
+                label: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// The stored VAPID private key (base64url scalar), storing `fresh` first if none exists yet.
+    pub(crate) fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO push_vapid (id, private_key, created_at) VALUES (1, ?1, ?2)",
+            params![fresh, Self::now_ts()],
+        )?;
+        self.push_vapid_key()?
+            .ok_or_else(|| anyhow!("VAPID key missing after insert"))
+    }
+
+    /// Stores `repo`'s (rate-limited, recovery) state and returns `(previous, stored)`; the previous state is
+    /// `(false, false)` if none, so an escalation push fires once on entry even across daemon restarts. A
+    /// `rate_limited` of `None` (unknown this tick) keeps the previous value.
+    pub(crate) fn push_escalation_swap(
+        &self,
+        repo: &str,
+        rate_limited: Option<bool>,
+        recovery: bool,
+    ) -> Result<((bool, bool), (bool, bool))> {
+        let before: (bool, bool) = self
+            .conn
+            .query_row(
+                "SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1",
+                params![repo],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let now = (rate_limited.unwrap_or(before.0), recovery);
+        self.conn.execute(
+            "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo) DO UPDATE SET
+                rate_limited = excluded.rate_limited, recovery = excluded.recovery, updated_at = excluded.updated_at",
+            params![repo, now.0, now.1, Self::now_ts()],
+        )?;
+        Ok((before, now))
+    }
+
+    /// Records lane `lane`'s output `fingerprint` at `now` and returns its watch: `changed_at` moves to `now` when the
+    /// fingerprint differs from the last one (or the lane is new).
+    ///
+    /// New output at least `recover_secs` after the lane was nudged or (re)spawned shows it working again past any
+    /// echo of the nudge itself: its nudge flag and respawn count reset, so a later silence starts over with a nudge
+    /// and a long-lived lane's quiet spells don't add up to an escalation.
+    pub(crate) fn lane_watch_observe(
+        &self,
+        lane: &str,
+        fingerprint: &str,
+        now: i64,
+        recover_secs: i64,
+    ) -> Result<LaneWatch> {
+        // SQLite evaluates every SET expression against the row as it was before the update.
+        self.conn.execute(
+            "INSERT INTO lane_watch (lane, fingerprint, changed_at, since) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(lane) DO UPDATE SET
+                nudged = CASE WHEN fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
+                    THEN 0 ELSE nudged END,
+                respawns = CASE WHEN fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
+                    THEN 0 ELSE respawns END,
+                changed_at = CASE WHEN fingerprint = excluded.fingerprint THEN changed_at ELSE excluded.changed_at END,
+                fingerprint = excluded.fingerprint",
+            params![lane, fingerprint, now, recover_secs],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT changed_at, nudged, respawns FROM lane_watch WHERE lane = ?1",
+                params![lane],
+                |r| {
+                    Ok(LaneWatch {
+                        changed_at: r.get(0)?,
+                        nudged: r.get(1)?,
+                        respawns: r.get(2)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    /// Sets `lane`'s last change and nudge flag, and counts its recovery from `changed_at`: a nudge at `now` makes its
+    /// silence, and the wait before new output counts as recovery, start from the nudge.
+    pub(crate) fn lane_watch_set(&self, lane: &str, changed_at: i64, nudged: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE lane_watch SET nudged = ?3, changed_at = ?2, since = ?2 WHERE lane = ?1",
+            params![lane, changed_at, nudged],
+        )?;
+        Ok(())
+    }
+
+    /// Counts one stall respawn of `lane` and starts its watch afresh for the lane that replaces it; returns the
+    /// respawns so far.
+    pub(crate) fn lane_watch_respawned(&self, lane: &str, now: i64) -> Result<u32> {
+        self.conn.execute(
+            "INSERT INTO lane_watch (lane, fingerprint, changed_at, nudged, respawns, since) VALUES (?1, '', ?2, 0, 1, ?2)
+             ON CONFLICT(lane) DO UPDATE SET
+                fingerprint = '', changed_at = ?2, nudged = 0, respawns = respawns + 1, since = ?2",
+            params![lane, now],
+        )?;
+        self.conn
+            .query_row("SELECT respawns FROM lane_watch WHERE lane = ?1", params![lane], |r| {
+                r.get(0)
+            })
+            .map_err(Into::into)
+    }
+
+    /// Forgets `lane`'s watch: it ended, was escalated, or moved account.
+    pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM lane_watch WHERE lane = ?1", params![lane])?;
+        Ok(())
+    }
+
+    /// Forgets every watch whose lane no queue entry holds any more, however the entry let go of it (harvest, park,
+    /// merge, a CLI verb), so a later lane under the same name starts with no nudge and no respawns.
+    pub(crate) fn lane_watch_prune(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM lane_watch WHERE lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The account the last rotation picked for `provider`, if any.
+    pub(crate) fn active_account(&self, provider: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT account FROM active_accounts WHERE provider = ?1",
+                params![provider],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Makes `account` the one new `provider` lanes start on.
+    pub(crate) fn set_active_account(&self, provider: &str, account: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO active_accounts (provider, account, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at",
+            params![provider, account, Self::now_ts()],
+        )?;
+        Ok(())
+    }
+
+    pub fn push_vapid_key(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT private_key FROM push_vapid WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
+    }
+}
+
+/// An ask answer that parks the issue: exactly one of [`PARK_ANSWERS`], case-insensitive and trimmed. Free text
+/// that merely starts with "park" (e.g. "Parking lot is fine, use B") does not park.
+fn is_park_answer(answer: &str) -> bool {
+    let a = answer.trim();
+    PARK_ANSWERS.iter().any(|p| a.eq_ignore_ascii_case(p))
+}
+
+/// An ask answer that grants one more fix round (compared trimmed and case-insensitively): one of
+/// [`ROUND_GRANT_ANSWERS`], or one of the ask's own `options` that offers an extra round (it names a "more fix
+/// round" or "another fix round", as reworded or older drive cards do). Free text is never a grant, even when it
+/// mentions a round, so an issue only runs past `max_rounds` when the owner picks a round-granting option.
+pub(crate) fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
+    let a = answer.trim();
+    if ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g)) {
+        return true;
+    }
+    let offers_round = |o: &str| {
+        let lower = o.to_ascii_lowercase();
+        ROUND_GRANT_PHRASES.iter().any(|p| lower.contains(p))
+    };
+    options
+        .iter()
+        .any(|o| o.trim().eq_ignore_ascii_case(a) && offers_round(o))
 }
 
 fn hash_token(token: &str) -> String {
@@ -570,10 +1355,7 @@ fn hash_token(token: &str) -> String {
 
 fn generate_token(name: &str, now: i64) -> String {
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut h = Sha256::new();
     h.update(format!("{name}:{now}:{pid}:{nanos}").as_bytes());
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -605,6 +1387,19 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     })
 }
 
+/// Additive schema migration for databases created before a column existed.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    Ok(())
+}
+
 fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let issue_i64: i64 = r.get(1)?;
     let stage_s: String = r.get(3)?;
@@ -612,24 +1407,33 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let blocked_raw: String = r.get(5)?;
     let pr_opt: Option<i64> = r.get(7)?;
     let failed_raw: String = r.get(12)?;
+    let workflow_raw: String = r.get(16)?;
     Ok(QueueEntry {
         repo: r.get(0)?,
         issue: u64::try_from(issue_i64).unwrap_or(0),
         position: r.get(2)?,
         stage: IssueStage::parse(&stage_s),
         round: u32::try_from(round_i64).unwrap_or(0),
-        blocked_by: serde_json::from_str(&blocked_raw).unwrap_or_default(),
+        blocked_by: json_column(5, &blocked_raw)?,
         lane: r.get(6)?,
         pr_number: pr_opt.and_then(|n| u64::try_from(n).ok()),
         pr_url: r.get(8)?,
         issue_url: r.get(9)?,
         title: r.get(10)?,
         head_sha: r.get(11)?,
-        failed_heads: serde_json::from_str(&failed_raw).unwrap_or_default(),
+        failed_heads: json_column(12, &failed_raw)?,
         last_verdict: r.get(13)?,
         waiting: r.get(14)?,
         updated_at: r.get(15)?,
+        workflow: json_column(16, &workflow_raw)?,
     })
+}
+
+/// Decode queue row column `idx`, stored as JSON. A corrupt value is an error, never an empty default: the next
+/// upsert of a defaulted entry would overwrite the stored state (workflow notes, blockers, failed heads).
+fn json_column<T: serde::de::DeserializeOwned>(idx: usize, raw: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(raw)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e)))
 }
 
 fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
@@ -647,5 +1451,29 @@ fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
         answered_by: r.get(8)?,
         created_at: r.get(9)?,
         answered_at: r.get(10)?,
+        images: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
     })
+}
+
+// Test-only helpers live at the end of the file: gatekeeper's test-sleeps gate treats every line after a file's
+// first `#[cfg(test)]` as test code.
+#[cfg(test)]
+impl Store {
+    /// Moves `lane`'s last change and its nudge or (re)spawn `secs` into the past.
+    pub(crate) fn lane_watch_backdate(&self, lane: &str, secs: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE lane_watch SET changed_at = changed_at - ?2, since = since - ?2 WHERE lane = ?1",
+            params![lane, secs],
+        )?;
+        Ok(())
+    }
+
+    /// Moves only `lane`'s last change `secs` into the past.
+    pub(crate) fn lane_watch_backdate_silence(&self, lane: &str, secs: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE lane_watch SET changed_at = changed_at - ?2 WHERE lane = ?1",
+            params![lane, secs],
+        )?;
+        Ok(())
+    }
 }

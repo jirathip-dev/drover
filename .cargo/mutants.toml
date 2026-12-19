@@ -1,0 +1,6 @@
+# cargo-mutants settings for the weekly rust/mutants gate ([rust.mutants] in .gatekeeper/config.toml).
+# Tests run on nextest, like every other gate.
+test_tool = "nextest"
+# Kani-only code (cfg(kani)) never builds under cargo test, so every mutant in it would survive.
+exclude_globs = ["crates/laws/src/proofs/**"]
+exclude_re = ["kani::Arbitrary"]

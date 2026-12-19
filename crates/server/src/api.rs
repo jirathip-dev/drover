@@ -1,5 +1,6 @@
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -20,18 +21,21 @@ pub struct AppState {
     pub service: Arc<DroverService>,
     pub events_tx: broadcast::Sender<()>,
     pub ui_dir: Option<PathBuf>,
+    /// Drive kicks the daemon's drive loop acts on.
+    pub(crate) kicks: Arc<crate::kick::Kicks>,
 }
 
 impl AppState {
     pub fn notify(&self) {
-        let _ = self.events_tx.send(());
+        drop(self.events_tx.send(()));
     }
 }
 
 pub struct ApiError(pub StatusCode, pub String);
 
 impl ApiError {
-    pub fn internal(err: anyhow::Error) -> Self {
+    #[must_use]
+    pub fn internal(err: impl std::fmt::Display) -> Self {
         Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     }
 
@@ -46,6 +50,18 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Runs `f` on the blocking pool: service calls take the store lock or shell out, and must never park the async
+/// workers that serve `/api/v1/health`, the UI assets and the event stream. The outer error is a panicked task.
+async fn blocking<T: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce(&DroverService) -> anyhow::Result<T> + Send + 'static,
+) -> Result<anyhow::Result<T>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    tokio::task::spawn_blocking(move || f(&svc))
+        .await
+        .map_err(ApiError::internal)
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/health", get(health))
@@ -55,14 +71,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/queue", get(queue_list).post(queue_add))
         .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
         .route("/api/v1/queue/{repo}/reorder", post(queue_reorder))
-        .route(
-            "/api/v1/queue/{repo}/{issue}/blockers",
-            post(queue_blockers),
-        )
+        .route("/api/v1/queue/{repo}/{issue}/blockers", post(queue_blockers))
+        .route("/api/v1/queue/{repo}/{issue}/park", post(queue_park))
         .route("/api/v1/lanes", get(lanes_list))
         .route("/api/v1/lanes/{name}/tail", get(lane_tail))
         .route("/api/v1/asks", get(asks_list).post(ask_create))
         .route("/api/v1/asks/{id}/answer", post(ask_answer))
+        .route("/api/v1/asks/{id}/images/{name}", get(ask_image))
         .route("/api/v1/events", get(events_list))
         .route("/api/v1/repos/{repo}/pause", post(repo_pause))
         .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
@@ -70,19 +85,23 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
         .route("/api/v1/drive", post(drive_now))
         .route("/api/v1/ops/mirror-sync", post(ops_mirror_sync))
+        .route("/api/v1/ops/mirror-watch", post(ops_mirror_watch))
         .route("/api/v1/ops/housekeep", post(ops_housekeep))
         .route("/api/v1/ops/jobs-run", post(ops_jobs_run))
         .route("/api/v1/hooks/{repo}", post(hook_trigger))
+        .route("/api/v1/push/vapid-key", get(push_vapid_key))
+        .route("/api/v1/push/subscribe", post(push_subscribe).delete(push_unsubscribe))
         .route("/api/v1/stream", get(stream))
 }
 
+/// `sha` names the build serving, so `drover self-update` can tell the restarted serve from the old one.
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "sha": drover_core::BUILD_SHA }))
 }
 
 async fn stats(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let s = st.service.stats().map_err(ApiError::internal)?;
-    let v = serde_json::to_value(s).map_err(|e| ApiError::internal(e.into()))?;
+    let s = blocking(&st, DroverService::stats).await?.map_err(ApiError::internal)?;
+    let v = serde_json::to_value(s).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -92,24 +111,23 @@ struct AllIssuesQuery {
     open: Option<bool>,
 }
 
-async fn all_issues_list(
-    State(st): State<AppState>,
-    Query(q): Query<AllIssuesQuery>,
-) -> Result<Json<Value>, ApiError> {
+async fn all_issues_list(State(st): State<AppState>, Query(q): Query<AllIssuesQuery>) -> Result<Json<Value>, ApiError> {
     let svc = Arc::clone(&st.service);
     let open = q.open.unwrap_or(true);
     let repo = q.repo;
     let issues = tokio::task::spawn_blocking(move || svc.list_all_issues(repo.as_deref(), open))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::bad_request_from_err)?;
-    let v = serde_json::to_value(issues).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(issues).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
 async fn status(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let snap = st.service.status().map_err(ApiError::internal)?;
-    let v = serde_json::to_value(snap).map_err(|e| ApiError::internal(e.into()))?;
+    let snap = blocking(&st, DroverService::status)
+        .await?
+        .map_err(ApiError::internal)?;
+    let v = serde_json::to_value(snap).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -119,15 +137,13 @@ struct QueueQuery {
     all: Option<bool>,
 }
 
-async fn queue_list(
-    State(st): State<AppState>,
-    Query(q): Query<QueueQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let items = st
-        .service
-        .queue_list(q.repo.as_deref(), q.all.unwrap_or(false))
-        .map_err(ApiError::internal)?;
-    let v = serde_json::to_value(items).map_err(|e| ApiError::internal(e.into()))?;
+async fn queue_list(State(st): State<AppState>, Query(q): Query<QueueQuery>) -> Result<Json<Value>, ApiError> {
+    let items = blocking(&st, move |svc| {
+        svc.queue_list(q.repo.as_deref(), q.all.unwrap_or(false))
+    })
+    .await?
+    .map_err(ApiError::internal)?;
+    let v = serde_json::to_value(items).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -136,24 +152,34 @@ struct QueueAddBody {
     repo: String,
     issue: u64,
     actor: Option<String>,
+    /// Queue it as a spike (drover#2).
+    #[serde(default)]
+    spike: bool,
+    /// A spike's time box in seconds; default: the repo's `spike_timebox_secs`.
+    #[serde(default)]
+    spike_timebox_secs: Option<u64>,
 }
 
-async fn queue_add(
-    State(st): State<AppState>,
-    Json(body): Json<QueueAddBody>,
-) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let item = st
-        .service
-        .queue_add(&body.repo, body.issue, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+async fn queue_add(State(st): State<AppState>, Json(body): Json<QueueAddBody>) -> Result<Json<Value>, ApiError> {
+    let item = blocking(&st, move |svc| {
+        let actor = body.actor.as_deref().unwrap_or("http");
+        if body.spike {
+            svc.queue_add_spike(&body.repo, body.issue, body.spike_timebox_secs, actor)
+        } else if body.spike_timebox_secs.is_some() {
+            Err(anyhow::anyhow!("`spike_timebox_secs` needs `\"spike\": true`"))
+        } else {
+            svc.queue_add(&body.repo, body.issue, actor)
+        }
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
-    let v = serde_json::to_value(item).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(item).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
 impl ApiError {
-    fn bad_request_from_err(err: anyhow::Error) -> Self {
+    fn bad_request_from_err(err: impl std::fmt::Display) -> Self {
         Self(StatusCode::BAD_REQUEST, err.to_string())
     }
 }
@@ -162,9 +188,8 @@ async fn queue_remove(
     State(st): State<AppState>,
     Path((repo, issue)): Path<(String, u64)>,
 ) -> Result<Json<Value>, ApiError> {
-    let removed = st
-        .service
-        .queue_remove(&repo, issue, "http")
+    let removed = blocking(&st, move |svc| svc.queue_remove(&repo, issue, "http"))
+        .await?
         .map_err(ApiError::internal)?;
     st.notify();
     Ok(Json(json!({ "removed": removed })))
@@ -181,10 +206,11 @@ async fn queue_reorder(
     Path(repo): Path<String>,
     Json(body): Json<ReorderBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    st.service
-        .queue_reorder(&repo, &body.order, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    blocking(&st, move |svc| {
+        svc.queue_reorder(&repo, &body.order, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     Ok(Json(json!({ "ok": true })))
 }
@@ -200,12 +226,34 @@ async fn queue_blockers(
     Path((repo, issue)): Path<(String, u64)>,
     Json(body): Json<BlockersBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    st.service
-        .queue_set_blockers(&repo, issue, &body.blockers, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    blocking(&st, move |svc| {
+        svc.queue_set_blockers(&repo, issue, &body.blockers, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ParkBody {
+    parked: bool,
+    actor: Option<String>,
+}
+
+async fn queue_park(
+    State(st): State<AppState>,
+    Path((repo, issue)): Path<(String, u64)>,
+    Json(body): Json<ParkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let parked = body.parked;
+    let changed = blocking(&st, move |svc| {
+        svc.queue_set_parked(&repo, issue, parked, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(json!({ "ok": true, "parked": parked, "changed": changed })))
 }
 
 #[derive(Deserialize)]
@@ -213,15 +261,11 @@ struct RepoFilter {
     repo: Option<String>,
 }
 
-async fn lanes_list(
-    State(st): State<AppState>,
-    Query(q): Query<RepoFilter>,
-) -> Result<Json<Value>, ApiError> {
-    let lanes = st
-        .service
-        .list_lanes(q.repo.as_deref())
+async fn lanes_list(State(st): State<AppState>, Query(q): Query<RepoFilter>) -> Result<Json<Value>, ApiError> {
+    let lanes = blocking(&st, move |svc| svc.list_lanes(q.repo.as_deref()))
+        .await?
         .map_err(ApiError::internal)?;
-    let v = serde_json::to_value(lanes).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(lanes).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -235,9 +279,9 @@ async fn lane_tail(
     Path(name): Path<String>,
     Query(q): Query<TailQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let tail = st
-        .service
-        .read_lane_tail(&name, q.lines.unwrap_or(120))
+    let lane = name.clone();
+    let tail = blocking(&st, move |svc| svc.read_lane_tail(&lane, q.lines.unwrap_or(120)))
+        .await?
         .map_err(ApiError::internal)?;
     Ok(Json(json!({ "name": name, "tail": tail })))
 }
@@ -248,15 +292,11 @@ struct AsksQuery {
     open: Option<bool>,
 }
 
-async fn asks_list(
-    State(st): State<AppState>,
-    Query(q): Query<AsksQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let asks = st
-        .service
-        .list_asks(q.repo.as_deref(), q.open.unwrap_or(true))
+async fn asks_list(State(st): State<AppState>, Query(q): Query<AsksQuery>) -> Result<Json<Value>, ApiError> {
+    let asks = blocking(&st, move |svc| svc.list_asks(q.repo.as_deref(), q.open.unwrap_or(true)))
+        .await?
         .map_err(ApiError::internal)?;
-    let v = serde_json::to_value(asks).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(asks).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -271,22 +311,44 @@ struct AskCreateBody {
     actor: Option<String>,
 }
 
-async fn ask_create(
-    State(st): State<AppState>,
-    Json(body): Json<AskCreateBody>,
-) -> Result<Json<Value>, ApiError> {
+async fn ask_create(State(st): State<AppState>, Json(body): Json<AskCreateBody>) -> Result<Json<Value>, ApiError> {
     if body.question.trim().is_empty() {
         return Err(ApiError::bad_request("question is required"));
     }
-    let kind = body.kind.as_deref().unwrap_or("owner");
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let ask = st
-        .service
-        .create_ask(&body.repo, body.issue, kind, &body.question, &body.options, actor)
-        .map_err(ApiError::internal)?;
+    let ask = blocking(&st, move |svc| {
+        let kind = body.kind.as_deref().unwrap_or("owner");
+        let actor = body.actor.as_deref().unwrap_or("http");
+        svc.create_ask(&body.repo, body.issue, kind, &body.question, &body.options, actor)
+    })
+    .await?
+    .map_err(ApiError::internal)?;
     st.notify();
-    let v = serde_json::to_value(ask).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(ask).map_err(ApiError::internal)?;
     Ok(Json(v))
+}
+
+/// An image attached to an ask (a stage approval ask's mockup), by file name. Unknown asks and names are a 404.
+async fn ask_image(State(st): State<AppState>, Path((id, name)): Path<(String, String)>) -> Result<Response, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let lookup = name.clone();
+    let bytes = tokio::task::spawn_blocking(move || svc.ask_image(&id, &lookup))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no image `{name}` on this ask")))?;
+    let content_type = if name.to_ascii_lowercase().ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    };
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -303,31 +365,120 @@ async fn ask_answer(
     if body.choice.trim().is_empty() {
         return Err(ApiError::bad_request("choice is required"));
     }
-    let actor = body.actor.as_deref().unwrap_or("owner");
-    let ask = st
-        .service
-        .answer_ask(&id, &body.choice, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    let ask = blocking(&st, move |svc| {
+        svc.answer_ask(&id, &body.choice, body.actor.as_deref().unwrap_or("owner"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
-    let v = serde_json::to_value(ask).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(ask).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
+
+async fn push_vapid_key(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let (key, enabled) = blocking(&st, |svc| Ok((svc.push_vapid_public_key()?, svc.push_enabled()?)))
+        .await?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "key": key, "enabled": enabled })))
+}
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+/// `PushSubscription.toJSON()` plus an optional device `label`.
+#[derive(Deserialize)]
+struct PushSubscribeBody {
+    endpoint: String,
+    keys: PushKeys,
+    label: Option<String>,
+    actor: Option<String>,
+}
+
+async fn push_subscribe(
+    State(st): State<AppState>,
+    Json(body): Json<PushSubscribeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = drover_core::push::PushSubscription {
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+        label: body.label.filter(|l| !l.trim().is_empty()),
+        created_at: 0,
+    };
+    let actor = body.actor.unwrap_or_else(|| "http".into());
+    let saved = blocking(&st, move |svc| svc.push_subscribe(&sub, &actor))
+        .await?
+        .map_err(ApiError::bad_request_from_err)?;
+    let enabled = blocking(&st, DroverService::push_enabled)
+        .await?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({
+        "subscribed": true,
+        "enabled": enabled,
+        "label": saved.label,
+        "created_at": saved.created_at,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribeBody {
+    endpoint: String,
+    actor: Option<String>,
+}
+
+async fn push_unsubscribe(
+    State(st): State<AppState>,
+    Json(body): Json<PushUnsubscribeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = blocking(&st, move |svc| {
+        svc.push_unsubscribe(&body.endpoint, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({ "removed": removed })))
+}
+
+/// Events `GET /api/v1/events` returns when the request has no `limit`.
+const DEFAULT_EVENTS_PAGE: usize = 150;
 
 #[derive(Deserialize)]
 struct EventsQuery {
     repo: Option<String>,
     limit: Option<usize>,
+    /// Page back: only events with a `seq` strictly below this.
+    before_seq: Option<i64>,
+    /// Comma-separated event kinds to keep, e.g. `review-verdict,verify-verdict`.
+    kind: Option<String>,
 }
 
-async fn events_list(
-    State(st): State<AppState>,
-    Query(q): Query<EventsQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let evs = st
-        .service
-        .recent_events(q.repo.as_deref(), q.limit.unwrap_or(150).min(500))
+/// The kinds of a comma-separated `kind` query value; blanks are dropped, so an empty value filters nothing.
+fn parse_kinds(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+async fn events_list(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
+    let kinds = parse_kinds(q.kind.as_deref());
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_EVENTS_PAGE)
+        .min(drover_core::db::MAX_EVENTS_PAGE);
+    let svc = Arc::clone(&st.service);
+    let repo = q.repo;
+    let evs = tokio::task::spawn_blocking(move || svc.list_events(repo.as_deref(), q.before_seq, &kinds, limit))
+        .await
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
-    let v = serde_json::to_value(evs).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(evs).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -347,13 +498,13 @@ async fn repo_pause(
     Path(repo): Path<String>,
     Json(body): Json<RepoPauseBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let info = st
-        .service
-        .set_repo_paused(&repo, body.paused, actor)
-        .map_err(ApiError::bad_request_from_err)?;
+    let info = blocking(&st, move |svc| {
+        svc.set_repo_paused(&repo, body.paused, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
     st.notify();
-    let v = serde_json::to_value(info).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(info).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -366,9 +517,9 @@ async fn issues_list(
     let open = q.open.unwrap_or(true);
     let issues = tokio::task::spawn_blocking(move || svc.list_issues(&repo, open))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::bad_request_from_err)?;
-    let v = serde_json::to_value(issues).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(issues).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -395,10 +546,10 @@ async fn issue_create(
         svc.create_issue(&repo, &body.title, &body.body, &body.labels, body.enqueue, &actor)
     })
     .await
-    .map_err(|e| ApiError::internal(e.into()))?
+    .map_err(ApiError::internal)?
     .map_err(ApiError::bad_request_from_err)?;
     st.notify();
-    let v = serde_json::to_value(issue).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(issue).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -411,9 +562,9 @@ async fn prs_list(
     let open = q.open.unwrap_or(true);
     let prs = tokio::task::spawn_blocking(move || svc.list_prs(&repo, open))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::bad_request_from_err)?;
-    let v = serde_json::to_value(prs).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(prs).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -424,7 +575,7 @@ async fn pr_diff(
     let svc = Arc::clone(&st.service);
     let diff = tokio::task::spawn_blocking(move || svc.pr_diff(&repo, number))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::bad_request_from_err)?;
     Ok(Json(json!({ "diff": diff })))
 }
@@ -434,49 +585,68 @@ struct DriveBody {
     repo: Option<String>,
 }
 
-async fn drive_now(
-    State(st): State<AppState>,
-    body: Option<Json<DriveBody>>,
-) -> Result<Json<Value>, ApiError> {
+async fn drive_now(State(st): State<AppState>, body: Option<Json<DriveBody>>) -> Result<Json<Value>, ApiError> {
     let repo = body.and_then(|b| b.0.repo);
     let svc = Arc::clone(&st.service);
     let reports = tokio::task::spawn_blocking(move || svc.drive_now(repo.as_deref(), "http"))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     st.notify();
-    let v = serde_json::to_value(reports).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(reports).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
-async fn stream(
-    State(st): State<AppState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+async fn stream(State(st): State<AppState>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let rx = st.events_tx.subscribe();
     let initial = tokio_stream::once(Ok(Event::default().event("update").data("init")));
     let updates = BroadcastStream::new(rx).filter_map(|res| match res {
         Ok(()) => Some(Ok(Event::default().event("update").data("tick"))),
         Err(_) => None,
     });
-    Sse::new(initial.chain(updates)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    )
+    Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
+/// An Anvil webhook delivery for `repo` (a push, a new PR, a comment…): kick a drive tick of that repo. When the
+/// repo has a `hook_secret`, the delivery must carry a matching `X-Anvil-Signature-256`.
 async fn hook_trigger(
     State(st): State<AppState>,
     Path(repo): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let tx = st.events_tx.clone();
-    let repo_clone = repo.clone();
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || svc.drive_now(Some(&repo_clone), "webhook")).await;
-        let _ = tx.send(());
-    });
-    Ok(Json(json!({ "accepted": true, "repo": repo })))
+    let cfg = blocking(&st, DroverService::config_snapshot)
+        .await?
+        .map_err(ApiError::internal)?;
+    let rcfg = cfg
+        .repo
+        .get(&repo)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown repo `{repo}`")))?;
+    if let Some(secret) = rcfg.hook_secret.as_deref().filter(|s| !s.is_empty()) {
+        let sent = headers
+            .get("x-anvil-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !signature_matches(secret, &body, sent) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "bad webhook signature".into()));
+        }
+    }
+    let event = headers
+        .get("x-anvil-event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    st.kicks.kick(Some(&repo));
+    Ok(Json(json!({ "accepted": true, "repo": repo, "event": event })))
+}
+
+/// Whether `sent` is `sha256=<hex HMAC-SHA256 of body under secret>`, compared in constant time.
+fn signature_matches(secret: &str, body: &[u8], sent: &str) -> bool {
+    let want = format!(
+        "sha256={}",
+        drover_core::webhook::hmac_sha256_hex(secret.as_bytes(), body)
+    );
+    want.len() == sent.len() && want.bytes().zip(sent.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 #[derive(Deserialize, Default)]
@@ -485,18 +655,30 @@ struct OpsRepoBody {
     force: Option<bool>,
 }
 
-async fn ops_mirror_sync(
+async fn ops_mirror_sync(State(st): State<AppState>, body: Option<Json<OpsRepoBody>>) -> Result<Json<Value>, ApiError> {
+    let repo = body.and_then(|b| b.0.repo);
+    let svc = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || svc.sync_mirrors(repo.as_deref(), "http"))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(res).map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+async fn ops_mirror_watch(
     State(st): State<AppState>,
     body: Option<Json<OpsRepoBody>>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = body.and_then(|b| b.0.repo);
     let svc = Arc::clone(&st.service);
-    let res = tokio::task::spawn_blocking(move || svc.sync_mirrors(repo.as_deref(), "http"))
+    let res = tokio::task::spawn_blocking(move || svc.watch_mirrors(repo.as_deref(), "http"))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     st.notify();
-    let v = serde_json::to_value(res).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(res).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
@@ -504,17 +686,14 @@ async fn ops_housekeep(State(st): State<AppState>) -> Result<Json<Value>, ApiErr
     let svc = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || svc.housekeep("http"))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     st.notify();
-    let v = serde_json::to_value(res).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(res).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 
-async fn ops_jobs_run(
-    State(st): State<AppState>,
-    body: Option<Json<OpsRepoBody>>,
-) -> Result<Json<Value>, ApiError> {
+async fn ops_jobs_run(State(st): State<AppState>, body: Option<Json<OpsRepoBody>>) -> Result<Json<Value>, ApiError> {
     let (repo, force) = match body {
         Some(Json(b)) => (b.repo, b.force.unwrap_or(false)),
         None => (None, false),
@@ -522,9 +701,9 @@ async fn ops_jobs_run(
     let svc = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || svc.run_due_jobs(force, repo.as_deref(), "http"))
         .await
-        .map_err(|e| ApiError::internal(e.into()))?
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     st.notify();
-    let v = serde_json::to_value(res).map_err(|e| ApiError::internal(e.into()))?;
+    let v = serde_json::to_value(res).map_err(ApiError::internal)?;
     Ok(Json(v))
 }

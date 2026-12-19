@@ -1,0 +1,523 @@
+//! The ratchet's state in drover's event log (ADR §1): per repo, job and metric, written only here.
+//!
+//! | Event | Written by |
+//! |---|---|
+//! | `ratchet-seeded` (`why: first \| host`) | the job's weekly run, or a merge with no held value on this host |
+//! | `ratchet-moved` | a merge whose head row was `Better` |
+//! | `ratchet-slipped` | the job's weekly run, finding the integration head worse than held |
+//! | `ratchet-run` | the job's weekly run, naming the issue it filed |
+//! | `ratchet-row` | the `ratchet` check part, one per metric at a PR head |
+//! | `ratchet-filed` | `drover ratchet file` |
+//! | `ratchet-slice` | a merge of a PR naming `Idea: #N` |
+//! | `job-skipped` | a ratchet job with no recipe, once per changed reason |
+
+use super::link::{self, Idea, Ideas};
+use super::recipe::Better;
+use super::share::Share;
+use super::verdict::{compare, verdict, Row, Verdict};
+use crate::db::Store;
+use crate::model::EventRecord;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub(crate) const SEEDED: &str = "ratchet-seeded";
+pub(crate) const MOVED: &str = "ratchet-moved";
+pub(crate) const SLIPPED: &str = "ratchet-slipped";
+pub(crate) const RUN: &str = "ratchet-run";
+pub(crate) const ROW: &str = "ratchet-row";
+pub(crate) const FILED: &str = "ratchet-filed";
+pub(crate) const SLICE: &str = "ratchet-slice";
+pub(crate) const JOB_SKIPPED: &str = "job-skipped";
+
+/// A metric's held value: the latest `ratchet-seeded` or `ratchet-moved`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Held {
+    pub value: f64,
+    /// The integration sha it was measured at.
+    pub sha: String,
+    /// The host it was measured on; a value is never compared across hosts.
+    pub host: String,
+    pub at: i64,
+    /// A weekly run found the head worse since, and no merge has restored it.
+    pub slipped: bool,
+}
+
+fn s<'a>(d: &'a Value, k: &str) -> &'a str {
+    d.get(k).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn f(d: &Value, k: &str) -> Option<f64> {
+    d.get(k).and_then(Value::as_f64)
+}
+
+/// [`Held`] of `job`'s `metric` from `events` (oldest first).
+pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option<Held> {
+    let mut held: Option<Held> = None;
+    for e in events
+        .iter()
+        .filter(|e| s(&e.data, "job") == job && s(&e.data, "metric") == metric)
+    {
+        let value = match e.kind.as_str() {
+            SEEDED => f(&e.data, "value"),
+            MOVED => f(&e.data, "to"),
+            SLIPPED => {
+                if let Some(h) = held.as_mut() {
+                    h.slipped = true;
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(value) = value {
+            held = Some(Held {
+                value,
+                sha: s(&e.data, "sha").to_string(),
+                host: s(&e.data, "host").to_string(),
+                at: e.ts,
+                slipped: false,
+            });
+        }
+    }
+    held
+}
+
+/// The held value of `job`'s `metric` on `repo`.
+pub(crate) fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result<Option<Held>> {
+    Ok(held_in(
+        &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED])?,
+        job,
+        metric,
+    ))
+}
+
+/// What a weekly run's head measurement means against the held value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// No held value (`first`), or one from another host (`host`): seed.
+    Seed(&'static str),
+    /// Worse than held past the band.
+    Slip,
+    /// Within the band, or better (only a merge moves the held value).
+    Hold,
+}
+
+/// Pure: a weekly run measured `value` on `host`; what to record against `held`.
+pub(crate) fn assess(held: Option<&Held>, value: f64, band_pct: f64, better: Better, host: &str) -> Step {
+    match held {
+        None => Step::Seed("first"),
+        Some(h) if h.host != host => Step::Seed("host"),
+        Some(h) if compare(h.value, value, band_pct, better) == Verdict::Worse => Step::Slip,
+        Some(_) => Step::Hold,
+    }
+}
+
+/// One metric's weekly measurement, for [`record_run`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Measured {
+    pub metric: String,
+    pub unit: String,
+    pub better: Better,
+    pub value: f64,
+    pub band_pct: f64,
+}
+
+/// Record a weekly run of `job` at integration `sha` on `host`: seed or slip each metric. Returns each metric's
+/// step and the value it was held at before.
+pub(crate) fn record_run(
+    store: &Store,
+    repo: &str,
+    job: &str,
+    sha: &str,
+    host: &str,
+    measured: &[Measured],
+    actor: &str,
+) -> Result<Vec<(Measured, Step, Option<Held>)>> {
+    let mut out = Vec::new();
+    for m in measured {
+        let before = held(store, repo, job, &m.metric)?;
+        let step = assess(before.as_ref(), m.value, m.band_pct, m.better, host);
+        match (&step, &before) {
+            (Step::Seed(why), _) => {
+                store.append_event(
+                    repo,
+                    None,
+                    SEEDED,
+                    actor,
+                    &json!({"job": job, "metric": m.metric, "value": m.value, "unit": m.unit, "sha": sha,
+                            "host": host, "why": why}),
+                )?;
+            }
+            (Step::Slip, Some(h)) => {
+                let prs = merged_prs_since(store, repo, h.at)?;
+                store.append_event(
+                    repo,
+                    None,
+                    SLIPPED,
+                    actor,
+                    &json!({"job": job, "metric": m.metric, "held": h.value, "value": m.value,
+                            "band_pct": m.band_pct, "sha": sha, "prs": prs}),
+                )?;
+            }
+            _ => {}
+        }
+        out.push((m.clone(), step, before));
+    }
+    Ok(out)
+}
+
+/// PR numbers merged on `repo` since unix time `ts`.
+pub(crate) fn merged_prs_since(store: &Store, repo: &str, ts: i64) -> Result<Vec<u64>> {
+    Ok(store
+        .events_of_kinds(repo, &["merged"])?
+        .into_iter()
+        .filter(|e| e.ts >= ts)
+        .filter_map(|e| e.data.get("pr").and_then(Value::as_u64))
+        .collect())
+}
+
+/// Record that `job`'s weekly run filed `issue`.
+pub(crate) fn record_job_issue(
+    store: &Store,
+    repo: &str,
+    job: &str,
+    issue: u64,
+    playbook: Option<&str>,
+    actor: &str,
+) -> Result<()> {
+    store.append_event(
+        repo,
+        Some(issue),
+        RUN,
+        actor,
+        &json!({"job": job, "issue": issue, "playbook": playbook}),
+    )?;
+    Ok(())
+}
+
+/// The ratchet job whose weekly run filed `issue`, and its playbook mark.
+pub(crate) fn job_of_issue(store: &Store, repo: &str, issue: u64) -> Result<Option<(String, Option<String>)>> {
+    Ok(store
+        .events_of_kinds(repo, &[RUN])?
+        .into_iter()
+        .rev()
+        .find(|e| e.issue == Some(issue))
+        .map(|e| {
+            (
+                s(&e.data, "job").to_string(),
+                e.data.get("playbook").and_then(Value::as_str).map(String::from),
+            )
+        }))
+}
+
+/// The last issue `job`'s weekly run filed on `repo`.
+pub(crate) fn last_job_issue(store: &Store, repo: &str, job: &str) -> Result<Option<u64>> {
+    Ok(store
+        .events_of_kinds(repo, &[RUN])?
+        .into_iter()
+        .rev()
+        .find(|e| s(&e.data, "job") == job)
+        .and_then(|e| e.issue))
+}
+
+/// Log `job-skipped` for `job` unless its last one gave the same `why`. Returns whether it logged.
+pub(crate) fn record_skip(store: &Store, repo: &str, job: &str, why: &str, actor: &str) -> Result<bool> {
+    let last = store
+        .events_of_kinds(repo, &[JOB_SKIPPED])?
+        .into_iter()
+        .rev()
+        .find(|e| s(&e.data, "job") == job);
+    if last.is_some_and(|e| s(&e.data, "why") == why) {
+        return Ok(false);
+    }
+    store.append_event(repo, None, JOB_SKIPPED, actor, &json!({"job": job, "why": why}))?;
+    Ok(true)
+}
+
+/// The last `job-skipped` reason of `job`, if the job has skipped since it last filed an issue.
+pub(crate) fn skip_reason(store: &Store, repo: &str, job: &str) -> Result<Option<String>> {
+    let last = store
+        .events_of_kinds(repo, &[JOB_SKIPPED, RUN])?
+        .into_iter()
+        .rev()
+        .find(|e| s(&e.data, "job") == job);
+    Ok(last
+        .filter(|e| e.kind == JOB_SKIPPED)
+        .map(|e| s(&e.data, "why").to_string()))
+}
+
+/// One check-part row as recorded: the row and the trees and host it was measured at.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RowAt {
+    pub row: Row,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub host: String,
+}
+
+/// Record a check-part row for `issue`.
+pub(crate) fn record_row(store: &Store, repo: &str, issue: u64, at: &RowAt, actor: &str) -> Result<()> {
+    let mut data = serde_json::to_value(&at.row)?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("head_sha".into(), json!(at.head_sha));
+        obj.insert("base_sha".into(), json!(at.base_sha));
+        obj.insert("host".into(), json!(at.host));
+    }
+    store.append_event(repo, Some(issue), ROW, actor, &data)?;
+    Ok(())
+}
+
+/// The latest row per metric of `issue` at `head_sha` (and `base_sha`, when given), oldest metric first.
+pub(crate) fn rows_at(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    head_sha: &str,
+    base_sha: Option<&str>,
+) -> Result<Vec<RowAt>> {
+    let mut out: Vec<RowAt> = Vec::new();
+    for e in store
+        .events_of_kinds(repo, &[ROW])?
+        .into_iter()
+        .filter(|e| e.issue == Some(issue))
+    {
+        if s(&e.data, "head_sha") != head_sha || base_sha.is_some_and(|b| s(&e.data, "base_sha") != b) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_value::<Row>(e.data.clone()) else {
+            continue;
+        };
+        let at = RowAt {
+            row,
+            head_sha: head_sha.to_string(),
+            base_sha: s(&e.data, "base_sha").to_string(),
+            host: s(&e.data, "host").to_string(),
+        };
+        match out
+            .iter_mut()
+            .find(|r| r.row.job == at.row.job && r.row.metric == at.row.metric)
+        {
+            Some(slot) => *slot = at,
+            None => out.push(at),
+        }
+    }
+    Ok(out)
+}
+
+/// Record an idea `drover ratchet file` filed.
+pub(crate) fn record_idea(
+    store: &Store,
+    repo: &str,
+    job: &str,
+    from: u64,
+    issue: u64,
+    title: &str,
+    share: Share,
+    actor: &str,
+) -> Result<()> {
+    store.append_event(
+        repo,
+        Some(issue),
+        FILED,
+        actor,
+        &json!({"kind": "idea", "job": job, "from": from, "issue": issue, "title": title,
+                "share": share.to_string()}),
+    )?;
+    Ok(())
+}
+
+fn ideas_in(events: &[EventRecord]) -> Ideas {
+    events
+        .iter()
+        .filter(|e| e.kind == FILED && s(&e.data, "kind") == "idea")
+        .filter_map(|e| {
+            let issue = e.data.get("issue").and_then(Value::as_u64)?;
+            let share = Share::parse(s(&e.data, "share")).ok()?;
+            Some((
+                issue,
+                Idea {
+                    job: s(&e.data, "job").to_string(),
+                    share,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The ideas filed on `repo`.
+pub(crate) fn ideas(store: &Store, repo: &str) -> Result<Ideas> {
+    Ok(ideas_in(&store.events_of_kinds(repo, &[FILED])?))
+}
+
+/// Whether issue `n` is an idea filed on a repo other than `repo`.
+pub(crate) fn idea_elsewhere(store: &Store, repo: &str, n: u64) -> Result<bool> {
+    Ok(store.events_of_kind_all_repos(FILED)?.iter().any(|e| {
+        e.repo != repo && s(&e.data, "kind") == "idea" && e.data.get("issue").and_then(Value::as_u64) == Some(n)
+    }))
+}
+
+/// Whether idea `n` is started: a lane ran for it, it merged, or a slice naming it merged.
+pub(crate) fn started(store: &Store, repo: &str, n: u64) -> Result<bool> {
+    let events = store.events_of_kinds(repo, &[SLICE, "merged", "spawn-impl", "spawn-fix", "spawn-architect"])?;
+    Ok(events.iter().any(|e| {
+        (e.kind == SLICE && e.data.get("idea").and_then(Value::as_u64) == Some(n))
+            || (e.kind != SLICE && e.issue == Some(n))
+    }))
+}
+
+/// At the merge of `issue`'s PR `pr` at `head_sha`: move each metric whose head row is `Better` (seeding one with no
+/// held value on the row's host), and record a slice when the PR body names an idea. Returns the moved metrics.
+pub(crate) fn on_merge(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+    head_sha: &str,
+    body: &str,
+    actor: &str,
+) -> Result<Vec<String>> {
+    let mut moved = Vec::new();
+    for at in rows_at(store, repo, issue, head_sha, None)? {
+        if verdict(&at.row) != Verdict::Better {
+            continue;
+        }
+        let r = &at.row;
+        match held(store, repo, &r.job, &r.metric)? {
+            Some(h) if h.host == at.host => {
+                store.append_event(
+                    repo,
+                    Some(issue),
+                    MOVED,
+                    actor,
+                    &json!({"job": r.job, "metric": r.metric, "from": h.value, "to": r.head, "sha": head_sha,
+                            "host": at.host, "pr": pr}),
+                )?;
+            }
+            before => {
+                let why = if before.is_some() { "host" } else { "first" };
+                store.append_event(
+                    repo,
+                    Some(issue),
+                    SEEDED,
+                    actor,
+                    &json!({"job": r.job, "metric": r.metric, "value": r.head, "unit": r.unit, "sha": head_sha,
+                            "host": at.host, "why": why}),
+                )?;
+            }
+        }
+        moved.push(r.metric.clone());
+    }
+    let ideas = ideas(store, repo)?;
+    if let Ok(Some((idea, _))) = link::link(&link::parse(body), issue, &ideas, |_| false) {
+        if idea != issue {
+            store.append_event(
+                repo,
+                Some(issue),
+                SLICE,
+                actor,
+                &json!({"idea": idea, "issue": issue, "pr": pr}),
+            )?;
+        }
+    }
+    Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(value: f64) -> Measured {
+        Measured {
+            metric: "idle-pass-mem".into(),
+            unit: "MB".into(),
+            better: Better::Lower,
+            value,
+            band_pct: 3.0,
+        }
+    }
+
+    #[test]
+    fn weekly_runs_seed_then_hold_then_slip_and_reseed_on_another_host() -> Result<()> {
+        let store = Store::open_memory()?;
+        let steps = |v: f64, host: &str| -> Result<Step> {
+            let out = record_run(&store, "demo", "speed-app", "abc", host, &[m(v)], "test")?;
+            Ok(out.into_iter().next().map_or(Step::Hold, |(_, s, _)| s))
+        };
+        assert_eq!(steps(10.0, "mini")?, Step::Seed("first"));
+        assert_eq!(steps(10.2, "mini")?, Step::Hold);
+        // A better head does not move the held value: only a merge does.
+        assert_eq!(steps(5.0, "mini")?, Step::Hold);
+        assert_eq!(
+            held(&store, "demo", "speed-app", "idle-pass-mem")?.map(|h| h.value),
+            Some(10.0)
+        );
+        assert_eq!(steps(12.0, "mini")?, Step::Slip);
+        assert_eq!(
+            held(&store, "demo", "speed-app", "idle-pass-mem")?.map(|h| h.slipped),
+            Some(true)
+        );
+        assert_eq!(steps(30.0, "studio")?, Step::Seed("host"));
+        assert_eq!(
+            held(&store, "demo", "speed-app", "idle-pass-mem")?.map(|h| h.value),
+            Some(30.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_moves_only_better_rows_and_records_idea_slices() -> Result<()> {
+        let store = Store::open_memory()?;
+        record_run(&store, "demo", "speed-app", "abc", "mini", &[m(10.0)], "test")?;
+        record_idea(
+            &store,
+            "demo",
+            "speed-app",
+            1,
+            9,
+            "projections",
+            Share::Times(40.0),
+            "test",
+        )?;
+        let row = |metric: &str, base, head| RowAt {
+            row: Row {
+                job: "speed-app".into(),
+                metric: metric.into(),
+                unit: "MB".into(),
+                better: Better::Lower,
+                base,
+                head,
+                band_pct: 3.0,
+                runs: 5,
+            },
+            head_sha: "h1".into(),
+            base_sha: "b1".into(),
+            host: "mini".into(),
+        };
+        record_row(&store, "demo", 5, &row("idle-pass-mem", 10.0, 8.0), "test")?;
+        record_row(&store, "demo", 5, &row("status-ms", 10.0, 10.1), "test")?;
+        assert!(!started(&store, "demo", 9)?);
+        let moved = on_merge(&store, "demo", 5, 50, "h1", "## Biggest idea\nIdea: #9\n", "test")?;
+        assert_eq!(moved, ["idle-pass-mem"]);
+        assert_eq!(
+            held(&store, "demo", "speed-app", "idle-pass-mem")?.map(|h| h.value),
+            Some(8.0)
+        );
+        assert_eq!(held(&store, "demo", "speed-app", "status-ms")?, None);
+        assert!(started(&store, "demo", 9)?);
+        Ok(())
+    }
+
+    #[test]
+    fn job_skipped_logs_once_per_changed_reason() -> Result<()> {
+        let store = Store::open_memory()?;
+        assert!(record_skip(&store, "demo", "speed-app", "no recipe for rust", "t")?);
+        assert!(!record_skip(&store, "demo", "speed-app", "no recipe for rust", "t")?);
+        assert!(record_skip(&store, "demo", "shrink", "no recipe for rust", "t")?);
+        assert!(record_skip(&store, "demo", "speed-app", "no recipe for rust, ts", "t")?);
+        assert_eq!(
+            skip_reason(&store, "demo", "speed-app")?.as_deref(),
+            Some("no recipe for rust, ts")
+        );
+        Ok(())
+    }
+}

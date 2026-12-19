@@ -1,0 +1,19 @@
+growth = 10
+
+[cargo]
+aes-gcm = "Web Push RFC 8291 aes128gcm payload encryption (#10)"
+anyhow = "required workspace dependency (anyhow)"
+axum = "required workspace dependency (axum)"
+clap = "required workspace dependency (clap)"
+farrier-service = "launchd/systemd plists for `drover timer` and the self-update restart (#17)"
+hkdf = "Web Push RFC 8291 key derivation (#10)"
+p256 = "Web Push ECDH and ES256 VAPID signatures (#10)"
+rusqlite = "required workspace dependency (rusqlite)"
+serde = "required workspace dependency (serde)"
+serde_json = "required workspace dependency (serde_json)"
+sha2 = "required workspace dependency (sha2)"
+shed-client = "required workspace dependency (shed-client)"
+tokio = "required workspace dependency (tokio)"
+tokio-stream = "required workspace dependency (tokio-stream)"
+toml = "required workspace dependency (toml)"
+tower = "required workspace dependency (tower)"

@@ -2,7 +2,7 @@ use crate::host::RepoHost;
 use crate::model::{CheckState, HostIssue, HostPr};
 use anyhow::{anyhow, Result};
 use drover_laws::merge::MayMerge;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default)]
@@ -14,6 +14,26 @@ pub struct FakeState {
     pub checks: BTreeMap<String, CheckState>,
     pub comments: Vec<(u64, String)>,
     pub merged_prs: Vec<(u64, String)>,
+    /// Issues whose `get_issue` fails, as a host outage would.
+    pub fail_get_issue: BTreeSet<u64>,
+    /// PRs whose `get_pr` fails, as a host outage would.
+    pub fail_get_pr: BTreeSet<u64>,
+    /// Issues whose `close_issue` fails, as a host outage would.
+    pub fail_close_issue: BTreeSet<u64>,
+    /// Titles whose `create_issue` fails, as a host outage would.
+    pub fail_create_issue: BTreeSet<String>,
+    /// `create_issue` fails for titles containing this.
+    pub fail_issue_title: Option<String>,
+    /// When set, `list_prs` fails, as a host outage would.
+    pub fail_list_prs: bool,
+    /// Issues whose `edit_issue_body` fails, as a host outage would.
+    pub fail_edit_issue: BTreeSet<u64>,
+    /// PRs whose `edit_pr` fails, as an Anvil without PR edit would.
+    pub fail_update_pr: BTreeSet<u64>,
+    /// Every PR edit, in order: PR number, new title and new body (each if given).
+    pub pr_edits: Vec<(u64, Option<String>, Option<String>)>,
+    /// When set, `merge_pr` fails with this error, as a merge conflict would.
+    pub fail_merge: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -22,6 +42,7 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState {
@@ -38,21 +59,40 @@ impl FakeHost {
 }
 
 impl RepoHost for FakeHost {
-    fn provider_name(&self) -> &'static str { "fake" }
+    fn provider_name(&self) -> &'static str {
+        "fake"
+    }
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         self.with_state(|s| {
-            s.issues.values().filter(|i| !open_only || i.state == "open").cloned().collect()
+            s.issues
+                .values()
+                .filter(|i| !open_only || i.state == "open")
+                .cloned()
+                .collect()
         })
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
-        self.with_state(|s| s.issues.get(&number).cloned())?
-            .ok_or_else(|| anyhow!("issue #{number} not found"))
+        self.with_state(|s| {
+            if s.fail_get_issue.contains(&number) {
+                return Err(anyhow!("host unavailable fetching issue #{number}"));
+            }
+            s.issues
+                .get(&number)
+                .cloned()
+                .ok_or_else(|| anyhow!("issue #{number} not found"))
+        })?
     }
 
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
         self.with_state(|s| {
+            if s.fail_create_issue.contains(title) {
+                return Err(anyhow!("fake host: create_issue {title} failed"));
+            }
+            if s.fail_issue_title.as_deref().is_some_and(|f| title.contains(f)) {
+                return Err(anyhow!("fake create_issue failure for `{title}`"));
+            }
             let n = s.next_number.max(1);
             s.next_number = n + 1;
             let issue = HostIssue {
@@ -62,40 +102,88 @@ impl RepoHost for FakeHost {
                 state: "open".into(),
                 labels: labels.to_vec(),
                 url: format!("https://fake.local/repo/issues/{n}"),
+                created_at: crate::db::Store::now_ts(),
             };
             s.issues.insert(n, issue.clone());
-            issue
-        })
+            Ok(issue)
+        })?
     }
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
-        self.with_state(|s| { s.comments.push((number, body.to_string())); })
+        self.with_state(|s| {
+            s.comments.push((number, body.to_string()));
+        })
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        self.with_state(|s| {
+            if s.fail_edit_issue.contains(&number) {
+                return Err(anyhow!("host unavailable editing issue #{number}"));
+            }
+            if let Some(i) = s.issues.get_mut(&number) {
+                i.body = body.to_string();
+            }
+            Ok(())
+        })?
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
         self.with_state(|s| {
+            if s.fail_close_issue.contains(&number) {
+                return Err(anyhow!("host unavailable closing issue #{number}"));
+            }
             if let Some(i) = s.issues.get_mut(&number) {
                 i.state = "closed".into();
             }
-        })
+            Ok(())
+        })?
+    }
+
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        self.with_state(|s| {
+            let issue = s
+                .issues
+                .get_mut(&number)
+                .ok_or_else(|| anyhow!("issue #{number} not found"))?;
+            for l in labels {
+                if !issue.labels.contains(l) {
+                    issue.labels.push(l.clone());
+                }
+            }
+            Ok(())
+        })?
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
+        if self.with_state(|s| s.fail_list_prs)? {
+            return Err(anyhow!("fake PR listing failed"));
+        }
         self.with_state(|s| {
-            s.prs.values().filter(|p| !open_only || p.state == "open").cloned().collect()
+            s.prs
+                .values()
+                .filter(|p| !open_only || p.state == "open")
+                .cloned()
+                .collect()
         })
     }
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
-        self.with_state(|s| s.prs.get(&number).cloned())?
-            .ok_or_else(|| anyhow!("PR #{number} not found"))
+        self.with_state(|s| {
+            if s.fail_get_pr.contains(&number) {
+                return Err(anyhow!("host unavailable fetching PR #{number}"));
+            }
+            s.prs
+                .get(&number)
+                .cloned()
+                .ok_or_else(|| anyhow!("PR #{number} not found"))
+        })?
     }
 
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
         self.with_state(|s| {
             let n = s.next_number.max(1);
             s.next_number = n + 1;
-            let sha = format!("{:040x}", n);
+            let sha = format!("{n:040x}");
             let pr = HostPr {
                 number: n,
                 issue: None,
@@ -114,9 +202,32 @@ impl RepoHost for FakeHost {
         })
     }
 
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        self.with_state(|s| {
+            if s.fail_update_pr.contains(&pr_number) {
+                return Err(anyhow!("host refused editing PR #{pr_number}"));
+            }
+            let pr = s
+                .prs
+                .get_mut(&pr_number)
+                .ok_or_else(|| anyhow!("PR #{pr_number} not found"))?;
+            if let Some(b) = body {
+                pr.body = b.to_string();
+            }
+            if let Some(t) = title {
+                pr.title = t.to_string();
+            }
+            s.pr_edits
+                .push((pr_number, title.map(String::from), body.map(String::from)));
+            Ok(())
+        })?
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         self.with_state(|s| {
-            s.diffs.get(&number).cloned()
+            s.diffs
+                .get(&number)
+                .cloned()
                 .unwrap_or_else(|| format!("diff --git a/file.rs b/file.rs\n+// pr #{number}\n"))
         })
     }
@@ -132,10 +243,15 @@ impl RepoHost for FakeHost {
             "pending" => CheckState::Pending,
             _ => CheckState::None,
         };
-        self.with_state(|s| { s.checks.insert(sha.to_string(), cs); })
+        self.with_state(|s| {
+            s.checks.insert(sha.to_string(), cs);
+        })
     }
 
     fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+        if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
+            return Err(anyhow!("{err}"));
+        }
         self.with_state(|s| {
             if let Some(pr) = s.prs.get_mut(&pr_number) {
                 pr.state = "merged".into();

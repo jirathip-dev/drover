@@ -17,6 +17,7 @@ pub enum Class {
 }
 
 /// Whether the fold applies an event of `event`'s class to an issue in `phase`.
+#[must_use]
 pub fn admits(phase: Phase, event: Class) -> bool {
     matches!(
         (phase, event),

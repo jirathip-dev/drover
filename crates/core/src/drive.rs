@@ -1,14 +1,24 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
-use crate::host::anvil::AnvilHost;
-use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::db::Store;
 use crate::flow::{
-    decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts,
+    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, stage_feedback_key,
+    FlowAction, IssueFacts, PreImplStage,
 };
+use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
+use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry};
-use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
-use crate::worktree::{ensure_issue_worktree, run_check_command};
+use crate::liveness::{watch_lanes, LaneAccounts, Watch};
+use crate::model::{
+    CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE,
+    PARK_OPTION,
+};
+use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
+use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::spike::SpikeCtx;
+use crate::worktree::{
+    branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
+    UpdateOutcome,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,7 +36,49 @@ pub struct DriveReport {
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
-    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)>;
+    /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
+    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
+
+    /// The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
+    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
+
+    /// [`BranchFacts`] for each open PR head, keyed by head SHA. Default: none known.
+    fn branch_facts(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        _heads: &[String],
+    ) -> Result<HashMap<String, BranchFacts>> {
+        Ok(HashMap::new())
+    }
+
+    /// The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
+    /// Default: none, so the part applies its rules to no measured rows.
+    fn ratchet_lab(&self, _cfg: &RepoConfig, _cwd: &Path) -> Option<Box<dyn crate::ratchet::check::Lab>> {
+        None
+    }
+
+    /// Merge `origin/<integration>` into the PR branch at `head` and push it. Default: nothing to do.
+    fn update(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        _issue: u64,
+        _branch: &str,
+        _head: &str,
+    ) -> Result<UpdateOutcome> {
+        Ok(UpdateOutcome::UpToDate)
+    }
+
+    /// The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
+    fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Delete remote branch `branch`; a branch that is already gone is fine. Default: nothing to do.
+    fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct GitWorktreeManager {
@@ -39,8 +91,43 @@ impl WorktreeManager for GitWorktreeManager {
         Ok(paths.worktree)
     }
 
-    fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
-        run_check_command(cwd, check_cmd)
+    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        run_check_command(cwd, check_cmd, env)
+    }
+
+    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
+        Ok(ensure_job_worktree(&self.work_dir, repo_name, cfg, job)?.worktree)
+    }
+
+    fn branch_facts(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        heads: &[String],
+    ) -> Result<HashMap<String, BranchFacts>> {
+        branch_facts(&self.work_dir, repo_name, cfg, heads)
+    }
+
+    fn ratchet_lab(&self, cfg: &RepoConfig, cwd: &Path) -> Option<Box<dyn crate::ratchet::check::Lab>> {
+        Some(Box::new(crate::ratchet::lab::GitLab::new(
+            cwd,
+            &cfg.integration,
+            cfg.ratchet_measure_max_minutes,
+            cfg.ratchet_check_max_minutes,
+        )))
+    }
+
+    fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
+        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
+        update_branch(cfg, &paths.worktree, branch, head)
+    }
+
+    fn remote_head(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
+        crate::worktree::remote_head(&self.work_dir, repo_name, cfg, branch)
+    }
+
+    fn delete_branch(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
+        crate::worktree::delete_remote_branch(&self.work_dir, repo_name, cfg, branch)
     }
 }
 
@@ -50,9 +137,9 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
     let mut start = 0;
     while let Some(rel) = title[start..].find(&needle) {
         let idx = start + rel;
-        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let before_ok = idx == 0 || !bytes.get(idx.saturating_sub(1)).is_some_and(u8::is_ascii_alphanumeric);
         let after = idx + needle.len();
-        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_digit();
+        let after_ok = !bytes.get(after).is_some_and(u8::is_ascii_digit);
         if before_ok && after_ok {
             return true;
         }
@@ -66,20 +153,15 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
 /// 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
 /// 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
 /// 4. Exact `#<N>` token in title (word-bounded; never arbitrary PR body mentions).
+#[must_use]
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
-    let open_prs: Vec<&HostPr> = prs
-        .iter()
-        .filter(|p| p.state.eq_ignore_ascii_case("open"))
-        .collect();
+    let open_prs: Vec<&HostPr> = prs.iter().filter(|p| p.state.eq_ignore_ascii_case("open")).collect();
 
     if let Some(pr) = open_prs.iter().find(|p| p.issue == Some(issue)) {
         return Some((*pr).clone());
     }
 
-    let unowned: Vec<&HostPr> = open_prs
-        .into_iter()
-        .filter(|p| p.issue.is_none())
-        .collect();
+    let unowned: Vec<&HostPr> = open_prs.into_iter().filter(|p| p.issue.is_none()).collect();
 
     let branch_markers = [
         format!("issue-{issue}"),
@@ -100,6 +182,7 @@ pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
         .map(|p| (*p).clone())
 }
 
+#[must_use]
 pub fn parse_review_verdict(output: &str) -> Option<&str> {
     for line in output.lines().rev() {
         let trimmed = line.trim();
@@ -120,6 +203,633 @@ fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
     }
 }
 
+/// Max characters of a pre-impl stage's notes kept for the issue comment and impl prompt.
+const STAGE_NOTES_MAX_CHARS: usize = 12_000;
+
+/// `workflow.notes` key holding the `## Not fixed` refs of the architect lane's whole output, parsed before its notes
+/// are cut to [`STAGE_NOTES_MAX_CHARS`]: a section near the top of a long note must still keep those children open.
+pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
+
+/// `workflow.notes` key holding the findings of the last failed review, verify or check run, for the next fix prompt.
+pub(crate) const LAST_FAILURE_NOTE: &str = "last_failure";
+
+/// `workflow.notes` key holding the head SHA [`LAST_FAILURE_NOTE`] was found at.
+pub(crate) const LAST_FAILURE_HEAD_NOTE: &str = "last_failure_head";
+
+/// Max characters of a failed review's output kept as its findings.
+const FINDINGS_MAX_CHARS: usize = 3000;
+
+/// Keep `findings` (what failed at `head`) for the next fix round.
+pub(crate) fn record_findings(entry: &mut QueueEntry, head: Option<&str>, findings: &str) {
+    if findings.trim().is_empty() {
+        return;
+    }
+    entry
+        .workflow
+        .notes
+        .insert(LAST_FAILURE_NOTE.into(), findings.trim().to_string());
+    match head {
+        Some(h) => entry
+            .workflow
+            .notes
+            .insert(LAST_FAILURE_HEAD_NOTE.into(), h.to_string()),
+        None => entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE),
+    };
+}
+
+fn clear_findings(entry: &mut QueueEntry) {
+    entry.workflow.notes.remove(LAST_FAILURE_NOTE);
+    entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
+}
+
+/// The fix-prompt section quoting the findings recorded at `head`. Findings from another head are stale (a later
+/// push was already checked or reviewed again), so they are left out.
+pub(crate) fn findings_section(entry: &QueueEntry, head: &str) -> String {
+    let Some(findings) = entry.workflow.notes.get(LAST_FAILURE_NOTE) else {
+        return String::new();
+    };
+    if entry
+        .workflow
+        .notes
+        .get(LAST_FAILURE_HEAD_NOTE)
+        .is_some_and(|h| !h.eq_ignore_ascii_case(head))
+    {
+        return String::new();
+    }
+    format!(
+        "\n## Findings to fix\nThe failed run at this head reported the points below. Address every one of them, \
+         and say in your final message how each was fixed.\n\n{findings}\n"
+    )
+}
+
+/// What every lane spawned for one repo shares.
+pub(crate) struct LaneCtx<'a> {
+    pub(crate) repo_name: &'a str,
+    pub(crate) cfg: &'a RepoConfig,
+    pub(crate) lanes: &'a dyn LaneRunner,
+    host_tools: &'a [HostToolConfig],
+    policy_file: Option<&'a Path>,
+    pub(crate) store: &'a Store,
+    accounts: LaneAccounts<'a>,
+}
+
+impl LaneCtx<'_> {
+    /// Repo conventions, host tools for `role`, and fleet policy, as a prompt section.
+    pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
+        format!(
+            "{}{}{}",
+            RepoConventions::load(cwd).prompt_section(),
+            host_tools_prompt_section(self.host_tools, self.repo_name, role, &self.cfg.host_tools_skip, cwd),
+            policy_prompt_section(self.policy_file),
+        )
+    }
+
+    /// Spawn the `role` lane for `issue`; reviewer roles use the review agent/model. Returns the lane name.
+    pub(crate) fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
+        let cfg = self.cfg;
+        let (agent, model) = if reviewer {
+            (
+                cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone()),
+                cfg.review_model.clone().or_else(|| cfg.model.clone()),
+            )
+        } else {
+            (cfg.agent.clone(), cfg.model.clone())
+        };
+        let name = default_lane_name(self.repo_name, issue, role);
+        let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
+        let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
+        self.lanes.spawn_lane(&SpawnSpec {
+            name: name.clone(),
+            repo: self.repo_name.to_string(),
+            issue,
+            role: role.into(),
+            cwd,
+            agent,
+            model,
+            account,
+            prompt,
+            env: cfg.lane_env(),
+            mcp_servers,
+        })?;
+        Ok(name)
+    }
+}
+
+/// The impl prompt's Anvil PR step: `anvil prs create`, or the same fields sent by `POST`
+/// to `/api/v1/repos/{repo}/prs`, with `"issue": <N>` so Anvil links the PR to its issue.
+pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue: u64) -> String {
+    let base = cfg
+        .api_url
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:7781")
+        .trim_end_matches('/');
+    let repo = cfg.slug.rsplit('/').next().unwrap_or(&cfg.slug);
+    let body = json!({
+        "head_branch": branch,
+        "base_branch": cfg.integration,
+        "title": title,
+        "body": format!("Fixes #{issue}"),
+        "issue": issue,
+    })
+    .to_string()
+    .replace('\'', "'\\''");
+    format!(
+        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with `anvil prs create` (head `{branch}`, base `{}`, `--issue {issue}`) or its API:\n`curl -sS -X POST {base}/api/v1/repos/{repo}/prs -H 'Content-Type: application/json' -d '{body}'`\nKeep `\"issue\": {issue}` so Anvil links the PR to the issue. Exit cleanly once the PR is created.",
+        cfg.integration
+    )
+}
+
+/// How a lane changes its PR's body: drive pushes the file before the next check run.
+const PR_BODY_HOWTO: &str = "To set or refresh the PR body (for example a new head sha after a push), write the whole \
+     body to `.drover/pr-body.md` in this worktree: drover pushes it to the PR before the next check run, then \
+     removes the file. If the host refuses it, the body is kept in `target/gatekeeper/pr-body.failed.md`: write the \
+     file again to retry.";
+
+fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
+    matched_pr.map_or_else(|| format!("drover/issue-{issue}"), |p| p.head_branch.clone())
+}
+
+fn diff_excerpt(host: &dyn RepoHost, pr_number: u64) -> String {
+    host.pr_diff(pr_number)
+        .unwrap_or_default()
+        .chars()
+        .take(12_000)
+        .collect()
+}
+
+/// Keep the last `max` characters of `text`, trimmed.
+fn tail_chars(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    let skip = trimmed.chars().count().saturating_sub(max);
+    trimmed.chars().skip(skip).collect()
+}
+
+/// Prefix of the `waiting` text of an issue whose merge a `drover land pause` holds.
+pub(crate) const LAND_HOLD_WAIT: &str = "landing paused";
+
+/// The `waiting` text of an issue ready to merge while `hold` stands.
+pub(crate) fn land_hold_wait_reason(hold: &LandHold) -> String {
+    let scope = if hold.scope == FLEET_SCOPE {
+        "fleet-wide"
+    } else {
+        "for this repo"
+    };
+    if hold.reason.trim().is_empty() {
+        format!("{LAND_HOLD_WAIT} {scope}")
+    } else {
+        format!("{LAND_HOLD_WAIT} {scope}: {}", hold.reason.trim())
+    }
+}
+
+/// Notes from finished pre-impl stages, as an impl-prompt section.
+fn stage_notes_section(entry: &QueueEntry) -> String {
+    let mut out = String::new();
+    for stage in PreImplStage::ALL {
+        if let Some(notes) = entry.workflow.notes.get(stage.as_str()) {
+            out.push_str(&format!("\n## {} stage notes\n{}\n", stage.as_str(), notes.trim()));
+        }
+    }
+    out.push_str(&owner_notes_section(entry));
+    out
+}
+
+/// The owner's `drover amend` notes, as a prompt section; they override the issue text where the two disagree.
+pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
+    entry
+        .workflow
+        .notes
+        .get(crate::amend::OWNER_NOTES_KEY)
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .map_or_default(|n| format!("\n## Owner amendments (these override the issue text)\n{n}\n"))
+}
+
+/// Close a merged issue on the host. A failure does not stop the merge bookkeeping, but it is logged as a
+/// `close-issue-failed` event and a report line so the still-open issue is visible.
+pub(crate) fn close_issue_best_effort(
+    host: &dyn RepoHost,
+    store: &Store,
+    actor: &str,
+    entry: &QueueEntry,
+    report: &mut DriveReport,
+) -> Result<()> {
+    if let Err(e) = host.close_issue(entry.issue) {
+        store.append_event(
+            &entry.repo,
+            Some(entry.issue),
+            "close-issue-failed",
+            actor,
+            &json!({"error": e.to_string()}),
+        )?;
+        report.actions.push(format!(
+            "{}#{}: closing the issue on the host failed: {e}",
+            entry.repo, entry.issue
+        ));
+    }
+    Ok(())
+}
+
+/// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, host comments, entry and report"
+)]
+fn harvest_verdict(
+    host: &dyn RepoHost,
+    store: &Store,
+    repo_name: &str,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    out: &str,
+    max_rounds: u32,
+    report: &mut DriveReport,
+) -> Result<()> {
+    let stage = entry.stage.as_str();
+    let Some(v) = parse_review_verdict(out) else {
+        store.append_event(
+            repo_name,
+            Some(entry.issue),
+            "lane-ended",
+            actor,
+            &json!({"lane": lane_name, "stage": stage, "note": "no verdict emitted", "round": entry.round.saturating_add(1)}),
+        )?;
+        return count_failed_lane_round(store, actor, entry, lane_name, "no verdict emitted", max_rounds, report);
+    };
+    if entry.stage == IssueStage::Verify {
+        entry.workflow.verify = entry
+            .head_sha
+            .clone()
+            .map(|sha| StageVerdict { sha, pass: v == "PASS" });
+    } else {
+        entry.last_verdict = Some(v.to_string());
+    }
+    let findings = tail_chars(out, FINDINGS_MAX_CHARS);
+    if v == "FAIL" {
+        let head = entry.head_sha.clone();
+        if let Some(sha) = &head {
+            record_failed_head(entry, sha);
+        }
+        if !findings.is_empty() {
+            record_findings(entry, head.as_deref(), &findings);
+            let at = match (entry.pr_number, head.as_deref()) {
+                (Some(pr), Some(h)) => format!(" on PR #{pr} at `{h}`"),
+                (Some(pr), None) => format!(" on PR #{pr}"),
+                (None, Some(h)) => format!(" at `{h}`"),
+                (None, None) => String::new(),
+            };
+            drop(host.comment_issue(
+                entry.issue,
+                &format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}"),
+            ));
+        }
+    } else {
+        clear_findings(entry);
+    }
+    store.append_event(
+        repo_name,
+        Some(entry.issue),
+        &format!("{stage}-verdict"),
+        actor,
+        &json!({"verdict": v, "head_sha": entry.head_sha, "tail": tail_chars(out, 1200)}),
+    )?;
+    report
+        .actions
+        .push(format!("{repo_name}#{}: harvested {stage} verdict {v}", entry.issue));
+    Ok(())
+}
+
+/// Count a stage lane (design, architect, review, verify) that ended without its result as a failed round.
+///
+/// The stage stays where it is, so the next tick spawns the lane again; once `max_rounds` attempts are spent the
+/// issue waits on an owner ask instead of respawning forever. Retrying from that ask allows one more attempt.
+fn count_failed_lane_round(
+    store: &Store,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    why: &str,
+    max_rounds: u32,
+    report: &mut DriveReport,
+) -> Result<()> {
+    let stage = entry.stage.as_str();
+    entry.round = entry.round.saturating_add(1);
+    if entry.round < max_rounds {
+        report.actions.push(format!(
+            "{}#{}: {stage} stage left undone ({why}); round {}/{max_rounds}, respawning next tick",
+            entry.repo, entry.issue, entry.round
+        ));
+        return Ok(());
+    }
+    let ask = store.open_or_reuse_ask(
+        &entry.repo,
+        Some(entry.issue),
+        "owner",
+        &format!(
+            "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {} round(s) — how should we proceed?",
+            entry.repo, entry.issue, entry.round
+        ),
+        &[format!("Retry {stage} lane"), PARK_OPTION.into()],
+        actor,
+    )?;
+    report.actions.push(format!(
+        "{}#{}: {stage} stage left undone ({why}); {} round(s) spent, escalated ask {}",
+        entry.repo, entry.issue, entry.round, ask.id
+    ));
+    entry.stage = IssueStage::WaitingAsk;
+    entry.waiting = Some(format!("ask {}", ask.id));
+    Ok(())
+}
+
+/// Record a finished design/architect lane: mark the stage done, keep its notes, and post them on the issue.
+///
+/// With `approve` (`approve_pre_impl`), the issue then waits on an owner approval ask carrying the stage's notes and
+/// the `docs/design/*.png` mockups found in the lane's worktree `cwd`; the next stage only runs once it is approved.
+///
+/// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event) and counts
+/// as a failed round (see [`count_failed_lane_round`]): an impl lane must never start without the notes, and a
+/// rethink issue's children must never be closed on a design nobody wrote.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, host comments, entry and report"
+)]
+fn harvest_pre_impl(
+    host: &dyn RepoHost,
+    store: &Store,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    out: Result<String>,
+    max_rounds: u32,
+    approve: bool,
+    cwd: &Path,
+    report: &mut DriveReport,
+) -> Result<()> {
+    let stage = entry.stage.as_str();
+    let out = match out {
+        Ok(out) if !out.trim().is_empty() => out,
+        other => {
+            let why = other.map_or_else(
+                |e| format!("lane output unreadable: {e:#}"),
+                |_| "no notes emitted".into(),
+            );
+            store.append_event(
+                &entry.repo,
+                Some(entry.issue),
+                "stage-empty",
+                actor,
+                &json!({"stage": stage, "note": why, "round": entry.round.saturating_add(1)}),
+            )?;
+            return count_failed_lane_round(store, actor, entry, lane_name, &why, max_rounds, report);
+        }
+    };
+    if entry.stage == IssueStage::Architect {
+        let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out.as_str()]).into_iter().collect();
+        keep.sort_unstable();
+        if keep.is_empty() {
+            entry.workflow.notes.remove(ARCHITECT_NOT_FIXED_NOTE);
+        } else {
+            let refs: Vec<String> = keep.iter().map(|n| format!("- #{n}")).collect();
+            entry.workflow.notes.insert(
+                ARCHITECT_NOT_FIXED_NOTE.into(),
+                format!("## Not fixed\n{}", refs.join("\n")),
+            );
+        }
+    }
+    let notes = tail_chars(&out, STAGE_NOTES_MAX_CHARS);
+    drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
+    entry.workflow.notes.insert(stage.to_string(), notes.clone());
+    if !entry.workflow.done.iter().any(|d| d == stage) {
+        entry.workflow.done.push(stage.to_string());
+    }
+    store.append_event(
+        &entry.repo,
+        Some(entry.issue),
+        "stage-done",
+        actor,
+        &json!({"stage": stage, "has_notes": entry.workflow.notes.contains_key(stage)}),
+    )?;
+    report
+        .actions
+        .push(format!("{}#{}: harvested {stage} stage", entry.repo, entry.issue));
+    let Some(pre) = PreImplStage::from_role(stage) else {
+        return Ok(());
+    };
+    entry.workflow.notes.remove(&stage_feedback_key(pre));
+    if approve {
+        open_stage_approval(store, actor, entry, pre, &notes, cwd, report)?;
+    }
+    Ok(())
+}
+
+/// Most characters of a stage's notes quoted on its approval ask; the full notes are on the issue.
+const APPROVAL_SUMMARY_MAX_CHARS: usize = 2_000;
+
+/// Pause `entry` on the owner approval ask for its finished `stage`, with the stage's mockups attached.
+fn open_stage_approval(
+    store: &Store,
+    actor: &str,
+    entry: &mut QueueEntry,
+    stage: PreImplStage,
+    notes: &str,
+    cwd: &Path,
+    report: &mut DriveReport,
+) -> Result<()> {
+    let name = stage.as_str();
+    let images = design_images(cwd);
+    let attached = match images.len() {
+        0 => String::new(),
+        1 => " (1 mockup attached)".into(),
+        n => format!(" ({n} mockups attached)"),
+    };
+    let question = format!(
+        "{}#{} {name} stage is ready for owner approval{attached}.\n\n{}\n\nApprove to continue, request revisions \
+         (or reply with feedback) to rerun the {name} stage, or park the issue. The full notes are on the issue.",
+        entry.repo,
+        entry.issue,
+        tail_chars(notes, APPROVAL_SUMMARY_MAX_CHARS),
+    );
+    let ask = store.open_stage_approval_ask(&entry.repo, entry.issue, stage, &question, &images, actor)?;
+    entry.stage = IssueStage::WaitingAsk;
+    entry.waiting = Some(format!("ask {}", ask.id));
+    report.actions.push(format!(
+        "{}#{}: {name} stage awaits owner approval, opened ask {} with {} image(s)",
+        entry.repo,
+        entry.issue,
+        ask.id,
+        ask.images.len()
+    ));
+    Ok(())
+}
+
+/// The `docs/design/*.png` files in worktree `cwd`, as sorted absolute paths. Symlinks are skipped, so a lane can
+/// never attach a file from outside its worktree. A lane with no (absolute) worktree path has none.
+fn design_images(cwd: &Path) -> Vec<String> {
+    if !cwd.is_absolute() {
+        return Vec::new();
+    }
+    let Ok(dir) = std::fs::read_dir(cwd.join(DESIGN_IMAGES_DIR)) else {
+        return Vec::new();
+    };
+    let mut images: Vec<String> = dir
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    images.sort();
+    images
+}
+
+/// Where design and architect lanes leave mockup images for the stage approval ask, relative to the worktree.
+const DESIGN_IMAGES_DIR: &str = "docs/design";
+
+/// After `entry`'s PR merged: close or unblock a rethink issue's children (see [`crate::rethink::on_merged`]).
+/// A failure is reported, never fatal to the drive tick: the merge already happened. It marks `entry`
+/// [`crate::rethink::FOLLOW_THROUGH_PENDING`] instead, so the next tick retries it and its children stay blocked.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "drive-loop helper threads the store, host, report and touched set it updates"
+)]
+fn close_rethink_children(
+    repo_name: &str,
+    store: &Store,
+    host: &dyn RepoHost,
+    entry: &mut QueueEntry,
+    pr_number: u64,
+    actor: &str,
+    report: &mut DriveReport,
+    touched: &mut HashSet<u64>,
+) -> Result<()> {
+    let notes: Vec<&str> = ["architect", ARCHITECT_NOT_FIXED_NOTE]
+        .iter()
+        .filter_map(|k| entry.workflow.notes.get(*k).map(String::as_str))
+        .collect();
+    let failures = match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, &notes, actor) {
+        Ok(done) => {
+            report.actions.extend(done.actions);
+            touched.extend(done.touched);
+            done.failures
+        }
+        Err(e) => vec![format!("{e:#}")],
+    };
+    let pending = !failures.is_empty();
+    for f in &failures {
+        report.actions.push(format!(
+            "{repo_name}#{}: rethink follow-through failed, retrying next tick: {f}",
+            entry.issue
+        ));
+    }
+    let was_pending = entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING);
+    if pending != was_pending {
+        entry.waiting = pending.then(|| crate::rethink::FOLLOW_THROUGH_PENDING.to_string());
+        entry.updated_at = Store::now_ts();
+        store.queue_upsert(entry)?;
+    }
+    Ok(())
+}
+
+fn follow_through_pending(entry: &QueueEntry) -> bool {
+    entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
+}
+
+/// [`BranchFacts`] per issue for every queued issue with an open PR, when an update or overlap rule is on.
+fn open_pr_facts(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    entries: &[QueueEntry],
+    all_prs: &[HostPr],
+    worktrees: &dyn WorktreeManager,
+) -> HashMap<u64, BranchFacts> {
+    if !cfg.update_before_review && !cfg.serialize_overlaps {
+        return HashMap::new();
+    }
+    let heads: Vec<(u64, String)> = entries
+        .iter()
+        .filter(|e| !e.stage.is_terminal())
+        .filter_map(|e| {
+            let pr = e
+                .pr_number
+                .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
+                .or_else(|| match_pr_for_issue(e.issue, all_prs))?;
+            pr.state.eq_ignore_ascii_case("open").then_some((e.issue, pr.head_sha))
+        })
+        .collect();
+    if heads.is_empty() {
+        return HashMap::new();
+    }
+    let shas: Vec<String> = heads.iter().map(|(_, h)| h.clone()).collect();
+    let by_head = worktrees.branch_facts(repo_name, cfg, &shas).unwrap_or_default();
+    heads
+        .into_iter()
+        .filter_map(|(issue, head)| by_head.get(&head).cloned().map(|f| (issue, f)))
+        .collect()
+}
+
+/// Run a [`FlowAction::Update`]: move the entry to the pushed merge, or record the conflict the next fix round resolves.
+fn run_update(
+    ctx: &LaneCtx,
+    store: &Store,
+    worktrees: &dyn WorktreeManager,
+    actor: &str,
+    entry: &mut QueueEntry,
+    branch: &str,
+    (pr_number, head_sha): (u64, String),
+    report: &mut DriveReport,
+) -> Result<()> {
+    let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
+    let (kind, note) = match worktrees.update(repo_name, ctx.cfg, entry.issue, branch, &head_sha) {
+        Ok(UpdateOutcome::Updated { head }) => {
+            entry.workflow.update_conflict = None;
+            entry.stage = IssueStage::Checking;
+            entry.head_sha = Some(head.clone());
+            entry.last_verdict = None;
+            entry.waiting = None;
+            ("pure-update", json!({"pr": pr_number, "from": head_sha, "to": head}))
+        }
+        Ok(UpdateOutcome::UpToDate) => ("update-noop", json!({"pr": pr_number, "head_sha": head_sha})),
+        Ok(UpdateOutcome::Conflict { files }) => {
+            entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
+            entry.workflow.update_conflict = Some(UpdateConflict {
+                head: head_sha.clone(),
+                files: files.clone(),
+            });
+            (
+                "update-conflict",
+                json!({"pr": pr_number, "head_sha": head_sha, "files": files}),
+            )
+        }
+        Err(err) => {
+            entry.waiting = Some(format!("update with {base} failed: {err}"));
+            (
+                "update-failed",
+                json!({"pr": pr_number, "head_sha": head_sha, "error": err.to_string()}),
+            )
+        }
+    };
+    entry.updated_at = Store::now_ts();
+    store.queue_upsert(entry)?;
+    store.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+    report.actions.push(format!(
+        "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
+        entry.issue
+    ));
+    Ok(())
+}
+
+/// Record that `lane` of `repo` now holds a heavy slot (a no-op outside heavy repos).
+fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str, issue: u64) {
+    if let Some(slots) = heavy {
+        slots.take(HeavyHolder {
+            repo: repo.to_string(),
+            issue: Some(issue),
+            lane: lane.to_string(),
+            role: role.to_string(),
+        });
+    }
+}
+
 pub fn drive_repo(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -129,10 +839,25 @@ pub fn drive_repo(
     worktrees: &dyn WorktreeManager,
     actor: &str,
 ) -> Result<DriveReport> {
-    drive_repo_with_context(repo_name, cfg, store, host, lanes, worktrees, actor, &[], None)
+    drive_repo_with_context(
+        repo_name,
+        cfg,
+        store,
+        host,
+        lanes,
+        worktrees,
+        actor,
+        &[],
+        None,
+        LaneAccounts::default(),
+        None,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure orchestration entrypoint passes host_tools and policy alongside store/host/lanes"
+)]
 pub fn drive_repo_with_context(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -143,6 +868,8 @@ pub fn drive_repo_with_context(
     actor: &str,
     host_tools: &[HostToolConfig],
     policy_file: Option<&Path>,
+    accounts: LaneAccounts<'_>,
+    mut heavy: Option<&mut HeavySlots>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -156,7 +883,27 @@ pub fn drive_repo_with_context(
     let mut entries = store.queue_list(Some(repo_name), true)?;
     let all_prs = host.list_prs(false)?;
     let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
-    let open_asks = store.list_asks(Some(repo_name), true)?;
+
+    let ctx = LaneCtx {
+        repo_name,
+        cfg,
+        lanes,
+        host_tools,
+        policy_file,
+        store,
+        accounts,
+    };
+    let verify_enabled = cfg.roles.iter().any(|r| r.eq_ignore_ascii_case("verify"));
+    let pre_impl_enabled = PreImplStage::ALL
+        .iter()
+        .any(|s| cfg.roles.iter().any(|r| r.eq_ignore_ascii_case(s.as_str())));
+
+    let spike_ctx = SpikeCtx {
+        lane: &ctx,
+        host,
+        worktrees,
+        actor,
+    };
 
     let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
     for l in &live_lanes {
@@ -170,6 +917,7 @@ pub fn drive_repo_with_context(
         };
         let Some(lane) = lane_by_name.get(&lane_name) else {
             // Lane disappeared from shed — clear stale reference so flow can recover.
+            store.lane_watch_forget(&lane_name)?;
             entry.lane = None;
             entry.updated_at = Store::now_ts();
             store.queue_upsert(entry)?;
@@ -178,44 +926,65 @@ pub fn drive_repo_with_context(
         if lane.is_live() {
             continue;
         }
-        let out = lanes.read_lane(&lane_name, 120).unwrap_or_default();
-        if entry.stage == IssueStage::Review {
-            if let Some(v) = parse_review_verdict(&out) {
-                entry.last_verdict = Some(v.to_string());
-                if v == "FAIL" {
-                    if let Some(sha) = entry.head_sha.clone() {
-                        record_failed_head(entry, &sha);
-                    }
-                }
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "review-verdict",
-                    actor,
-                    &json!({"verdict": v, "head_sha": entry.head_sha}),
-                )?;
-                report
-                    .actions
-                    .push(format!("{repo_name}#{}: harvested review verdict {v}", entry.issue));
-            } else {
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "lane-ended",
-                    actor,
-                    &json!({"lane": lane_name, "stage": "review", "note": "no verdict emitted"}),
-                )?;
-            }
+        let tail_lines = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
+            400
+        } else if entry.stage == IssueStage::Spike {
+            crate::spike::FINDINGS_TAIL_LINES
+        } else {
+            120
+        };
+        // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
+        let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
+        if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
+            let (out, why) = match &read {
+                Ok(out) => (
+                    Some(out.as_str()),
+                    "the spike lane ended without a findings note".to_string(),
+                ),
+                Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
+            };
+            spike_ctx.finish(entry, out, &why, &mut report)?;
+        } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            let out = read.unwrap_or_default();
+            harvest_verdict(
+                host,
+                store,
+                repo_name,
+                actor,
+                entry,
+                &lane_name,
+                &out,
+                cfg.max_rounds,
+                &mut report,
+            )?;
+        } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
+            let cwd = PathBuf::from(&lane.cwd);
+            harvest_pre_impl(
+                host,
+                store,
+                actor,
+                entry,
+                &lane_name,
+                read,
+                cfg.max_rounds,
+                cfg.approve_pre_impl,
+                &cwd,
+                &mut report,
+            )?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
             let has_open_pr = entry
                 .pr_number
-                .and_then(|n| all_prs.iter().find(|p| p.number == n && p.state.eq_ignore_ascii_case("open")))
+                .and_then(|n| {
+                    all_prs
+                        .iter()
+                        .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
+                })
                 .is_some()
                 || match_pr_for_issue(entry.issue, &all_prs).is_some();
             if entry.stage == IssueStage::Impl && !has_open_pr {
                 entry.round += 1;
                 if entry.round >= cfg.max_rounds {
-                    let _ = store.create_ask(
+                    drop(store.open_or_reuse_ask(
                         repo_name,
                         Some(entry.issue),
                         "owner",
@@ -223,9 +992,9 @@ pub fn drive_repo_with_context(
                             "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
                             entry.issue, entry.round
                         ),
-                        &["Retry impl lane".into(), "Park issue".into()],
+                        &["Retry impl lane".into(), PARK_OPTION.into()],
                         actor,
-                    );
+                    ));
                     entry.stage = IssueStage::WaitingAsk;
                     entry.waiting = Some("waiting on owner ask".into());
                 }
@@ -238,15 +1007,51 @@ pub fn drive_repo_with_context(
                 &json!({"lane": lane_name, "stage": entry.stage.as_str(), "has_open_pr": has_open_pr}),
             )?;
         }
-        let _ = lanes.close_lane(&lane_name);
+        drop(lanes.close_lane(&lane_name));
+        store.lane_watch_forget(&lane_name)?;
         entry.lane = None;
         entry.updated_at = Store::now_ts();
         store.queue_upsert(entry)?;
     }
 
+    // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
+    let watch = Watch {
+        repo_name,
+        cfg,
+        store,
+        lanes,
+        accounts,
+        actor,
+        now: Store::now_ts(),
+    };
+    watch_lanes(&watch, &mut entries, &lane_by_name, &mut report)?;
+    spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
+    // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
+    let open_asks = store.list_asks(Some(repo_name), true)?;
+
+    // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
+    let mut touched: HashSet<u64> = HashSet::new();
+
+    // Retry rethink follow-through that failed on an earlier tick.
+    for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
+        if let Some(pr_number) = entry.pr_number {
+            close_rethink_children(
+                repo_name,
+                store,
+                host,
+                entry,
+                pr_number,
+                actor,
+                &mut report,
+                &mut touched,
+            )?;
+        }
+    }
+
+    // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
     let done_issues: HashSet<u64> = entries
         .iter()
-        .filter(|e| e.stage.is_terminal())
+        .filter(|e| e.stage.is_terminal() && !follow_through_pending(e))
         .map(|e| e.issue)
         .collect();
 
@@ -261,16 +1066,30 @@ pub fn drive_repo_with_context(
         .count();
 
     let snapshot_entries = entries.clone();
+    let pr_facts = open_pr_facts(repo_name, cfg, &entries, &all_prs, worktrees);
+    let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, f)| (*i, f.files.clone())).collect();
+    let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
 
     for entry in &mut entries {
+        if touched.contains(&entry.issue) {
+            if let Some(fresh) = store.queue_get(repo_name, entry.issue)? {
+                *entry = fresh;
+            }
+        }
         if entry.stage.is_terminal() {
             continue;
         }
 
-        let mut matched_pr = entry
-            .pr_number
-            .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
-            .or_else(|| match_pr_for_issue(entry.issue, &all_prs));
+        let is_spike = entry.workflow.spike.is_some();
+        // A spike never has a PR: one that mentions the issue is not its own, and must not move it on.
+        let mut matched_pr = if is_spike {
+            None
+        } else {
+            entry
+                .pr_number
+                .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
+                .or_else(|| match_pr_for_issue(entry.issue, &all_prs))
+        };
 
         if let Some(pr) = &matched_pr {
             let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
@@ -285,18 +1104,14 @@ pub fn drive_repo_with_context(
         if let Some(pr) = &matched_pr {
             entry.pr_number = Some(pr.number);
             entry.pr_url = Some(pr.url.clone());
-            if entry.head_sha.as_deref() != Some(pr.head_sha.as_str())
-                && entry.stage != IssueStage::Review
-            {
+            if entry.head_sha.as_deref() != Some(pr.head_sha.as_str()) && entry.stage != IssueStage::Review {
                 // Head moved — invalidate old verdict.
                 entry.last_verdict = None;
             }
         }
 
         let checks = match &matched_pr {
-            Some(pr) if pr.state.eq_ignore_ascii_case("open") => {
-                host.pr_checks(pr).unwrap_or(CheckState::None)
-            }
+            Some(pr) if pr.state.eq_ignore_ascii_case("open") => host.pr_checks(pr).unwrap_or(CheckState::None),
             _ => CheckState::None,
         };
 
@@ -311,6 +1126,22 @@ pub fn drive_repo_with_context(
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
 
+        let pre_impl = if pre_impl_enabled && !is_spike && matched_pr.is_none() && !lane_live {
+            // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
+            match host.get_issue(entry.issue) {
+                Ok(issue) => next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &issue.labels, &entry.workflow.done),
+                Err(e) => {
+                    report.actions.push(format!(
+                        "{repo_name}#{}: issue lookup failed, waiting for the next tick: {e:#}",
+                        entry.issue
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
         let facts = IssueFacts {
             entry: entry.clone(),
             pr: matched_pr.clone(),
@@ -319,9 +1150,22 @@ pub fn drive_repo_with_context(
             open_ask,
             integration: cfg.integration.clone(),
             max_rounds: cfg.max_rounds,
+            pre_impl,
+            verify: verify_enabled,
+            behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|f| f.behind),
+            overlap: if cfg.serialize_overlaps {
+                find_overlap(entry, &snapshot_entries, &pr_files, &asked)
+            } else {
+                None
+            },
         };
 
-        let action = decide(&facts, can_start_new, &done_issues);
+        // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
+        let decided = decide(&facts, can_start_new, &done_issues);
+        let action = match heavy.as_deref() {
+            Some(slots) => slots.gate(decided),
+            None => decided,
+        };
         match action {
             FlowAction::Wait { reason } => {
                 if entry.waiting.as_deref() != Some(reason.as_str()) {
@@ -331,6 +1175,9 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::MarkMerged => {
+                let pr_number = entry.pr_number;
+                // Best-effort: a PR merged outside drover still closes its issue on the host.
+                close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -346,32 +1193,94 @@ pub fn drive_repo_with_context(
                 report
                     .actions
                     .push(format!("{repo_name}#{}: marked merged", entry.issue));
+                if let Some(pr_number) = pr_number {
+                    close_rethink_children(
+                        repo_name,
+                        store,
+                        host,
+                        entry,
+                        pr_number,
+                        actor,
+                        &mut report,
+                        &mut touched,
+                    )?;
+                }
             }
-            FlowAction::SpawnImpl => {
+            FlowAction::SpawnPreImpl { stage } => {
+                let role = stage.as_str();
                 let branch = format!("drover/issue-{}", entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
-                let lane_name = default_lane_name(repo_name, entry.issue, "impl");
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
                     .as_ref()
                     .map(|i| i.title.clone())
                     .or_else(|| entry.title.clone())
                     .unwrap_or_else(|| format!("Issue #{}", entry.issue));
-                let body = issue_obj
-                    .as_ref()
-                    .map(|i| i.body.clone())
-                    .unwrap_or_default();
-                let conv_section = format!(
-                    "{}{}{}",
-                    RepoConventions::load(&cwd).prompt_section(),
-                    host_tools_prompt_section(host_tools, repo_name, "impl", &cfg.host_tools_skip, &cwd),
-                    policy_prompt_section(policy_file),
+                let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
+                let task = match stage {
+                    PreImplStage::Design => {
+                        "Produce a design: the user-facing behaviour, the chosen approach and alternatives considered, risks, open questions, and how the acceptance criteria will be checked."
+                    }
+                    PreImplStage::Architect => {
+                        "Produce an architecture plan: affected crates/modules and layers (respect `.drover/arch.toml`), interface and data changes, migrations, and a step-by-step implementation plan with the tests to add."
+                    }
+                };
+                let earlier = stage_notes_section(entry);
+                let feedback = entry
+                    .workflow
+                    .notes
+                    .get(&stage_feedback_key(stage))
+                    .map_or_default(|f| {
+                        format!(
+                            "\n## Owner feedback on the previous {role} notes\nThe owner asked for revisions. Address this feedback in your new notes:\n{}\n",
+                            f.trim()
+                        )
+                    });
+                let mockups = if cfg.approve_pre_impl {
+                    format!(" Save any mockup or diagram images as PNG files in `{DESIGN_IMAGES_DIR}/` (leave them uncommitted): drover attaches them to the owner approval ask.")
+                } else {
+                    String::new()
+                };
+                let prompt = format!(
+                    "Run the {role} stage for {repo_name}#{} ({title}) before implementation, targeting `{}`.\n\nIssue description:\n{body}\n{}{earlier}{feedback}\n{task}\nDo not edit source files, commit, push, or open a PR.{mockups} End with your complete {role} notes as your final message: drover posts them on the issue and hands them to the impl lane.",
+                    entry.issue,
+                    cfg.integration,
+                    ctx.conventions(role, &cwd),
                 );
+                let lane_name = ctx.spawn(entry.issue, role, cwd, prompt, false)?;
+                if !entry.stage.is_in_flight() {
+                    in_flight += 1;
+                }
+                entry.stage = stage.issue_stage();
+                entry.lane = Some(lane_name.clone());
+                entry.waiting = None;
+                entry.title = Some(title);
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    &format!("spawn-{role}"),
+                    actor,
+                    &json!({"lane": lane_name, "branch": branch}),
+                )?;
+                report
+                    .actions
+                    .push(format!("{repo_name}#{}: spawned {role} lane {lane_name}", entry.issue));
+            }
+            FlowAction::SpawnImpl => {
+                let branch = format!("drover/issue-{}", entry.issue);
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let issue_obj = host.get_issue(entry.issue).ok();
+                let title = issue_obj
+                    .as_ref()
+                    .map(|i| i.title.clone())
+                    .or_else(|| entry.title.clone())
+                    .unwrap_or_else(|| format!("Issue #{}", entry.issue));
+                let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
+                let conv_section = format!("{}{}", ctx.conventions("impl", &cwd), stage_notes_section(entry));
                 let pr_howto = if cfg.provider == ProviderKind::Anvil {
-                    format!(
-                        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with:\n`anvil pr create --repo {repo_name} --head {branch} --base {} --title \"{title}\" --body \"Fixes #{}\" --issue {}`\nExit cleanly once the PR is created.",
-                        cfg.integration, entry.issue, entry.issue
-                    )
+                    anvil_pr_howto(cfg, &branch, &title, entry.issue)
                 } else {
                     format!(
                         "When finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
@@ -379,20 +1288,11 @@ pub fn drive_repo_with_context(
                     )
                 };
                 let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}",
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{PR_BODY_HOWTO}",
                     entry.issue, cfg.integration
                 );
-                lanes.spawn_lane(&SpawnSpec {
-                    name: lane_name.clone(),
-                    repo: repo_name.to_string(),
-                    issue: entry.issue,
-                    role: "impl".into(),
-                    cwd,
-                    agent: cfg.agent.clone(),
-                    model: cfg.model.clone(),
-                    prompt,
-                    env: BTreeMap::new(),
-                })?;
+                let lane_name = ctx.spawn(entry.issue, "impl", cwd, prompt, false)?;
+                hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
                 if !entry.stage.is_in_flight() {
                     in_flight += 1;
                 }
@@ -414,41 +1314,42 @@ pub fn drive_repo_with_context(
                     .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
-                let branch = matched_pr
-                    .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let conv_chk = RepoConventions::load(&cwd);
                 let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
                 let Some(base_check_cmd) = resolved_cmd.as_deref() else {
                     // No local check_cmd configured — mark status pass so review can proceed.
-                    let _ = host.post_commit_status(
-                        &head_sha,
-                        "success",
-                        "drover/checks",
-                        "no check_cmd configured",
-                    );
+                    drop(host.post_commit_status(&head_sha, "success", "drover/checks", "no check_cmd configured"));
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
                     entry.updated_at = Store::now_ts();
                     store.queue_upsert(entry)?;
-                    report
-                        .actions
-                        .push(format!("{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)", entry.issue));
+                    report.actions.push(format!(
+                        "{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)",
+                        entry.issue
+                    ));
                     continue;
                 };
+                if heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                    // A check command will build: in a heavy repo it needs a free slot, which it does not keep.
+                    if entry.waiting.as_deref() != Some(HEAVY_WAIT) {
+                        entry.waiting = Some(HEAVY_WAIT.into());
+                        entry.updated_at = Store::now_ts();
+                        store.queue_upsert(entry)?;
+                    }
+                    continue;
+                }
+                let live_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                let mut body_warnings = Vec::new();
+                let body_sync = pr_body::sync(host, &cwd, pr_number, live_body, &mut body_warnings);
+                pr_body::record(store, repo_name, entry.issue, actor, &body_sync, pr_number, &mut report);
+                let pr_body = body_sync.body(live_body);
                 let effective_cmd = if (base_check_cmd.starts_with("./.gatekeeper/run check")
                     || base_check_cmd.starts_with("gatekeeper check"))
                     && !base_check_cmd.contains("--pr-body")
                 {
-                    let body_rel = "target/gatekeeper/pr-body.md";
-                    let body_path = cwd.join(body_rel);
-                    if let Some(parent) = body_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let pr_body = matched_pr.as_ref().map(|p| p.body.as_str()).unwrap_or("");
-                    let _ = std::fs::write(&body_path, pr_body);
+                    let body_rel = body_sync.write_gate_file(&cwd, pr_body, &mut body_warnings);
                     let safe_head = head_sha.replace('\'', "");
                     let safe_base = cfg.integration.replace('\'', "");
                     let base_flag = if base_check_cmd.contains("--base") {
@@ -460,10 +1361,16 @@ pub fn drive_repo_with_context(
                 } else {
                     base_check_cmd.to_string()
                 };
-                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                for warning in body_warnings {
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: PR body: {warning}", entry.issue));
+                }
+                let check_env = cfg.lane_env();
+                let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                 if !ok && cfg.ci_flaky_retries > 0 {
                     for _ in 0..cfg.ci_flaky_retries {
-                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd)?;
+                        let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                         ok = retry_ok;
                         tail = retry_tail;
                         if ok {
@@ -471,11 +1378,35 @@ pub fn drive_repo_with_context(
                         }
                     }
                 }
+                if ok {
+                    // The `ratchet` part: after a green check, on the same head, so a refusal is a red check.
+                    let part = crate::ratchet::check::Pr {
+                        repo: repo_name,
+                        issue: entry.issue,
+                        head_sha: &head_sha,
+                        body: pr_body,
+                    };
+                    let mut lab = worktrees.ratchet_lab(cfg, &cwd);
+                    let outcome = crate::ratchet::check::run(store, &part, lab.as_deref_mut(), actor)?;
+                    if outcome.ran {
+                        ok = outcome.ok();
+                        // Green rows are already `ratchet-row` events: only a red part goes into the tail.
+                        if !ok {
+                            tail = format!("{tail}\n{}", outcome.report());
+                        }
+                    }
+                }
+                let tail = cfg.scrub(&tail);
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
-                let _ = host.post_commit_status(&head_sha, state, "drover/checks", desc);
+                drop(host.post_commit_status(&head_sha, state, "drover/checks", desc));
                 if !ok {
                     record_failed_head(entry, &head_sha);
+                    record_findings(
+                        entry,
+                        Some(&head_sha),
+                        &format!("Check command `{effective_cmd}` failed:\n```\n{}\n```", tail.trim()),
+                    );
                 }
                 entry.stage = IssueStage::Checking;
                 entry.head_sha = Some(head_sha.clone());
@@ -495,44 +1426,29 @@ pub fn drive_repo_with_context(
                     if ok { "passed" } else { "failed" }
                 ));
             }
+            FlowAction::Update { pr_number, head_sha } => {
+                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                run_update(
+                    &ctx,
+                    store,
+                    worktrees,
+                    actor,
+                    entry,
+                    &branch,
+                    (pr_number, head_sha),
+                    &mut report,
+                )?;
+            }
             FlowAction::SpawnReview { pr_number, head_sha } => {
-                let branch = matched_pr
-                    .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
-                let lane_name = default_lane_name(repo_name, entry.issue, "review");
-                let diff = host.pr_diff(pr_number).unwrap_or_default();
-                let diff_excerpt: String = diff.chars().take(12_000).collect();
-                let extra_verify = if cfg.roles.iter().any(|r| r == "verify") {
-                    "\n## Verification role\nAlso verify acceptance criteria, runtime behaviour, and regression tests before issuing a verdict.\n"
-                } else {
-                    ""
-                };
-                let conv_section = format!(
-                    "{}{}{}{}",
-                    RepoConventions::load(&cwd).prompt_section(),
-                    host_tools_prompt_section(host_tools, repo_name, "rev", &cfg.host_tools_skip, &cwd),
-                    policy_prompt_section(policy_file),
-                    extra_verify,
-                );
                 let prompt = format!(
-                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\n{conv_section}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{diff_excerpt}\n```",
-                    entry.issue
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    entry.issue,
+                    ctx.conventions("rev", &cwd),
+                    diff_excerpt(host, pr_number),
                 );
-                let agent = cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone());
-                let model = cfg.review_model.clone().or_else(|| cfg.model.clone());
-                lanes.spawn_lane(&SpawnSpec {
-                    name: lane_name.clone(),
-                    repo: repo_name.to_string(),
-                    issue: entry.issue,
-                    role: "review".into(),
-                    cwd,
-                    agent,
-                    model,
-                    prompt,
-                    env: BTreeMap::new(),
-                })?;
+                let lane_name = ctx.spawn(entry.issue, "review", cwd, prompt, true)?;
                 entry.stage = IssueStage::Review;
                 entry.head_sha = Some(head_sha.clone());
                 entry.lane = Some(lane_name.clone());
@@ -551,44 +1467,59 @@ pub fn drive_repo_with_context(
                     entry.issue
                 ));
             }
+            FlowAction::SpawnVerify { pr_number, head_sha } => {
+                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let body = host.get_issue(entry.issue).map_or_default(|i| i.body);
+                let prompt = format!(
+                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n\nIssue description:\n{body}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    entry.issue,
+                    ctx.conventions("verify", &cwd),
+                    diff_excerpt(host, pr_number),
+                );
+                let lane_name = ctx.spawn(entry.issue, "verify", cwd, prompt, true)?;
+                entry.stage = IssueStage::Verify;
+                entry.workflow.verify = None;
+                entry.lane = Some(lane_name.clone());
+                entry.waiting = None;
+                entry.updated_at = Store::now_ts();
+                store.queue_upsert(entry)?;
+                store.append_event(
+                    repo_name,
+                    Some(entry.issue),
+                    "spawn-verify",
+                    actor,
+                    &json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
+                )?;
+                report.actions.push(format!(
+                    "{repo_name}#{}: spawned verify lane {lane_name} for PR #{pr_number}",
+                    entry.issue
+                ));
+            }
             FlowAction::SpawnFix {
                 pr_number,
                 head_sha,
                 next_round,
                 reason,
             } => {
-                let branch = matched_pr
-                    .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
-                let lane_name = default_lane_name(repo_name, entry.issue, "fix");
-                let conv_section = format!(
-                    "{}{}{}",
-                    RepoConventions::load(&cwd).prompt_section(),
-                    host_tools_prompt_section(host_tools, repo_name, "fix", &cfg.host_tools_skip, &cwd),
-                    policy_prompt_section(policy_file),
-                );
+                let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{conv_section}\nFix the issue, run tests, and push to `{branch}`.",
-                    entry.issue
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.\n{PR_BODY_HOWTO}",
+                    entry.issue,
+                    owner_notes_section(entry),
+                    ctx.conventions("fix", &cwd),
                 );
-                lanes.spawn_lane(&SpawnSpec {
-                    name: lane_name.clone(),
-                    repo: repo_name.to_string(),
-                    issue: entry.issue,
-                    role: "fix".into(),
-                    cwd,
-                    agent: cfg.agent.clone(),
-                    model: cfg.model.clone(),
-                    prompt,
-                    env: BTreeMap::new(),
-                })?;
+                let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
+                hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
                 record_failed_head(entry, &head_sha);
                 entry.stage = IssueStage::Fix;
                 entry.round = next_round;
                 entry.head_sha = Some(head_sha);
                 entry.last_verdict = None;
+                entry.workflow.verify = None;
+                entry.workflow.update_conflict = None;
                 entry.lane = Some(lane_name.clone());
                 entry.waiting = Some(reason.clone());
                 entry.updated_at = Store::now_ts();
@@ -606,12 +1537,74 @@ pub fn drive_repo_with_context(
                 ));
             }
             FlowAction::Merge { pr_number, grant } => {
+                if let Some(hold) = store.land_hold_for(repo_name)? {
+                    // `drover land pause`: the PR is ready, only the merge waits. The grant is re-earned at the
+                    // then-current head once landing resumes.
+                    let reason = land_hold_wait_reason(&hold);
+                    if entry.waiting.as_deref() != Some(reason.as_str()) {
+                        entry.waiting = Some(reason);
+                        entry.updated_at = Store::now_ts();
+                        store.queue_upsert(entry)?;
+                    }
+                    continue;
+                }
                 let sha_str = grant.head().to_string();
-                host.merge_pr(pr_number, &grant)?;
-                let _ = host.comment_issue(
+                if let Err(err) = host.merge_pr(pr_number, &grant) {
+                    // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
+                    // logs nothing until the issue moves on.
+                    let already_waiting = entry.waiting.as_deref() == Some(HEAVY_WAIT);
+                    let msg = format!("{err:#}");
+                    if !already_waiting {
+                        store.append_event(
+                            repo_name,
+                            Some(entry.issue),
+                            "merge-failed",
+                            actor,
+                            &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
+                        )?;
+                    }
+                    if heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                        // The merge is retried next tick; the rebase lane waits for a slot like any fix lane.
+                        if !already_waiting {
+                            entry.waiting = Some(HEAVY_WAIT.into());
+                            entry.updated_at = Store::now_ts();
+                            store.queue_upsert(entry)?;
+                            report.actions.push(format!(
+                                "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits for a heavy build slot",
+                                entry.issue
+                            ));
+                        }
+                        continue;
+                    }
+                    let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                    let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                    let prompt = format!(
+                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\nPush the resolved branch to `{branch}`.",
+                        entry.issue,
+                        cfg.integration,
+                        ctx.conventions("fix", &cwd),
+                    );
+                    let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
+                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                    entry.stage = IssueStage::Fix;
+                    entry.round += 1;
+                    entry.lane = Some(lane_name.clone());
+                    entry.waiting = Some("merge conflict — rebasing".into());
+                    entry.last_verdict = None;
+                    entry.updated_at = Store::now_ts();
+                    store.queue_upsert(entry)?;
+                    report.actions.push(format!(
+                        "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
+                        entry.issue
+                    ));
+                    continue;
+                }
+                drop(host.comment_issue(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
-                );
+                ));
+                // Best-effort: hosts merging into a non-default branch do not auto-close `Fixes #N`.
+                close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -628,8 +1621,12 @@ pub fn drive_repo_with_context(
                     if let Ok(ah) = AnvilHost::from_config(cfg) {
                         for m in &cfg.mirror {
                             if m.branch == cfg.integration || m.branch == "*" {
-                                let target_branch = if m.branch == "*" { cfg.integration.as_str() } else { m.branch.as_str() };
-                                let _ = ah.trigger_mirror(&m.remote_url, target_branch, m.leak_check);
+                                let target_branch = if m.branch == "*" {
+                                    cfg.integration.as_str()
+                                } else {
+                                    m.branch.as_str()
+                                };
+                                drop(ah.trigger_mirror(&m.remote_url, target_branch, m.leak_check));
                             }
                         }
                     }
@@ -638,24 +1635,59 @@ pub fn drive_repo_with_context(
                     "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
                     entry.issue, cfg.integration
                 ));
-            }
-            FlowAction::EscalateAsk { question, options } => {
-                let ask = store.create_ask(
+                let merged_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                match crate::ratchet::store::on_merge(
+                    store,
                     repo_name,
-                    Some(entry.issue),
-                    "escalate",
-                    &question,
-                    &options,
+                    entry.issue,
+                    pr_number,
+                    &sha_str,
+                    merged_body,
                     actor,
+                ) {
+                    Ok(moved) if !moved.is_empty() => report.actions.push(format!(
+                        "{repo_name}#{}: ratchet moved {}",
+                        entry.issue,
+                        moved.join(", ")
+                    )),
+                    Ok(_) => {}
+                    Err(e) => report
+                        .actions
+                        .push(format!("{repo_name}#{}: ratchet not recorded: {e:#}", entry.issue)),
+                }
+                close_rethink_children(
+                    repo_name,
+                    store,
+                    host,
+                    entry,
+                    pr_number,
+                    actor,
+                    &mut report,
+                    &mut touched,
                 )?;
+            }
+            FlowAction::SpawnSpike => {
+                let was_in_flight = entry.stage.is_in_flight();
+                spike_ctx.spawn(entry, &mut report)?;
+                if !was_in_flight && entry.stage.is_in_flight() {
+                    in_flight += 1;
+                }
+            }
+            FlowAction::FinishSpike => {
+                spike_ctx.finish(entry, None, "the spike lane disappeared", &mut report)?;
+            }
+            FlowAction::PromoteSpike => spike_ctx.promote(entry, &mut report)?,
+            FlowAction::DropSpike => spike_ctx.drop_spike(entry, &mut report)?,
+            FlowAction::EscalateAsk { question, options } => {
+                let ask =
+                    store.open_or_reuse_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
                 entry.stage = IssueStage::WaitingAsk;
                 entry.waiting = Some(format!("ask {}", ask.id));
                 entry.updated_at = Store::now_ts();
                 store.queue_upsert(entry)?;
-                report.actions.push(format!(
-                    "{repo_name}#{}: escalated ask {}",
-                    entry.issue, ask.id
-                ));
+                report
+                    .actions
+                    .push(format!("{repo_name}#{}: escalated ask {}", entry.issue, ask.id));
             }
         }
     }
@@ -663,3 +1695,8 @@ pub fn drive_repo_with_context(
     report.in_flight = in_flight;
     Ok(report)
 }
+
+mod pr_body;
+pub(crate) use pr_body::LANE_BODY as LANE_PR_BODY;
+#[cfg(test)]
+mod tests;

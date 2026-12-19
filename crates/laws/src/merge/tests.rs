@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "unit tests unwrap known-valid SHA literals")]
 extern crate std;
 
 use super::{grant, is_main, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
@@ -60,7 +60,16 @@ fn revert(ours: bool, fast_green: bool) -> Result<MayMerge, Refused> {
 fn a_sha_parses_from_40_hex_in_either_case_and_prints_lower() {
     let s: Sha = "ABCDEF0123456789abcdef0123456789ABCDEF01".parse().unwrap();
     assert_eq!(s.to_string(), "abcdef0123456789abcdef0123456789abcdef01");
-    for bad in ["", "abc1234", "r3v", "g000000000000000000000000000000000000000"] {
+    let short = "0".repeat(39);
+    let long = "0".repeat(41);
+    for bad in [
+        "",
+        "abc1234",
+        "r3v",
+        "g000000000000000000000000000000000000000",
+        &short,
+        &long,
+    ] {
         assert_eq!(bad.parse::<Sha>(), Err(()), "{bad}");
     }
 }

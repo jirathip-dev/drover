@@ -9,10 +9,13 @@ pub struct RepoConventions {
     pub docs: Option<String>,
     pub arch: Option<String>,
     pub verify: Option<String>,
+    /// `.drover/lessons/*.md`, by file stem.
+    pub lessons: Vec<(String, String)>,
     pub has_gatekeeper: bool,
 }
 
 impl RepoConventions {
+    #[must_use]
     pub fn load(worktree: &Path) -> Self {
         let read_opt = |rel: &str| -> Option<String> {
             let p = worktree.join(rel);
@@ -23,15 +26,22 @@ impl RepoConventions {
             docs: read_opt(".drover/docs.md"),
             arch: read_opt(".drover/arch.toml"),
             verify: read_opt(".drover/verify.md"),
+            lessons: crate::lessons::load(worktree),
             has_gatekeeper: worktree.join(".gatekeeper/config.toml").exists(),
         }
     }
 
+    #[must_use]
     pub fn prompt_section(&self) -> String {
         let mut out = String::new();
         if let Some(rules) = &self.rules {
             out.push_str("\n## Repo `.drover/rules.md`\n");
             out.push_str(rules.trim());
+            out.push('\n');
+        }
+        for (name, text) in &self.lessons {
+            out.push_str(&format!("\n## Repo lesson `.drover/lessons/{name}.md`\n"));
+            out.push_str(text.trim());
             out.push('\n');
         }
         if let Some(arch) = &self.arch {
@@ -48,6 +58,7 @@ impl RepoConventions {
     }
 
     /// Resolve the check command for a worktree: explicit config wins, otherwise `./.gatekeeper/run check` or `gatekeeper check`.
+    #[must_use]
     pub fn resolve_check_cmd(&self, configured: Option<&str>, worktree: &Path) -> Option<String> {
         if let Some(c) = configured.filter(|s| !s.trim().is_empty()) {
             return Some(c.to_string());
@@ -82,14 +93,11 @@ fn worktree_matches_detect(worktree: &Path, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return true;
     }
-    let entries: Vec<String> = std::fs::read_dir(worktree)
-        .ok()
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let entries: Vec<String> = std::fs::read_dir(worktree).ok().map_or_default(|rd| {
+        rd.filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    });
     for pat in patterns {
         if let Some(suffix) = pat.strip_prefix('*') {
             if entries.iter().any(|name| name.ends_with(suffix)) {
@@ -103,6 +111,7 @@ fn worktree_matches_detect(worktree: &Path, patterns: &[String]) -> bool {
 }
 
 /// Build the `## Available host tools` prompt section for a repo + role + worktree.
+#[must_use]
 pub fn host_tools_prompt_section(
     tools: &[HostToolConfig],
     repo_name: &str,
@@ -138,6 +147,7 @@ pub fn host_tools_prompt_section(
 }
 
 /// Load optional fleet policy markdown (`policy_file` or `~/.config/drover/policy.md`).
+#[must_use]
 pub fn policy_prompt_section(policy_file: Option<&Path>) -> String {
     let path = match policy_file {
         Some(p) => expand_tilde(p),

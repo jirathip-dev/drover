@@ -1,0 +1,130 @@
+# Commands
+
+Every `drover` subcommand. Two global flags go before or after any of them:
+
+- `--config <path>`: the config file (default `~/.config/drover/drover.toml`).
+- `--json`: machine-readable output instead of text.
+
+`drover --version` names the build's commit. `drover help <command>` prints each command's full options.
+
+## Setup
+
+| Command | What it does |
+|---|---|
+| `drover init` | Writes a default config file if there is none |
+| `drover attach <name> --provider anvil\|github\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
+| `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
+
+`attach` also takes `--api-url`, `--web-url`, `--clone-url`, `--token-file`, `--integration` (default `staging`),
+`--check-cmd`, `--max-in-flight` (default 4), `--paused`, `--heavy`, `--agent` (default `claude`) and `--model`.
+Every other per-repo setting lives in the config file ([configuration](configuration.md)).
+
+```sh
+drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 \
+  --integration staging --check-cmd "./.gatekeeper/run check"
+```
+
+## The queue and the work
+
+| Command | What it does |
+|---|---|
+| `drover status` | Fleet status: in-flight counts, effective caps, live lanes, open asks and recent events |
+| `drover queue ls [--repo r] [--all]` | Queued and in-flight issues; `--all` adds merged and failed ones |
+| `drover queue add <repo> <issue>` | Queues an issue; refuses a PR number or an issue the host doesn't have |
+| `drover queue rm <repo> <issue>` | Takes an issue off the queue |
+| `drover queue reorder <repo> <issue>...` | Sets the repo's queue order, first issue first |
+| `drover queue blockers <repo> <issue> <blocker>...` | Sets the issues that must merge before this one starts |
+| `drover issues ls <repo> [--all]` | Issues on the repo's host; open ones unless `--all` |
+| `drover issues new <repo> --title t [--body b] [--label l]... [--enqueue]` | Files an issue on the host, and queues it with `--enqueue` |
+| `drover prs ls <repo> [--all]` | Pull requests on the host |
+| `drover prs diff <repo> <number>` | A pull request's unified diff |
+| `drover prs edit <repo> <number> [--title t] [--body b \| --body-file f]` | Replaces a pull request's body and/or title on the host. Before a check run, drive also pushes a lane-written body itself: a non-empty `pr-body.md` the lane writes in its worktree's `.drover/` directory, or a `target/gatekeeper/pr-body.md` with a `## For humans` part that differs from the live body. Each file is tried once: that `pr-body.md` file is removed once pushed, refused or found equal to the live body (a refused body is kept in `target/gatekeeper/pr-body.failed.md`), and drive's own copy in the gate file never counts, so a leftover file can't overwrite a later edit |
+| `drover lanes ls [--repo r]` | Live shed agent lanes |
+| `drover lanes tail <name> [--lines n]` | The last lines (default 120) of a lane's output |
+| `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
+| `drover drive [--repo r]` | Runs one drive tick now: spawn lanes, sync checks, harvest reviews, merge verified PRs |
+| `drover waiting [--repo r]` | Why each queued or in-flight issue waits, who it waits on, and the command that moves it ([operations](operations.md#drover-waiting---repo-r)) |
+| `drover amend <repo> <issue> "<line>" [--replace]` | An owner note on a queued or in-flight issue: its body, every later prompt, and its live lane ([operations](operations.md#drover-amend-repo-issue-line---replace)) |
+
+## Owner asks
+
+| Command | What it does |
+|---|---|
+| `drover asks ls [--repo r] [--all]` | Open asks; `--all` adds answered ones |
+| `drover asks new <repo> --question q [--issue n] [--kind k] [--option o]...` | Opens an ask on an issue, or repo-wide without `--issue`; `--kind` defaults to `owner` |
+| `drover asks answer <id> <choice>` | Answers an ask with one of its options or your own text |
+
+## Landing and hygiene
+
+| Command | What it does |
+|---|---|
+| `drover land pause [repo] [--reason r]` | Holds PR merges in a repo, or fleet-wide without one; lanes keep working |
+| `drover land resume [repo]` | Releases the hold |
+| `drover land status` | Lists the holds in place |
+| `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
+| `drover housekeep` | Prunes finished or idle issue worktrees and keeps them under `worktree_budget_gb` |
+| `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |
+| `drover triage fold <repo> <issue> --spec <file>` | Folds the issue's `## Amendments` into a new current spec |
+| `drover triage label <repo> <issue> <label>...` | Adds labels |
+| `drover triage dedupe <repo> --line keep --dup drop` | Drops a duplicate follow-up digest line |
+| `drover triage age <repo> [--days n]` | Drops follow-up digest lines older than `n` days |
+| `drover triage promote <repo> --line l` | Files a bug-tagged digest line as its own issue and queues it |
+| `drover triage gather <repo>` | Gathers stray `follow-up …` issues into the follow-ups digest |
+| `drover lessons check [--root dir] [--run]` | Lints `.drover/rules.md` and `.drover/lessons/*.md`; `--run` also runs their check commands (trusted repos only) |
+
+No `triage` verb touches an issue with a live lane, an open PR, an open ask or the `keep` label. Details:
+[operations](operations.md).
+
+## Jobs, mirrors and backup
+
+| Command | What it does |
+|---|---|
+| `drover jobs ls [--repo r]` | Every job of one or all repos: the built-ins, then configured jobs ([jobs](jobs.md)) |
+| `drover jobs run [--repo r] [--force]` | Runs the due jobs now; `--force` runs them all, even in paused repos |
+| `drover ratchet ls <repo>` | Each ratchet job of a repo: its skip line, or each metric's held value ([ratchet](ratchet.md)) |
+| `drover ratchet measure <repo> --job j [--metric m] [--dir d]` | Measures a job's metrics in a checkout (default: this directory); records nothing |
+| `drover ratchet file <repo> <from> --kind idea --share s --title t --body-file f` | Files an idea from a ratchet job's issue, queued by its share of the goal (`40x`, `50%` or `all`) |
+| `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
+| `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
+| `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |
+| `drover backup stream` | Streams `drover.db` (and `extra_dbs`) to object storage with Litestream |
+
+## Serving
+
+| Command | What it does |
+|---|---|
+| `drover serve [--bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI |
+| `drover mcp` | Runs the MCP server over stdio ([MCP](mcp.md)) |
+| `drover key create <name>` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored |
+| `drover key ls` | Lists keys |
+| `drover key revoke <name>` | Revokes a key at once |
+
+`serve` binds `127.0.0.1:7780` unless `--bind` or `bind` in the config says otherwise. It ticks the drive every
+`--drive-secs` (default 30, `0` turns the timer off) and also as soon as something happens
+([configuration](configuration.md#event-driven-drive)). `--ui-dir` (or `ui_dir` in the config) serves a
+[drover-ui](https://github.com/jirathip-dev/drover-ui) build; without one, a small embedded page is served.
+
+## Services and self-update
+
+| Command | What it does |
+|---|---|
+| `drover timer install [--force]` | Writes and loads drover's per-user jobs; idempotent |
+| `drover timer status` | Each job's files (`same`, `differs`, `missing`) and whether it is loaded; exits 1 when one is not current |
+| `drover self-update [--dry-run] [--channel main\|staging] [--exe path] [--no-restart]` | Installs the release build of the channel's head and restarts the service |
+
+On macOS the jobs are LaunchAgent plists, on Linux `systemctl --user` units. `dev.drover.serve` runs
+`drover serve`, kept alive and logging to `serve.log` beside the state DB. `dev.drover.backup` runs
+`drover backup stream` when `[backup]` is set. A job file with other contents is kept unless you pass `--force`.
+
+After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`,
+`drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`; a push to
+`staging` publishes the prerelease `build-staging-<sha7>`. `self-update`:
+
+1. downloads the build to `drover.new`;
+2. checks the file against `SHA256SUMS`, and that its `--version` names the expected commit;
+3. keeps the old binary as `drover.old` and swaps the new one in with one rename;
+4. restarts `dev.drover.serve`. If the service does not answer `/api/v1/health` with the new commit in time, the
+   old binary is put back.
+
+A build that is not published yet is reported as waiting, not as an error. The config for it is under
+[`[self_update]`](configuration.md#self-update-and-the-ui).

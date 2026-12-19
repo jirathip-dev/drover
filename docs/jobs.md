@@ -1,0 +1,158 @@
+# Jobs
+
+Jobs run on a timer per repo (`interval_secs`, 86400 by default). A job is due once that long has passed since
+its last completed run (its last `job-<name>` event that is not an error). A run that errored is retried on the
+next tick. `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
+`drover serve` does so on its own. Paused repos skip jobs unless `--force` is given.
+
+## Where jobs run
+
+Each job runs in its own worktree, `<work_dir>/<repo>/job-<name>`, detached at `origin/<integration>`. A clean
+job worktree moves to the latest integration head on each run, and jobs never share a checkout. `drover
+housekeep` keeps job worktrees between runs and removes them only to stay under `worktree_budget_gb`. It never
+removes a worktree that a live lane is using.
+
+## Agent job lanes
+
+A job with a `prompt` and no `cmd` spawns an agent lane (`drv-<repo>-job-<name>`). At most `max_job_lanes` of them
+run at once per repo (default 1). A due job past the cap reports `deferred` and stays due, so a later tick starts
+it once a lane ends. A job whose previous lane is still running is never spawned again over it. If shed can't
+list lanes, no job lane spawns that tick.
+
+```toml
+[repo.drover]
+max_job_lanes = 2
+```
+
+Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes. Each closed lane logs a
+`lane-ended` event with its `job` name and the end of its output (`tail`).
+
+## Ratchet jobs
+
+A configured job with `ratchet = true` is a ratchet job: a weekly goal with a number drover measures and that may
+only improve. It files one issue a run instead of spawning a job lane, and skips quietly without a recipe. See
+[ratchet.md](ratchet.md).
+
+## Built-in jobs
+
+| Job | Default | What it does |
+|---|---|---|
+| `nightly` | off (`local_nightly = true` turns it on) | Runs the full check on the integration branch; files a `bug` issue when it fails. |
+| `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
+| `hotspots` | on, weekly | Files an architect issue to split each file that many recent merges touched (below). |
+
+A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
+`enabled = false` switches the job off:
+
+```toml
+[repo.drover.job.rethink]
+enabled = false
+```
+
+## `rethink`
+
+Small bugs in one area tend to land as one patch each, while the real problem is one broken invariant under all
+of them. `rethink` notices the run and asks an architect for that invariant instead of the next patch.
+
+### What counts
+
+Over the last 14 days of the repo, each of these is one item:
+
+- a **bug issue**: an issue labelled `bug` or `repro`, opened in the window (open or closed);
+- a **follow-up line**: an unticked list line (`- [ ] …` or `- …`) on the repo's open `follow-ups: <repo>`
+  digest issue, first seen by drover in the window. Drover records when it first sees each line, so on the first
+  run every existing line counts as new.
+
+An item already listed in a `rethink:` issue, open or closed, never counts again, so a merged rethink is not refiled
+from its own closed children.
+
+### Subsystems
+
+An item's subsystems come from the repo paths it names: file paths with a directory and an extension, in the
+issue title and body or the digest line, with any `:line`, `:line:col` or `#L12` dropped. URLs and absolute
+paths are not repo paths.
+
+| Path | Subsystem |
+|---|---|
+| `crates/core/src/drive.rs` | `core::drive` |
+| `crates/core/src/host/github.rs` | `core::host` |
+| `crates/laws/src/merge/tests.rs` (or any file under a crate's `tests/`) | `laws::tests` |
+| `roles/ratchet.md` | `roles/ratchet.md` |
+
+So a file under a crate's `src/` maps to `<crate>::<module>`, its first path part under `src/` without the
+extension. Test files (under `tests/`, or named `tests.rs` or `*_test(s).rs`) are their crate's own `tests`
+subsystem, never the module they test. Any other path maps to its first two path parts. An item that names
+several subsystems counts once in each.
+
+### Threshold and the issue
+
+The job needs the `architect` role in the repo's `roles` (the default is `["impl", "rev"]`). Without it a run
+files nothing and reports `skipped`: the rethink issue would go straight to impl, and its merge would close the
+children on a design that never ran. GitHub labels the issue with `gh issue create --label`; drover creates the
+label first if the repo lacks it.
+
+A subsystem with 3 or more items is due. For each due subsystem (most items first), the job files
+`rethink: <repo> <subsystem>` with the repo's architect label (the first `role_labels.architect` entry, else
+`architect`) and queues it. Its body lists every item (`#N title`, or the digest line with a link to the
+digest). It asks for the one invariant they all break, the design that makes the class impossible, and which
+items it fixes. Issues the design does not fix go under a `Not fixed` heading as `#N`: any heading level or a
+bold line (`## Not fixed`, `### Not fixed:`, `**Not fixed**`), in any case.
+
+No issue is filed while one with the same title is open. An item claimed by one due subsystem in a run is not
+counted toward another in the same run.
+
+### Children
+
+Each listed issue that is open and has no live lane and no open PR is blocked on the rethink issue. It is queued
+first if it is not in the queue, and a `rethink-blocked` event is logged. An open issue with a live lane or an
+open PR is listed but left alone. Closed issues and digest lines are only listed.
+
+Creating the issue logs a `rethink-created` event, and filing ends with a `rethink-filed` event. If a run fails
+between the two (say, while blocking a child), the next run finds the open issue with the first event but not the
+second, and finishes the job: it queues the issue and blocks the idle open issues its body lists. It never files a
+second issue for the same items. An open `rethink:` issue without `rethink-created` (written by a person, or filed
+before the state database was reset) is never queued or used to block anything.
+
+If one subsystem's filing fails, the run still files the others, then reports the failure and is marked an error,
+so the next tick retries it.
+
+The job reads the repo's whole issue history (every page). Other listings (the drive loop, `drover issues ls`) read
+one page.
+
+### Closing
+
+When the rethink issue's PR merges (drover's merge, or a merge drover notices), drover:
+
+- closes each still-open issue blocked on it, with one comment linking the PR
+  (`Closed as superseded by rethink #R: fixed by PR #P (<url>).`);
+- unblocks, instead of closing, the children named under `Not fixed` in the architect stage notes or the PR
+  body. The architect notes are read in full for this, before they are cut to the last 12,000 characters
+  kept for the issue comment and impl prompt;
+- ticks each listed digest line fixed on every open `follow-ups: <repo>` issue: `- [x] <line> (fixed in #P)`.
+  A listed line that no open digest still has is reported in the drive output.
+
+Issues with a live lane or an open PR were never blocked, so they are never closed by this.
+
+If a step fails (the PR can't be fetched, or a child can't be looked up or closed), the children it didn't finish
+stay blocked and drover retries them on the next tick. A child's comment is posted only once across retries. A
+digest line that is ticked or removed and later comes back counts as new.
+
+## `hotspots`
+
+When parallel lanes keep editing the same big file, their PRs conflict and land one at a time. `hotspots` finds
+those files and asks for each one to be split, so that unrelated changes land in different files.
+
+Each run reads the first-parent log of `origin/<integration>` for the last 14 days, in the job's worktree. Each
+merge (or direct commit) on the branch is one touch for every file it changed. Merges that change more than 40
+files are sweeps (formatting passes, renames) and are not counted. Files that no longer exist at the tip are left
+out.
+
+A file is hot when at least 5 counted merges touched it. On a busy repo the bar rises to one in 20 counted
+merges. For each hot file (most-touched first), the job files `hotspot: <repo> <file>` with the repo's architect
+label (as `rethink` picks it). The body lists the merges and asks for a split along clean responsibility
+boundaries, or for the issue to be closed when the churn has one shared cause that splitting would not fix. The
+issue is filed but not queued.
+
+No issue is filed while one with the same title is open. After one is closed, only merges newer than that issue
+count, so a split that just landed is not refiled on the churn that led to it. If one file's filing fails, the
+run still files the others and is marked an error, so the next tick retries it.

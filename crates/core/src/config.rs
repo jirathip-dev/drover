@@ -12,6 +12,7 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anvil => "anvil",
@@ -28,6 +29,74 @@ pub struct MirrorConfig {
     pub branch: String,
     #[serde(default = "default_true")]
     pub leak_check: bool,
+    /// GitHub Actions runs to watch on this mirror: `"push"`, `"nightly"`, or `[]` to watch nothing.
+    /// Unset watches `push`, plus `nightly` unless the repo runs `local_nightly`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Vec<String>>,
+    /// Workflow file the `nightly` watch reads on this mirror (default `nightly.yml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nightly_workflow: Option<String>,
+    /// Publish GitHub Releases on this mirror for local tags whose commit is on a mirrored branch.
+    #[serde(default)]
+    pub publish_releases: bool,
+    /// Optional directory holding release assets as `<releases_dir>/<tag>/*`, uploaded with each new release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_dir: Option<PathBuf>,
+    /// Tag prefixes whose releases are marked as prereleases (e.g. `["build-staging-"]`); none by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerelease_prefixes: Vec<String>,
+}
+
+/// The CI watch kinds a mirror can name in `watch`.
+const MIRROR_WATCHES: [&str; 2] = ["push", "nightly"];
+
+impl MirrorConfig {
+    /// The watch kinds active on this mirror, given the owning repo's `local_nightly` setting.
+    #[must_use]
+    pub(crate) fn active_watches(&self, local_nightly: bool) -> Vec<&'static str> {
+        MIRROR_WATCHES
+            .into_iter()
+            .filter(|w| match &self.watch {
+                Some(list) => list.iter().any(|x| x == w),
+                None => *w == "push" || !local_nightly,
+            })
+            .collect()
+    }
+
+    /// `nightly` is watched only by default (neither `watch` nor `nightly_workflow` set), so a mirror without
+    /// the default workflow file is skipped rather than reported as an error every pass.
+    #[must_use]
+    pub(crate) fn nightly_is_implicit(&self) -> bool {
+        self.watch.is_none() && self.nightly_workflow.is_none()
+    }
+
+    /// Whether a release for `tag` is marked as a prerelease.
+    #[must_use]
+    pub(crate) fn is_prerelease(&self, tag: &str) -> bool {
+        self.prerelease_prefixes.iter().any(|p| tag.starts_with(p.as_str()))
+    }
+
+    /// The workflow file the `nightly` watch reads.
+    #[must_use]
+    pub(crate) fn nightly_workflow(&self) -> &str {
+        self.nightly_workflow.as_deref().unwrap_or("nightly.yml")
+    }
+
+    pub(crate) fn validate(&self, repo: &str) -> Result<()> {
+        let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
+        for w in self.watch.iter().flatten() {
+            if !MIRROR_WATCHES.contains(&w.as_str()) {
+                return Err(anyhow!("{at}: unknown watch `{w}` (expected `push` or `nightly`)"));
+            }
+        }
+        if self.nightly_workflow.as_deref().is_some_and(|w| w.trim().is_empty()) {
+            return Err(anyhow!("{at}: nightly_workflow is empty"));
+        }
+        if self.prerelease_prefixes.iter().any(String::is_empty) {
+            return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,9 +140,10 @@ pub struct ScheduledJobConfig {
     /// `nightly`, `triage`, `deps`, `advisory`, `prune`, `security`, `integration`, or `command`.
     #[serde(default = "default_job_kind")]
     pub kind: String,
-    /// Interval between runs in seconds (default: 86400 = daily).
-    #[serde(default = "default_job_interval")]
-    pub interval_secs: u64,
+    /// Interval between runs in seconds. Unset: the built-in job's own default, else 86400 (daily); see
+    /// [`ScheduledJobConfig::interval`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
     /// Optional shell command to run (for `command` or custom `nightly` jobs).
     #[serde(default)]
     pub cmd: Option<String>,
@@ -82,6 +152,31 @@ pub struct ScheduledJobConfig {
     pub prompt: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// A ratchet job (`docs/ratchet.md`): its recipe resolves first and no recipe is a quiet skip; a recipe files
+    /// one issue a run with the held values and the shared ratchet prompt.
+    #[serde(default)]
+    pub ratchet: bool,
+    /// The playbook mark on the issue a ratchet job files: `perf` or `refactor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<Playbook>,
+}
+
+/// A ratchet job issue's playbook. `perf`: its PR's baseline is the `ratchet` check part's row (`NO_BASELINE`
+/// without one). `refactor`: behaviour kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Playbook {
+    Perf,
+    Refactor,
+}
+
+impl Playbook {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Perf => "perf",
+            Self::Refactor => "refactor",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,22 +189,174 @@ pub struct Config {
     pub shed_socket: PathBuf,
     #[serde(default = "default_bind")]
     pub bind: String,
-    #[serde(default = "default_max_heavy")]
-    pub max_heavy: usize,
+    /// Heavy build slots shared by every `heavy = true` repo: building impl/fix lanes and check runs of heavy repos
+    /// past this many wait with `heavy build slot busy` (default: 2; `0` pauses heavy builds, as `max_heavy = 0`
+    /// always did). Read through [`Config::heavy_cap`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heavy_in_flight: Option<usize>,
+    /// Old name of `max_heavy_in_flight`, used only when that is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heavy: Option<usize>,
     #[serde(default = "default_mirror_push_secs")]
     pub mirror_push_secs: u64,
+    /// Seconds between GitHub mirror watch passes (Actions runs + release publishing); `0` disables.
+    #[serde(default = "default_mirror_watch_secs")]
+    pub mirror_watch_secs: u64,
+    /// Seconds each `gh` or `git` call of a mirror watch pass may run before it is killed.
+    #[serde(default = "default_mirror_watch_timeout_secs")]
+    pub mirror_watch_timeout_secs: u64,
+    /// Seconds a `gh release upload` (which sends release assets) may run before it is killed.
+    #[serde(default = "default_mirror_upload_timeout_secs")]
+    pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
+    /// Milliseconds the daemon gathers event kicks (Shed lane events, Anvil webhooks, answered asks) before it
+    /// runs the drive tick they ask for, so a burst runs one tick.
+    #[serde(default = "default_kick_debounce_ms")]
+    pub kick_debounce_ms: u64,
+    /// Milliseconds a drive tick waits for another drive (a CLI `drover drive` or the daemon) to release
+    /// `drive.lock` before it gives up with an error; `0` tries once. A slow drive never stalls the daemon.
+    #[serde(default = "default_drive_lock_wait_ms")]
+    pub drive_lock_wait_ms: u64,
     #[serde(default)]
     pub backup: Option<BackupConfig>,
+    #[serde(default)]
+    pub default_account: Option<String>,
+    /// Shed accounts to rotate through, in order, when a lane is rate-limited or out of quota (#23). Empty uses the
+    /// signed-in accounts `shed account ls` lists for the lane's provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<String>,
     #[serde(default)]
     pub policy_file: Option<PathBuf>,
     #[serde(default)]
     pub host_tools: Vec<HostToolConfig>,
     #[serde(default)]
     pub webhook: Vec<WebhookConfig>,
+    /// Web Push (VAPID) alerts to subscribed browsers/PWAs.
+    #[serde(default, skip_serializing_if = "PushConfig::is_unset")]
+    pub push: PushConfig,
+    /// The `drover-ui` dist directory `drover serve` serves when `--ui-dir` is not given; `drover self-update`
+    /// installs a UI release here and `ui_sync_repo` pulls the git checkout that holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_dir: Option<PathBuf>,
+    /// The attached repo (e.g. `drover-ui`) whose integration-branch merges are pulled into `ui_dir`'s checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_sync_repo: Option<String>,
+    /// `drover self-update`: where drover's (and optionally the UI's) release builds come from.
+    #[serde(default, skip_serializing_if = "SelfUpdateConfig::is_default")]
+    pub self_update: SelfUpdateConfig,
+    /// `drover timer install`: the launchd/systemd jobs' settings.
+    #[serde(default, skip_serializing_if = "ServiceConfig::is_default")]
+    pub service: ServiceConfig,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
+}
+
+/// `[self_update]`: which branch's release builds install, and from where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfUpdateConfig {
+    /// Branch whose head build installs: `main` reads `build-<sha7>`, another `build-<branch>-<sha7>`.
+    #[serde(default = "default_main")]
+    pub channel: String,
+    /// drover's own builds.
+    #[serde(default = "ReleaseSource::drover")]
+    pub drover: ReleaseSource,
+    /// The UI's builds (`drover-ui-dist.tar.gz`), installed into `ui_dir`; unset leaves the UI alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<ReleaseSource>,
+    /// Seconds the restarted serve has to answer `/api/v1/health` with the new build before it is rolled back.
+    #[serde(default = "default_health_timeout_secs")]
+    pub health_timeout_secs: u64,
+    /// Seconds each `git`, `gh` or `tar` call may run before it is killed.
+    #[serde(default = "default_mirror_upload_timeout_secs")]
+    pub fetch_timeout_secs: u64,
+}
+
+impl Default for SelfUpdateConfig {
+    fn default() -> Self {
+        Self {
+            channel: default_main(),
+            drover: ReleaseSource::drover(),
+            ui: None,
+            health_timeout_secs: default_health_timeout_secs(),
+            fetch_timeout_secs: default_mirror_upload_timeout_secs(),
+        }
+    }
+}
+
+impl SelfUpdateConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One attached repo's release builds: a local `<releases_dir>/<tag>/` is read first, then its GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSource {
+    /// The attached repo whose branch head names the build.
+    pub repo: String,
+    /// GitHub `owner/repo` holding the releases; unset uses the repo's first GitHub mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// A local directory of `<tag>/<asset>` and `<tag>/SHA256SUMS`, read before GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_dir: Option<PathBuf>,
+}
+
+impl ReleaseSource {
+    fn drover() -> Self {
+        Self {
+            repo: "drover".into(),
+            github: None,
+            releases_dir: None,
+        }
+    }
+}
+
+/// `[service]`: the per-user jobs `drover timer install` writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// The jobs' `PATH`; unset uses the binary's folder, `~/.cargo/bin`, Homebrew and the system folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `drover serve --drive-secs` in the serve job; unset keeps serve's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_secs: Option<u64>,
+}
+
+impl ServiceConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `[push]`: without a `subject`, subscriptions are kept but nothing is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushConfig {
+    /// VAPID `sub` claim: `mailto:you@example.com` or an `https:` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// How long the push service keeps an undelivered alert (default 86400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl PushConfig {
+    #[must_use]
+    pub(crate) fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The VAPID subject, if alerts are on.
+    #[must_use]
+    pub(crate) fn active_subject(&self) -> Option<&str> {
+        self.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub(crate) fn ttl(&self) -> u64 {
+        self.ttl_secs.unwrap_or(86_400)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,21 +388,49 @@ pub struct RepoConfig {
     /// Max fix rounds before escalating to an owner ask (default: 3).
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
+    /// Seconds a live lane may go without new output before drover nudges it once, then closes and respawns it
+    /// (at most `max_rounds` times before an owner ask). `0` disables (default: 1200).
+    #[serde(default = "default_stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
+    /// Wall-clock seconds a spike lane may run before drover tells it to wrap up (default: 7200, 2h).
+    /// `queue add --spike --spike-timebox <dur>` overrides it for one spike.
+    #[serde(default = "default_spike_timebox_secs")]
+    pub spike_timebox_secs: u64,
+    /// Seconds a spike lane gets after its wrap-up prompt before drover closes it and writes the note itself
+    /// (default: 600).
+    #[serde(default = "default_spike_grace_secs")]
+    pub spike_grace_secs: u64,
     /// Opt-in repeated-failure recovery mode (#3392).
     #[serde(default = "default_true")]
     pub auto_recovery: bool,
     /// Pause scheduling new work for this repo.
     #[serde(default)]
     pub paused: bool,
-    /// Mark repo builds as heavy (subject to global `max_heavy` cap).
+    /// Before a review lane, merge `origin/<integration>` into a PR branch that is behind it (default: on).
+    #[serde(default = "default_true")]
+    pub update_before_review: bool,
+    /// Hold a PR's review while an earlier-queued open PR touches the same files (default: on).
+    #[serde(default = "default_true")]
+    pub serialize_overlaps: bool,
+    /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.
     #[serde(default)]
     pub heavy: bool,
     /// Named serial locks (repos sharing a lock do not spawn conflicting lanes concurrently).
     #[serde(default)]
     pub serial: Vec<String>,
     /// Enabled workflow roles (defaults to `["impl", "rev"]`; can include `design`, `architect`, `verify`).
+    /// Pre-impl stages (`design`, `architect`) run in the order they are listed here.
     #[serde(default = "default_roles")]
     pub roles: Vec<String>,
+    /// Pause after each finished `design` / `architect` stage on an owner approval ask (with any
+    /// `docs/design/*.png` mockups attached) before the next stage or impl starts. Repos without pre-impl
+    /// stages never pause.
+    #[serde(default = "default_true")]
+    pub approve_pre_impl: bool,
+    /// Issue labels that opt an issue into a pre-impl stage, per role (e.g. `design = ["needs-design"]`).
+    /// A role without an entry matches a label equal to its own name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_labels: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub host_tools_skip: Vec<String>,
     /// External git mirrors to push (with leak check) after merges.
@@ -169,20 +444,94 @@ pub struct RepoConfig {
     pub ci_flaky_retries: u32,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
+    /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
+    #[serde(default = "default_max_job_lanes")]
+    pub max_job_lanes: usize,
+    /// The most one ratchet measure run may take, in minutes (a metric's `budget_secs` is capped by it).
+    #[serde(default = "default_ratchet_measure_max_minutes")]
+    pub ratchet_measure_max_minutes: u64,
+    /// The most all of one PR check's ratchet measure runs may take together, in minutes; past it the part fails.
+    #[serde(default = "default_ratchet_check_max_minutes")]
+    pub ratchet_check_max_minutes: u64,
     /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
     #[serde(default = "default_agent")]
     pub agent: String,
     /// Optional model override for impl/fix lanes.
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
     /// Optional agent/model override for review lanes.
     #[serde(default)]
     pub review_agent: Option<String>,
     #[serde(default)]
     pub review_model: Option<String>,
+    /// Names that must never appear in this repo's public output (client and employer names). Given to check runs
+    /// and lanes as `$DROVER_PRIVATE_NAMES` (one per line), scrubbed from stored check and lane logs, never shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_names: Vec<String>,
+    /// Extra variables for this repo's check runs and lanes (`[repo.<name>.env]`). Never shown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// MCP servers each lane gets, by name from the worktree's `.mcp.json`. Lanes get only these, never the
+    /// user's global MCP servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+    /// Secret Anvil signs this repo's webhook deliveries with (`X-Anvil-Signature-256`); unset accepts unsigned
+    /// deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_secret: Option<String>,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::Anvil,
+            slug: String::new(),
+            api_url: None,
+            web_url: None,
+            token_file: None,
+            clone_url: None,
+            integration: default_integration(),
+            check_cmd: None,
+            max_in_flight: default_cap(),
+            max_rounds: default_max_rounds(),
+            stall_timeout_secs: default_stall_timeout_secs(),
+            spike_timebox_secs: default_spike_timebox_secs(),
+            spike_grace_secs: default_spike_grace_secs(),
+            auto_recovery: true,
+            paused: false,
+            update_before_review: true,
+            serialize_overlaps: true,
+            heavy: false,
+            serial: Vec::new(),
+            roles: default_roles(),
+            approve_pre_impl: true,
+            role_labels: BTreeMap::new(),
+            host_tools_skip: Vec::new(),
+            mirror: Vec::new(),
+            local_nightly: false,
+            nightly_cmd: None,
+            ci_flaky_retries: default_flaky_retries(),
+            job: BTreeMap::new(),
+            max_job_lanes: default_max_job_lanes(),
+            ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
+            ratchet_check_max_minutes: default_ratchet_check_max_minutes(),
+            agent: default_agent(),
+            model: None,
+            account: None,
+            review_agent: None,
+            review_model: None,
+            private_names: Vec::new(),
+            env: BTreeMap::new(),
+            mcp: Vec::new(),
+            hook_secret: None,
+        }
+    }
 }
 
 impl RepoConfig {
+    #[must_use]
     pub fn web_base(&self) -> String {
         if let Some(u) = &self.web_url {
             return format!("{}/{}", u.trim_end_matches('/'), self.slug);
@@ -209,6 +558,7 @@ impl RepoConfig {
         }
     }
 
+    #[must_use]
     pub fn resolved_clone_url(&self) -> String {
         if let Some(u) = &self.clone_url {
             return u.clone();
@@ -234,13 +584,41 @@ impl RepoConfig {
         }
     }
 
+    /// The `private_names` list as `$DROVER_PRIVATE_NAMES` takes it: trimmed, one per line, empties dropped.
+    #[must_use]
+    pub(crate) fn private_names_env(&self) -> String {
+        self.private_names
+            .iter()
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Variables every check run and lane of this repo gets: `[repo.<name>.env]`, then `$DROVER_PRIVATE_NAMES`
+    /// when `private_names` is set (it wins over an `env` entry of the same name).
+    #[must_use]
+    pub(crate) fn lane_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        let names = self.private_names_env();
+        if !names.is_empty() {
+            env.insert(PRIVATE_NAMES_ENV.to_string(), names);
+        }
+        env
+    }
+
+    /// `text` with every private name (ASCII case-insensitive) replaced by `***`.
+    #[must_use]
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        scrub_names(text, &self.private_names)
+    }
+
     pub fn load_token(&self) -> Result<Option<String>> {
         let Some(p) = &self.token_file else {
             return Ok(None);
         };
         let path = expand_tilde(p);
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading token_file {}", path.display()))?;
+        let raw = std::fs::read_to_string(&path).with_context(|| format!("reading token_file {}", path.display()))?;
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return Err(anyhow!("token_file {} is empty", path.display()));
@@ -256,32 +634,89 @@ impl Default for Config {
             work_dir: default_work_dir(),
             shed_socket: default_shed_socket(),
             bind: default_bind(),
-            max_heavy: default_max_heavy(),
+            max_heavy_in_flight: None,
+            max_heavy: None,
             mirror_push_secs: default_mirror_push_secs(),
+            mirror_watch_secs: default_mirror_watch_secs(),
+            mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
+            mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
+            kick_debounce_ms: default_kick_debounce_ms(),
+            drive_lock_wait_ms: default_drive_lock_wait_ms(),
             backup: None,
+            default_account: None,
+            accounts: Vec::new(),
             policy_file: None,
             host_tools: Vec::new(),
             webhook: Vec::new(),
+            push: PushConfig::default(),
+            ui_dir: None,
+            ui_sync_repo: None,
+            self_update: SelfUpdateConfig::default(),
+            service: ServiceConfig::default(),
             repo: BTreeMap::new(),
         }
     }
 }
 
 impl Config {
+    #[must_use]
     pub fn default_path() -> PathBuf {
         home_dir().join(".config/drover/drover.toml")
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
+        cfg.ui_dir = cfg.ui_dir.as_deref().map(expand_tilde);
+        for src in std::iter::once(&mut cfg.self_update.drover).chain(cfg.self_update.ui.as_mut()) {
+            src.releases_dir = src.releases_dir.as_deref().map(expand_tilde);
+        }
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Reject config values serde accepts but drover cannot act on.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.mirror_watch_timeout_secs == 0 {
+            return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
+        }
+        if self.mirror_upload_timeout_secs == 0 {
+            return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
+        }
+        for (name, r) in &self.repo {
+            for m in &r.mirror {
+                m.validate(name)?;
+            }
+        }
+        if let Some(r) = &self.ui_sync_repo {
+            self.repo(r).with_context(|| "ui_sync_repo")?;
+            if self.ui_dir.is_none() {
+                return Err(anyhow!("ui_sync_repo `{r}` needs ui_dir"));
+            }
+        }
+        if self.self_update.channel.trim().is_empty() {
+            return Err(anyhow!("self_update.channel is empty"));
+        }
+        if self.self_update.fetch_timeout_secs == 0 || self.self_update.health_timeout_secs == 0 {
+            return Err(anyhow!("self_update timeouts must be greater than 0"));
+        }
+        Ok(())
+    }
+
+    /// Limit for each `gh` or `git` call of a mirror watch pass (at least one second).
+    #[must_use]
+    pub(crate) fn mirror_watch_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.mirror_watch_timeout_secs.max(1))
+    }
+
+    /// Limit for each release asset transfer of a mirror watch pass (at least one second).
+    #[must_use]
+    pub(crate) fn mirror_upload_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.mirror_upload_timeout_secs.max(1))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -293,19 +728,64 @@ impl Config {
         Ok(())
     }
 
+    /// The one named repo (checked to exist), or every configured repo.
+    pub(crate) fn target_repos(&self, repo: Option<&str>) -> Result<Vec<String>> {
+        match repo {
+            Some(r) => self.repo(r).map(|_| vec![r.to_string()]),
+            None => Ok(self.repo.keys().cloned().collect()),
+        }
+    }
+
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
-        self.repo
-            .get(name)
-            .ok_or_else(|| anyhow!("unknown repo `{name}`"))
+        self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
+    }
+
+    /// Heavy build slots in force: `max_heavy_in_flight`, else the old `max_heavy`, else the default of 2.
+    #[must_use]
+    pub(crate) fn heavy_cap(&self) -> usize {
+        self.max_heavy_in_flight
+            .or(self.max_heavy)
+            .unwrap_or_else(default_max_heavy)
     }
 }
 
-pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+/// The variable check runs and lanes read the private-names list from.
+pub(crate) const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
+
+/// `text` with every non-blank name in `names` (trimmed, ASCII case-insensitive) replaced by `***`.
+#[must_use]
+pub(crate) fn scrub_names(text: &str, names: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        out = replace_ascii_ci(&out, name, "***");
+    }
+    out
 }
 
+/// Replace each ASCII case-insensitive match of `needle` in `hay`. ASCII lowercasing keeps byte offsets, so the
+/// match offsets in the lowered copy are char boundaries of `hay` too.
+fn replace_ascii_ci(hay: &str, needle: &str, with: &str) -> String {
+    let (lower_hay, lower_needle) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    let mut out = String::with_capacity(hay.len());
+    let mut last = 0;
+    for (idx, m) in lower_hay.match_indices(&lower_needle) {
+        if let Some(kept) = hay.get(last..idx) {
+            out.push_str(kept);
+        }
+        out.push_str(with);
+        last = idx + m.len();
+    }
+    if let Some(rest) = hay.get(last..) {
+        out.push_str(rest);
+    }
+    out
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+#[must_use]
 pub fn expand_tilde(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix("~/") {
@@ -329,8 +809,7 @@ fn default_shed_socket() -> PathBuf {
     if cfg!(target_os = "macos") {
         home_dir().join("Library/Caches/shed/shed.sock")
     } else {
-        PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
-            .join("shed.sock")
+        PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("shed.sock")
     }
 }
 
@@ -350,12 +829,36 @@ fn default_cap() -> usize {
     4
 }
 
+fn default_ratchet_measure_max_minutes() -> u64 {
+    30
+}
+
+fn default_ratchet_check_max_minutes() -> u64 {
+    60
+}
+
+fn default_max_job_lanes() -> usize {
+    1
+}
+
 fn default_max_heavy() -> usize {
     2
 }
 
 fn default_max_rounds() -> u32 {
     3
+}
+
+fn default_stall_timeout_secs() -> u64 {
+    1200
+}
+
+fn default_spike_timebox_secs() -> u64 {
+    7200
+}
+
+fn default_spike_grace_secs() -> u64 {
+    600
 }
 
 fn default_true() -> bool {
@@ -374,8 +877,32 @@ fn default_mirror_push_secs() -> u64 {
     3600
 }
 
+fn default_mirror_watch_secs() -> u64 {
+    900
+}
+
+fn default_mirror_watch_timeout_secs() -> u64 {
+    120
+}
+
+fn default_mirror_upload_timeout_secs() -> u64 {
+    1800
+}
+
+fn default_health_timeout_secs() -> u64 {
+    30
+}
+
 fn default_worktree_budget_gb() -> u64 {
     120
+}
+
+fn default_kick_debounce_ms() -> u64 {
+    500
+}
+
+fn default_drive_lock_wait_ms() -> u64 {
+    30_000
 }
 
 fn default_sync_interval() -> String {
@@ -386,8 +913,12 @@ fn default_job_kind() -> String {
     "command".into()
 }
 
-fn default_job_interval() -> u64 {
-    86_400
+impl ScheduledJobConfig {
+    /// Interval between runs in seconds: `interval_secs`, else 86400 (daily).
+    #[must_use]
+    pub fn interval(&self) -> u64 {
+        self.interval_secs.unwrap_or(86_400)
+    }
 }
 
 fn default_flaky_retries() -> u32 {

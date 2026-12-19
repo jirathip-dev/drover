@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// RepoHost adapter for Anvil (standalone headless local git forge).
+/// `RepoHost` adapter for Anvil (standalone headless local git forge).
 pub struct AnvilHost {
     api_base: String,
     web_base: String,
@@ -23,12 +23,7 @@ impl AnvilHost {
             .trim_end_matches('/')
             .to_string();
         let web_base = cfg.web_base();
-        let repo = cfg
-            .slug
-            .rsplit('/')
-            .next()
-            .unwrap_or(&cfg.slug)
-            .to_string();
+        let repo = cfg.slug.rsplit('/').next().unwrap_or(&cfg.slug).to_string();
         Ok(Self {
             api_base,
             web_base,
@@ -70,17 +65,18 @@ impl AnvilHost {
         if resp_body.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(resp_body)
-            .with_context(|| format!("parsing JSON from anvil {method} {path}"))
+        serde_json::from_str(resp_body).with_context(|| format!("parsing JSON from anvil {method} {path}"))
     }
 
     fn parse_issue(&self, v: &Value) -> Result<HostIssue> {
-        let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing issue number"))?;
+        let number = v
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("missing issue number"))?;
         let labels = v
             .get("labels")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
-            .unwrap_or_default();
+            .map_or_default(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect());
         Ok(HostIssue {
             number,
             title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -88,11 +84,15 @@ impl AnvilHost {
             state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
             labels,
             url: format!("{}/issues/{number}", self.web_base),
+            created_at: v.get("created_at").map_or(0, super::parse_timestamp),
         })
     }
 
     fn parse_pr(&self, v: &Value) -> Result<HostPr> {
-        let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing pr number"))?;
+        let number = v
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("missing pr number"))?;
         Ok(HostPr {
             number,
             issue: v.get("issue").and_then(Value::as_u64),
@@ -101,7 +101,11 @@ impl AnvilHost {
             state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
             head_branch: v.get("head_branch").and_then(Value::as_str).unwrap_or("").to_string(),
             head_sha: v.get("head_sha").and_then(Value::as_str).unwrap_or("").to_string(),
-            base_branch: v.get("base_branch").and_then(Value::as_str).unwrap_or("staging").to_string(),
+            base_branch: v
+                .get("base_branch")
+                .and_then(Value::as_str)
+                .unwrap_or("staging")
+                .to_string(),
             mergeable: true,
             draft: false,
             url: format!("{}/pulls/{number}", self.web_base),
@@ -157,11 +161,37 @@ impl RepoHost for AnvilHost {
         Ok(())
     }
 
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.repo),
+            Some(&json!({ "body": body, "actor": "drover" })),
+        )?;
+        Ok(())
+    }
+
     fn close_issue(&self, number: u64) -> Result<()> {
         let _ = self.request(
             "PATCH",
             &format!("/repos/{}/issues/{number}", self.repo),
             Some(&json!({ "state": "closed", "actor": "drover" })),
+        )?;
+        Ok(())
+    }
+
+    /// Anvil's API only replaces an issue's whole label list, so this reads then writes it: a label another writer
+    /// adds in between is lost. An add-only Anvil endpoint is what closes that gap.
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        let mut all = self.get_issue(number)?.labels;
+        for l in labels {
+            if !all.contains(l) {
+                all.push(l.clone());
+            }
+        }
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.repo),
+            Some(&json!({ "labels": all, "actor": "drover" })),
         )?;
         Ok(())
     }
@@ -192,6 +222,19 @@ impl RepoHost for AnvilHost {
         self.parse_pr(&v)
     }
 
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        let mut payload = super::pr_edit_payload(title, body);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("actor".into(), json!("drover"));
+        }
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/prs/{pr_number}", self.repo),
+            Some(&payload),
+        )?;
+        Ok(())
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         let v = self.request("GET", &format!("/repos/{}/prs/{number}/diff", self.repo), None)?;
         Ok(v.get("diff").and_then(Value::as_str).unwrap_or("").to_string())
@@ -216,16 +259,14 @@ impl RepoHost for AnvilHost {
                 _ => {}
             }
         }
-        Ok(if any_pending { CheckState::Pending } else { CheckState::Pass })
+        Ok(if any_pending {
+            CheckState::Pending
+        } else {
+            CheckState::Pass
+        })
     }
 
-    fn post_commit_status(
-        &self,
-        sha: &str,
-        state: &str,
-        context: &str,
-        description: &str,
-    ) -> Result<()> {
+    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
         let norm = match state {
             "success" | "pass" => "pass",
             "failure" | "error" | "fail" => "fail",
@@ -251,6 +292,103 @@ impl RepoHost for AnvilHost {
             &format!("/repos/{}/prs/{pr_number}/merge", self.repo),
             Some(&json!({ "allow_main": false, "actor": "drover" })),
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AnvilHost;
+    use crate::host::RepoHost;
+    use anyhow::{anyhow, Result};
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// What the one-shot server thread hands back: the request line and JSON body it got.
+    type Served = std::thread::JoinHandle<Result<(String, Value)>>;
+
+    /// Serve one HTTP request on a free local port with `status` and `reply`; the thread hands back the request
+    /// line and JSON body it got.
+    fn one_shot(status: &str, reply: &'static str) -> Result<(String, Served)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || -> Result<(String, Value)> {
+            let (stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line)?;
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse()?;
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body)?;
+            let mut out = stream;
+            write!(
+                out,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )?;
+            Ok((request_line.trim().to_string(), serde_json::from_slice(&body)?))
+        });
+        Ok((base, handle))
+    }
+
+    fn host_at(api_base: String) -> AnvilHost {
+        AnvilHost {
+            api_base,
+            web_base: "http://anvil.local/demo".into(),
+            repo: "demo".into(),
+        }
+    }
+
+    #[test]
+    fn a_pr_body_edit_patches_the_anvil_pr() -> Result<()> {
+        let (base, served) = one_shot("200 OK", "{}")?;
+        host_at(base).edit_pr(12, Some("New title"), Some("## For humans\nx"))?;
+        let (line, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(line, "PATCH /api/v1/repos/demo/prs/12 HTTP/1.1");
+        assert_eq!(
+            body,
+            json!({ "body": "## For humans\nx", "title": "New title", "actor": "drover" })
+        );
+        Ok(())
+    }
+
+    /// Anvil before PR edit answers 405: the edit fails loudly instead of passing for done.
+    #[test]
+    fn a_refused_pr_body_edit_is_an_error() -> Result<()> {
+        let (base, served) = one_shot("405 Method Not Allowed", "")?;
+        let err = host_at(base).edit_pr(3, None, Some("b")).err().map(|e| e.to_string());
+        let (_, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(body, json!({ "body": "b", "actor": "drover" }));
+        assert!(err.is_some_and(|e| e.contains("405")), "edit should fail on 405");
+        Ok(())
+    }
+
+    /// Anvil serializes `Issue::created_at` as unix seconds under that name (anvil `crates/core/src/model.rs`); a
+    /// rename would zero it here, and the rethink window would then drop every issue.
+    #[test]
+    fn anvil_issue_json_keeps_created_at() -> Result<()> {
+        let host = host_at("http://anvil.local/api".into());
+        let v = json!({
+            "repo": "demo", "number": 7, "title": "t", "body": "b", "state": "open", "labels": ["bug"],
+            "created_at": 1_797_674_400_i64, "updated_at": 1_797_674_500_i64, "closed_at": null
+        });
+        let issue = host.parse_issue(&v)?;
+        assert_eq!(issue.created_at, 1_797_674_400);
+        assert_eq!(issue.labels, vec!["bug".to_string()]);
         Ok(())
     }
 }
