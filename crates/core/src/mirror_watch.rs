@@ -5,7 +5,7 @@ use crate::config::{Config, MirrorConfig, RepoConfig};
 use crate::model::EventRecord;
 use crate::ops::{bare_branch_sha, resolve_mirror_branches};
 use crate::service::DroverService;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +37,7 @@ const STATE_KINDS: [&str; 5] = [
 pub trait GhRunner: Send + Sync {
     fn gh(&self, args: &[String]) -> Result<String>;
 
-    /// A call that sends release assets (`gh release create` / `gh release upload`), which can take far longer.
+    /// A call that sends release assets (`gh release upload`), which can take far longer.
     fn gh_upload(&self, args: &[String]) -> Result<String> {
         self.gh(args)
     }
@@ -259,7 +259,7 @@ fn release_event(events: &[EventRecord], kind: &str, slug: &str, tag: &str, sha:
     })
 }
 
-/// GitHub release ids drover's own failed `gh release create` calls left behind for `tag` on `slug`.
+/// Ids of the releases drover itself created for `tag` on `slug` (as GitHub returned them to its create call).
 fn drover_release_ids<'e>(events: &'e [EventRecord], slug: &str, tag: &str) -> BTreeSet<&'e str> {
     events
         .iter()
@@ -519,14 +519,14 @@ impl Pass<'_> {
                 // Made by someone else (e.g. a maintainer's draft): never touched.
                 return self.record_release(slug, tag, sha, None, "release already on GitHub, not made by drover");
             }
-            // Our `gh release create` whose asset upload failed leaves a draft or partial release behind.
+            // Our draft whose asset upload or publish failed on an earlier pass.
             return match self.complete_release(m, slug, tag, &view) {
                 Ok(true) => self.record_release(slug, tag, sha, Some(view.url), "completed"),
                 Ok(false) => self.record_release(slug, tag, sha, None, "release already complete on GitHub"),
                 Err(e) => self.release_failed(slug, tag, sha, &e),
             };
         }
-        // `--target <sha>` needs the commit on GitHub; until the mirror push lands, wait for a later pass.
+        // `target_commitish` needs the commit on GitHub; until the mirror push lands, wait for a later pass.
         if let Err(e) = self
             .gh
             .gh(&strs(&["api", &format!("repos/{slug}/commits/{sha}"), "--jq", ".sha"]))
@@ -547,20 +547,7 @@ impl Pass<'_> {
         }
         match self.create_release(bare, m, slug, (tag, sha)) {
             Ok(url) => self.record_release(slug, tag, sha, Some(url), "created"),
-            Err(e) => {
-                // A create that fails part-way (asset upload, timeout) can leave a draft behind. Remember that
-                // release by its id, so a later pass finishes it, and only it: a release someone else makes for
-                // this tag afterwards has another id and is never touched.
-                if let Ok(view) = self.view_release(slug, tag) {
-                    if !view.id.is_empty() {
-                        self.append_state(
-                            "release-create-attempt",
-                            json!({ "mirror": slug, "tag": tag, "sha": sha, "release_id": view.id }),
-                        )?;
-                    }
-                }
-                self.release_failed(slug, tag, sha, &e)
-            }
+            Err(e) => self.release_failed(slug, tag, sha, &e),
         }
     }
 
@@ -630,7 +617,11 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn create_release(&self, bare: &str, m: &MirrorConfig, slug: &str, (tag, sha): (&str, &str)) -> Result<String> {
+    /// Create the release as an empty draft, remember the id GitHub returns for it, then upload its assets and
+    /// publish it. Ownership comes only from this create call's own response, never from looking the tag up after
+    /// a failure, so a release someone else makes for the tag is never taken for drover's. A draft whose upload or
+    /// publish fails is finished by a later pass.
+    fn create_release(&mut self, bare: &str, m: &MirrorConfig, slug: &str, (tag, sha): (&str, &str)) -> Result<String> {
         // Subject and body only: `%(contents)` would also carry a signed tag's PGP signature block.
         let notes = git_out(
             bare,
@@ -639,18 +630,37 @@ impl Pass<'_> {
         )
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Release {tag}"));
-        let mut args = strs(&["release", "create", tag]);
-        args.extend(release_assets(m.releases_dir.as_deref(), tag));
-        args.extend(strs(&["-R", slug, "--title", tag, "--notes", &notes, "--target", sha]));
-        if m.is_prerelease(tag) {
-            args.push("--prerelease".into());
+        let mut args = strs(&["api", "-X", "POST", &format!("repos/{slug}/releases")]);
+        for (key, value) in [
+            ("tag_name", tag),
+            ("target_commitish", sha),
+            ("name", tag),
+            ("body", &notes),
+        ] {
+            args.extend(["-f".to_string(), format!("{key}={value}")]);
         }
-        let out = self.gh.gh_upload(&args)?;
-        Ok(out
-            .lines()
-            .map(str::trim)
-            .rfind(|l| l.starts_with("http"))
-            .map_or_else(|| format!("https://github.com/{slug}/releases/tag/{tag}"), String::from))
+        args.extend(strs(&["-F", "draft=true"]));
+        if m.is_prerelease(tag) {
+            args.extend(strs(&["-F", "prerelease=true"]));
+        }
+        let raw = self.gh.gh(&args)?;
+        let created: GhCreatedRelease =
+            serde_json::from_str(&raw).with_context(|| format!("parsing the created release {tag} for {slug}"))?;
+        if created.node_id.is_empty() {
+            bail!("GitHub returned no id for the created release {tag}");
+        }
+        self.append_state(
+            "release-create-attempt",
+            json!({ "mirror": slug, "tag": tag, "sha": sha, "release_id": created.node_id }),
+        )?;
+        let draft = GhReleaseView {
+            id: created.node_id,
+            assets: Vec::new(),
+            is_draft: true,
+            url: String::new(),
+        };
+        self.complete_release(m, slug, tag, &draft)?;
+        Ok(format!("https://github.com/{slug}/releases/tag/{tag}"))
     }
 }
 
@@ -671,6 +681,13 @@ struct GhReleaseView {
     is_draft: bool,
     #[serde(default)]
     url: String,
+}
+
+/// `POST repos/<slug>/releases` response; `node_id` is what `gh release view --json id` reports.
+#[derive(Deserialize)]
+struct GhCreatedRelease {
+    #[serde(default)]
+    node_id: String,
 }
 
 #[derive(Deserialize)]

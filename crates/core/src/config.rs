@@ -173,7 +173,7 @@ pub struct Config {
     /// Seconds each `gh` or `git` call of a mirror watch pass may run before it is killed.
     #[serde(default = "default_mirror_watch_timeout_secs")]
     pub mirror_watch_timeout_secs: u64,
-    /// Seconds a `gh release create` or `gh release upload` (which send release assets) may run before it is killed.
+    /// Seconds a `gh release upload` (which sends release assets) may run before it is killed.
     #[serde(default = "default_mirror_upload_timeout_secs")]
     pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]

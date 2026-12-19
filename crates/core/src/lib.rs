@@ -607,10 +607,12 @@ mod tests {
         commit_missing: std::sync::atomic::AtomicBool,
         /// `gh api repos/../commits/<sha>` fails for a reason other than a missing commit.
         commit_probe_fails: std::sync::atomic::AtomicBool,
-        /// `gh release create` fails before making anything.
+        /// Creating a release fails before making anything.
         create_fails: std::sync::atomic::AtomicBool,
-        /// `gh release create` makes a draft (holding `notes.txt` only), then fails uploading the rest.
-        create_leaves_draft: std::sync::atomic::AtomicBool,
+        /// While a create fails, a maintainer drafts their own release for the same tag.
+        maintainer_drafts_during_failed_create: std::sync::atomic::AtomicBool,
+        /// `gh release upload` fails (the draft keeps `notes.txt` only).
+        upload_fails: std::sync::atomic::AtomicBool,
         /// Staging also has a red `lint` push run.
         extra_red: std::sync::atomic::AtomicBool,
         /// Releases on GitHub: tag -> release id (each a draft holding `notes.txt`).
@@ -629,7 +631,8 @@ mod tests {
                 commit_missing: std::sync::atomic::AtomicBool::new(false),
                 commit_probe_fails: std::sync::atomic::AtomicBool::new(false),
                 create_fails: std::sync::atomic::AtomicBool::new(false),
-                create_leaves_draft: std::sync::atomic::AtomicBool::new(false),
+                maintainer_drafts_during_failed_create: std::sync::atomic::AtomicBool::new(false),
+                upload_fails: std::sync::atomic::AtomicBool::new(false),
                 extra_red: std::sync::atomic::AtomicBool::new(false),
                 releases: std::sync::Mutex::new(BTreeMap::new()),
                 upload_calls: std::sync::Mutex::new(Vec::new()),
@@ -684,16 +687,24 @@ mod tests {
             ))
         }
 
-        fn release_create(&self, tag: &str) -> Result<String> {
+        /// `gh api -X POST repos/o/r/releases -f tag_name=<tag> ...`: makes an empty draft and returns its id.
+        fn release_create(&self, args: &[String]) -> Result<String> {
             use std::sync::atomic::Ordering::SeqCst;
+            let tag = args
+                .iter()
+                .find_map(|a| a.strip_prefix("tag_name="))
+                .ok_or_else(|| anyhow::anyhow!("no tag_name"))?;
             if self.create_fails.load(SeqCst) {
+                if self.maintainer_drafts_during_failed_create.load(SeqCst) {
+                    self.add_release(tag, &format!("RE_maintainer_{tag}"))?;
+                }
                 return Err(anyhow::anyhow!("HTTP 502"));
             }
-            if self.create_leaves_draft.load(SeqCst) {
-                self.add_release(tag, &format!("RE_drover_{tag}"))?;
-                return Err(anyhow::anyhow!("uploading app.tar.gz: connection reset"));
-            }
-            Ok(format!("https://github.com/o/r/releases/tag/{tag}\n"))
+            let id = format!("RE_drover_{tag}");
+            self.add_release(tag, &id)?;
+            Ok(format!(
+                r#"{{"node_id":"{id}","id":1,"draft":true,"html_url":"https://github.com/o/r/releases/tag/untagged-1"}}"#
+            ))
         }
 
         fn workflow_list(&self) -> String {
@@ -724,6 +735,9 @@ mod tests {
             if joined.starts_with("release view") {
                 return self.release_view(&tag);
             }
+            if joined.starts_with("release upload") && self.upload_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("uploading app.tar.gz: connection reset"));
+            }
             if joined.starts_with("release upload") || joined.starts_with("release edit") {
                 return Ok(String::new());
             }
@@ -736,8 +750,8 @@ mod tests {
                 }
                 return Ok("sha\n".into());
             }
-            if joined.starts_with("release create") {
-                return self.release_create(&tag);
+            if joined.starts_with("api -X POST repos/o/r/releases") {
+                return self.release_create(args);
             }
             Err(anyhow::anyhow!("unexpected gh call: {joined}"))
         }
@@ -848,7 +862,7 @@ mod tests {
     fn release_creates(gh: &FakeGh) -> Result<Vec<String>> {
         Ok(gh_calls(gh)?
             .into_iter()
-            .filter(|c| c.starts_with("release create"))
+            .filter(|c| c.starts_with("api -X POST repos/o/r/releases"))
             .collect())
     }
 
@@ -892,7 +906,9 @@ mod tests {
         assert_eq!(creates.len(), 1);
         let create = creates.first().cloned().unwrap_or_default();
         assert!(
-            create.contains(&format!("--target {sha}")) && create.contains("--notes Second release"),
+            create.contains(&format!("target_commitish={sha}"))
+                && create.contains("body=Second release")
+                && create.contains("draft=true"),
             "{create}"
         );
 
@@ -1032,18 +1048,11 @@ mod tests {
         Ok(())
     }
 
-    /// Asset transfers (create with assets, upload) went through the long upload timeout; quick calls didn't.
+    /// Only asset uploads went through the long upload timeout; the create and other quick calls didn't.
     fn assert_long_timeout_for_asset_transfers(gh: &FakeGh) -> Result<()> {
         let long = gh.upload_calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
         assert_eq!(long.len(), 2, "{long:?}");
-        assert!(
-            long.first().is_some_and(|c| c.starts_with("release create v4.0")),
-            "{long:?}"
-        );
-        assert!(
-            long.get(1).is_some_and(|c| c.starts_with("release upload v4.0")),
-            "{long:?}"
-        );
+        assert!(long.iter().all(|c| c.starts_with("release upload v4.0")), "{long:?}");
         Ok(())
     }
 
@@ -1087,22 +1096,26 @@ mod tests {
         watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
         push_new_tag(&tmp, &bare, "v4.0", "Four")?;
 
-        // Drover's `gh release create` fails part-way (asset upload), leaving a draft behind.
-        gh.create_leaves_draft.store(true, SeqCst);
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        // Drover creates its draft, then the asset upload fails, leaving the draft behind.
+        gh.upload_fails.store(true, SeqCst);
+        let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            first.iter().any(|r| r.target == "v4.0" && r.status == "error"),
+            "{first:?}"
+        );
         assert_eq!(release_creates(&gh)?.len(), 1);
 
         // Meanwhile a maintainer drafts a release by hand for a new tag drover never tried.
         push_new_tag(&tmp, &bare, "v5.0", "Five")?;
-        gh.create_leaves_draft.store(false, SeqCst);
+        gh.upload_fails.store(false, SeqCst);
         gh.add_release("v5.0", "RE_maintainer")?;
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(r.iter().any(|r| r.target == "v4.0" && r.status == "published"), "{r:?}");
         assert!(r.iter().any(|r| r.target == "v5.0" && r.status == "skipped"), "{r:?}");
         let calls = gh_calls(&gh)?;
         let uploads: Vec<&String> = calls.iter().filter(|c| c.starts_with("release upload")).collect();
-        assert_eq!(uploads.len(), 1, "{calls:?}");
-        let upload = uploads.first().map_or("", |s| s.as_str());
+        assert_eq!(uploads.len(), 2, "the failed upload, then the finishing one: {calls:?}");
+        let upload = uploads.last().map_or("", |s| s.as_str());
         assert!(
             upload.starts_with("release upload v4.0") && upload.contains("app.tar.gz") && !upload.contains("notes.txt"),
             "only drover's release, only the missing asset: {upload}"
@@ -1135,7 +1148,7 @@ mod tests {
         push_new_tag(&tmp, &bare, "v7.0", "Seven")?;
         push_new_tag(&tmp, &bare, "v8.0", "Eight")?;
 
-        // v7.0: create fails before making anything. v8.0: create leaves a draft behind.
+        // Both creates fail before making anything.
         gh.create_fails.store(true, SeqCst);
         watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert_eq!(release_creates(&gh)?.len(), 2);
@@ -1164,6 +1177,50 @@ mod tests {
         Ok(())
     }
 
+    /// A maintainer's draft that appears while drover's create fails is never recorded as drover's.
+    #[test]
+    fn mirror_watch_never_claims_a_release_made_during_its_failed_create() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v6.0", "Six")?;
+
+        gh.create_fails.store(true, SeqCst);
+        gh.maintainer_drafts_during_failed_create.store(true, SeqCst);
+        let failed = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            failed.iter().any(|r| r.target == "v6.0" && r.status == "error"),
+            "{failed:?}"
+        );
+        let claimed = svc
+            .recent_events(Some("demo"), 500)?
+            .into_iter()
+            .filter(|e| e.kind == "release-create-attempt")
+            .count();
+        assert_eq!(claimed, 0, "a failed create claims no release");
+
+        gh.create_fails.store(false, SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter()
+                .any(|r| r.target == "v6.0" && r.status == "skipped" && r.detail.contains("not made by drover")),
+            "{r:?}"
+        );
+        let calls = gh_calls(&gh)?;
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("release upload") && !c.starts_with("release edit")),
+            "the maintainer's draft is never touched: {calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
     #[test]
     fn mirror_watch_publishes_a_tag_named_like_a_branch_without_its_signature() -> Result<()> {
         use crate::mirror_watch::watch_mirrors;
@@ -1182,9 +1239,9 @@ mod tests {
         assert!(r.iter().any(|r| r.target == "v9" && r.status == "published"), "{r:?}");
         let creates = release_creates(&gh)?;
         let create = creates.first().map_or("", String::as_str);
-        assert!(create.starts_with("release create v9 "), "{create}");
-        assert!(create.contains(&format!("--target {sha}")), "{create}");
-        assert!(create.contains("--notes Nine\n\nBody text "), "{create}");
+        assert!(create.contains(" -f tag_name=v9 "), "{create}");
+        assert!(create.contains(&format!("target_commitish={sha}")), "{create}");
+        assert!(create.contains("body=Nine\n\nBody text -F"), "{create}");
         assert!(!create.contains("PGP SIGNATURE"), "{create}");
         drop(std::fs::remove_dir_all(&tmp));
         Ok(())
