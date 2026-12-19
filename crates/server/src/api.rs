@@ -1,5 +1,6 @@
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -20,6 +21,8 @@ pub struct AppState {
     pub service: Arc<DroverService>,
     pub events_tx: broadcast::Sender<()>,
     pub ui_dir: Option<PathBuf>,
+    /// Drive kicks the daemon's drive loop acts on.
+    pub(crate) kicks: Arc<crate::kick::Kicks>,
 }
 
 impl AppState {
@@ -499,15 +502,44 @@ async fn stream(State(st): State<AppState>) -> Sse<impl tokio_stream::Stream<Ite
     Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
-async fn hook_trigger(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let tx = st.events_tx.clone();
-    let repo_clone = repo.clone();
-    tokio::spawn(async move {
-        drop(tokio::task::spawn_blocking(move || svc.drive_now(Some(&repo_clone), "webhook")).await);
-        drop(tx.send(()));
-    });
-    Ok(Json(json!({ "accepted": true, "repo": repo })))
+/// An Anvil webhook delivery for `repo` (a push, a new PR, a comment…): kick a drive tick of that repo. When the
+/// repo has a `hook_secret`, the delivery must carry a matching `X-Anvil-Signature-256`.
+async fn hook_trigger(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = st.service.config_snapshot().map_err(ApiError::internal)?;
+    let rcfg = cfg
+        .repo
+        .get(&repo)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown repo `{repo}`")))?;
+    if let Some(secret) = rcfg.hook_secret.as_deref().filter(|s| !s.is_empty()) {
+        let sent = headers
+            .get("x-anvil-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !signature_matches(secret, &body, sent) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "bad webhook signature".into()));
+        }
+    }
+    let event = headers
+        .get("x-anvil-event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    st.kicks.kick(Some(&repo));
+    Ok(Json(json!({ "accepted": true, "repo": repo, "event": event })))
+}
+
+/// Whether `sent` is `sha256=<hex HMAC-SHA256 of body under secret>`, compared in constant time.
+fn signature_matches(secret: &str, body: &[u8], sent: &str) -> bool {
+    let want = format!(
+        "sha256={}",
+        drover_core::webhook::hmac_sha256_hex(secret.as_bytes(), body)
+    );
+    want.len() == sent.len() && want.bytes().zip(sent.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 #[derive(Deserialize, Default)]

@@ -9,12 +9,12 @@ use crate::host::anvil::AnvilHost;
 use crate::repo_ctx::RepoConventions;
 use crate::rethink;
 use crate::service::DroverService;
-use crate::shed::SpawnSpec;
-use crate::worktree::{ensure_issue_worktree, run_check_command};
+use crate::shed::{lane_mcp_servers, SpawnSpec};
+use crate::worktree::{ensure_issue_worktree, run_repo_check};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -399,7 +399,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                             })
                     })
                     .unwrap_or_else(|| "true".into());
-                run_check_command(&paths.worktree, &cmd)
+                run_repo_check(rcfg, &paths.worktree, &cmd)
             })();
             match res {
                 Ok((true, tail)) => {
@@ -481,7 +481,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
             if let Some(cmd) = &jcfg.cmd {
                 let branch = format!("origin/{}", rcfg.integration);
                 let run_res = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch)
-                    .and_then(|p| run_check_command(&p.worktree, cmd));
+                    .and_then(|p| run_repo_check(rcfg, &p.worktree, cmd));
                 let (status, detail) = match run_res {
                     Ok((true, tail)) => ("pass".into(), tail),
                     Ok((false, tail)) => ("fail".into(), tail),
@@ -509,6 +509,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                     )
                 });
                 let spawn_res = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch).and_then(|paths| {
+                    let mcp_servers = lane_mcp_servers(&paths.worktree, &rcfg.mcp)?;
                     svc.spawn_job_lane(&SpawnSpec {
                         name: format!("drv-{name}-job-{jname}"),
                         repo: name.clone(),
@@ -519,7 +520,8 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         model: rcfg.model.clone(),
                         account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
                         prompt,
-                        env: BTreeMap::new(),
+                        env: rcfg.lane_env(),
+                        mcp_servers,
                     })
                 });
                 let (status, detail) = match spawn_res {

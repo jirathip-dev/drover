@@ -1,6 +1,7 @@
 #![allow(clippy::print_stderr, reason = "daemon prints listening address to stderr")]
 
 pub mod api;
+mod kick;
 pub mod mcp;
 pub mod ui;
 
@@ -21,18 +22,27 @@ pub fn build_router_with_ui(
     service: Arc<DroverService>,
     ui_dir: Option<std::path::PathBuf>,
 ) -> (Router, broadcast::Sender<()>) {
+    let state = app_state(service, ui_dir);
+    let events_tx = state.events_tx.clone();
+    (router_with_state(state), events_tx)
+}
+
+fn app_state(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) -> AppState {
     let (events_tx, _) = broadcast::channel(64);
-    let state = AppState {
+    AppState {
         service,
-        events_tx: events_tx.clone(),
+        events_tx,
         ui_dir,
-    };
-    let router = Router::new()
+        kicks: Arc::new(kick::Kicks::default()),
+    }
+}
+
+fn router_with_state(state: AppState) -> Router {
+    Router::new()
         .merge(api::router())
         .merge(mcp::router())
         .merge(ui::router())
-        .with_state(state);
-    (router, events_tx)
+        .with_state(state)
 }
 
 pub async fn serve(
@@ -41,22 +51,25 @@ pub async fn serve(
     drive_interval_secs: u64,
     ui_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let (router, events_tx) = build_router_with_ui(Arc::clone(&service), ui_dir);
+    let state = app_state(Arc::clone(&service), ui_dir);
+    let (events_tx, kicks) = (state.events_tx.clone(), Arc::clone(&state.kicks));
+    let router = router_with_state(state);
+    let cfg = service.config_snapshot()?;
 
+    // Anvil webhooks (`/api/v1/hooks/{repo}`) always kick. With automatic ticks on, so do Shed lane events and
+    // changes made through the service (answered asks, queued issues); the periodic tick is then only a fallback.
     if drive_interval_secs > 0 {
-        let svc = Arc::clone(&service);
-        let tx = events_tx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(drive_interval_secs));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let s = Arc::clone(&svc);
-                drop(tokio::task::spawn_blocking(move || s.drive_now(None, "daemon")).await);
-                drop(tx.send(()));
-            }
-        });
+        let k = Arc::clone(&kicks);
+        service.set_kick_hook(Arc::new(move |repo, _reason| k.kick(repo)));
+        kick::spawn_shed_follower(cfg.shed_socket.clone(), Arc::clone(&kicks), Duration::from_secs(5));
     }
+    tokio::spawn(kick::drive_loop(
+        Arc::clone(&service),
+        kicks,
+        events_tx.clone(),
+        (drive_interval_secs > 0).then(|| Duration::from_secs(drive_interval_secs)),
+        Duration::from_millis(cfg.kick_debounce_ms),
+    ));
 
     if drive_interval_secs > 0 {
         let mirror_secs = service.config_snapshot().map_or(3600, |c| c.mirror_push_secs);
@@ -169,7 +182,12 @@ mod tests {
         fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
             Ok(PathBuf::from("/tmp/noop"))
         }
-        fn run_checks(&self, _: &std::path::Path, _: &str) -> Result<(bool, String)> {
+        fn run_checks(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<(bool, String)> {
             Ok((true, "ok".into()))
         }
     }
@@ -197,6 +215,66 @@ mod tests {
             Arc::new(NoopWorktree),
             host_factory,
         )))
+    }
+
+    /// An Anvil delivery kicks a drive of its repo; an unknown repo is a 404, and a repo with a `hook_secret`
+    /// takes only a delivery signed with it.
+    #[tokio::test]
+    async fn anvil_webhook_kicks_its_repo_and_checks_the_signature() -> Result<()> {
+        let mut cfg = Config::default();
+        for (name, secret) in [("demo", None), ("signed", Some("s3cret".to_string()))] {
+            cfg.repo.insert(
+                name.into(),
+                RepoConfig {
+                    provider: ProviderKind::Anvil,
+                    slug: name.into(),
+                    hook_secret: secret,
+                    ..RepoConfig::default()
+                },
+            );
+        }
+        let fake_host = FakeHost::new();
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(FakeLaneRunner::new()),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(fake_host.clone())) }),
+        ));
+        let state = app_state(svc, None);
+        let kicks = Arc::clone(&state.kicks);
+        let app = router_with_state(state);
+        let body = r#"{"event":"pr.opened","repo":"signed"}"#;
+        let post = |repo: &str, sig: Option<String>| -> Result<Request<Body>> {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/hooks/{repo}"))
+                .header("X-Anvil-Event", "pr.opened");
+            if let Some(sig) = sig {
+                req = req.header("X-Anvil-Signature-256", sig);
+            }
+            Ok(req.body(Body::from(body))?)
+        };
+        let good = format!(
+            "sha256={}",
+            drover_core::webhook::hmac_sha256_hex(b"s3cret", body.as_bytes())
+        );
+        let cases = [
+            ("demo", None, StatusCode::OK),
+            ("nope", None, StatusCode::NOT_FOUND),
+            ("signed", None, StatusCode::UNAUTHORIZED),
+            ("signed", Some("sha256=00".to_string()), StatusCode::UNAUTHORIZED),
+            ("signed", Some(good), StatusCode::OK),
+        ];
+        for (repo, sig, want) in cases {
+            let resp = app.clone().oneshot(post(repo, sig)?).await?;
+            assert_eq!(resp.status(), want, "{repo}");
+        }
+        assert_eq!(
+            kicks.take(),
+            Some(kick::Target::Repos(["demo", "signed"].map(String::from).into()))
+        );
+        Ok(())
     }
 
     #[tokio::test]
