@@ -1,10 +1,81 @@
 use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry};
+use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Tables `Store::init` creates when missing.
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+
+    CREATE TABLE IF NOT EXISTS queue_items (
+        repo TEXT NOT NULL,
+        issue INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'queued',
+        round INTEGER NOT NULL DEFAULT 0,
+        blocked_by TEXT NOT NULL DEFAULT '[]',
+        lane TEXT,
+        pr_number INTEGER,
+        pr_url TEXT,
+        issue_url TEXT,
+        title TEXT,
+        head_sha TEXT,
+        failed_heads TEXT NOT NULL DEFAULT '[]',
+        last_verdict TEXT,
+        waiting TEXT,
+        updated_at INTEGER NOT NULL,
+        workflow TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (repo, issue)
+    );
+    CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
+
+    CREATE TABLE IF NOT EXISTS asks (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        answer TEXT,
+        answered_by TEXT,
+        created_at INTEGER NOT NULL,
+        answered_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS agent_keys (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        label TEXT,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_vapid (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        private_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );";
 
 pub struct Store {
     conn: Connection,
@@ -27,62 +98,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                data TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
-
-            CREATE TABLE IF NOT EXISTS queue_items (
-                repo TEXT NOT NULL,
-                issue INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                stage TEXT NOT NULL DEFAULT 'queued',
-                round INTEGER NOT NULL DEFAULT 0,
-                blocked_by TEXT NOT NULL DEFAULT '[]',
-                lane TEXT,
-                pr_number INTEGER,
-                pr_url TEXT,
-                issue_url TEXT,
-                title TEXT,
-                head_sha TEXT,
-                failed_heads TEXT NOT NULL DEFAULT '[]',
-                last_verdict TEXT,
-                waiting TEXT,
-                updated_at INTEGER NOT NULL,
-                workflow TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY (repo, issue)
-            );
-            CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
-
-            CREATE TABLE IF NOT EXISTS asks (
-                id TEXT PRIMARY KEY,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                question TEXT NOT NULL,
-                options TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                answer TEXT,
-                answered_by TEXT,
-                created_at INTEGER NOT NULL,
-                answered_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
-
-            CREATE TABLE IF NOT EXISTS agent_keys (
-                name TEXT PRIMARY KEY,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at INTEGER NOT NULL,
-                revoked_at INTEGER
-            );",
-        )?;
+        conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         Ok(Self { conn })
     }
@@ -127,7 +143,7 @@ impl Store {
         })
     }
 
-    pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
+    pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;
         let since_1d = now - day;
@@ -555,6 +571,66 @@ impl Store {
             params![now, name],
         )?;
         Ok(n > 0)
+    }
+
+    /// Adds or replaces the subscription for its endpoint.
+    pub fn push_subscribe(&self, sub: &PushSubscription) -> Result<PushSubscription> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label, created_at = excluded.created_at",
+            params![sub.endpoint, sub.p256dh, sub.auth, sub.label, now],
+        )?;
+        Ok(PushSubscription {
+            created_at: now,
+            ..sub.clone()
+        })
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])?;
+        Ok(n > 0)
+    }
+
+    pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT endpoint, p256dh, auth, label, created_at FROM push_subscriptions ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PushSubscription {
+                endpoint: r.get(0)?,
+                p256dh: r.get(1)?,
+                auth: r.get(2)?,
+                label: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// The stored VAPID private key (base64url scalar), storing `fresh` first if none exists yet.
+    pub(crate) fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO push_vapid (id, private_key, created_at) VALUES (1, ?1, ?2)",
+            params![fresh, Self::now_ts()],
+        )?;
+        self.push_vapid_key()?
+            .ok_or_else(|| anyhow!("VAPID key missing after insert"))
+    }
+
+    pub fn push_vapid_key(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT private_key FROM push_vapid WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
     }
 }
 

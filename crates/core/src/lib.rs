@@ -5,6 +5,7 @@ pub mod flow;
 pub mod host;
 pub mod model;
 pub mod ops;
+pub mod push;
 pub mod repo_ctx;
 pub mod service;
 pub mod webhook;
@@ -576,6 +577,138 @@ mod tests {
         );
         drop(store);
         drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    /// `demo` with alerts on (`[push] subject`), one device subscribed, and pushes recorded inline.
+    fn push_service(
+        lanes: Arc<FakeLaneRunner>,
+        subject: Option<&str>,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
+        let (svc, host, _) = demo_service(RepoConfig::default())?;
+        let mut cfg = svc.config_snapshot()?;
+        cfg.push.subject = subject.map(ToString::to_string);
+        let fake = Arc::new(crate::push::tests::FakeTransport::default());
+        let svc = DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            lanes,
+            Arc::new(DummyWorktree { checks_ok: true }),
+            Arc::new(move |_| Ok(Box::new(host.clone()))),
+        )
+        .with_inline_push(fake.clone());
+        svc.push_subscribe(&device("https://push.example/a")?, "test")?;
+        Ok((svc, fake))
+    }
+
+    fn device(endpoint: &str) -> Result<crate::push::PushSubscription> {
+        let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
+        Ok(crate::push::tests::ua_subscription(&ua, endpoint))
+    }
+
+    /// The decrypted titles of every push sent so far.
+    fn pushed_titles(fake: &crate::push::tests::FakeTransport) -> Result<Vec<String>> {
+        let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
+        let auth = crate::push::b64url_decode(crate::push::tests::AUTH)?;
+        let calls = fake.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        calls
+            .iter()
+            .map(|(_, _, body)| {
+                let plain = crate::push::tests::decrypt(body, &ua, &auth)?;
+                let msg: crate::push::PushMessage = serde_json::from_slice(&plain)?;
+                Ok(msg.title)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn push_subscriptions_are_validated_replaced_and_removed() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), None)?;
+        assert!(svc.push_subscribe(&device("http://push.example/a")?, "test").is_err());
+        svc.push_subscribe(&device("https://push.example/a")?, "test")?;
+        assert_eq!(svc.push_subscriptions()?.len(), 1, "same endpoint replaces");
+        let key = svc.push_vapid_public_key()?;
+        assert_eq!(svc.push_vapid_public_key()?, key, "VAPID key is made once, then reused");
+        assert_eq!(crate::push::b64url_decode(&key)?.len(), 65);
+
+        // No `[push] subject`: the device is kept but nothing is sent.
+        assert!(!svc.push_enabled()?);
+        let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+
+        assert!(svc.push_unsubscribe("https://push.example/a", "test")?);
+        assert!(!svc.push_unsubscribe("https://push.example/a", "test")?);
+        assert_eq!(svc.push_subscriptions()?, vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_on_ask_open_and_prunes_gone_devices() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        svc.push_subscribe(&device("https://push.example/gone")?, "test")?;
+        fake.status
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .insert("https://push.example/gone".into(), 410);
+        assert!(svc.push_enabled()?);
+
+        let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#3 needs you", "demo#3 needs you"]);
+        let left: Vec<String> = svc.push_subscriptions()?.into_iter().map(|s| s.endpoint).collect();
+        assert_eq!(left, vec!["https://push.example/a"], "410 endpoint pruned");
+        let logged = svc.recent_events(Some("demo"), 5)?;
+        assert!(logged.iter().any(|e| e.kind == "push-sent"));
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_once_when_a_lane_becomes_rate_limited() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake) = push_service(lanes.clone(), Some("mailto:owner@example.com"))?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-9-impl".into(),
+                crate::model::LaneInfo {
+                    name: "drv-demo-9-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(9),
+                    role: Some("impl".into()),
+                    state: "rate-limited".into(),
+                    cwd: "/tmp".into(),
+                    exit: None,
+                    acp: None,
+                },
+            );
+        })?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_for_drive_opened_asks_and_recovery_entry() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        // An escalation ask written by the drive loop (straight to the store) is pushed once.
+        svc.with_store_ro(|s| s.create_ask("demo", Some(5), "escalate", "Round cap hit", &[], "drive"))??;
+        let report = crate::drive::DriveReport {
+            repo: "demo".into(),
+            recovery_active: true,
+            effective_cap: 1,
+            ..Default::default()
+        };
+        svc.push_drive_alerts("demo", &report, &HashSet::new(), &[]);
+        assert_eq!(
+            pushed_titles(&fake)?,
+            vec!["demo#5 needs you", "demo is in recovery mode"]
+        );
+
+        // Still in recovery with no new asks: nothing more.
+        let seen: HashSet<String> = svc.list_asks(Some("demo"), true)?.into_iter().map(|a| a.id).collect();
+        svc.push_drive_alerts("demo", &report, &seen, &[]);
+        assert_eq!(pushed_titles(&fake)?.len(), 2);
         Ok(())
     }
 }

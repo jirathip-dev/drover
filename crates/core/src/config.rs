@@ -111,8 +111,40 @@ pub struct Config {
     pub host_tools: Vec<HostToolConfig>,
     #[serde(default)]
     pub webhook: Vec<WebhookConfig>,
+    /// Web Push (VAPID) alerts to subscribed browsers/PWAs.
+    #[serde(default, skip_serializing_if = "PushConfig::is_unset")]
+    pub push: PushConfig,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
+}
+
+/// `[push]`: without a `subject`, subscriptions are kept but nothing is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushConfig {
+    /// VAPID `sub` claim: `mailto:you@example.com` or an `https:` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// How long the push service keeps an undelivered alert (default 86400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl PushConfig {
+    #[must_use]
+    pub(crate) fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The VAPID subject, if alerts are on.
+    #[must_use]
+    pub(crate) fn active_subject(&self) -> Option<&str> {
+        self.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub(crate) fn ttl(&self) -> u64 {
+        self.ttl_secs.unwrap_or(86_400)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +340,7 @@ impl Default for Config {
             policy_file: None,
             host_tools: Vec::new(),
             webhook: Vec::new(),
+            push: PushConfig::default(),
             repo: BTreeMap::new(),
         }
     }

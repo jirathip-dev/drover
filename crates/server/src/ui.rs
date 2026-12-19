@@ -8,6 +8,7 @@ use axum::Router;
 use std::path::Path as FsPath;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const SW_JS: &str = include_str!("../web/sw.js");
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -16,6 +17,7 @@ pub fn router() -> Router<AppState> {
         .route("/board.css", get(board_css))
         .route("/app.js", get(app_js))
         .route("/scene.js", get(scene_js))
+        .route("/sw.js", get(sw_js))
         .route("/packs/{*path}", get(pack_asset))
         .route("/schemes/{*path}", get(scheme_asset))
         .route("/assets/{*path}", get(asset))
@@ -85,6 +87,19 @@ async fn app_js(State(st): State<AppState>) -> Response {
 
 async fn scene_js(State(st): State<AppState>) -> Response {
     serve_rel(st.ui_dir.as_deref(), "scene.js")
+}
+
+/// Served from the site root so its scope covers the whole UI; `--ui-dir`'s own `sw.js` wins.
+async fn sw_js(State(st): State<AppState>) -> Response {
+    let bytes = read_ui_file(st.ui_dir.as_deref(), "sw.js").unwrap_or_else(|| SW_JS.as_bytes().to_vec());
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn pack_asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {

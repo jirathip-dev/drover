@@ -26,3 +26,15 @@ drover serve --bind 127.0.0.1:7780 --drive-secs 30 --ui-dir ~/Projects/drover-ui
 ```
 
 Managed on macOS via LaunchAgent `dev.drover.serve` (`~/Library/LaunchAgents/dev.drover.serve.plist`), storing config in `~/.config/drover/drover.toml` and state in `~/.local/state/drover/drover.db`.
+
+## Web Push alerts
+
+Browsers and installed PWAs can get a push when an owner ask opens or a repo enters rate-limit or recovery mode. Turn sending on with a VAPID subject in `drover.toml`:
+
+```toml
+[push]
+subject = "mailto:you@example.com"   # without it, subscriptions are kept but nothing is sent
+# ttl_secs = 86400
+```
+
+The UI fetches `GET /api/v1/push/vapid-key`, registers `/sw.js`, and posts `PushSubscription.toJSON()` (plus an optional `label`) to `POST /api/v1/push/subscribe`. `DELETE /api/v1/push/subscribe` with `{"endpoint": …}` turns a device off. Subscriptions and the VAPID key live in `drover.db`. Devices the push service reports as gone (404/410) are pruned.

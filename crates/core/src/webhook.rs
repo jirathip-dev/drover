@@ -45,7 +45,7 @@ pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
 }
 
 /// Dispatch an event to all matching configured webhooks (general, zero Cooee hardcoding).
-pub fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data: &Value) {
+pub(crate) fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data: &Value) {
     if webhooks.is_empty() {
         return;
     }

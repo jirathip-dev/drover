@@ -38,12 +38,15 @@ allow_attributes_without_reason = "deny"
 let_underscore_must_use = "deny"
 
 [workspace.dependencies]
+aes-gcm = "0.11.1"
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 drover-laws = { path = "crates/laws" }
 drover-core = { path = "crates/core" }
 drover-server = { path = "crates/server" }
+hkdf = "0.13.0"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

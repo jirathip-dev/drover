@@ -71,6 +71,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/ops/housekeep", post(ops_housekeep))
         .route("/api/v1/ops/jobs-run", post(ops_jobs_run))
         .route("/api/v1/hooks/{repo}", post(hook_trigger))
+        .route("/api/v1/push/vapid-key", get(push_vapid_key))
+        .route("/api/v1/push/subscribe", post(push_subscribe).delete(push_unsubscribe))
         .route("/api/v1/stream", get(stream))
 }
 
@@ -288,6 +290,72 @@ async fn ask_answer(
     st.notify();
     let v = serde_json::to_value(ask).map_err(ApiError::internal)?;
     Ok(Json(v))
+}
+
+async fn push_vapid_key(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let key = st.service.push_vapid_public_key().map_err(ApiError::internal)?;
+    let enabled = st.service.push_enabled().map_err(ApiError::internal)?;
+    Ok(Json(json!({ "key": key, "enabled": enabled })))
+}
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+/// `PushSubscription.toJSON()` plus an optional device `label`.
+#[derive(Deserialize)]
+struct PushSubscribeBody {
+    endpoint: String,
+    keys: PushKeys,
+    label: Option<String>,
+    actor: Option<String>,
+}
+
+async fn push_subscribe(
+    State(st): State<AppState>,
+    Json(body): Json<PushSubscribeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = drover_core::push::PushSubscription {
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+        label: body.label.filter(|l| !l.trim().is_empty()),
+        created_at: 0,
+    };
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let saved = st
+        .service
+        .push_subscribe(&sub, actor)
+        .map_err(ApiError::bad_request_from_err)?;
+    let enabled = st.service.push_enabled().map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({
+        "subscribed": true,
+        "enabled": enabled,
+        "label": saved.label,
+        "created_at": saved.created_at,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribeBody {
+    endpoint: String,
+    actor: Option<String>,
+}
+
+async fn push_unsubscribe(
+    State(st): State<AppState>,
+    Json(body): Json<PushUnsubscribeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.actor.as_deref().unwrap_or("http");
+    let removed = st
+        .service
+        .push_unsubscribe(&body.endpoint, actor)
+        .map_err(ApiError::internal)?;
+    st.notify();
+    Ok(Json(json!({ "removed": removed })))
 }
 
 #[derive(Deserialize)]

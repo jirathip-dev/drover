@@ -1,9 +1,12 @@
 growth = 10
 
 [cargo]
+aes-gcm = "Web Push RFC 8291 aes128gcm payload encryption (#10)"
 anyhow = "required workspace dependency (anyhow)"
 axum = "required workspace dependency (axum)"
 clap = "required workspace dependency (clap)"
+hkdf = "Web Push RFC 8291 key derivation (#10)"
+p256 = "Web Push ECDH and ES256 VAPID signatures (#10)"
 rusqlite = "required workspace dependency (rusqlite)"
 serde = "required workspace dependency (serde)"
 serde_json = "required workspace dependency (serde_json)"

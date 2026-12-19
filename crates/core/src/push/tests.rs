@@ -1,0 +1,201 @@
+use super::*;
+use aes_gcm::aead::Aead;
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::VerifyingKey;
+use std::sync::Mutex;
+
+// RFC 8291 Appendix A.
+const PLAIN: &str = "When I grow up, I want to be a watermelon";
+const AS_PRIVATE: &str = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+pub(crate) const UA_PRIVATE: &str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
+const UA_PUBLIC: &str = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+const SALT: &str = "DGv6ra1nlYgDCS1FRnbzlw";
+pub(crate) const AUTH: &str = "BTBZMqHH6r4Tts7J_aSIgg";
+const BODY: &str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN";
+
+/// The user agent's side of RFC 8291, to read back what `encrypt` produced.
+pub(crate) fn decrypt(body: &[u8], ua: &SecretKey, auth: &[u8]) -> Result<Vec<u8>> {
+    let salt = body.get(..16).ok_or_else(|| anyhow!("short body"))?;
+    let id_len = usize::from(*body.get(20).ok_or_else(|| anyhow!("short body"))?);
+    let as_pub_raw = body.get(21..21 + id_len).ok_or_else(|| anyhow!("short body"))?;
+    let ct = body.get(21 + id_len..).ok_or_else(|| anyhow!("short body"))?;
+    let as_pub = PublicKey::from_sec1_bytes(as_pub_raw).map_err(|_| anyhow!("bad key id"))?;
+    let shared = p256::ecdh::diffie_hellman(ua.to_nonzero_scalar(), as_pub.as_affine());
+    let info = [b"WebPush: info\0".as_slice(), &public_bytes(ua), as_pub_raw].concat();
+    let (mut ikm, mut cek, mut nonce) = ([0u8; 32], [0u8; 16], [0u8; 12]);
+    hkdf(auth, shared.raw_secret_bytes().as_slice(), &info, &mut ikm)?;
+    hkdf(salt, &ikm, b"Content-Encoding: aes128gcm\0", &mut cek)?;
+    hkdf(salt, &ikm, b"Content-Encoding: nonce\0", &mut nonce)?;
+    let mut pt = Aes128Gcm::new(&cek.into())
+        .decrypt(&nonce.into(), ct)
+        .map_err(|_| anyhow!("decrypt"))?;
+    if pt.pop() != Some(2) {
+        bail!("missing last-record delimiter");
+    }
+    Ok(pt)
+}
+
+#[test]
+fn base64url_round_trips_and_accepts_standard_alphabet() -> Result<()> {
+    for len in 0..40usize {
+        let data: Vec<u8> = (0..len).map(|i| u8::try_from(i * 37 % 256).unwrap_or(0)).collect();
+        let enc = b64url_encode(&data);
+        assert!(!enc.contains('=') && !enc.contains('+') && !enc.contains('/'));
+        assert_eq!(b64url_decode(&enc)?, data);
+    }
+    assert_eq!(b64url_encode(b"\xfb\xff"), "-_8");
+    assert_eq!(b64url_decode("+/8=")?, b"\xfb\xff");
+    assert!(b64url_decode("a").is_err());
+    assert!(b64url_decode("ab$d").is_err());
+    Ok(())
+}
+
+#[test]
+fn rfc8291_vector_encrypts_and_decrypts_back() -> Result<()> {
+    let eph = key_from_b64(AS_PRIVATE)?;
+    let ua = key_from_b64(UA_PRIVATE)?;
+    assert_eq!(public_bytes(&ua), b64url_decode(UA_PUBLIC)?);
+    let salt: [u8; 16] = b64url_decode(SALT)?.try_into().map_err(|_| anyhow!("salt"))?;
+    let auth = b64url_decode(AUTH)?;
+    let body = encrypt(&b64url_decode(UA_PUBLIC)?, &auth, PLAIN.as_bytes(), &eph, &salt)?;
+    assert_eq!(b64url_encode(&body), BODY, "RFC 8291 Appendix A");
+    assert_eq!(decrypt(&body, &ua, &auth)?, PLAIN.as_bytes());
+    assert!(
+        decrypt(&body, &ua, &[0; 16]).is_err(),
+        "a wrong auth secret does not decrypt"
+    );
+    Ok(())
+}
+
+#[test]
+fn vapid_jwt_verifies_with_the_public_key() -> Result<()> {
+    let k = generate_key()?;
+    assert_eq!(key_from_b64(&key_to_b64(&k))?.to_bytes(), k.to_bytes());
+    let token = jwt(
+        &k,
+        "https://web.push.apple.com/QGuQyavXutnMH",
+        "mailto:owner@example.com",
+        1_000,
+    );
+    let (msg, sig) = token.rsplit_once('.').ok_or_else(|| anyhow!("no signature"))?;
+    let vk = VerifyingKey::from_sec1_bytes(&public_bytes(&k)).map_err(|_| anyhow!("vk"))?;
+    let sig = Signature::from_slice(&b64url_decode(sig)?).map_err(|_| anyhow!("sig"))?;
+    assert!(vk.verify(msg.as_bytes(), &sig).is_ok(), "ES256 signature verifies");
+    let (h, c) = msg.split_once('.').ok_or_else(|| anyhow!("no claims"))?;
+    let head: serde_json::Value = serde_json::from_slice(&b64url_decode(h)?)?;
+    let claims: serde_json::Value = serde_json::from_slice(&b64url_decode(c)?)?;
+    assert_eq!(head.get("alg").and_then(serde_json::Value::as_str), Some("ES256"));
+    assert_eq!(
+        claims,
+        serde_json::json!({"aud": "https://web.push.apple.com", "exp": 1_000 + 12 * 3600, "sub": "mailto:owner@example.com"})
+    );
+    Ok(())
+}
+
+pub(crate) fn ua_subscription(ua: &SecretKey, endpoint: &str) -> PushSubscription {
+    PushSubscription {
+        endpoint: endpoint.into(),
+        p256dh: b64url_encode(&public_bytes(ua)),
+        auth: AUTH.into(),
+        label: None,
+        created_at: 0,
+    }
+}
+
+#[test]
+fn validate_rejects_bad_subscriptions() -> Result<()> {
+    let ua = key_from_b64(UA_PRIVATE)?;
+    assert!(validate(&ua_subscription(&ua, "https://push.example/ep")).is_ok());
+    assert!(validate(&ua_subscription(&ua, "http://push.example/ep")).is_err());
+    assert!(validate(&ua_subscription(&ua, "https://push.example/e p")).is_err());
+    let mut bad_key = ua_subscription(&ua, "https://push.example/ep");
+    bad_key.p256dh = b64url_encode(&[4u8; 65]);
+    assert!(validate(&bad_key).is_err());
+    let mut bad_auth = ua_subscription(&ua, "https://push.example/ep");
+    bad_auth.auth = b64url_encode(&[1u8; 8]);
+    assert!(validate(&bad_auth).is_err());
+    Ok(())
+}
+
+/// One recorded post: endpoint, headers, encrypted body.
+pub(crate) type Call = (String, Vec<(String, String)>, Vec<u8>);
+
+/// Records each post; answers with a status per endpoint.
+#[derive(Default)]
+pub(crate) struct FakeTransport {
+    pub(crate) calls: Mutex<Vec<Call>>,
+    pub(crate) status: Mutex<std::collections::HashMap<String, u16>>,
+}
+
+impl PushTransport for FakeTransport {
+    fn post(&self, endpoint: &str, headers: &[(String, String)], body: &[u8]) -> Result<u16> {
+        self.calls.lock().map_err(|_| anyhow!("poisoned"))?.push((
+            endpoint.to_string(),
+            headers.to_vec(),
+            body.to_vec(),
+        ));
+        let status = self.status.lock().map_err(|_| anyhow!("poisoned"))?;
+        Ok(status.get(endpoint).copied().unwrap_or(201))
+    }
+}
+
+#[test]
+fn deliver_encrypts_per_device_and_reports_gone_endpoints() -> Result<()> {
+    let ua = key_from_b64(UA_PRIVATE)?;
+    let vapid = generate_key()?;
+    let subs = vec![
+        ua_subscription(&ua, "https://push.example/live"),
+        ua_subscription(&ua, "https://push.example/gone"),
+        ua_subscription(&ua, "https://push.example/broken"),
+    ];
+    let fake = FakeTransport::default();
+    {
+        let mut st = fake.status.lock().map_err(|_| anyhow!("poisoned"))?;
+        st.insert("https://push.example/gone".into(), 410);
+        st.insert("https://push.example/broken".into(), 500);
+    }
+    let msg = PushMessage::for_escalation("demo", Escalation::RateLimit, "1 lane rate-limited");
+    let report = deliver(&subs, &vapid, "mailto:o@example.com", 600, &msg, 1_000, &fake);
+    assert_eq!(report.sent, 1);
+    assert_eq!(report.gone, vec!["https://push.example/gone".to_string()]);
+    assert_eq!(report.errors.len(), 1);
+
+    let calls = fake.calls.lock().map_err(|_| anyhow!("poisoned"))?;
+    let (endpoint, headers, body) = calls.first().ok_or_else(|| anyhow!("no call"))?;
+    assert_eq!(endpoint, "https://push.example/live");
+    let header = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(header("Content-Encoding"), Some("aes128gcm"));
+    assert_eq!(header("TTL"), Some("600"));
+    assert!(header("Authorization").is_some_and(
+        |v| v.starts_with("vapid t=") && v.ends_with(&format!("k={}", b64url_encode(&public_bytes(&vapid))))
+    ));
+    let plain = decrypt(body, &ua, &b64url_decode(AUTH)?)?;
+    let got: PushMessage = serde_json::from_slice(&plain)?;
+    assert_eq!(got, msg);
+    assert_eq!(got.title, "demo is rate-limited");
+    assert_eq!(got.url, "/#lanes");
+    Ok(())
+}
+
+#[test]
+fn ask_message_names_repo_and_issue() {
+    let ask = AskRecord {
+        id: "q7".into(),
+        repo: "demo".into(),
+        issue: Some(4),
+        kind: "escalate".into(),
+        question: "Merge anyway?".into(),
+        options: vec![],
+        status: "open".into(),
+        answer: None,
+        answered_by: None,
+        created_at: 0,
+        answered_at: None,
+    };
+    let m = PushMessage::for_ask(&ask);
+    assert_eq!(m.title, "demo#4 needs you");
+    assert_eq!(m.body, "Merge anyway?");
+    assert_eq!(m.tag, "ask-q7");
+    let fleet = PushMessage::for_ask(&AskRecord { issue: None, ..ask });
+    assert_eq!(fleet.title, "demo needs you");
+}
