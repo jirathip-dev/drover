@@ -35,6 +35,31 @@ pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {
     }
 }
 
+/// Every item of a paged host listing: `fetch(page)` (1-based) until a page comes back empty.
+///
+/// Hosts cap one page (Forgejo at its `MAX_RESPONSE_ITEMS`, often below the asked `limit`), so a short page is not
+/// the end: only an empty one is. A page whose items (by `key`) were all seen already also ends it, so a host that
+/// ignores `page` can't loop forever.
+pub(crate) fn collect_pages<T>(
+    key: impl Fn(&T) -> u64,
+    mut fetch: impl FnMut(u32) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    let mut out: Vec<T> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut page = 1u32;
+    loop {
+        let items = fetch(page)?;
+        let fresh: Vec<T> = items.into_iter().filter(|i| seen.insert(key(i))).collect();
+        if fresh.is_empty() {
+            return Ok(out);
+        }
+        out.extend(fresh);
+        page = page
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("host listing has too many pages"))?;
+    }
+}
+
 /// Read a host timestamp that is either unix seconds or an RFC 3339 string (0 when neither).
 pub(crate) fn parse_timestamp(v: &Value) -> i64 {
     v.as_i64().or_else(|| v.as_str().and_then(parse_rfc3339)).unwrap_or(0)
@@ -85,8 +110,25 @@ pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_rfc3339, parse_timestamp};
+    use super::{collect_pages, parse_rfc3339, parse_timestamp};
+    use anyhow::Result;
     use serde_json::json;
+
+    #[test]
+    fn collects_every_page_past_the_first_hundred() -> Result<()> {
+        // 50 per page, as a Forgejo capped below the asked limit serves them.
+        let all: Vec<u32> = (1..=230).collect();
+        let pages = |page: u32| -> Result<Vec<u32>> {
+            let start = usize::try_from(page.saturating_sub(1))?.saturating_mul(50);
+            Ok(all.iter().skip(start).take(50).copied().collect())
+        };
+        let key = |n: &u32| u64::from(*n);
+        assert_eq!(collect_pages(key, pages)?, all);
+        // A host that ignores `page` ends after its one page instead of looping.
+        assert_eq!(collect_pages(key, |_| Ok(vec![1, 2, 3]))?, vec![1, 2, 3]);
+        assert!(collect_pages(key, |_| -> Result<Vec<u32>> { Err(anyhow::anyhow!("down")) }).is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_host_timestamps() {

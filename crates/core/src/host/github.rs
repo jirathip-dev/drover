@@ -72,6 +72,10 @@ impl GithubHost {
     }
 }
 
+/// `--limit` for `gh issue/pr list`: gh pages through the API itself up to this many, so it is set far past any
+/// real repo to list the whole history (a listing cut at 100 drops old issues the rethink job must see).
+const GH_LIST_LIMIT: &str = "1000000";
+
 impl RepoHost for GithubHost {
     fn provider_name(&self) -> &'static str {
         "github"
@@ -87,7 +91,7 @@ impl RepoHost for GithubHost {
             "--state",
             state,
             "--limit",
-            "100",
+            GH_LIST_LIMIT,
             "--json",
             "number,title,body,state,labels,url,createdAt",
         ])?;
@@ -163,7 +167,7 @@ impl RepoHost for GithubHost {
             "--state",
             state,
             "--limit",
-            "100",
+            GH_LIST_LIMIT,
             "--json",
             "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
         ])?;

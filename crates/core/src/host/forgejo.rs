@@ -115,8 +115,16 @@ impl RepoHost for ForgejoHost {
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         let state = if open_only { "open" } else { "all" };
-        let items: Vec<FjIssue> =
-            self.request_json("GET", &format!("/issues?type=issues&state={state}&limit=100"), None)?;
+        let items: Vec<FjIssue> = super::collect_pages(
+            |i: &FjIssue| i.number,
+            |page| {
+                self.request_json(
+                    "GET",
+                    &format!("/issues?type=issues&state={state}&limit=100&page={page}"),
+                    None,
+                )
+            },
+        )?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
     }
 
@@ -154,7 +162,10 @@ impl RepoHost for ForgejoHost {
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         let state = if open_only { "open" } else { "all" };
-        let items: Vec<FjPr> = self.request_json("GET", &format!("/pulls?state={state}&limit=100"), None)?;
+        let items: Vec<FjPr> = super::collect_pages(
+            |p: &FjPr| p.number,
+            |page| self.request_json("GET", &format!("/pulls?state={state}&limit=100&page={page}"), None),
+        )?;
         Ok(items.into_iter().map(|p| self.map_pr(p)).collect())
     }
 
