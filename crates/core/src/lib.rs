@@ -214,6 +214,405 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged.first().map(|m| m.0), Some(pr.number));
         assert_eq!(merged.first().map(|m| m.1.as_str()), Some(pr.head_sha.as_str()));
+        assert_eq!(issue_state(&fake_host, issue.number)?.as_deref(), Some("closed"));
+        Ok(())
+    }
+
+    fn issue_state(host: &FakeHost, number: u64) -> Result<Option<String>> {
+        host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
+    }
+
+    /// A tracked PR merged on the host outside drover, with `fail_close` making the host refuse to close.
+    fn drive_merged_elsewhere(fail_close: bool) -> Result<(Store, FakeHost, u64)> {
+        let store = Store::open_memory()?;
+        let fake_host = FakeHost::new();
+        let issue = fake_host.create_issue("Merged elsewhere", "", &[])?;
+        store.queue_add("demo", issue.number, Some("Merged elsewhere"), None, "test")?;
+        let pr = fake_host.create_pr("Fix", "Fixes", "drover/issue-1", "staging")?;
+        fake_host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr.number) {
+                p.state = "merged".into();
+                p.issue = Some(issue.number);
+            }
+            s.fail_close_issue = fail_close;
+        })?;
+        let mut entry = store
+            .queue_get("demo", issue.number)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        entry.pr_number = Some(pr.number);
+        entry.stage = IssueStage::Review;
+        store.queue_upsert(&entry)?;
+        let cfg = RepoConfig {
+            slug: "demo".into(),
+            check_cmd: Some("cargo test".into()),
+            ..RepoConfig::default()
+        };
+        crate::drive::drive_repo(
+            "demo",
+            &cfg,
+            &store,
+            &fake_host,
+            &FakeLaneRunner::new(),
+            &DummyWorktree { checks_ok: true },
+            "daemon",
+        )?;
+        assert_eq!(
+            store.queue_get("demo", issue.number)?.map(|e| e.stage),
+            Some(IssueStage::Merged)
+        );
+        Ok((store, fake_host, issue.number))
+    }
+
+    #[test]
+    fn mark_merged_closes_linked_issue_on_host() -> Result<()> {
+        let (store, fake_host, issue) = drive_merged_elsewhere(false)?;
+        assert_eq!(issue_state(&fake_host, issue)?.as_deref(), Some("closed"));
+        assert!(!store
+            .recent_events(Some("demo"), 100)?
+            .iter()
+            .any(|e| e.kind == "close-issue-failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_merged_logs_a_failed_issue_close() -> Result<()> {
+        let (store, fake_host, issue) = drive_merged_elsewhere(true)?;
+        assert_eq!(issue_state(&fake_host, issue)?.as_deref(), Some("open"));
+        assert!(store
+            .recent_events(Some("demo"), 100)?
+            .iter()
+            .any(|e| e.kind == "close-issue-failed" && e.issue == Some(issue)));
+        Ok(())
+    }
+
+    fn waiting_ask(store: &Store, issue: u64) -> Result<crate::model::AskRecord> {
+        store.queue_add("demo", issue, Some("t"), None, "test")?;
+        let mut entry = store
+            .queue_get("demo", issue)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        entry.stage = IssueStage::WaitingAsk;
+        store.queue_upsert(&entry)?;
+        store.create_ask(
+            "demo",
+            Some(issue),
+            "recovery",
+            "Stuck: retry or park?",
+            &["Retry".into(), "Park issue".into()],
+            "drover",
+        )
+    }
+
+    #[test]
+    fn park_answer_parks_issue_and_other_answers_requeue() -> Result<()> {
+        let store = Store::open_memory()?;
+        let parked = waiting_ask(&store, 7)?;
+        store.answer_ask(&parked.id, "park ISSUE", "owner")?;
+        let entry = store.queue_get("demo", 7)?;
+        assert_eq!(entry.as_ref().map(|e| e.stage), Some(IssueStage::Parked));
+        assert!(entry.and_then(|e| e.waiting).is_some_and(|w| w.contains(&parked.id)));
+
+        // The "Park issue" option picked by number parks too.
+        let by_number = waiting_ask(&store, 6)?;
+        store.answer_ask(&by_number.id, "2", "owner")?;
+        assert_eq!(store.queue_get("demo", 6)?.map(|e| e.stage), Some(IssueStage::Parked));
+
+        let retried = waiting_ask(&store, 8)?;
+        store.answer_ask(&retried.id, "Retry", "owner")?;
+        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.stage), Some(IssueStage::Queued));
+
+        // Free text that only starts with "park" is not a park answer.
+        let free_text = waiting_ask(&store, 5)?;
+        store.answer_ask(&free_text.id, "Parking lot is fine, use B", "owner")?;
+        assert_eq!(store.queue_get("demo", 5)?.map(|e| e.stage), Some(IssueStage::Queued));
+        Ok(())
+    }
+
+    /// The options of a real failed-review escalation (round 3 of 3), as `decide` builds them.
+    fn failed_review_escalation_options() -> Result<Vec<String>> {
+        let sha = "7".repeat(40);
+        let mut entry = sample_entry(7, IssueStage::Review);
+        entry.round = 3;
+        entry.pr_number = Some(70);
+        entry.head_sha = Some(sha.clone());
+        entry.last_verdict = Some("FAIL".into());
+        let action = decide(
+            &IssueFacts {
+                entry,
+                pr: Some(green_pr(&sha)),
+                checks: CheckState::Pass,
+                lane_live: false,
+                open_ask: false,
+                integration: "staging".into(),
+                max_rounds: 3,
+                pre_impl: None,
+                verify: false,
+                behind: false,
+                overlap: None,
+            },
+            true,
+            &HashSet::new(),
+        );
+        match action {
+            FlowAction::EscalateAsk { options, .. } => Ok(options),
+            other => Err(anyhow::anyhow!("expected an escalation, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn escalation_park_option_parks_the_issue() -> Result<()> {
+        let options = failed_review_escalation_options()?;
+        let park = options
+            .iter()
+            .position(|o| o.to_ascii_lowercase().starts_with("park"))
+            .ok_or_else(|| anyhow::anyhow!("escalation offers no park option: {options:?}"))?;
+        let store = Store::open_memory()?;
+        for (issue, answer) in [
+            (3, options.get(park).cloned().unwrap_or_default()),
+            (2, (park + 1).to_string()),
+        ] {
+            store.queue_upsert(&sample_entry(issue, IssueStage::WaitingAsk))?;
+            let ask = store.create_ask("demo", Some(issue), "escalate", "Failed review", &options, "drover")?;
+            store.answer_ask(&ask.id, &answer, "owner")?;
+            assert_eq!(
+                store.queue_get("demo", issue)?.map(|e| e.stage),
+                Some(IssueStage::Parked),
+                "answer {answer:?} should park"
+            );
+        }
+        Ok(())
+    }
+
+    /// Answering a drive escalation with "Give one more fix round" must grant that round: the next `decide`
+    /// spawns a fix instead of re-opening the same ask. A hand-made ask leaves `round` alone.
+    #[test]
+    fn one_more_round_answer_grants_a_fix_round() -> Result<()> {
+        let sha = "7".repeat(40);
+        let options = failed_review_escalation_options()?;
+        let store = Store::open_memory()?;
+        let mut entry = sample_entry(7, IssueStage::WaitingAsk);
+        entry.round = 3;
+        entry.pr_number = Some(70);
+        entry.head_sha = Some(sha.clone());
+        entry.last_verdict = Some("FAIL".into());
+        store.queue_upsert(&entry)?;
+        let ask = store.open_or_reuse_ask("demo", Some(7), "escalate", "Failed review", &options, "drover")?;
+        store.answer_ask(&ask.id, "1", "owner")?;
+        let requeued = store
+            .queue_get("demo", 7)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        assert_eq!(requeued.stage, IssueStage::Queued);
+        assert_eq!(requeued.round, 2);
+        let action = decide(
+            &IssueFacts {
+                entry: requeued,
+                pr: Some(green_pr(&sha)),
+                checks: CheckState::Pass,
+                lane_live: false,
+                open_ask: false,
+                integration: "staging".into(),
+                max_rounds: 3,
+                pre_impl: None,
+                verify: false,
+                behind: false,
+                overlap: None,
+            },
+            true,
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(action, FlowAction::SpawnFix { next_round: 3, .. }),
+            "expected fix round 3, got {action:?}"
+        );
+
+        // A hand-made ask (not drive's) requeues without touching `round`.
+        let mut manual = sample_entry(8, IssueStage::WaitingAsk);
+        manual.round = 3;
+        store.queue_upsert(&manual)?;
+        let hand_made = store.create_ask("demo", Some(8), "escalate", "Owner question", &options, "owner")?;
+        store.answer_ask(&hand_made.id, "1", "owner")?;
+        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.round), Some(3));
+        Ok(())
+    }
+
+    /// Only an explicit round-granting option credits a round on a drive ask. Free text, a near-miss park typo,
+    /// "Retry impl lane" and a park answer all leave `round` where it was.
+    #[test]
+    fn only_round_grant_options_credit_a_round() -> Result<()> {
+        let store = Store::open_memory()?;
+        let cases: [(u64, &[&str], &str, u32); 7] = [
+            (
+                20,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                " give ONE more fix round ",
+                2,
+            ),
+            (21, &["Rebase in another fix round", "Park issue"], "1", 2),
+            (
+                22,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                "let me look first",
+                3,
+            ),
+            (
+                23,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                "Parkk",
+                3,
+            ),
+            (24, &["Retry impl lane", "Park issue"], "1", 3),
+            (25, &["Retry impl lane", "Park issue"], "2", 3),
+            (
+                26,
+                &["Give one more fix round", "Park issue for owner inspection"],
+                "2",
+                3,
+            ),
+        ];
+        for (issue, options, answer, want_round) in cases {
+            let mut entry = sample_entry(issue, IssueStage::WaitingAsk);
+            entry.round = 3;
+            store.queue_upsert(&entry)?;
+            let options: Vec<String> = options.iter().map(|o| (*o).to_string()).collect();
+            let ask = store.open_or_reuse_ask("demo", Some(issue), "escalate", "Spent", &options, "drover")?;
+            store.answer_ask(&ask.id, answer, "owner")?;
+            assert_eq!(
+                store.queue_get("demo", issue)?.map(|e| e.round),
+                Some(want_round),
+                "answer {answer:?} to {options:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
+        let store = Store::open_memory()?;
+        let ask = waiting_ask(&store, 4)?;
+        let mut entry = store
+            .queue_get("demo", 4)?
+            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
+        // The issue moved on (a live impl lane) before the owner answered.
+        entry.stage = IssueStage::Impl;
+        store.queue_upsert(&entry)?;
+        store.answer_ask(&ask.id, "Park issue", "owner")?;
+        assert_eq!(store.queue_get("demo", 4)?.map(|e| e.stage), Some(IssueStage::Impl));
+        Ok(())
+    }
+
+    #[test]
+    fn drive_asks_reuse_an_open_ask_for_same_repo_issue_kind() -> Result<()> {
+        let store = Store::open_memory()?;
+        let first = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck: retry or park?", &[], "drover")?;
+        let again = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck again?", &[], "drover")?;
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.question, first.question);
+        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 1);
+
+        // A different kind, or the same kind once the first is answered, opens a fresh ask.
+        let other = store.open_or_reuse_ask("demo", Some(9), "design", "Pick a design", &[], "drover")?;
+        assert_ne!(other.id, first.id);
+        store.answer_ask(&first.id, "Retry", "owner")?;
+        let fresh = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck a third time?", &[], "drover")?;
+        assert_ne!(fresh.id, first.id);
+
+        // Fleet-wide asks (no issue) are never merged together.
+        let a = store.open_or_reuse_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
+        let b = store.open_or_reuse_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
+        assert_ne!(a.id, b.id);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_never_takes_over_an_ask_opened_by_hand() -> Result<()> {
+        let store = Store::open_memory()?;
+        // A person opens an ask by hand (CLI, `/api/v1/asks` or MCP) with the same `(repo, issue, kind)` drive uses.
+        let manual = store.create_ask("demo", Some(5), "escalate", "Should we split this issue?", &[], "cli")?;
+        let drive = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review — proceed?", &[], "drover")?;
+        assert_ne!(drive.id, manual.id, "drive must not reuse a hand-made ask");
+        assert_eq!(drive.question, "Failed review — proceed?");
+        // Drive still dedups against its own card.
+        let again = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review again?", &[], "drover")?;
+        assert_eq!(again.id, drive.id);
+        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_owned_column_is_added_to_an_old_asks_table() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-asks-migrate-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        {
+            let conn = rusqlite::Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE asks (id TEXT PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, kind TEXT NOT NULL,
+                 question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', answer TEXT,
+                 answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER);
+                 INSERT INTO asks (id, repo, issue, kind, question, options, created_at)
+                 VALUES ('q1', 'demo', 2, 'escalate', 'Old card', '[]', 0);",
+            )?;
+        }
+        let store = Store::open(&path)?;
+        // Rows from before the column existed are treated as hand-made and never reused.
+        let drive = store.open_or_reuse_ask("demo", Some(2), "escalate", "New card", &[], "drover")?;
+        assert_ne!(drive.id, "q1");
+        drop(store);
+        drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_asks_are_never_merged_into_an_open_ask() -> Result<()> {
+        let store = Store::open_memory()?;
+        let first = waiting_ask(&store, 3)?;
+        // CLI, `/api/v1/asks` and MCP call `create_ask`: a second question of the same kind keeps its own card.
+        let second = store.create_ask("demo", Some(3), "recovery", "A different question", &[], "owner")?;
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.question, "A different question");
+        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
+        store.answer_ask(&first.id, "Retry", "owner")?;
+        let open = store.list_asks(Some("demo"), true)?;
+        assert_eq!(
+            open.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec![second.id.as_str()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drive_now_waits_for_the_drive_lock() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-drive-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        // Opened the way the CLI and daemon open it: the lock lives next to the state db.
+        let svc = Arc::new(DroverService::open(Config {
+            state_db: dir.join("drover.db"),
+            ..Config::default()
+        })?);
+        let lock_path = dir.join("drive.lock");
+
+        // Another holder (a separate open file description, as a second process would have) owns the lock.
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        holder.lock()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let svc2 = Arc::clone(&svc);
+        let worker = std::thread::spawn(move || {
+            let res = svc2.drive_now(None, "cli").map(|r| r.len());
+            tx.send(()).ok();
+            res
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "drive ran while the lock was held"
+        );
+        holder.unlock()?;
+        drop(holder);
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        let ran = worker.join().map_err(|_| anyhow::anyhow!("drive thread panicked"))??;
+        assert_eq!(ran, 0, "no repos configured");
+        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
