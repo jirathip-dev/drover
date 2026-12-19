@@ -33,7 +33,8 @@ Over the last 14 days of the repo, each of these is one item:
   digest issue, first seen by drover in the window. Drover records when it first sees each line, so on the first
   run every existing line counts as new.
 
-An item already listed in an open `rethink:` issue never counts again.
+An item already listed in a `rethink:` issue, open or closed, never counts again, so a merged rethink is not refiled
+from its own closed children.
 
 ### Subsystems
 

@@ -227,19 +227,22 @@ fn listed_issues(body: &str) -> Vec<u64> {
 /// Every due subsystem of `repo`, most items first.
 ///
 /// `issues` is every issue of the repo (open and closed); `followups` is each unticked digest line with when it
-/// was first seen. Items already listed in an open rethink issue never count, and an item claimed by one due
+/// was first seen. Items already listed in any rethink issue (open or closed) never count again; only an open one
+/// blocks a second issue with its title. An item claimed by one due
 /// subsystem is not counted again toward another in the same run.
 #[must_use]
 pub(crate) fn find_due(repo: &str, issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> Vec<Due> {
     let cutoff = now.saturating_sub(WINDOW_SECS);
-    let open_rethinks: Vec<&HostIssue> = issues
+    let rethinks: Vec<&HostIssue> = issues.iter().filter(|i| i.title.starts_with(TITLE_PREFIX)).collect();
+    let open_titles: HashSet<&str> = rethinks
         .iter()
-        .filter(|i| is_open(i) && i.title.starts_with(TITLE_PREFIX))
+        .filter(|i| is_open(i))
+        .map(|i| i.title.as_str())
         .collect();
-    let open_titles: HashSet<&str> = open_rethinks.iter().map(|i| i.title.as_str()).collect();
-    let listed_nums: HashSet<u64> = open_rethinks.iter().flat_map(|i| listed_issues(&i.body)).collect();
-    let listed_lines_open: HashSet<String> = open_rethinks.iter().flat_map(|i| listed_lines(&i.body)).collect();
-    let listed_in_open = |text: &str| listed_lines_open.contains(text);
+    // Listed in any rethink issue, open or closed: a merged rethink's closed children must not refile it.
+    let listed_nums: HashSet<u64> = rethinks.iter().flat_map(|i| listed_issues(&i.body)).collect();
+    let listed_lines_any: HashSet<String> = rethinks.iter().flat_map(|i| listed_lines(&i.body)).collect();
+    let listed_before = |text: &str| listed_lines_any.contains(text);
 
     let mut items: Vec<Item> = issues
         .iter()
@@ -261,7 +264,7 @@ pub(crate) fn find_due(repo: &str, issues: &[HostIssue], followups: &[(String, i
     items.extend(
         followups
             .iter()
-            .filter(|(line, seen)| *seen >= cutoff && !listed_in_open(line))
+            .filter(|(line, seen)| *seen >= cutoff && !listed_before(line))
             .map(|(line, _)| Item {
                 issue: None,
                 text: line.clone(),
@@ -739,6 +742,35 @@ mod tests {
         let due = find_due("demo", &issues, &[], NOW);
         let keys: Vec<Option<u64>> = due.iter().flat_map(|d| d.items.iter().map(|i| i.issue)).collect();
         assert_eq!(keys, vec![Some(1), Some(2), Some(6)]);
+    }
+
+    #[test]
+    fn items_of_a_closed_rethink_never_refile_it() {
+        let closed = |mut i: HostIssue| {
+            i.state = "closed".into();
+            i
+        };
+        let line = "drive stalls crates/core/src/drive.rs".to_string();
+        let mut rethink = bug(
+            9,
+            &format!("## Items\n- #1 bug 1\n- #2 bug 2\n- {line} ([follow-ups](https://x/1))"),
+            0,
+        );
+        rethink.title = "rethink: demo core::drive".into();
+        rethink.labels = vec!["architect".into()];
+        let mut issues = vec![
+            closed(bug(1, "crates/core/src/drive.rs", 1)),
+            closed(bug(2, "crates/core/src/drive.rs", 1)),
+            closed(rethink),
+        ];
+        let lines = vec![(line, NOW - DAY)];
+        // Merged and closed: its closed children and its listed line stay inside the window but never count again.
+        assert_eq!(find_due("demo", &issues, &lines, NOW).len(), 0);
+        // New bugs in the same subsystem still file a fresh rethink once the old one is closed.
+        issues.extend([1, 2, 3].map(|d| bug(10 + d, "crates/core/src/drive.rs", 1)));
+        let due = find_due("demo", &issues, &lines, NOW);
+        let keys: Vec<Option<u64>> = due.iter().flat_map(|d| d.items.iter().map(|i| i.issue)).collect();
+        assert_eq!(keys, vec![Some(11), Some(12), Some(13)]);
     }
 
     #[test]
