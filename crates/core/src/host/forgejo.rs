@@ -81,6 +81,7 @@ impl ForgejoHost {
             state: r.state,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             url,
+            created_at: super::parse_rfc3339(&r.created_at).unwrap_or(0),
         }
     }
 
@@ -119,6 +120,20 @@ impl RepoHost for ForgejoHost {
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
     }
 
+    fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
+        let items: Vec<FjIssue> = super::collect_pages(
+            |i: &FjIssue| i.number,
+            |page| {
+                self.request_json(
+                    "GET",
+                    &format!("/issues?type=issues&state=all&limit=100&page={page}"),
+                    None,
+                )
+            },
+        )?;
+        Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
+    }
+
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
         let item: FjIssue = self.request_json("GET", &format!("/issues/{number}"), None)?;
         Ok(self.map_issue(item))
@@ -136,6 +151,12 @@ impl RepoHost for ForgejoHost {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         let payload = json!({ "body": body });
         let _: Value = self.request_json("POST", &format!("/issues/{number}/comments"), Some(&payload))?;
+        Ok(())
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let payload = json!({ "body": body });
+        let _: Value = self.request_json("PATCH", &format!("/issues/{number}"), Some(&payload))?;
         Ok(())
     }
 
@@ -224,6 +245,8 @@ struct FjIssue {
     labels: Vec<FjLabel>,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Deserialize)]

@@ -84,6 +84,7 @@ impl AnvilHost {
             state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
             labels,
             url: format!("{}/issues/{number}", self.web_base),
+            created_at: v.get("created_at").map_or(0, super::parse_timestamp),
         })
     }
 
@@ -156,6 +157,15 @@ impl RepoHost for AnvilHost {
             "POST",
             &format!("/repos/{}/issues/{number}/comments", self.repo),
             Some(&json!({ "author": "drover", "body": body })),
+        )?;
+        Ok(())
+    }
+
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.repo),
+            Some(&json!({ "body": body, "actor": "drover" })),
         )?;
         Ok(())
     }
@@ -252,6 +262,32 @@ impl RepoHost for AnvilHost {
             &format!("/repos/{}/prs/{pr_number}/merge", self.repo),
             Some(&json!({ "allow_main": false, "actor": "drover" })),
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AnvilHost;
+    use anyhow::Result;
+    use serde_json::json;
+
+    /// Anvil serializes `Issue::created_at` as unix seconds under that name (anvil `crates/core/src/model.rs`); a
+    /// rename would zero it here, and the rethink window would then drop every issue.
+    #[test]
+    fn anvil_issue_json_keeps_created_at() -> Result<()> {
+        let host = AnvilHost {
+            api_base: "http://anvil.local/api".into(),
+            web_base: "http://anvil.local/demo".into(),
+            repo: "demo".into(),
+        };
+        let v = json!({
+            "repo": "demo", "number": 7, "title": "t", "body": "b", "state": "open", "labels": ["bug"],
+            "created_at": 1_797_674_400_i64, "updated_at": 1_797_674_500_i64, "closed_at": null
+        });
+        let issue = host.parse_issue(&v)?;
+        assert_eq!(issue.created_at, 1_797_674_400);
+        assert_eq!(issue.labels, vec!["bug".to_string()]);
         Ok(())
     }
 }

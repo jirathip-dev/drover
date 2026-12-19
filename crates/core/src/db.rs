@@ -1,10 +1,97 @@
 use crate::model::{AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS};
+use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Every table and index of the state store (idempotent).
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
+
+    CREATE TABLE IF NOT EXISTS queue_items (
+        repo TEXT NOT NULL,
+        issue INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'queued',
+        round INTEGER NOT NULL DEFAULT 0,
+        blocked_by TEXT NOT NULL DEFAULT '[]',
+        lane TEXT,
+        pr_number INTEGER,
+        pr_url TEXT,
+        issue_url TEXT,
+        title TEXT,
+        head_sha TEXT,
+        failed_heads TEXT NOT NULL DEFAULT '[]',
+        last_verdict TEXT,
+        waiting TEXT,
+        updated_at INTEGER NOT NULL,
+        workflow TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (repo, issue)
+    );
+    CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
+
+    CREATE TABLE IF NOT EXISTS asks (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        kind TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        answer TEXT,
+        answered_by TEXT,
+        created_at INTEGER NOT NULL,
+        answered_at INTEGER,
+        drive_owned INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS agent_keys (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS followup_seen (
+        repo TEXT NOT NULL,
+        line TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        PRIMARY KEY (repo, line)
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        label TEXT,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_vapid (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        private_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_escalations (
+        repo TEXT PRIMARY KEY,
+        rate_limited INTEGER NOT NULL,
+        recovery INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );";
 
 pub struct Store {
     conn: Connection,
@@ -27,64 +114,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                data TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
-            CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
-
-            CREATE TABLE IF NOT EXISTS queue_items (
-                repo TEXT NOT NULL,
-                issue INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                stage TEXT NOT NULL DEFAULT 'queued',
-                round INTEGER NOT NULL DEFAULT 0,
-                blocked_by TEXT NOT NULL DEFAULT '[]',
-                lane TEXT,
-                pr_number INTEGER,
-                pr_url TEXT,
-                issue_url TEXT,
-                title TEXT,
-                head_sha TEXT,
-                failed_heads TEXT NOT NULL DEFAULT '[]',
-                last_verdict TEXT,
-                waiting TEXT,
-                updated_at INTEGER NOT NULL,
-                workflow TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY (repo, issue)
-            );
-            CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
-
-            CREATE TABLE IF NOT EXISTS asks (
-                id TEXT PRIMARY KEY,
-                repo TEXT NOT NULL,
-                issue INTEGER,
-                kind TEXT NOT NULL,
-                question TEXT NOT NULL,
-                options TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                answer TEXT,
-                answered_by TEXT,
-                created_at INTEGER NOT NULL,
-                answered_at INTEGER,
-                drive_owned INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status, created_at ASC);
-
-            CREATE TABLE IF NOT EXISTS agent_keys (
-                name TEXT PRIMARY KEY,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at INTEGER NOT NULL,
-                revoked_at INTEGER
-            );",
-        )?;
+        conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
@@ -95,6 +125,37 @@ impl Store {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+    }
+
+    /// When each follow-up digest line of `repo` was first seen, recording `now` for lines not seen before.
+    ///
+    /// `lines` is the digest's whole unticked list: a line no longer in it (ticked or removed) is forgotten, so if
+    /// it comes back with the same text it counts as new instead of reusing a first-seen time outside the window.
+    pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
+        let known: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT line FROM followup_seen WHERE repo = ?1")?;
+            let rows = stmt.query_map(params![repo], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for gone in known.iter().filter(|k| !lines.contains(k)) {
+            self.conn.execute(
+                "DELETE FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, gone],
+            )?;
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO followup_seen (repo, line, first_seen) VALUES (?1, ?2, ?3)",
+                params![repo, line, now],
+            )?;
+            out.push(self.conn.query_row(
+                "SELECT first_seen FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, line],
+                |r| r.get(0),
+            )?);
+        }
+        Ok(out)
     }
 
     pub fn append_event(
@@ -130,7 +191,38 @@ impl Store {
         })
     }
 
-    pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
+    /// Whether `repo` has an event of `kind` on `issue`.
+    pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, i64::try_from(issue)?, kind],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// When `repo`'s job event `kind` (`job-<name>`) last recorded a completed run, over the whole event log.
+    ///
+    /// A run that errored (`"status": "error"` or an `"error"` key) is not a completed run: it is skipped, so the
+    /// job is retried instead of waiting out its interval. A run that completed with findings still counts.
+    pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
+        let mut rows = stmt.query(params![repo, kind])?;
+        while let Some(row) = rows.next()? {
+            let ts: i64 = row.get(0)?;
+            let data: String = row.get(1)?;
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            let errored = v.get("status").and_then(Value::as_str) == Some("error") || v.get("error").is_some();
+            if !errored {
+                return Ok(Some(ts));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;
         let since_1d = now - day;
@@ -672,6 +764,94 @@ impl Store {
             params![now, name],
         )?;
         Ok(n > 0)
+    }
+
+    /// Adds or replaces the subscription for its endpoint.
+    pub fn push_subscribe(&self, sub: &PushSubscription) -> Result<PushSubscription> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label, created_at = excluded.created_at",
+            params![sub.endpoint, sub.p256dh, sub.auth, sub.label, now],
+        )?;
+        Ok(PushSubscription {
+            created_at: now,
+            ..sub.clone()
+        })
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])?;
+        Ok(n > 0)
+    }
+
+    pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT endpoint, p256dh, auth, label, created_at FROM push_subscriptions ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PushSubscription {
+                endpoint: r.get(0)?,
+                p256dh: r.get(1)?,
+                auth: r.get(2)?,
+                label: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// The stored VAPID private key (base64url scalar), storing `fresh` first if none exists yet.
+    pub(crate) fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO push_vapid (id, private_key, created_at) VALUES (1, ?1, ?2)",
+            params![fresh, Self::now_ts()],
+        )?;
+        self.push_vapid_key()?
+            .ok_or_else(|| anyhow!("VAPID key missing after insert"))
+    }
+
+    /// Stores `repo`'s (rate-limited, recovery) state and returns `(previous, stored)`; the previous state is
+    /// `(false, false)` if none, so an escalation push fires once on entry even across daemon restarts. A
+    /// `rate_limited` of `None` (unknown this tick) keeps the previous value.
+    pub(crate) fn push_escalation_swap(
+        &self,
+        repo: &str,
+        rate_limited: Option<bool>,
+        recovery: bool,
+    ) -> Result<((bool, bool), (bool, bool))> {
+        let before: (bool, bool) = self
+            .conn
+            .query_row(
+                "SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1",
+                params![repo],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let now = (rate_limited.unwrap_or(before.0), recovery);
+        self.conn.execute(
+            "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo) DO UPDATE SET
+                rate_limited = excluded.rate_limited, recovery = excluded.recovery, updated_at = excluded.updated_at",
+            params![repo, now.0, now.1, Self::now_ts()],
+        )?;
+        Ok((before, now))
+    }
+
+    pub fn push_vapid_key(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT private_key FROM push_vapid WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
     }
 }
 
