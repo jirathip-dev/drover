@@ -1,4 +1,6 @@
-use crate::config::RepoConfig;
+use crate::config::{ProviderKind, RepoConfig};
+use crate::host::anvil::AnvilHost;
+use crate::repo_ctx::RepoConventions;
 use crate::db::Store;
 use crate::flow::{
     decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts,
@@ -282,7 +284,11 @@ pub fn drive_repo(
                     .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
-                let Some(check_cmd) = cfg.check_cmd.as_deref() else {
+                let branch_chk = matched_pr.as_ref().map(|p| p.head_branch.clone()).unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                let cwd_chk = worktrees.prepare(repo_name, cfg, entry.issue, &branch_chk)?;
+                let conv_chk = RepoConventions::load(&cwd_chk);
+                let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd_chk);
+                let Some(check_cmd) = resolved_cmd.as_deref() else {
                     // No local check_cmd configured — mark status pass so review can proceed.
                     let _ = host.post_commit_status(
                         &head_sha,
@@ -440,6 +446,15 @@ pub fn drive_repo(
                     actor,
                     &json!({"pr": pr_number, "head_sha": sha_str, "integration": cfg.integration}),
                 )?;
+                if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {
+                    if let Ok(ah) = AnvilHost::from_config(cfg) {
+                        for m in &cfg.mirror {
+                            if m.branch == cfg.integration {
+                                let _ = ah.trigger_mirror(&m.remote_url, &m.branch, m.leak_check);
+                            }
+                        }
+                    }
+                }
                 report.actions.push(format!(
                     "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
                     entry.issue, cfg.integration

@@ -8,6 +8,7 @@ use crate::model::{
     StatusSnapshot,
 };
 use crate::shed::{LaneRunner, ShedRunner};
+use crate::webhook;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -183,7 +184,11 @@ impl DroverService {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
-        self.with_store(|s| s.create_ask(repo, issue, kind, question, options, actor))
+        let ask = self.with_store(|s| s.create_ask(repo, issue, kind, question, options, actor))?;
+        if let Ok(v) = serde_json::to_value(&ask) {
+            webhook::dispatch(&self.config.webhook, "ask.opened", repo, v);
+        }
+        Ok(ask)
     }
 
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
@@ -191,7 +196,11 @@ impl DroverService {
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
-        self.with_store(|s| s.answer_ask(id, choice, actor))
+        let ask = self.with_store(|s| s.answer_ask(id, choice, actor))?;
+        if let Ok(v) = serde_json::to_value(&ask) {
+            webhook::dispatch(&self.config.webhook, "ask.answered", &ask.repo, v);
+        }
+        Ok(ask)
     }
 
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
@@ -251,6 +260,13 @@ impl DroverService {
                     actor,
                 )
             })?;
+            for act in &rep.actions {
+                if act.contains("merged PR #") {
+                    webhook::dispatch(&self.config.webhook, "pr.merged", &name, serde_json::json!({ "summary": act }));
+                } else if act.contains("escalated ask") {
+                    webhook::dispatch(&self.config.webhook, "ask.opened", &name, serde_json::json!({ "summary": act }));
+                }
+            }
             reports.push(rep);
         }
         Ok(reports)

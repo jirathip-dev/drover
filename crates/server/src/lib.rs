@@ -12,10 +12,15 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub fn build_router(service: Arc<DroverService>) -> (Router, broadcast::Sender<()>) {
+    build_router_with_ui(service, None)
+}
+
+pub fn build_router_with_ui(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) -> (Router, broadcast::Sender<()>) {
     let (events_tx, _) = broadcast::channel(64);
     let state = AppState {
         service,
         events_tx: events_tx.clone(),
+        ui_dir,
     };
     let router = Router::new()
         .merge(api::router())
@@ -29,8 +34,9 @@ pub async fn serve(
     service: Arc<DroverService>,
     bind: &str,
     drive_interval_secs: u64,
+    ui_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let (router, events_tx) = build_router(Arc::clone(&service));
+    let (router, events_tx) = build_router_with_ui(Arc::clone(&service), ui_dir);
 
     if drive_interval_secs > 0 {
         let svc = Arc::clone(&service);
@@ -49,7 +55,7 @@ pub async fn serve(
 
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!("drover-v2 listening on http://{addr}");
+    eprintln!("drover listening on http://{addr}");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -102,6 +108,10 @@ mod tests {
                 max_rounds: 3,
                 auto_recovery: true,
                 paused: false,
+                heavy: false,
+                serial: Vec::new(),
+                roles: vec!["impl".into(), "rev".into()],
+                mirror: Vec::new(),
                 agent: "claude".into(),
                 model: None,
                 review_agent: None,

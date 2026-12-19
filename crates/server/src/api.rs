@@ -8,6 +8,7 @@ use drover_v2_core::DroverService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -18,6 +19,7 @@ use tokio_stream::StreamExt;
 pub struct AppState {
     pub service: Arc<DroverService>,
     pub events_tx: broadcast::Sender<()>,
+    pub ui_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -64,6 +66,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/prs", get(prs_list))
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
         .route("/api/v1/drive", post(drive_now))
+        .route("/api/v1/hooks/{repo}", post(hook_trigger))
         .route("/api/v1/stream", get(stream))
 }
 
@@ -406,4 +409,18 @@ async fn stream(
             .interval(Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+async fn hook_trigger(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let tx = st.events_tx.clone();
+    let repo_clone = repo.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || svc.drive_now(Some(&repo_clone), "webhook")).await;
+        let _ = tx.send(());
+    });
+    Ok(Json(json!({ "accepted": true, "repo": repo })))
 }

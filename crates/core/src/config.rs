@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
+    Anvil,
     Forgejo,
     Github,
 }
@@ -13,10 +14,29 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Anvil => "anvil",
             Self::Forgejo => "forgejo",
             Self::Github => "github",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorConfig {
+    pub remote_url: String,
+    #[serde(default = "default_main")]
+    pub branch: String,
+    #[serde(default = "default_true")]
+    pub leak_check: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub secret: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +49,10 @@ pub struct Config {
     pub shed_socket: PathBuf,
     #[serde(default = "default_bind")]
     pub bind: String,
+    #[serde(default = "default_max_heavy")]
+    pub max_heavy: usize,
+    #[serde(default)]
+    pub webhook: Vec<WebhookConfig>,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
 }
@@ -36,24 +60,24 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub provider: ProviderKind,
-    /// `owner/repo` on GitHub or Forgejo.
+    /// Repo name on Anvil, or `owner/repo` on GitHub / Forgejo.
     pub slug: String,
-    /// Forgejo base URL, e.g. `http://127.0.0.1:3300` (for API calls).
+    /// API base URL (Anvil defaults to `http://127.0.0.1:7781`; Forgejo to `http://127.0.0.1:3300`).
     #[serde(default)]
     pub api_url: Option<String>,
-    /// Public/tailnet web URL for links in the UI, e.g. `https://mini.ts.net:3443`.
+    /// Public/tailnet web URL for links in the UI.
     #[serde(default)]
     pub web_url: Option<String>,
-    /// Path to a 0600 file containing the Forgejo/GitHub API token.
+    /// Path to a 0600 file containing API token (if needed by Forgejo/GitHub).
     #[serde(default)]
     pub token_file: Option<PathBuf>,
-    /// Git clone/push URL (defaults to Forgejo/GitHub HTTPS URL).
+    /// Git clone/push URL (Anvil defaults to `~/forge/<repo>.git`).
     #[serde(default)]
     pub clone_url: Option<String>,
     /// Target integration branch (default: `staging`).
     #[serde(default = "default_integration")]
     pub integration: String,
-    /// Shell check command run inside the lane worktree (e.g. `./.gatekeeper/run`).
+    /// Explicit check command (otherwise auto-detects `.gatekeeper/run` or `.gatekeeper/config.toml`).
     #[serde(default)]
     pub check_cmd: Option<String>,
     /// Max concurrent in-flight issues (default: 4).
@@ -68,6 +92,18 @@ pub struct RepoConfig {
     /// Pause scheduling new work for this repo.
     #[serde(default)]
     pub paused: bool,
+    /// Mark repo builds as heavy (subject to global `max_heavy` cap).
+    #[serde(default)]
+    pub heavy: bool,
+    /// Named serial locks (repos sharing a lock do not spawn conflicting lanes concurrently).
+    #[serde(default)]
+    pub serial: Vec<String>,
+    /// Enabled workflow roles (defaults to `["impl", "rev"]`; can include `design`, `architect`, `verify`).
+    #[serde(default = "default_roles")]
+    pub roles: Vec<String>,
+    /// External git mirrors to push (with leak check) after merges.
+    #[serde(default)]
+    pub mirror: Vec<MirrorConfig>,
     /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -88,6 +124,15 @@ impl RepoConfig {
         }
         match self.provider {
             ProviderKind::Github => format!("https://github.com/{}", self.slug),
+            ProviderKind::Anvil => {
+                let base = self
+                    .api_url
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:7781")
+                    .trim_end_matches('/');
+                let repo = self.slug.rsplit('/').next().unwrap_or(&self.slug);
+                format!("{base}/api/v1/repos/{repo}")
+            }
             ProviderKind::Forgejo => {
                 let base = self
                     .api_url
@@ -105,6 +150,14 @@ impl RepoConfig {
         }
         match self.provider {
             ProviderKind::Github => format!("https://github.com/{}.git", self.slug),
+            ProviderKind::Anvil => {
+                let repo = self.slug.rsplit('/').next().unwrap_or(&self.slug);
+                home_dir()
+                    .join("forge")
+                    .join(format!("{repo}.git"))
+                    .display()
+                    .to_string()
+            }
             ProviderKind::Forgejo => {
                 let base = self
                     .api_url
@@ -138,6 +191,8 @@ impl Default for Config {
             work_dir: default_work_dir(),
             shed_socket: default_shed_socket(),
             bind: default_bind(),
+            max_heavy: default_max_heavy(),
+            webhook: Vec::new(),
             repo: BTreeMap::new(),
         }
     }
@@ -145,14 +200,14 @@ impl Default for Config {
 
 impl Config {
     pub fn default_path() -> PathBuf {
-        home_dir().join(".config/drover-v2/drover.toml")
+        home_dir().join(".config/drover/drover.toml")
     }
 
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Self = toml::from_str(&raw)
-            .with_context(|| format!("parsing config {}", path.display()))?;
+        let mut cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
@@ -193,11 +248,11 @@ pub fn expand_tilde(p: &Path) -> PathBuf {
 }
 
 fn default_state_db() -> PathBuf {
-    home_dir().join(".local/state/drover-v2/state.db")
+    home_dir().join(".local/state/drover/drover.db")
 }
 
 fn default_work_dir() -> PathBuf {
-    home_dir().join(".local/share/drover-v2/work")
+    home_dir().join(".local/share/drover-work")
 }
 
 fn default_shed_socket() -> PathBuf {
@@ -217,8 +272,16 @@ fn default_integration() -> String {
     "staging".into()
 }
 
+fn default_main() -> String {
+    "main".into()
+}
+
 fn default_cap() -> usize {
     4
+}
+
+fn default_max_heavy() -> usize {
+    2
 }
 
 fn default_max_rounds() -> u32 {
@@ -227,6 +290,10 @@ fn default_max_rounds() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_roles() -> Vec<String> {
+    vec!["impl".into(), "rev".into()]
 }
 
 fn default_agent() -> String {

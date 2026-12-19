@@ -4,7 +4,9 @@ pub mod drive;
 pub mod flow;
 pub mod host;
 pub mod model;
+pub mod repo_ctx;
 pub mod service;
+pub mod webhook;
 pub use service::DroverService;
 pub mod shed;
 pub mod worktree;
@@ -152,6 +154,10 @@ mod tests {
                 max_rounds: 3,
                 auto_recovery: true,
                 paused: false,
+                heavy: false,
+                serial: Vec::new(),
+                roles: vec!["impl".into(), "rev".into()],
+                mirror: Vec::new(),
                 agent: "claude".into(),
                 model: None,
                 review_agent: None,

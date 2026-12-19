@@ -1,3 +1,4 @@
+pub mod anvil;
 pub mod fake;
 pub mod forgejo;
 pub mod github;
@@ -32,6 +33,7 @@ pub trait RepoHost: Send + Sync {
 
 pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {
     match cfg.provider {
+        ProviderKind::Anvil => Ok(Box::new(anvil::AnvilHost::from_config(cfg)?)),
         ProviderKind::Forgejo => Ok(Box::new(forgejo::ForgejoHost::from_config(cfg)?)),
         ProviderKind::Github => Ok(Box::new(github::GithubHost::from_config(cfg)?)),
     }

@@ -159,7 +159,7 @@ pub fn handle_request(
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
-                    "name": "drover-v2",
+                    "name": "drover",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),

@@ -1,0 +1,9 @@
+[layers]
+laws = ["crates/laws"]
+core = ["crates/core"]
+server = ["crates/server"]
+cli = ["crates/cli"]
+
+[forbid]
+laws = ["drover-v2-core", "drover-v2-server"]
+core = ["drover-v2-server"]

@@ -1,0 +1,255 @@
+use crate::config::RepoConfig;
+use crate::host::RepoHost;
+use crate::model::{CheckState, HostIssue, HostPr};
+use anyhow::{anyhow, bail, Context, Result};
+use drover_laws::merge::MayMerge;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// RepoHost adapter for Anvil (standalone headless local git forge).
+pub struct AnvilHost {
+    api_base: String,
+    web_base: String,
+    repo: String,
+}
+
+impl AnvilHost {
+    pub fn from_config(cfg: &RepoConfig) -> Result<Self> {
+        let api_base = cfg
+            .api_url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:7781")
+            .trim_end_matches('/')
+            .to_string();
+        let web_base = cfg.web_base();
+        let repo = cfg
+            .slug
+            .rsplit('/')
+            .next()
+            .unwrap_or(&cfg.slug)
+            .to_string();
+        Ok(Self {
+            api_base,
+            web_base,
+            repo,
+        })
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}/api/v1{path}", self.api_base);
+        let mut cmd = Command::new("curl");
+        cmd.args(["-sS", "--max-time", "15", "-w", "\n%{http_code}", "-X", method]);
+        if body.is_some() {
+            cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
+        }
+        cmd.arg(&url)
+            .stdin(if body.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().with_context(|| format!("curl {method} {url}"))?;
+        if let Some(val) = body {
+            let payload = serde_json::to_string(val)?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(payload.as_bytes())?;
+            }
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("curl {method} {url} failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let (resp_body, code_str) = raw
+            .rsplit_once('\n')
+            .ok_or_else(|| anyhow!("unexpected curl response from {url}"))?;
+        let status: u16 = code_str.trim().parse().unwrap_or(500);
+        if status >= 400 {
+            bail!("anvil HTTP {status} on {method} {path}: {}", resp_body.trim());
+        }
+        if resp_body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(resp_body)
+            .with_context(|| format!("parsing JSON from anvil {method} {path}"))
+    }
+
+    fn parse_issue(&self, v: &Value) -> Result<HostIssue> {
+        let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing issue number"))?;
+        let labels = v
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+            .unwrap_or_default();
+        Ok(HostIssue {
+            number,
+            title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+            body: v.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+            state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
+            labels,
+            url: format!("{}/issues/{number}", self.web_base),
+        })
+    }
+
+    fn parse_pr(&self, v: &Value) -> Result<HostPr> {
+        let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing pr number"))?;
+        Ok(HostPr {
+            number,
+            title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+            body: v.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+            state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
+            head_branch: v.get("head_branch").and_then(Value::as_str).unwrap_or("").to_string(),
+            head_sha: v.get("head_sha").and_then(Value::as_str).unwrap_or("").to_string(),
+            base_branch: v.get("base_branch").and_then(Value::as_str).unwrap_or("staging").to_string(),
+            mergeable: true,
+            draft: false,
+            url: format!("{}/pulls/{number}", self.web_base),
+        })
+    }
+
+    pub fn trigger_mirror(&self, remote_url: &str, branch: &str, leak_check: bool) -> Result<String> {
+        let v = self.request(
+            "POST",
+            &format!("/repos/{}/mirror", self.repo),
+            Some(&json!({
+                "remote_url": remote_url,
+                "branch": branch,
+                "leak_check": leak_check,
+                "actor": "drover"
+            })),
+        )?;
+        Ok(v.get("sha").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+}
+
+impl RepoHost for AnvilHost {
+    fn provider_name(&self) -> &'static str {
+        "anvil"
+    }
+
+    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
+        let v = self.request("GET", &format!("/repos/{}/issues?open={open_only}", self.repo), None)?;
+        let arr = v.as_array().ok_or_else(|| anyhow!("expected issues array"))?;
+        arr.iter().map(|i| self.parse_issue(i)).collect()
+    }
+
+    fn get_issue(&self, number: u64) -> Result<HostIssue> {
+        let v = self.request("GET", &format!("/repos/{}/issues/{number}", self.repo), None)?;
+        self.parse_issue(&v)
+    }
+
+    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
+        let v = self.request(
+            "POST",
+            &format!("/repos/{}/issues", self.repo),
+            Some(&json!({ "title": title, "body": body, "labels": labels, "actor": "drover" })),
+        )?;
+        self.parse_issue(&v)
+    }
+
+    fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
+        let _ = self.request(
+            "POST",
+            &format!("/repos/{}/issues/{number}/comments", self.repo),
+            Some(&json!({ "author": "drover", "body": body })),
+        )?;
+        Ok(())
+    }
+
+    fn close_issue(&self, number: u64) -> Result<()> {
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.repo),
+            Some(&json!({ "state": "closed", "actor": "drover" })),
+        )?;
+        Ok(())
+    }
+
+    fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
+        let v = self.request("GET", &format!("/repos/{}/prs?open={open_only}", self.repo), None)?;
+        let arr = v.as_array().ok_or_else(|| anyhow!("expected prs array"))?;
+        arr.iter().map(|p| self.parse_pr(p)).collect()
+    }
+
+    fn get_pr(&self, number: u64) -> Result<HostPr> {
+        let v = self.request("GET", &format!("/repos/{}/prs/{number}", self.repo), None)?;
+        self.parse_pr(&v)
+    }
+
+    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
+        let v = self.request(
+            "POST",
+            &format!("/repos/{}/prs", self.repo),
+            Some(&json!({
+                "head_branch": head,
+                "base_branch": base,
+                "title": title,
+                "body": body,
+                "actor": "drover"
+            })),
+        )?;
+        self.parse_pr(&v)
+    }
+
+    fn pr_diff(&self, number: u64) -> Result<String> {
+        let v = self.request("GET", &format!("/repos/{}/prs/{number}/diff", self.repo), None)?;
+        Ok(v.get("diff").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+
+    fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
+        if pr.head_sha.is_empty() {
+            return Ok(CheckState::None);
+        }
+        let v = self.request("GET", &format!("/repos/{}/checks/{}", self.repo, pr.head_sha), None)?;
+        let Some(arr) = v.as_array() else {
+            return Ok(CheckState::None);
+        };
+        if arr.is_empty() {
+            return Ok(CheckState::None);
+        }
+        let mut any_pending = false;
+        for run in arr {
+            match run.get("state").and_then(Value::as_str).unwrap_or("") {
+                "fail" | "failure" | "error" => return Ok(CheckState::Fail),
+                "pending" | "running" => any_pending = true,
+                _ => {}
+            }
+        }
+        Ok(if any_pending { CheckState::Pending } else { CheckState::Pass })
+    }
+
+    fn post_commit_status(
+        &self,
+        sha: &str,
+        state: &str,
+        context: &str,
+        description: &str,
+    ) -> Result<()> {
+        let norm = match state {
+            "success" | "pass" => "pass",
+            "failure" | "error" | "fail" => "fail",
+            _ => "pending",
+        };
+        let _ = self.request(
+            "POST",
+            &format!("/repos/{}/checks/{sha}", self.repo),
+            Some(&json!({
+                "name": context,
+                "state": norm,
+                "summary": description,
+                "actor": "drover"
+            })),
+        )?;
+        Ok(())
+    }
+
+    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+        let _proof_head = grant.head();
+        let _ = self.request(
+            "POST",
+            &format!("/repos/{}/prs/{pr_number}/merge", self.repo),
+            Some(&json!({ "allow_main": false, "actor": "drover" })),
+        )?;
+        Ok(())
+    }
+}

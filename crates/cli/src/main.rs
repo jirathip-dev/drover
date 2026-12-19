@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "drover-v2", about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration")]
+#[command(name = "drover", about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration")]
 struct Cli {
-    /// Path to drover.toml (defaults to ~/.config/drover-v2/drover.toml)
+    /// Path to drover.toml (defaults to ~/.config/drover/drover.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -22,6 +22,7 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliProvider {
+    Anvil,
     Forgejo,
     Github,
 }
@@ -29,6 +30,7 @@ enum CliProvider {
 impl From<CliProvider> for ProviderKind {
     fn from(p: CliProvider) -> Self {
         match p {
+            CliProvider::Anvil => Self::Anvil,
             CliProvider::Forgejo => Self::Forgejo,
             CliProvider::Github => Self::Github,
         }
@@ -60,6 +62,10 @@ enum Cmd {
         check_cmd: Option<String>,
         #[arg(long, default_value_t = 4)]
         max_in_flight: usize,
+        #[arg(long)]
+        paused: bool,
+        #[arg(long)]
+        heavy: bool,
         #[arg(long, default_value = "claude")]
         agent: String,
         #[arg(long)]
@@ -111,6 +117,9 @@ enum Cmd {
         /// Background drive interval in seconds (0 disables automatic ticks)
         #[arg(long, default_value_t = 30)]
         drive_secs: u64,
+        /// Optional external UI dist directory (e.g. drover-ui/dist)
+        #[arg(long)]
+        ui_dir: Option<PathBuf>,
     },
     /// Run MCP JSON-RPC server over stdio
     Mcp,
@@ -258,6 +267,8 @@ async fn main() -> Result<()> {
             integration,
             check_cmd,
             max_in_flight,
+            paused,
+            heavy,
             agent,
             model,
         } => {
@@ -280,7 +291,11 @@ async fn main() -> Result<()> {
                     max_in_flight,
                     max_rounds: 3,
                     auto_recovery: true,
-                    paused: false,
+                    paused,
+                    heavy,
+                    serial: Vec::new(),
+                    roles: vec!["impl".into(), "rev".into()],
+                    mirror: Vec::new(),
                     agent,
                     model,
                     review_agent: None,
@@ -472,9 +487,9 @@ async fn main() -> Result<()> {
             let reps = svc.drive_now(repo.as_deref(), "cli")?;
             print_json(&reps)?;
         }
-        Cmd::Serve { bind, drive_secs } => {
+        Cmd::Serve { bind, drive_secs, ui_dir } => {
             let addr = bind.unwrap_or(bind_default);
-            drover_v2_server::serve(svc, &addr, drive_secs).await?;
+            drover_v2_server::serve(svc, &addr, drive_secs, ui_dir).await?;
         }
         Cmd::Mcp => {
             drover_v2_server::mcp::serve_stdio(svc)?;
