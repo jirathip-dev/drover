@@ -10,7 +10,7 @@ use crate::config::{RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
 use crate::drive::match_pr_for_issue;
 use crate::host::RepoHost;
-use crate::model::{HostIssue, IssueStage, QueueEntry};
+use crate::model::{HostIssue, HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::shed::LaneRunner;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -324,6 +324,8 @@ fn architect_label(cfg: &RepoConfig) -> String {
 pub(crate) struct RethinkReport {
     /// `(issue number, subsystem)` of each rethink issue filed.
     pub(crate) filed: Vec<(u64, String)>,
+    /// Open rethink issues whose earlier filing failed part-way, settled now (queued, children blocked).
+    pub(crate) resumed: Vec<u64>,
     /// `(child, rethink issue)` blocks added.
     pub(crate) blocked: Vec<(u64, u64)>,
     /// Open children left alone because they have a live lane or an open PR.
@@ -333,20 +335,104 @@ pub(crate) struct RethinkReport {
 impl RethinkReport {
     #[must_use]
     pub(crate) fn summary(&self) -> String {
-        if self.filed.is_empty() {
+        if self.filed.is_empty() && self.resumed.is_empty() {
             return "no subsystem due".into();
         }
         let filed: Vec<String> = self.filed.iter().map(|(n, s)| format!("#{n} {s}")).collect();
+        let resumed: Vec<String> = self.resumed.iter().map(|n| format!("#{n}")).collect();
         format!(
-            "filed {}; blocked {} child issue(s); left {} alone",
-            filed.join(", "),
+            "filed {}; resumed {}; blocked {} child issue(s); left {} alone",
+            if filed.is_empty() {
+                "none".into()
+            } else {
+                filed.join(", ")
+            },
+            if resumed.is_empty() {
+                "none".into()
+            } else {
+                resumed.join(", ")
+            },
             self.blocked.len(),
             self.left_alone.len()
         )
     }
 }
 
+/// Event kind marking a rethink issue's filing complete: queued and every idle child blocked. It is written last,
+/// so an open rethink issue without it was cut off part-way and the next run settles it.
+const FILED_EVENT: &str = "rethink-filed";
+/// Event kind marking a child's superseded comment posted, so a retried close never posts it again.
+const COMMENTED_EVENT: &str = "rethink-commented";
+
+/// Queueing a rethink issue and blocking its children, shared by a new filing and the resume of a cut-off one.
+struct Filing<'a> {
+    repo: &'a str,
+    store: &'a Store,
+    issues: &'a [HostIssue],
+    prs: Vec<HostPr>,
+    live_lanes: Vec<LaneInfo>,
+    actor: &'a str,
+}
+
+impl Filing<'_> {
+    fn busy(&self, n: u64) -> bool {
+        self.live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live()) || match_pr_for_issue(n, &self.prs).is_some()
+    }
+
+    /// Queue `rethink`, block each idle open child on it (idempotently), then write [`FILED_EVENT`].
+    fn settle(
+        &self,
+        rethink: &HostIssue,
+        subsystem: &str,
+        children: &[u64],
+        keys: &[String],
+        report: &mut RethinkReport,
+    ) -> Result<()> {
+        let (repo, store, actor) = (self.repo, self.store, self.actor);
+        store.queue_add(repo, rethink.number, Some(&rethink.title), Some(&rethink.url), actor)?;
+        for &child in children {
+            if self.busy(child) {
+                report.left_alone.push(child);
+                continue;
+            }
+            let child_issue = self.issues.iter().find(|i| i.number == child);
+            let entry = store.queue_add(
+                repo,
+                child,
+                child_issue.map(|i| i.title.as_str()),
+                child_issue.map(|i| i.url.as_str()),
+                actor,
+            )?;
+            if entry.blocked_by.contains(&rethink.number) {
+                continue;
+            }
+            let mut blockers = entry.blocked_by.clone();
+            blockers.push(rethink.number);
+            store.queue_set_blockers(repo, child, &blockers, actor)?;
+            store.append_event(
+                repo,
+                Some(child),
+                "rethink-blocked",
+                actor,
+                &json!({"on": rethink.number, "subsystem": subsystem}),
+            )?;
+            report.blocked.push((child, rethink.number));
+        }
+        store.append_event(
+            repo,
+            Some(rethink.number),
+            FILED_EVENT,
+            actor,
+            &json!({"subsystem": subsystem, "items": keys}),
+        )?;
+        Ok(())
+    }
+}
+
 /// Run the `rethink` job for one repo at `now`.
+///
+/// First settles any open rethink issue whose filing was cut off part-way (no [`FILED_EVENT`]): its items are
+/// listed, so they never count again, and only this resume blocks its children. Then files each due subsystem.
 pub(crate) fn run(
     repo: &str,
     cfg: &RepoConfig,
@@ -368,53 +454,50 @@ pub(crate) fn run(
     };
     let digest_url = digest.map_or("", |d| d.url.as_str());
     let mut report = RethinkReport::default();
+    let mut unsettled: Vec<&HostIssue> = Vec::new();
+    for i in issues
+        .iter()
+        .filter(|i| is_open(i) && i.title.starts_with(TITLE_PREFIX))
+    {
+        if !store.has_event(repo, i.number, FILED_EVENT)? {
+            unsettled.push(i);
+        }
+    }
     let dues = find_due(repo, &issues, &followups, now);
-    if dues.is_empty() {
+    if dues.is_empty() && unsettled.is_empty() {
         return Ok(report);
     }
-    let prs = host.list_prs(true)?;
-    // A failed listing must not read as "no live lanes": that would block, and later close, busy children.
-    let live_lanes = lanes.list_lanes(Some(repo))?;
-    let busy =
-        |n: u64| live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live()) || match_pr_for_issue(n, &prs).is_some();
+    let filing = Filing {
+        repo,
+        store,
+        issues: &issues,
+        prs: host.list_prs(true)?,
+        // A failed listing must not read as "no live lanes": that would block, and later close, busy children.
+        live_lanes: lanes.list_lanes(Some(repo))?,
+        actor,
+    };
+    let open_listed = |body: &str| -> Vec<u64> {
+        listed_issues(body)
+            .into_iter()
+            .filter(|n| issues.iter().any(|i| i.number == *n && is_open(i)))
+            .collect()
+    };
+    let title_head = rethink_title(repo, "");
+    for rethink in unsettled {
+        let subsystem = rethink.title.strip_prefix(&title_head).unwrap_or(&rethink.title);
+        let mut keys: Vec<String> = listed_issues(&rethink.body).iter().map(|n| format!("#{n}")).collect();
+        keys.extend(listed_lines(&rethink.body));
+        filing.settle(rethink, subsystem, &open_listed(&rethink.body), &keys, &mut report)?;
+        report.resumed.push(rethink.number);
+    }
     for due in dues {
         let title = rethink_title(repo, &due.subsystem);
         let filed = host.create_issue(&title, &issue_body(&due, digest_url), &[architect_label(cfg)])?;
-        store.queue_add(repo, filed.number, Some(&filed.title), Some(&filed.url), actor)?;
-        let keys: Vec<String> = due.items.iter().map(Item::key).collect();
-        store.append_event(
-            repo,
-            Some(filed.number),
-            "rethink-filed",
-            actor,
-            &json!({"subsystem": due.subsystem, "items": keys}),
-        )?;
+        // Recorded before settling: a failure past this point is resumed by the next run, not refiled.
         report.filed.push((filed.number, due.subsystem.clone()));
-        for child in due.items.iter().filter(|i| i.open).filter_map(|i| i.issue) {
-            if busy(child) {
-                report.left_alone.push(child);
-                continue;
-            }
-            let child_issue = issues.iter().find(|i| i.number == child);
-            let entry = store.queue_add(
-                repo,
-                child,
-                child_issue.map(|i| i.title.as_str()),
-                child_issue.map(|i| i.url.as_str()),
-                actor,
-            )?;
-            let mut blockers = entry.blocked_by.clone();
-            blockers.push(filed.number);
-            store.queue_set_blockers(repo, child, &blockers, actor)?;
-            store.append_event(
-                repo,
-                Some(child),
-                "rethink-blocked",
-                actor,
-                &json!({"on": filed.number, "subsystem": due.subsystem}),
-            )?;
-            report.blocked.push((child, filed.number));
-        }
+        let children: Vec<u64> = due.items.iter().filter(|i| i.open).filter_map(|i| i.issue).collect();
+        let keys: Vec<String> = due.items.iter().map(Item::key).collect();
+        filing.settle(&filed, &due.subsystem, &children, &keys, &mut report)?;
     }
     Ok(report)
 }
@@ -522,11 +605,16 @@ impl Merged<'_> {
     fn close_child(&self, child: &mut QueueEntry, pr_link: &str) -> Result<bool> {
         let still_open = is_open(&self.host.get_issue(child.issue)?);
         if still_open {
-            let why = format!(
-                "Closed as superseded by rethink #{}: fixed by PR {pr_link}.",
-                self.issue
-            );
-            self.host.comment_issue(child.issue, &why)?;
+            // The comment is marked done in the store, so a retry after a failed close never posts it twice.
+            if !self.store.has_event(self.repo, child.issue, COMMENTED_EVENT)? {
+                let why = format!(
+                    "Closed as superseded by rethink #{}: fixed by PR {pr_link}.",
+                    self.issue
+                );
+                self.host.comment_issue(child.issue, &why)?;
+                let data = json!({"rethink": self.issue, "pr": self.pr_number});
+                self.event(child.issue, COMMENTED_EVENT, &data)?;
+            }
             self.host.close_issue(child.issue)?;
         }
         child.stage = IssueStage::Closed;
@@ -538,24 +626,36 @@ impl Merged<'_> {
         Ok(still_open)
     }
 
-    /// Tick the digest lines `body` lists. Returns the digest issue and how many lines were ticked.
-    fn tick_digest(&self, body: &str) -> Result<Option<(u64, usize)>> {
+    /// Tick the digest lines `body` lists on every open digest issue. Returns `(digest, lines ticked)` per digest
+    /// changed and how many listed lines no open digest had (unticked, or already ticked by this PR).
+    fn tick_digest(&self, body: &str) -> Result<(Vec<(u64, usize)>, usize)> {
         let lines = listed_lines(body);
         if lines.is_empty() {
-            return Ok(None);
+            return Ok((Vec::new(), 0));
         }
         let title = digest_title(self.repo);
-        let Some(digest) = self.host.list_issues(true)?.into_iter().find(|i| i.title == title) else {
-            return Ok(None);
-        };
-        let (new_body, ticked) = tick_lines(&digest.body, &lines, self.pr_number);
-        if ticked == 0 {
-            return Ok(None);
+        let mut ticked_on = Vec::new();
+        let mut found: HashSet<&str> = HashSet::new();
+        for digest in self.host.list_issues(true)?.into_iter().filter(|i| i.title == title) {
+            let here: Vec<String> = digest_lines(&digest.body);
+            // Unticked here, or ticked by this PR on an earlier try of this follow-through.
+            let done_by_pr = |l: &str| digest.body.contains(&format!("{l} (fixed in #{})", self.pr_number));
+            found.extend(
+                lines
+                    .iter()
+                    .filter(|l| here.contains(l) || done_by_pr(l))
+                    .map(String::as_str),
+            );
+            let (new_body, ticked) = tick_lines(&digest.body, &lines, self.pr_number);
+            if ticked == 0 {
+                continue;
+            }
+            self.host.edit_issue_body(digest.number, &new_body)?;
+            let data = json!({"rethink": self.issue, "pr": self.pr_number, "lines": ticked});
+            self.event(digest.number, "rethink-ticked", &data)?;
+            ticked_on.push((digest.number, ticked));
         }
-        self.host.edit_issue_body(digest.number, &new_body)?;
-        let data = json!({"rethink": self.issue, "pr": self.pr_number, "lines": ticked});
-        self.event(digest.number, "rethink-ticked", &data)?;
-        Ok(Some((digest.number, ticked)))
+        Ok((ticked_on, lines.len().saturating_sub(found.len())))
     }
 }
 
@@ -585,11 +685,11 @@ pub(crate) fn on_merged(
         pr_number,
         actor,
     };
-    let pr = host.get_pr(pr_number).ok();
-    let pr_link = pr
-        .as_ref()
-        .map_or_else(|| format!("#{pr_number}"), |p| format!("#{pr_number} ({})", p.url));
-    let keep = not_fixed(&[notes.unwrap_or(""), pr.as_ref().map_or("", |p| p.body.as_str())]);
+    // The PR body's `## Not fixed` list decides close vs unblock: a failed lookup must fail the whole follow-through
+    // (retried next tick, children kept blocked), never read as "nothing to keep" and close them all.
+    let pr = host.get_pr(pr_number)?;
+    let pr_link = format!("#{pr_number} ({})", pr.url);
+    let keep = not_fixed(&[notes.unwrap_or(""), pr.body.as_str()]);
     let children = store.queue_list(Some(repo), false)?;
     for mut child in children.into_iter().filter(|e| e.blocked_by.contains(&issue)) {
         child.blocked_by.retain(|b| *b != issue);
@@ -612,10 +712,19 @@ pub(crate) fn on_merged(
         }
     }
     match m.tick_digest(&rethink.body) {
-        Ok(Some((digest, ticked))) => out
-            .actions
-            .push(format!("{repo}#{digest}: ticked {ticked} follow-up line(s) fixed")),
-        Ok(None) => {}
+        Ok((ticked_on, missing)) => {
+            out.actions.extend(
+                ticked_on
+                    .into_iter()
+                    .map(|(digest, ticked)| format!("{repo}#{digest}: ticked {ticked} follow-up line(s) fixed")),
+            );
+            if missing > 0 {
+                // Ticked or removed by hand, or the digest was closed: nothing to retry, but never silent.
+                out.actions.push(format!(
+                    "{repo}#{issue}: {missing} listed follow-up line(s) not found unticked on an open digest"
+                ));
+            }
+        }
         Err(e) => out.failures.push(format!("{repo} digest: {e:#}")),
     }
     Ok(out)

@@ -71,6 +71,10 @@ Each listed issue that is open and has no live lane and no open PR is blocked on
 first if it is not in the queue, and a `rethink-blocked` event is logged. An open issue with a live lane or an
 open PR is listed but left alone. Closed issues and digest lines are only listed.
 
+Filing ends with a `rethink-filed` event. If a run fails after creating the issue but before that event (say,
+while blocking a child), the next run finds the open `rethink:` issue without it and finishes the job: it queues
+the issue and blocks the idle open issues its body lists. It never files a second issue for the same items.
+
 ### Closing
 
 When the rethink issue's PR merges (drover's merge, or a merge drover notices), drover:
@@ -79,6 +83,11 @@ When the rethink issue's PR merges (drover's merge, or a merge drover notices), 
   (`Closed as superseded by rethink #R: fixed by PR #P (<url>).`);
 - unblocks, instead of closing, the children named under `## Not fixed` in the architect stage notes or the PR
   body;
-- ticks each listed digest line fixed: `- [x] <line> (fixed in #P)`.
+- ticks each listed digest line fixed on every open `follow-ups: <repo>` issue: `- [x] <line> (fixed in #P)`.
+  A listed line that no open digest still has is reported in the drive output.
 
 Issues with a live lane or an open PR were never blocked, so they are never closed by this.
+
+If a step fails (the PR can't be fetched, or a child can't be looked up or closed), the children it didn't finish
+stay blocked and drover retries them on the next tick. A child's comment is posted only once across retries. A
+digest line that is ticked or removed and later comes back counts as new.

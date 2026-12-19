@@ -816,6 +816,157 @@ mod tests {
     }
 
     #[test]
+    fn rethink_resumes_a_filing_cut_off_after_the_issue_was_created() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        // A run created the issue, then failed before queueing it or blocking anything.
+        let cut = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n- #2 bug 2\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert_eq!(report.filed.len(), 0, "never a second issue for the same items");
+        assert_eq!(report.resumed, vec![cut.number]);
+        assert_eq!(report.blocked, vec![(1, cut.number), (2, cut.number)]);
+        let queue = svc.queue_list(Some("demo"), true)?;
+        let blocked_by = |n: u64| queue.iter().find(|e| e.issue == n).map(|e| e.blocked_by.clone());
+        assert!(blocked_by(cut.number).is_some(), "the cut-off issue is queued");
+        assert_eq!(blocked_by(1), Some(vec![cut.number]));
+        assert_eq!(blocked_by(2), Some(vec![cut.number]));
+        assert_eq!(blocked_by(3), None, "live lane: left alone");
+
+        // Settled once: the next run neither resumes it again nor stacks blockers.
+        let again = svc.run_rethink("demo", "test")?;
+        assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
+        Ok(())
+    }
+
+    /// Seed, file the rethink issue and open its PR (body `pr_body`, `{r}` = rethink number). Returns `(r, pr)`.
+    fn rethink_with_pr(
+        host: &FakeHost,
+        lanes: &FakeLaneRunner,
+        svc: &DroverService,
+        pr_body: &str,
+    ) -> Result<(u64, u64)> {
+        seed_rethink(host, lanes)?;
+        let r = svc
+            .run_rethink("demo", "test")?
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+        let pr = host.create_pr(
+            "rethink",
+            &pr_body.replace("{r}", &r.to_string()),
+            &format!("drover/issue-{r}"),
+            "staging",
+        )?;
+        Ok((r, pr.number))
+    }
+
+    fn follow_through(
+        svc: &DroverService,
+        host: &FakeHost,
+        r: u64,
+        pr: u64,
+    ) -> Result<crate::rethink::MergeFollowThrough> {
+        svc.with_store_ro(|s| crate::rethink::on_merged("demo", s, host, r, pr, None, "test"))?
+    }
+
+    #[test]
+    fn rethink_merge_closes_nothing_when_the_pr_lookup_fails() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (r, pr) = rethink_with_pr(
+            &host,
+            &lanes,
+            &svc,
+            "Fixes #{r}\n\n## Not fixed\n- #2 a different cause",
+        )?;
+
+        // Without the PR body the `## Not fixed` list is unknown: closing would wrongly close #2.
+        host.with_state(|s| s.fail_get_pr.insert(pr))?;
+        assert!(follow_through(&svc, &host, r, pr).is_err());
+        assert_eq!(host.get_issue(1)?.state, "open");
+        assert_eq!(host.get_issue(2)?.state, "open");
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue
+            .iter()
+            .filter(|e| e.issue == 1 || e.issue == 2)
+            .all(|e| e.blocked_by == vec![r]));
+
+        host.with_state(|s| s.fail_get_pr.clear())?;
+        let done = follow_through(&svc, &host, r, pr)?;
+        assert!(done.failures.is_empty(), "{:?}", done.failures);
+        assert_eq!(host.get_issue(1)?.state, "closed");
+        assert_eq!(host.get_issue(2)?.state, "open", "not fixed: unblocked, never closed");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_retried_close_posts_one_comment_and_ticks_every_digest() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let (r, pr) = rethink_with_pr(&host, &lanes, &svc, "Fixes #{r}")?;
+        let line = "drive retries forever at crates/core/src/drive.rs:300";
+        let second = host.create_issue("follow-ups: demo", &format!("- [ ] {line}\n"), &[])?;
+
+        host.with_state(|s| s.fail_close_issue.insert(1))?;
+        let first = follow_through(&svc, &host, r, pr)?;
+        assert!(
+            first.failures.iter().any(|f| f.starts_with("demo#1:")),
+            "{:?}",
+            first.failures
+        );
+        let ticked = first
+            .actions
+            .iter()
+            .filter(|a| a.contains("ticked 1 follow-up line(s)"))
+            .count();
+        assert_eq!(ticked, 2, "both open digests ticked: {:?}", first.actions);
+        assert!(host
+            .get_issue(second.number)?
+            .body
+            .contains(&format!("- [x] {line} (fixed in #{pr})")));
+
+        host.with_state(|s| s.fail_close_issue.clear())?;
+        let retry = follow_through(&svc, &host, r, pr)?;
+        assert!(retry.failures.is_empty(), "{:?}", retry.failures);
+        assert_eq!(host.get_issue(1)?.state, "closed");
+        let comments = host.with_state(|s| s.comments.iter().filter(|(n, _)| *n == 1).count())?;
+        assert_eq!(comments, 1, "the retry never repeats the comment");
+        assert!(
+            !retry.actions.iter().any(|a| a.contains("not found")),
+            "lines this PR ticked are not missing: {:?}",
+            retry.actions
+        );
+
+        // A listed line gone from every digest is reported, not silently skipped.
+        host.with_state(|s| {
+            for i in s.issues.values_mut().filter(|i| i.title == "follow-ups: demo") {
+                i.body = String::new();
+            }
+        })?;
+        let gone = follow_through(&svc, &host, r, pr)?;
+        assert!(gone
+            .actions
+            .iter()
+            .any(|a| a.contains("1 listed follow-up line(s) not found")));
+        Ok(())
+    }
+
+    #[test]
+    fn followup_line_that_leaves_the_digest_and_returns_counts_as_new() -> Result<()> {
+        let store = Store::open_memory()?;
+        let lines = strings(&["a", "b"]);
+        assert_eq!(store.followup_first_seen("demo", &lines, 100)?, vec![100, 100]);
+        // `a` is ticked (gone from the unticked list); `b` stays.
+        assert_eq!(store.followup_first_seen("demo", &strings(&["b"]), 200)?, vec![100]);
+        assert_eq!(store.followup_first_seen("demo", &lines, 300)?, vec![300, 100]);
+        Ok(())
+    }
+
+    #[test]
     fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
         let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
         drop(std::fs::remove_file(&path));

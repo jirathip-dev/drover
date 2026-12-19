@@ -16,6 +16,10 @@ pub struct FakeState {
     pub merged_prs: Vec<(u64, String)>,
     /// Issues whose `get_issue` fails, as a host outage would.
     pub fail_get_issue: BTreeSet<u64>,
+    /// PRs whose `get_pr` fails, as a host outage would.
+    pub fail_get_pr: BTreeSet<u64>,
+    /// Issues whose `close_issue` fails, as a host outage would.
+    pub fail_close_issue: BTreeSet<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -101,10 +105,14 @@ impl RepoHost for FakeHost {
 
     fn close_issue(&self, number: u64) -> Result<()> {
         self.with_state(|s| {
+            if s.fail_close_issue.contains(&number) {
+                return Err(anyhow!("host unavailable closing issue #{number}"));
+            }
             if let Some(i) = s.issues.get_mut(&number) {
                 i.state = "closed".into();
             }
-        })
+            Ok(())
+        })?
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
@@ -118,8 +126,15 @@ impl RepoHost for FakeHost {
     }
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
-        self.with_state(|s| s.prs.get(&number).cloned())?
-            .ok_or_else(|| anyhow!("PR #{number} not found"))
+        self.with_state(|s| {
+            if s.fail_get_pr.contains(&number) {
+                return Err(anyhow!("host unavailable fetching PR #{number}"));
+            }
+            s.prs
+                .get(&number)
+                .cloned()
+                .ok_or_else(|| anyhow!("PR #{number} not found"))
+        })?
     }
 
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {

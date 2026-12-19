@@ -103,7 +103,21 @@ impl Store {
     }
 
     /// When each follow-up digest line of `repo` was first seen, recording `now` for lines not seen before.
+    ///
+    /// `lines` is the digest's whole unticked list: a line no longer in it (ticked or removed) is forgotten, so if
+    /// it comes back with the same text it counts as new instead of reusing a first-seen time outside the window.
     pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
+        let known: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT line FROM followup_seen WHERE repo = ?1")?;
+            let rows = stmt.query_map(params![repo], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for gone in known.iter().filter(|k| !lines.contains(k)) {
+            self.conn.execute(
+                "DELETE FROM followup_seen WHERE repo = ?1 AND line = ?2",
+                params![repo, gone],
+            )?;
+        }
         let mut out = Vec::with_capacity(lines.len());
         for line in lines {
             self.conn.execute(
@@ -150,6 +164,16 @@ impl Store {
             actor: actor.to_string(),
             data: data.clone(),
         })
+    }
+
+    /// Whether `repo` has an event of `kind` on `issue`.
+    pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, i64::try_from(issue)?, kind],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
