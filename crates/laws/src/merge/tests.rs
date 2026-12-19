@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "unit tests unwrap known-valid SHA literals")]
 extern crate std;
 
 use super::{grant, is_main, Evidence, Facts, MayMerge, Refused, Sha, Verdict};

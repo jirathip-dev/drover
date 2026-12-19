@@ -2,6 +2,7 @@ use crate::model::{CheckState, HostPr, IssueStage, QueueEntry};
 use drover_laws::issue::{admits, Class, Phase};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
 use std::collections::{BTreeSet, HashSet};
+use std::hash::BuildHasher;
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ pub enum FlowAction {
 /// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues
 /// have failed at 2+ distinct heads, freeze new starts at the currently occupied count so
 /// existing work drains instead of piling on.
+#[must_use]
 pub fn effective_in_flight_cap(
     configured_cap: usize,
     auto_recovery: bool,
@@ -70,6 +72,7 @@ pub fn effective_in_flight_cap(
     }
 }
 
+#[must_use]
 pub fn is_repeated_failure(e: &QueueEntry) -> bool {
     if !matches!(e.stage, IssueStage::Fix | IssueStage::Review | IssueStage::Checking) {
         return false;
@@ -84,13 +87,15 @@ pub fn is_repeated_failure(e: &QueueEntry) -> bool {
 }
 
 /// Returns true if `issue` is a direct blocker of any currently occupied issue (#3392 deadlock escape).
+#[must_use]
 pub fn is_dependency_of_occupied(issue: u64, entries: &[QueueEntry]) -> bool {
-    entries.iter().any(|e| {
-        (e.stage.is_in_flight() || e.pr_number.is_some()) && e.blocked_by.contains(&issue)
-    })
+    entries
+        .iter()
+        .any(|e| (e.stage.is_in_flight() || e.pr_number.is_some()) && e.blocked_by.contains(&issue))
 }
 
-pub fn unresolved_blockers(entry: &QueueEntry, done_issues: &HashSet<u64>) -> Vec<u64> {
+#[must_use]
+pub fn unresolved_blockers<S: BuildHasher>(entry: &QueueEntry, done_issues: &HashSet<u64, S>) -> Vec<u64> {
     entry
         .blocked_by
         .iter()
@@ -100,7 +105,8 @@ pub fn unresolved_blockers(entry: &QueueEntry, done_issues: &HashSet<u64>) -> Ve
 }
 
 /// Pure deterministic transition decision for one issue — no I/O, Kani-verified merge gate.
-pub fn decide(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64>) -> FlowAction {
+#[must_use]
+pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64, S>) -> FlowAction {
     let e = &facts.entry;
 
     let phase = match e.stage {
@@ -127,11 +133,7 @@ pub fn decide(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64
 
     let blockers = unresolved_blockers(e, done_issues);
     if !blockers.is_empty() {
-        let list = blockers
-            .iter()
-            .map(|n| format!("#{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let list = blockers.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
         return FlowAction::Wait {
             reason: format!("blocked by {list}"),
         };
@@ -236,9 +238,7 @@ pub fn decide(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64
     };
 
     let mut verdicts = Vec::new();
-    if let (Some(reviewed_sha), Some(verdict_str)) =
-        (e.head_sha.as_deref(), e.last_verdict.as_deref())
-    {
+    if let (Some(reviewed_sha), Some(verdict_str)) = (e.head_sha.as_deref(), e.last_verdict.as_deref()) {
         if let Ok(at) = Sha::from_str(reviewed_sha) {
             match verdict_str {
                 "PASS" => verdicts.push(Verdict {
@@ -311,10 +311,8 @@ pub fn decide(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64
                 }
             }
         }
-        Err(Refused::CiNotGreen | Refused::NotOurRevert | Refused::RevertNotGreen) => {
-            FlowAction::Wait {
-                reason: "checks not green".into(),
-            }
-        }
+        Err(Refused::CiNotGreen | Refused::NotOurRevert | Refused::RevertNotGreen) => FlowAction::Wait {
+            reason: "checks not green".into(),
+        },
     }
 }

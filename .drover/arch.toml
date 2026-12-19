@@ -1,9 +1,19 @@
-[layers]
-laws = ["crates/laws"]
-core = ["crates/core"]
-server = ["crates/server"]
-cli = ["crates/cli"]
+[[layer]]
+name = "laws"
+paths = ["crates/laws/**"]
+may_use = []
 
-[forbid]
-laws = ["drover-core", "drover-server"]
-core = ["drover-server"]
+[[layer]]
+name = "core"
+paths = ["crates/core/**"]
+may_use = ["laws"]
+
+[[layer]]
+name = "server"
+paths = ["crates/server/**"]
+may_use = ["laws", "core"]
+
+[[layer]]
+name = "cli"
+paths = ["crates/cli/**"]
+may_use = ["laws", "core", "server"]

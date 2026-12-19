@@ -36,9 +36,7 @@ pub struct ShedRunner {
 
 impl ShedRunner {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self {
-            socket: socket.into(),
-        }
+        Self { socket: socket.into() }
     }
 
     fn client(&self) -> Shed {
@@ -76,6 +74,15 @@ impl ShedRunner {
     }
 }
 
+fn resolve_acp_agent(agent: &str) -> String {
+    match agent.trim() {
+        "claude" => "claude-acp".into(),
+        "codex" => "codex-acp".into(),
+        "antigravity" => "antigravity-acp".into(),
+        other => other.to_string(),
+    }
+}
+
 impl LaneRunner for ShedRunner {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
         let mut labels = BTreeMap::new();
@@ -85,10 +92,7 @@ impl LaneRunner for ShedRunner {
         }
         let terms = self
             .client()
-            .ls(&LsParams {
-                labels,
-                parent: None,
-            })
+            .ls(&LsParams { labels, parent: None })
             .with_context(|| format!("listing shed terminals via {}", self.socket.display()))?;
         Ok(terms.into_iter().map(Self::map_terminal).collect())
     }
@@ -105,7 +109,7 @@ impl LaneRunner for ShedRunner {
             replace: true,
             labels,
             cwd: spec.cwd.clone(),
-            acp: Some(spec.agent.clone()),
+            acp: Some(resolve_acp_agent(&spec.agent)),
             model: spec.model.clone(),
             policy: Some(Policy::Allow),
             env: spec.env.clone(),
@@ -159,15 +163,13 @@ pub struct FakeLaneRunner {
 }
 
 impl FakeLaneRunner {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&mut FakeLaneState) -> R) -> Result<R> {
-        let mut g = self
-            .state
-            .lock()
-            .map_err(|_| anyhow!("fake lane lock poisoned"))?;
+        let mut g = self.state.lock().map_err(|_| anyhow!("fake lane lock poisoned"))?;
         Ok(f(&mut g))
     }
 
@@ -222,6 +224,7 @@ impl LaneRunner for FakeLaneRunner {
     }
 }
 
+#[must_use]
 pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
     let clean: String = repo
         .chars()
@@ -230,6 +233,7 @@ pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
     format!("drv-{clean}-{issue}-{role}")
 }
 
+#[must_use]
 pub fn shed_socket_exists(path: &Path) -> bool {
     path.exists()
 }

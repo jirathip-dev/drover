@@ -15,8 +15,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening sqlite db {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("opening sqlite db {}", path.display()))?;
         Self::init(conn)
     }
 
@@ -86,11 +85,11 @@ impl Store {
         Ok(Self { conn })
     }
 
+    #[must_use]
     pub fn now_ts() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-            .unwrap_or(0)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
     }
 
     pub fn append_event(
@@ -105,7 +104,14 @@ impl Store {
         let json = serde_json::to_string(data)?;
         self.conn.execute(
             "INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![ts, repo, issue.map(|n| i64::try_from(n).unwrap_or(0)), kind, actor, json],
+            params![
+                ts,
+                repo,
+                issue.map(|n| i64::try_from(n).unwrap_or(0)),
+                kind,
+                actor,
+                json
+            ],
         )?;
         let seq = self.conn.last_insert_rowid();
         Ok(EventRecord {
@@ -123,9 +129,9 @@ impl Store {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;
         let since_1d = now - day;
-        let mut stmt = self.conn.prepare(
-            "SELECT ts, data FROM events WHERE kind = 'merged' AND ts >= ?1 ORDER BY ts ASC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE kind = 'merged' AND ts >= ?1 ORDER BY ts ASC")?;
         let rows = stmt.query_map(params![since_7d], |r| {
             let ts: i64 = r.get(0)?;
             let data: String = r.get(1)?;
@@ -150,14 +156,14 @@ impl Store {
             if let Ok(v) = serde_json::from_str::<Value>(&data_raw) {
                 if let Some(r) = v.get("round").and_then(Value::as_u64) {
                     if r > 0 {
-                        rounds_sum += r as f64;
+                        rounds_sum += f64::from(u32::try_from(r).unwrap_or(u32::MAX));
                         rounds_n += 1;
                     }
                 }
             }
         }
         let avg_rounds = if rounds_n > 0 {
-            ((rounds_sum / rounds_n as f64) * 10.0).round() / 10.0
+            ((rounds_sum / f64::from(u32::try_from(rounds_n).unwrap_or(1))) * 10.0).round() / 10.0
         } else {
             1.0
         };
@@ -202,13 +208,11 @@ impl Store {
         if let Some(existing) = self.queue_get(repo, issue)? {
             return Ok(existing);
         }
-        let max_pos: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
-                params![repo],
-                |r| r.get(0),
-            )?;
+        let max_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
         let pos = max_pos + 10;
         self.conn.execute(
             "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
@@ -348,13 +352,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn queue_set_blockers(
-        &self,
-        repo: &str,
-        issue: u64,
-        blockers: &[u64],
-        actor: &str,
-    ) -> Result<()> {
+    pub fn queue_set_blockers(&self, repo: &str, issue: u64, blockers: &[u64], actor: &str) -> Result<()> {
         let mut entry = self
             .queue_get(repo, issue)?
             .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
@@ -383,9 +381,7 @@ impl Store {
         actor: &str,
     ) -> Result<AskRecord> {
         let now = Self::now_ts();
-        let next_n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
+        let next_n: i64 = self.conn.query_row("SELECT COUNT(*) + 1 FROM asks", [], |r| r.get(0))?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
         self.conn.execute(
@@ -570,10 +566,7 @@ fn hash_token(token: &str) -> String {
 
 fn generate_token(name: &str, now: i64) -> String {
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut h = Sha256::new();
     h.update(format!("{name}:{now}:{pid}:{nanos}").as_bytes());
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// RepoHost adapter for Anvil (standalone headless local git forge).
+/// `RepoHost` adapter for Anvil (standalone headless local git forge).
 pub struct AnvilHost {
     api_base: String,
     web_base: String,
@@ -23,12 +23,7 @@ impl AnvilHost {
             .trim_end_matches('/')
             .to_string();
         let web_base = cfg.web_base();
-        let repo = cfg
-            .slug
-            .rsplit('/')
-            .next()
-            .unwrap_or(&cfg.slug)
-            .to_string();
+        let repo = cfg.slug.rsplit('/').next().unwrap_or(&cfg.slug).to_string();
         Ok(Self {
             api_base,
             web_base,
@@ -70,17 +65,18 @@ impl AnvilHost {
         if resp_body.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(resp_body)
-            .with_context(|| format!("parsing JSON from anvil {method} {path}"))
+        serde_json::from_str(resp_body).with_context(|| format!("parsing JSON from anvil {method} {path}"))
     }
 
     fn parse_issue(&self, v: &Value) -> Result<HostIssue> {
-        let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing issue number"))?;
+        let number = v
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("missing issue number"))?;
         let labels = v
             .get("labels")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
-            .unwrap_or_default();
+            .map_or_default(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect());
         Ok(HostIssue {
             number,
             title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -92,7 +88,10 @@ impl AnvilHost {
     }
 
     fn parse_pr(&self, v: &Value) -> Result<HostPr> {
-        let number = v.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing pr number"))?;
+        let number = v
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("missing pr number"))?;
         Ok(HostPr {
             number,
             issue: v.get("issue").and_then(Value::as_u64),
@@ -101,7 +100,11 @@ impl AnvilHost {
             state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
             head_branch: v.get("head_branch").and_then(Value::as_str).unwrap_or("").to_string(),
             head_sha: v.get("head_sha").and_then(Value::as_str).unwrap_or("").to_string(),
-            base_branch: v.get("base_branch").and_then(Value::as_str).unwrap_or("staging").to_string(),
+            base_branch: v
+                .get("base_branch")
+                .and_then(Value::as_str)
+                .unwrap_or("staging")
+                .to_string(),
             mergeable: true,
             draft: false,
             url: format!("{}/pulls/{number}", self.web_base),
@@ -216,16 +219,14 @@ impl RepoHost for AnvilHost {
                 _ => {}
             }
         }
-        Ok(if any_pending { CheckState::Pending } else { CheckState::Pass })
+        Ok(if any_pending {
+            CheckState::Pending
+        } else {
+            CheckState::Pass
+        })
     }
 
-    fn post_commit_status(
-        &self,
-        sha: &str,
-        state: &str,
-        context: &str,
-        description: &str,
-    ) -> Result<()> {
+    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
         let norm = match state {
             "success" | "pass" => "pass",
             "failure" | "error" | "fail" => "fail",

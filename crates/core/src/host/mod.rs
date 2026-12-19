@@ -21,13 +21,7 @@ pub trait RepoHost: Send + Sync {
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr>;
     fn pr_diff(&self, number: u64) -> Result<String>;
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
-    fn post_commit_status(
-        &self,
-        sha: &str,
-        state: &str,
-        context: &str,
-        description: &str,
-    ) -> Result<()>;
+    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;
     fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()>;
 }
 

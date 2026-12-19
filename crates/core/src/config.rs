@@ -12,6 +12,7 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anvil => "anvil",
@@ -183,6 +184,7 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    #[must_use]
     pub fn web_base(&self) -> String {
         if let Some(u) = &self.web_url {
             return format!("{}/{}", u.trim_end_matches('/'), self.slug);
@@ -209,6 +211,7 @@ impl RepoConfig {
         }
     }
 
+    #[must_use]
     pub fn resolved_clone_url(&self) -> String {
         if let Some(u) = &self.clone_url {
             return u.clone();
@@ -239,8 +242,7 @@ impl RepoConfig {
             return Ok(None);
         };
         let path = expand_tilde(p);
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading token_file {}", path.display()))?;
+        let raw = std::fs::read_to_string(&path).with_context(|| format!("reading token_file {}", path.display()))?;
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return Err(anyhow!("token_file {} is empty", path.display()));
@@ -269,15 +271,14 @@ impl Default for Config {
 }
 
 impl Config {
+    #[must_use]
     pub fn default_path() -> PathBuf {
         home_dir().join(".config/drover/drover.toml")
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
@@ -294,18 +295,15 @@ impl Config {
     }
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
-        self.repo
-            .get(name)
-            .ok_or_else(|| anyhow!("unknown repo `{name}`"))
+        self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
     }
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
+#[must_use]
 pub fn expand_tilde(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix("~/") {
@@ -329,8 +327,7 @@ fn default_shed_socket() -> PathBuf {
     if cfg!(target_os = "macos") {
         home_dir().join("Library/Caches/shed/shed.sock")
     } else {
-        PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
-            .join("shed.sock")
+        PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("shed.sock")
     }
 }
 

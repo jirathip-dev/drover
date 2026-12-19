@@ -1,7 +1,7 @@
-# Drover Engineering Rules
+# drover rules
 
-- Zero `unsafe` code (`unsafe_code = "forbid"`).
-- Zero `unwrap()`, `expect()`, `panic!()`, or `todo!()` in production or tests.
-- All merges must pass through `drover-laws::merge::grant` (`MayMerge` proof token) and target `staging`, never `main`.
-- Keep Drover strictly headless workflow orchestration: no embedded git forge (use `anvil`/GitHub/Forgejo), no Blocks SDUI, no `/desk`, no Cooee-specific hardcoding (use generic webhooks + MCP).
-- Preserve compatibility with repo `.drover/` and `.gatekeeper/` conventions.
+- Never use `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `dbg!`, `as` conversions, or unchecked indexing in production code (enforced by: rust/clippy).
+- Every PR targets `staging` only; `drover-laws` hard-refuses `main` and `master` (enforced by: local/law-merge-target).
+- Merge only when every check stage passes at the exact reviewed head SHA (enforced by: local/law-merge-head).
+- Never reopen a merged issue except via an explicit revert of its landing (enforced by: local/law-merged-stays).
+- Keep all code formatted with `rustfmt.toml` (`max_width = 120`) and dependency licenses clean (enforced by: rust/fmt).

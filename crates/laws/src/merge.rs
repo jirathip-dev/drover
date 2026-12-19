@@ -94,12 +94,14 @@ pub struct MayMerge {
 
 impl MayMerge {
     /// The head the merge must pin.
+    #[must_use]
     pub fn head(&self) -> Sha {
         self.head
     }
 }
 
 /// `main` or `master`: a branch drover never merges into.
+#[must_use]
 pub fn is_main(branch: &[u8]) -> bool {
     branch == b"main" || branch == b"master"
 }

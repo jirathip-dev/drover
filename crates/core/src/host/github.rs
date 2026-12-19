@@ -19,11 +19,8 @@ impl GithubHost {
         })
     }
 
-    fn gh(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new("gh")
-            .args(args)
-            .output()
-            .context("running gh CLI")?;
+    fn gh(args: &[&str]) -> Result<String> {
+        let out = Command::new("gh").args(args).output().context("running gh CLI")?;
         if !out.status.success() {
             return Err(anyhow!(
                 "gh {} failed ({}): {}",
@@ -81,9 +78,17 @@ impl RepoHost for GithubHost {
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         let state = if open_only { "open" } else { "all" };
-        let raw = self.gh(&[
-            "issue", "list", "-R", &self.slug, "--state", state, "--limit", "100",
-            "--json", "number,title,body,state,labels,url",
+        let raw = Self::gh(&[
+            "issue",
+            "list",
+            "-R",
+            &self.slug,
+            "--state",
+            state,
+            "--limit",
+            "100",
+            "--json",
+            "number,title,body,state,labels,url",
         ])?;
         let items: Vec<GhIssue> = serde_json::from_str(&raw)?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
@@ -91,9 +96,14 @@ impl RepoHost for GithubHost {
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
         let n = number.to_string();
-        let raw = self.gh(&[
-            "issue", "view", &n, "-R", &self.slug,
-            "--json", "number,title,body,state,labels,url",
+        let raw = Self::gh(&[
+            "issue",
+            "view",
+            &n,
+            "-R",
+            &self.slug,
+            "--json",
+            "number,title,body,state,labels,url",
         ])?;
         let item: GhIssue = serde_json::from_str(&raw)?;
         Ok(self.map_issue(item))
@@ -101,15 +111,21 @@ impl RepoHost for GithubHost {
 
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
         let mut args = vec![
-            "issue".to_string(), "create".to_string(), "-R".to_string(), self.slug.clone(),
-            "--title".to_string(), title.to_string(), "--body".to_string(), body.to_string(),
+            "issue".to_string(),
+            "create".to_string(),
+            "-R".to_string(),
+            self.slug.clone(),
+            "--title".to_string(),
+            title.to_string(),
+            "--body".to_string(),
+            body.to_string(),
         ];
         for l in labels {
             args.push("--label".into());
             args.push(l.clone());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let url = self.gh(&arg_refs)?.trim().to_string();
+        let url = Self::gh(&arg_refs)?.trim().to_string();
         let number = url
             .rsplit('/')
             .next()
@@ -120,21 +136,29 @@ impl RepoHost for GithubHost {
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         let n = number.to_string();
-        let _ = self.gh(&["issue", "comment", &n, "-R", &self.slug, "--body", body])?;
+        let _ = Self::gh(&["issue", "comment", &n, "-R", &self.slug, "--body", body])?;
         Ok(())
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
         let n = number.to_string();
-        let _ = self.gh(&["issue", "close", &n, "-R", &self.slug])?;
+        let _ = Self::gh(&["issue", "close", &n, "-R", &self.slug])?;
         Ok(())
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         let state = if open_only { "open" } else { "all" };
-        let raw = self.gh(&[
-            "pr", "list", "-R", &self.slug, "--state", state, "--limit", "100",
-            "--json", "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
+        let raw = Self::gh(&[
+            "pr",
+            "list",
+            "-R",
+            &self.slug,
+            "--state",
+            state,
+            "--limit",
+            "100",
+            "--json",
+            "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
         ])?;
         let items: Vec<GhPr> = serde_json::from_str(&raw)?;
         Ok(items.into_iter().map(|p| self.map_pr(p)).collect())
@@ -142,19 +166,25 @@ impl RepoHost for GithubHost {
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
         let n = number.to_string();
-        let raw = self.gh(&[
-            "pr", "view", &n, "-R", &self.slug,
-            "--json", "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
+        let raw = Self::gh(&[
+            "pr",
+            "view",
+            &n,
+            "-R",
+            &self.slug,
+            "--json",
+            "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
         ])?;
         let item: GhPr = serde_json::from_str(&raw)?;
         Ok(self.map_pr(item))
     }
 
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
-        let url = self.gh(&[
-            "pr", "create", "-R", &self.slug, "--title", title, "--body", body,
-            "--head", head, "--base", base,
-        ])?.trim().to_string();
+        let url = Self::gh(&[
+            "pr", "create", "-R", &self.slug, "--title", title, "--body", body, "--head", head, "--base", base,
+        ])?
+        .trim()
+        .to_string();
         let number = url
             .rsplit('/')
             .next()
@@ -165,12 +195,12 @@ impl RepoHost for GithubHost {
 
     fn pr_diff(&self, number: u64) -> Result<String> {
         let n = number.to_string();
-        self.gh(&["pr", "diff", &n, "-R", &self.slug])
+        Self::gh(&["pr", "diff", &n, "-R", &self.slug])
     }
 
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
         let n = pr.number.to_string();
-        let raw = self.gh(&["pr", "view", &n, "-R", &self.slug, "--json", "statusCheckRollup"])?;
+        let raw = Self::gh(&["pr", "view", &n, "-R", &self.slug, "--json", "statusCheckRollup"])?;
         let parsed: GhRollup = serde_json::from_str(&raw)?;
         if parsed.status_check_rollup.is_empty() {
             return Ok(CheckState::None);
@@ -180,8 +210,10 @@ impl RepoHost for GithubHost {
             let conclusion = c.conclusion.as_deref().unwrap_or("");
             let state = c.state.as_deref().unwrap_or("");
             let status = c.status.as_deref().unwrap_or("");
-            if matches!(conclusion, "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ERROR" | "ACTION_REQUIRED")
-                || matches!(state, "FAILURE" | "ERROR")
+            if matches!(
+                conclusion,
+                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ERROR" | "ACTION_REQUIRED"
+            ) || matches!(state, "FAILURE" | "ERROR")
             {
                 return Ok(CheckState::Fail);
             }
@@ -192,16 +224,24 @@ impl RepoHost for GithubHost {
                 any_pending = true;
             }
         }
-        if any_pending { Ok(CheckState::Pending) } else { Ok(CheckState::Pass) }
+        if any_pending {
+            Ok(CheckState::Pending)
+        } else {
+            Ok(CheckState::Pass)
+        }
     }
 
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
         let endpoint = format!("repos/{}/statuses/{sha}", self.slug);
-        let _ = self.gh(&[
-            "api", &endpoint,
-            "-f", &format!("state={state}"),
-            "-f", &format!("context={context}"),
-            "-f", &format!("description={description}"),
+        let _ = Self::gh(&[
+            "api",
+            &endpoint,
+            "-f",
+            &format!("state={state}"),
+            "-f",
+            &format!("context={context}"),
+            "-f",
+            &format!("description={description}"),
         ])?;
         Ok(())
     }
@@ -209,16 +249,25 @@ impl RepoHost for GithubHost {
     fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
         let n = pr_number.to_string();
         let sha = grant.head().to_string();
-        let _ = self.gh(&[
-            "pr", "merge", &n, "-R", &self.slug,
-            "--squash", "--delete-branch", "--match-head-commit", &sha,
+        let _ = Self::gh(&[
+            "pr",
+            "merge",
+            &n,
+            "-R",
+            &self.slug,
+            "--squash",
+            "--delete-branch",
+            "--match-head-commit",
+            &sha,
         ])?;
         Ok(())
     }
 }
 
 #[derive(Deserialize)]
-struct GhLabel { name: String }
+struct GhLabel {
+    name: String,
+}
 
 #[derive(Deserialize)]
 struct GhIssue {

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::print_stderr,
+    reason = "backup supervisor prints litestream backoff to stderr"
+)]
+
 use crate::config::{expand_tilde, home_dir, Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::anvil::AnvilHost;
@@ -57,14 +62,24 @@ fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
         return None;
     }
     let out = Command::new("git")
-        .args(["--git-dir", &url, "rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .args([
+            "--git-dir",
+            &url,
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() { None } else { Some(sha) }
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
 }
 
 fn last_mirrored_sha(svc: &DroverService, repo: &str, remote_url: &str, branch: &str) -> Option<String> {
@@ -85,11 +100,7 @@ fn last_mirrored_sha(svc: &DroverService, repo: &str, remote_url: &str, branch: 
 }
 
 /// Push configured mirrors for one or all attached Anvil repos (with leak check).
-pub fn sync_mirrors(
-    svc: &DroverService,
-    repo: Option<&str>,
-    actor: &str,
-) -> Result<Vec<MirrorSyncResult>> {
+pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
     let cfg_all = svc.config_snapshot()?;
     let targets: Vec<String> = match repo {
         Some(r) => {
@@ -115,13 +126,13 @@ pub fn sync_mirrors(
                 }
                 match ah.trigger_mirror(&m.remote_url, &br, m.leak_check) {
                     Ok(sha) => {
-                        let _ = svc.append_event(
+                        drop(svc.append_event(
                             &name,
                             None,
                             "mirror-pushed",
                             actor,
                             &json!({ "remote_url": m.remote_url, "branch": br, "sha": sha }),
-                        );
+                        ));
                         results.push(MirrorSyncResult {
                             repo: name.clone(),
                             remote_url: m.remote_url.clone(),
@@ -132,13 +143,13 @@ pub fn sync_mirrors(
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        let _ = svc.append_event(
+                        drop(svc.append_event(
                             &name,
                             None,
                             "mirror-failed",
                             actor,
                             &json!({ "remote_url": m.remote_url, "branch": br, "error": msg }),
-                        );
+                        ));
                         results.push(MirrorSyncResult {
                             repo: name.clone(),
                             remote_url: m.remote_url.clone(),
@@ -180,30 +191,33 @@ fn mtime_secs(path: &Path) -> u64 {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if base_clone.exists() {
-        let _ = Command::new("git")
-            .args([
-                "-C",
-                &base_clone.to_string_lossy(),
-                "worktree",
-                "remove",
-                "--force",
-                &wt.to_string_lossy(),
-            ])
-            .status();
+        drop(
+            Command::new("git")
+                .args([
+                    "-C",
+                    &base_clone.to_string_lossy(),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &wt.to_string_lossy(),
+                ])
+                .status(),
+        );
     }
     if wt.exists() {
-        let _ = std::fs::remove_dir_all(wt);
+        drop(std::fs::remove_dir_all(wt));
     }
     if base_clone.exists() {
-        let _ = Command::new("git")
-            .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
-            .status();
+        drop(
+            Command::new("git")
+                .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
+                .status(),
+        );
     }
     !wt.exists()
 }
@@ -223,10 +237,7 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
     rep.bytes_before = dir_size_bytes(&cfg.work_dir);
 
     let active_entries = store.queue_list(None, false)?;
-    let active_keys: HashSet<(String, u64)> = active_entries
-        .iter()
-        .map(|e| (e.repo.clone(), e.issue))
-        .collect();
+    let active_keys: HashSet<(String, u64)> = active_entries.iter().map(|e| (e.repo.clone(), e.issue)).collect();
 
     let mut idle_candidates: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
     if let Ok(repo_dirs) = std::fs::read_dir(&cfg.work_dir) {
@@ -276,15 +287,14 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
                 break;
             }
             if remove_worktree_dir(&base_clone, &wt_path) {
-                rep.removed_worktrees
-                    .push(wt_path.display().to_string());
+                rep.removed_worktrees.push(wt_path.display().to_string());
                 rep.bytes_after = dir_size_bytes(&cfg.work_dir);
             }
         }
     }
 
     if !rep.removed_worktrees.is_empty() {
-        let _ = store.append_event(
+        drop(store.append_event(
             "drover",
             None,
             "housekeep",
@@ -294,7 +304,7 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
                 "bytes_before": rep.bytes_before,
                 "bytes_after": rep.bytes_after,
             }),
-        );
+        ));
     }
     Ok(rep)
 }
@@ -315,12 +325,7 @@ fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, for
 }
 
 /// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
-pub fn run_due_jobs(
-    svc: &DroverService,
-    force: bool,
-    repo: Option<&str>,
-    actor: &str,
-) -> Result<Vec<JobRunReport>> {
+pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<JobRunReport>> {
     let cfg_all = svc.config_snapshot()?;
     let targets: Vec<String> = match repo {
         Some(r) => {
@@ -361,13 +366,7 @@ pub fn run_due_jobs(
             })();
             match res {
                 Ok((true, tail)) => {
-                    let _ = svc.append_event(
-                        &name,
-                        None,
-                        "job-nightly",
-                        actor,
-                        &json!({ "ok": true, "tail": tail }),
-                    );
+                    drop(svc.append_event(&name, None, "job-nightly", actor, &json!({ "ok": true, "tail": tail })));
                     reports.push(JobRunReport {
                         repo: name.clone(),
                         job: "nightly".into(),
@@ -376,21 +375,18 @@ pub fn run_due_jobs(
                     });
                 }
                 Ok((false, tail)) => {
-                    let _ = svc.append_event(
+                    drop(svc.append_event(&name, None, "job-nightly", actor, &json!({ "ok": false, "tail": tail })));
+                    drop(svc.create_issue(
                         &name,
-                        None,
-                        "job-nightly",
-                        actor,
-                        &json!({ "ok": false, "tail": tail }),
-                    );
-                    let _ = svc.create_issue(
-                        &name,
-                        &format!("nightly: {} checks failed", name),
-                        &format!("Automated `local_nightly` check failed on `{}`:\n\n```\n{tail}\n```", rcfg.integration),
+                        &format!("nightly: {name} checks failed"),
+                        &format!(
+                            "Automated `local_nightly` check failed on `{}`:\n\n```\n{tail}\n```",
+                            rcfg.integration
+                        ),
                         &["nightly".into(), "bug".into()],
                         false,
                         actor,
-                    );
+                    ));
                     reports.push(JobRunReport {
                         repo: name.clone(),
                         job: "nightly".into(),
@@ -400,13 +396,7 @@ pub fn run_due_jobs(
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let _ = svc.append_event(
-                        &name,
-                        None,
-                        "job-nightly",
-                        actor,
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    drop(svc.append_event(&name, None, "job-nightly", actor, &json!({ "ok": false, "error": msg })));
                     reports.push(JobRunReport {
                         repo: name.clone(),
                         job: "nightly".into(),
@@ -434,13 +424,13 @@ pub fn run_due_jobs(
                     Ok((false, tail)) => ("fail".into(), tail),
                     Err(e) => ("error".into(), e.to_string()),
                 };
-                let _ = svc.append_event(
+                drop(svc.append_event(
                     &name,
                     None,
                     &format!("job-{jname}"),
                     actor,
                     &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
-                );
+                ));
                 reports.push(JobRunReport {
                     repo: name.clone(),
                     job: jname.clone(),
@@ -455,31 +445,30 @@ pub fn run_due_jobs(
                         jname, jcfg.kind, rcfg.integration
                     )
                 });
-                let spawn_res = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch)
-                    .and_then(|paths| {
-                        svc.spawn_job_lane(SpawnSpec {
-                            name: format!("drv-{name}-job-{jname}"),
-                            repo: name.clone(),
-                            issue: 0,
-                            role: jname.clone(),
-                            cwd: paths.worktree,
-                            agent: rcfg.agent.clone(),
-                            model: rcfg.model.clone(),
-                            prompt,
-                            env: BTreeMap::new(),
-                        })
-                    });
+                let spawn_res = ensure_issue_worktree(&cfg_all.work_dir, &name, rcfg, 0, &branch).and_then(|paths| {
+                    svc.spawn_job_lane(&SpawnSpec {
+                        name: format!("drv-{name}-job-{jname}"),
+                        repo: name.clone(),
+                        issue: 0,
+                        role: jname.clone(),
+                        cwd: paths.worktree,
+                        agent: rcfg.agent.clone(),
+                        model: rcfg.model.clone(),
+                        prompt,
+                        env: BTreeMap::new(),
+                    })
+                });
                 let (status, detail) = match spawn_res {
                     Ok(lane) => ("spawned".into(), lane.name),
                     Err(e) => ("error".into(), e.to_string()),
                 };
-                let _ = svc.append_event(
+                drop(svc.append_event(
                     &name,
                     None,
                     &format!("job-{jname}"),
                     actor,
                     &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
-                );
+                ));
                 reports.push(JobRunReport {
                     repo: name.clone(),
                     job: jname.clone(),
@@ -506,11 +495,7 @@ pub fn write_litestream_config(cfg: &Config) -> Result<PathBuf> {
     let mut dbs: Vec<(PathBuf, String)> = vec![(cfg.state_db.clone(), "drover-stream".into())];
     for extra in &b.extra_dbs {
         let p = expand_tilde(extra);
-        let stem = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("extra")
-            .to_string();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("extra").to_string();
         dbs.push((p, format!("{stem}-stream")));
     }
 

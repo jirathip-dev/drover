@@ -1,3 +1,5 @@
+#![allow(clippy::print_stderr, reason = "daemon prints listening address to stderr")]
+
 pub mod api;
 pub mod mcp;
 pub mod ui;
@@ -15,7 +17,10 @@ pub fn build_router(service: Arc<DroverService>) -> (Router, broadcast::Sender<(
     build_router_with_ui(service, None)
 }
 
-pub fn build_router_with_ui(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) -> (Router, broadcast::Sender<()>) {
+pub fn build_router_with_ui(
+    service: Arc<DroverService>,
+    ui_dir: Option<std::path::PathBuf>,
+) -> (Router, broadcast::Sender<()>) {
     let (events_tx, _) = broadcast::channel(64);
     let state = AppState {
         service,
@@ -47,18 +52,14 @@ pub async fn serve(
             loop {
                 interval.tick().await;
                 let s = Arc::clone(&svc);
-                let _ = tokio::task::spawn_blocking(move || s.drive_now(None, "daemon")).await;
-                let _ = tx.send(());
+                drop(tokio::task::spawn_blocking(move || s.drive_now(None, "daemon")).await);
+                drop(tx.send(()));
             }
         });
     }
 
-
     if drive_interval_secs > 0 {
-        let mirror_secs = service
-            .config_snapshot()
-            .map(|c| c.mirror_push_secs)
-            .unwrap_or(3600);
+        let mirror_secs = service.config_snapshot().map_or(3600, |c| c.mirror_push_secs);
         if mirror_secs > 0 {
             let svc = Arc::clone(&service);
             let tx = events_tx.clone();
@@ -69,8 +70,8 @@ pub async fn serve(
                 loop {
                     interval.tick().await;
                     let s = Arc::clone(&svc);
-                    let _ = tokio::task::spawn_blocking(move || s.sync_mirrors(None, "daemon")).await;
-                    let _ = tx.send(());
+                    drop(tokio::task::spawn_blocking(move || s.sync_mirrors(None, "daemon")).await);
+                    drop(tx.send(()));
                 }
             });
         }
@@ -84,22 +85,22 @@ pub async fn serve(
             loop {
                 interval.tick().await;
                 let s = Arc::clone(&svc_hk);
-                let _ = tokio::task::spawn_blocking(move || s.housekeep("daemon")).await;
-                let _ = tx_hk.send(());
+                drop(tokio::task::spawn_blocking(move || s.housekeep("daemon")).await);
+                drop(tx_hk.send(()));
             }
         });
 
         let svc_jobs = Arc::clone(&service);
         let tx_jobs = events_tx.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(900));
+            let mut interval = tokio::time::interval(Duration::from_mins(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
                 interval.tick().await;
                 let s = Arc::clone(&svc_jobs);
-                let _ = tokio::task::spawn_blocking(move || s.run_due_jobs(false, None, "daemon")).await;
-                let _ = tx_jobs.send(());
+                drop(tokio::task::spawn_blocking(move || s.run_due_jobs(false, None, "daemon")).await);
+                drop(tx_jobs.send(()));
             }
         });
     }
@@ -114,7 +115,7 @@ pub async fn serve(
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    drop(tokio::signal::ctrl_c().await);
 }
 
 #[cfg(test)]
@@ -177,9 +178,8 @@ mod tests {
         );
         let store = Store::open_memory()?;
         let fake_host = FakeHost::new();
-        let host_factory = Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> {
-            Ok(Box::new(fake_host.clone()))
-        });
+        let host_factory =
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(fake_host.clone())) });
         Ok(Arc::new(DroverService::with_components(
             cfg,
             store,
@@ -216,8 +216,11 @@ mod tests {
         let asks: Value = serde_json::from_slice(&bytes)?;
         let arr = asks.as_array().ok_or_else(|| anyhow::anyhow!("expected array"))?;
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["kind"], "fleet");
-        assert!(arr[0]["issue"].is_null());
+        assert_eq!(
+            arr.first().and_then(|v| v.get("kind")).and_then(Value::as_str),
+            Some("fleet")
+        );
+        assert!(arr.first().and_then(|v| v.get("issue")).is_some_and(Value::is_null));
         Ok(())
     }
 
@@ -262,7 +265,7 @@ mod tests {
         assert_eq!(authed.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(authed.into_body(), 1024 * 64).await?;
         let body: Value = serde_json::from_slice(&bytes)?;
-        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(body.pointer("/result/isError").and_then(Value::as_bool), Some(false));
 
         // Revoked key -> 401
         assert!(svc.revoke_agent_key("t3-code")?);

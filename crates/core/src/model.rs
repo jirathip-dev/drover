@@ -17,6 +17,7 @@ pub enum IssueStage {
 }
 
 impl IssueStage {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -32,6 +33,7 @@ impl IssueStage {
         }
     }
 
+    #[must_use]
     pub fn parse(s: &str) -> Self {
         match s {
             "impl" => Self::Impl,
@@ -47,6 +49,7 @@ impl IssueStage {
         }
     }
 
+    #[must_use]
     pub fn is_in_flight(self) -> bool {
         matches!(
             self,
@@ -54,6 +57,7 @@ impl IssueStage {
         )
     }
 
+    #[must_use]
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Merged | Self::Closed)
     }
@@ -107,6 +111,7 @@ pub struct LaneInfo {
 }
 
 impl LaneInfo {
+    #[must_use]
     pub fn is_live(&self) -> bool {
         matches!(
             self.state.as_str(),

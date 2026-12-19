@@ -5,20 +5,25 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 /// Standard RFC 2104 HMAC-SHA256 hex digest using sha2.
+#[must_use]
 pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     const BLOCK: usize = 64;
     let mut key = [0u8; BLOCK];
     if secret.len() > BLOCK {
         let hashed = Sha256::digest(secret);
-        key[..hashed.len()].copy_from_slice(&hashed);
+        for (dst, src) in key.iter_mut().zip(hashed.iter()) {
+            *dst = *src;
+        }
     } else {
-        key[..secret.len()].copy_from_slice(secret);
+        for (dst, src) in key.iter_mut().zip(secret.iter()) {
+            *dst = *src;
+        }
     }
     let mut ipad = [0x36u8; BLOCK];
     let mut opad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
+    for ((ip, op), k) in ipad.iter_mut().zip(opad.iter_mut()).zip(key.iter()) {
+        *ip ^= *k;
+        *op ^= *k;
     }
     let mut inner = Sha256::new();
     inner.update(ipad);
@@ -32,13 +37,15 @@ pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+        if write!(&mut out, "{b:02x}").is_err() {
+            break;
+        }
     }
     out
 }
 
 /// Dispatch an event to all matching configured webhooks (general, zero Cooee hardcoding).
-pub fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data: Value) {
+pub fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data: &Value) {
     if webhooks.is_empty() {
         return;
     }
@@ -78,14 +85,12 @@ pub fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data: Value
                 cmd.args(["-H", &format!("X-Drover-Signature-256: {sig}")]);
             }
             cmd.args(["--data-binary", "@-", &url]);
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
             if let Ok(mut child) = cmd.spawn() {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(body.as_bytes());
+                    drop(stdin.write_all(body.as_bytes()));
                 }
-                let _ = child.wait();
+                drop(child.wait());
             }
         });
     }

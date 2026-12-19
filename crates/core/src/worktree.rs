@@ -43,11 +43,11 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
         git_with_auth(cfg, &["clone", "--bare", &url, &bare_s], None)?;
     }
     // Always refresh refs/remotes/origin/* so `origin/<integration>` and pushed PR branches exist.
-    let _ = git_with_auth(
+    drop(git_with_auth(
         cfg,
         &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
         Some(&bare),
-    );
+    ));
     Ok(bare)
 }
 
@@ -68,7 +68,17 @@ pub fn ensure_issue_worktree(
     let local_branch = branch.strip_prefix("origin/").unwrap_or(branch);
     let base_ref = format!("origin/{}", cfg.integration);
 
-    if !wt.exists() {
+    if wt.exists() {
+        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
+        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt)).is_ok_and(|s| s.trim().is_empty());
+        if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
+            drop(git_with_auth(
+                cfg,
+                &["checkout", "-B", local_branch, &remote_branch],
+                Some(&wt),
+            ));
+        }
+    } else {
         let wt_s = wt.to_string_lossy().into_owned();
         let start = if git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&bare)).is_ok() {
             remote_branch.clone()
@@ -84,14 +94,6 @@ pub fn ensure_issue_worktree(
         );
         if add.is_err() {
             git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, "HEAD"], Some(&bare))?;
-        }
-    } else {
-        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
-        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt))
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(false);
-        if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
-            let _ = git_with_auth(cfg, &["checkout", "-B", local_branch, &remote_branch], Some(&wt));
         }
     }
     Ok(WorktreePaths { bare, worktree: wt })

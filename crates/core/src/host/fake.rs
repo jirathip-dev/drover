@@ -22,6 +22,7 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState {
@@ -38,11 +39,17 @@ impl FakeHost {
 }
 
 impl RepoHost for FakeHost {
-    fn provider_name(&self) -> &'static str { "fake" }
+    fn provider_name(&self) -> &'static str {
+        "fake"
+    }
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         self.with_state(|s| {
-            s.issues.values().filter(|i| !open_only || i.state == "open").cloned().collect()
+            s.issues
+                .values()
+                .filter(|i| !open_only || i.state == "open")
+                .cloned()
+                .collect()
         })
     }
 
@@ -69,7 +76,9 @@ impl RepoHost for FakeHost {
     }
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
-        self.with_state(|s| { s.comments.push((number, body.to_string())); })
+        self.with_state(|s| {
+            s.comments.push((number, body.to_string()));
+        })
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
@@ -82,7 +91,11 @@ impl RepoHost for FakeHost {
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         self.with_state(|s| {
-            s.prs.values().filter(|p| !open_only || p.state == "open").cloned().collect()
+            s.prs
+                .values()
+                .filter(|p| !open_only || p.state == "open")
+                .cloned()
+                .collect()
         })
     }
 
@@ -95,7 +108,7 @@ impl RepoHost for FakeHost {
         self.with_state(|s| {
             let n = s.next_number.max(1);
             s.next_number = n + 1;
-            let sha = format!("{:040x}", n);
+            let sha = format!("{n:040x}");
             let pr = HostPr {
                 number: n,
                 issue: None,
@@ -116,7 +129,9 @@ impl RepoHost for FakeHost {
 
     fn pr_diff(&self, number: u64) -> Result<String> {
         self.with_state(|s| {
-            s.diffs.get(&number).cloned()
+            s.diffs
+                .get(&number)
+                .cloned()
                 .unwrap_or_else(|| format!("diff --git a/file.rs b/file.rs\n+// pr #{number}\n"))
         })
     }
@@ -132,7 +147,9 @@ impl RepoHost for FakeHost {
             "pending" => CheckState::Pending,
             _ => CheckState::None,
         };
-        self.with_state(|s| { s.checks.insert(sha.to_string(), cs); })
+        self.with_state(|s| {
+            s.checks.insert(sha.to_string(), cs);
+        })
     }
 
     fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI binary prints user-facing output to stdout/stderr"
+)]
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
@@ -7,7 +13,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "drover", about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration")]
+#[command(
+    name = "drover",
+    about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration"
+)]
 struct Cli {
     /// Path to drover.toml (defaults to ~/.config/drover/drover.toml)
     #[arg(long, global = true)]
@@ -111,7 +120,7 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Prune completed/idle worktrees and enforce worktree_budget_gb
+    /// Prune completed/idle worktrees and enforce `worktree_budget_gb`
     Housekeep,
     /// Run due scheduled/nightly jobs
     Jobs {
@@ -162,7 +171,7 @@ enum JobsCmd {
 enum BackupCmd {
     /// Write ~/.config/drover/backup/litestream.yml
     Install,
-    /// Stream drover.db + extra_dbs to R2 with SSE-C encryption
+    /// Stream drover.db + `extra_dbs` to R2 with SSE-C encryption
     Stream,
 }
 
@@ -331,12 +340,12 @@ async fn main() -> Result<()> {
                     heavy,
                     serial: Vec::new(),
                     roles: vec!["impl".into(), "rev".into()],
-                host_tools_skip: Vec::new(),
+                    host_tools_skip: Vec::new(),
                     mirror: Vec::new(),
-                local_nightly: false,
-                nightly_cmd: None,
-                ci_flaky_retries: 1,
-                job: BTreeMap::new(),
+                    local_nightly: false,
+                    nightly_cmd: None,
+                    ci_flaky_retries: 1,
+                    job: BTreeMap::new(),
                     agent,
                     model,
                     review_agent: None,
@@ -416,11 +425,7 @@ async fn main() -> Result<()> {
                 svc.queue_reorder(&repo, &issues, "cli")?;
                 println!("reordered `{repo}`");
             }
-            QueueCmd::Blockers {
-                repo,
-                issue,
-                blockers,
-            } => {
+            QueueCmd::Blockers { repo, issue, blockers } => {
                 svc.queue_set_blockers(&repo, issue, &blockers, "cli")?;
                 println!("updated blockers for {repo} #{issue}");
             }
@@ -491,10 +496,7 @@ async fn main() -> Result<()> {
                     print_json(&asks)?;
                 } else {
                     for a in asks {
-                        let scope = a
-                            .issue
-                            .map(|n| format!("#{n}"))
-                            .unwrap_or_else(|| "fleet".into());
+                        let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
                         println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
                     }
                 }
@@ -553,12 +555,16 @@ async fn main() -> Result<()> {
             let reps = svc.drive_now(repo.as_deref(), "cli")?;
             print_json(&reps)?;
         }
-        Cmd::Serve { bind, drive_secs, ui_dir } => {
+        Cmd::Serve {
+            bind,
+            drive_secs,
+            ui_dir,
+        } => {
             let addr = bind.unwrap_or(bind_default);
             drover_server::serve(svc, &addr, drive_secs, ui_dir).await?;
         }
         Cmd::Mcp => {
-            drover_server::mcp::serve_stdio(svc)?;
+            drover_server::mcp::serve_stdio(&svc)?;
         }
         Cmd::Key { sub } => match sub {
             KeyCmd::Create { name } => {
@@ -571,10 +577,7 @@ async fn main() -> Result<()> {
                     print_json(&keys)?;
                 } else {
                     for k in keys {
-                        println!(
-                            "{:<20} created={} revoked={:?}",
-                            k.name, k.created_at, k.revoked_at
-                        );
+                        println!("{:<20} created={} revoked={:?}", k.name, k.created_at, k.revoked_at);
                     }
                 }
             }

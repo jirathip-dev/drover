@@ -17,9 +17,7 @@ mod tests {
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
     use crate::drive::WorktreeManager;
-    use crate::flow::{
-        decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts,
-    };
+    use crate::flow::{decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts};
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
     use crate::model::{CheckState, HostPr, IssueStage, QueueEntry};
@@ -35,13 +33,7 @@ mod tests {
     }
 
     impl WorktreeManager for DummyWorktree {
-        fn prepare(
-            &self,
-            _repo_name: &str,
-            _cfg: &RepoConfig,
-            issue: u64,
-            _branch: &str,
-        ) -> Result<PathBuf> {
+        fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
             Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
         }
 
@@ -196,21 +188,27 @@ mod tests {
 
         // 3. Drive runs checks -> posts green status.
         let r2 = svc.drive_now(Some("demo"), "test")?;
-        assert!(r2[0].actions.iter().any(|a| a.contains("checks passed")));
+        assert!(r2
+            .first()
+            .is_some_and(|r| r.actions.iter().any(|a| a.contains("checks passed"))));
 
         // 4. Drive spawns review lane.
         let r3 = svc.drive_now(Some("demo"), "test")?;
-        assert!(r3[0].actions.iter().any(|a| a.contains("spawned review")));
+        assert!(r3
+            .first()
+            .is_some_and(|r| r.actions.iter().any(|a| a.contains("spawned review"))));
 
         // 5. Review finishes with VERDICT: PASS -> drive harvests verdict & merges with MayMerge proof!
         fake_lanes.finish_lane("drv-demo-1-review", 0, "Looks great!\nVERDICT: PASS")?;
         let r4 = svc.drive_now(Some("demo"), "test")?;
-        assert!(r4[0].actions.iter().any(|a| a.contains("merged PR")));
+        assert!(r4
+            .first()
+            .is_some_and(|r| r.actions.iter().any(|a| a.contains("merged PR"))));
 
         let merged = fake_host.with_state(|s| s.merged_prs.clone())?;
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].0, pr.number);
-        assert_eq!(merged[0].1, pr.head_sha);
+        assert_eq!(merged.first().map(|m| m.0), Some(pr.number));
+        assert_eq!(merged.first().map(|m| m.1.as_str()), Some(pr.head_sha.as_str()));
         Ok(())
     }
 
@@ -232,7 +230,7 @@ mod tests {
         let answered = store.answer_ask(&ask.id, "Yes", "t3-code")?;
         assert_eq!(answered.status, "answered");
         assert_eq!(answered.answered_by.as_deref(), Some("t3-code"));
-        assert!(store.list_asks(None, true)?.is_empty());
+        assert_eq!(store.list_asks(None, true)?.len(), 0);
 
         let tok = store.create_agent_key("t3-code")?;
         assert_eq!(store.verify_agent_key(&tok)?.as_deref(), Some("t3-code"));
@@ -259,9 +257,23 @@ mod tests {
 
         let prs = vec![
             // Historical merged PR mentioning #4920 in body (must NOT match #4920)
-            mk(4922, Some(4919), "merged", "issue-4919", "Other (#4919)", "Related #4920"),
+            mk(
+                4922,
+                Some(4919),
+                "merged",
+                "issue-4919",
+                "Other (#4919)",
+                "Related #4920",
+            ),
             // Closed PR mentioning #4901 in body (must NOT match #4901)
-            mk(5000, Some(3791), "closed", "issue-3791", "Closed PR", "Touches #4901 and #4887"),
+            mk(
+                5000,
+                Some(3791),
+                "closed",
+                "issue-3791",
+                "Closed PR",
+                "Touches #4901 and #4887",
+            ),
             // Open PR belonging to #5007 that mentions #5009 in title (must NOT match #5009)
             mk(5010, Some(5007), "open", "issue-5007", "Work for #5007 (see #5009)", ""),
             // Open PR with title #49010 (must NOT substring-match #4901)
@@ -273,7 +285,10 @@ mod tests {
         assert_eq!(crate::drive::match_pr_for_issue(4920, &prs), None);
         assert_eq!(crate::drive::match_pr_for_issue(4887, &prs), None);
         assert_eq!(crate::drive::match_pr_for_issue(5009, &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(4901, &prs).map(|p| p.number), Some(5099));
+        assert_eq!(
+            crate::drive::match_pr_for_issue(4901, &prs).map(|p| p.number),
+            Some(5099)
+        );
     }
 
     #[test]
@@ -308,10 +323,10 @@ mod tests {
             roles: vec!["impl".into(), "rev".into()],
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),
-                local_nightly: false,
-                nightly_cmd: None,
-                ci_flaky_retries: 1,
-                job: BTreeMap::new(),
+            local_nightly: false,
+            nightly_cmd: None,
+            ci_flaky_retries: 1,
+            job: BTreeMap::new(),
             agent: "claude".into(),
             model: None,
             review_agent: None,
@@ -327,11 +342,11 @@ mod tests {
             &DummyWorktree { checks_ok: true },
             "daemon",
         )?;
-        assert!(rep.actions.is_empty());
+        assert_eq!(rep.actions.len(), 0);
         let rows = store.queue_list(Some("demo-apps"), true)?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].stage, IssueStage::Queued);
-        assert_eq!(rows[0].pr_number, None);
+        assert_eq!(rows.first().map(|r| r.stage), Some(IssueStage::Queued));
+        assert_eq!(rows.first().and_then(|r| r.pr_number), None);
         Ok(())
     }
 
@@ -346,14 +361,14 @@ mod tests {
             conv.resolve_check_cmd(None, &dir).as_deref(),
             Some("./.gatekeeper/run check")
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[test]
     fn housekeep_prunes_completed_worktrees() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("drover-hk-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(std::fs::remove_dir_all(&tmp));
         let active_wt = tmp.join("demo/issue-10");
         let done_wt = tmp.join("demo/issue-99");
         std::fs::create_dir_all(&active_wt)?;
@@ -363,12 +378,15 @@ mod tests {
         let store = Store::open_memory()?;
         store.queue_add("demo", 10, Some("Active"), None, "test")?;
 
-        let cfg = Config { work_dir: tmp.clone(), ..Config::default() };
+        let cfg = Config {
+            work_dir: tmp.clone(),
+            ..Config::default()
+        };
         let rep = crate::ops::housekeep(&cfg, &store, "test")?;
         assert_eq!(rep.removed_worktrees, vec!["demo/issue-99".to_string()]);
         assert!(active_wt.exists());
         assert!(!done_wt.exists());
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 }

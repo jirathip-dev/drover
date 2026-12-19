@@ -5,7 +5,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
-use std::path::PathBuf;
+use std::path::Path as FsPath;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 
@@ -20,8 +20,8 @@ pub fn router() -> Router<AppState> {
         .route("/assets/{*path}", get(asset))
 }
 
-fn read_ui_file(ui_dir: &Option<PathBuf>, rel: &str) -> Option<Vec<u8>> {
-    let dir = ui_dir.as_ref()?;
+fn read_ui_file(ui_dir: Option<&FsPath>, rel: &str) -> Option<Vec<u8>> {
+    let dir = ui_dir?;
     if rel.contains("..") || rel.starts_with('/') {
         return None;
     }
@@ -29,31 +29,29 @@ fn read_ui_file(ui_dir: &Option<PathBuf>, rel: &str) -> Option<Vec<u8>> {
 }
 
 fn content_type_for(rel: &str) -> &'static str {
-    if rel.ends_with(".js") || rel.ends_with(".mjs") {
-        "application/javascript; charset=utf-8"
-    } else if rel.ends_with(".css") {
-        "text/css; charset=utf-8"
-    } else if rel.ends_with(".svg") {
-        "image/svg+xml"
-    } else if rel.ends_with(".json") {
-        "application/json; charset=utf-8"
-    } else if rel.ends_with(".png") {
-        "image/png"
-    } else if rel.ends_with(".html") {
-        "text/html; charset=utf-8"
-    } else {
-        "application/octet-stream"
+    let ext = FsPath::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("html") => "text/html; charset=utf-8",
+        _ => "application/octet-stream",
     }
 }
 
-fn serve_rel(ui_dir: &Option<PathBuf>, rel: &str) -> Response {
+fn serve_rel(ui_dir: Option<&FsPath>, rel: &str) -> Response {
     let Some(bytes) = read_ui_file(ui_dir, rel) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type_for(rel))
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "no-store, must-revalidate")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -63,11 +61,11 @@ async fn redirect_root() -> Redirect {
 }
 
 async fn index(State(st): State<AppState>) -> Response {
-    if let Some(bytes) = read_ui_file(&st.ui_dir, "index.html") {
+    if let Some(bytes) = read_ui_file(st.ui_dir.as_deref(), "index.html") {
         return (
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-cache"),
+                (header::CACHE_CONTROL, "no-store, must-revalidate"),
             ],
             bytes,
         )
@@ -77,21 +75,21 @@ async fn index(State(st): State<AppState>) -> Response {
 }
 
 async fn board_css(State(st): State<AppState>) -> Response {
-    serve_rel(&st.ui_dir, "board.css")
+    serve_rel(st.ui_dir.as_deref(), "board.css")
 }
 
 async fn app_js(State(st): State<AppState>) -> Response {
-    serve_rel(&st.ui_dir, "app.js")
+    serve_rel(st.ui_dir.as_deref(), "app.js")
 }
 
 async fn pack_asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
-    serve_rel(&st.ui_dir, &format!("packs/{path}"))
+    serve_rel(st.ui_dir.as_deref(), &format!("packs/{path}"))
 }
 
 async fn scheme_asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
-    serve_rel(&st.ui_dir, &format!("schemes/{path}"))
+    serve_rel(st.ui_dir.as_deref(), &format!("schemes/{path}"))
 }
 
 async fn asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
-    serve_rel(&st.ui_dir, &path)
+    serve_rel(st.ui_dir.as_deref(), &path)
 }

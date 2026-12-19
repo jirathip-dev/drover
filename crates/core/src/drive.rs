@@ -1,12 +1,10 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
-use crate::host::anvil::AnvilHost;
-use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::db::Store;
-use crate::flow::{
-    decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts,
-};
+use crate::flow::{decide, effective_in_flight_cap, is_dependency_of_occupied, FlowAction, IssueFacts};
+use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry};
+use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
 use crate::worktree::{ensure_issue_worktree, run_check_command};
 use anyhow::Result;
@@ -50,9 +48,9 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
     let mut start = 0;
     while let Some(rel) = title[start..].find(&needle) {
         let idx = start + rel;
-        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let before_ok = idx == 0 || !bytes.get(idx.saturating_sub(1)).is_some_and(u8::is_ascii_alphanumeric);
         let after = idx + needle.len();
-        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_digit();
+        let after_ok = !bytes.get(after).is_some_and(u8::is_ascii_digit);
         if before_ok && after_ok {
             return true;
         }
@@ -66,20 +64,15 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
 /// 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
 /// 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
 /// 4. Exact `#<N>` token in title (word-bounded; never arbitrary PR body mentions).
+#[must_use]
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
-    let open_prs: Vec<&HostPr> = prs
-        .iter()
-        .filter(|p| p.state.eq_ignore_ascii_case("open"))
-        .collect();
+    let open_prs: Vec<&HostPr> = prs.iter().filter(|p| p.state.eq_ignore_ascii_case("open")).collect();
 
     if let Some(pr) = open_prs.iter().find(|p| p.issue == Some(issue)) {
         return Some((*pr).clone());
     }
 
-    let unowned: Vec<&HostPr> = open_prs
-        .into_iter()
-        .filter(|p| p.issue.is_none())
-        .collect();
+    let unowned: Vec<&HostPr> = open_prs.into_iter().filter(|p| p.issue.is_none()).collect();
 
     let branch_markers = [
         format!("issue-{issue}"),
@@ -100,6 +93,7 @@ pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
         .map(|p| (*p).clone())
 }
 
+#[must_use]
 pub fn parse_review_verdict(output: &str) -> Option<&str> {
     for line in output.lines().rev() {
         let trimmed = line.trim();
@@ -132,7 +126,10 @@ pub fn drive_repo(
     drive_repo_with_context(repo_name, cfg, store, host, lanes, worktrees, actor, &[], None)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure orchestration entrypoint passes host_tools and policy alongside store/host/lanes"
+)]
 pub fn drive_repo_with_context(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -209,13 +206,17 @@ pub fn drive_repo_with_context(
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
             let has_open_pr = entry
                 .pr_number
-                .and_then(|n| all_prs.iter().find(|p| p.number == n && p.state.eq_ignore_ascii_case("open")))
+                .and_then(|n| {
+                    all_prs
+                        .iter()
+                        .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
+                })
                 .is_some()
                 || match_pr_for_issue(entry.issue, &all_prs).is_some();
             if entry.stage == IssueStage::Impl && !has_open_pr {
                 entry.round += 1;
                 if entry.round >= cfg.max_rounds {
-                    let _ = store.create_ask(
+                    drop(store.create_ask(
                         repo_name,
                         Some(entry.issue),
                         "owner",
@@ -225,7 +226,7 @@ pub fn drive_repo_with_context(
                         ),
                         &["Retry impl lane".into(), "Park issue".into()],
                         actor,
-                    );
+                    ));
                     entry.stage = IssueStage::WaitingAsk;
                     entry.waiting = Some("waiting on owner ask".into());
                 }
@@ -238,7 +239,7 @@ pub fn drive_repo_with_context(
                 &json!({"lane": lane_name, "stage": entry.stage.as_str(), "has_open_pr": has_open_pr}),
             )?;
         }
-        let _ = lanes.close_lane(&lane_name);
+        drop(lanes.close_lane(&lane_name));
         entry.lane = None;
         entry.updated_at = Store::now_ts();
         store.queue_upsert(entry)?;
@@ -285,18 +286,14 @@ pub fn drive_repo_with_context(
         if let Some(pr) = &matched_pr {
             entry.pr_number = Some(pr.number);
             entry.pr_url = Some(pr.url.clone());
-            if entry.head_sha.as_deref() != Some(pr.head_sha.as_str())
-                && entry.stage != IssueStage::Review
-            {
+            if entry.head_sha.as_deref() != Some(pr.head_sha.as_str()) && entry.stage != IssueStage::Review {
                 // Head moved — invalidate old verdict.
                 entry.last_verdict = None;
             }
         }
 
         let checks = match &matched_pr {
-            Some(pr) if pr.state.eq_ignore_ascii_case("open") => {
-                host.pr_checks(pr).unwrap_or(CheckState::None)
-            }
+            Some(pr) if pr.state.eq_ignore_ascii_case("open") => host.pr_checks(pr).unwrap_or(CheckState::None),
             _ => CheckState::None,
         };
 
@@ -357,10 +354,7 @@ pub fn drive_repo_with_context(
                     .map(|i| i.title.clone())
                     .or_else(|| entry.title.clone())
                     .unwrap_or_else(|| format!("Issue #{}", entry.issue));
-                let body = issue_obj
-                    .as_ref()
-                    .map(|i| i.body.clone())
-                    .unwrap_or_default();
+                let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
                 let conv_section = format!(
                     "{}{}{}",
                     RepoConventions::load(&cwd).prompt_section(),
@@ -416,26 +410,21 @@ pub fn drive_repo_with_context(
             FlowAction::RunChecks { pr_number, head_sha } => {
                 let branch = matched_pr
                     .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                    .map_or_else(|| format!("drover/issue-{}", entry.issue), |p| p.head_branch.clone());
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let conv_chk = RepoConventions::load(&cwd);
                 let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
                 let Some(base_check_cmd) = resolved_cmd.as_deref() else {
                     // No local check_cmd configured — mark status pass so review can proceed.
-                    let _ = host.post_commit_status(
-                        &head_sha,
-                        "success",
-                        "drover/checks",
-                        "no check_cmd configured",
-                    );
+                    drop(host.post_commit_status(&head_sha, "success", "drover/checks", "no check_cmd configured"));
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
                     entry.updated_at = Store::now_ts();
                     store.queue_upsert(entry)?;
-                    report
-                        .actions
-                        .push(format!("{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)", entry.issue));
+                    report.actions.push(format!(
+                        "{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)",
+                        entry.issue
+                    ));
                     continue;
                 };
                 let effective_cmd = if (base_check_cmd.starts_with("./.gatekeeper/run check")
@@ -445,10 +434,10 @@ pub fn drive_repo_with_context(
                     let body_rel = "target/gatekeeper/pr-body.md";
                     let body_path = cwd.join(body_rel);
                     if let Some(parent) = body_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                        drop(std::fs::create_dir_all(parent));
                     }
-                    let pr_body = matched_pr.as_ref().map(|p| p.body.as_str()).unwrap_or("");
-                    let _ = std::fs::write(&body_path, pr_body);
+                    let pr_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                    drop(std::fs::write(&body_path, pr_body));
                     let safe_head = head_sha.replace('\'', "");
                     let safe_base = cfg.integration.replace('\'', "");
                     let base_flag = if base_check_cmd.contains("--base") {
@@ -473,7 +462,7 @@ pub fn drive_repo_with_context(
                 }
                 let state = if ok { "success" } else { "failure" };
                 let desc = if ok { "checks passed" } else { "checks failed" };
-                let _ = host.post_commit_status(&head_sha, state, "drover/checks", desc);
+                drop(host.post_commit_status(&head_sha, state, "drover/checks", desc));
                 if !ok {
                     record_failed_head(entry, &head_sha);
                 }
@@ -498,8 +487,7 @@ pub fn drive_repo_with_context(
             FlowAction::SpawnReview { pr_number, head_sha } => {
                 let branch = matched_pr
                     .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                    .map_or_else(|| format!("drover/issue-{}", entry.issue), |p| p.head_branch.clone());
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let lane_name = default_lane_name(repo_name, entry.issue, "review");
                 let diff = host.pr_diff(pr_number).unwrap_or_default();
@@ -559,8 +547,7 @@ pub fn drive_repo_with_context(
             } => {
                 let branch = matched_pr
                     .as_ref()
-                    .map(|p| p.head_branch.clone())
-                    .unwrap_or_else(|| format!("drover/issue-{}", entry.issue));
+                    .map_or_else(|| format!("drover/issue-{}", entry.issue), |p| p.head_branch.clone());
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let lane_name = default_lane_name(repo_name, entry.issue, "fix");
                 let conv_section = format!(
@@ -608,10 +595,10 @@ pub fn drive_repo_with_context(
             FlowAction::Merge { pr_number, grant } => {
                 let sha_str = grant.head().to_string();
                 host.merge_pr(pr_number, &grant)?;
-                let _ = host.comment_issue(
+                drop(host.comment_issue(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
-                );
+                ));
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -628,8 +615,12 @@ pub fn drive_repo_with_context(
                     if let Ok(ah) = AnvilHost::from_config(cfg) {
                         for m in &cfg.mirror {
                             if m.branch == cfg.integration || m.branch == "*" {
-                                let target_branch = if m.branch == "*" { cfg.integration.as_str() } else { m.branch.as_str() };
-                                let _ = ah.trigger_mirror(&m.remote_url, target_branch, m.leak_check);
+                                let target_branch = if m.branch == "*" {
+                                    cfg.integration.as_str()
+                                } else {
+                                    m.branch.as_str()
+                                };
+                                drop(ah.trigger_mirror(&m.remote_url, target_branch, m.leak_check));
                             }
                         }
                     }
@@ -640,22 +631,14 @@ pub fn drive_repo_with_context(
                 ));
             }
             FlowAction::EscalateAsk { question, options } => {
-                let ask = store.create_ask(
-                    repo_name,
-                    Some(entry.issue),
-                    "escalate",
-                    &question,
-                    &options,
-                    actor,
-                )?;
+                let ask = store.create_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
                 entry.stage = IssueStage::WaitingAsk;
                 entry.waiting = Some(format!("ask {}", ask.id));
                 entry.updated_at = Store::now_ts();
                 store.queue_upsert(entry)?;
-                report.actions.push(format!(
-                    "{repo_name}#{}: escalated ask {}",
-                    entry.issue, ask.id
-                ));
+                report
+                    .actions
+                    .push(format!("{repo_name}#{}: escalated ask {}", entry.issue, ask.id));
             }
         }
     }

@@ -15,7 +15,7 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "deserialized JSON-RPC version field")]
     pub jsonrpc: Option<String>,
     pub id: Option<Value>,
     pub method: String,
@@ -72,11 +72,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     raw.strip_prefix("Bearer ").map(str::trim)
 }
 
-async fn mcp_http(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<RpcRequest>,
-) -> Response {
+async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<RpcRequest>) -> Response {
     let Some(token) = extract_bearer(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -105,7 +101,7 @@ async fn mcp_http(
     let svc = Arc::clone(&st.service);
     let actor = format!("mcp:{key_name}");
     let is_mutation = req.method == "tools/call";
-    let res = tokio::task::spawn_blocking(move || handle_request(&svc, &actor, req)).await;
+    let res = tokio::task::spawn_blocking(move || handle_request(&svc, &actor, &req)).await;
     if is_mutation {
         st.notify();
     }
@@ -121,7 +117,7 @@ async fn mcp_http(
 }
 
 /// Run the MCP server over newline-delimited JSON-RPC on stdin/stdout.
-pub fn serve_stdio(svc: Arc<DroverService>) -> Result<()> {
+pub fn serve_stdio(svc: &DroverService) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -131,7 +127,7 @@ pub fn serve_stdio(svc: Arc<DroverService>) -> Result<()> {
             continue;
         }
         let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
-            Ok(req) => handle_request(&svc, "mcp:stdio", req),
+            Ok(req) => handle_request(svc, "mcp:stdio", &req),
             Err(e) => Some(RpcResponse::err(None, -32700, format!("parse error: {e}"))),
         };
         if let Some(r) = resp {
@@ -143,11 +139,7 @@ pub fn serve_stdio(svc: Arc<DroverService>) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_request(
-    svc: &DroverService,
-    actor: &str,
-    req: RpcRequest,
-) -> Option<RpcResponse> {
+pub fn handle_request(svc: &DroverService, actor: &str, req: &RpcRequest) -> Option<RpcResponse> {
     if req.method.starts_with("notifications/") {
         return None;
     }
@@ -167,20 +159,11 @@ pub fn handle_request(
         "ping" => RpcResponse::ok(id, json!({})),
         "tools/list" => RpcResponse::ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let args = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
+            let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match call_tool(svc, actor, name, &args) {
                 Ok(val) => {
-                    let text = serde_json::to_string_pretty(&val)
-                        .unwrap_or_else(|_| val.to_string());
+                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     RpcResponse::ok(
                         id,
                         json!({
@@ -223,20 +206,13 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 fn opt_u64_vec(args: &Value, key: &str) -> Vec<u64> {
     args.get(key)
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default()
+        .map_or_default(|arr| arr.iter().filter_map(Value::as_u64).collect())
 }
 
 fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
     args.get(key)
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+        .map_or_default(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
 }
 
 fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Result<Value> {
@@ -279,7 +255,7 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
             let lines = args
                 .get("lines")
                 .and_then(Value::as_u64)
-                .map(|n| n as usize)
+                .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(120);
             Ok(json!({ "name": lane, "tail": svc.read_lane_tail(lane, lines)? }))
         }
@@ -294,9 +270,9 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
             let kind = opt_str(args, "kind").unwrap_or("owner");
             let question = req_str(args, "question")?;
             let options = opt_str_vec(args, "options");
-            Ok(serde_json::to_value(svc.create_ask(
-                repo, issue, kind, question, &options, actor,
-            )?)?)
+            Ok(serde_json::to_value(
+                svc.create_ask(repo, issue, kind, question, &options, actor)?,
+            )?)
         }
         "drover_ask_answer" => {
             let id = req_str(args, "id")?;
@@ -308,8 +284,8 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
-                .map(|n| (n as usize).min(500))
-                .unwrap_or(40);
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(40, |n| n.min(500));
             Ok(serde_json::to_value(svc.recent_events(repo, limit)?)?)
         }
         "drover_issues_list" => {
@@ -323,9 +299,9 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
             let body = opt_str(args, "body").unwrap_or("");
             let labels = opt_str_vec(args, "labels");
             let enqueue = args.get("enqueue").and_then(Value::as_bool).unwrap_or(false);
-            Ok(serde_json::to_value(svc.create_issue(
-                repo, title, body, &labels, enqueue, actor,
-            )?)?)
+            Ok(serde_json::to_value(
+                svc.create_issue(repo, title, body, &labels, enqueue, actor)?,
+            )?)
         }
         "drover_prs_list" => {
             let repo = req_str(args, "repo")?;
@@ -363,7 +339,7 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
     }
 }
 
-fn tool_def(name: &str, description: &str, schema: Value) -> Value {
+fn tool_def(name: &str, description: &str, schema: &Value) -> Value {
     json!({
         "name": name,
         "description": description,
@@ -371,17 +347,18 @@ fn tool_def(name: &str, description: &str, schema: Value) -> Value {
     })
 }
 
+#[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
             "drover_status",
             "Get fleet status across all attached repos: in-flight counts, effective caps, active lanes, open asks (including fleet-wide asks), and recent events.",
-            json!({"type": "object", "properties": {}}),
+            &json!({"type": "object", "properties": {}}),
         ),
         tool_def(
             "drover_queue_list",
             "List queued and in-flight issues across all repos or a specific repo.",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string"},
@@ -392,7 +369,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_queue_add",
             "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "issue"],
                 "properties": {
@@ -404,7 +381,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_queue_remove",
             "Remove an issue from the Drover queue.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "issue"],
                 "properties": {
@@ -416,7 +393,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_queue_reorder",
             "Set queue priority order for a repo.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "order"],
                 "properties": {
@@ -428,7 +405,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_queue_set_blockers",
             "Set dependency blocker issue numbers for a queued issue.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "issue", "blockers"],
                 "properties": {
@@ -441,7 +418,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_lanes_list",
             "List active shed agent lanes.",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {"repo": {"type": "string"}}
             }),
@@ -449,7 +426,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_lane_read",
             "Read recent terminal output from an active or exited lane.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["name"],
                 "properties": {
@@ -461,7 +438,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_asks_list",
             "List open (or all) owner asks across all repos, including repo-level/fleet asks.",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string"},
@@ -472,7 +449,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_ask_create",
             "Create an owner ask (issue-scoped or repo-wide/fleet when issue is omitted).",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "question"],
                 "properties": {
@@ -487,7 +464,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_ask_answer",
             "Answer an open ask by ID.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["id", "choice"],
                 "properties": {
@@ -499,7 +476,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_events",
             "Read recent workflow events.",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string"},
@@ -510,7 +487,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_issues_list",
             "List issues directly from the attached Forgejo or GitHub host.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo"],
                 "properties": {
@@ -522,7 +499,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_issue_create",
             "Create a new issue on the attached Forgejo or GitHub host, optionally enqueueing it.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "title"],
                 "properties": {
@@ -537,7 +514,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_prs_list",
             "List pull requests from the attached Forgejo or GitHub host.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo"],
                 "properties": {
@@ -549,7 +526,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_pr_diff",
             "Fetch unified diff for a pull request from the host.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "pr"],
                 "properties": {
@@ -561,7 +538,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_repo_pause",
             "Pause or resume autonomous workflow scheduling for an attached repository.",
-            json!({
+            &json!({
                 "type": "object",
                 "required": ["repo", "paused"],
                 "properties": {
@@ -573,7 +550,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_mirror_sync",
             "Push configured external git mirrors (GitHub, GitLab, Azure) with leak checking.",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {"repo": {"type": "string"}}
             }),
@@ -581,12 +558,12 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_housekeep",
             "Prune completed/idle issue worktrees and enforce worktree_budget_gb.",
-            json!({"type": "object", "properties": {}}),
+            &json!({"type": "object", "properties": {}}),
         ),
         tool_def(
             "drover_jobs_run",
             "Run due scheduled jobs (local_nightly, triage, deps, advisory, prune, security) across active repos.",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string"},
@@ -597,7 +574,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "drover_drive",
             "Run one immediate workflow drive tick (sync checks, harvest reviews, spawn lanes, merge verified PRs).",
-            json!({
+            &json!({
                 "type": "object",
                 "properties": {"repo": {"type": "string"}}
             }),
