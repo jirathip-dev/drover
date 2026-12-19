@@ -277,6 +277,7 @@ struct GhLabel {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GhIssue {
     number: u64,
     title: String,
@@ -319,4 +320,26 @@ struct GhCheck {
     status: Option<String>,
     conclusion: Option<String>,
     state: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GhIssue, GithubHost};
+    use anyhow::Result;
+
+    #[test]
+    fn gh_issue_json_keeps_created_at() -> Result<()> {
+        // Shape of `gh issue list --json number,title,body,state,labels,url,createdAt`.
+        let raw = r#"[{"number":7,"title":"t","body":"b","state":"OPEN","labels":[{"name":"bug"}],
+            "url":"https://github.com/o/r/issues/7","createdAt":"2026-12-01T10:00:00Z"}]"#;
+        let items: Vec<GhIssue> = serde_json::from_str(raw)?;
+        let host = GithubHost {
+            slug: "o/r".to_string(),
+            web_base: "https://github.com/o/r".to_string(),
+        };
+        let issues: Vec<_> = items.into_iter().map(|i| host.map_issue(i)).collect();
+        let created: Vec<i64> = issues.iter().map(|i| i.created_at).collect();
+        assert_eq!(created, vec![1_796_119_200]);
+        Ok(())
+    }
 }
