@@ -72,6 +72,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
         .route("/api/v1/queue/{repo}/reorder", post(queue_reorder))
         .route("/api/v1/queue/{repo}/{issue}/blockers", post(queue_blockers))
+        .route("/api/v1/queue/{repo}/{issue}/park", post(queue_park))
         .route("/api/v1/lanes", get(lanes_list))
         .route("/api/v1/lanes/{name}/tail", get(lane_tail))
         .route("/api/v1/asks", get(asks_list).post(ask_create))
@@ -219,6 +220,27 @@ async fn queue_blockers(
     .map_err(ApiError::bad_request_from_err)?;
     st.notify();
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ParkBody {
+    parked: bool,
+    actor: Option<String>,
+}
+
+async fn queue_park(
+    State(st): State<AppState>,
+    Path((repo, issue)): Path<(String, u64)>,
+    Json(body): Json<ParkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let parked = body.parked;
+    let changed = blocking(&st, move |svc| {
+        svc.queue_set_parked(&repo, issue, parked, body.actor.as_deref().unwrap_or("http"))
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(json!({ "ok": true, "parked": parked, "changed": changed })))
 }
 
 #[derive(Deserialize)]

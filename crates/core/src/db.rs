@@ -607,6 +607,37 @@ impl Store {
         Ok(())
     }
 
+    /// Park (`parked`) a `queued` issue so drive skips it, or return a `parked` one to `queued`. Returns whether
+    /// the stage changed: asking for the stage it already has is a no-op. Any other stage (in flight, waiting on
+    /// an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
+    pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
+        let mut entry = self
+            .queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
+        let (from, to) = if parked {
+            (IssueStage::Queued, IssueStage::Parked)
+        } else {
+            (IssueStage::Parked, IssueStage::Queued)
+        };
+        if entry.stage == to {
+            return Ok(false);
+        }
+        if entry.stage != from {
+            return Err(anyhow!(
+                "{repo}#{issue} is {}, not {}",
+                entry.stage.as_str(),
+                from.as_str()
+            ));
+        }
+        entry.stage = to;
+        entry.waiting = parked.then(|| format!("parked by {actor}"));
+        entry.updated_at = Self::now_ts();
+        self.queue_upsert(&entry)?;
+        let kind = if parked { "parked" } else { "unparked" };
+        self.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
+        Ok(true)
+    }
+
     /// Hold (`held`) or release PR merges for `scope`: a repo name, or [`FLEET_SCOPE`] for every repo. Returns
     /// whether anything changed; a hold already in place keeps its first reason and time.
     pub(crate) fn land_hold_set(&self, scope: &str, held: bool, reason: &str, actor: &str) -> Result<bool> {

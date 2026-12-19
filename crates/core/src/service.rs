@@ -464,6 +464,12 @@ impl DroverService {
         self.with_store(|s| s.queue_set_blockers(repo, issue, blockers, actor))
     }
 
+    /// Park or unpark a queued issue; see [`Store::queue_set_parked`].
+    pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
+        let _ = self.read_cfg()?.repo(repo)?;
+        self.with_store(|s| s.queue_set_parked(repo, issue, parked, actor))
+    }
+
     pub fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
         self.lanes.list_lanes(repo)
     }

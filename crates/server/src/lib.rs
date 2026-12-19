@@ -601,6 +601,98 @@ mod tests {
         Ok(())
     }
 
+    /// A `demo` service with one issue in flight (`running`) and one still `queued`, for the park tests (#21).
+    fn park_fixture() -> Result<(Arc<DroverService>, Router, u64, u64)> {
+        let mut cfg = Config::default();
+        cfg.repo.insert(
+            "demo".into(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "jirathip/demo".into(),
+                max_in_flight: 2,
+                ..RepoConfig::default()
+            },
+        );
+        let fake_host = FakeHost::new();
+        let host = fake_host.clone();
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(FakeLaneRunner::new()),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        let queued = fake_host.create_issue("Add widget", "Please add a widget", &[])?.number;
+        let running = fake_host.create_issue("Add gadget", "Please add a gadget", &[])?.number;
+        svc.queue_add("demo", running, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.queue_add("demo", queued, "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        Ok((svc, app, queued, running))
+    }
+
+    fn queue_stage(svc: &DroverService, issue: u64) -> Result<Option<String>> {
+        Ok(svc
+            .queue_list(Some("demo"), true)?
+            .into_iter()
+            .find(|e| e.issue == issue)
+            .map(|e| e.stage.as_str().to_string()))
+    }
+
+    async fn park(app: &Router, issue: u64, parked: bool) -> Result<(StatusCode, Value)> {
+        let body = json!({"parked": parked, "actor": "ui"});
+        call(app, "POST", &format!("/api/v1/queue/demo/{issue}/park"), Some(body)).await
+    }
+
+    /// `POST /api/v1/queue/{repo}/{issue}/park` parks a queued issue so drive skips it, and unparks it back to
+    /// `queued` so drive picks it up, logging `parked` then `unparked` (#21).
+    #[tokio::test]
+    async fn queue_park_endpoint_parks_and_unparks_a_queued_issue() -> Result<()> {
+        let (svc, app, queued, _) = park_fixture()?;
+        assert_eq!(queue_stage(&svc, queued)?.as_deref(), Some("queued"));
+
+        let (code, body) = park(&app, queued, true).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("changed").and_then(Value::as_bool), Some(true));
+        assert_eq!(queue_stage(&svc, queued)?.as_deref(), Some("parked"));
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(queue_stage(&svc, queued)?.as_deref(), Some("parked"));
+        // Parking again is a no-op, not an error.
+        let (code, body) = park(&app, queued, true).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("changed").and_then(Value::as_bool), Some(false));
+
+        let (code, body) = park(&app, queued, false).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(queue_stage(&svc, queued)?.as_deref(), Some("queued"));
+        let kinds: Vec<String> = svc
+            .list_events(Some("demo"), None, &[], 50)?
+            .into_iter()
+            .filter(|e| e.issue == Some(queued) && e.actor == "ui")
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, ["unparked", "parked"]);
+        svc.drive_now(Some("demo"), "test")?;
+        assert_ne!(queue_stage(&svc, queued)?.as_deref(), Some("queued"));
+        Ok(())
+    }
+
+    /// Parking or unparking an issue that isn't in the queue, or is in flight, is a 400 and changes nothing (#21).
+    #[tokio::test]
+    async fn queue_park_endpoint_refuses_an_issue_that_is_not_queued() -> Result<()> {
+        let (svc, app, _, running) = park_fixture()?;
+        let (code, _) = park(&app, 999, true).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let before = queue_stage(&svc, running)?;
+        assert_ne!(before.as_deref(), Some("queued"));
+        for parked in [true, false] {
+            let (code, body) = park(&app, running, parked).await?;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(queue_stage(&svc, running)?, before);
+        }
+        Ok(())
+    }
+
     /// Parks the first `run_checks` call until released, like a minutes-long Gatekeeper, Kani or Xcode check.
     struct GatedChecks {
         entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
