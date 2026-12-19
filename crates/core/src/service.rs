@@ -25,6 +25,8 @@ pub struct DroverService {
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
+    /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
+    drive_lock: Option<PathBuf>,
 }
 
 impl DroverService {
@@ -34,6 +36,7 @@ impl DroverService {
 
     pub fn open_with_path(config: Config, config_path: Option<PathBuf>) -> Result<Self> {
         let store = Store::open(&config.state_db)?;
+        let config_state_db = config.state_db.clone();
         let lanes: Arc<dyn LaneRunner> = Arc::new(ShedRunner::new(config.shed_socket.clone()));
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
             work_dir: config.work_dir.clone(),
@@ -47,6 +50,7 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            drive_lock: Some(drive_lock_path(&config_state_db)),
         })
     }
 
@@ -65,6 +69,7 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            drive_lock: None,
         }
     }
 
@@ -329,7 +334,7 @@ impl DroverService {
                 .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
                 .count();
             let cfg_all = self.read_cfg()?;
-            let in_flight_cap: usize = cfg_all.repo.values().map(|r| r.max_in_flight).sum();
+            let in_flight_cap = active_in_flight_cap(&cfg_all);
             let rounds_per_issue = if avg_rounds_ev > 1.0 {
                 avg_rounds_ev
             } else {
@@ -393,6 +398,8 @@ impl DroverService {
     }
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
+        // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
+        let _drive_guard = self.drive_lock.as_deref().map(acquire_drive_lock).transpose()?;
         let cfg_all = self.read_cfg()?;
         let targets: Vec<String> = match repo {
             Some(r) => {
@@ -429,7 +436,7 @@ impl DroverService {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
-            let rep = self.with_store(|store| {
+            let rep = match self.with_store(|store| {
                 drive_repo_with_context(
                     &name,
                     &effective_cfg,
@@ -442,7 +449,19 @@ impl DroverService {
                     cfg_all.policy_file.as_deref(),
                     cfg_all.default_account.as_deref(),
                 )
-            })?;
+            }) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    drop(self.append_event(
+                        &name,
+                        None,
+                        "drive-error",
+                        actor,
+                        &serde_json::json!({ "error": format!("{err:#}") }),
+                    ));
+                    continue;
+                }
+            };
             let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
             if spawned {
                 if cfg.heavy {
@@ -528,4 +547,32 @@ impl DroverService {
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
         crate::ops::run_due_jobs(self, force, repo, actor)
     }
+}
+
+/// `<state_dir>/drive.lock`, next to the state database.
+fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
+    state_db
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("drive.lock"), |d| d.join("drive.lock"))
+}
+
+/// Blocks until this process holds the exclusive advisory lock on `path`; released when the file drops.
+fn acquire_drive_lock(path: &std::path::Path) -> Result<std::fs::File> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| anyhow!("open drive lock {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+fn active_in_flight_cap(cfg: &Config) -> usize {
+    cfg.repo.values().filter(|r| !r.paused).map(|r| r.max_in_flight).sum()
 }
