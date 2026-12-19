@@ -1,0 +1,480 @@
+//! `drover waiting`: why each queued or in-flight issue is not moving, who it waits on, and what moves it.
+//!
+//! [`explain`] is pure: it reads one queue entry and the repo's facts (asks, lanes, cap, recovery, holds), so
+//! the same rules answer the CLI, the API and tests.
+
+use crate::drive::LAND_HOLD_WAIT;
+use crate::flow::{is_repeated_failure, unresolved_blockers};
+use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// What an issue waits on, most blocking first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitKind {
+    /// The repo is paused: drive starts and advances nothing.
+    RepoPaused,
+    /// Parked by an ask answer: only the owner brings it back.
+    Parked,
+    /// An open ask on the issue waits for the owner's answer.
+    OwnerAsk,
+    /// A blocker issue has not merged yet.
+    Blocked,
+    /// A review or verify lane is judging the PR.
+    ReviewInProgress,
+    /// An impl, fix or pre-impl lane is working.
+    LaneWorking,
+    /// Ready to merge, held by `drover land pause`.
+    LandPaused,
+    /// The PR's checks failed: drive starts a fix round (or asks once rounds run out).
+    ChecksFailing,
+    /// The PR's checks are still running.
+    ChecksPending,
+    /// The PR conflicts with the integration branch: drive starts a rebase round.
+    Conflict,
+    /// Repeated failures cut the in-flight cap: new starts wait until a failing issue recovers.
+    Recovery,
+    /// The in-flight cap is full: it starts when a slot frees.
+    CapReached,
+    /// Nothing holds it: drive acts on its next tick.
+    Ready,
+    /// Another reason drive recorded.
+    Other,
+}
+
+impl WaitKind {
+    /// Who has to act: `owner`, `drive`, `ci`, `reviewer` or `lane`.
+    #[must_use]
+    pub fn who(self) -> &'static str {
+        match self {
+            Self::RepoPaused | Self::Parked | Self::OwnerAsk | Self::LandPaused => "owner",
+            Self::ReviewInProgress => "reviewer",
+            Self::LaneWorking => "lane",
+            Self::ChecksPending => "ci",
+            Self::Blocked
+            | Self::ChecksFailing
+            | Self::Conflict
+            | Self::Recovery
+            | Self::CapReached
+            | Self::Ready
+            | Self::Other => "drive",
+        }
+    }
+}
+
+/// One `drover waiting` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitRow {
+    pub repo: String,
+    pub issue: u64,
+    pub title: Option<String>,
+    pub stage: IssueStage,
+    pub kind: WaitKind,
+    pub who: String,
+    pub why: String,
+    /// The command that moves it, when the owner has one to run.
+    pub next: Option<String>,
+    /// Seconds since the entry last changed.
+    pub age_secs: i64,
+}
+
+/// One repo's facts every row of it is judged against.
+#[derive(Debug, Clone, Default)]
+pub struct RepoFacts<'a> {
+    pub repo: &'a str,
+    pub paused: bool,
+    pub entries: &'a [QueueEntry],
+    pub open_asks: &'a [AskRecord],
+    pub lanes: &'a [LaneInfo],
+    /// Effective in-flight cap after recovery.
+    pub effective_cap: usize,
+    pub configured_cap: usize,
+    pub recovery_active: bool,
+    pub land_hold: Option<&'a LandHold>,
+    pub now: i64,
+}
+
+impl RepoFacts<'_> {
+    fn in_flight(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
+            .count()
+    }
+
+    fn done(&self) -> HashSet<u64> {
+        self.entries
+            .iter()
+            .filter(|e| e.stage.is_terminal())
+            .map(|e| e.issue)
+            .collect()
+    }
+}
+
+/// Why `entry` waits; `None` for a merged or closed one (nothing to wait for).
+#[must_use]
+pub(crate) fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitRow> {
+    if entry.stage.is_terminal() {
+        return None;
+    }
+    let (kind, why, next) = classify(entry, facts);
+    Some(WaitRow {
+        repo: entry.repo.clone(),
+        issue: entry.issue,
+        title: entry.title.clone(),
+        stage: entry.stage,
+        kind,
+        who: kind.who().to_string(),
+        why,
+        next,
+        age_secs: facts.now.saturating_sub(entry.updated_at).max(0),
+    })
+}
+
+/// A row's kind, why, and the command that moves it.
+type Verdict = (WaitKind, String, Option<String>);
+
+/// The first stage that has a say wins: owner and dependency holds, then work in progress, then the start gate.
+fn classify(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
+    held(entry, facts)
+        .or_else(|| in_progress(entry, facts))
+        .unwrap_or_else(|| not_moving(entry, facts))
+}
+
+/// A paused repo, a parked issue, an open ask on it, or an unmerged blocker.
+fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
+    let repo = facts.repo;
+    let n = entry.issue;
+    if facts.paused {
+        return Some((WaitKind::RepoPaused, format!("repo `{repo}` is paused"), None));
+    }
+    if entry.stage == IssueStage::Parked {
+        return Some((
+            WaitKind::Parked,
+            "parked: drive leaves it until it is queued again".into(),
+            Some(format!("drover queue rm {repo} {n} && drover queue add {repo} {n}")),
+        ));
+    }
+    let asks: Vec<&AskRecord> = facts.open_asks.iter().filter(|a| a.issue == Some(n)).collect();
+    if let Some(first) = asks.first() {
+        let ids: Vec<&str> = asks.iter().map(|a| a.id.as_str()).collect();
+        let option = first.options.first().map_or("<answer>", String::as_str);
+        return Some((
+            WaitKind::OwnerAsk,
+            format!("waiting on your answer ({}): {}", ids.join(", "), first.question),
+            Some(format!("drover asks answer {} {}", first.id, shell_word(option))),
+        ));
+    }
+    let open_blockers = unresolved_blockers(entry, &facts.done());
+    if open_blockers.is_empty() {
+        return None;
+    }
+    let list = open_blockers
+        .iter()
+        .map(|b| format!("#{b}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unqueued = open_blockers
+        .iter()
+        .copied()
+        .find(|b| !facts.entries.iter().any(|e| e.issue == *b));
+    Some(match unqueued {
+        Some(first) => (
+            WaitKind::Blocked,
+            format!("blocked by {list} (#{first} is not queued, so nothing will land it)"),
+            Some(format!("drover queue add {repo} {first}")),
+        ),
+        None => (WaitKind::Blocked, format!("blocked by {list} until they merge"), None),
+    })
+}
+
+/// A live lane, a land hold, or what drive last recorded of the PR (conflict, checks pending or failing).
+fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
+    if let Some(lane) = live_lane(entry, facts.lanes) {
+        let stage = entry.stage.as_str();
+        return Some(if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            (
+                WaitKind::ReviewInProgress,
+                format!("{stage} lane `{}` is judging the PR", lane.name),
+                None,
+            )
+        } else {
+            (
+                WaitKind::LaneWorking,
+                format!("{stage} lane `{}` is {}", lane.name, lane.state),
+                None,
+            )
+        });
+    }
+    let waiting = entry.waiting.as_deref().unwrap_or("").trim();
+    let lower = waiting.to_ascii_lowercase();
+    // Only a hold in place now: drive's "landing paused" note outlives a resume until its next tick.
+    let held = facts.land_hold.is_some();
+    if held && (lower.starts_with(LAND_HOLD_WAIT) || entry.stage == IssueStage::ReadyToMerge) {
+        let scope_arg = facts
+            .land_hold
+            .filter(|h| h.scope != FLEET_SCOPE)
+            .map_or_else(String::new, |h| format!(" {}", h.scope));
+        let why = if waiting.is_empty() { LAND_HOLD_WAIT } else { waiting };
+        return Some((
+            WaitKind::LandPaused,
+            format!("{why}: the PR is ready, only its merge waits"),
+            Some(format!("drover land resume{scope_arg}")),
+        ));
+    }
+    if lower.contains("conflict") {
+        return Some((WaitKind::Conflict, waiting.to_string(), None));
+    }
+    if lower.contains("checks pending") || lower.contains("not green") {
+        return Some((WaitKind::ChecksPending, waiting.to_string(), None));
+    }
+    if lower.contains("checks failed") || lower.ends_with(" failed") {
+        let heads = if is_repeated_failure(entry) {
+            format!(" at {} heads", entry.failed_heads.len())
+        } else {
+            String::new()
+        };
+        return Some((
+            WaitKind::ChecksFailing,
+            format!("{waiting}{heads}: drive starts a fix round"),
+            None,
+        ));
+    }
+    None
+}
+
+/// Nothing holds it: a not-yet-started issue waits on the (recovery-cut) cap or is next; else drive's own note.
+fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
+    let waiting = entry.waiting.as_deref().unwrap_or("").trim();
+    if entry.stage == IssueStage::Queued && entry.pr_number.is_none() {
+        let in_flight = facts.in_flight();
+        if in_flight < facts.effective_cap {
+            return (
+                WaitKind::Ready,
+                "next in the queue: drive starts it on its next tick".into(),
+                None,
+            );
+        }
+        if facts.recovery_active {
+            return (
+                WaitKind::Recovery,
+                format!(
+                    "recovery: repeated failures cut the in-flight cap to {}/{}; it starts once a failing issue recovers",
+                    facts.effective_cap, facts.configured_cap
+                ),
+                None,
+            );
+        }
+        return (
+            WaitKind::CapReached,
+            format!(
+                "in-flight cap reached ({in_flight}/{}): it starts when a slot frees",
+                facts.effective_cap
+            ),
+            None,
+        );
+    }
+    // A land-hold note with no hold left is stale (see `in_progress`): the merge goes on the next tick.
+    if waiting.is_empty() || waiting.to_ascii_lowercase().starts_with(LAND_HOLD_WAIT) {
+        return (
+            WaitKind::Ready,
+            format!("{}: drive acts on its next tick", entry.stage.as_str()),
+            None,
+        );
+    }
+    (WaitKind::Other, waiting.to_string(), None)
+}
+
+/// The entry's lane, when shed lists it as live.
+fn live_lane<'a>(entry: &QueueEntry, lanes: &'a [LaneInfo]) -> Option<&'a LaneInfo> {
+    let name = entry.lane.as_deref()?;
+    lanes.iter().find(|l| l.name == name && l.is_live())
+}
+
+/// `word` quoted for a shell when it has anything but `[A-Za-z0-9._-]`.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{explain, RepoFacts, WaitKind};
+    use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, WorkflowState, FLEET_SCOPE};
+
+    fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
+        QueueEntry {
+            repo: "demo".into(),
+            issue,
+            position: 0,
+            stage,
+            round: 0,
+            blocked_by: vec![],
+            lane: None,
+            pr_number: None,
+            pr_url: None,
+            issue_url: None,
+            title: Some(format!("Issue {issue}")),
+            head_sha: None,
+            failed_heads: vec![],
+            last_verdict: None,
+            waiting: None,
+            updated_at: 100,
+            workflow: WorkflowState::default(),
+        }
+    }
+
+    fn lane(name: &str, state: &str) -> LaneInfo {
+        LaneInfo {
+            name: name.into(),
+            repo: Some("demo".into()),
+            issue: None,
+            role: None,
+            state: state.into(),
+            cwd: String::new(),
+            exit: None,
+            acp: None,
+        }
+    }
+
+    fn facts(entries: &[QueueEntry]) -> RepoFacts<'_> {
+        RepoFacts {
+            repo: "demo",
+            entries,
+            effective_cap: 1,
+            configured_cap: 1,
+            now: 160,
+            ..RepoFacts::default()
+        }
+    }
+
+    fn kind_of(e: &QueueEntry, f: &RepoFacts<'_>) -> Option<WaitKind> {
+        explain(e, f).map(|r| r.kind)
+    }
+
+    #[test]
+    fn queued_issue_waits_on_the_cap_then_on_recovery() {
+        let mut busy = entry(1, IssueStage::Impl);
+        busy.pr_number = Some(9);
+        let queued = entry(2, IssueStage::Queued);
+        let all = [busy, queued.clone()];
+        let mut f = facts(&all);
+        let row = explain(&queued, &f);
+        assert_eq!(row.as_ref().map(|r| r.kind), Some(WaitKind::CapReached));
+        assert_eq!(row.as_ref().map(|r| r.who.as_str()), Some("drive"));
+        assert_eq!(row.map(|r| r.age_secs), Some(60));
+        f.recovery_active = true;
+        f.configured_cap = 4;
+        assert_eq!(kind_of(&queued, &f), Some(WaitKind::Recovery));
+        f.effective_cap = 4;
+        assert_eq!(kind_of(&queued, &f), Some(WaitKind::Ready));
+    }
+
+    #[test]
+    fn blockers_asks_and_lanes_are_named() {
+        let mut blocked = entry(3, IssueStage::Queued);
+        blocked.blocked_by = vec![1, 7];
+        let all = [entry(1, IssueStage::Impl), blocked.clone()];
+        let f = facts(&all);
+        let row = explain(&blocked, &f);
+        assert_eq!(row.as_ref().map(|r| r.kind), Some(WaitKind::Blocked));
+        assert!(row
+            .as_ref()
+            .is_some_and(|r| r.why.contains("#1, #7") && r.why.contains("#7 is not queued")));
+        assert_eq!(row.and_then(|r| r.next).as_deref(), Some("drover queue add demo 7"));
+
+        let asks = [AskRecord {
+            id: "q1".into(),
+            repo: "demo".into(),
+            issue: Some(3),
+            kind: "escalate".into(),
+            question: "Retry?".into(),
+            options: vec!["Give one more fix round".into()],
+            status: "open".into(),
+            answer: None,
+            answered_by: None,
+            created_at: 0,
+            answered_at: None,
+        }];
+        let f = RepoFacts {
+            open_asks: &asks,
+            ..facts(&all)
+        };
+        let row = explain(&blocked, &f);
+        assert_eq!(row.as_ref().map(|r| r.who.as_str()), Some("owner"));
+        assert_eq!(
+            row.and_then(|r| r.next).as_deref(),
+            Some("drover asks answer q1 'Give one more fix round'")
+        );
+
+        let mut review = entry(4, IssueStage::Review);
+        review.lane = Some("drv-demo-4-rev".into());
+        let lanes = [lane("drv-demo-4-rev", "working")];
+        let all = [review.clone()];
+        let f = RepoFacts {
+            lanes: &lanes,
+            ..facts(&all)
+        };
+        assert_eq!(kind_of(&review, &f), Some(WaitKind::ReviewInProgress));
+        let exited = [lane("drv-demo-4-rev", "exited")];
+        let f = RepoFacts {
+            lanes: &exited,
+            ..facts(&all)
+        };
+        assert_eq!(kind_of(&review, &f), Some(WaitKind::Ready));
+    }
+
+    #[test]
+    fn checks_land_holds_and_terminal_entries() {
+        let mut failing = entry(5, IssueStage::Fix);
+        failing.waiting = Some("checks failed".into());
+        let mut pending = entry(6, IssueStage::Checking);
+        pending.waiting = Some("PR #60 checks pending".into());
+        let mut held = entry(7, IssueStage::ReadyToMerge);
+        held.waiting = Some("landing paused fleet-wide: release freeze".into());
+        let all = [
+            failing.clone(),
+            pending.clone(),
+            held.clone(),
+            entry(8, IssueStage::Merged),
+        ];
+        let fleet_hold = LandHold {
+            scope: FLEET_SCOPE.into(),
+            reason: "release freeze".into(),
+            actor: "cli".into(),
+            since: 0,
+        };
+        let f = RepoFacts {
+            land_hold: Some(&fleet_hold),
+            ..facts(&all)
+        };
+        assert_eq!(kind_of(&failing, &f), Some(WaitKind::ChecksFailing));
+        assert_eq!(kind_of(&pending, &f), Some(WaitKind::ChecksPending));
+        let row = explain(&held, &f);
+        assert_eq!(row.as_ref().map(|r| r.kind), Some(WaitKind::LandPaused));
+        assert_eq!(row.and_then(|r| r.next).as_deref(), Some("drover land resume"));
+        assert_eq!(kind_of(&entry(8, IssueStage::Merged), &f), None);
+        let paused = RepoFacts {
+            paused: true,
+            ..facts(&all)
+        };
+        assert_eq!(kind_of(&failing, &paused), Some(WaitKind::RepoPaused));
+    }
+
+    #[test]
+    fn stale_land_hold_note_without_a_hold_reads_ready() {
+        let mut held = entry(7, IssueStage::ReadyToMerge);
+        held.waiting = Some("landing paused fleet-wide: release freeze".into());
+        let all = [held.clone()];
+        let row = explain(&held, &facts(&all));
+        assert_eq!(row.as_ref().map(|r| r.kind), Some(WaitKind::Ready), "{row:?}");
+    }
+}

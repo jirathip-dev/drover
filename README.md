@@ -5,7 +5,7 @@ Lean workflow-lane orchestrator:
 - **`crates/laws`** — `no_std`, Kani-verified merge & issue invariants (`MayMerge` proof token, `staging`-only merge gate).
 - **`crates/core`** — Flow engine (`#3392` opt-in recovery cap + dependency deadlock escape), `RepoHost` adapters for **Anvil**, **GitHub**, and **Forgejo**, `shed-client` lane runner, `.drover/` & `.gatekeeper/` repo context, HMAC-SHA256 webhooks, git bare/worktree manager, SQLite WAL state store with fleet-wide asks (`#3406`) and SHA-256 revocable agent keys.
 - **`crates/server`** — Typed `/api/v1` + SSE `/api/v1/stream`, JSON-RPC 2.0 MCP server (stdio + Bearer-authenticated Streamable HTTP `POST /mcp`), and static UI serving (`--ui-dir`, e.g. `drover-ui/dist`) with embedded fallback.
-- **`crates/cli`** — Single `drover` binary (`init`, `attach`, `status`, `queue`, `issues`, `prs`, `lanes`, `asks`, `events`, `drive`, `serve`, `mcp`, `key`, `self-update`, `timer`).
+- **`crates/cli`** — Single `drover` binary (`init`, `attach`, `status`, `queue`, `issues`, `prs`, `lanes`, `asks`, `events`, `drive`, `serve`, `mcp`, `key`, `self-update`, `timer`, and the operations commands `doctor`, `waiting`, `amend`, `land`, `clean`, `triage`, `lessons`).
 
 No embedded git forge (hosted separately by `anvil`), no `agent-threads`, no Blocks SDUI. Point it at any Anvil, GitHub, or Forgejo repository and connect any MCP-capable agent (T3 Code, Cooee, Claude Code, Codex).
 
@@ -85,6 +85,20 @@ FOO = "bar"
 ```
 
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with `strictMcpConfig`.
+
+## Operations
+
+| Command | What it does |
+|---|---|
+| `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the Litestream backup and worktrees; exits 1 on a failed row |
+| `drover waiting [--repo r]` | Why each queued or in-flight issue waits (cap, blocker, owner ask, checks, review, recovery, land hold), who it waits on, and the command that moves it |
+| `drover amend <repo> <issue> "<line>" [--replace]` | Owner note on a queued or in-flight issue: issue body `## Amendments`, every later impl/fix prompt, and its live lane |
+| `drover land pause\|resume [repo]` | Holds PR merges (per repo, or fleet-wide without one) while lanes keep working; `drover land status` lists holds |
+| `drover clean [--repo r] [--yes]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` remote branches; a dry run without `--yes` |
+| `drover triage <verb>` | `close`, `fold`, `label`, `dedupe`, `age`, `promote`, `gather`; never touches an issue with a live lane, open PR, open ask or `keep` label |
+| `drover lessons check [--run]` | Lints `.drover/rules.md` and `.drover/lessons/*.md`; `--run` runs their checks' shell commands (trusted repos only) |
+
+`drover queue add` refuses a PR number or an issue the host doesn't have. See [docs/operations.md](docs/operations.md).
 
 ## Jobs
 

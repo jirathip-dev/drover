@@ -1,8 +1,12 @@
+pub mod amend;
+pub mod clean;
 pub mod config;
 pub mod db;
+pub mod doctor;
 pub mod drive;
 pub mod flow;
 pub mod host;
+pub mod lessons;
 mod lockfile;
 pub mod mirror_watch;
 pub mod model;
@@ -14,7 +18,9 @@ pub(crate) mod rethink;
 pub mod self_update;
 pub mod service;
 pub mod timer;
+pub mod triage;
 pub(crate) mod ui_sync;
+pub mod waiting;
 pub mod webhook;
 pub use service::DroverService;
 pub mod shed;
@@ -37,6 +43,7 @@ pub fn version_line() -> String {
 mod tests {
     mod events_page;
     mod job_lanes;
+    mod ops;
     mod parity;
     mod review_findings;
     mod stage_rounds;
@@ -2049,6 +2056,9 @@ mod tests {
         }
         fn close_lane(&self, name: &str) -> Result<()> {
             self.inner.close_lane(name)
+        }
+        fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+            self.inner.send_lane(name, text)
         }
     }
 

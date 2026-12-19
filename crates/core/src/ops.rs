@@ -193,7 +193,7 @@ fn mtime_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
+pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if base_clone.exists() {
         drop(
             Command::new("git")

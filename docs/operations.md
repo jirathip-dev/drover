@@ -1,0 +1,86 @@
+# Operations commands
+
+Owner-facing commands for running the fleet day to day. All take `--json` for machine output.
+
+## `drover doctor`
+
+One row per check: `✓` ok, `!` warning, `✗` failure, with ` → <fix>` on rows that need one. Exits 1 when a row
+fails. Read-only.
+
+| Check | Fails when |
+|---|---|
+| `shed` | no socket at `shed_socket`, or it does not answer |
+| `account <agent>` | no signed-in (`signed_in` or `at_limit`) shed account for an agent a repo uses (`agent`, `review_agent`) |
+| ``account `<name>` `` | a configured `account` / `default_account` is missing from shed or signed out |
+| `anvil <api>` | an Anvil repo's `api_url` `/api/v1/health` is not `{"ok": true}` |
+| `gatekeeper <repo>` | the repo has `.gatekeeper/config.toml` on its integration branch but no `.gatekeeper/run` wrapper and no `gatekeeper` on PATH, so its gate never runs (a configured `check_cmd` wins; no gatekeeper and no `check_cmd` is a warning) |
+| `backup …` | `[backup]` is set but `litestream` is missing, the config was never installed, or `litestream replicate` isn't running; a database written more than 600 s after its last upload is a "stream quiet" warning |
+| `worktrees <repo>` | warns on issue worktrees no queued or in-flight issue owns, and names the dirty ones `clean` will keep |
+
+## `drover waiting [--repo r]`
+
+One line per queued or in-flight issue: `<repo> #<n> <who>: <why> (<stage>, <age>) → <next command>`. `who` is
+`owner`, `drive`, `ci`, `reviewer` or `lane`. The first that applies wins: repo paused, parked, open owner ask,
+unmerged blocker (naming an unqueued one), a live review or work lane, a land hold, conflict, checks pending, checks
+failing, then for issues not started yet the recovery-cut cap, the full in-flight cap, or "next in the queue".
+It refuses to answer when shed can't list lanes, since it then can't tell a live lane from a gone one.
+
+## `drover amend <repo> <issue> "<line>" [--replace]`
+
+Only for a queued or in-flight issue. The line is added (or with `--replace`, set) as
+`- **Amendment (YYYY-MM-DD)**: <line>` under the issue body's `## Amendments`, saved as the entry's owner notes
+(an `## Owner amendments` section in every later impl and fix prompt), and sent to the issue's live lane, if it
+has one, as a new prompt. A failed send is reported; the note is saved either way.
+
+## `drover land pause|resume [repo] [--reason …]`, `drover land status`
+
+A hold stops only the final merge: impl, check, review and fix lanes keep working, and a ready PR waits with
+`landing paused …` (shown by `waiting`). Without a repo the hold is fleet-wide and wins over repo holds. Resuming
+kicks a drive; the merge is then re-earned at the PR's current head, as always.
+
+## `drover clean [--repo r] [--yes] [--wip-days 14]`
+
+A dry run unless `--yes`. Refuses to run when shed can't list lanes. Prunes:
+
+- lanes that are not live, whose queued issue is merged or closed, or has moved on to another lane (live lanes,
+  lanes with no issue or an unqueued one, and an in-flight issue's lane are never closed);
+- `issue-N` worktrees with no queued or in-flight issue and no live lane in them; dirty or unpushed ones are kept
+  and listed;
+- remote `drover/issue-N` branches with no open PR and no live lane, whose issue is merged or closed in the queue,
+  or (not queued) closed on the host; an open, unqueued issue keeps its branch;
+- remote `wip/` branches untouched for `--wip-days`, with no open PR.
+
+## `drover triage <verb>`
+
+Issue verbs refuse, naming why, any issue with a live lane, an open PR, an open ask, or the `keep` label:
+
+- `close <repo> <issue> --why done|duplicate|superseded --evidence <#N|https URL|sha>`: comments
+  `triage: <why>: <evidence>` with how to undo, closes it and dequeues it. `#N` must be another issue or PR the
+  host has. A sha is accepted only for `done`, and only when it is on `origin/<integration>`.
+- `fold <repo> <issue> --spec FILE`: makes FILE the issue's `## Spec (current)`, folding the old body (which must
+  have `## Amendments`) into a closed `<details>`.
+- `label <repo> <issue> <labels…>`: adds labels.
+
+Digest verbs edit the repo's open `follow-ups: <repo>` issue (the one `rethink` reads):
+
+- `dedupe <repo> --line <keep> --dup <gone>`: drops the duplicate line; each must match exactly one open line.
+- `age <repo> [--days 30]`: drops open lines whose trailing `, YYYY-MM-DD` is older, counting them in `Dropped: N`.
+- `promote <repo> --line <text>`: files a line tagged `[bug]`, `[safety]`, `[robustness]`, `[correctness]`,
+  `[security]`, `[reliability]` or `[crash]` as its own issue, ticks it `(promoted: #N)` and queues it; at most 2
+  per repo per day.
+- `gather <repo>`: folds every open issue titled `follow-up …` into the digest (made if missing) as a dated line,
+  closing it; protected ones are listed and left.
+
+## `drover lessons check [--root .] [--run]`
+
+Lints `.drover/rules.md` and every `.drover/lessons/<kebab-case>.md`: each `- ` rule line ends
+`(enforced by: <check>)` or `(enforced by: none)`, a file has at most 30 lines, and a lesson has at least one rule.
+A rule may carry a check: ``- don't X (enforced by: <name> `<cmd>`, shadow since YYYY-MM-DD)`` (or
+`active since`); the name and command are read from the `enforced by:` clause only. With `--run` each runs with `sh -c` at the root: a failing `active` check fails, a failing `shadow`
+one is reported as would-fail. Exits 1 on any failure.
+
+`--run` executes shell commands taken from the repo's own `.drover/` files, as you, with your environment. Only use it
+on a checkout you trust, as you would its build scripts.
+
+Lesson files are also given to lanes with the repo rules, at most 8 KiB of lesson text in all: past that the text is
+cut with a note naming the lessons left out.

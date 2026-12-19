@@ -9,6 +9,8 @@ pub struct RepoConventions {
     pub docs: Option<String>,
     pub arch: Option<String>,
     pub verify: Option<String>,
+    /// `.drover/lessons/*.md`, by file stem.
+    pub lessons: Vec<(String, String)>,
     pub has_gatekeeper: bool,
 }
 
@@ -24,6 +26,7 @@ impl RepoConventions {
             docs: read_opt(".drover/docs.md"),
             arch: read_opt(".drover/arch.toml"),
             verify: read_opt(".drover/verify.md"),
+            lessons: crate::lessons::load(worktree),
             has_gatekeeper: worktree.join(".gatekeeper/config.toml").exists(),
         }
     }
@@ -34,6 +37,11 @@ impl RepoConventions {
         if let Some(rules) = &self.rules {
             out.push_str("\n## Repo `.drover/rules.md`\n");
             out.push_str(rules.trim());
+            out.push('\n');
+        }
+        for (name, text) in &self.lessons {
+            out.push_str(&format!("\n## Repo lesson `.drover/lessons/{name}.md`\n"));
+            out.push_str(text.trim());
             out.push('\n');
         }
         if let Some(arch) = &self.arch {

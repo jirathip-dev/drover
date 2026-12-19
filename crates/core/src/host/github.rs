@@ -196,6 +196,12 @@ impl RepoHost for GithubHost {
         Ok(())
     }
 
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        let args = add_labels_args(&self.slug, number, labels);
+        let _ = Self::gh(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(())
+    }
+
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         let state = if open_only { "open" } else { "all" };
         let raw = Self::gh(&[
@@ -365,10 +371,45 @@ struct GhCheck {
     state: Option<String>,
 }
 
+/// `gh` args adding `labels` to issue `number`. The REST labels endpoint adds without replacing (so a concurrent
+/// writer's labels survive), and each label is its own `labels[]` field: `gh issue edit --add-label` splits its value
+/// on commas, which breaks a label whose name has one.
+fn add_labels_args(slug: &str, number: u64, labels: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "api".to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        format!("repos/{slug}/issues/{number}/labels"),
+    ];
+    for l in labels {
+        args.push("-f".to_string());
+        args.push(format!("labels[]={l}"));
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_missing_label, GhIssue, GithubHost};
+    use super::{add_labels_args, is_missing_label, GhIssue, GithubHost};
     use anyhow::Result;
+
+    #[test]
+    fn labels_are_added_one_field_each_so_commas_survive() {
+        let args = add_labels_args("o/r", 7, &["needs info, please".to_string(), "stale?".to_string()]);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "-X",
+                "POST",
+                "repos/o/r/issues/7/labels",
+                "-f",
+                "labels[]=needs info, please",
+                "-f",
+                "labels[]=stale?"
+            ]
+        );
+    }
 
     #[test]
     fn a_missing_label_is_told_apart_from_other_create_failures() {

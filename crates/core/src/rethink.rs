@@ -185,7 +185,7 @@ pub(crate) struct Due {
 }
 
 /// An unticked digest line (`- [ ] …` or `- …`), without its list marker and checkbox.
-fn digest_line(line: &str) -> Option<&str> {
+pub(crate) fn digest_line(line: &str) -> Option<&str> {
     let rest = line
         .trim()
         .strip_prefix("- ")
@@ -1146,6 +1146,9 @@ mod lock_tests {
         }
         fn close_issue(&self, number: u64) -> Result<()> {
             self.inner.close_issue(number)
+        }
+        fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+            self.inner.add_labels(number, labels)
         }
         fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
             self.probe("list_prs");

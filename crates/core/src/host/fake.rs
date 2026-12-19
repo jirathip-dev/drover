@@ -24,6 +24,10 @@ pub struct FakeState {
     pub fail_create_issue: BTreeSet<String>,
     /// `create_issue` fails for titles containing this.
     pub fail_issue_title: Option<String>,
+    /// When set, `list_prs` fails, as a host outage would.
+    pub fail_list_prs: bool,
+    /// Issues whose `edit_issue_body` fails, as a host outage would.
+    pub fail_edit_issue: BTreeSet<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -107,10 +111,14 @@ impl RepoHost for FakeHost {
 
     fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
         self.with_state(|s| {
+            if s.fail_edit_issue.contains(&number) {
+                return Err(anyhow!("host unavailable editing issue #{number}"));
+            }
             if let Some(i) = s.issues.get_mut(&number) {
                 i.body = body.to_string();
             }
-        })
+            Ok(())
+        })?
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
@@ -125,7 +133,25 @@ impl RepoHost for FakeHost {
         })?
     }
 
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        self.with_state(|s| {
+            let issue = s
+                .issues
+                .get_mut(&number)
+                .ok_or_else(|| anyhow!("issue #{number} not found"))?;
+            for l in labels {
+                if !issue.labels.contains(l) {
+                    issue.labels.push(l.clone());
+                }
+            }
+            Ok(())
+        })?
+    }
+
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
+        if self.with_state(|s| s.fail_list_prs)? {
+            return Err(anyhow!("fake PR listing failed"));
+        }
         self.with_state(|s| {
             s.prs
                 .values()

@@ -166,6 +166,13 @@ impl RepoHost for ForgejoHost {
         Ok(())
     }
 
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        // Forgejo takes label names here (ids too); a name the repo lacks is an error, not a new label.
+        let payload = json!({ "labels": labels });
+        let _: Value = self.request_json("POST", &format!("/issues/{number}/labels"), Some(&payload))?;
+        Ok(())
+    }
+
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         let state = if open_only { "open" } else { "all" };
         let items: Vec<FjPr> = self.request_json("GET", &format!("/pulls?state={state}&limit=100"), None)?;

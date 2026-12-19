@@ -179,6 +179,23 @@ impl RepoHost for AnvilHost {
         Ok(())
     }
 
+    /// Anvil's API only replaces an issue's whole label list, so this reads then writes it: a label another writer
+    /// adds in between is lost. An add-only Anvil endpoint is what closes that gap.
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        let mut all = self.get_issue(number)?.labels;
+        for l in labels {
+            if !all.contains(l) {
+                all.push(l.clone());
+            }
+        }
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.repo),
+            Some(&json!({ "labels": all, "actor": "drover" })),
+        )?;
+        Ok(())
+    }
+
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         let v = self.request("GET", &format!("/repos/{}/prs?open={open_only}", self.repo), None)?;
         let arr = v.as_array().ok_or_else(|| anyhow!("expected prs array"))?;

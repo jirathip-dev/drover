@@ -1,14 +1,16 @@
+use crate::amend::{self, AmendReport};
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
 use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
-use crate::host::{build_host, RepoHost};
+use crate::host::{build_host, civil_date, RepoHost};
 use crate::model::{
-    AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr, IssueStage, LaneInfo,
-    QueueEntry, RepoStatus, StatusSnapshot,
+    AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr, IssueStage, LandHold,
+    LaneInfo, QueueEntry, RepoStatus, StatusSnapshot, FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::shed::{LaneRunner, ShedRunner, SpawnSpec};
+use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
@@ -113,12 +115,12 @@ impl DroverService {
         self
     }
 
-    fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         let guard = self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         f(&guard)
     }
 
-    fn read_cfg(&self) -> Result<Config> {
+    pub(crate) fn read_cfg(&self) -> Result<Config> {
         self.config
             .read()
             .map(|g| g.clone())
@@ -153,7 +155,11 @@ impl DroverService {
             .ok_or_else(|| anyhow!("repo `{repo_name}` missing after update"))
     }
 
-    fn host(&self, repo_name: &str) -> Result<Arc<dyn RepoHost>> {
+    pub(crate) fn lane_runner(&self) -> &dyn LaneRunner {
+        self.lanes.as_ref()
+    }
+
+    pub(crate) fn host(&self, repo_name: &str) -> Result<Arc<dyn RepoHost>> {
         {
             let guard = self
                 .cached_hosts
@@ -221,15 +227,174 @@ impl DroverService {
         self.with_store(|s| s.queue_list(repo, include_terminal))
     }
 
+    /// Queue `issue` of `repo`, after checking on the host that it is an issue that exists: a PR number or a
+    /// missing issue is refused, so a typo never becomes a lane.
     pub fn queue_add(&self, repo: &str, issue: u64, actor: &str) -> Result<QueueEntry> {
         let _ = self.read_cfg()?.repo(repo)?;
-        let (title, url) = match self.host(repo).and_then(|h| h.get_issue(issue)) {
-            Ok(hi) => (Some(hi.title), Some(hi.url)),
-            Err(_) => (None, None),
-        };
-        let entry = self.with_store(|s| s.queue_add(repo, issue, title.as_deref(), url.as_deref(), actor))?;
+        let hi = self.verified_issue(repo, issue)?;
+        let entry = self.with_store(|s| s.queue_add(repo, issue, Some(&hi.title), Some(&hi.url), actor))?;
         self.kick(Some(repo), "issue queued");
         Ok(entry)
+    }
+
+    /// `issue` as the host has it, refused when it is a PR (every host numbers issues and PRs in one sequence, so
+    /// a PR at that number means there is no issue there) or when the host has no such issue.
+    pub(crate) fn verified_issue(&self, repo: &str, issue: u64) -> Result<HostIssue> {
+        let host = self.host(repo)?;
+        // From the full PR list, not `get_pr`: a failed `get_pr` can't tell "no PR there" from a host blip, and
+        // a blip must refuse rather than let a PR number through.
+        let prs = host
+            .list_prs(false)
+            .map_err(|e| anyhow!("{repo}#{issue}: can't list PRs to rule out a PR number ({e:#})"))?;
+        if let Some(pr) = prs.iter().find(|p| p.number == issue) {
+            return Err(anyhow!(
+                "{repo}#{issue} is a pull request ({}), not an issue: queue the issue it fixes",
+                pr.url
+            ));
+        }
+        host.get_issue(issue)
+            .map_err(|e| anyhow!("{repo}#{issue}: no such issue on the host ({e:#})"))
+    }
+
+    /// `drover land pause|resume`: hold or release PR merges for `repo`, or fleet-wide for `None`. Lanes (impl,
+    /// checks, review, fix) keep working; a ready PR waits at its merge. Returns the holds in place afterwards.
+    pub fn land_set_paused(
+        &self,
+        repo: Option<&str>,
+        paused: bool,
+        reason: &str,
+        actor: &str,
+    ) -> Result<Vec<LandHold>> {
+        let scope = match repo {
+            Some(r) => {
+                let _ = self.read_cfg()?.repo(r)?;
+                r
+            }
+            None => FLEET_SCOPE,
+        };
+        let holds = self.with_store(|s| {
+            s.land_hold_set(scope, paused, reason, actor)?;
+            s.land_holds()
+        })?;
+        if !paused {
+            self.kick(repo, "landing resumed");
+        }
+        Ok(holds)
+    }
+
+    /// `drover amend`: add (or with `replace`, set) an owner note on a queued or in-flight issue. The note goes
+    /// into the issue body's `## Amendments`, the entry's owner notes (every later impl/fix prompt), and the
+    /// issue's live lane when it has one.
+    pub fn amend(&self, repo: &str, issue: u64, text: &str, replace: bool, actor: &str) -> Result<AmendReport> {
+        let _ = self.read_cfg()?.repo(repo)?;
+        let text = text.trim();
+        if text.is_empty() || text.contains('\n') {
+            return Err(anyhow!("amend needs one non-empty line of text"));
+        }
+        let _ = self
+            .with_store(|s| s.queue_get(repo, issue))?
+            .filter(|e| !e.stage.is_terminal())
+            .ok_or_else(|| anyhow!("{repo}#{issue} is not queued or in flight: amend only changes live work"))?;
+        let line = amend::amendment_line(&civil_date(Store::now_ts()), text);
+        let host = self.host(repo)?;
+        let hi = host.get_issue(issue)?;
+        // Both edits skip a line already there, so a retry after a failed local save adds nothing twice.
+        host.edit_issue_body(issue, &amend::amend_body(&hi.body, &line, replace))?;
+
+        // Re-read inside the write: drive may have moved the stage, lane or PR during the host calls above.
+        let (notes, entry_lane) = self
+            .with_store(|s| {
+                s.queue_update_workflow(repo, issue, |fresh, wf| {
+                    let notes =
+                        amend::amend_notes(wf.notes.get(amend::OWNER_NOTES_KEY).map(String::as_str), &line, replace);
+                    wf.notes.insert(amend::OWNER_NOTES_KEY.to_string(), notes.clone());
+                    Ok((notes, fresh.lane.clone()))
+                })
+            })?
+            .ok_or_else(|| anyhow!("{repo}#{issue} left the queue while amending; the issue body has the note"))?;
+        let live_lane = entry_lane.filter(|name| {
+            self.lanes
+                .list_lanes(Some(repo))
+                .is_ok_and(|ls| ls.iter().any(|l| &l.name == name && l.is_live()))
+        });
+        let sent = live_lane
+            .as_deref()
+            .map(|name| self.lanes.send_lane(name, &amend::lane_message(repo, issue, text)));
+        let lane_error = sent.and_then(Result::err).map(|e| format!("{e:#}"));
+        let lane_notified = live_lane.filter(|_| lane_error.is_none());
+        self.with_store(|s| {
+            s.append_event(
+                repo,
+                Some(issue),
+                "amended",
+                actor,
+                &serde_json::json!({
+                    "text": text,
+                    "replace": replace,
+                    "lane": lane_notified,
+                    "lane_error": lane_error,
+                }),
+            )
+        })?;
+        Ok(AmendReport {
+            repo: repo.to_string(),
+            issue,
+            notes,
+            lane_notified,
+            lane_error,
+        })
+    }
+
+    /// `drover waiting`: why each queued or in-flight issue of `repo` (every repo for `None`) is waiting.
+    pub fn waiting(&self, repo: Option<&str>) -> Result<Vec<WaitRow>> {
+        let cfg_all = self.read_cfg()?;
+        let targets = cfg_all.target_repos(repo)?;
+        // An empty list would read every live lane as gone, so a shed outage is an error, not "Ready".
+        let lanes = self
+            .lanes
+            .list_lanes(None)
+            .map_err(|e| anyhow!("can't list shed lanes, so waiting can't tell which issues are live: {e:#}"))?;
+        let now = Store::now_ts();
+        let mut rows = Vec::new();
+        for name in targets {
+            let rcfg = cfg_all.repo(&name)?;
+            let (entries, asks, hold) = self.with_store(|s| {
+                Ok((
+                    s.queue_list(Some(&name), true)?,
+                    s.list_asks(Some(&name), true)?,
+                    s.land_hold_for(&name)?,
+                ))
+            })?;
+            let (effective_cap, recovery_active) =
+                effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, &entries);
+            let facts = RepoFacts {
+                repo: &name,
+                paused: rcfg.paused,
+                entries: &entries,
+                open_asks: &asks,
+                lanes: &lanes,
+                effective_cap,
+                configured_cap: rcfg.max_in_flight,
+                recovery_active,
+                land_hold: hold.as_ref(),
+                now,
+            };
+            rows.extend(entries.iter().filter_map(|e| waiting::explain(e, &facts)));
+        }
+        Ok(rows)
+    }
+
+    /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees).
+    pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
+        let cfg_all = self.read_cfg()?;
+        // Only the queue read holds the store: the checks take seconds and drive, the API and amend need it.
+        let entries = self.with_store(|s| s.queue_list(None, true))?;
+        Ok(crate::doctor::run(&cfg_all, &entries))
+    }
+
+    /// Every merge hold in place (`drover land status`).
+    pub fn land_holds(&self) -> Result<Vec<LandHold>> {
+        self.with_store(Store::land_holds)
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {

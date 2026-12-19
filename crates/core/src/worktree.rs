@@ -9,7 +9,7 @@ pub struct WorktreePaths {
     pub worktree: PathBuf,
 }
 
-fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new("git");
     if cfg.provider == ProviderKind::Forgejo {
         if let Some(tok) = cfg.load_token()? {

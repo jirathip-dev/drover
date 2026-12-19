@@ -237,6 +237,19 @@ pub struct EventRecord {
     pub data: Value,
 }
 
+/// The `drover land pause` scope that holds merges in every repo.
+pub const FLEET_SCOPE: &str = "*";
+
+/// A `drover land pause`: merges in `scope` (a repo, or [`FLEET_SCOPE`]) wait until it is resumed. Lanes keep
+/// working; only the final merge is held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandHold {
+    pub scope: String,
+    pub reason: String,
+    pub actor: String,
+    pub since: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentKeyInfo {
     pub name: String,

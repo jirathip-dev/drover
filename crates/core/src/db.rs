@@ -1,6 +1,6 @@
 use crate::model::{
-    AgentKeyInfo, AskRecord, EventRecord, IssueStage, QueueEntry, PARK_ANSWERS, ROUND_GRANT_ANSWERS,
-    ROUND_GRANT_PHRASES,
+    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, WorkflowState, FLEET_SCOPE, PARK_ANSWERS,
+    ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -97,6 +97,13 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         rate_limited INTEGER NOT NULL,
         recovery INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS land_holds (
+        scope TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        since INTEGER NOT NULL
     );";
 
 pub struct Store {
@@ -467,6 +474,46 @@ impl Store {
         Ok(())
     }
 
+    /// Re-read entry `repo#issue` and let `f` change its `workflow`, then write back only `workflow` and
+    /// `updated_at`, all inside one `BEGIN IMMEDIATE` transaction. A caller that read the entry earlier (and
+    /// then made slow host calls) can't revert the stage, lane or PR that drive set in between. `None` when the
+    /// entry is gone; an `Err` from `f` rolls back.
+    pub(crate) fn queue_update_workflow<R>(
+        &self,
+        repo: &str,
+        issue: u64,
+        f: impl FnOnce(&QueueEntry, &mut WorkflowState) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<Option<R>> {
+            let Some(entry) = self.queue_get(repo, issue)? else {
+                return Ok(None);
+            };
+            let mut wf = entry.workflow.clone();
+            let out = f(&entry, &mut wf)?;
+            self.conn.execute(
+                "UPDATE queue_items SET workflow = ?3, updated_at = ?4 WHERE repo = ?1 AND issue = ?2",
+                params![
+                    repo,
+                    i64::try_from(issue).unwrap_or(0),
+                    serde_json::to_string(&wf)?,
+                    Self::now_ts()
+                ],
+            )?;
+            Ok(Some(out))
+        })();
+        match res {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                drop(self.conn.execute_batch("ROLLBACK"));
+                Err(e)
+            }
+        }
+    }
+
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let n = self.conn.execute(
@@ -516,6 +563,56 @@ impl Store {
             &serde_json::json!({"blocked_by": entry.blocked_by}),
         )?;
         Ok(())
+    }
+
+    /// Hold (`held`) or release PR merges for `scope`: a repo name, or [`FLEET_SCOPE`] for every repo. Returns
+    /// whether anything changed; a hold already in place keeps its first reason and time.
+    pub(crate) fn land_hold_set(&self, scope: &str, held: bool, reason: &str, actor: &str) -> Result<bool> {
+        let n = if held {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO land_holds (scope, reason, actor, since) VALUES (?1, ?2, ?3, ?4)",
+                params![scope, reason, actor, Self::now_ts()],
+            )?
+        } else {
+            self.conn
+                .execute("DELETE FROM land_holds WHERE scope = ?1", params![scope])?
+        };
+        if n > 0 {
+            let kind = if held { "land-paused" } else { "land-resumed" };
+            let repo = if scope == FLEET_SCOPE { "drover" } else { scope };
+            self.append_event(
+                repo,
+                None,
+                kind,
+                actor,
+                &serde_json::json!({"scope": scope, "reason": reason}),
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Every merge hold in place, fleet-wide first.
+    pub fn land_holds(&self) -> Result<Vec<LandHold>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope, reason, actor, since FROM land_holds ORDER BY scope = ?1 DESC, scope ASC")?;
+        let rows = stmt.query_map(params![FLEET_SCOPE], |r| {
+            Ok(LandHold {
+                scope: r.get(0)?,
+                reason: r.get(1)?,
+                actor: r.get(2)?,
+                since: r.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// The hold stopping `repo`'s merges, if any: the fleet-wide one wins over the repo's own.
+    pub(crate) fn land_hold_for(&self, repo: &str) -> Result<Option<LandHold>> {
+        Ok(self
+            .land_holds()?
+            .into_iter()
+            .find(|h| h.scope == FLEET_SCOPE || h.scope == repo))
     }
 
     pub fn create_ask(

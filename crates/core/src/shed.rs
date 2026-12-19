@@ -34,6 +34,8 @@ pub trait LaneRunner: Send + Sync {
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo>;
     fn read_lane(&self, name: &str, lines: usize) -> Result<String>;
     fn close_lane(&self, name: &str) -> Result<()>;
+    /// Type `text` into lane `name` as a new prompt (owner notes for a running lane).
+    fn send_lane(&self, name: &str, text: &str) -> Result<()>;
 }
 
 pub struct ShedRunner {
@@ -302,6 +304,16 @@ impl LaneRunner for ShedRunner {
             .close(name)
             .with_context(|| format!("closing shed lane `{name}`"))
     }
+
+    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+        self.client()
+            .send(&SendParams {
+                name: name.to_string(),
+                text: text.to_string(),
+                ..SendParams::default()
+            })
+            .with_context(|| format!("sending to shed lane `{name}`"))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -309,6 +321,8 @@ pub struct FakeLaneState {
     pub lanes: BTreeMap<String, LaneInfo>,
     pub tails: BTreeMap<String, String>,
     pub spawned: Vec<SpawnSpec>,
+    /// Every `send_lane` call: `(lane, text)`.
+    pub sent: Vec<(String, String)>,
     /// When set, `list_lanes` fails, as a shed outage would.
     pub fail_list: bool,
     /// When set, `read_lane` fails, as a shed outage would.
@@ -385,6 +399,17 @@ impl LaneRunner for FakeLaneRunner {
         self.with_state(|s| {
             s.lanes.remove(name);
         })
+    }
+
+    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+        self.with_state(|s| {
+            if s.lanes.contains_key(name) {
+                s.sent.push((name.to_string(), text.to_string()));
+                Ok(())
+            } else {
+                Err(anyhow!("no lane `{name}`"))
+            }
+        })?
     }
 }
 

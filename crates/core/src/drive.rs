@@ -6,7 +6,10 @@ use crate::flow::{
 };
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, PARK_OPTION};
+use crate::model::{
+    CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE,
+    PARK_OPTION,
+};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
 use crate::worktree::{
@@ -320,6 +323,23 @@ fn tail_chars(text: &str, max: usize) -> String {
     trimmed.chars().skip(skip).collect()
 }
 
+/// Prefix of the `waiting` text of an issue whose merge a `drover land pause` holds.
+pub(crate) const LAND_HOLD_WAIT: &str = "landing paused";
+
+/// The `waiting` text of an issue ready to merge while `hold` stands.
+pub(crate) fn land_hold_wait_reason(hold: &LandHold) -> String {
+    let scope = if hold.scope == FLEET_SCOPE {
+        "fleet-wide"
+    } else {
+        "for this repo"
+    };
+    if hold.reason.trim().is_empty() {
+        format!("{LAND_HOLD_WAIT} {scope}")
+    } else {
+        format!("{LAND_HOLD_WAIT} {scope}: {}", hold.reason.trim())
+    }
+}
+
 /// Notes from finished pre-impl stages, as an impl-prompt section.
 fn stage_notes_section(entry: &QueueEntry) -> String {
     let mut out = String::new();
@@ -328,7 +348,19 @@ fn stage_notes_section(entry: &QueueEntry) -> String {
             out.push_str(&format!("\n## {} stage notes\n{}\n", stage.as_str(), notes.trim()));
         }
     }
+    out.push_str(&owner_notes_section(entry));
     out
+}
+
+/// The owner's `drover amend` notes, as a prompt section; they override the issue text where the two disagree.
+pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
+    entry
+        .workflow
+        .notes
+        .get(crate::amend::OWNER_NOTES_KEY)
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .map_or_default(|n| format!("\n## Owner amendments (these override the issue text)\n{n}\n"))
 }
 
 /// Close a merged issue on the host. A failure does not stop the merge bookkeeping, but it is logged as a
@@ -1230,8 +1262,9 @@ pub fn drive_repo_with_context(
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}\nFix the issue, run tests, and push to `{branch}`.",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue,
+                    owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),
                 );
                 let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
@@ -1259,6 +1292,17 @@ pub fn drive_repo_with_context(
                 ));
             }
             FlowAction::Merge { pr_number, grant } => {
+                if let Some(hold) = store.land_hold_for(repo_name)? {
+                    // `drover land pause`: the PR is ready, only the merge waits. The grant is re-earned at the
+                    // then-current head once landing resumes.
+                    let reason = land_hold_wait_reason(&hold);
+                    if entry.waiting.as_deref() != Some(reason.as_str()) {
+                        entry.waiting = Some(reason);
+                        entry.updated_at = Store::now_ts();
+                        store.queue_upsert(entry)?;
+                    }
+                    continue;
+                }
                 let sha_str = grant.head().to_string();
                 if let Err(err) = host.merge_pr(pr_number, &grant) {
                     let msg = format!("{err:#}");
