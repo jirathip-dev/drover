@@ -14,6 +14,8 @@ pub mod worktree;
 
 #[cfg(test)]
 mod tests {
+    mod update;
+
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
     use crate::drive::WorktreeManager;
@@ -125,6 +127,8 @@ mod tests {
                 max_rounds: 3,
                 pre_impl: None,
                 verify: false,
+                behind: false,
+                overlap: None,
             },
             true,
             &HashSet::new(),
@@ -134,6 +138,14 @@ mod tests {
 
     /// A service with one Forgejo repo `demo` (green `cargo test` checks) on a fake host and fake lanes.
     fn demo_service(repo: RepoConfig) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
+        demo_service_with(repo, Arc::new(DummyWorktree { checks_ok: true }))
+    }
+
+    /// [`demo_service`] with a caller-supplied worktree manager.
+    fn demo_service_with(
+        repo: RepoConfig,
+        worktrees: Arc<dyn WorktreeManager>,
+    ) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
         let fake_host = FakeHost::new();
         let fake_lanes = Arc::new(FakeLaneRunner::new());
         let mut repos = BTreeMap::new();
@@ -155,7 +167,7 @@ mod tests {
             cfg,
             Store::open_memory()?,
             fake_lanes.clone(),
-            Arc::new(DummyWorktree { checks_ok: true }),
+            worktrees,
             Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
         );
         Ok((svc, fake_host, fake_lanes))
@@ -334,6 +346,8 @@ mod tests {
                 max_rounds: 3,
                 pre_impl: None,
                 verify: false,
+                behind: false,
+                overlap: None,
             },
             true,
             &HashSet::new(),
@@ -736,6 +750,8 @@ mod tests {
                 max_rounds: 3,
                 pre_impl: None,
                 verify: verify_role,
+                behind: false,
+                overlap: None,
             },
             true,
             &HashSet::new(),
@@ -777,6 +793,11 @@ mod tests {
         };
         assert_eq!(grant.head().to_string(), sha);
         Ok(())
+    }
+
+    /// End fake lane `name` successfully with `output`.
+    fn finish(lanes: &FakeLaneRunner, name: &str, output: &str) -> Result<()> {
+        lanes.finish_lane(name, 0, output)
     }
 
     fn acted(reports: &[crate::drive::DriveReport], needle: &str) -> bool {

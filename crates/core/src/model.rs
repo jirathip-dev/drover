@@ -180,6 +180,16 @@ pub struct WorkflowState {
     /// Latest verify-lane verdict (drover-laws check stage 1).
     #[serde(default)]
     pub verify: Option<StageVerdict>,
+    /// The last update attempt conflicted at this head; the next round is a fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_conflict: Option<UpdateConflict>,
+}
+
+/// Merging the integration branch into the PR at `head` conflicted in `files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConflict {
+    pub head: String,
+    pub files: Vec<String>,
 }
 
 /// A verdict given at one head SHA.
