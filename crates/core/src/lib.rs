@@ -668,6 +668,22 @@ mod tests {
     }
 
     #[test]
+    fn rethink_files_nothing_when_the_lane_listing_fails() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        lanes.with_state(|s| s.fail_list = true)?;
+        assert!(svc.run_rethink("demo", "test").is_err());
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 0);
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.blocked_by.is_empty()), "no child is blocked");
+
+        lanes.with_state(|s| s.fail_list = false)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        assert_eq!(filed.filed.len(), 1, "the next run files it");
+        Ok(())
+    }
+
+    #[test]
     fn rethink_merge_closes_blocked_children_ticks_lines_and_unblocks_not_fixed() -> Result<()> {
         let (svc, host, lanes) = demo_service(RepoConfig::default())?;
         seed_rethink(&host, &lanes)?;

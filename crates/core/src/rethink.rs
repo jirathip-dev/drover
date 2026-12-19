@@ -373,7 +373,8 @@ pub(crate) fn run(
         return Ok(report);
     }
     let prs = host.list_prs(true)?;
-    let live_lanes = lanes.list_lanes(Some(repo)).unwrap_or_default();
+    // A failed listing must not read as "no live lanes": that would block, and later close, busy children.
+    let live_lanes = lanes.list_lanes(Some(repo))?;
     let busy =
         |n: u64| live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live()) || match_pr_for_issue(n, &prs).is_some();
     for due in dues {
