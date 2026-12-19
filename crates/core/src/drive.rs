@@ -266,7 +266,12 @@ fn close_issue_best_effort(
 }
 
 /// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, host comments, entry and report"
+)]
 fn harvest_verdict(
+    host: &dyn RepoHost,
     store: &Store,
     repo_name: &str,
     actor: &str,
@@ -294,17 +299,24 @@ fn harvest_verdict(
     } else {
         entry.last_verdict = Some(v.to_string());
     }
+    let findings = tail_chars(out, 3000);
     if v == "FAIL" {
         if let Some(sha) = entry.head_sha.clone() {
             record_failed_head(entry, &sha);
         }
+        if !findings.is_empty() {
+            entry.workflow.notes.insert("last_failure".into(), findings.clone());
+            drop(host.comment_issue(entry.issue, &format!("### {stage} verdict: FAIL\n\n{findings}")));
+        }
+    } else {
+        entry.workflow.notes.remove("last_failure");
     }
     store.append_event(
         repo_name,
         Some(entry.issue),
         &format!("{stage}-verdict"),
         actor,
-        &json!({"verdict": v, "head_sha": entry.head_sha}),
+        &json!({"verdict": v, "head_sha": entry.head_sha, "tail": tail_chars(out, 1200)}),
     )?;
     report
         .actions
@@ -509,7 +521,7 @@ pub fn drive_repo_with_context(
         };
         let out = lanes.read_lane(&lane_name, tail_lines).unwrap_or_default();
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
-            harvest_verdict(store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
+            harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
             harvest_pre_impl(host, store, actor, entry, &out, &mut report)?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
@@ -920,8 +932,13 @@ pub fn drive_repo_with_context(
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let failure_notes = entry
+                    .workflow
+                    .notes
+                    .get("last_failure")
+                    .map_or_default(|n| format!("\n## Latest review/check findings\n{n}\n"));
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{}\nFix the issue, run tests, and push to `{branch}`.",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue,
                     ctx.conventions("fix", &cwd),
                 );
