@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use drover_v2_core::config::{Config, ProviderKind, RepoConfig};
-use drover_v2_core::DroverService;
+use drover_core::config::{Config, ProviderKind, RepoConfig};
+use drover_core::DroverService;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -489,10 +489,10 @@ async fn main() -> Result<()> {
         }
         Cmd::Serve { bind, drive_secs, ui_dir } => {
             let addr = bind.unwrap_or(bind_default);
-            drover_v2_server::serve(svc, &addr, drive_secs, ui_dir).await?;
+            drover_server::serve(svc, &addr, drive_secs, ui_dir).await?;
         }
         Cmd::Mcp => {
-            drover_v2_server::mcp::serve_stdio(svc)?;
+            drover_server::mcp::serve_stdio(svc)?;
         }
         Cmd::Key { sub } => match sub {
             KeyCmd::Create { name } => {

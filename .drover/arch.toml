@@ -5,5 +5,5 @@ server = ["crates/server"]
 cli = ["crates/cli"]
 
 [forbid]
-laws = ["drover-v2-core", "drover-v2-server"]
-core = ["drover-v2-server"]
+laws = ["drover-core", "drover-server"]
+core = ["drover-server"]

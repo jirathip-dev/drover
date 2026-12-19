@@ -587,7 +587,7 @@ fn generate_token(name: &str, now: i64) -> String {
     for b in bytes {
         hex.push_str(&format!("{b:02x}"));
     }
-    format!("dv2_{hex}")
+    format!("drv_{hex}")
 }
 
 fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {

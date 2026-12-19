@@ -1,5 +1,5 @@
 [package]
-name = "drover-v2-server"
+name = "drover-server"
 description = "Typed /api/v1 HTTP + SSE server, JSON-RPC MCP server (stdio & Streamable HTTP), and minimal 4-tab monitor UI"
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-drover-v2-core.workspace = true
+drover-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

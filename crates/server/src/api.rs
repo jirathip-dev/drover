@@ -4,7 +4,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use drover_v2_core::DroverService;
+use drover_core::DroverService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;

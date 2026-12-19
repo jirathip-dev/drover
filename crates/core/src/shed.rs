@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const OWNER_LABEL_KEY: &str = "owner";
-pub const OWNER_LABEL_VAL: &str = "drover-v2";
+pub const OWNER_LABEL_VAL: &str = "drover";
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -43,7 +43,7 @@ impl ShedRunner {
 
     fn client(&self) -> Shed {
         Shed::at(&self.socket)
-            .client("drover-v2")
+            .client("drover")
             .timeout(Some(Duration::from_secs(15)))
     }
 
@@ -216,7 +216,7 @@ pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    format!("dv2-{clean}-{issue}-{role}")
+    format!("drv-{clean}-{issue}-{role}")
 }
 
 pub fn shed_socket_exists(path: &Path) -> bool {

@@ -1,5 +1,5 @@
 [package]
-name = "drover-v2-core"
+name = "drover-core"
 description = "Lean agent-lane workflow engine: flow, queue, recovery, RepoHost (Forgejo/GitHub), shed, SQLite projections"
 version.workspace = true
 edition.workspace = true

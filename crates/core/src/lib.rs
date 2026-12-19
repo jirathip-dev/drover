@@ -41,7 +41,7 @@ mod tests {
             issue: u64,
             _branch: &str,
         ) -> Result<PathBuf> {
-            Ok(PathBuf::from(format!("/tmp/dv2-test-issue-{issue}")))
+            Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
         }
 
         fn run_checks(&self, _cwd: &Path, _check_cmd: &str) -> Result<(bool, String)> {
@@ -185,7 +185,7 @@ mod tests {
 
         // 2. Impl agent opens PR targeting staging & finishes lane.
         let pr = fake_host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
-        fake_lanes.finish_lane("dv2-demo-1-impl", 0, "done")?;
+        fake_lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
 
         // 3. Drive runs checks -> posts green status.
         let r2 = svc.drive_now(Some("demo"), "test")?;
@@ -196,7 +196,7 @@ mod tests {
         assert!(r3[0].actions.iter().any(|a| a.contains("spawned review")));
 
         // 5. Review finishes with VERDICT: PASS -> drive harvests verdict & merges with MayMerge proof!
-        fake_lanes.finish_lane("dv2-demo-1-review", 0, "Looks great!\nVERDICT: PASS")?;
+        fake_lanes.finish_lane("drv-demo-1-review", 0, "Looks great!\nVERDICT: PASS")?;
         let r4 = svc.drive_now(Some("demo"), "test")?;
         assert!(r4[0].actions.iter().any(|a| a.contains("merged PR")));
 
