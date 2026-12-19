@@ -3,6 +3,7 @@ pub mod db;
 pub mod drive;
 pub mod flow;
 pub mod host;
+pub mod mirror_watch;
 pub mod model;
 pub mod ops;
 pub mod push;
@@ -1269,6 +1270,888 @@ mod tests {
         lanes.fail.store(false, std::sync::atomic::Ordering::SeqCst);
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
+        Ok(())
+    }
+
+    /// Scripted `gh`: red `ci` push run on staging, red nightly on main, no releases yet; records every call.
+    struct FakeGh {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        ci_run_id: std::sync::atomic::AtomicU64,
+        /// The mirror doesn't have any commit yet (`gh api repos/../commits/<sha>` fails).
+        commit_missing: std::sync::atomic::AtomicBool,
+        /// `gh api repos/../commits/<sha>` fails for a reason other than a missing commit.
+        commit_probe_fails: std::sync::atomic::AtomicBool,
+        /// `gh api repos/../commits/<sha>` answers HTTP 404.
+        commit_404: std::sync::atomic::AtomicBool,
+        /// `gh api repos/o/r` answers HTTP 404 (wrong repo name or a token without access).
+        repo_missing: std::sync::atomic::AtomicBool,
+        /// `gh release edit --draft=false` fails.
+        edit_fails: std::sync::atomic::AtomicBool,
+        /// Assets uploaded per tag, as GitHub stores them: (name with spaces turned to dots, label).
+        assets: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>>,
+        /// Creating a release fails before making anything.
+        create_fails: std::sync::atomic::AtomicBool,
+        /// While a create fails, a maintainer drafts their own release for the same tag.
+        maintainer_drafts_during_failed_create: std::sync::atomic::AtomicBool,
+        /// `gh release upload` fails (the draft keeps `notes.txt` only).
+        upload_fails: std::sync::atomic::AtomicBool,
+        /// Staging also has a red `lint` push run.
+        extra_red: std::sync::atomic::AtomicBool,
+        /// Releases on GitHub: tag -> release id (each a draft holding `notes.txt`).
+        releases: std::sync::Mutex<BTreeMap<String, String>>,
+        /// Calls made through `gh_upload` (the long asset-transfer timeout).
+        upload_calls: std::sync::Mutex<Vec<String>>,
+        /// The mirror has no `nightly.yml` workflow.
+        no_nightly_workflow: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeGh {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                ci_run_id: std::sync::atomic::AtomicU64::new(50),
+                commit_missing: std::sync::atomic::AtomicBool::new(false),
+                commit_probe_fails: std::sync::atomic::AtomicBool::new(false),
+                commit_404: std::sync::atomic::AtomicBool::new(false),
+                repo_missing: std::sync::atomic::AtomicBool::new(false),
+                edit_fails: std::sync::atomic::AtomicBool::new(false),
+                assets: std::sync::Mutex::new(BTreeMap::new()),
+                create_fails: std::sync::atomic::AtomicBool::new(false),
+                maintainer_drafts_during_failed_create: std::sync::atomic::AtomicBool::new(false),
+                upload_fails: std::sync::atomic::AtomicBool::new(false),
+                extra_red: std::sync::atomic::AtomicBool::new(false),
+                releases: std::sync::Mutex::new(BTreeMap::new()),
+                upload_calls: std::sync::Mutex::new(Vec::new()),
+                no_nightly_workflow: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        /// `gh run list` for the branch and watch kind in `args`.
+        fn run_list(&self, args: &[String]) -> String {
+            let has = |a: &str| args.iter().any(|x| x == a);
+            let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
+            if has("--workflow") && has("main") {
+                r#"[{"databaseId":70,"workflowName":"nightly","status":"completed","conclusion":"failure","headSha":"abc","url":"https://gh/run/70"}]"#.to_string()
+            } else if has("--workflow") {
+                "[]".to_string()
+            } else if has("staging") {
+                let lint = if self.extra_red.load(std::sync::atomic::Ordering::SeqCst) {
+                    r#",{"databaseId":60,"workflowName":"lint","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/60"}"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"[{{"databaseId":{id},"workflowName":"ci","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/{id}"}},
+                       {{"databaseId":99,"workflowName":"ci","status":"in_progress","conclusion":"","headSha":"x","url":""}}{lint}]"#
+                )
+            } else {
+                r#"[{"databaseId":40,"workflowName":"ci","status":"completed","conclusion":"success","headSha":"abc","url":""}]"#.to_string()
+            }
+        }
+
+        /// `gh workflow list`.
+        /// A maintainer's hand-made draft release for `tag`.
+        fn add_release(&self, tag: &str, id: &str) -> Result<()> {
+            self.releases
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?
+                .insert(tag.into(), id.into());
+            Ok(())
+        }
+
+        fn release_list(&self) -> Result<String> {
+            let r = self.releases.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let tags: Vec<serde_json::Value> = r.keys().map(|t| serde_json::json!({ "tagName": t })).collect();
+            Ok(serde_json::Value::Array(tags).to_string())
+        }
+
+        fn release_view(&self, tag: &str) -> Result<String> {
+            let r = self.releases.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let id = r.get(tag).ok_or_else(|| anyhow::anyhow!("release not found"))?;
+            let stored = self.assets.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let mut assets = vec![serde_json::json!({ "name": "notes.txt" })];
+            for (name, label) in stored.get(tag).into_iter().flatten() {
+                assets.push(serde_json::json!({ "name": name, "label": label }));
+            }
+            Ok(serde_json::json!({
+                "id": id,
+                "assets": assets,
+                "isDraft": true,
+                "url": format!("https://github.com/o/r/releases/tag/{tag}"),
+            })
+            .to_string())
+        }
+
+        /// `gh release upload <tag> <path[#label]>... -R o/r`: GitHub stores each file with spaces turned to dots.
+        fn release_upload(&self, args: &[String]) -> Result<String> {
+            let tag = args.get(2).cloned().unwrap_or_default();
+            let mut stored = self.assets.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            for arg in args.iter().skip(3).take_while(|a| *a != "-R") {
+                let (path, label) = arg.split_once('#').unwrap_or((arg.as_str(), ""));
+                let file = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().replace(' ', "."));
+                stored
+                    .entry(tag.clone())
+                    .or_default()
+                    .push((file.unwrap_or_default(), label.to_string()));
+            }
+            Ok(String::new())
+        }
+
+        /// `gh api -X POST repos/o/r/releases -f tag_name=<tag> ...`: makes an empty draft and returns its id.
+        fn release_create(&self, args: &[String]) -> Result<String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let tag = args
+                .iter()
+                .find_map(|a| a.strip_prefix("tag_name="))
+                .ok_or_else(|| anyhow::anyhow!("no tag_name"))?;
+            if self.create_fails.load(SeqCst) {
+                if self.maintainer_drafts_during_failed_create.load(SeqCst) {
+                    self.add_release(tag, &format!("RE_maintainer_{tag}"))?;
+                }
+                return Err(anyhow::anyhow!("HTTP 502"));
+            }
+            let id = format!("RE_drover_{tag}");
+            self.add_release(tag, &id)?;
+            Ok(format!(
+                r#"{{"node_id":"{id}","id":1,"draft":true,"html_url":"https://github.com/o/r/releases/tag/untagged-1"}}"#
+            ))
+        }
+
+        fn workflow_list(&self) -> String {
+            if self.no_nightly_workflow.load(std::sync::atomic::Ordering::SeqCst) {
+                r#"[{"name":"ci","path":".github/workflows/ci.yml"}]"#.into()
+            } else {
+                r#"[{"name":"ci","path":".github/workflows/ci.yml"},{"name":"nightly","path":".github/workflows/nightly.yml"}]"#.into()
+            }
+        }
+    }
+
+    impl crate::mirror_watch::GhRunner for FakeGh {
+        fn gh(&self, args: &[String]) -> Result<String> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(args.to_vec());
+            }
+            let joined = args.join(" ");
+            if joined.starts_with("run list") {
+                return Ok(self.run_list(args));
+            }
+            if joined.starts_with("workflow list") {
+                return Ok(self.workflow_list());
+            }
+            let tag = args.get(2).cloned().unwrap_or_default();
+            if joined.starts_with("release list") {
+                return self.release_list();
+            }
+            if joined.starts_with("release view") {
+                return self.release_view(&tag);
+            }
+            if joined.starts_with("release upload") && self.upload_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("uploading app.tar.gz: connection reset"));
+            }
+            if joined.starts_with("release upload") {
+                return self.release_upload(args);
+            }
+            if joined.starts_with("release edit") && self.edit_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("HTTP 502"));
+            }
+            if joined.starts_with("release edit") {
+                return Ok(String::new());
+            }
+            if joined == "api repos/o/r --jq .full_name" {
+                if self.repo_missing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 404: Not Found"));
+                }
+                return Ok("o/r\n".into());
+            }
+            if joined.starts_with("api repos/o/r/commits/") {
+                if self.commit_probe_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 401: Bad credentials"));
+                }
+                if self.commit_404.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 404: Not Found"));
+                }
+                if self.commit_missing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("HTTP 422: No commit found"));
+                }
+                return Ok("sha\n".into());
+            }
+            if joined.starts_with("api -X POST repos/o/r/releases") {
+                return self.release_create(args);
+            }
+            Err(anyhow::anyhow!("unexpected gh call: {joined}"))
+        }
+
+        fn gh_upload(&self, args: &[String]) -> Result<String> {
+            if let Ok(mut c) = self.upload_calls.lock() {
+                c.push(args.join(" "));
+            }
+            self.gh(args)
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+            ])
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A bare repo with `v1.0` on `main` and `side-only` on an unmirrored branch; returns (tmp, bare, v1.0 sha).
+    fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = std::env::temp_dir().join(format!("drover-mw-test-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&tmp));
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work)?;
+        git(&work, &["init", "-q", "-b", "main"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "one"])?;
+        git(&work, &["tag", "-a", "v1.0", "-m", "First release"])?;
+        let sha = git(&work, &["rev-parse", "HEAD"])?;
+        git(&work, &["checkout", "-q", "-b", "side"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "unmirrored"])?;
+        git(&work, &["tag", "side-only"])?;
+        let bare = tmp.join("demo.git");
+        git(
+            &tmp,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &work.to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+        )?;
+        Ok((tmp, bare, sha))
+    }
+
+    /// Commit on `main` in the work tree, tag it (annotated, `notes` as message) and push both to `bare`; returns the sha.
+    fn push_new_tag(tmp: &Path, bare: &Path, tag: &str, notes: &str) -> Result<String> {
+        let work = tmp.join("work");
+        git(&work, &["checkout", "-q", "main"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", tag])?;
+        git(&work, &["tag", "-a", tag, "-m", notes])?;
+        git(&work, &["push", "-q", &bare.to_string_lossy(), "main", tag])?;
+        git(&work, &["rev-parse", "HEAD"])
+    }
+
+    /// A GitHub mirror of `bare` pushing both staging and main, with default watches and release publishing.
+    fn demo_mirror() -> crate::config::MirrorConfig {
+        crate::config::MirrorConfig {
+            remote_url: "https://github.com/o/r.git".into(),
+            branch: "*".into(),
+            leak_check: true,
+            watch: None,
+            nightly_workflow: None,
+            publish_releases: true,
+            releases_dir: None,
+            prerelease_prefixes: Vec::new(),
+        }
+    }
+
+    fn demo_mirror_service(bare: &Path) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
+        demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![demo_mirror()],
+            ..RepoConfig::default()
+        })
+    }
+
+    /// The demo repo mirrored from `bare`, publishing releases with assets from `releases`, watching no CI runs.
+    fn release_dir_service(bare: &Path, releases: &Path) -> Result<DroverService> {
+        let (svc, _, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![crate::config::MirrorConfig {
+                watch: Some(Vec::new()),
+                releases_dir: Some(releases.to_path_buf()),
+                ..demo_mirror()
+            }],
+            ..RepoConfig::default()
+        })?;
+        Ok(svc)
+    }
+
+    fn gh_calls(gh: &FakeGh) -> Result<Vec<String>> {
+        Ok(gh
+            .calls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .iter()
+            .map(|c| c.join(" "))
+            .collect())
+    }
+
+    fn release_creates(gh: &FakeGh) -> Result<Vec<String>> {
+        Ok(gh_calls(gh)?
+            .into_iter()
+            .filter(|c| c.starts_with("api -X POST repos/o/r/releases"))
+            .collect())
+    }
+
+    #[test]
+    fn mirror_watch_files_nightly_bugs_once_and_publishes_releases() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+
+        let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(first.iter().filter(|r| r.status == "filed").count(), 2, "{first:?}");
+        let issues = fake_host.list_issues(true)?;
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i.labels == strings(&["nightly", "bug"])));
+        assert!(issues.iter().any(|i| i.title == "nightly: demo `ci` failed on staging"));
+        assert!(issues
+            .iter()
+            .any(|i| i.title == "nightly: demo `nightly` failed on main"));
+        assert!(first.iter().any(|r| r.target == "ci@main" && r.status == "green"));
+        // Turning publishing on doesn't backfill: tags that already exist become the baseline.
+        assert!(
+            first
+                .iter()
+                .any(|r| r.kind == "release" && r.status == "skipped" && r.detail.contains("2 existing tag")),
+            "{first:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
+
+        // A tag made after the baseline, on a mirrored branch, is published at its commit with its notes.
+        let sha = push_new_tag(&tmp, &bare, "v1.1", "Second release")?;
+        let second = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(second.iter().all(|r| r.status != "filed"), "{second:?}");
+        let released: Vec<&str> = second
+            .iter()
+            .filter(|r| r.kind == "release" && r.status == "published")
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(released, vec!["v1.1"], "{second:?}");
+        let creates = release_creates(&gh)?;
+        assert_eq!(creates.len(), 1);
+        let create = creates.first().cloned().unwrap_or_default();
+        assert!(
+            create.contains(&format!("target_commitish={sha}"))
+                && create.contains("body=Second release")
+                && create.contains("draft=true"),
+            "{create}"
+        );
+
+        // Same runs again: nothing new filed or published.
+        let third = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            third.iter().all(|r| r.status != "filed" && r.kind != "release"),
+            "{third:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+
+        // A new red run while the issue is still open points at it instead of filing a duplicate.
+        gh.ci_run_id.store(51, std::sync::atomic::Ordering::SeqCst);
+        let fourth = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            fourth.iter().any(|r| r.status == "open" && r.target == "ci@staging"),
+            "{fourth:?}"
+        );
+        assert_eq!(fake_host.list_issues(true)?.len(), 2);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_waits_for_mirror_and_logs_release_failures_once() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v2.0", "Two")?;
+        let failed_events = || -> Result<usize> {
+            Ok(svc
+                .recent_events(Some("demo"), 500)?
+                .iter()
+                .filter(|e| e.kind == "release-publish-failed")
+                .count())
+        };
+
+        // The mirror doesn't have the commit yet: wait, without trying to create or logging a failure.
+        gh.commit_missing.store(true, SeqCst);
+        let pending = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            pending.iter().any(|r| r.target == "v2.0" && r.status == "pending"),
+            "{pending:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
+        assert_eq!(failed_events()?, 0);
+
+        // Create fails: retried every pass, but the failure is logged once.
+        gh.commit_missing.store(false, SeqCst);
+        gh.create_fails.store(true, SeqCst);
+        for _ in 0..3 {
+            let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+            assert!(r.iter().any(|r| r.target == "v2.0" && r.status == "error"), "{r:?}");
+        }
+        assert_eq!(release_creates(&gh)?.len(), 3);
+        assert_eq!(failed_events()?, 1);
+
+        // Once GitHub recovers, the tag is published and not tried again.
+        gh.create_fails.store(false, SeqCst);
+        let ok = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            ok.iter().any(|r| r.target == "v2.0" && r.status == "published"),
+            "{ok:?}"
+        );
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(release_creates(&gh)?.len(), 4);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_state_outlives_the_recent_event_window() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        push_new_tag(&tmp, &bare, "v3.0", "Three")?;
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(release_creates(&gh)?.len(), 1);
+
+        // Bury the watch's events under more than a recent-events window of unrelated ones,
+        // and close the filed issues so the open-title check can't catch a duplicate either.
+        for i in 0..600 {
+            svc.append_event("demo", None, "filler", "test", &serde_json::json!({ "i": i }))?;
+        }
+        for issue in fake_host.list_issues(true)? {
+            fake_host.close_issue(issue.number)?;
+        }
+        let later = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(later.iter().all(|r| r.status != "filed"), "{later:?}");
+        assert_eq!(later.iter().filter(|r| r.status == "seen").count(), 2, "{later:?}");
+        assert!(
+            later.iter().all(|r| r.kind != "release"),
+            "baseline and v3.0 still known: {later:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_one_failed_filing_does_not_hide_other_workflows() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        gh.extra_red.store(true, std::sync::atomic::Ordering::SeqCst);
+        fake_host.with_state(|s| s.fail_issue_title = Some("`ci`".into()))?;
+
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter().any(|r| r.target == "ci@staging" && r.status == "error"),
+            "the error names the workflow: {r:?}"
+        );
+        assert!(
+            r.iter().any(|r| r.target == "lint@staging" && r.status == "filed"),
+            "{r:?}"
+        );
+        let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
+        assert!(
+            titles.contains(&"nightly: demo `lint` failed on staging".to_string()),
+            "{titles:?}"
+        );
+
+        // The failed one isn't marked handled, so the next pass files it.
+        fake_host.with_state(|s| s.fail_issue_title = None)?;
+        let again = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            again.iter().any(|r| r.target == "ci@staging" && r.status == "filed"),
+            "{again:?}"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    /// Only asset uploads went through the long upload timeout; the create and other quick calls didn't.
+    fn assert_long_timeout_for_asset_transfers(gh: &FakeGh) -> Result<()> {
+        let long = gh.upload_calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
+        assert_eq!(long.len(), 2, "{long:?}");
+        assert!(long.iter().all(|c| c.starts_with("release upload v4.0")), "{long:?}");
+        Ok(())
+    }
+
+    /// A skipped release keeps a real `url` field (none) and says why in `reason`.
+    fn assert_skipped_record(svc: &DroverService, tag: &str) -> Result<()> {
+        let skipped = svc
+            .recent_events(Some("demo"), 500)?
+            .into_iter()
+            .find(|e| e.kind == "release-published" && e.data.get("tag").and_then(|v| v.as_str()) == Some(tag))
+            .ok_or_else(|| anyhow::anyhow!("no {tag} record"))?;
+        assert_eq!(skipped.data.get("url"), Some(&serde_json::Value::Null));
+        assert!(skipped
+            .data
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.contains("not made by drover")));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_completes_only_its_own_half_published_release() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let releases = tmp.join("releases");
+        for tag in ["v4.0", "v5.0"] {
+            std::fs::create_dir_all(releases.join(tag))?;
+            std::fs::write(releases.join(tag).join("notes.txt"), "n")?;
+            std::fs::write(releases.join(tag).join("app.tar.gz"), "bin")?;
+        }
+        let svc = release_dir_service(&bare, &releases)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v4.0", "Four")?;
+
+        // Drover creates its draft, then the asset upload fails, leaving the draft behind.
+        gh.upload_fails.store(true, SeqCst);
+        let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            first.iter().any(|r| r.target == "v4.0" && r.status == "error"),
+            "{first:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+
+        // Meanwhile a maintainer drafts a release by hand for a new tag drover never tried.
+        push_new_tag(&tmp, &bare, "v5.0", "Five")?;
+        gh.upload_fails.store(false, SeqCst);
+        gh.add_release("v5.0", "RE_maintainer")?;
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v4.0" && r.status == "published"), "{r:?}");
+        assert!(r.iter().any(|r| r.target == "v5.0" && r.status == "skipped"), "{r:?}");
+        let calls = gh_calls(&gh)?;
+        let uploads: Vec<&String> = calls.iter().filter(|c| c.starts_with("release upload")).collect();
+        assert_eq!(uploads.len(), 2, "the failed upload, then the finishing one: {calls:?}");
+        let upload = uploads.last().map_or("", |s| s.as_str());
+        assert!(
+            upload.starts_with("release upload v4.0") && upload.contains("app.tar.gz") && !upload.contains("notes.txt"),
+            "only drover's release, only the missing asset: {upload}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "release edit v4.0 -R o/r --draft=false"),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("v5.0") || c.starts_with("api ") || c.starts_with("release view")),
+            "the hand-made v5.0 draft is left alone: {calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+        assert_long_timeout_for_asset_transfers(&gh)?;
+        assert_skipped_record(&svc, "v5.0")?;
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_never_completes_a_release_it_did_not_leave_behind() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v7.0", "Seven")?;
+        push_new_tag(&tmp, &bare, "v8.0", "Eight")?;
+
+        // Both creates fail before making anything.
+        gh.create_fails.store(true, SeqCst);
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(release_creates(&gh)?.len(), 2);
+        gh.create_fails.store(false, SeqCst);
+
+        // A maintainer then drafts v7.0 by hand, and replaces drover's v8.0 draft with their own.
+        gh.add_release("v7.0", "RE_maintainer_7")?;
+        gh.add_release("v8.0", "RE_maintainer_8")?;
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        for tag in ["v7.0", "v8.0"] {
+            assert!(
+                r.iter()
+                    .any(|r| r.target == tag && r.status == "skipped" && r.detail.contains("not made by drover")),
+                "{tag}: {r:?}"
+            );
+        }
+        let calls = gh_calls(&gh)?;
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("release upload") && !c.starts_with("release edit")),
+            "someone else's release is never touched: {calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 2);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    /// A maintainer's draft that appears while drover's create fails is never recorded as drover's.
+    #[test]
+    fn mirror_watch_never_claims_a_release_made_during_its_failed_create() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v6.0", "Six")?;
+
+        gh.create_fails.store(true, SeqCst);
+        gh.maintainer_drafts_during_failed_create.store(true, SeqCst);
+        let failed = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            failed.iter().any(|r| r.target == "v6.0" && r.status == "error"),
+            "{failed:?}"
+        );
+        let claimed = svc
+            .recent_events(Some("demo"), 500)?
+            .into_iter()
+            .filter(|e| e.kind == "release-create-attempt")
+            .count();
+        assert_eq!(claimed, 0, "a failed create claims no release");
+
+        gh.create_fails.store(false, SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter()
+                .any(|r| r.target == "v6.0" && r.status == "skipped" && r.detail.contains("not made by drover")),
+            "{r:?}"
+        );
+        let calls = gh_calls(&gh)?;
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("release upload") && !c.starts_with("release edit")),
+            "the maintainer's draft is never touched: {calls:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_publishes_a_tag_named_like_a_branch_without_its_signature() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+                                                         // `v9` is both a tag and a branch, so `%(refname:short)` would print `tags/v9`.
+        let signed = "Nine\n\nBody text\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----";
+        let sha = push_new_tag(&tmp, &bare, "v9", signed)?;
+        git(
+            &tmp.join("work"),
+            &["push", "-q", &bare.to_string_lossy(), "main:refs/heads/v9"],
+        )?;
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v9" && r.status == "published"), "{r:?}");
+        let creates = release_creates(&gh)?;
+        let create = creates.first().map_or("", String::as_str);
+        assert!(create.contains(" -f tag_name=v9 "), "{create}");
+        assert!(create.contains(&format!("target_commitish={sha}")), "{create}");
+        assert!(create.contains("body=Nine\n\nBody text -F"), "{create}");
+        assert!(!create.contains("PGP SIGNATURE"), "{create}");
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_reports_a_failed_commit_probe_as_an_error() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v10", "Ten")?;
+        gh.commit_probe_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter()
+                .any(|r| r.target == "v10" && r.status == "error" && r.detail.contains("Bad credentials")),
+            "{r:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_waits_on_a_404_only_while_the_repo_is_reachable() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, _, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v11", "Eleven")?;
+        gh.commit_404.store(true, SeqCst);
+
+        // The repo is there, so a 404 for the commit means the mirror push hasn't landed yet.
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v11" && r.status == "pending"), "{r:?}");
+
+        // A wrong repo name or a lost token also 404s: that is an error, not a release waiting forever.
+        gh.repo_missing.store(true, SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            r.iter()
+                .any(|r| r.target == "v11" && r.status == "error" && r.detail.contains("not found on GitHub")),
+            "{r:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 0);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_finishes_a_release_whose_asset_github_renamed() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let releases = tmp.join("releases");
+        std::fs::create_dir_all(releases.join("v12"))?;
+        std::fs::write(releases.join("v12").join("my app.tar.gz"), "bin")?;
+        let svc = release_dir_service(&bare, &releases)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        push_new_tag(&tmp, &bare, "v12", "Twelve")?;
+
+        // The upload lands (stored as `my.app.tar.gz`) but publishing fails, leaving drover's draft.
+        gh.edit_fails.store(true, SeqCst);
+        let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            first.iter().any(|r| r.target == "v12" && r.status == "error"),
+            "{first:?}"
+        );
+
+        // The next pass sees the renamed asset as present: it only publishes, never re-uploads.
+        gh.edit_fails.store(false, SeqCst);
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().any(|r| r.target == "v12" && r.status == "published"), "{r:?}");
+        let calls = gh_calls(&gh)?;
+        let uploads = calls.iter().filter(|c| c.starts_with("release upload")).count();
+        assert_eq!(uploads, 1, "{calls:?}");
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_skips_a_default_nightly_watch_without_its_workflow() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        let gh = FakeGh::new();
+        gh.no_nightly_workflow.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(r.iter().all(|r| r.status != "error"), "{r:?}");
+        assert!(r.iter().any(|r| r.kind == "nightly" && r.status == "skipped"), "{r:?}");
+        assert!(
+            gh_calls(&gh)?.iter().all(|c| !c.contains("--workflow")),
+            "no nightly run list without the workflow"
+        );
+        // The push watch still files the red `ci` run.
+        let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, vec!["nightly: demo `ci` failed on staging".to_string()]);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_reads_only_the_branches_the_mirror_pushes() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![crate::config::MirrorConfig {
+                branch: "main".into(),
+                ..demo_mirror()
+            }],
+            ..RepoConfig::default()
+        })?;
+        let gh = FakeGh::new();
+        let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        let run_lists: Vec<String> = gh_calls(&gh)?
+            .into_iter()
+            .filter(|c| c.starts_with("run list"))
+            .collect();
+        assert!(
+            !run_lists.is_empty() && run_lists.iter().all(|c| c.contains("--branch main")),
+            "{run_lists:?}"
+        );
+        assert!(r.iter().all(|r| !r.target.ends_with("@staging")), "{r:?}");
+        let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, vec!["nightly: demo `nightly` failed on main".to_string()]);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_pass_lock_excludes_a_second_pass() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-mw-lock-{}.lock", std::process::id()));
+        let held = crate::mirror_watch::pass_lock(&path)?;
+        let other = std::fs::File::options().write(true).open(&path)?;
+        assert!(other.try_lock().is_err(), "a second pass must wait");
+        drop(held);
+        assert!(other.try_lock().is_ok(), "free once the first pass ends");
+        drop(other);
+        drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    #[test]
+    fn config_rejects_unknown_mirror_watch() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-mw-cfg-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"push\", \"nightly\"]\nnightly_workflow = \"cloud.yml\"\npublish_releases = true\n",
+        )?;
+        let cfg = Config::load(&path)?;
+        let m = cfg
+            .repo("demo")?
+            .mirror
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no mirror"))?;
+        assert_eq!(m.nightly_workflow(), "cloud.yml");
+        assert!(m.publish_releases);
+        std::fs::write(
+            &path,
+            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"release\"]\n",
+        )?;
+        let err = Config::load(&path).err().map_or_else(String::new, |e| e.to_string());
+        assert!(err.contains("unknown watch `release`"), "{err}");
+        std::fs::write(
+            &path,
+            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nnightly_workflow = \" \"\n",
+        )?;
+        assert!(Config::load(&path).is_err(), "empty nightly_workflow must be rejected");
+        drop(std::fs::remove_file(&path));
         Ok(())
     }
 }

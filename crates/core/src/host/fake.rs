@@ -14,6 +14,8 @@ pub struct FakeState {
     pub checks: BTreeMap<String, CheckState>,
     pub comments: Vec<(u64, String)>,
     pub merged_prs: Vec<(u64, String)>,
+    /// `create_issue` fails for titles containing this.
+    pub fail_issue_title: Option<String>,
     /// Makes `close_issue` fail, to exercise best-effort close paths.
     pub fail_close_issue: bool,
 }
@@ -62,6 +64,9 @@ impl RepoHost for FakeHost {
 
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
         self.with_state(|s| {
+            if s.fail_issue_title.as_deref().is_some_and(|f| title.contains(f)) {
+                return Err(anyhow!("fake create_issue failure for `{title}`"));
+            }
             let n = s.next_number.max(1);
             s.next_number = n + 1;
             let issue = HostIssue {
@@ -73,8 +78,8 @@ impl RepoHost for FakeHost {
                 url: format!("https://fake.local/repo/issues/{n}"),
             };
             s.issues.insert(n, issue.clone());
-            issue
-        })
+            Ok(issue)
+        })?
     }
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {

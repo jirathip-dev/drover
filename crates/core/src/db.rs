@@ -18,6 +18,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         data TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
 
     CREATE TABLE IF NOT EXISTS queue_items (
         repo TEXT NOT NULL,
@@ -218,6 +219,22 @@ impl Store {
             for row in rows {
                 out.push(row?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Every event of `repo` whose kind is one of `kinds`, oldest first. Unlike [`Self::recent_events`] there is no
+    /// window, so state kept as events (handled runs, published releases) never ages out.
+    pub(crate) fn events_of_kinds(&self, repo: &str, kinds: &[&str]) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, ts, repo, issue, kind, actor, data
+             FROM events WHERE repo = ?1 AND kind IN (SELECT value FROM json_each(?2)) ORDER BY seq ASC",
+        )?;
+        let kinds_json = serde_json::to_string(kinds)?;
+        let rows = stmt.query_map(params![repo, kinds_json], parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
