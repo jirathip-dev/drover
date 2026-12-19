@@ -43,7 +43,7 @@ pub struct JobRunReport {
     pub detail: String,
 }
 
-fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<String> {
+pub(crate) fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<String> {
     if mirror_branch == "*" {
         let mut out = vec![repo_cfg.integration.clone()];
         if repo_cfg.integration != "main" {
@@ -55,7 +55,7 @@ fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<St
     }
 }
 
-fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
+pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
     let url = repo_cfg.resolved_clone_url();
     let p = Path::new(&url);
     if !p.exists() {
@@ -102,13 +102,7 @@ fn last_mirrored_sha(svc: &DroverService, repo: &str, remote_url: &str, branch: 
 /// Push configured mirrors for one or all attached Anvil repos (with leak check).
 pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
     let cfg_all = svc.config_snapshot()?;
-    let targets: Vec<String> = match repo {
-        Some(r) => {
-            let _ = cfg_all.repo(r)?;
-            vec![r.to_string()]
-        }
-        None => cfg_all.repo.keys().cloned().collect(),
-    };
+    let targets = cfg_all.target_repos(repo)?;
     let mut results = Vec::new();
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
@@ -327,13 +321,7 @@ fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, for
 /// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
 pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<JobRunReport>> {
     let cfg_all = svc.config_snapshot()?;
-    let targets: Vec<String> = match repo {
-        Some(r) => {
-            let _ = cfg_all.repo(r)?;
-            vec![r.to_string()]
-        }
-        None => cfg_all.repo.keys().cloned().collect(),
-    };
+    let targets = cfg_all.target_repos(repo)?;
 
     let mut reports = Vec::new();
     for name in targets {
