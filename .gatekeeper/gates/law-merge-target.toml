@@ -1,8 +1,8 @@
 about = "L1: drover-laws grants a merge only into the integration branch, never into main or master"
 fix = "Kani found a grant into main, master or off the integration branch: fix grant in crates/laws/src/merge.rs, not the proof; changing the law itself is the owner's decision (Law: trailer)"
-budget_secs = 40
+budget_secs = 30
 setup = ["rust"]
-run = "{tool:kani} kani -p drover-laws --exact --harness proofs::merge_target::never_into_main"
+run = "{tool:kani} kani -p drover-laws --exact --harness proofs::merge_target::never_into_main -Z unstable-options --cbmc-args --unwindset memcmp.0:9"
 paths = ["crates/laws/Cargo.toml", "crates/laws/src/lib.rs", "crates/laws/src/merge.rs", "crates/laws/src/proofs/mod.rs", "crates/laws/src/proofs/merge_target.rs"]
 
 [law]

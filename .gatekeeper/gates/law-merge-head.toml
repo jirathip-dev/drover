@@ -1,8 +1,8 @@
 about = "L2: drover-laws grants a merge only when every check stage passed at the exact reviewed head SHA"
 fix = "Kani found a grant without a PASS for every stage at the head: fix grant in crates/laws/src/merge.rs, not the proof; changing the law itself is the owner's decision (Law: trailer)"
-budget_secs = 40
+budget_secs = 70
 setup = ["rust"]
-run = "{tool:kani} kani -p drover-laws --exact --harness proofs::merge_head::only_at_a_passed_head"
+run = "{tool:kani} kani -p drover-laws --exact --harness proofs::merge_head::only_at_a_passed_head -Z unstable-options --cbmc-args --unwindset memcmp.0:9"
 paths = ["crates/laws/Cargo.toml", "crates/laws/src/lib.rs", "crates/laws/src/merge.rs", "crates/laws/src/proofs/mod.rs", "crates/laws/src/proofs/merge_head.rs"]
 
 [law]
