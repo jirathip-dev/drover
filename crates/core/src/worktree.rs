@@ -188,15 +188,27 @@ fn configure_lane_hygiene(bare: &Path, wt: &Path) {
         drop(std::fs::create_dir_all(parent));
     }
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !existing.lines().any(|l| l.trim() == ".claude/settings.local.json") {
+    // Lane-local files: a committed `.drover/pr-body.md` would reach every later lane's PR body.
+    let missing: Vec<&str> = LANE_LOCAL_FILES
+        .iter()
+        .copied()
+        .filter(|f| !existing.lines().any(|l| l.trim() == *f))
+        .collect();
+    if !missing.is_empty() {
         let mut next = existing;
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str(".claude/settings.local.json\n");
+        for f in missing {
+            next.push_str(f);
+            next.push('\n');
+        }
         drop(std::fs::write(&exclude, next));
     }
 }
+
+/// Files each lane worktree keeps to itself, never committed: listed in the bare repo's `info/exclude`.
+const LANE_LOCAL_FILES: [&str; 2] = [".claude/settings.local.json", crate::drive::LANE_PR_BODY];
 
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
 /// has the repo's private names scrubbed.
@@ -205,11 +217,24 @@ pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> R
     Ok((ok, cfg.scrub(&tail)))
 }
 
+/// The variable [`run_check_command`] hands the caller's `PATH` to its shell in.
+const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
+
+/// The `sh -lc` script for `check_cmd`: it first puts drover's own `PATH` (in [`CHECK_PATH_ENV`]) back in front.
+/// A login shell's profile can reorder `PATH` (macOS `path_helper` moves `/usr/bin` first, so `python3` is the
+/// system 3.9 without `tomllib` instead of Homebrew's), and the check must see the tools drover was started with.
+fn check_script(check_cmd: &str) -> String {
+    format!("if [ -n \"${CHECK_PATH_ENV}\" ]; then PATH=\"${CHECK_PATH_ENV}:$PATH\"; export PATH; fi\n{check_cmd}")
+}
+
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
+/// The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
     let out = Command::new("sh")
-        .args(["-lc", check_cmd])
+        .args(["-lc", &check_script(check_cmd)])
         .envs(env)
+        .envs(path.map(|p| (CHECK_PATH_ENV, p)))
         .current_dir(cwd)
         .output()
         .with_context(|| format!("running check_cmd `{check_cmd}` in {}", cwd.display()))?;
@@ -377,14 +402,38 @@ mod hygiene_tests {
         );
 
         let exclude = std::fs::read_to_string(bare.join("info/exclude"))?;
-        assert_eq!(
-            exclude
-                .lines()
-                .filter(|l| l.trim() == ".claude/settings.local.json")
-                .count(),
-            1
-        );
+        for file in [".claude/settings.local.json", ".drover/pr-body.md"] {
+            assert_eq!(exclude.lines().filter(|l| l.trim() == file).count(), 1, "{file}");
+        }
         drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod check_path_tests {
+    use super::*;
+
+    /// A `python3` first on the caller's `PATH` is the one the check runs, even after the login profile (macOS
+    /// `path_helper` puts `/usr/bin` first).
+    #[test]
+    fn a_check_runs_the_callers_path_first() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-check-path-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::write(bin.join("python3"), "#!/bin/sh\necho brew-python\n")?;
+        let status = Command::new("chmod").arg("+x").arg(bin.join("python3")).status()?;
+        assert!(status.success());
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
+        let (ok, tail) = run_check_command(&dir, "python3", &env)?;
+        assert!(ok, "{tail}");
+        assert_eq!(tail.trim(), "brew-python");
+        let (ok, tail) = run_check_command(&dir, "exit 3", &env)?;
+        assert!(!ok, "{tail}");
+        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 }

@@ -723,6 +723,47 @@ impl DroverService {
         self.host(repo)?.list_prs(open_only)
     }
 
+    /// Edit PR `pr_number`: `body` replaces its body (kept when `None`), `title` its title. Returns the PR as the
+    /// host has it afterwards (`None` when it could not be read back) and the warnings for what failed after the
+    /// edit: the edit itself is done by then, so a failed read-back or a lost `pr-edit` event is not an error.
+    pub fn edit_pr(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        actor: &str,
+    ) -> Result<(Option<HostPr>, Vec<String>)> {
+        if title.is_none() && body.is_none() {
+            return Err(anyhow!("nothing to edit: give a title or a body"));
+        }
+        let host = self.host(repo)?;
+        host.edit_pr(pr_number, title, body)?;
+        let mut warnings = Vec::new();
+        let pr = match host.get_pr(pr_number) {
+            Ok(pr) => Some(pr),
+            Err(e) => {
+                warnings.push(format!("PR #{pr_number} was edited, but reading it back failed: {e:#}"));
+                None
+            }
+        };
+        let stored = self.with_store(|s| {
+            s.append_event(
+                repo,
+                pr.as_ref().and_then(|p| p.issue),
+                "pr-edit",
+                actor,
+                &serde_json::json!({"pr": pr_number, "title": title.is_some()}),
+            )
+        });
+        if let Err(e) = stored {
+            warnings.push(format!(
+                "PR #{pr_number} was edited, but its pr-edit event was not recorded: {e:#}"
+            ));
+        }
+        Ok((pr, warnings))
+    }
+
     pub fn pr_diff(&self, repo: &str, pr_number: u64) -> Result<String> {
         self.host(repo)?.pr_diff(pr_number)
     }

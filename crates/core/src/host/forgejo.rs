@@ -195,6 +195,12 @@ impl RepoHost for ForgejoHost {
         Ok(self.map_pr(item))
     }
 
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        let payload = super::pr_edit_payload(title, body);
+        let _: Value = self.request_json("PATCH", &format!("/pulls/{pr_number}"), Some(&payload))?;
+        Ok(())
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         self.request_raw("GET", &format!("/pulls/{number}.diff"), None)
     }

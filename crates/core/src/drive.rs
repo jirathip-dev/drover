@@ -339,6 +339,12 @@ pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue:
     )
 }
 
+/// How a lane changes its PR's body: drive pushes the file before the next check run.
+const PR_BODY_HOWTO: &str = "To set or refresh the PR body (for example a new head sha after a push), write the whole \
+     body to `.drover/pr-body.md` in this worktree: drover pushes it to the PR before the next check run, then \
+     removes the file. If the host refuses it, the body is kept in `target/gatekeeper/pr-body.failed.md`: write the \
+     file again to retry.";
+
 fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
     matched_pr.map_or_else(|| format!("drover/issue-{issue}"), |p| p.head_branch.clone())
 }
@@ -1282,7 +1288,7 @@ pub fn drive_repo_with_context(
                     )
                 };
                 let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}",
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{PR_BODY_HOWTO}",
                     entry.issue, cfg.integration
                 );
                 let lane_name = ctx.spawn(entry.issue, "impl", cwd, prompt, false)?;
@@ -1334,17 +1340,16 @@ pub fn drive_repo_with_context(
                     }
                     continue;
                 }
+                let live_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                let mut body_warnings = Vec::new();
+                let body_sync = pr_body::sync(host, &cwd, pr_number, live_body, &mut body_warnings);
+                pr_body::record(store, repo_name, entry.issue, actor, &body_sync, pr_number, &mut report);
+                let pr_body = body_sync.body(live_body);
                 let effective_cmd = if (base_check_cmd.starts_with("./.gatekeeper/run check")
                     || base_check_cmd.starts_with("gatekeeper check"))
                     && !base_check_cmd.contains("--pr-body")
                 {
-                    let body_rel = "target/gatekeeper/pr-body.md";
-                    let body_path = cwd.join(body_rel);
-                    if let Some(parent) = body_path.parent() {
-                        drop(std::fs::create_dir_all(parent));
-                    }
-                    let pr_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
-                    drop(std::fs::write(&body_path, pr_body));
+                    let body_rel = body_sync.write_gate_file(&cwd, pr_body, &mut body_warnings);
                     let safe_head = head_sha.replace('\'', "");
                     let safe_base = cfg.integration.replace('\'', "");
                     let base_flag = if base_check_cmd.contains("--base") {
@@ -1356,6 +1361,11 @@ pub fn drive_repo_with_context(
                 } else {
                     base_check_cmd.to_string()
                 };
+                for warning in body_warnings {
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: PR body: {warning}", entry.issue));
+                }
                 let check_env = cfg.lane_env();
                 let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                 if !ok && cfg.ci_flaky_retries > 0 {
@@ -1370,7 +1380,6 @@ pub fn drive_repo_with_context(
                 }
                 if ok {
                     // The `ratchet` part: after a green check, on the same head, so a refusal is a red check.
-                    let pr_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
                     let part = crate::ratchet::check::Pr {
                         repo: repo_name,
                         issue: entry.issue,
@@ -1497,7 +1506,7 @@ pub fn drive_repo_with_context(
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.\n{PR_BODY_HOWTO}",
                     entry.issue,
                     owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),
@@ -1687,5 +1696,7 @@ pub fn drive_repo_with_context(
     Ok(report)
 }
 
+mod pr_body;
+pub(crate) use pr_body::LANE_BODY as LANE_PR_BODY;
 #[cfg(test)]
 mod tests;

@@ -249,6 +249,12 @@ impl RepoHost for GithubHost {
         self.get_pr(number)
     }
 
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        let args = pr_edit_args(&self.slug, pr_number, title, body);
+        let _ = Self::gh(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(())
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         let n = number.to_string();
         Self::gh(&["pr", "diff", &n, "-R", &self.slug])
@@ -388,10 +394,49 @@ fn add_labels_args(slug: &str, number: u64, labels: &[String]) -> Vec<String> {
     args
 }
 
+/// `gh pr edit` args setting PR `number`'s body and title, each only when given.
+fn pr_edit_args(slug: &str, number: u64, title: Option<&str>, body: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "pr".to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        "-R".to_string(),
+        slug.to_string(),
+    ];
+    if let Some(b) = body {
+        args.push("--body".to_string());
+        args.push(b.to_string());
+    }
+    if let Some(t) = title {
+        args.push("--title".to_string());
+        args.push(t.to_string());
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{add_labels_args, is_missing_label, GhIssue, GithubHost};
+    use super::{add_labels_args, is_missing_label, pr_edit_args, GhIssue, GithubHost};
     use anyhow::Result;
+
+    #[test]
+    fn a_pr_edit_passes_the_body_and_an_optional_title() {
+        let base = ["pr", "edit", "9", "-R", "o/r", "--body", "## For humans\nx"];
+        assert_eq!(
+            pr_edit_args("o/r", 9, None, Some("## For humans\nx")),
+            base.map(String::from).to_vec()
+        );
+        let titled = pr_edit_args("o/r", 9, Some("t, with comma"), Some("b"));
+        assert_eq!(
+            titled.get(7..),
+            Some(["--title".to_string(), "t, with comma".to_string()].as_slice())
+        );
+        let title_only = pr_edit_args("o/r", 9, Some("t"), None);
+        assert_eq!(
+            title_only.get(5..),
+            Some(["--title".to_string(), "t".to_string()].as_slice())
+        );
+    }
 
     #[test]
     fn labels_are_added_one_field_each_so_commas_survive() {

@@ -28,6 +28,10 @@ pub struct FakeState {
     pub fail_list_prs: bool,
     /// Issues whose `edit_issue_body` fails, as a host outage would.
     pub fail_edit_issue: BTreeSet<u64>,
+    /// PRs whose `edit_pr` fails, as an Anvil without PR edit would.
+    pub fail_update_pr: BTreeSet<u64>,
+    /// Every PR edit, in order: PR number, new title and new body (each if given).
+    pub pr_edits: Vec<(u64, Option<String>, Option<String>)>,
     /// When set, `merge_pr` fails with this error, as a merge conflict would.
     pub fail_merge: Option<String>,
 }
@@ -196,6 +200,27 @@ impl RepoHost for FakeHost {
             s.prs.insert(n, pr.clone());
             pr
         })
+    }
+
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        self.with_state(|s| {
+            if s.fail_update_pr.contains(&pr_number) {
+                return Err(anyhow!("host refused editing PR #{pr_number}"));
+            }
+            let pr = s
+                .prs
+                .get_mut(&pr_number)
+                .ok_or_else(|| anyhow!("PR #{pr_number} not found"))?;
+            if let Some(b) = body {
+                pr.body = b.to_string();
+            }
+            if let Some(t) = title {
+                pr.title = t.to_string();
+            }
+            s.pr_edits
+                .push((pr_number, title.map(String::from), body.map(String::from)));
+            Ok(())
+        })?
     }
 
     fn pr_diff(&self, number: u64) -> Result<String> {

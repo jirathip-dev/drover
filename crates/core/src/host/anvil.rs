@@ -222,6 +222,19 @@ impl RepoHost for AnvilHost {
         self.parse_pr(&v)
     }
 
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+        let mut payload = super::pr_edit_payload(title, body);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("actor".into(), json!("drover"));
+        }
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/prs/{pr_number}", self.repo),
+            Some(&payload),
+        )?;
+        Ok(())
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         let v = self.request("GET", &format!("/repos/{}/prs/{number}/diff", self.repo), None)?;
         Ok(v.get("diff").and_then(Value::as_str).unwrap_or("").to_string())
@@ -286,18 +299,89 @@ impl RepoHost for AnvilHost {
 #[cfg(test)]
 mod tests {
     use super::AnvilHost;
-    use anyhow::Result;
-    use serde_json::json;
+    use crate::host::RepoHost;
+    use anyhow::{anyhow, Result};
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// What the one-shot server thread hands back: the request line and JSON body it got.
+    type Served = std::thread::JoinHandle<Result<(String, Value)>>;
+
+    /// Serve one HTTP request on a free local port with `status` and `reply`; the thread hands back the request
+    /// line and JSON body it got.
+    fn one_shot(status: &str, reply: &'static str) -> Result<(String, Served)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || -> Result<(String, Value)> {
+            let (stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line)?;
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse()?;
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body)?;
+            let mut out = stream;
+            write!(
+                out,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )?;
+            Ok((request_line.trim().to_string(), serde_json::from_slice(&body)?))
+        });
+        Ok((base, handle))
+    }
+
+    fn host_at(api_base: String) -> AnvilHost {
+        AnvilHost {
+            api_base,
+            web_base: "http://anvil.local/demo".into(),
+            repo: "demo".into(),
+        }
+    }
+
+    #[test]
+    fn a_pr_body_edit_patches_the_anvil_pr() -> Result<()> {
+        let (base, served) = one_shot("200 OK", "{}")?;
+        host_at(base).edit_pr(12, Some("New title"), Some("## For humans\nx"))?;
+        let (line, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(line, "PATCH /api/v1/repos/demo/prs/12 HTTP/1.1");
+        assert_eq!(
+            body,
+            json!({ "body": "## For humans\nx", "title": "New title", "actor": "drover" })
+        );
+        Ok(())
+    }
+
+    /// Anvil before PR edit answers 405: the edit fails loudly instead of passing for done.
+    #[test]
+    fn a_refused_pr_body_edit_is_an_error() -> Result<()> {
+        let (base, served) = one_shot("405 Method Not Allowed", "")?;
+        let err = host_at(base).edit_pr(3, None, Some("b")).err().map(|e| e.to_string());
+        let (_, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(body, json!({ "body": "b", "actor": "drover" }));
+        assert!(err.is_some_and(|e| e.contains("405")), "edit should fail on 405");
+        Ok(())
+    }
 
     /// Anvil serializes `Issue::created_at` as unix seconds under that name (anvil `crates/core/src/model.rs`); a
     /// rename would zero it here, and the rethink window would then drop every issue.
     #[test]
     fn anvil_issue_json_keeps_created_at() -> Result<()> {
-        let host = AnvilHost {
-            api_base: "http://anvil.local/api".into(),
-            web_base: "http://anvil.local/demo".into(),
-            repo: "demo".into(),
-        };
+        let host = host_at("http://anvil.local/api".into());
         let v = json!({
             "repo": "demo", "number": 7, "title": "t", "body": "b", "state": "open", "labels": ["bug"],
             "created_at": 1_797_674_400_i64, "updated_at": 1_797_674_500_i64, "closed_at": null

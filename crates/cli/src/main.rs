@@ -4,7 +4,7 @@
     reason = "CLI binary prints user-facing output to stdout/stderr"
 )]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
 use drover_core::triage::{CloseWhy, TriageReport};
@@ -464,6 +464,18 @@ enum PrsCmd {
         repo: String,
         number: u64,
     },
+    /// Replace a pull request's body and/or title on the host
+    Edit {
+        repo: String,
+        number: u64,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read the new body from this file
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -914,6 +926,30 @@ async fn main() -> Result<()> {
                 let diff = svc.pr_diff(&repo, number)?;
                 println!("{diff}");
             }
+            PrsCmd::Edit {
+                repo,
+                number,
+                title,
+                body,
+                body_file,
+            } => {
+                let body = match body_file {
+                    Some(path) => Some(
+                        std::fs::read_to_string(&path)
+                            .with_context(|| format!("reading --body-file {}", path.display()))?,
+                    ),
+                    None => body,
+                };
+                let (pr, warnings) = svc.edit_pr(&repo, number, title.as_deref(), body.as_deref(), "cli")?;
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
+                match (&pr, cli.json) {
+                    (_, true) => print_json(&pr)?,
+                    (Some(pr), false) => println!("PR #{} updated ({})", pr.number, pr.url),
+                    (None, false) => println!("PR #{number} updated"),
+                }
+            }
         },
         Cmd::Lanes { sub } => match sub {
             LanesCmd::Ls { repo } => {
@@ -1206,8 +1242,51 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
-    use clap::CommandFactory;
+    use super::{Cli, Cmd, PrsCmd};
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn prs_edit_takes_a_body_or_a_body_file_not_both() {
+        let parsed = Cli::try_parse_from([
+            "drover",
+            "prs",
+            "edit",
+            "demo",
+            "7",
+            "--body-file",
+            "b.md",
+            "--title",
+            "t",
+        ]);
+        let edit = parsed.ok().map(|c| c.cmd);
+        assert!(
+            matches!(
+                &edit,
+                Some(Cmd::Prs {
+                    sub: PrsCmd::Edit {
+                        number: 7,
+                        body: None,
+                        body_file: Some(_),
+                        title: Some(_),
+                        ..
+                    }
+                })
+            ),
+            "parsed as an edit with a body file and a title"
+        );
+        let both = Cli::try_parse_from([
+            "drover",
+            "prs",
+            "edit",
+            "demo",
+            "7",
+            "--body",
+            "b",
+            "--body-file",
+            "b.md",
+        ]);
+        assert!(both.is_err(), "--body and --body-file conflict");
+    }
 
     const COMMANDS_DOC: &str = include_str!("../../../docs/commands.md");
 

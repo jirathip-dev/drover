@@ -29,6 +29,9 @@ pub trait RepoHost: Send + Sync {
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>>;
     fn get_pr(&self, number: u64) -> Result<HostPr>;
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr>;
+    /// Edit PR `pr_number` in one request: its title when `title` is given, its body when `body` is. A field not
+    /// given is not sent, so the host keeps it as it is.
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()>;
     fn pr_diff(&self, number: u64) -> Result<String>;
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;
@@ -41,6 +44,18 @@ pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {
         ProviderKind::Forgejo => Ok(Box::new(forgejo::ForgejoHost::from_config(cfg)?)),
         ProviderKind::Github => Ok(Box::new(github::GithubHost::from_config(cfg)?)),
     }
+}
+
+/// The JSON a PR edit sends: only the fields given, so an edit never blanks (or races on) the other one.
+pub(crate) fn pr_edit_payload(title: Option<&str>, body: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(b) = body {
+        obj.insert("body".into(), Value::from(b));
+    }
+    if let Some(t) = title {
+        obj.insert("title".into(), Value::from(t));
+    }
+    Value::Object(obj)
 }
 
 /// Every item of a paged host listing: `fetch(page)` (1-based) until a page comes back empty.
@@ -132,7 +147,21 @@ pub(crate) fn civil_date(ts: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_date, collect_pages, days_from_civil, parse_rfc3339, parse_timestamp};
+    use super::{civil_date, collect_pages, days_from_civil, parse_rfc3339, parse_timestamp, pr_edit_payload};
+
+    #[test]
+    fn a_pr_edit_sends_the_title_only_when_given() {
+        assert_eq!(pr_edit_payload(None, Some("b")), json!({ "body": "b" }));
+        assert_eq!(
+            pr_edit_payload(Some("t"), Some("")),
+            json!({ "body": "", "title": "t" })
+        );
+        assert_eq!(
+            pr_edit_payload(Some("t"), None),
+            json!({ "title": "t" }),
+            "a title edit sends no body"
+        );
+    }
 
     #[test]
     fn civil_date_inverts_days_from_civil() {

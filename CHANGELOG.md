@@ -10,6 +10,16 @@ All notable changes to this project are documented here. The format follows
 
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the config
   file and the MCP tools (#32).
+- `drover prs edit` and a host PR edit for Anvil, Forgejo and GitHub. Before a check run, drive pushes a PR body the
+  lane wrote to `.drover/pr-body.md` (or a `target/gatekeeper/pr-body.md` with a `## For humans` part), so the
+  `core/pr-body` gate reads it. Each file is tried once (a file equal to the live body counts as tried, and a
+  refused body is kept in `target/gatekeeper/pr-body.failed.md`), so a leftover file never overwrites a later edit.
+  A lane rewrite of the gate file counts even when its text matches drive's last copy (#50).
+
+### Fixed
+
+- Check commands run with drover's own `PATH` first, even after a login profile reorders it (macOS `path_helper`
+  put the system `python3` ahead of Homebrew's) (#50).
 
 ### Changed
 

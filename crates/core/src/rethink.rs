@@ -1163,6 +1163,9 @@ mod lock_tests {
         fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
             self.inner.create_pr(title, body, head, base)
         }
+        fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
+            self.inner.edit_pr(pr_number, title, body)
+        }
         fn pr_diff(&self, number: u64) -> Result<String> {
             self.inner.pr_diff(number)
         }

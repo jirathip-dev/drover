@@ -53,6 +53,7 @@ mod tests {
     mod liveness;
     mod ops;
     mod parity;
+    mod pr_body_sync;
     mod ratchet;
     mod review_findings;
     mod spike;
