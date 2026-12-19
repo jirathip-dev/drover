@@ -2,7 +2,7 @@ use crate::host::RepoHost;
 use crate::model::{CheckState, HostIssue, HostPr};
 use anyhow::{anyhow, Result};
 use drover_laws::merge::MayMerge;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default)]
@@ -14,6 +14,8 @@ pub struct FakeState {
     pub checks: BTreeMap<String, CheckState>,
     pub comments: Vec<(u64, String)>,
     pub merged_prs: Vec<(u64, String)>,
+    /// Issues whose `get_issue` fails, as a host outage would.
+    pub fail_get_issue: BTreeSet<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -54,8 +56,15 @@ impl RepoHost for FakeHost {
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
-        self.with_state(|s| s.issues.get(&number).cloned())?
-            .ok_or_else(|| anyhow!("issue #{number} not found"))
+        self.with_state(|s| {
+            if s.fail_get_issue.contains(&number) {
+                return Err(anyhow!("host unavailable fetching issue #{number}"));
+            }
+            s.issues
+                .get(&number)
+                .cloned()
+                .ok_or_else(|| anyhow!("issue #{number} not found"))
+        })?
     }
 
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {

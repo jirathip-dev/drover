@@ -281,28 +281,49 @@ fn harvest_pre_impl(
 }
 
 /// After `entry`'s PR merged: close or unblock a rethink issue's children (see [`crate::rethink::on_merged`]).
-/// A failure is reported, never fatal to the drive tick: the merge already happened.
+/// A failure is reported, never fatal to the drive tick: the merge already happened. It marks `entry`
+/// [`crate::rethink::FOLLOW_THROUGH_PENDING`] instead, so the next tick retries it and its children stay blocked.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "drive-loop helper threads the store, host, report and touched set it updates"
+)]
 fn close_rethink_children(
     repo_name: &str,
     store: &Store,
     host: &dyn RepoHost,
-    entry: &QueueEntry,
+    entry: &mut QueueEntry,
     pr_number: u64,
     actor: &str,
     report: &mut DriveReport,
     touched: &mut HashSet<u64>,
-) {
+) -> Result<()> {
     let notes = entry.workflow.notes.get("architect").map(String::as_str);
-    match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, notes, actor) {
+    let failures = match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, notes, actor) {
         Ok(done) => {
             report.actions.extend(done.actions);
             touched.extend(done.touched);
+            done.failures
         }
-        Err(e) => report.actions.push(format!(
-            "{repo_name}#{}: rethink follow-through failed: {e}",
+        Err(e) => vec![format!("{e:#}")],
+    };
+    let pending = !failures.is_empty();
+    for f in &failures {
+        report.actions.push(format!(
+            "{repo_name}#{}: rethink follow-through failed, retrying next tick: {f}",
             entry.issue
-        )),
+        ));
     }
+    let was_pending = entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING);
+    if pending != was_pending {
+        entry.waiting = pending.then(|| crate::rethink::FOLLOW_THROUGH_PENDING.to_string());
+        entry.updated_at = Store::now_ts();
+        store.queue_upsert(entry)?;
+    }
+    Ok(())
+}
+
+fn follow_through_pending(entry: &QueueEntry) -> bool {
+    entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
 pub fn drive_repo(
@@ -432,9 +453,29 @@ pub fn drive_repo_with_context(
         store.queue_upsert(entry)?;
     }
 
+    // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
+    let mut touched: HashSet<u64> = HashSet::new();
+
+    // Retry rethink follow-through that failed on an earlier tick.
+    for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
+        if let Some(pr_number) = entry.pr_number {
+            close_rethink_children(
+                repo_name,
+                store,
+                host,
+                entry,
+                pr_number,
+                actor,
+                &mut report,
+                &mut touched,
+            )?;
+        }
+    }
+
+    // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
     let done_issues: HashSet<u64> = entries
         .iter()
-        .filter(|e| e.stage.is_terminal())
+        .filter(|e| e.stage.is_terminal() && !follow_through_pending(e))
         .map(|e| e.issue)
         .collect();
 
@@ -449,8 +490,6 @@ pub fn drive_repo_with_context(
         .count();
 
     let snapshot_entries = entries.clone();
-    // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
-    let mut touched: HashSet<u64> = HashSet::new();
 
     for entry in &mut entries {
         if touched.contains(&entry.issue) {
@@ -557,7 +596,7 @@ pub fn drive_repo_with_context(
                         actor,
                         &mut report,
                         &mut touched,
-                    );
+                    )?;
                 }
             }
             FlowAction::SpawnPreImpl { stage } => {
@@ -868,7 +907,7 @@ pub fn drive_repo_with_context(
                     actor,
                     &mut report,
                     &mut touched,
-                );
+                )?;
             }
             FlowAction::EscalateAsk { question, options } => {
                 let ask = store.create_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;

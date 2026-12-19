@@ -31,6 +31,9 @@ pub(crate) const TITLE_PREFIX: &str = "rethink: ";
 pub(crate) const DIGEST_PREFIX: &str = "follow-ups: ";
 /// Heading of the architect/PR section naming children the design does not fix.
 const NOT_FIXED_HEADING: &str = "## not fixed";
+/// `waiting` of a merged rethink entry whose follow-through failed part-way; drive retries it every tick and keeps
+/// its children blocked until it succeeds.
+pub(crate) const FOLLOW_THROUGH_PENDING: &str = "rethink follow-through pending";
 
 /// The built-in `rethink` job config of a repo: daily and on, overridden key by key by `[repo.<r>.job.rethink]`.
 #[must_use]
@@ -235,7 +238,8 @@ pub(crate) fn find_due(repo: &str, issues: &[HostIssue], followups: &[(String, i
         .collect();
     let open_titles: HashSet<&str> = open_rethinks.iter().map(|i| i.title.as_str()).collect();
     let listed_nums: HashSet<u64> = open_rethinks.iter().flat_map(|i| listed_issues(&i.body)).collect();
-    let listed_in_open = |text: &str| open_rethinks.iter().any(|i| i.body.contains(text));
+    let listed_lines_open: HashSet<String> = open_rethinks.iter().flat_map(|i| listed_lines(&i.body)).collect();
+    let listed_in_open = |text: &str| listed_lines_open.contains(text);
 
     let mut items: Vec<Item> = issues
         .iter()
@@ -487,6 +491,8 @@ pub(crate) struct MergeFollowThrough {
     pub(crate) actions: Vec<String>,
     /// Queue entries changed (closed or unblocked); a caller holding a snapshot must reload them.
     pub(crate) touched: Vec<u64>,
+    /// Steps that failed (a child or the digest). Failed children keep their blocker, so a retry redoes them.
+    pub(crate) failures: Vec<String>,
 }
 
 /// One merged rethink issue being followed through.
@@ -507,9 +513,10 @@ impl Merged<'_> {
     }
 
     /// Close `child` with one comment linking the PR (when still open) and take it out of the queue.
-    /// Returns whether it was closed now.
+    /// Returns whether it was closed now. A failed host lookup is an error: the child is left untouched rather
+    /// than closed in the queue while it may still be open on the host.
     fn close_child(&self, child: &mut QueueEntry, pr_link: &str) -> Result<bool> {
-        let still_open = self.host.get_issue(child.issue).is_ok_and(|i| is_open(&i));
+        let still_open = is_open(&self.host.get_issue(child.issue)?);
         if still_open {
             let why = format!(
                 "Closed as superseded by rethink #{}: fixed by PR {pr_link}.",
@@ -550,7 +557,8 @@ impl Merged<'_> {
 
 /// After `issue`'s PR merged: if it is a rethink issue, close each still-open child blocked on it (one comment
 /// linking the PR), unblock the children `notes` or the PR body list under `## Not fixed`, and tick its digest
-/// lines fixed.
+/// lines fixed. A failing child or digest step is recorded in [`MergeFollowThrough::failures`] and the rest go on;
+/// the failed children keep their blocker, so calling this again retries only them.
 pub(crate) fn on_merged(
     repo: &str,
     store: &Store,
@@ -581,22 +589,30 @@ pub(crate) fn on_merged(
     let children = store.queue_list(Some(repo), false)?;
     for mut child in children.into_iter().filter(|e| e.blocked_by.contains(&issue)) {
         child.blocked_by.retain(|b| *b != issue);
-        out.touched.push(child.issue);
-        if keep.contains(&child.issue) {
-            store.queue_upsert(&child)?;
-            m.event(child.issue, "rethink-unblocked", &json!({"rethink": issue}))?;
-            let n = child.issue;
-            out.actions
-                .push(format!("{repo}#{n}: unblocked (not fixed by rethink #{issue})"));
-        } else if m.close_child(&mut child, &pr_link)? {
-            let n = child.issue;
-            out.actions
-                .push(format!("{repo}#{n}: closed as superseded by rethink #{issue}"));
+        let n = child.issue;
+        let done = if keep.contains(&n) {
+            store
+                .queue_upsert(&child)
+                .and_then(|()| m.event(n, "rethink-unblocked", &json!({"rethink": issue})))
+                .map(|()| Some(format!("{repo}#{n}: unblocked (not fixed by rethink #{issue})")))
+        } else {
+            m.close_child(&mut child, &pr_link)
+                .map(|closed| closed.then(|| format!("{repo}#{n}: closed as superseded by rethink #{issue}")))
+        };
+        match done {
+            Ok(action) => {
+                out.touched.push(n);
+                out.actions.extend(action);
+            }
+            Err(e) => out.failures.push(format!("{repo}#{n}: {e:#}")),
         }
     }
-    if let Some((digest, ticked)) = m.tick_digest(&rethink.body)? {
-        out.actions
-            .push(format!("{repo}#{digest}: ticked {ticked} follow-up line(s) fixed"));
+    match m.tick_digest(&rethink.body) {
+        Ok(Some((digest, ticked))) => out
+            .actions
+            .push(format!("{repo}#{digest}: ticked {ticked} follow-up line(s) fixed")),
+        Ok(None) => {}
+        Err(e) => out.failures.push(format!("{repo} digest: {e:#}")),
     }
     Ok(out)
 }
@@ -676,6 +692,25 @@ mod tests {
         not_bug.push(feature);
         assert_eq!(find_due("demo", &not_bug, &[], NOW).len(), 0);
         assert_eq!(THRESHOLD, 3);
+    }
+
+    #[test]
+    fn a_digest_line_counts_unless_an_open_rethink_lists_that_exact_line() {
+        let issues_with = |listed: &str| {
+            let mut open = bug(9, &format!("## Items\n- {listed} ([follow-ups](https://x/1))"), 0);
+            open.title = "rethink: demo core::db".into();
+            vec![
+                open,
+                bug(1, "crates/core/src/drive.rs", 1),
+                bug(2, "crates/core/src/drive.rs", 1),
+            ]
+        };
+        let line = vec![("drive stalls crates/core/src/drive.rs".to_string(), NOW - DAY)];
+        // A longer listed line that merely contains this one does not claim it.
+        let longer = issues_with("drive stalls crates/core/src/drive.rs:40 on retry");
+        assert_eq!(find_due("demo", &longer, &line, NOW).len(), 1);
+        let same = issues_with("drive stalls crates/core/src/drive.rs");
+        assert_eq!(find_due("demo", &same, &line, NOW).len(), 0);
     }
 
     #[test]

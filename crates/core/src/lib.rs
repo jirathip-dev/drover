@@ -730,6 +730,76 @@ mod tests {
     }
 
     #[test]
+    fn rethink_child_stays_blocked_and_open_when_the_host_lookup_fails_then_retries() -> Result<()> {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        let r = filed
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+        assert!(acted(
+            &svc.drive_now(Some("demo"), "test")?,
+            &format!("spawned impl lane drv-demo-{r}-impl")
+        ));
+        let _ = host.create_pr(
+            "rethink",
+            &format!("Fixes #{r}"),
+            &format!("drover/issue-{r}"),
+            "staging",
+        )?;
+        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+
+        // The host can't fetch #1 when the rethink PR merges.
+        host.with_state(|s| s.fail_get_issue.insert(1))?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "merged PR"));
+        assert!(acted(&reports, "demo#2: closed as superseded"), "other children go on");
+        assert!(acted(
+            &reports,
+            "rethink follow-through failed, retrying next tick: demo#1"
+        ));
+
+        let entry = |n: u64| -> Result<Option<crate::model::QueueEntry>> {
+            Ok(svc.queue_list(Some("demo"), true)?.into_iter().find(|e| e.issue == n))
+        };
+        let one = entry(1)?.ok_or_else(|| anyhow::anyhow!("#1 not queued"))?;
+        assert_ne!(
+            one.stage,
+            IssueStage::Closed,
+            "never closed in the queue while open on the host"
+        );
+        assert_eq!(one.blocked_by, vec![r], "keeps its blocker for the retry");
+        assert_eq!(
+            entry(r)?.and_then(|e| e.waiting).as_deref(),
+            Some("rethink follow-through pending")
+        );
+
+        // Still failing: #1 stays blocked on the merged rethink instead of running as a normal bug.
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(!acted(&reports, "spawned impl lane drv-demo-1-impl"));
+        assert!(acted(&reports, "retrying next tick: demo#1"));
+
+        // The host recovers: the retry closes #1 and clears the pending mark.
+        host.with_state(|s| s.fail_get_issue.clear())?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "demo#1: closed as superseded"));
+        assert_eq!(host.get_issue(1)?.state, "closed");
+        assert_eq!(
+            entry(1)?.map(|e| (e.stage, e.blocked_by)),
+            Some((IssueStage::Closed, vec![]))
+        );
+        assert_eq!(entry(r)?.and_then(|e| e.waiting), None);
+        let comments = host.with_state(|s| s.comments.iter().filter(|(n, _)| *n == 1).count())?;
+        assert_eq!(comments, 1);
+        Ok(())
+    }
+
+    #[test]
     fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
         let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
         drop(std::fs::remove_file(&path));
