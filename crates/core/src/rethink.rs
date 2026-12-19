@@ -12,10 +12,11 @@ use crate::drive::match_pr_for_issue;
 use crate::host::RepoHost;
 use crate::model::{HostIssue, HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::shed::LaneRunner;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Mutex, MutexGuard};
 
 /// Job name (and `[repo.<r>.job.rethink]` override key).
 pub(crate) const JOB_NAME: &str = "rethink";
@@ -384,6 +385,10 @@ impl RethinkReport {
 /// Event kind written as soon as drover creates a rethink issue, before settling it. Only an issue with it is
 /// drover's own filing: a human-written `rethink: …` issue, or one from before a state reset, is never resumed.
 const CREATED_EVENT: &str = "rethink-created";
+/// Event kind written (on no issue, with the title and subsystem) just before drover asks the host for a rethink
+/// issue. If the [`CREATED_EVENT`] write after a successful create fails, the open issue with that title still counts
+/// as drover's own, so it is resumed, until a [`FILED_EVENT`] for that subsystem follows the intent.
+const FILING_EVENT: &str = "rethink-filing";
 /// Event kind marking a rethink issue's filing complete: queued and every idle child blocked. It is written last,
 /// so an open rethink issue with [`CREATED_EVENT`] but without it was cut off part-way and the next run settles it.
 const FILED_EVENT: &str = "rethink-filed";
@@ -393,7 +398,7 @@ const COMMENTED_EVENT: &str = "rethink-commented";
 /// Queueing a rethink issue and blocking its children, shared by a new filing and the resume of a cut-off one.
 struct Filing<'a> {
     repo: &'a str,
-    store: &'a Store,
+    store: &'a Mutex<Store>,
     host: &'a dyn RepoHost,
     issues: &'a [HostIssue],
     prs: Vec<HostPr>,
@@ -415,7 +420,8 @@ impl Filing<'_> {
         keys: &[String],
         report: &mut RethinkReport,
     ) -> Result<()> {
-        let (repo, store, actor) = (self.repo, self.store, self.actor);
+        let (repo, actor) = (self.repo, self.actor);
+        let store = lock(self.store)?;
         store.queue_add(repo, rethink.number, Some(&rethink.title), Some(&rethink.url), actor)?;
         for &child in children {
             if self.busy(child) {
@@ -456,19 +462,69 @@ impl Filing<'_> {
     }
 }
 
+/// Lock the store, for one step of a run; host calls are made with it released.
+fn lock(store: &Mutex<Store>) -> Result<MutexGuard<'_, Store>> {
+    store.lock().map_err(|_| anyhow!("store lock poisoned"))
+}
+
+/// Titles of drover's filing intents ([`FILING_EVENT`]) that no later [`FILED_EVENT`] of the same subsystem settled.
+fn outstanding_filings(store: &Store, repo: &str) -> Result<HashSet<String>> {
+    let mut open: BTreeMap<String, String> = BTreeMap::new();
+    for e in store.events_of_kinds(repo, &[FILING_EVENT, FILED_EVENT])? {
+        let Some(subsystem) = e.data.get("subsystem").and_then(Value::as_str) else {
+            continue;
+        };
+        if e.kind == FILED_EVENT {
+            open.remove(subsystem);
+        } else if let Some(title) = e.data.get("title").and_then(Value::as_str) {
+            open.insert(subsystem.to_string(), title.to_string());
+        }
+    }
+    Ok(open.into_values().collect())
+}
+
+/// The open rethink issues to resume (drover's own, not yet [`FILED_EVENT`]) and the due subsystems, from the store.
+fn plan<'i>(repo: &str, store: &Store, issues: &'i [HostIssue], now: i64) -> Result<(Vec<&'i HostIssue>, Vec<Due>)> {
+    let followups = match issues.iter().find(|i| is_open(i) && i.title == digest_title(repo)) {
+        Some(d) => {
+            let digest_body_lines = digest_lines(&d.body);
+            let seen = store.followup_first_seen(repo, &digest_body_lines, now)?;
+            digest_body_lines.into_iter().zip(seen).collect()
+        }
+        None => Vec::new(),
+    };
+    let filings = outstanding_filings(store, repo)?;
+    let mut unsettled = Vec::new();
+    for i in issues
+        .iter()
+        .filter(|i| is_open(i) && i.title.starts_with(TITLE_PREFIX))
+    {
+        if store.has_event(repo, i.number, FILED_EVENT)? {
+            continue;
+        }
+        if store.has_event(repo, i.number, CREATED_EVENT)? || filings.contains(&i.title) {
+            unsettled.push(i);
+        }
+    }
+    Ok((unsettled, find_due(repo, issues, &followups, now)))
+}
+
 /// Run the `rethink` job for one repo at `now`.
 ///
-/// First settles any open rethink issue drover created ([`CREATED_EVENT`]) whose filing was cut off part-way (no
-/// [`FILED_EVENT`]): its items are listed, so they never count again, and only this resume blocks its children. Then
-/// files each due subsystem. A failing resume or filing is recorded in [`RethinkReport::errors`] and the rest go on;
-/// only a failed listing (issues, PRs, lanes) fails the whole run.
+/// First settles any open rethink issue drover created ([`CREATED_EVENT`], or an outstanding [`FILING_EVENT`] for its
+/// title) whose filing was cut off part-way (no [`FILED_EVENT`]): its items are listed, so they never count again, and
+/// only this resume blocks its children. Then files each due subsystem. A failing resume or filing is recorded in
+/// [`RethinkReport::errors`] and the rest go on; only a failed listing (issues, PRs, lanes) fails the whole run.
+///
+/// The store is locked only around store work: host calls (paging the whole issue history, listing PRs and lanes,
+/// creating an issue) run with it released, so a run never stalls the API or a drive tick.
 ///
 /// A repo without the `architect` role files nothing (and lists nothing): its rethink issue would go straight to an
 /// impl lane, and the merge would close every blocked child on a design that never ran.
 pub(crate) fn run(
     repo: &str,
     cfg: &RepoConfig,
-    store: &Store,
+    store: &Mutex<Store>,
     host: &dyn RepoHost,
     lanes: &dyn LaneRunner,
     actor: &str,
@@ -481,27 +537,12 @@ pub(crate) fn run(
         });
     }
     let issues = host.list_all_issues()?;
-    let digest = issues.iter().find(|i| is_open(i) && i.title == digest_title(repo));
-    let followups = match digest {
-        Some(d) => {
-            let digest_body_lines = digest_lines(&d.body);
-            let seen = store.followup_first_seen(repo, &digest_body_lines, now)?;
-            digest_body_lines.into_iter().zip(seen).collect()
-        }
-        None => Vec::new(),
-    };
-    let digest_url = digest.map_or("", |d| d.url.as_str());
-    let mut report = RethinkReport::default();
-    let mut unsettled: Vec<&HostIssue> = Vec::new();
-    for i in issues
+    let digest_url = issues
         .iter()
-        .filter(|i| is_open(i) && i.title.starts_with(TITLE_PREFIX))
-    {
-        if store.has_event(repo, i.number, CREATED_EVENT)? && !store.has_event(repo, i.number, FILED_EVENT)? {
-            unsettled.push(i);
-        }
-    }
-    let dues = find_due(repo, &issues, &followups, now);
+        .find(|i| is_open(i) && i.title == digest_title(repo))
+        .map_or("", |d| d.url.as_str());
+    let (unsettled, dues) = plan(repo, &*lock(store)?, &issues, now)?;
+    let mut report = RethinkReport::default();
     if dues.is_empty() && unsettled.is_empty() {
         return Ok(report);
     }
@@ -548,12 +589,20 @@ fn file_due(
     report: &mut RethinkReport,
 ) -> Result<()> {
     let title = rethink_title(filing.repo, &due.subsystem);
+    // Written before the create: a failed `CREATED_EVENT` write below still leaves the issue known as drover's own.
+    lock(filing.store)?.append_event(
+        filing.repo,
+        None,
+        FILING_EVENT,
+        filing.actor,
+        &json!({"subsystem": due.subsystem, "title": title}),
+    )?;
     let filed = filing
         .host
         .create_issue(&title, &issue_body(due, digest_url), &[architect_label(cfg)])?;
     // Recorded before settling: a failure past this point is resumed by the next run, not refiled.
     report.filed.push((filed.number, due.subsystem.clone()));
-    filing.store.append_event(
+    lock(filing.store)?.append_event(
         filing.repo,
         Some(filed.number),
         CREATED_EVENT,
@@ -1041,5 +1090,116 @@ mod tests {
             out,
             "Follow-ups\r\n* [x] a crates/core/src/db.rs:1 (fixed in #7)\r\n* other\r\n  - [x] b x/y.rs (fixed in #7)\r\nend"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::run;
+    use crate::config::RepoConfig;
+    use crate::db::Store;
+    use crate::host::fake::FakeHost;
+    use crate::host::RepoHost;
+    use crate::model::{CheckState, HostIssue, HostPr};
+    use crate::shed::FakeLaneRunner;
+    use anyhow::Result;
+    use drover_laws::merge::MayMerge;
+    use std::sync::Mutex;
+
+    /// A host that records each listing or create made while the store is locked.
+    struct LockProbe<'a> {
+        inner: FakeHost,
+        store: &'a Mutex<Store>,
+        held: Mutex<Vec<&'static str>>,
+    }
+
+    impl LockProbe<'_> {
+        fn probe(&self, call: &'static str) {
+            if self.store.try_lock().is_err() {
+                if let Ok(mut held) = self.held.lock() {
+                    held.push(call);
+                }
+            }
+        }
+    }
+
+    impl RepoHost for LockProbe<'_> {
+        fn provider_name(&self) -> &'static str {
+            self.inner.provider_name()
+        }
+        fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
+            self.probe("list_issues");
+            self.inner.list_issues(open_only)
+        }
+        fn get_issue(&self, number: u64) -> Result<HostIssue> {
+            self.inner.get_issue(number)
+        }
+        fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
+            self.probe("create_issue");
+            self.inner.create_issue(title, body, labels)
+        }
+        fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
+            self.inner.comment_issue(number, body)
+        }
+        fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+            self.inner.edit_issue_body(number, body)
+        }
+        fn close_issue(&self, number: u64) -> Result<()> {
+            self.inner.close_issue(number)
+        }
+        fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
+            self.probe("list_prs");
+            self.inner.list_prs(open_only)
+        }
+        fn get_pr(&self, number: u64) -> Result<HostPr> {
+            self.inner.get_pr(number)
+        }
+        fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
+            self.inner.create_pr(title, body, head, base)
+        }
+        fn pr_diff(&self, number: u64) -> Result<String> {
+            self.inner.pr_diff(number)
+        }
+        fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
+            self.inner.pr_checks(pr)
+        }
+        fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
+            self.inner.post_commit_status(sha, state, context, description)
+        }
+        fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+            self.inner.merge_pr(pr_number, grant)
+        }
+    }
+
+    #[test]
+    fn a_run_makes_every_host_call_with_the_store_unlocked() -> Result<()> {
+        let store = Mutex::new(Store::open_memory()?);
+        let host = LockProbe {
+            inner: FakeHost::new(),
+            store: &store,
+            held: Mutex::new(Vec::new()),
+        };
+        for n in 1..=3 {
+            let _ = host
+                .inner
+                .create_issue(&format!("bug {n}"), "crates/core/src/drive.rs:1", &["bug".into()])?;
+        }
+        let cfg = RepoConfig {
+            roles: vec!["impl".into(), "rev".into(), "architect".into()],
+            ..RepoConfig::default()
+        };
+        let report = run(
+            "demo",
+            &cfg,
+            &store,
+            &host,
+            &FakeLaneRunner::new(),
+            "test",
+            Store::now_ts(),
+        )?;
+        assert_eq!(report.filed.len(), 1, "{report:?}");
+        let held = host.held.lock().map_or_default(|h| h.clone());
+        assert!(held.is_empty(), "host calls made under the store lock: {held:?}");
+        Ok(())
     }
 }

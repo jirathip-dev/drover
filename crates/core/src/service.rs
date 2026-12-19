@@ -705,17 +705,16 @@ impl DroverService {
         let cfg_all = self.read_cfg()?;
         let rcfg = cfg_all.repo(repo)?;
         let host = self.host(repo)?;
-        self.with_store(|s| {
-            crate::rethink::run(
-                repo,
-                rcfg,
-                s,
-                host.as_ref(),
-                self.lanes.as_ref(),
-                actor,
-                Store::now_ts(),
-            )
-        })
+        // `run` locks the store itself, only around store work, so paging the host's issues never stalls the API.
+        crate::rethink::run(
+            repo,
+            rcfg,
+            &self.store,
+            host.as_ref(),
+            self.lanes.as_ref(),
+            actor,
+            Store::now_ts(),
+        )
     }
 
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {

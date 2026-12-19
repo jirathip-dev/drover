@@ -1069,16 +1069,7 @@ mod tests {
         assert!(notes.len() > 12_000, "the notes are cut to 12,000 characters");
         rethink_through_architect(&svc, &lanes, r, &notes)?;
 
-        let _ = host.create_pr(
-            "rethink",
-            &format!("Fixes #{r}"),
-            &format!("drover/issue-{r}"),
-            "staging",
-        )?;
-        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
-        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
-        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+        let _ = pass_rethink_review(&svc, &host, &lanes, r, &format!("Fixes #{r}"))?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "merged PR"));
         assert!(acted(&reports, "demo#1: closed as superseded"));
@@ -1188,6 +1179,22 @@ mod tests {
         Ok(())
     }
 
+    /// Open rethink issue `r`'s PR with `body`, finish its impl lane, and pass checks and review: the next drive merges.
+    fn pass_rethink_review(
+        svc: &DroverService,
+        host: &FakeHost,
+        lanes: &FakeLaneRunner,
+        r: u64,
+        body: &str,
+    ) -> Result<crate::model::HostPr> {
+        let pr = host.create_pr("rethink", body, &format!("drover/issue-{r}"), "staging")?;
+        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+        Ok(pr)
+    }
+
     fn issue_by_title(host: &FakeHost, prefix: &str) -> Result<Vec<crate::model::HostIssue>> {
         host.with_state(|s| {
             s.issues
@@ -1263,16 +1270,13 @@ mod tests {
 
         // Only the rethink issue runs: its children wait on it.
         rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
-        let pr = host.create_pr(
-            "rethink",
+        let pr = pass_rethink_review(
+            &svc,
+            &host,
+            &lanes,
+            r,
             &format!("Fixes #{r}\n\n## Not fixed\n- #2 a different cause"),
-            &format!("drover/issue-{r}"),
-            "staging",
         )?;
-        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
-        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
-        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "merged PR"));
         assert!(acted(&reports, "demo#1: closed as superseded"));
@@ -1320,16 +1324,7 @@ mod tests {
             .map(|f| f.0)
             .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
         rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
-        let _ = host.create_pr(
-            "rethink",
-            &format!("Fixes #{r}"),
-            &format!("drover/issue-{r}"),
-            "staging",
-        )?;
-        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
-        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
-        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+        let _ = pass_rethink_review(&svc, &host, &lanes, r, &format!("Fixes #{r}"))?;
 
         // The host can't fetch #1 when the rethink PR merges.
         host.with_state(|s| s.fail_get_issue.insert(1))?;
@@ -1408,6 +1403,62 @@ mod tests {
         // Settled once: the next run neither resumes it again nor stacks blockers.
         let again = svc.run_rethink("demo", "test")?;
         assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_resumes_a_filing_whose_created_mark_was_lost() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        // A run wrote its filing intent and created the issue, then failed to write `rethink-created`.
+        svc.append_event(
+            "demo",
+            None,
+            "rethink-filing",
+            "test",
+            &serde_json::json!({"subsystem": "core::drive", "title": "rethink: demo core::drive"}),
+        )?;
+        let cut = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n- #2 bug 2\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert_eq!(report.filed.len(), 0, "never a second issue for the same items");
+        assert_eq!(report.resumed, vec![cut.number]);
+        assert_eq!(report.blocked, vec![(1, cut.number), (2, cut.number)]);
+
+        let again = svc.run_rethink("demo", "test")?;
+        assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_settled_filing_intent_never_claims_a_later_human_issue_of_its_title() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        let (r, _) = filed
+            .filed
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("not filed"))?;
+        host.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&r) {
+                i.state = "closed".into();
+            }
+        })?;
+        let human = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert!(report.resumed.is_empty(), "{report:?}");
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.issue != human.number), "not queued");
         Ok(())
     }
 
