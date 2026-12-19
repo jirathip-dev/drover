@@ -7,6 +7,7 @@ use crate::config::{expand_tilde, home_dir, Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::anvil::AnvilHost;
 use crate::repo_ctx::RepoConventions;
+use crate::rethink;
 use crate::service::DroverService;
 use crate::shed::{lane_mcp_servers, SpawnSpec};
 use crate::worktree::{ensure_issue_worktree, run_repo_check};
@@ -303,18 +304,66 @@ pub fn housekeep(cfg: &Config, store: &Store, actor: &str) -> Result<HousekeepRe
     Ok(rep)
 }
 
+/// One job of a repo as `drover jobs ls` shows it: built-ins (`nightly`, `rethink`) and configured ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub repo: String,
+    pub job: String,
+    pub kind: String,
+    pub interval_secs: u64,
+    pub enabled: bool,
+    pub builtin: bool,
+}
+
+/// Every job of one or all repos, with built-in jobs' overrides applied.
+pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
+    let targets: Vec<String> = match repo {
+        Some(r) => vec![r.to_string()],
+        None => cfg.repo.keys().cloned().collect(),
+    };
+    let mut out = Vec::new();
+    for name in &targets {
+        let rcfg = cfg.repo(name)?;
+        out.push(JobInfo {
+            repo: name.clone(),
+            job: "nightly".into(),
+            kind: "nightly".into(),
+            interval_secs: 86_400,
+            enabled: rcfg.local_nightly,
+            builtin: true,
+        });
+        let rethink_job = rethink::job_config(rcfg);
+        out.push(JobInfo {
+            repo: name.clone(),
+            job: rethink::JOB_NAME.into(),
+            kind: rethink_job.kind,
+            interval_secs: rethink_job.interval_secs,
+            enabled: rethink_job.enabled,
+            builtin: true,
+        });
+        for (jname, jcfg) in rcfg.job.iter().filter(|(j, _)| j.as_str() != rethink::JOB_NAME) {
+            out.push(JobInfo {
+                repo: name.clone(),
+                job: jname.clone(),
+                kind: jcfg.kind.clone(),
+                interval_secs: jcfg.interval_secs,
+                enabled: jcfg.enabled,
+                builtin: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, force: bool) -> bool {
     if force {
         return true;
     }
     let kind = format!("job-{job_name}");
     let now = Store::now_ts();
-    let Ok(events) = store.recent_events(Some(repo), 200) else {
-        return true;
-    };
-    match events.into_iter().find(|e| e.kind == kind) {
-        Some(ev) => now.saturating_sub(ev.ts) >= i64::try_from(interval_secs).unwrap_or(86_400),
-        None => true,
+    match store.last_job_run_ts(repo, &kind) {
+        Ok(Some(ts)) => now.saturating_sub(ts) >= i64::try_from(interval_secs).unwrap_or(86_400),
+        Ok(None) | Err(_) => true,
     }
 }
 
@@ -395,9 +444,35 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
             }
         }
 
-        // 2. Configured `[repo.<name>.job.<jname>]` jobs
+        // 2. Built-in `rethink` job (on by default; `[repo.<name>.job.rethink]` overrides it key by key).
+        let rethink_job = crate::rethink::job_config(rcfg);
+        if rethink_job.enabled
+            && svc.with_store_ro(|s| job_is_due(s, &name, rethink::JOB_NAME, rethink_job.interval_secs, force))?
+        {
+            let (status, detail) = match svc.run_rethink(&name, actor) {
+                // A step that failed part-way marks the run errored, so it is retried rather than waiting a day.
+                Ok(rep) if !rep.errors.is_empty() => ("error".to_string(), rep.summary()),
+                Ok(rep) => ("pass".to_string(), rep.summary()),
+                Err(e) => ("error".to_string(), e.to_string()),
+            };
+            drop(svc.append_event(
+                &name,
+                None,
+                &format!("job-{}", rethink::JOB_NAME),
+                actor,
+                &json!({ "kind": rethink::JOB_NAME, "status": status, "detail": detail }),
+            ));
+            reports.push(JobRunReport {
+                repo: name.clone(),
+                job: rethink::JOB_NAME.into(),
+                status,
+                detail,
+            });
+        }
+
+        // 3. Configured `[repo.<name>.job.<jname>]` jobs
         for (jname, jcfg) in &rcfg.job {
-            if !jcfg.enabled {
+            if !jcfg.enabled || jname == rethink::JOB_NAME {
                 continue;
             }
             if !svc.with_store_ro(|s| job_is_due(s, &name, jname, jcfg.interval_secs, force))? {

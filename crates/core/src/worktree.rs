@@ -97,7 +97,36 @@ pub fn ensure_issue_worktree(
             git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, "HEAD"], Some(&bare))?;
         }
     }
+    configure_lane_hygiene(&bare, &wt);
     Ok(WorktreePaths { bare, worktree: wt })
+}
+
+fn configure_lane_hygiene(bare: &Path, wt: &Path) {
+    let claude_dir = wt.join(".claude");
+    if std::fs::create_dir_all(&claude_dir).is_ok() {
+        let settings_path = claude_dir.join("settings.local.json");
+        let mut obj = std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+            .unwrap_or_default();
+        obj.insert("includeCoAuthoredBy".into(), serde_json::Value::Bool(false));
+        if let Ok(text) = serde_json::to_string_pretty(&obj) {
+            drop(std::fs::write(&settings_path, format!("{text}\n")));
+        }
+    }
+    let exclude = bare.join("info").join("exclude");
+    if let Some(parent) = exclude.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == ".claude/settings.local.json") {
+        let mut next = existing;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(".claude/settings.local.json\n");
+        drop(std::fs::write(&exclude, next));
+    }
 }
 
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
@@ -209,21 +238,28 @@ pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &s
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
     let base = format!("origin/{}", cfg.integration);
     let msg = format!("Merge {base} into {branch}");
-    let merged = git_with_auth(
-        cfg,
-        &[
-            "-c",
-            "user.name=drover",
-            "-c",
-            "user.email=drover@localhost",
-            "merge",
-            "--no-edit",
-            "-m",
-            &msg,
-            &base,
-        ],
-        Some(cwd),
-    );
+    let has_name = git_with_auth(cfg, &["config", "--get", "user.name"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
+    let has_email =
+        git_with_auth(cfg, &["config", "--get", "user.email"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
+    let merged = if has_name && has_email {
+        git_with_auth(cfg, &["merge", "--no-edit", "-m", &msg, &base], Some(cwd))
+    } else {
+        git_with_auth(
+            cfg,
+            &[
+                "-c",
+                "user.name=drover",
+                "-c",
+                "user.email=drover@localhost",
+                "merge",
+                "--no-edit",
+                "-m",
+                &msg,
+                &base,
+            ],
+            Some(cwd),
+        )
+    };
     if let Err(err) = merged {
         let files = git_with_auth(cfg, &["diff", "--name-only", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
         drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
@@ -246,4 +282,38 @@ pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &s
         Some(cwd),
     )?;
     Ok(UpdateOutcome::Updated { head: new_head })
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() {
+        let root = std::env::temp_dir().join(format!("drover-hygiene-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let bare = root.join("repo.git");
+        let wt = root.join("issue-1");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        std::fs::create_dir_all(&wt).expect("mkdir wt");
+
+        configure_lane_hygiene(&bare, &wt);
+        configure_lane_hygiene(&bare, &wt);
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(wt.join(".claude/settings.local.json")).expect("read settings"),
+        )
+        .expect("parse settings");
+        assert_eq!(settings["includeCoAuthoredBy"], serde_json::Value::Bool(false));
+
+        let exclude = std::fs::read_to_string(bare.join("info/exclude")).expect("read exclude");
+        assert_eq!(
+            exclude
+                .lines()
+                .filter(|l| l.trim() == ".claude/settings.local.json")
+                .count(),
+            1
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
 }

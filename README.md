@@ -50,3 +50,32 @@ FOO = "bar"
 ```
 
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with `strictMcpConfig`.
+
+## Jobs
+
+`drover jobs ls [--repo <r>]` lists every job of a repo; `drover jobs run [--repo <r>] [--force]` runs the due ones (`drover serve` does this on its own). Two jobs are built in:
+
+- **`nightly`**: runs the full check on the integration branch daily when `local_nightly = true`, and files a `bug` issue when it fails.
+- **`rethink`**: on for every repo, daily; it files nothing unless `architect` is in `roles`. When 3 or more bugs or follow-ups land in one subsystem within 14 days, it files one `rethink: <repo> <subsystem>` issue for the architect stage, listing them, and blocks the idle ones on it. When that issue's PR merges, drover closes the blocked issues and ticks the follow-ups fixed. See [docs/jobs.md](docs/jobs.md).
+
+Override a built-in job key by key under the repo, for example:
+
+```toml
+[repo.my-repo.job.rethink]
+enabled = false        # switch it off
+# interval_secs = 3600 # or run it hourly
+```
+
+Other `[repo.<r>.job.<name>]` tables add jobs that run a `cmd`, or spawn an agent lane with `prompt`.
+
+## Web Push alerts
+
+Browsers and installed PWAs can get a push when an owner ask opens or a repo enters rate-limit or recovery mode. Turn sending on with a VAPID subject in `drover.toml`:
+
+```toml
+[push]
+subject = "mailto:you@example.com"   # without it, subscriptions are kept but nothing is sent
+# ttl_secs = 86400
+```
+
+The UI fetches `GET /api/v1/push/vapid-key`, registers `/sw.js`, and posts `PushSubscription.toJSON()` (plus an optional `label`) to `POST /api/v1/push/subscribe`. `DELETE /api/v1/push/subscribe` with `{"endpoint": …}` turns a device off. Subscriptions and the VAPID key live in `drover.db`. Devices the push service reports as gone (404/410) are pruned.

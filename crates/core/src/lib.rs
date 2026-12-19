@@ -6,7 +6,9 @@ pub mod host;
 pub mod mirror_watch;
 pub mod model;
 pub mod ops;
+pub mod push;
 pub mod repo_ctx;
+pub(crate) mod rethink;
 pub mod service;
 pub mod webhook;
 pub use service::DroverService;
@@ -236,7 +238,9 @@ mod tests {
                 p.state = "merged".into();
                 p.issue = Some(issue.number);
             }
-            s.fail_close_issue = fail_close;
+            if fail_close {
+                s.fail_close_issue.insert(issue.number);
+            }
         })?;
         let mut entry = store
             .queue_get("demo", issue.number)?
@@ -965,6 +969,707 @@ mod tests {
         Ok(())
     }
 
+    fn design_repo() -> RepoConfig {
+        RepoConfig {
+            roles: strings(&["impl", "rev", "design"]),
+            ..RepoConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_design_lane_with_unreadable_or_empty_output_is_respawned_not_marked_done() -> Result<()> {
+        let (svc, host, lanes) = demo_service(design_repo())?;
+        let issue = host.create_issue("Add gadget", "AC: gadget works", &strings(&["design"]))?;
+        svc.queue_add("demo", issue.number, "test")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
+
+        // The lane ended but shed can't read its output.
+        lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
+        lanes.with_state(|s| s.fail_read = true)?;
+        // The same tick respawns the stage instead of starting impl without its notes.
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "design stage left undone (lane output unreadable"));
+        assert!(acted(&reports, "spawned design lane"), "{reports:?}");
+        assert!(!acted(&reports, "spawned impl lane"));
+        let entry = |n: u64| -> Result<Option<crate::model::QueueEntry>> {
+            Ok(svc.queue_list(Some("demo"), true)?.into_iter().find(|e| e.issue == n))
+        };
+        let e = entry(1)?.ok_or_else(|| anyhow::anyhow!("#1 not queued"))?;
+        assert!(e.workflow.done.is_empty(), "{:?}", e.workflow.done);
+        lanes.with_state(|s| s.fail_read = false)?;
+
+        // This time the lane ends with no output at all.
+        lanes.finish_lane("drv-demo-1-design", 0, "  \n")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "design stage left undone (no notes emitted)"));
+        assert!(acted(&reports, "spawned design lane"), "{reports:?}");
+        assert!(!acted(&reports, "spawned impl lane"));
+        assert!(entry(1)?.is_some_and(|e| e.workflow.done.is_empty()));
+
+        // A lane with notes finally completes the stage and hands them to impl.
+        lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "harvested design stage"));
+        assert!(acted(&reports, "spawned impl lane"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_issue_lookup_waits_instead_of_skipping_the_design_stage() -> Result<()> {
+        let (svc, host, lanes) = demo_service(design_repo())?;
+        let issue = host.create_issue("Add gadget", "AC: gadget works", &strings(&["design"]))?;
+        svc.queue_add("demo", issue.number, "test")?;
+        host.with_state(|s| s.fail_get_issue.insert(issue.number))?;
+        for _ in 0..2 {
+            let reports = svc.drive_now(Some("demo"), "test")?;
+            assert!(acted(&reports, "issue lookup failed, waiting for the next tick"));
+            assert!(!acted(&reports, "spawned"), "{reports:?}");
+        }
+        assert!(lanes.with_state(|s| s.spawned.is_empty())?);
+
+        host.with_state(|s| s.fail_get_issue.clear())?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_files_nothing_without_the_architect_role() -> Result<()> {
+        // Default roles (`impl`, `rev`): the architect stage never runs, so a rethink issue would close its
+        // children on a design nobody wrote.
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        seed_rethink(&host, &lanes)?;
+        let report = svc.run_rethink("demo", "test")?;
+        assert!(report.filed.is_empty() && report.blocked.is_empty(), "{report:?}");
+        assert!(report.skipped.is_some());
+        let job = svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .into_iter()
+            .find(|r| r.job == "rethink")
+            .ok_or_else(|| anyhow::anyhow!("no rethink run"))?;
+        assert_eq!(job.status, "pass", "a skip is not an error to retry: {}", job.detail);
+        assert!(job.detail.contains("architect"), "{}", job.detail);
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 0);
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.blocked_by.is_empty()), "no child is blocked");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_keeps_children_a_long_architect_note_lists_as_not_fixed_near_its_top() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let r = svc
+            .run_rethink("demo", "test")?
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+        // The section sits far above the last 12,000 characters the notes keep.
+        let filler = "Step: keep retries bounded by the round counter.\n".repeat(300);
+        let notes = format!("## Not fixed\n- #2 a different cause\n\n## Plan\n{filler}");
+        assert!(notes.len() > 12_000, "the notes are cut to 12,000 characters");
+        rethink_through_architect(&svc, &lanes, r, &notes)?;
+
+        let _ = pass_rethink_review(&svc, &host, &lanes, r, &format!("Fixes #{r}"))?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "merged PR"));
+        assert!(acted(&reports, "demo#1: closed as superseded"));
+        assert!(acted(&reports, "demo#2: unblocked"), "{reports:?}");
+        assert_eq!(host.get_issue(2)?.state, "open");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_is_a_builtin_job_overridable_key_by_key() -> Result<()> {
+        let raw = "[repo.a]\nprovider = \"anvil\"\nslug = \"a\"\n\n\
+                   [repo.b]\nprovider = \"anvil\"\nslug = \"b\"\n[repo.b.job.rethink]\ninterval_secs = 3600\n\n\
+                   [repo.c]\nprovider = \"anvil\"\nslug = \"c\"\n[repo.c.job.rethink]\nenabled = false\n";
+        let cfg: Config = toml::from_str(raw)?;
+        let jobs = crate::ops::list_jobs(&cfg, None)?;
+        let rethink = |repo: &str| {
+            jobs.iter()
+                .find(|j| j.repo == repo && j.job == "rethink")
+                .map(|j| (j.interval_secs, j.enabled, j.builtin, j.kind.clone()))
+        };
+        assert_eq!(rethink("a"), Some((86_400, true, true, "rethink".to_string())));
+        assert_eq!(rethink("b"), Some((3600, true, true, "rethink".to_string())));
+        assert_eq!(rethink("c"), Some((86_400, false, true, "rethink".to_string())));
+        // An override is the built-in job, never also a configured agent job.
+        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 2);
+
+        // Switched off, the job runner skips it.
+        let mut off = BTreeMap::new();
+        let _ = off.insert(
+            "rethink".to_string(),
+            crate::config::ScheduledJobConfig {
+                enabled: false,
+                ..crate::rethink::job_config(&RepoConfig::default())
+            },
+        );
+        let (svc, _host, _lanes) = demo_service(RepoConfig {
+            job: off,
+            ..RepoConfig::default()
+        })?;
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .all(|r| r.job != "rethink"));
+        Ok(())
+    }
+
+    /// A repo with the `architect` role, which the `rethink` job needs.
+    fn rethink_repo() -> RepoConfig {
+        RepoConfig {
+            roles: strings(&["impl", "rev", "architect"]),
+            ..RepoConfig::default()
+        }
+    }
+
+    /// Drive rethink issue `r` through its architect stage (lane output `notes`) until its impl lane is spawned.
+    fn rethink_through_architect(svc: &DroverService, lanes: &FakeLaneRunner, r: u64, notes: &str) -> Result<()> {
+        assert!(acted(
+            &svc.drive_now(Some("demo"), "test")?,
+            &format!("spawned architect lane drv-demo-{r}-architect")
+        ));
+        lanes.finish_lane(&format!("drv-demo-{r}-architect"), 0, notes)?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "harvested architect stage"));
+        if !acted(&reports, &format!("spawned impl lane drv-demo-{r}-impl")) {
+            assert!(acted(
+                &svc.drive_now(Some("demo"), "test")?,
+                &format!("spawned impl lane drv-demo-{r}-impl")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bugs #1-#3 and #5 plus one digest line in `core::drive`; #3 has a live lane, #4 an open PR, #5 is closed.
+    fn seed_rethink(host: &FakeHost, lanes: &FakeLaneRunner) -> Result<()> {
+        let bug = strings(&["bug"]);
+        for n in 1..=5 {
+            let i = host.create_issue(&format!("bug {n}"), "panics in `crates/core/src/drive.rs:10`", &bug)?;
+            assert_eq!(i.number, n);
+        }
+        let old = host.create_issue("old bug", "crates/core/src/drive.rs", &bug)?;
+        host.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&old.number) {
+                i.created_at -= 20 * 86_400;
+            }
+            if let Some(i) = s.issues.get_mut(&5) {
+                i.state = "closed".into();
+            }
+        })?;
+        let _ = host.create_issue(
+            "follow-ups: demo",
+            "- [ ] drive retries forever at crates/core/src/drive.rs:300\n- [ ] db unrelated crates/core/src/db.rs:1\n",
+            &[],
+        )?;
+        let _ = lanes.spawn_lane(&crate::shed::SpawnSpec {
+            name: "drv-demo-3-impl".into(),
+            repo: "demo".into(),
+            issue: 3,
+            role: "impl".into(),
+            cwd: PathBuf::from("/tmp"),
+            agent: "claude".into(),
+            model: None,
+            account: None,
+            prompt: String::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+        })?;
+        let _ = host.create_pr("bug 4", "Fixes #4", "drover/issue-4", "staging")?;
+        Ok(())
+    }
+
+    /// Open rethink issue `r`'s PR with `body`, finish its impl lane, and pass checks and review: the next drive merges.
+    fn pass_rethink_review(
+        svc: &DroverService,
+        host: &FakeHost,
+        lanes: &FakeLaneRunner,
+        r: u64,
+        body: &str,
+    ) -> Result<crate::model::HostPr> {
+        let pr = host.create_pr("rethink", body, &format!("drover/issue-{r}"), "staging")?;
+        lanes.finish_lane(&format!("drv-demo-{r}-impl"), 0, "done")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        lanes.finish_lane(&format!("drv-demo-{r}-review"), 0, "VERDICT: PASS")?;
+        Ok(pr)
+    }
+
+    fn issue_by_title(host: &FakeHost, prefix: &str) -> Result<Vec<crate::model::HostIssue>> {
+        host.with_state(|s| {
+            s.issues
+                .values()
+                .filter(|i| i.title.starts_with(prefix))
+                .cloned()
+                .collect()
+        })
+    }
+
+    #[test]
+    fn rethink_files_one_architect_issue_and_blocks_idle_children() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+
+        let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
+        assert!(reports.iter().any(|r| r.job == "rethink" && r.status == "pass"));
+        let filed = issue_by_title(&host, "rethink: ")?;
+        assert_eq!(filed.len(), 1);
+        let rethink = filed.first().ok_or_else(|| anyhow::anyhow!("no rethink issue"))?;
+        assert_eq!(rethink.title, "rethink: demo core::drive");
+        assert_eq!(rethink.labels, strings(&["architect"]));
+        for item in ["- #1 bug 1", "- #2 bug 2", "- #3 bug 3", "- #4 bug 4", "- #5 bug 5"] {
+            assert!(rethink.body.contains(item), "missing {item}");
+        }
+        assert!(rethink
+            .body
+            .contains("- drive retries forever at crates/core/src/drive.rs:300 ([follow-ups]("));
+        assert!(!rethink.body.contains("old bug") && !rethink.body.contains("db unrelated"));
+
+        let queue = svc.queue_list(Some("demo"), true)?;
+        let blocked_by = |n: u64| queue.iter().find(|e| e.issue == n).map(|e| e.blocked_by.clone());
+        assert!(blocked_by(rethink.number).is_some(), "rethink issue is queued");
+        assert_eq!(blocked_by(1), Some(vec![rethink.number]));
+        assert_eq!(blocked_by(2), Some(vec![rethink.number]));
+        assert_eq!(blocked_by(3), None, "live lane: left alone");
+        assert_eq!(blocked_by(4), None, "open PR: left alone");
+        assert_eq!(blocked_by(5), None, "closed: listed only");
+
+        // Never a second while one is open, and its items never count again.
+        let again = svc.run_rethink("demo", "test")?;
+        assert_eq!(again.filed.len(), 0);
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_files_nothing_when_the_lane_listing_fails() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        lanes.with_state(|s| s.fail_list = true)?;
+        assert!(svc.run_rethink("demo", "test").is_err());
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 0);
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.blocked_by.is_empty()), "no child is blocked");
+
+        lanes.with_state(|s| s.fail_list = false)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        assert_eq!(filed.filed.len(), 1, "the next run files it");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_merge_closes_blocked_children_ticks_lines_and_unblocks_not_fixed() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        let r = filed
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+
+        // Only the rethink issue runs: its children wait on it.
+        rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
+        let pr = pass_rethink_review(
+            &svc,
+            &host,
+            &lanes,
+            r,
+            &format!("Fixes #{r}\n\n## Not fixed\n- #2 a different cause"),
+        )?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "merged PR"));
+        assert!(acted(&reports, "demo#1: closed as superseded"));
+        assert!(acted(&reports, "demo#2: unblocked"));
+
+        let state = |n: u64| host.get_issue(n).map(|i| i.state);
+        assert_eq!(state(1)?, "closed");
+        assert_eq!(state(2)?, "open");
+        assert_eq!(state(3)?, "open", "a child with a live lane is never closed");
+        assert_eq!(state(4)?, "open", "a child with an open PR is never closed");
+        let comments = host.with_state(|s| s.comments.clone())?;
+        let on_one: Vec<&String> = comments.iter().filter(|(n, _)| *n == 1).map(|(_, c)| c).collect();
+        assert_eq!(on_one.len(), 1);
+        assert!(on_one.iter().all(|c| c.contains(&format!("PR #{}", pr.number))));
+
+        let queue = svc.queue_list(Some("demo"), true)?;
+        let entry = |n: u64| {
+            queue
+                .iter()
+                .find(|e| e.issue == n)
+                .map(|e| (e.stage, e.blocked_by.clone()))
+        };
+        assert_eq!(entry(1), Some((IssueStage::Closed, vec![])));
+        assert_eq!(entry(2).map(|e| e.1), Some(vec![]));
+        assert_ne!(entry(2).map(|e| e.0), Some(IssueStage::Closed));
+
+        let digest = issue_by_title(&host, "follow-ups: ")?;
+        let body = digest.first().map_or_default(|d| d.body.clone());
+        assert!(body.contains(&format!(
+            "- [x] drive retries forever at crates/core/src/drive.rs:300 (fixed in #{})",
+            pr.number
+        )));
+        assert!(body.contains("- [ ] db unrelated crates/core/src/db.rs:1"));
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_child_stays_blocked_and_open_when_the_host_lookup_fails_then_retries() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        let r = filed
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+        rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
+        let _ = pass_rethink_review(&svc, &host, &lanes, r, &format!("Fixes #{r}"))?;
+
+        // The host can't fetch #1 when the rethink PR merges.
+        host.with_state(|s| s.fail_get_issue.insert(1))?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "merged PR"));
+        assert!(acted(&reports, "demo#2: closed as superseded"), "other children go on");
+        assert!(acted(
+            &reports,
+            "rethink follow-through failed, retrying next tick: demo#1"
+        ));
+
+        let entry = |n: u64| -> Result<Option<crate::model::QueueEntry>> {
+            Ok(svc.queue_list(Some("demo"), true)?.into_iter().find(|e| e.issue == n))
+        };
+        let one = entry(1)?.ok_or_else(|| anyhow::anyhow!("#1 not queued"))?;
+        assert_ne!(
+            one.stage,
+            IssueStage::Closed,
+            "never closed in the queue while open on the host"
+        );
+        assert_eq!(one.blocked_by, vec![r], "keeps its blocker for the retry");
+        assert_eq!(
+            entry(r)?.and_then(|e| e.waiting).as_deref(),
+            Some("rethink follow-through pending")
+        );
+
+        // Still failing: #1 stays blocked on the merged rethink instead of running as a normal bug.
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(!acted(&reports, "spawned impl lane drv-demo-1-impl"));
+        assert!(acted(&reports, "retrying next tick: demo#1"));
+
+        // The host recovers: the retry closes #1 and clears the pending mark.
+        host.with_state(|s| s.fail_get_issue.clear())?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "demo#1: closed as superseded"));
+        assert_eq!(host.get_issue(1)?.state, "closed");
+        assert_eq!(
+            entry(1)?.map(|e| (e.stage, e.blocked_by)),
+            Some((IssueStage::Closed, vec![]))
+        );
+        assert_eq!(entry(r)?.and_then(|e| e.waiting), None);
+        let comments = host.with_state(|s| s.comments.iter().filter(|(n, _)| *n == 1).count())?;
+        assert_eq!(comments, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_resumes_a_filing_cut_off_after_the_issue_was_created() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        // A run created the issue and marked it drover's own, then failed before queueing it or blocking anything.
+        let cut = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n- #2 bug 2\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5\n",
+            &strings(&["architect"]),
+        )?;
+        svc.append_event(
+            "demo",
+            Some(cut.number),
+            "rethink-created",
+            "test",
+            &serde_json::json!({}),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert_eq!(report.filed.len(), 0, "never a second issue for the same items");
+        assert_eq!(report.resumed, vec![cut.number]);
+        assert_eq!(report.blocked, vec![(1, cut.number), (2, cut.number)]);
+        let queue = svc.queue_list(Some("demo"), true)?;
+        let blocked_by = |n: u64| queue.iter().find(|e| e.issue == n).map(|e| e.blocked_by.clone());
+        assert!(blocked_by(cut.number).is_some(), "the cut-off issue is queued");
+        assert_eq!(blocked_by(1), Some(vec![cut.number]));
+        assert_eq!(blocked_by(2), Some(vec![cut.number]));
+        assert_eq!(blocked_by(3), None, "live lane: left alone");
+
+        // Settled once: the next run neither resumes it again nor stacks blockers.
+        let again = svc.run_rethink("demo", "test")?;
+        assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_resumes_a_filing_whose_created_mark_was_lost() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        // A run wrote its filing intent and created the issue, then failed to write `rethink-created`.
+        svc.append_event(
+            "demo",
+            None,
+            "rethink-filing",
+            "test",
+            &serde_json::json!({"subsystem": "core::drive", "title": "rethink: demo core::drive"}),
+        )?;
+        let cut = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n- #2 bug 2\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert_eq!(report.filed.len(), 0, "never a second issue for the same items");
+        assert_eq!(report.resumed, vec![cut.number]);
+        assert_eq!(report.blocked, vec![(1, cut.number), (2, cut.number)]);
+
+        let again = svc.run_rethink("demo", "test")?;
+        assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_settled_filing_intent_never_claims_a_later_human_issue_of_its_title() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let filed = svc.run_rethink("demo", "test")?;
+        let (r, _) = filed
+            .filed
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("not filed"))?;
+        host.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&r) {
+                i.state = "closed".into();
+            }
+        })?;
+        let human = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert!(report.resumed.is_empty(), "{report:?}");
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.issue != human.number), "not queued");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_never_resumes_an_issue_drover_did_not_file() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        // Written by a person (or filed before a state reset): no `rethink-created` mark.
+        let human = host.create_issue(
+            "rethink: demo core::drive",
+            "## Items\n- #1 bug 1\n- #2 bug 2\n",
+            &strings(&["architect"]),
+        )?;
+
+        let report = svc.run_rethink("demo", "test")?;
+        assert!(report.resumed.is_empty() && report.blocked.is_empty(), "{report:?}");
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue.iter().all(|e| e.issue != human.number), "not queued");
+        assert!(queue.iter().all(|e| e.blocked_by.is_empty()), "no child blocked");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_files_the_other_subsystems_when_one_filing_fails_and_retries_it() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        let bug = strings(&["bug"]);
+        for n in 0..3 {
+            let _ = host.create_issue(&format!("db bug {n}"), "crates/core/src/db.rs:9", &bug)?;
+        }
+        host.with_state(|s| s.fail_create_issue.insert("rethink: demo core::db".into()))?;
+
+        let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
+        let job = reports
+            .iter()
+            .find(|r| r.job == "rethink")
+            .ok_or_else(|| anyhow::anyhow!("no rethink run"))?;
+        assert_eq!(job.status, "error");
+        assert!(
+            job.detail.contains("filed #") && job.detail.contains("core::drive"),
+            "{}",
+            job.detail
+        );
+        assert!(job.detail.contains("failed: core::db"), "{}", job.detail);
+        assert_eq!(
+            issue_by_title(&host, "rethink: ")?.len(),
+            1,
+            "core::drive was still filed"
+        );
+
+        // The errored run does not count as done: the next tick retries and files the failed subsystem.
+        host.with_state(|s| s.fail_create_issue.clear())?;
+        let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
+        let job = reports
+            .iter()
+            .find(|r| r.job == "rethink")
+            .ok_or_else(|| anyhow::anyhow!("not retried"))?;
+        assert_eq!(job.status, "pass", "{}", job.detail);
+        assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 2);
+        // A completed run is the last one for a day.
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .all(|r| r.job != "rethink"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_run_far_back_in_the_event_log_still_counts() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        seed_rethink(&host, &lanes)?;
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .any(|r| r.job == "rethink"));
+        // Far more events than any recent-events window since the run.
+        for n in 0..600 {
+            svc.append_event("demo", Some(n), "noise", "test", &serde_json::json!({}))?;
+        }
+        assert!(svc
+            .run_due_jobs(false, Some("demo"), "test")?
+            .iter()
+            .all(|r| r.job != "rethink"));
+        Ok(())
+    }
+
+    /// Seed, file the rethink issue and open its PR (body `pr_body`, `{r}` = rethink number). Returns `(r, pr)`.
+    fn rethink_with_pr(
+        host: &FakeHost,
+        lanes: &FakeLaneRunner,
+        svc: &DroverService,
+        pr_body: &str,
+    ) -> Result<(u64, u64)> {
+        seed_rethink(host, lanes)?;
+        let r = svc
+            .run_rethink("demo", "test")?
+            .filed
+            .first()
+            .map(|f| f.0)
+            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
+        let pr = host.create_pr(
+            "rethink",
+            &pr_body.replace("{r}", &r.to_string()),
+            &format!("drover/issue-{r}"),
+            "staging",
+        )?;
+        Ok((r, pr.number))
+    }
+
+    fn follow_through(
+        svc: &DroverService,
+        host: &FakeHost,
+        r: u64,
+        pr: u64,
+    ) -> Result<crate::rethink::MergeFollowThrough> {
+        svc.with_store_ro(|s| crate::rethink::on_merged("demo", s, host, r, pr, &[], "test"))?
+    }
+
+    #[test]
+    fn rethink_merge_closes_nothing_when_the_pr_lookup_fails() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        let (r, pr) = rethink_with_pr(
+            &host,
+            &lanes,
+            &svc,
+            "Fixes #{r}\n\n## Not fixed\n- #2 a different cause",
+        )?;
+
+        // Without the PR body the `## Not fixed` list is unknown: closing would wrongly close #2.
+        host.with_state(|s| s.fail_get_pr.insert(pr))?;
+        assert!(follow_through(&svc, &host, r, pr).is_err());
+        assert_eq!(host.get_issue(1)?.state, "open");
+        assert_eq!(host.get_issue(2)?.state, "open");
+        let queue = svc.queue_list(Some("demo"), true)?;
+        assert!(queue
+            .iter()
+            .filter(|e| e.issue == 1 || e.issue == 2)
+            .all(|e| e.blocked_by == vec![r]));
+
+        host.with_state(|s| s.fail_get_pr.clear())?;
+        let done = follow_through(&svc, &host, r, pr)?;
+        assert!(done.failures.is_empty(), "{:?}", done.failures);
+        assert_eq!(host.get_issue(1)?.state, "closed");
+        assert_eq!(host.get_issue(2)?.state, "open", "not fixed: unblocked, never closed");
+        Ok(())
+    }
+
+    #[test]
+    fn rethink_retried_close_posts_one_comment_and_ticks_every_digest() -> Result<()> {
+        let (svc, host, lanes) = demo_service(rethink_repo())?;
+        let (r, pr) = rethink_with_pr(&host, &lanes, &svc, "Fixes #{r}")?;
+        let line = "drive retries forever at crates/core/src/drive.rs:300";
+        let second = host.create_issue("follow-ups: demo", &format!("- [ ] {line}\n"), &[])?;
+
+        host.with_state(|s| s.fail_close_issue.insert(1))?;
+        let first = follow_through(&svc, &host, r, pr)?;
+        assert!(
+            first.failures.iter().any(|f| f.starts_with("demo#1:")),
+            "{:?}",
+            first.failures
+        );
+        let ticked = first
+            .actions
+            .iter()
+            .filter(|a| a.contains("ticked 1 follow-up line(s)"))
+            .count();
+        assert_eq!(ticked, 2, "both open digests ticked: {:?}", first.actions);
+        assert!(host
+            .get_issue(second.number)?
+            .body
+            .contains(&format!("- [x] {line} (fixed in #{pr})")));
+
+        host.with_state(|s| s.fail_close_issue.clear())?;
+        let retry = follow_through(&svc, &host, r, pr)?;
+        assert!(retry.failures.is_empty(), "{:?}", retry.failures);
+        assert_eq!(host.get_issue(1)?.state, "closed");
+        let comments = host.with_state(|s| s.comments.iter().filter(|(n, _)| *n == 1).count())?;
+        assert_eq!(comments, 1, "the retry never repeats the comment");
+        assert!(
+            !retry.actions.iter().any(|a| a.contains("not found")),
+            "lines this PR ticked are not missing: {:?}",
+            retry.actions
+        );
+
+        // A listed line gone from every digest is reported, not silently skipped.
+        host.with_state(|s| {
+            for i in s.issues.values_mut().filter(|i| i.title == "follow-ups: demo") {
+                i.body = String::new();
+            }
+        })?;
+        let gone = follow_through(&svc, &host, r, pr)?;
+        assert!(gone
+            .actions
+            .iter()
+            .any(|a| a.contains("1 listed follow-up line(s) not found")));
+        Ok(())
+    }
+
+    #[test]
+    fn followup_line_that_leaves_the_digest_and_returns_counts_as_new() -> Result<()> {
+        let store = Store::open_memory()?;
+        let lines = strings(&["a", "b"]);
+        assert_eq!(store.followup_first_seen("demo", &lines, 100)?, vec![100, 100]);
+        // `a` is ticked (gone from the unticked list); `b` stays.
+        assert_eq!(store.followup_first_seen("demo", &strings(&["b"]), 200)?, vec![100]);
+        assert_eq!(store.followup_first_seen("demo", &lines, 300)?, vec![300, 100]);
+        Ok(())
+    }
+
     #[test]
     fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
         let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
@@ -996,6 +1701,280 @@ mod tests {
         );
         drop(store);
         drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    /// `demo` with alerts on (`[push] subject`), one device subscribed, and pushes recorded inline.
+    fn push_service(
+        lanes: Arc<FakeLaneRunner>,
+        subject: Option<&str>,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
+        push_service_on(Store::open_memory()?, lanes, subject)
+    }
+
+    fn push_service_on(
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        subject: Option<&str>,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>)> {
+        let (svc, fake, _) = push_fixture(store, lanes, subject, RepoConfig::default())?;
+        Ok((svc, fake))
+    }
+
+    /// [`push_service_on`] with `repo` settings for `demo`, also returning its host.
+    fn push_fixture(
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        subject: Option<&str>,
+        repo: RepoConfig,
+    ) -> Result<(DroverService, Arc<crate::push::tests::FakeTransport>, FakeHost)> {
+        let (svc, host, _) = demo_service(repo)?;
+        let returned = host.clone();
+        let mut cfg = svc.config_snapshot()?;
+        cfg.push.subject = subject.map(ToString::to_string);
+        let fake = Arc::new(crate::push::tests::FakeTransport::default());
+        let svc = DroverService::with_components(
+            cfg,
+            store,
+            lanes,
+            Arc::new(DummyWorktree { checks_ok: true }),
+            Arc::new(move |_| Ok(Box::new(host.clone()))),
+        )
+        .with_inline_push(fake.clone());
+        svc.push_subscribe(&device("https://push.example/a")?, "test")?;
+        Ok((svc, fake, returned))
+    }
+
+    fn device(endpoint: &str) -> Result<crate::push::PushSubscription> {
+        let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
+        Ok(crate::push::tests::ua_subscription(&ua, endpoint))
+    }
+
+    /// The decrypted titles of every push sent so far.
+    fn pushed_titles(fake: &crate::push::tests::FakeTransport) -> Result<Vec<String>> {
+        let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
+        let auth = crate::push::b64url_decode(crate::push::tests::AUTH)?;
+        let calls = fake.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        calls
+            .iter()
+            .map(|(_, _, body)| {
+                let plain = crate::push::tests::decrypt(body, &ua, &auth)?;
+                let msg: crate::push::PushMessage = serde_json::from_slice(&plain)?;
+                Ok(msg.title)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn push_subscriptions_are_validated_replaced_and_removed() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), None)?;
+        assert!(svc.push_subscribe(&device("http://push.example/a")?, "test").is_err());
+        svc.push_subscribe(&device("https://push.example/a")?, "test")?;
+        assert_eq!(svc.push_subscriptions()?.len(), 1, "same endpoint replaces");
+        let key = svc.push_vapid_public_key()?;
+        assert_eq!(svc.push_vapid_public_key()?, key, "VAPID key is made once, then reused");
+        assert_eq!(crate::push::b64url_decode(&key)?.len(), 65);
+
+        // No `[push] subject`: the device is kept but nothing is sent.
+        assert!(!svc.push_enabled()?);
+        let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+
+        assert!(svc.push_unsubscribe("https://push.example/a", "test")?);
+        assert!(!svc.push_unsubscribe("https://push.example/a", "test")?);
+        assert_eq!(svc.push_subscriptions()?, vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_on_ask_open_and_prunes_gone_devices() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        svc.push_subscribe(&device("https://push.example/gone")?, "test")?;
+        fake.status
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .insert("https://push.example/gone".into(), 410);
+        assert!(svc.push_enabled()?);
+
+        let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#3 needs you", "demo#3 needs you"]);
+        let left: Vec<String> = svc.push_subscriptions()?.into_iter().map(|s| s.endpoint).collect();
+        assert_eq!(left, vec!["https://push.example/a"], "410 endpoint pruned");
+        let logged = svc.recent_events(Some("demo"), 5)?;
+        assert!(logged.iter().any(|e| e.kind == "push-sent"));
+        Ok(())
+    }
+
+    /// Gives `demo` one rate-limited impl lane.
+    fn add_rate_limited_lane(lanes: &FakeLaneRunner) -> Result<()> {
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-9-impl".into(),
+                crate::model::LaneInfo {
+                    name: "drv-demo-9-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(9),
+                    role: Some("impl".into()),
+                    state: "rate-limited".into(),
+                    cwd: "/tmp".into(),
+                    exit: None,
+                    acp: None,
+                },
+            );
+        })
+    }
+
+    #[test]
+    fn push_fires_once_when_a_lane_becomes_rate_limited() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake) = push_service(lanes.clone(), Some("mailto:owner@example.com"))?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        add_rate_limited_lane(&lanes)?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_subscribe_refuses_endpoints_on_the_daemons_own_network() -> Result<()> {
+        let (svc, _fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        for endpoint in [
+            "https://127.0.0.1/x",
+            "https://localhost:8080/x",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/x",
+            "https://10.0.0.5/x",
+            "https://2130706433/x",
+            "https://user@push.example/x",
+        ] {
+            assert!(
+                svc.push_subscribe(&device(endpoint)?, "test").is_err(),
+                "{endpoint} accepted"
+            );
+        }
+        assert_eq!(
+            svc.push_subscriptions()?.len(),
+            1,
+            "only the public test device is stored"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn escalation_push_is_not_repeated_after_a_restart() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-push-esc-test-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        let report = crate::drive::DriveReport {
+            repo: "demo".into(),
+            recovery_active: true,
+            effective_cap: 1,
+            ..Default::default()
+        };
+        let (svc, fake) = push_service_on(
+            Store::open(&path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Some("mailto:owner@example.com"),
+        )?;
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
+        drop(svc);
+
+        // Same database, fresh daemon, repo still in recovery: no second alert.
+        let (svc, fake) = push_service_on(
+            Store::open(&path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Some("mailto:owner@example.com"),
+        )?;
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
+        drop(svc);
+        drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_once_for_an_ask_the_drive_opens_and_not_again_for_api_asks() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, fake, host) = push_fixture(
+            Store::open_memory()?,
+            lanes.clone(),
+            Some("mailto:owner@example.com"),
+            RepoConfig {
+                max_rounds: 1,
+                ..RepoConfig::default()
+            },
+        )?;
+        let issue = host.create_issue("Add widget", "Please add a widget", &[])?;
+
+        // An impl lane that ends without a PR at the round cap makes the drive open an owner ask.
+        svc.queue_add("demo", issue.number, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you"]);
+
+        // An ask opened through the API is pushed by `create_ask` alone; later drives don't push it again.
+        let _ = svc.create_ask("demo", Some(2), "owner", "Ship it?", &[], "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you", "demo#2 needs you"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_fires_on_recovery_entry_once() -> Result<()> {
+        let (svc, fake) = push_service(Arc::new(FakeLaneRunner::new()), Some("mailto:owner@example.com"))?;
+        let report = crate::drive::DriveReport {
+            repo: "demo".into(),
+            recovery_active: true,
+            effective_cap: 1,
+            ..Default::default()
+        };
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        svc.push_escalation_alerts("demo", &report, Some(&[]));
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
+        Ok(())
+    }
+
+    /// Lanes whose listing can be made to fail, as when the shed socket hiccups.
+    struct FlakyLanes {
+        inner: FakeLaneRunner,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl LaneRunner for FlakyLanes {
+        fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("shed unavailable");
+            }
+            self.inner.list_lanes(repo)
+        }
+        fn spawn_lane(&self, spec: &crate::shed::SpawnSpec) -> Result<crate::model::LaneInfo> {
+            self.inner.spawn_lane(spec)
+        }
+        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
+            self.inner.read_lane(name, lines)
+        }
+        fn close_lane(&self, name: &str) -> Result<()> {
+            self.inner.close_lane(name)
+        }
+    }
+
+    #[test]
+    fn a_failed_lane_listing_does_not_re_alert_an_ongoing_rate_limit() -> Result<()> {
+        let lanes = Arc::new(FlakyLanes {
+            inner: FakeLaneRunner::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (svc, fake) = push_service_on(Store::open_memory()?, lanes.clone(), Some("mailto:owner@example.com"))?;
+        add_rate_limited_lane(&lanes.inner)?;
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        svc.drive_now(Some("demo"), "test")?;
+        lanes.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
         Ok(())
     }
 

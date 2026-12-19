@@ -159,6 +159,10 @@ fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
 /// Max characters of a pre-impl stage's notes kept for the issue comment and impl prompt.
 const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 
+/// `workflow.notes` key holding the `## Not fixed` refs of the architect lane's whole output, parsed before its notes
+/// are cut to [`STAGE_NOTES_MAX_CHARS`]: a section near the top of a long note must still keep those children open.
+pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
+
 /// What every lane spawned for one repo shares.
 struct LaneCtx<'a> {
     repo_name: &'a str,
@@ -352,20 +356,56 @@ fn harvest_verdict(
 }
 
 /// Record a finished design/architect lane: mark the stage done, keep its notes, and post them on the issue.
+///
+/// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event), so the next
+/// tick spawns it again: an impl lane must never start without the notes, and a rethink issue's children must never
+/// be closed on a design nobody wrote.
 fn harvest_pre_impl(
     host: &dyn RepoHost,
     store: &Store,
     actor: &str,
     entry: &mut QueueEntry,
-    out: &str,
+    out: Result<String>,
     report: &mut DriveReport,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
-    let notes = tail_chars(out, STAGE_NOTES_MAX_CHARS);
-    if !notes.is_empty() {
-        drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
-        entry.workflow.notes.insert(stage.to_string(), notes);
+    let out = match out {
+        Ok(out) if !out.trim().is_empty() => out,
+        other => {
+            let why = other.map_or_else(
+                |e| format!("lane output unreadable: {e:#}"),
+                |_| "no notes emitted".into(),
+            );
+            store.append_event(
+                &entry.repo,
+                Some(entry.issue),
+                "stage-empty",
+                actor,
+                &json!({"stage": stage, "note": why}),
+            )?;
+            report.actions.push(format!(
+                "{}#{}: {stage} stage left undone ({why}); respawning next tick",
+                entry.repo, entry.issue
+            ));
+            return Ok(());
+        }
+    };
+    if entry.stage == IssueStage::Architect {
+        let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out.as_str()]).into_iter().collect();
+        keep.sort_unstable();
+        if keep.is_empty() {
+            entry.workflow.notes.remove(ARCHITECT_NOT_FIXED_NOTE);
+        } else {
+            let refs: Vec<String> = keep.iter().map(|n| format!("- #{n}")).collect();
+            entry.workflow.notes.insert(
+                ARCHITECT_NOT_FIXED_NOTE.into(),
+                format!("## Not fixed\n{}", refs.join("\n")),
+            );
+        }
     }
+    let notes = tail_chars(&out, STAGE_NOTES_MAX_CHARS);
+    drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
+    entry.workflow.notes.insert(stage.to_string(), notes);
     if !entry.workflow.done.iter().any(|d| d == stage) {
         entry.workflow.done.push(stage.to_string());
     }
@@ -380,6 +420,55 @@ fn harvest_pre_impl(
         .actions
         .push(format!("{}#{}: harvested {stage} stage", entry.repo, entry.issue));
     Ok(())
+}
+
+/// After `entry`'s PR merged: close or unblock a rethink issue's children (see [`crate::rethink::on_merged`]).
+/// A failure is reported, never fatal to the drive tick: the merge already happened. It marks `entry`
+/// [`crate::rethink::FOLLOW_THROUGH_PENDING`] instead, so the next tick retries it and its children stay blocked.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "drive-loop helper threads the store, host, report and touched set it updates"
+)]
+fn close_rethink_children(
+    repo_name: &str,
+    store: &Store,
+    host: &dyn RepoHost,
+    entry: &mut QueueEntry,
+    pr_number: u64,
+    actor: &str,
+    report: &mut DriveReport,
+    touched: &mut HashSet<u64>,
+) -> Result<()> {
+    let notes: Vec<&str> = ["architect", ARCHITECT_NOT_FIXED_NOTE]
+        .iter()
+        .filter_map(|k| entry.workflow.notes.get(*k).map(String::as_str))
+        .collect();
+    let failures = match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, &notes, actor) {
+        Ok(done) => {
+            report.actions.extend(done.actions);
+            touched.extend(done.touched);
+            done.failures
+        }
+        Err(e) => vec![format!("{e:#}")],
+    };
+    let pending = !failures.is_empty();
+    for f in &failures {
+        report.actions.push(format!(
+            "{repo_name}#{}: rethink follow-through failed, retrying next tick: {f}",
+            entry.issue
+        ));
+    }
+    let was_pending = entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING);
+    if pending != was_pending {
+        entry.waiting = pending.then(|| crate::rethink::FOLLOW_THROUGH_PENDING.to_string());
+        entry.updated_at = Store::now_ts();
+        store.queue_upsert(entry)?;
+    }
+    Ok(())
+}
+
+fn follow_through_pending(entry: &QueueEntry) -> bool {
+    entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
 /// [`BranchFacts`] per issue for every queued issue with an open PR, when an update or overlap rule is on.
@@ -547,11 +636,12 @@ pub fn drive_repo_with_context(
             120
         };
         // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
-        let out = cfg.scrub(&lanes.read_lane(&lane_name, tail_lines).unwrap_or_default());
+        let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            let out = read.unwrap_or_default();
             harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            harvest_pre_impl(host, store, actor, entry, &out, &mut report)?;
+            harvest_pre_impl(host, store, actor, entry, read, &mut report)?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
             let has_open_pr = entry
                 .pr_number
@@ -594,9 +684,29 @@ pub fn drive_repo_with_context(
         store.queue_upsert(entry)?;
     }
 
+    // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
+    let mut touched: HashSet<u64> = HashSet::new();
+
+    // Retry rethink follow-through that failed on an earlier tick.
+    for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
+        if let Some(pr_number) = entry.pr_number {
+            close_rethink_children(
+                repo_name,
+                store,
+                host,
+                entry,
+                pr_number,
+                actor,
+                &mut report,
+                &mut touched,
+            )?;
+        }
+    }
+
+    // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
     let done_issues: HashSet<u64> = entries
         .iter()
-        .filter(|e| e.stage.is_terminal())
+        .filter(|e| e.stage.is_terminal() && !follow_through_pending(e))
         .map(|e| e.issue)
         .collect();
 
@@ -612,10 +722,15 @@ pub fn drive_repo_with_context(
 
     let snapshot_entries = entries.clone();
     let pr_facts = open_pr_facts(repo_name, cfg, &entries, &all_prs, worktrees);
-    let touched: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, f)| (*i, f.files.clone())).collect();
+    let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, f)| (*i, f.files.clone())).collect();
     let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
 
     for entry in &mut entries {
+        if touched.contains(&entry.issue) {
+            if let Some(fresh) = store.queue_get(repo_name, entry.issue)? {
+                *entry = fresh;
+            }
+        }
         if entry.stage.is_terminal() {
             continue;
         }
@@ -661,8 +776,17 @@ pub fn drive_repo_with_context(
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
 
         let pre_impl = if pre_impl_enabled && matched_pr.is_none() && !lane_live {
-            let labels = host.get_issue(entry.issue).map_or_default(|i| i.labels);
-            next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &labels, &entry.workflow.done)
+            // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
+            match host.get_issue(entry.issue) {
+                Ok(issue) => next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &issue.labels, &entry.workflow.done),
+                Err(e) => {
+                    report.actions.push(format!(
+                        "{repo_name}#{}: issue lookup failed, waiting for the next tick: {e:#}",
+                        entry.issue
+                    ));
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -679,7 +803,7 @@ pub fn drive_repo_with_context(
             verify: verify_enabled,
             behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|f| f.behind),
             overlap: if cfg.serialize_overlaps {
-                find_overlap(entry, &snapshot_entries, &touched, &asked)
+                find_overlap(entry, &snapshot_entries, &pr_files, &asked)
             } else {
                 None
             },
@@ -695,6 +819,7 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::MarkMerged => {
+                let pr_number = entry.pr_number;
                 // Best-effort: a PR merged outside drover still closes its issue on the host.
                 close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
@@ -712,6 +837,18 @@ pub fn drive_repo_with_context(
                 report
                     .actions
                     .push(format!("{repo_name}#{}: marked merged", entry.issue));
+                if let Some(pr_number) = pr_number {
+                    close_rethink_children(
+                        repo_name,
+                        store,
+                        host,
+                        entry,
+                        pr_number,
+                        actor,
+                        &mut report,
+                        &mut touched,
+                    )?;
+                }
             }
             FlowAction::SpawnPreImpl { stage } => {
                 let role = stage.as_str();
@@ -1062,6 +1199,16 @@ pub fn drive_repo_with_context(
                     "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
                     entry.issue, cfg.integration
                 ));
+                close_rethink_children(
+                    repo_name,
+                    store,
+                    host,
+                    entry,
+                    pr_number,
+                    actor,
+                    &mut report,
+                    &mut touched,
+                )?;
             }
             FlowAction::EscalateAsk { question, options } => {
                 let ask =

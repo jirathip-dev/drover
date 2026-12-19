@@ -309,6 +309,10 @@ pub struct FakeLaneState {
     pub lanes: BTreeMap<String, LaneInfo>,
     pub tails: BTreeMap<String, String>,
     pub spawned: Vec<SpawnSpec>,
+    /// When set, `list_lanes` fails, as a shed outage would.
+    pub fail_list: bool,
+    /// When set, `read_lane` fails, as a shed outage would.
+    pub fail_read: bool,
 }
 
 #[derive(Clone, Default)]
@@ -340,6 +344,9 @@ impl FakeLaneRunner {
 
 impl LaneRunner for FakeLaneRunner {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
+        if self.with_state(|s| s.fail_list)? {
+            return Err(anyhow!("fake lane listing failed"));
+        }
         self.with_state(|s| {
             s.lanes
                 .values()
@@ -368,6 +375,9 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn read_lane(&self, name: &str, _lines: usize) -> Result<String> {
+        if self.with_state(|s| s.fail_read)? {
+            return Err(anyhow!("fake lane read failed"));
+        }
         self.with_state(|s| s.tails.get(name).cloned().unwrap_or_default())
     }
 

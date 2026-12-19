@@ -407,4 +407,66 @@ mod tests {
         assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
         Ok(())
     }
+
+    async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Result<(StatusCode, Value)> {
+        let mut req = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = app.clone().oneshot(req.body(body)?).await?;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+    }
+
+    #[tokio::test]
+    async fn push_endpoints_store_and_remove_subscriptions() -> Result<()> {
+        let svc = test_service()?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let (code, key) = call(&app, "GET", "/api/v1/push/vapid-key", None).await?;
+        assert_eq!(code, StatusCode::OK);
+        let k = key.get("key").and_then(Value::as_str).unwrap_or_default().to_string();
+        assert_eq!(drover_core::push::b64url_decode(&k)?.len(), 65);
+        assert_eq!(key.get("enabled").and_then(Value::as_bool), Some(false));
+        let (_, again) = call(&app, "GET", "/api/v1/push/vapid-key", None).await?;
+        assert_eq!(again.get("key").and_then(Value::as_str), Some(k.as_str()));
+
+        let device = drover_core::push::generate_key()?;
+        let p256dh = drover_core::push::b64url_encode(&drover_core::push::public_bytes(&device));
+        let sub = json!({
+            "endpoint": "https://push.example/dev1",
+            "keys": { "p256dh": p256dh, "auth": "BTBZMqHH6r4Tts7J_aSIgg" },
+            "label": "phone",
+        });
+        let (code, body) = call(&app, "POST", "/api/v1/push/subscribe", Some(sub)).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("subscribed").and_then(Value::as_bool), Some(true));
+        let subs = svc.push_subscriptions()?;
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs.first().and_then(|s| s.label.as_deref()), Some("phone"));
+
+        let bad =
+            json!({ "endpoint": "http://insecure/x", "keys": { "p256dh": p256dh, "auth": "BTBZMqHH6r4Tts7J_aSIgg" } });
+        let (code, _) = call(&app, "POST", "/api/v1/push/subscribe", Some(bad)).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let gone = json!({ "endpoint": "https://push.example/dev1" });
+        let (code, body) = call(&app, "DELETE", "/api/v1/push/subscribe", Some(gone)).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body.get("removed").and_then(Value::as_bool), Some(true));
+        assert_eq!(svc.push_subscriptions()?.len(), 0);
+
+        let resp = app
+            .oneshot(Request::builder().uri("/sw.js").body(Body::empty())?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        assert!(String::from_utf8_lossy(&bytes).contains("showNotification"));
+        Ok(())
+    }
 }

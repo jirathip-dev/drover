@@ -2,7 +2,7 @@ use crate::host::RepoHost;
 use crate::model::{CheckState, HostIssue, HostPr};
 use anyhow::{anyhow, Result};
 use drover_laws::merge::MayMerge;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default)]
@@ -14,10 +14,16 @@ pub struct FakeState {
     pub checks: BTreeMap<String, CheckState>,
     pub comments: Vec<(u64, String)>,
     pub merged_prs: Vec<(u64, String)>,
+    /// Issues whose `get_issue` fails, as a host outage would.
+    pub fail_get_issue: BTreeSet<u64>,
+    /// PRs whose `get_pr` fails, as a host outage would.
+    pub fail_get_pr: BTreeSet<u64>,
+    /// Issues whose `close_issue` fails, as a host outage would.
+    pub fail_close_issue: BTreeSet<u64>,
+    /// Titles whose `create_issue` fails, as a host outage would.
+    pub fail_create_issue: BTreeSet<String>,
     /// `create_issue` fails for titles containing this.
     pub fail_issue_title: Option<String>,
-    /// Makes `close_issue` fail, to exercise best-effort close paths.
-    pub fail_close_issue: bool,
 }
 
 #[derive(Clone, Default)]
@@ -58,12 +64,22 @@ impl RepoHost for FakeHost {
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
-        self.with_state(|s| s.issues.get(&number).cloned())?
-            .ok_or_else(|| anyhow!("issue #{number} not found"))
+        self.with_state(|s| {
+            if s.fail_get_issue.contains(&number) {
+                return Err(anyhow!("host unavailable fetching issue #{number}"));
+            }
+            s.issues
+                .get(&number)
+                .cloned()
+                .ok_or_else(|| anyhow!("issue #{number} not found"))
+        })?
     }
 
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
         self.with_state(|s| {
+            if s.fail_create_issue.contains(title) {
+                return Err(anyhow!("fake host: create_issue {title} failed"));
+            }
             if s.fail_issue_title.as_deref().is_some_and(|f| title.contains(f)) {
                 return Err(anyhow!("fake create_issue failure for `{title}`"));
             }
@@ -76,6 +92,7 @@ impl RepoHost for FakeHost {
                 state: "open".into(),
                 labels: labels.to_vec(),
                 url: format!("https://fake.local/repo/issues/{n}"),
+                created_at: crate::db::Store::now_ts(),
             };
             s.issues.insert(n, issue.clone());
             Ok(issue)
@@ -88,10 +105,18 @@ impl RepoHost for FakeHost {
         })
     }
 
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
+        self.with_state(|s| {
+            if let Some(i) = s.issues.get_mut(&number) {
+                i.body = body.to_string();
+            }
+        })
+    }
+
     fn close_issue(&self, number: u64) -> Result<()> {
         self.with_state(|s| {
-            if s.fail_close_issue {
-                return Err(anyhow!("fake host: close_issue #{number} refused"));
+            if s.fail_close_issue.contains(&number) {
+                return Err(anyhow!("host unavailable closing issue #{number}"));
             }
             if let Some(i) = s.issues.get_mut(&number) {
                 i.state = "closed".into();
@@ -111,8 +136,15 @@ impl RepoHost for FakeHost {
     }
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
-        self.with_state(|s| s.prs.get(&number).cloned())?
-            .ok_or_else(|| anyhow!("PR #{number} not found"))
+        self.with_state(|s| {
+            if s.fail_get_pr.contains(&number) {
+                return Err(anyhow!("host unavailable fetching PR #{number}"));
+            }
+            s.prs
+                .get(&number)
+                .cloned()
+                .ok_or_else(|| anyhow!("PR #{number} not found"))
+        })?
     }
 
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
