@@ -340,6 +340,7 @@ async fn main() -> Result<()> {
                     heavy,
                     serial: Vec::new(),
                     roles: vec!["impl".into(), "rev".into()],
+                    role_labels: BTreeMap::new(),
                     host_tools_skip: Vec::new(),
                     mirror: Vec::new(),
                     local_nightly: false,

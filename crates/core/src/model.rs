@@ -1,13 +1,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IssueStage {
     Queued,
+    Design,
+    Architect,
     Impl,
     Checking,
     Review,
+    Verify,
     Fix,
     ReadyToMerge,
     Merged,
@@ -21,9 +25,12 @@ impl IssueStage {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Design => "design",
+            Self::Architect => "architect",
             Self::Impl => "impl",
             Self::Checking => "checking",
             Self::Review => "review",
+            Self::Verify => "verify",
             Self::Fix => "fix",
             Self::ReadyToMerge => "ready-to-merge",
             Self::Merged => "merged",
@@ -36,9 +43,12 @@ impl IssueStage {
     #[must_use]
     pub fn parse(s: &str) -> Self {
         match s {
+            "design" => Self::Design,
+            "architect" => Self::Architect,
             "impl" => Self::Impl,
             "checking" => Self::Checking,
             "review" => Self::Review,
+            "verify" => Self::Verify,
             "fix" => Self::Fix,
             "ready-to-merge" => Self::ReadyToMerge,
             "merged" => Self::Merged,
@@ -53,7 +63,14 @@ impl IssueStage {
     pub fn is_in_flight(self) -> bool {
         matches!(
             self,
-            Self::Impl | Self::Checking | Self::Review | Self::Fix | Self::ReadyToMerge
+            Self::Design
+                | Self::Architect
+                | Self::Impl
+                | Self::Checking
+                | Self::Review
+                | Self::Verify
+                | Self::Fix
+                | Self::ReadyToMerge
         )
     }
 
@@ -138,6 +155,30 @@ pub struct QueueEntry {
     pub last_verdict: Option<String>,
     pub waiting: Option<String>,
     pub updated_at: i64,
+    /// Optional workflow-stage progress (design/architect notes, verify verdict).
+    #[serde(default)]
+    pub workflow: WorkflowState,
+}
+
+/// Progress through the optional `design` / `architect` / `verify` stages of one issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowState {
+    /// Pre-impl stages (`design`, `architect`) already run for this issue.
+    #[serde(default)]
+    pub done: Vec<String>,
+    /// Notes each pre-impl stage produced, handed to the impl lane.
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
+    /// Latest verify-lane verdict (drover-laws check stage 1).
+    #[serde(default)]
+    pub verify: Option<StageVerdict>,
+}
+
+/// A verdict given at one head SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageVerdict {
+    pub sha: String,
+    pub pass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

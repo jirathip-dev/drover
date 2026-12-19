@@ -159,6 +159,10 @@ pub struct RepoConfig {
     /// Enabled workflow roles (defaults to `["impl", "rev"]`; can include `design`, `architect`, `verify`).
     #[serde(default = "default_roles")]
     pub roles: Vec<String>,
+    /// Issue labels that opt an issue into a pre-impl stage, per role (e.g. `design = ["needs-design"]`).
+    /// A role without an entry matches a label equal to its own name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_labels: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub host_tools_skip: Vec<String>,
     /// External git mirrors to push (with leak check) after merges.
@@ -205,6 +209,7 @@ impl Default for RepoConfig {
             heavy: false,
             serial: Vec::new(),
             roles: default_roles(),
+            role_labels: BTreeMap::new(),
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),
             local_nightly: false,
