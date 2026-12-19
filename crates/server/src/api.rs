@@ -68,6 +68,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
         .route("/api/v1/drive", post(drive_now))
         .route("/api/v1/ops/mirror-sync", post(ops_mirror_sync))
+        .route("/api/v1/ops/mirror-watch", post(ops_mirror_watch))
         .route("/api/v1/ops/housekeep", post(ops_housekeep))
         .route("/api/v1/ops/jobs-run", post(ops_jobs_run))
         .route("/api/v1/hooks/{repo}", post(hook_trigger))
@@ -451,6 +452,21 @@ async fn ops_mirror_sync(State(st): State<AppState>, body: Option<Json<OpsRepoBo
     let repo = body.and_then(|b| b.0.repo);
     let svc = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || svc.sync_mirrors(repo.as_deref(), "http"))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    st.notify();
+    let v = serde_json::to_value(res).map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+async fn ops_mirror_watch(
+    State(st): State<AppState>,
+    body: Option<Json<OpsRepoBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = body.and_then(|b| b.0.repo);
+    let svc = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || svc.watch_mirrors(repo.as_deref(), "http"))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;

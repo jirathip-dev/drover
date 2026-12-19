@@ -76,6 +76,23 @@ pub async fn serve(
             });
         }
 
+        let watch_secs = service.config_snapshot().map_or(900, |c| c.mirror_watch_secs);
+        if watch_secs > 0 {
+            let svc = Arc::clone(&service);
+            let tx = events_tx.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(watch_secs));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await; // skip immediate boot burst
+                loop {
+                    interval.tick().await;
+                    let s = Arc::clone(&svc);
+                    drop(tokio::task::spawn_blocking(move || s.watch_mirrors(None, "daemon")).await);
+                    drop(tx.send(()));
+                }
+            });
+        }
+
         let svc_hk = Arc::clone(&service);
         let tx_hk = events_tx.clone();
         tokio::spawn(async move {

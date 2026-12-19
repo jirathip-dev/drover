@@ -29,6 +29,55 @@ pub struct MirrorConfig {
     pub branch: String,
     #[serde(default = "default_true")]
     pub leak_check: bool,
+    /// GitHub Actions runs to watch on this mirror: `"push"`, `"nightly"`, or `[]` to watch nothing.
+    /// Unset watches `push`, plus `nightly` unless the repo runs `local_nightly`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Vec<String>>,
+    /// Workflow file the `nightly` watch reads on this mirror (default `nightly.yml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nightly_workflow: Option<String>,
+    /// Publish GitHub Releases on this mirror for local tags whose commit is on a mirrored branch.
+    #[serde(default)]
+    pub publish_releases: bool,
+    /// Optional directory holding release assets as `<releases_dir>/<tag>/*`, uploaded with each new release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_dir: Option<PathBuf>,
+}
+
+/// The CI watch kinds a mirror can name in `watch`.
+const MIRROR_WATCHES: [&str; 2] = ["push", "nightly"];
+
+impl MirrorConfig {
+    /// The watch kinds active on this mirror, given the owning repo's `local_nightly` setting.
+    #[must_use]
+    pub(crate) fn active_watches(&self, local_nightly: bool) -> Vec<&'static str> {
+        MIRROR_WATCHES
+            .into_iter()
+            .filter(|w| match &self.watch {
+                Some(list) => list.iter().any(|x| x == w),
+                None => *w == "push" || !local_nightly,
+            })
+            .collect()
+    }
+
+    /// The workflow file the `nightly` watch reads.
+    #[must_use]
+    pub(crate) fn nightly_workflow(&self) -> &str {
+        self.nightly_workflow.as_deref().unwrap_or("nightly.yml")
+    }
+
+    fn validate(&self, repo: &str) -> Result<()> {
+        let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
+        for w in self.watch.iter().flatten() {
+            if !MIRROR_WATCHES.contains(&w.as_str()) {
+                return Err(anyhow!("{at}: unknown watch `{w}` (expected `push` or `nightly`)"));
+            }
+        }
+        if self.nightly_workflow.as_deref().is_some_and(|w| w.trim().is_empty()) {
+            return Err(anyhow!("{at}: nightly_workflow is empty"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +148,9 @@ pub struct Config {
     pub max_heavy: usize,
     #[serde(default = "default_mirror_push_secs")]
     pub mirror_push_secs: u64,
+    /// Seconds between GitHub mirror watch passes (Actions runs + release publishing); `0` disables.
+    #[serde(default = "default_mirror_watch_secs")]
+    pub mirror_watch_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
     #[serde(default)]
@@ -302,6 +354,7 @@ impl Default for Config {
             bind: default_bind(),
             max_heavy: default_max_heavy(),
             mirror_push_secs: default_mirror_push_secs(),
+            mirror_watch_secs: default_mirror_watch_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
             backup: None,
             default_account: None,
@@ -325,7 +378,18 @@ impl Config {
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Reject config values serde accepts but drover cannot act on.
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (name, r) in &self.repo {
+            for m in &r.mirror {
+                m.validate(name)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -335,6 +399,14 @@ impl Config {
         let body = toml::to_string_pretty(self)?;
         std::fs::write(path, body)?;
         Ok(())
+    }
+
+    /// The one named repo (checked to exist), or every configured repo.
+    pub(crate) fn target_repos(&self, repo: Option<&str>) -> Result<Vec<String>> {
+        match repo {
+            Some(r) => self.repo(r).map(|_| vec![r.to_string()]),
+            None => Ok(self.repo.keys().cloned().collect()),
+        }
     }
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
@@ -412,6 +484,10 @@ fn default_agent() -> String {
 
 fn default_mirror_push_secs() -> u64 {
     3600
+}
+
+fn default_mirror_watch_secs() -> u64 {
+    900
 }
 
 fn default_worktree_budget_gb() -> u64 {

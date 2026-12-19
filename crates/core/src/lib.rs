@@ -3,6 +3,7 @@ pub mod db;
 pub mod drive;
 pub mod flow;
 pub mod host;
+pub mod mirror_watch;
 pub mod model;
 pub mod ops;
 pub mod repo_ctx;
@@ -575,6 +576,200 @@ mod tests {
             Some(strings(&["design"]))
         );
         drop(store);
+        drop(std::fs::remove_file(&path));
+        Ok(())
+    }
+
+    /// Scripted `gh`: red `ci` push run on staging, red nightly on main, no releases yet; records every call.
+    struct FakeGh {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        ci_run_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::mirror_watch::GhRunner for FakeGh {
+        fn gh(&self, args: &[String]) -> Result<String> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(args.to_vec());
+            }
+            let has = |a: &str| args.iter().any(|x| x == a);
+            let joined = args.join(" ");
+            if joined.starts_with("run list") {
+                let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
+                let body = if has("--workflow") && has("main") {
+                    r#"[{"databaseId":70,"workflowName":"nightly","status":"completed","conclusion":"failure","headSha":"abc","url":"https://gh/run/70"}]"#.to_string()
+                } else if has("--workflow") {
+                    "[]".to_string()
+                } else if has("staging") {
+                    format!(
+                        r#"[{{"databaseId":{id},"workflowName":"ci","status":"completed","conclusion":"failure","headSha":"def","url":"https://gh/run/{id}"}},
+                           {{"databaseId":99,"workflowName":"ci","status":"in_progress","conclusion":"","headSha":"x","url":""}}]"#
+                    )
+                } else {
+                    r#"[{"databaseId":40,"workflowName":"ci","status":"completed","conclusion":"success","headSha":"abc","url":""}]"#.to_string()
+                };
+                return Ok(body);
+            }
+            if joined.starts_with("release list") {
+                return Ok("[]".into());
+            }
+            if joined.starts_with("release create") {
+                return Ok("https://github.com/o/r/releases/tag/v1.0\n".into());
+            }
+            Err(anyhow::anyhow!("unexpected gh call: {joined}"))
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+            ])
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A bare repo with `v1.0` on `main` and `side-only` on an unmirrored branch; returns (tmp, bare, v1.0 sha).
+    fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
+        let tmp = std::env::temp_dir().join(format!("drover-mw-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&tmp));
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work)?;
+        git(&work, &["init", "-q", "-b", "main"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "one"])?;
+        git(&work, &["tag", "-a", "v1.0", "-m", "First release"])?;
+        let sha = git(&work, &["rev-parse", "HEAD"])?;
+        git(&work, &["checkout", "-q", "-b", "side"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "unmirrored"])?;
+        git(&work, &["tag", "side-only"])?;
+        let bare = tmp.join("demo.git");
+        git(
+            &tmp,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &work.to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+        )?;
+        Ok((tmp, bare, sha))
+    }
+
+    fn release_creates(gh: &FakeGh) -> Result<Vec<String>> {
+        Ok(gh
+            .calls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .iter()
+            .map(|c| c.join(" "))
+            .filter(|c| c.starts_with("release create"))
+            .collect())
+    }
+
+    #[test]
+    fn mirror_watch_files_nightly_bugs_once_and_publishes_releases() -> Result<()> {
+        use crate::config::MirrorConfig;
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, sha) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            mirror: vec![MirrorConfig {
+                remote_url: "https://github.com/o/r.git".into(),
+                branch: "main".into(),
+                leak_check: true,
+                watch: None,
+                nightly_workflow: None,
+                publish_releases: true,
+                releases_dir: None,
+            }],
+            ..RepoConfig::default()
+        })?;
+        let gh = FakeGh {
+            calls: std::sync::Mutex::new(Vec::new()),
+            ci_run_id: std::sync::atomic::AtomicU64::new(50),
+        };
+
+        let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(first.iter().filter(|r| r.status == "filed").count(), 2, "{first:?}");
+        let issues = fake_host.list_issues(true)?;
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i.labels == strings(&["nightly", "bug"])));
+        assert!(issues.iter().any(|i| i.title == "nightly: demo `ci` failed on staging"));
+        assert!(issues
+            .iter()
+            .any(|i| i.title == "nightly: demo `nightly` failed on main"));
+        assert!(first.iter().any(|r| r.target == "ci@main" && r.status == "green"));
+        let released: Vec<&str> = first
+            .iter()
+            .filter(|r| r.kind == "release")
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(released, vec!["v1.0"], "only the tag on a mirrored branch");
+        let creates = release_creates(&gh)?;
+        assert_eq!(creates.len(), 1);
+        let create = creates.first().cloned().unwrap_or_default();
+        assert!(
+            create.contains(&format!("--target {sha}")) && create.contains("--notes First release"),
+            "{create}"
+        );
+
+        // Same runs again: nothing new filed or published.
+        let second = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            second.iter().all(|r| r.status != "filed" && r.kind != "release"),
+            "{second:?}"
+        );
+        assert_eq!(release_creates(&gh)?.len(), 1);
+
+        // A new red run while the issue is still open points at it instead of filing a duplicate.
+        gh.ci_run_id.store(51, std::sync::atomic::Ordering::SeqCst);
+        let third = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert!(
+            third.iter().any(|r| r.status == "open" && r.target == "ci@staging"),
+            "{third:?}"
+        );
+        assert_eq!(fake_host.list_issues(true)?.len(), 2);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn config_rejects_unknown_mirror_watch() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("drover-mw-cfg-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"push\", \"nightly\"]\nnightly_workflow = \"cloud.yml\"\npublish_releases = true\n",
+        )?;
+        let cfg = Config::load(&path)?;
+        let m = cfg
+            .repo("demo")?
+            .mirror
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no mirror"))?;
+        assert_eq!(m.nightly_workflow(), "cloud.yml");
+        assert!(m.publish_releases);
+        std::fs::write(
+            &path,
+            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"release\"]\n",
+        )?;
+        let err = Config::load(&path).err().map_or_else(String::new, |e| e.to_string());
+        assert!(err.contains("unknown watch `release`"), "{err}");
         drop(std::fs::remove_file(&path));
         Ok(())
     }

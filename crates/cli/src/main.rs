@@ -120,6 +120,11 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases
+    MirrorWatch {
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Prune completed/idle worktrees and enforce `worktree_budget_gb`
     Housekeep,
     /// Run due scheduled/nightly jobs
@@ -530,6 +535,10 @@ async fn main() -> Result<()> {
         }
         Cmd::MirrorSync { repo } => {
             let res = svc.sync_mirrors(repo.as_deref(), "cli")?;
+            print_json(&res)?;
+        }
+        Cmd::MirrorWatch { repo } => {
+            let res = svc.watch_mirrors(repo.as_deref(), "cli")?;
             print_json(&res)?;
         }
         Cmd::Housekeep => {
