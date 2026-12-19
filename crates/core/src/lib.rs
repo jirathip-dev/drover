@@ -17,6 +17,8 @@ pub mod worktree;
 
 #[cfg(test)]
 mod tests {
+    mod job_lanes;
+    mod review_findings;
     mod update;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
@@ -47,6 +49,10 @@ mod tests {
 
         fn run_checks(&self, _cwd: &Path, _check_cmd: &str) -> Result<(bool, String)> {
             Ok((self.checks_ok, if self.checks_ok { "ok".into() } else { "fail".into() }))
+        }
+
+        fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
+            Ok(PathBuf::from(format!("/tmp/drv-test-job-{job}")))
         }
     }
 
@@ -770,7 +776,7 @@ mod tests {
             work_dir: tmp.clone(),
             ..Config::default()
         };
-        let rep = crate::ops::housekeep(&cfg, &store, "test")?;
+        let rep = crate::ops::housekeep(&cfg, &store, &[], "test")?;
         assert_eq!(rep.removed_worktrees, vec!["demo/issue-99".to_string()]);
         assert!(active_wt.exists());
         assert!(!done_wt.exists());

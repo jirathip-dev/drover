@@ -427,6 +427,18 @@ impl DroverService {
             None => cfg_all.repo.keys().cloned().collect(),
         };
         let listed_lanes = self.lanes.list_lanes(None).ok();
+        if let Some(all) = &listed_lanes {
+            // Job lanes belong to no queue entry, so no repo drive below would ever close them.
+            if let Err(err) = self.harvest_listed_job_lanes(all, actor) {
+                drop(self.append_event(
+                    "drover",
+                    None,
+                    "job-harvest-failed",
+                    actor,
+                    &serde_json::json!({ "error": format!("{err:#}") }),
+                ));
+            }
+        }
         let live_lanes = listed_lanes.clone().unwrap_or_default();
         let mut active_heavy: usize = 0;
         let mut held_serial: HashSet<String> = HashSet::new();
@@ -695,9 +707,32 @@ impl DroverService {
         crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
     }
 
+    /// Close finished scheduled job lanes, then remove orphaned worktrees (never a live lane's).
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
-        self.with_store(|s| crate::ops::housekeep(&cfg_all, s, actor))
+        let listed = self.lanes.list_lanes(None).ok();
+        let harvested = match &listed {
+            Some(all) => self.harvest_listed_job_lanes(all, actor)?,
+            None => Vec::new(),
+        };
+        let live_cwds: Vec<PathBuf> = listed
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| l.is_live())
+            .map(|l| PathBuf::from(&l.cwd))
+            .collect();
+        let mut rep = self.with_store(|s| crate::ops::housekeep(&cfg_all, s, &live_cwds, actor))?;
+        rep.harvested_job_lanes = harvested;
+        Ok(rep)
+    }
+
+    /// Close the finished scheduled job lanes (`issue == 0`) in `listed`; see [`crate::ops::harvest_job_lanes`].
+    pub(crate) fn harvest_listed_job_lanes(&self, listed: &[LaneInfo], actor: &str) -> Result<Vec<String>> {
+        self.with_store(|s| crate::ops::harvest_job_lanes(self.lanes.as_ref(), s, listed, actor))
+    }
+
+    pub(crate) fn worktrees(&self) -> &dyn WorktreeManager {
+        self.worktrees.as_ref()
     }
 
     /// Run the built-in `rethink` job for `repo` now (filing due rethink issues and blocking their children).

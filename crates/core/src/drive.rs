@@ -10,7 +10,8 @@ use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVe
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
 use crate::worktree::{
-    branch_facts, ensure_issue_worktree, run_check_command, update_branch, BranchFacts, UpdateOutcome,
+    branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
+    UpdateOutcome,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,9 @@ pub struct DriveReport {
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
     fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)>;
+
+    /// The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
+    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
 
     /// [`BranchFacts`] for each open PR head, keyed by head SHA. Default: none known.
     fn branch_facts(
@@ -66,6 +70,10 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
         run_check_command(cwd, check_cmd)
+    }
+
+    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
+        Ok(ensure_job_worktree(&self.work_dir, repo_name, cfg, job)?.worktree)
     }
 
     fn branch_facts(
@@ -161,6 +169,58 @@ const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 /// `workflow.notes` key holding the `## Not fixed` refs of the architect lane's whole output, parsed before its notes
 /// are cut to [`STAGE_NOTES_MAX_CHARS`]: a section near the top of a long note must still keep those children open.
 pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
+
+/// `workflow.notes` key holding the findings of the last failed review, verify or check run, for the next fix prompt.
+pub(crate) const LAST_FAILURE_NOTE: &str = "last_failure";
+
+/// `workflow.notes` key holding the head SHA [`LAST_FAILURE_NOTE`] was found at.
+pub(crate) const LAST_FAILURE_HEAD_NOTE: &str = "last_failure_head";
+
+/// Max characters of a failed review's output kept as its findings.
+const FINDINGS_MAX_CHARS: usize = 3000;
+
+/// Keep `findings` (what failed at `head`) for the next fix round.
+pub(crate) fn record_findings(entry: &mut QueueEntry, head: Option<&str>, findings: &str) {
+    if findings.trim().is_empty() {
+        return;
+    }
+    entry
+        .workflow
+        .notes
+        .insert(LAST_FAILURE_NOTE.into(), findings.trim().to_string());
+    match head {
+        Some(h) => entry
+            .workflow
+            .notes
+            .insert(LAST_FAILURE_HEAD_NOTE.into(), h.to_string()),
+        None => entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE),
+    };
+}
+
+fn clear_findings(entry: &mut QueueEntry) {
+    entry.workflow.notes.remove(LAST_FAILURE_NOTE);
+    entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
+}
+
+/// The fix-prompt section quoting the findings recorded at `head`. Findings from another head are stale (a later
+/// push was already checked or reviewed again), so they are left out.
+pub(crate) fn findings_section(entry: &QueueEntry, head: &str) -> String {
+    let Some(findings) = entry.workflow.notes.get(LAST_FAILURE_NOTE) else {
+        return String::new();
+    };
+    if entry
+        .workflow
+        .notes
+        .get(LAST_FAILURE_HEAD_NOTE)
+        .is_some_and(|h| !h.eq_ignore_ascii_case(head))
+    {
+        return String::new();
+    }
+    format!(
+        "\n## Findings to fix\nThe failed run at this head reported the points below. Address every one of them, \
+         and say in your final message how each was fixed.\n\n{findings}\n"
+    )
+}
 
 /// What every lane spawned for one repo shares.
 struct LaneCtx<'a> {
@@ -303,17 +363,27 @@ fn harvest_verdict(
     } else {
         entry.last_verdict = Some(v.to_string());
     }
-    let findings = tail_chars(out, 3000);
+    let findings = tail_chars(out, FINDINGS_MAX_CHARS);
     if v == "FAIL" {
-        if let Some(sha) = entry.head_sha.clone() {
-            record_failed_head(entry, &sha);
+        let head = entry.head_sha.clone();
+        if let Some(sha) = &head {
+            record_failed_head(entry, sha);
         }
         if !findings.is_empty() {
-            entry.workflow.notes.insert("last_failure".into(), findings.clone());
-            drop(host.comment_issue(entry.issue, &format!("### {stage} verdict: FAIL\n\n{findings}")));
+            record_findings(entry, head.as_deref(), &findings);
+            let at = match (entry.pr_number, head.as_deref()) {
+                (Some(pr), Some(h)) => format!(" on PR #{pr} at `{h}`"),
+                (Some(pr), None) => format!(" on PR #{pr}"),
+                (None, Some(h)) => format!(" at `{h}`"),
+                (None, None) => String::new(),
+            };
+            drop(host.comment_issue(
+                entry.issue,
+                &format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}"),
+            ));
         }
     } else {
-        entry.workflow.notes.remove("last_failure");
+        clear_findings(entry);
     }
     store.append_event(
         repo_name,
@@ -972,6 +1042,11 @@ pub fn drive_repo_with_context(
                 drop(host.post_commit_status(&head_sha, state, "drover/checks", desc));
                 if !ok {
                     record_failed_head(entry, &head_sha);
+                    record_findings(
+                        entry,
+                        Some(&head_sha),
+                        &format!("Check command `{effective_cmd}` failed:\n```\n{}\n```", tail.trim()),
+                    );
                 }
                 entry.stage = IssueStage::Checking;
                 entry.head_sha = Some(head_sha.clone());
@@ -1069,11 +1144,7 @@ pub fn drive_repo_with_context(
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
-                let failure_notes = entry
-                    .workflow
-                    .notes
-                    .get("last_failure")
-                    .map_or_default(|n| format!("\n## Latest review/check findings\n{n}\n"));
+                let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue,

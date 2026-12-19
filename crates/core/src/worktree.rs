@@ -100,6 +100,53 @@ pub fn ensure_issue_worktree(
     Ok(WorktreePaths { bare, worktree: wt })
 }
 
+/// Directory name of scheduled job `job`'s worktree: `job-<job>`, with anything but `[A-Za-z0-9_-]` turned into `_`.
+#[must_use]
+pub(crate) fn job_worktree_dir(job: &str) -> String {
+    let safe: String = job
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("job-{safe}")
+}
+
+/// Scheduled job `job`'s own worktree, `<work_dir>/<repo>/job-<job>`, detached at `origin/<integration>`.
+///
+/// Each job gets its own directory, so jobs never share (or fight over) one checkout. A clean existing worktree is
+/// moved to the latest `origin/<integration>`; a dirty one is left as the last run left it.
+pub(crate) fn ensure_job_worktree(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    job: &str,
+) -> Result<WorktreePaths> {
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let wt = work_dir.join(repo_name).join(job_worktree_dir(job));
+    let base_ref = format!("origin/{}", cfg.integration);
+    if wt.exists() {
+        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt)).is_ok_and(|s| s.trim().is_empty());
+        if clean {
+            drop(git_with_auth(cfg, &["checkout", "--detach", &base_ref], Some(&wt)));
+        }
+    } else {
+        let wt_s = wt.to_string_lossy().into_owned();
+        let start = if git_with_auth(cfg, &["rev-parse", "--verify", &base_ref], Some(&bare)).is_ok() {
+            base_ref
+        } else {
+            cfg.integration.clone()
+        };
+        git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, &start], Some(&bare))?;
+    }
+    configure_lane_hygiene(&bare, &wt);
+    Ok(WorktreePaths { bare, worktree: wt })
+}
+
 fn configure_lane_hygiene(bare: &Path, wt: &Path) {
     let claude_dir = wt.join(".claude");
     if std::fs::create_dir_all(&claude_dir).is_ok() {
@@ -279,24 +326,25 @@ mod hygiene_tests {
     use super::*;
 
     #[test]
-    fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() {
+    fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() -> Result<()> {
         let root = std::env::temp_dir().join(format!("drover-hygiene-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&root));
         let bare = root.join("repo.git");
         let wt = root.join("issue-1");
-        std::fs::create_dir_all(&bare).expect("mkdir bare");
-        std::fs::create_dir_all(&wt).expect("mkdir wt");
+        std::fs::create_dir_all(&bare)?;
+        std::fs::create_dir_all(&wt)?;
 
         configure_lane_hygiene(&bare, &wt);
         configure_lane_hygiene(&bare, &wt);
 
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(wt.join(".claude/settings.local.json")).expect("read settings"),
-        )
-        .expect("parse settings");
-        assert_eq!(settings["includeCoAuthoredBy"], serde_json::Value::Bool(false));
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(wt.join(".claude/settings.local.json"))?)?;
+        assert_eq!(
+            settings.get("includeCoAuthoredBy"),
+            Some(&serde_json::Value::Bool(false))
+        );
 
-        let exclude = std::fs::read_to_string(bare.join("info/exclude")).expect("read exclude");
+        let exclude = std::fs::read_to_string(bare.join("info/exclude"))?;
         assert_eq!(
             exclude
                 .lines()
@@ -305,5 +353,76 @@ mod hygiene_tests {
             1
         );
         drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod job_worktree_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = Command::new("git").args(args).current_dir(dir).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn commit(dir: &Path, msg: &str) -> Result<String> {
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ],
+        )?;
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn job_dir_names_are_safe() {
+        assert_eq!(job_worktree_dir("deps-audit"), "job-deps-audit");
+        assert_eq!(job_worktree_dir("../x y"), "job-___x_y");
+    }
+
+    #[test]
+    fn each_job_gets_its_own_worktree_at_the_integration_head() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("drover-job-wt-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let src = root.join("src");
+        std::fs::create_dir_all(&src)?;
+        git(&src, &["init", "-q", "-b", "staging"])?;
+        let head = commit(&src, "one")?;
+        let cfg = RepoConfig {
+            clone_url: Some(src.to_string_lossy().into_owned()),
+            ..RepoConfig::default()
+        };
+        let work = root.join("work");
+
+        let a = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
+        let b = ensure_job_worktree(&work, "demo", &cfg, "docs")?;
+        assert_eq!(a.worktree, work.join("demo/job-audit"));
+        assert_eq!(b.worktree, work.join("demo/job-docs"));
+        assert!(
+            !work.join("demo/issue-0").exists(),
+            "jobs never use the issue-0 worktree"
+        );
+        assert_eq!(git(&a.worktree, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(git(&b.worktree, &["rev-parse", "HEAD"])?, head);
+
+        // A later run moves a clean job worktree to the new integration head.
+        let next = commit(&src, "two")?;
+        let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
+        assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
     }
 }

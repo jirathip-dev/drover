@@ -5,7 +5,6 @@ crates/core/src/config.rs: pub fn resolved_clone_url: no other crate names it
 crates/core/src/config.rs: pub fn web_base: no other crate names it
 crates/core/src/db.rs: pub fn append_event: no other crate names it
 crates/core/src/db.rs: pub fn now_ts: no other crate names it
-crates/core/src/db.rs: pub fn open_memory: only tests name it
 crates/core/src/db.rs: pub fn queue_get: no other crate names it
 crates/core/src/db.rs: pub fn queue_upsert: no other crate names it
 crates/core/src/drive.rs: pub fn drive_repo: only tests name it
@@ -19,7 +18,6 @@ crates/core/src/flow.rs: pub fn is_repeated_failure: no other crate names it
 crates/core/src/flow.rs: pub fn unresolved_blockers: no other crate names it
 crates/core/src/host/anvil.rs: pub fn from_config: no other crate names it
 crates/core/src/host/anvil.rs: pub fn trigger_mirror: no other crate names it
-crates/core/src/host/fake.rs: pub struct FakeHost: only tests name it
 crates/core/src/host/forgejo.rs: pub fn from_config: no other crate names it
 crates/core/src/host/github.rs: pub fn from_config: no other crate names it
 crates/core/src/host/mod.rs: pub fn build_host: no other crate names it
@@ -30,13 +28,11 @@ crates/core/src/repo_ctx.rs: pub fn host_tools_prompt_section: no other crate na
 crates/core/src/repo_ctx.rs: pub fn policy_prompt_section: no other crate names it
 crates/core/src/repo_ctx.rs: pub fn prompt_section: no other crate names it
 crates/core/src/repo_ctx.rs: pub fn resolve_check_cmd: no other crate names it
-crates/core/src/service.rs: pub fn with_components: only tests name it
 crates/core/src/shed.rs: pub const OWNER_LABEL_KEY: no other crate names it
 crates/core/src/shed.rs: pub const OWNER_LABEL_VAL: no other crate names it
 crates/core/src/shed.rs: pub fn default_lane_name: no other crate names it
 crates/core/src/shed.rs: pub fn finish_lane: only tests name it
 crates/core/src/shed.rs: pub fn shed_socket_exists: no other crate names it
-crates/core/src/shed.rs: pub struct FakeLaneRunner: only tests name it
 crates/core/src/webhook.rs: pub fn hmac_sha256_hex: no other crate names it
 crates/core/src/worktree.rs: pub fn ensure_bare: no other crate names it
 crates/core/src/worktree.rs: pub fn ensure_issue_worktree: no other crate names it
