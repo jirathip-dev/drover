@@ -16,6 +16,8 @@ pub struct FakeState {
     pub merged_prs: Vec<(u64, String)>,
     /// `create_issue` fails for titles containing this.
     pub fail_issue_title: Option<String>,
+    /// Makes `close_issue` fail, to exercise best-effort close paths.
+    pub fail_close_issue: bool,
 }
 
 #[derive(Clone, Default)]
@@ -88,10 +90,14 @@ impl RepoHost for FakeHost {
 
     fn close_issue(&self, number: u64) -> Result<()> {
         self.with_state(|s| {
+            if s.fail_close_issue {
+                return Err(anyhow!("fake host: close_issue #{number} refused"));
+            }
             if let Some(i) = s.issues.get_mut(&number) {
                 i.state = "closed".into();
             }
-        })
+            Ok(())
+        })?
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {

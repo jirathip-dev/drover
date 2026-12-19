@@ -235,6 +235,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ui_serves_root_pwa_manifest_and_icons_from_ui_dir() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-pwa-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let files = [
+            ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+            ("icon-180.png", "image/png"),
+            ("icon-192.png", "image/png"),
+            ("icon-512.png", "image/png"),
+            ("favicon.ico", "image/x-icon"),
+        ];
+        for (name, _) in files {
+            std::fs::write(dir.join(name), format!("bytes:{name}"))?;
+        }
+        let (app, _) = build_router_with_ui(test_service()?, Some(dir.clone()));
+        for (name, ctype) in files {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(format!("/{name}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(resp.status(), StatusCode::OK, "{name}");
+            let got = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
+            assert_eq!(got, Some(ctype), "{name}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await?;
+            assert_eq!(bytes.as_ref(), format!("bytes:{name}").as_bytes());
+        }
+        std::fs::remove_dir_all(&dir)?;
+
+        // Without a ui_dir the assets are absent rather than a server error.
+        let (bare, _) = build_router(test_service()?);
+        let resp = bare
+            .oneshot(Request::builder().uri("/manifest.webmanifest").body(Body::empty())?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn mcp_http_enforces_bearer_key_and_dispatches_tools() -> Result<()> {
         let svc = test_service()?;
         let token = svc.create_agent_key("t3-code")?;

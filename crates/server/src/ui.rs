@@ -16,6 +16,13 @@ pub fn router() -> Router<AppState> {
         .route("/board.css", get(board_css))
         .route("/app.js", get(app_js))
         .route("/scene.js", get(scene_js))
+        .route("/build.js", get(build_js))
+        .route("/{file}", get(root_file))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon-180.png", get(icon_180))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/favicon.ico", get(favicon))
         .route("/packs/{*path}", get(pack_asset))
         .route("/schemes/{*path}", get(scheme_asset))
         .route("/assets/{*path}", get(asset))
@@ -40,6 +47,8 @@ fn content_type_for(rel: &str) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("json") => "application/json; charset=utf-8",
         Some("png") => "image/png",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
+        Some("ico") => "image/x-icon",
         Some("html") => "text/html; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -87,6 +96,26 @@ async fn scene_js(State(st): State<AppState>) -> Response {
     serve_rel(st.ui_dir.as_deref(), "scene.js")
 }
 
+async fn manifest(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "manifest.webmanifest")
+}
+
+async fn icon_180(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "icon-180.png")
+}
+
+async fn icon_192(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "icon-192.png")
+}
+
+async fn icon_512(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "icon-512.png")
+}
+
+async fn favicon(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "favicon.ico")
+}
+
 async fn pack_asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
     serve_rel(st.ui_dir.as_deref(), &format!("packs/{path}"))
 }
@@ -97,4 +126,15 @@ async fn scheme_asset(State(st): State<AppState>, Path(path): Path<String>) -> R
 
 async fn asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
     serve_rel(st.ui_dir.as_deref(), &path)
+}
+
+async fn build_js(State(st): State<AppState>) -> Response {
+    serve_rel(st.ui_dir.as_deref(), "build.js")
+}
+
+async fn root_file(State(st): State<AppState>, Path(file): Path<String>) -> Response {
+    if file.contains('/') || file.contains('\\') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_rel(st.ui_dir.as_deref(), &file)
 }

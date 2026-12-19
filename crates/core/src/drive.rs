@@ -6,7 +6,7 @@ use crate::flow::{
 };
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, UpdateConflict};
+use crate::model::{CheckState, HostPr, IssueStage, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, PARK_OPTION};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, LaneRunner, SpawnSpec};
 use crate::worktree::{
@@ -240,8 +240,38 @@ fn stage_notes_section(entry: &QueueEntry) -> String {
     out
 }
 
+/// Close a merged issue on the host. A failure does not stop the merge bookkeeping, but it is logged as a
+/// `close-issue-failed` event and a report line so the still-open issue is visible.
+fn close_issue_best_effort(
+    host: &dyn RepoHost,
+    store: &Store,
+    actor: &str,
+    entry: &QueueEntry,
+    report: &mut DriveReport,
+) -> Result<()> {
+    if let Err(e) = host.close_issue(entry.issue) {
+        store.append_event(
+            &entry.repo,
+            Some(entry.issue),
+            "close-issue-failed",
+            actor,
+            &json!({"error": e.to_string()}),
+        )?;
+        report.actions.push(format!(
+            "{}#{}: closing the issue on the host failed: {e}",
+            entry.repo, entry.issue
+        ));
+    }
+    Ok(())
+}
+
 /// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, host comments, entry and report"
+)]
 fn harvest_verdict(
+    host: &dyn RepoHost,
     store: &Store,
     repo_name: &str,
     actor: &str,
@@ -269,17 +299,24 @@ fn harvest_verdict(
     } else {
         entry.last_verdict = Some(v.to_string());
     }
+    let findings = tail_chars(out, 3000);
     if v == "FAIL" {
         if let Some(sha) = entry.head_sha.clone() {
             record_failed_head(entry, &sha);
         }
+        if !findings.is_empty() {
+            entry.workflow.notes.insert("last_failure".into(), findings.clone());
+            drop(host.comment_issue(entry.issue, &format!("### {stage} verdict: FAIL\n\n{findings}")));
+        }
+    } else {
+        entry.workflow.notes.remove("last_failure");
     }
     store.append_event(
         repo_name,
         Some(entry.issue),
         &format!("{stage}-verdict"),
         actor,
-        &json!({"verdict": v, "head_sha": entry.head_sha}),
+        &json!({"verdict": v, "head_sha": entry.head_sha, "tail": tail_chars(out, 1200)}),
     )?;
     report
         .actions
@@ -484,7 +521,7 @@ pub fn drive_repo_with_context(
         };
         let out = lanes.read_lane(&lane_name, tail_lines).unwrap_or_default();
         if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
-            harvest_verdict(store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
+            harvest_verdict(host, store, repo_name, actor, entry, &lane_name, &out, &mut report)?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
             harvest_pre_impl(host, store, actor, entry, &out, &mut report)?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
@@ -500,7 +537,7 @@ pub fn drive_repo_with_context(
             if entry.stage == IssueStage::Impl && !has_open_pr {
                 entry.round += 1;
                 if entry.round >= cfg.max_rounds {
-                    drop(store.create_ask(
+                    drop(store.open_or_reuse_ask(
                         repo_name,
                         Some(entry.issue),
                         "owner",
@@ -508,7 +545,7 @@ pub fn drive_repo_with_context(
                             "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
                             entry.issue, entry.round
                         ),
-                        &["Retry impl lane".into(), "Park issue".into()],
+                        &["Retry impl lane".into(), PARK_OPTION.into()],
                         actor,
                     ));
                     entry.stage = IssueStage::WaitingAsk;
@@ -630,6 +667,8 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::MarkMerged => {
+                // Best-effort: a PR merged outside drover still closes its issue on the host.
+                close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -893,8 +932,13 @@ pub fn drive_repo_with_context(
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let failure_notes = entry
+                    .workflow
+                    .notes
+                    .get("last_failure")
+                    .map_or_default(|n| format!("\n## Latest review/check findings\n{n}\n"));
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{}\nFix the issue, run tests, and push to `{branch}`.",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}\nFix the issue, run tests, and push to `{branch}`.",
                     entry.issue,
                     ctx.conventions("fix", &cwd),
                 );
@@ -959,6 +1003,8 @@ pub fn drive_repo_with_context(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
                 ));
+                // Best-effort: hosts merging into a non-default branch do not auto-close `Fixes #N`.
+                close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
@@ -991,7 +1037,8 @@ pub fn drive_repo_with_context(
                 ));
             }
             FlowAction::EscalateAsk { question, options } => {
-                let ask = store.create_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
+                let ask =
+                    store.open_or_reuse_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
                 entry.stage = IssueStage::WaitingAsk;
                 entry.waiting = Some(format!("ask {}", ask.id));
                 entry.updated_at = Store::now_ts();
