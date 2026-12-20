@@ -1,5 +1,5 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
-use crate::db::Store;
+use crate::db::{PendingDriveAsk, Store, StoreAccess};
 use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
     stage_feedback_key, FlowAction, IssueFacts, PreImplStage,
@@ -9,8 +9,8 @@ use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
-    CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE,
-    PARK_OPTION,
+    AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict,
+    FLEET_SCOPE, PARK_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
@@ -269,8 +269,19 @@ pub(crate) struct LaneCtx<'a> {
     pub(crate) lanes: &'a dyn LaneRunner,
     host_tools: &'a [HostToolConfig],
     policy_file: Option<&'a Path>,
-    pub(crate) store: &'a Store,
+    pub(crate) store: StoreAccess<'a>,
     accounts: LaneAccounts<'a>,
+}
+
+/// Parameters for [`LaneCtx::claim_and_spawn`].
+pub(crate) struct SpawnRequest<'a> {
+    pub(crate) expected_stage: IssueStage,
+    pub(crate) target_stage: IssueStage,
+    pub(crate) role: &'a str,
+    pub(crate) cwd: PathBuf,
+    pub(crate) prompt: String,
+    pub(crate) reviewer: bool,
+    pub(crate) actor: &'a str,
 }
 
 impl LaneCtx<'_> {
@@ -285,7 +296,7 @@ impl LaneCtx<'_> {
     }
 
     /// Spawn the `role` lane for `issue`; reviewer roles use the review agent/model/effort. Returns the lane name.
-    pub(crate) fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
+    fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
         let cfg = self.cfg;
         let (agent, model, effort) = if reviewer {
             (
@@ -314,6 +325,70 @@ impl LaneCtx<'_> {
             mcp_servers,
         })?;
         Ok(name)
+    }
+
+    /// Atomically claim `entry` (`expected_stage -> target_stage`), spawn its Shed lane, and commit `entry` +
+    /// optional event in one transaction.
+    ///
+    /// - Returns `Ok(None)` without calling Shed if `entry` was concurrently parked, removed, changed stage, given
+    ///   an open ask, given an unresolved blocker, or already has a lane.
+    /// - Rolls back the claim to `expected_stage` if spawning fails.
+    /// - Closes the newly spawned lane if the row was concurrently removed while Shed was spawning it (or on DB error).
+    pub(crate) fn claim_and_spawn<S: std::hash::BuildHasher>(
+        &self,
+        entry: &mut QueueEntry,
+        req: SpawnRequest<'_>,
+        done_issues: &HashSet<u64, S>,
+        prepare_commit: impl FnOnce(&mut QueueEntry),
+        make_event: impl FnOnce(&str) -> Option<(String, serde_json::Value)>,
+    ) -> Result<Option<String>> {
+        let Some(claim) = self.store.with(|s| {
+            s.queue_claim_spawn(
+                self.repo_name,
+                entry.issue,
+                req.expected_stage,
+                req.target_stage,
+                done_issues,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let lane_name = match self.spawn(entry.issue, req.role, req.cwd, req.prompt, req.reviewer) {
+            Ok(name) => name,
+            Err(err) => {
+                drop(self.store.with(|s| {
+                    s.queue_release_spawn(
+                        self.repo_name,
+                        entry.issue,
+                        req.target_stage,
+                        req.expected_stage,
+                        claim.prev_waiting.as_deref(),
+                    )
+                }));
+                return Err(err);
+            }
+        };
+        entry.stage = req.target_stage;
+        entry.lane = Some(lane_name.clone());
+        entry.updated_at = Store::now_ts();
+        prepare_commit(entry);
+        let ev = make_event(&lane_name);
+        let commit_res = self.store.with(|s| {
+            let ev_ref = ev.as_ref().map(|(k, v)| (k.as_str(), v));
+            s.queue_commit_spawn(entry, ev_ref, req.actor)
+        });
+        match commit_res {
+            Ok(true) => Ok(Some(lane_name)),
+            Ok(false) => {
+                drop(self.lanes.close_lane(&lane_name));
+                Ok(None)
+            }
+            Err(err) => {
+                drop(self.lanes.close_lane(&lane_name));
+                Err(err)
+            }
+        }
     }
 }
 
@@ -410,19 +485,21 @@ pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
 /// `close-issue-failed` event and a report line so the still-open issue is visible.
 pub(crate) fn close_issue_best_effort(
     host: &dyn RepoHost,
-    store: &Store,
+    store: StoreAccess<'_>,
     actor: &str,
     entry: &QueueEntry,
     report: &mut DriveReport,
 ) -> Result<()> {
     if let Err(e) = host.close_issue(entry.issue) {
-        store.append_event(
-            &entry.repo,
-            Some(entry.issue),
-            "close-issue-failed",
-            actor,
-            &json!({"error": e.to_string()}),
-        )?;
+        store.with(|s| {
+            s.append_event(
+                &entry.repo,
+                Some(entry.issue),
+                "close-issue-failed",
+                actor,
+                &json!({"error": e.to_string()}),
+            )
+        })?;
         report.actions.push(format!(
             "{}#{}: closing the issue on the host failed: {e}",
             entry.repo, entry.issue
@@ -432,13 +509,34 @@ pub(crate) fn close_issue_best_effort(
 }
 
 /// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
+fn record_fail_verdict(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str, findings: &str) {
+    let head = entry.head_sha.clone();
+    if let Some(sha) = &head {
+        record_failed_head(entry, sha);
+    }
+    if findings.is_empty() {
+        return;
+    }
+    record_findings(entry, head.as_deref(), findings);
+    let at = match (entry.pr_number, head.as_deref()) {
+        (Some(pr), Some(h)) => format!(" on PR #{pr} at `{h}`"),
+        (Some(pr), None) => format!(" on PR #{pr}"),
+        (None, Some(h)) => format!(" at `{h}`"),
+        (None, None) => String::new(),
+    };
+    drop(host.comment_issue(
+        entry.issue,
+        &format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}"),
+    ));
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "harvest helper updates store, host comments, entry and report"
 )]
 fn harvest_verdict(
     host: &dyn RepoHost,
-    store: &Store,
+    store: StoreAccess<'_>,
     repo_name: &str,
     actor: &str,
     entry: &mut QueueEntry,
@@ -446,17 +544,25 @@ fn harvest_verdict(
     out: &str,
     max_rounds: u32,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
     let Some(v) = parse_review_verdict(out) else {
-        store.append_event(
-            repo_name,
-            Some(entry.issue),
+        let ev = (
             "lane-ended",
+            json!({"lane": lane_name, "stage": stage, "note": "no verdict emitted", "round": entry.round.saturating_add(1)}),
+        );
+        return count_failed_lane_round(
+            store,
             actor,
-            &json!({"lane": lane_name, "stage": stage, "note": "no verdict emitted", "round": entry.round.saturating_add(1)}),
-        )?;
-        return count_failed_lane_round(store, actor, entry, lane_name, "no verdict emitted", max_rounds, report);
+            entry,
+            lane_name,
+            "no verdict emitted",
+            ev,
+            max_rounds,
+            report,
+            opened_asks,
+        );
     };
     if entry.stage == IssueStage::Verify {
         entry.workflow.verify = entry
@@ -468,33 +574,13 @@ fn harvest_verdict(
     }
     let findings = tail_chars(out, FINDINGS_MAX_CHARS);
     if v == "FAIL" {
-        let head = entry.head_sha.clone();
-        if let Some(sha) = &head {
-            record_failed_head(entry, sha);
-        }
-        if !findings.is_empty() {
-            record_findings(entry, head.as_deref(), &findings);
-            let at = match (entry.pr_number, head.as_deref()) {
-                (Some(pr), Some(h)) => format!(" on PR #{pr} at `{h}`"),
-                (Some(pr), None) => format!(" on PR #{pr}"),
-                (None, Some(h)) => format!(" at `{h}`"),
-                (None, None) => String::new(),
-            };
-            drop(host.comment_issue(
-                entry.issue,
-                &format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}"),
-            ));
-        }
+        record_fail_verdict(host, entry, stage, &findings);
     } else {
         clear_findings(entry);
     }
-    store.append_event(
-        repo_name,
-        Some(entry.issue),
-        &format!("{stage}-verdict"),
-        actor,
-        &json!({"verdict": v, "head_sha": entry.head_sha, "tail": tail_chars(out, 1200)}),
-    )?;
+    let kind = format!("{stage}-verdict");
+    let data = json!({"verdict": v, "head_sha": entry.head_sha, "tail": tail_chars(out, 1200)});
+    store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[(&kind, data)], actor))?;
     report
         .actions
         .push(format!("{repo_name}#{}: harvested {stage} verdict {v}", entry.issue));
@@ -505,41 +591,53 @@ fn harvest_verdict(
 ///
 /// The stage stays where it is, so the next tick spawns the lane again; once `max_rounds` attempts are spent the
 /// issue waits on an owner ask instead of respawning forever. Retrying from that ask allows one more attempt.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "escalation helper updates store, entry, report, and newly opened asks"
+)]
 fn count_failed_lane_round(
-    store: &Store,
+    store: StoreAccess<'_>,
     actor: &str,
     entry: &mut QueueEntry,
     lane_name: &str,
     why: &str,
+    event: (&str, serde_json::Value),
     max_rounds: u32,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
     entry.round = entry.round.saturating_add(1);
     if entry.round < max_rounds {
+        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[event], actor))?;
         report.actions.push(format!(
             "{}#{}: {stage} stage left undone ({why}); round {}/{max_rounds}, respawning next tick",
             entry.repo, entry.issue, entry.round
         ));
         return Ok(());
     }
-    let ask = store.open_or_reuse_ask(
-        &entry.repo,
-        Some(entry.issue),
-        "owner",
-        &format!(
-            "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {} round(s) — how should we proceed?",
-            entry.repo, entry.issue, entry.round
-        ),
-        &[format!("Retry {stage} lane"), PARK_OPTION.into()],
-        actor,
-    )?;
-    report.actions.push(format!(
-        "{}#{}: {stage} stage left undone ({why}); {} round(s) spent, escalated ask {}",
-        entry.repo, entry.issue, entry.round, ask.id
-    ));
-    entry.stage = IssueStage::WaitingAsk;
-    entry.waiting = Some(format!("ask {}", ask.id));
+    let prompt = format!(
+        "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {} round(s) — how should we proceed?",
+        entry.repo, entry.issue, entry.round
+    );
+    let options = [format!("Retry {stage} lane"), PARK_OPTION.into()];
+    let pending = PendingDriveAsk::Standard {
+        kind: "owner",
+        question: &prompt,
+        options: &options,
+        waiting: None,
+    };
+    if let Some((ask, created)) =
+        store.with(|s| s.queue_save_drive_with_ask(entry, Some(pending), Some(lane_name), &[event], actor))?
+    {
+        if created {
+            opened_asks.push(ask.clone());
+        }
+        report.actions.push(format!(
+            "{}#{}: {stage} stage left undone ({why}); {} round(s) spent, escalated ask {}",
+            entry.repo, entry.issue, entry.round, ask.id
+        ));
+    }
     Ok(())
 }
 
@@ -551,42 +649,9 @@ fn count_failed_lane_round(
 /// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event) and counts
 /// as a failed round (see [`count_failed_lane_round`]): an impl lane must never start without the notes, and a
 /// rethink issue's children must never be closed on a design nobody wrote.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "harvest helper updates store, host comments, entry and report"
-)]
-fn harvest_pre_impl(
-    host: &dyn RepoHost,
-    store: &Store,
-    actor: &str,
-    entry: &mut QueueEntry,
-    lane_name: &str,
-    out: Result<String>,
-    max_rounds: u32,
-    approve: bool,
-    cwd: &Path,
-    report: &mut DriveReport,
-) -> Result<()> {
-    let stage = entry.stage.as_str();
-    let out = match out {
-        Ok(out) if !out.trim().is_empty() => out,
-        other => {
-            let why = other.map_or_else(
-                |e| format!("lane output unreadable: {e:#}"),
-                |_| "no notes emitted".into(),
-            );
-            store.append_event(
-                &entry.repo,
-                Some(entry.issue),
-                "stage-empty",
-                actor,
-                &json!({"stage": stage, "note": why, "round": entry.round.saturating_add(1)}),
-            )?;
-            return count_failed_lane_round(store, actor, entry, lane_name, &why, max_rounds, report);
-        }
-    };
+fn apply_pre_impl_notes(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str, out: &str) -> String {
     if entry.stage == IssueStage::Architect {
-        let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out.as_str()]).into_iter().collect();
+        let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out]).into_iter().collect();
         keep.sort_unstable();
         if keep.is_empty() {
             entry.workflow.notes.remove(ARCHITECT_NOT_FIXED_NOTE);
@@ -598,47 +663,108 @@ fn harvest_pre_impl(
             );
         }
     }
-    let notes = tail_chars(&out, STAGE_NOTES_MAX_CHARS);
+    let notes = tail_chars(out, STAGE_NOTES_MAX_CHARS);
     drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
     entry.workflow.notes.insert(stage.to_string(), notes.clone());
     if !entry.workflow.done.iter().any(|d| d == stage) {
         entry.workflow.done.push(stage.to_string());
     }
-    store.append_event(
-        &entry.repo,
-        Some(entry.issue),
+    if let Some(pre) = PreImplStage::from_role(stage) {
+        entry.workflow.notes.remove(&stage_feedback_key(pre));
+    }
+    notes
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, host comments, entry and report"
+)]
+fn harvest_pre_impl(
+    host: &dyn RepoHost,
+    store: StoreAccess<'_>,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    out: Result<String>,
+    max_rounds: u32,
+    approve: bool,
+    images: &[String],
+    report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<()> {
+    let stage = entry.stage.as_str();
+    let out = match out {
+        Ok(out) if !out.trim().is_empty() => out,
+        other => {
+            let why = other.map_or_else(
+                |e| format!("lane output unreadable: {e:#}"),
+                |_| "no notes emitted".into(),
+            );
+            let ev = (
+                "stage-empty",
+                json!({"stage": stage, "note": why, "round": entry.round.saturating_add(1)}),
+            );
+            return count_failed_lane_round(
+                store,
+                actor,
+                entry,
+                lane_name,
+                &why,
+                ev,
+                max_rounds,
+                report,
+                opened_asks,
+            );
+        }
+    };
+    let notes = apply_pre_impl_notes(host, entry, stage, &out);
+    let stage_done = (
         "stage-done",
-        actor,
-        &json!({"stage": stage, "has_notes": entry.workflow.notes.contains_key(stage)}),
-    )?;
+        json!({"stage": stage, "has_notes": entry.workflow.notes.contains_key(stage)}),
+    );
+    if let Some(pre) = PreImplStage::from_role(stage).filter(|_| approve) {
+        open_stage_approval(
+            store,
+            actor,
+            entry,
+            lane_name,
+            pre,
+            &notes,
+            images,
+            stage_done,
+            report,
+            opened_asks,
+        )?;
+    } else {
+        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[stage_done], actor))?;
+    }
     report
         .actions
         .push(format!("{}#{}: harvested {stage} stage", entry.repo, entry.issue));
-    let Some(pre) = PreImplStage::from_role(stage) else {
-        return Ok(());
-    };
-    entry.workflow.notes.remove(&stage_feedback_key(pre));
-    if approve {
-        open_stage_approval(store, actor, entry, pre, &notes, cwd, report)?;
-    }
     Ok(())
 }
 
 /// Most characters of a stage's notes quoted on its approval ask; the full notes are on the issue.
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 2_000;
 
-/// Pause `entry` on the owner approval ask for its finished `stage`, with the stage's mockups attached.
+/// Atomically persist `entry`'s finished `stage` and pause it on the owner approval ask with mockups attached.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "approval ask helper updates store, entry, report, and newly opened asks"
+)]
 fn open_stage_approval(
-    store: &Store,
+    store: StoreAccess<'_>,
     actor: &str,
     entry: &mut QueueEntry,
+    lane_name: &str,
     stage: PreImplStage,
     notes: &str,
-    cwd: &Path,
+    images: &[String],
+    stage_done: (&str, serde_json::Value),
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
     let name = stage.as_str();
-    let images = design_images(cwd);
     let attached = match images.len() {
         0 => String::new(),
         1 => " (1 mockup attached)".into(),
@@ -651,16 +777,87 @@ fn open_stage_approval(
         entry.issue,
         tail_chars(notes, APPROVAL_SUMMARY_MAX_CHARS),
     );
-    let ask = store.open_stage_approval_ask(&entry.repo, entry.issue, stage, &question, &images, actor)?;
-    entry.stage = IssueStage::WaitingAsk;
-    entry.waiting = Some(format!("ask {}", ask.id));
-    report.actions.push(format!(
-        "{}#{}: {name} stage awaits owner approval, opened ask {} with {} image(s)",
-        entry.repo,
-        entry.issue,
-        ask.id,
-        ask.images.len()
-    ));
+    let pending = PendingDriveAsk::StageApproval {
+        stage,
+        question: &question,
+        images,
+    };
+    if let Some((ask, created)) =
+        store.with(|s| s.queue_save_drive_with_ask(entry, Some(pending), Some(lane_name), &[stage_done], actor))?
+    {
+        if created {
+            opened_asks.push(ask.clone());
+        }
+        report.actions.push(format!(
+            "{}#{}: {name} stage awaits owner approval, opened ask {} with {} image(s)",
+            entry.repo,
+            entry.issue,
+            ask.id,
+            ask.images.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Record a finished `impl` or `fix` lane, escalating atomically with the queue update once `max_rounds` impl
+/// attempts end without opening a PR.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "harvest helper updates store, entry, and newly opened asks"
+)]
+fn harvest_impl_or_fix(
+    store: StoreAccess<'_>,
+    repo_name: &str,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    all_prs: &[HostPr],
+    max_rounds: u32,
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<()> {
+    let has_open_pr = entry
+        .pr_number
+        .and_then(|n| {
+            all_prs
+                .iter()
+                .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
+        })
+        .is_some()
+        || match_pr_for_issue(entry.issue, all_prs).is_some();
+    let mut prompt = String::new();
+    let options = ["Retry impl lane".to_string(), PARK_OPTION.to_string()];
+    let escalate = if entry.stage == IssueStage::Impl && !has_open_pr {
+        entry.round += 1;
+        if entry.round >= max_rounds {
+            prompt = format!(
+                "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
+                entry.issue, entry.round
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let pending = escalate.then_some(PendingDriveAsk::Standard {
+        kind: "owner",
+        question: &prompt,
+        options: &options,
+        waiting: Some("waiting on owner ask"),
+    });
+    let event_stage = if escalate { IssueStage::WaitingAsk } else { entry.stage };
+    let ev = (
+        "lane-ended",
+        json!({"lane": lane_name, "stage": event_stage.as_str(), "has_open_pr": has_open_pr}),
+    );
+    if let Some((ask, created)) =
+        store.with(|s| s.queue_save_drive_with_ask(entry, pending, Some(lane_name), &[ev], actor))?
+    {
+        if created {
+            opened_asks.push(ask);
+        }
+    }
     Ok(())
 }
 
@@ -692,30 +889,29 @@ const DESIGN_IMAGES_DIR: &str = "docs/design";
 /// [`crate::rethink::FOLLOW_THROUGH_PENDING`] instead, so the next tick retries it and its children stay blocked.
 #[allow(
     clippy::too_many_arguments,
-    reason = "drive-loop helper threads the store, host, report and touched set it updates"
+    reason = "drive-loop helper threads the store, host and report it updates"
 )]
 fn close_rethink_children(
     repo_name: &str,
-    store: &Store,
+    store: StoreAccess<'_>,
     host: &dyn RepoHost,
     entry: &mut QueueEntry,
     pr_number: u64,
     actor: &str,
     report: &mut DriveReport,
-    touched: &mut HashSet<u64>,
 ) -> Result<()> {
     let notes: Vec<&str> = ["architect", ARCHITECT_NOT_FIXED_NOTE]
         .iter()
         .filter_map(|k| entry.workflow.notes.get(*k).map(String::as_str))
         .collect();
-    let failures = match crate::rethink::on_merged(repo_name, store, host, entry.issue, pr_number, &notes, actor) {
-        Ok(done) => {
-            report.actions.extend(done.actions);
-            touched.extend(done.touched);
-            done.failures
-        }
-        Err(e) => vec![format!("{e:#}")],
-    };
+    let failures =
+        match crate::rethink::on_merged_with_access(repo_name, store, host, entry.issue, pr_number, &notes, actor) {
+            Ok(done) => {
+                report.actions.extend(done.actions);
+                done.failures
+            }
+            Err(e) => vec![format!("{e:#}")],
+        };
     let pending = !failures.is_empty();
     for f in &failures {
         report.actions.push(format!(
@@ -727,7 +923,7 @@ fn close_rethink_children(
     if pending != was_pending {
         entry.waiting = pending.then(|| crate::rethink::FOLLOW_THROUGH_PENDING.to_string());
         entry.updated_at = Store::now_ts();
-        store.queue_upsert(entry)?;
+        store.with(|s| s.queue_save_drive(entry))?;
     }
     Ok(())
 }
@@ -770,9 +966,13 @@ fn open_pr_facts(
 }
 
 /// Run a [`FlowAction::Update`]: move the entry to the pushed merge, or record the conflict the next fix round resolves.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "update helper threads lane context, store, worktrees, entry and report"
+)]
 fn run_update(
     ctx: &LaneCtx,
-    store: &Store,
+    store: StoreAccess<'_>,
     worktrees: &dyn WorktreeManager,
     actor: &str,
     entry: &mut QueueEntry,
@@ -814,8 +1014,10 @@ fn run_update(
         }
     };
     entry.updated_at = Store::now_ts();
-    store.queue_upsert(entry)?;
-    store.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+    store.with(|s| {
+        s.queue_save_drive(entry)?;
+        s.append_event(repo_name, Some(entry.issue), kind, actor, &note)
+    })?;
     report.actions.push(format!(
         "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
         entry.issue
@@ -835,6 +1037,12 @@ fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str,
     }
 }
 
+enum PreMerge {
+    Hold(LandHold),
+    Abort,
+    Proceed,
+}
+
 pub fn drive_repo(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -844,10 +1052,11 @@ pub fn drive_repo(
     worktrees: &dyn WorktreeManager,
     actor: &str,
 ) -> Result<DriveReport> {
+    let mut opened_asks = Vec::new();
     drive_repo_with_context(
         repo_name,
         cfg,
-        store,
+        StoreAccess::Direct(store),
         host,
         lanes,
         worktrees,
@@ -856,17 +1065,21 @@ pub fn drive_repo(
         None,
         LaneAccounts::default(),
         None,
+        &mut opened_asks,
     )
 }
 
+/// Drive `repo_name`, acquiring `store` only around SQLite operations so slow checks, git, shed, and host HTTP calls
+/// never block concurrent API writes. Newly opened asks are appended to `opened_asks` so the caller can push them
+/// without diffing `list_asks` across concurrent writes.
 #[allow(
     clippy::too_many_arguments,
-    reason = "pure orchestration entrypoint passes host_tools and policy alongside store/host/lanes"
+    reason = "orchestration core threads store access, host, lanes, worktrees, and context"
 )]
-pub fn drive_repo_with_context(
+pub(crate) fn drive_repo_with_context(
     repo_name: &str,
     cfg: &RepoConfig,
-    store: &Store,
+    store: StoreAccess<'_>,
     host: &dyn RepoHost,
     lanes: &dyn LaneRunner,
     worktrees: &dyn WorktreeManager,
@@ -875,6 +1088,7 @@ pub fn drive_repo_with_context(
     policy_file: Option<&Path>,
     accounts: LaneAccounts<'_>,
     mut heavy: Option<&mut HeavySlots>,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -885,7 +1099,7 @@ pub fn drive_repo_with_context(
         return Ok(report);
     }
 
-    let mut entries = store.queue_list(Some(repo_name), true)?;
+    let mut entries = store.with(|s| s.queue_list(Some(repo_name), true))?;
     let all_prs = host.list_prs(false)?;
     let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
 
@@ -922,10 +1136,9 @@ pub fn drive_repo_with_context(
         };
         let Some(lane) = lane_by_name.get(&lane_name) else {
             // Lane disappeared from shed — clear stale reference so flow can recover.
-            store.lane_watch_forget(&lane_name)?;
             entry.lane = None;
             entry.updated_at = Store::now_ts();
-            store.queue_upsert(entry)?;
+            store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
             continue;
         };
         if lane.is_live() {
@@ -940,6 +1153,16 @@ pub fn drive_repo_with_context(
         };
         // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
         let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
+        let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
+            design_images(&PathBuf::from(&lane.cwd))
+        } else {
+            Vec::new()
+        };
+        // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
+        // opened ask and its `WaitingAsk` queue update.
+        drop(lanes.close_lane(&lane_name));
+        entry.lane = None;
+        entry.updated_at = Store::now_ts();
         if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
             let (out, why) = match &read {
                 Ok(out) => (
@@ -949,6 +1172,7 @@ pub fn drive_repo_with_context(
                 Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
             };
             spike_ctx.finish(entry, out, &why, &mut report)?;
+            store.with(|s| s.lane_watch_forget(&lane_name))?;
         } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
             let out = read.unwrap_or_default();
             harvest_verdict(
@@ -961,9 +1185,9 @@ pub fn drive_repo_with_context(
                 &out,
                 cfg.max_rounds,
                 &mut report,
+                opened_asks,
             )?;
         } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            let cwd = PathBuf::from(&lane.cwd);
             harvest_pre_impl(
                 host,
                 store,
@@ -973,50 +1197,24 @@ pub fn drive_repo_with_context(
                 read,
                 cfg.max_rounds,
                 cfg.approve_pre_impl,
-                &cwd,
+                &images,
                 &mut report,
+                opened_asks,
             )?;
         } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
-            let has_open_pr = entry
-                .pr_number
-                .and_then(|n| {
-                    all_prs
-                        .iter()
-                        .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
-                })
-                .is_some()
-                || match_pr_for_issue(entry.issue, &all_prs).is_some();
-            if entry.stage == IssueStage::Impl && !has_open_pr {
-                entry.round += 1;
-                if entry.round >= cfg.max_rounds {
-                    drop(store.open_or_reuse_ask(
-                        repo_name,
-                        Some(entry.issue),
-                        "owner",
-                        &format!(
-                            "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
-                            entry.issue, entry.round
-                        ),
-                        &["Retry impl lane".into(), PARK_OPTION.into()],
-                        actor,
-                    ));
-                    entry.stage = IssueStage::WaitingAsk;
-                    entry.waiting = Some("waiting on owner ask".into());
-                }
-            }
-            store.append_event(
+            harvest_impl_or_fix(
+                store,
                 repo_name,
-                Some(entry.issue),
-                "lane-ended",
                 actor,
-                &json!({"lane": lane_name, "stage": entry.stage.as_str(), "has_open_pr": has_open_pr}),
+                entry,
+                &lane_name,
+                &all_prs,
+                cfg.max_rounds,
+                opened_asks,
             )?;
+        } else {
+            store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
         }
-        drop(lanes.close_lane(&lane_name));
-        store.lane_watch_forget(&lane_name)?;
-        entry.lane = None;
-        entry.updated_at = Store::now_ts();
-        store.queue_upsert(entry)?;
     }
 
     // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
@@ -1029,27 +1227,15 @@ pub fn drive_repo_with_context(
         actor,
         now: Store::now_ts(),
     };
-    watch_lanes(&watch, &mut entries, &lane_by_name, &mut report)?;
+    watch_lanes(&watch, &mut entries, &lane_by_name, &mut report, opened_asks)?;
     spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
     // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
-    let open_asks = store.list_asks(Some(repo_name), true)?;
-
-    // Entries a merged rethink issue closed or unblocked this tick; their snapshot copies are stale.
-    let mut touched: HashSet<u64> = HashSet::new();
+    let open_asks = store.with(|s| s.list_asks(Some(repo_name), true))?;
 
     // Retry rethink follow-through that failed on an earlier tick.
     for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
         if let Some(pr_number) = entry.pr_number {
-            close_rethink_children(
-                repo_name,
-                store,
-                host,
-                entry,
-                pr_number,
-                actor,
-                &mut report,
-                &mut touched,
-            )?;
+            close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
         }
     }
 
@@ -1076,11 +1262,15 @@ pub fn drive_repo_with_context(
     let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
 
     for entry in &mut entries {
-        if touched.contains(&entry.issue) {
-            if let Some(fresh) = store.queue_get(repo_name, entry.issue)? {
-                *entry = fresh;
-            }
-        }
+        // Reload fresh entry and open-ask flag from one SQLite snapshot so a concurrent `answer_ask` can never
+        // split the two reads (stale `entry` with `open_ask = false`), and concurrent edits or rethink
+        // follow-through on earlier entries are never clobbered.
+        let Some((fresh, open_ask)) = store.with(|s| s.queue_get_with_open_ask(repo_name, entry.issue))? else {
+            continue;
+        };
+        *entry = fresh;
+        let loaded_stage = entry.stage;
+        let had_pr = entry.pr_number.is_some();
         if entry.stage.is_terminal() {
             continue;
         }
@@ -1115,8 +1305,13 @@ pub fn drive_repo_with_context(
             }
         }
 
+        // Parked issues and issues with an open ask always resolve to `FlowAction::Wait`; skip host lookups so we
+        // don't hold a stale snapshot across network I/O.
+        let hold_wait = entry.stage == IssueStage::Parked || open_ask;
         let checks = match &matched_pr {
-            Some(pr) if pr.state.eq_ignore_ascii_case("open") => host.pr_checks(pr).unwrap_or(CheckState::None),
+            Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
+                host.pr_checks(pr).unwrap_or(CheckState::None)
+            }
             _ => CheckState::None,
         };
 
@@ -1126,12 +1321,10 @@ pub fn drive_repo_with_context(
             .and_then(|name| lane_by_name.get(name))
             .is_some_and(LaneInfo::is_live);
 
-        let open_ask = open_asks.iter().any(|a| a.issue == Some(entry.issue));
-
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
 
-        let pre_impl = if pre_impl_enabled && !is_spike && matched_pr.is_none() && !lane_live {
+        let pre_impl = if !hold_wait && pre_impl_enabled && !is_spike && matched_pr.is_none() && !lane_live {
             // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
             match host.get_issue(entry.issue) {
                 Ok(issue) => next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &issue.labels, &entry.workflow.done),
@@ -1176,22 +1369,27 @@ pub fn drive_repo_with_context(
                 if entry.waiting.as_deref() != Some(reason.as_str()) {
                     entry.waiting = Some(reason.clone());
                     entry.updated_at = Store::now_ts();
-                    store.queue_upsert(entry)?;
-                    if let Some(overlap) = &facts.overlap {
-                        if reason == overlap_wait_reason(overlap) {
-                            store.append_event(
-                                repo_name,
-                                Some(entry.issue),
-                                "conflict-predicted",
-                                actor,
-                                &json!({
-                                    "pr": entry.pr_number,
-                                    "peer": overlap.issue,
-                                    "files": overlap.files,
-                                }),
-                            )?;
+                    let overlap = facts.overlap.as_ref().filter(|o| reason == overlap_wait_reason(o));
+                    let require_open_ask = open_ask && reason == "waiting on owner ask";
+                    store.with(|s| {
+                        let saved = s.queue_save_drive_wait(entry, loaded_stage, require_open_ask)?;
+                        if saved {
+                            if let Some(overlap) = overlap {
+                                s.append_event(
+                                    repo_name,
+                                    Some(entry.issue),
+                                    "conflict-predicted",
+                                    actor,
+                                    &json!({
+                                        "pr": entry.pr_number,
+                                        "peer": overlap.issue,
+                                        "files": overlap.files,
+                                    }),
+                                )?;
+                            }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             }
             FlowAction::MarkMerged => {
@@ -1202,28 +1400,21 @@ pub fn drive_repo_with_context(
                 entry.waiting = None;
                 entry.lane = None;
                 entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "merged",
-                    actor,
-                    &json!({"pr": entry.pr_number}),
-                )?;
+                store.with(|s| {
+                    s.queue_save_drive(entry)?;
+                    s.append_event(
+                        repo_name,
+                        Some(entry.issue),
+                        "merged",
+                        actor,
+                        &json!({"pr": entry.pr_number}),
+                    )
+                })?;
                 report
                     .actions
                     .push(format!("{repo_name}#{}: marked merged", entry.issue));
                 if let Some(pr_number) = pr_number {
-                    close_rethink_children(
-                        repo_name,
-                        store,
-                        host,
-                        entry,
-                        pr_number,
-                        actor,
-                        &mut report,
-                        &mut touched,
-                    )?;
+                    close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
                 }
             }
             FlowAction::SpawnPreImpl { stage } => {
@@ -1267,26 +1458,32 @@ pub fn drive_repo_with_context(
                     cfg.integration,
                     ctx.conventions(role, &cwd),
                 );
-                let lane_name = ctx.spawn(entry.issue, role, cwd, prompt, false)?;
-                if !entry.stage.is_in_flight() {
-                    in_flight += 1;
-                }
-                entry.stage = stage.issue_stage();
-                entry.lane = Some(lane_name.clone());
-                entry.waiting = None;
-                entry.title = Some(title);
-                entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    &format!("spawn-{role}"),
+                let req = SpawnRequest {
+                    expected_stage: loaded_stage,
+                    target_stage: stage.issue_stage(),
+                    role,
+                    cwd,
+                    prompt,
+                    reviewer: false,
                     actor,
-                    &json!({"lane": lane_name, "branch": branch}),
-                )?;
-                report
-                    .actions
-                    .push(format!("{repo_name}#{}: spawned {role} lane {lane_name}", entry.issue));
+                };
+                if let Some(lane_name) = ctx.claim_and_spawn(
+                    entry,
+                    req,
+                    &done_issues,
+                    |e| {
+                        e.waiting = None;
+                        e.title = Some(title);
+                    },
+                    |lane_name| Some((format!("spawn-{role}"), json!({"lane": lane_name, "branch": branch}))),
+                )? {
+                    if !loaded_stage.is_in_flight() && !had_pr {
+                        in_flight += 1;
+                    }
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: spawned {role} lane {lane_name}", entry.issue));
+                }
             }
             FlowAction::SpawnImpl => {
                 let branch = format!("drover/issue-{}", entry.issue);
@@ -1311,27 +1508,33 @@ pub fn drive_repo_with_context(
                     "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{PR_BODY_HOWTO}",
                     entry.issue, cfg.integration
                 );
-                let lane_name = ctx.spawn(entry.issue, "impl", cwd, prompt, false)?;
-                hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
-                if !entry.stage.is_in_flight() {
-                    in_flight += 1;
-                }
-                entry.stage = IssueStage::Impl;
-                entry.lane = Some(lane_name.clone());
-                entry.waiting = None;
-                entry.title = Some(title);
-                entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "spawn-impl",
+                let req = SpawnRequest {
+                    expected_stage: loaded_stage,
+                    target_stage: IssueStage::Impl,
+                    role: "impl",
+                    cwd,
+                    prompt,
+                    reviewer: false,
                     actor,
-                    &json!({"lane": lane_name, "branch": branch}),
-                )?;
-                report
-                    .actions
-                    .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
+                };
+                if let Some(lane_name) = ctx.claim_and_spawn(
+                    entry,
+                    req,
+                    &done_issues,
+                    |e| {
+                        e.waiting = None;
+                        e.title = Some(title);
+                    },
+                    |lane_name| Some(("spawn-impl".into(), json!({"lane": lane_name, "branch": branch}))),
+                )? {
+                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
+                    if !loaded_stage.is_in_flight() && !had_pr {
+                        in_flight += 1;
+                    }
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
+                }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
@@ -1344,7 +1547,7 @@ pub fn drive_repo_with_context(
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
                     entry.updated_at = Store::now_ts();
-                    store.queue_upsert(entry)?;
+                    store.with(|s| s.queue_save_drive(entry))?;
                     report.actions.push(format!(
                         "{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)",
                         entry.issue
@@ -1356,7 +1559,7 @@ pub fn drive_repo_with_context(
                     if entry.waiting.as_deref() != Some(HEAVY_WAIT) {
                         entry.waiting = Some(HEAVY_WAIT.into());
                         entry.updated_at = Store::now_ts();
-                        store.queue_upsert(entry)?;
+                        store.with(|s| s.queue_save_drive(entry))?;
                     }
                     continue;
                 }
@@ -1407,7 +1610,7 @@ pub fn drive_repo_with_context(
                         body: pr_body,
                     };
                     let mut lab = worktrees.ratchet_lab(cfg, &cwd);
-                    let outcome = crate::ratchet::check::run(store, &part, lab.as_deref_mut(), actor)?;
+                    let outcome = crate::ratchet::check::run_with_access(store, &part, lab.as_deref_mut(), actor)?;
                     if outcome.ran {
                         ok = outcome.ok();
                         // Green rows are already `ratchet-row` events: only a red part goes into the tail.
@@ -1432,14 +1635,16 @@ pub fn drive_repo_with_context(
                 entry.head_sha = Some(head_sha.clone());
                 entry.waiting = if ok { None } else { Some("checks failed".into()) };
                 entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    if ok { "checks-pass" } else { "checks-fail" },
-                    actor,
-                    &json!({"pr": pr_number, "head_sha": head_sha, "tail": tail}),
-                )?;
+                store.with(|s| {
+                    s.queue_save_drive(entry)?;
+                    s.append_event(
+                        repo_name,
+                        Some(entry.issue),
+                        if ok { "checks-pass" } else { "checks-fail" },
+                        actor,
+                        &json!({"pr": pr_number, "head_sha": head_sha, "tail": tail}),
+                    )
+                })?;
                 report.actions.push(format!(
                     "{repo_name}#{}: PR #{pr_number} checks {}",
                     entry.issue,
@@ -1468,24 +1673,38 @@ pub fn drive_repo_with_context(
                     ctx.conventions("rev", &cwd),
                     diff_excerpt(host, pr_number),
                 );
-                let lane_name = ctx.spawn(entry.issue, "review", cwd, prompt, true)?;
-                entry.stage = IssueStage::Review;
-                entry.head_sha = Some(head_sha.clone());
-                entry.lane = Some(lane_name.clone());
-                entry.waiting = None;
-                entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "spawn-review",
+                let req = SpawnRequest {
+                    expected_stage: loaded_stage,
+                    target_stage: IssueStage::Review,
+                    role: "review",
+                    cwd,
+                    prompt,
+                    reviewer: true,
                     actor,
-                    &json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
-                )?;
-                report.actions.push(format!(
-                    "{repo_name}#{}: spawned review lane {lane_name} for PR #{pr_number}",
-                    entry.issue
-                ));
+                };
+                if let Some(lane_name) = ctx.claim_and_spawn(
+                    entry,
+                    req,
+                    &done_issues,
+                    |e| {
+                        e.head_sha = Some(head_sha.clone());
+                        e.waiting = None;
+                    },
+                    |lane_name| {
+                        Some((
+                            "spawn-review".into(),
+                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
+                        ))
+                    },
+                )? {
+                    if !loaded_stage.is_in_flight() && !had_pr {
+                        in_flight += 1;
+                    }
+                    report.actions.push(format!(
+                        "{repo_name}#{}: spawned review lane {lane_name} for PR #{pr_number}",
+                        entry.issue
+                    ));
+                }
             }
             FlowAction::SpawnVerify { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
@@ -1497,24 +1716,38 @@ pub fn drive_repo_with_context(
                     ctx.conventions("verify", &cwd),
                     diff_excerpt(host, pr_number),
                 );
-                let lane_name = ctx.spawn(entry.issue, "verify", cwd, prompt, true)?;
-                entry.stage = IssueStage::Verify;
-                entry.workflow.verify = None;
-                entry.lane = Some(lane_name.clone());
-                entry.waiting = None;
-                entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "spawn-verify",
+                let req = SpawnRequest {
+                    expected_stage: loaded_stage,
+                    target_stage: IssueStage::Verify,
+                    role: "verify",
+                    cwd,
+                    prompt,
+                    reviewer: true,
                     actor,
-                    &json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
-                )?;
-                report.actions.push(format!(
-                    "{repo_name}#{}: spawned verify lane {lane_name} for PR #{pr_number}",
-                    entry.issue
-                ));
+                };
+                if let Some(lane_name) = ctx.claim_and_spawn(
+                    entry,
+                    req,
+                    &done_issues,
+                    |e| {
+                        e.workflow.verify = None;
+                        e.waiting = None;
+                    },
+                    |lane_name| {
+                        Some((
+                            "spawn-verify".into(),
+                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
+                        ))
+                    },
+                )? {
+                    if !loaded_stage.is_in_flight() && !had_pr {
+                        in_flight += 1;
+                    }
+                    report.actions.push(format!(
+                        "{repo_name}#{}: spawned verify lane {lane_name} for PR #{pr_number}",
+                        entry.issue
+                    ));
+                }
             }
             FlowAction::SpawnFix {
                 pr_number,
@@ -1531,42 +1764,75 @@ pub fn drive_repo_with_context(
                     owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),
                 );
-                let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
-                hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
-                record_failed_head(entry, &head_sha);
-                entry.stage = IssueStage::Fix;
-                entry.round = next_round;
-                entry.head_sha = Some(head_sha);
-                entry.last_verdict = None;
-                entry.workflow.verify = None;
-                entry.workflow.update_conflict = None;
-                entry.lane = Some(lane_name.clone());
-                entry.waiting = Some(reason.clone());
-                entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "spawn-fix",
+                let req = SpawnRequest {
+                    expected_stage: loaded_stage,
+                    target_stage: IssueStage::Fix,
+                    role: "fix",
+                    cwd,
+                    prompt,
+                    reviewer: false,
                     actor,
-                    &json!({"pr": pr_number, "round": next_round, "reason": reason, "lane": lane_name}),
-                )?;
-                report.actions.push(format!(
-                    "{repo_name}#{}: spawned fix round {next_round} ({reason})",
-                    entry.issue
-                ));
+                };
+                if let Some(lane_name) = ctx.claim_and_spawn(
+                    entry,
+                    req,
+                    &done_issues,
+                    |e| {
+                        record_failed_head(e, &head_sha);
+                        e.round = next_round;
+                        e.head_sha = Some(head_sha);
+                        e.last_verdict = None;
+                        e.workflow.verify = None;
+                        e.workflow.update_conflict = None;
+                        e.waiting = Some(reason.clone());
+                    },
+                    |lane_name| {
+                        Some((
+                            "spawn-fix".into(),
+                            json!({"pr": pr_number, "round": next_round, "reason": reason, "lane": lane_name}),
+                        ))
+                    },
+                )? {
+                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                    if !loaded_stage.is_in_flight() && !had_pr {
+                        in_flight += 1;
+                    }
+                    report.actions.push(format!(
+                        "{repo_name}#{}: spawned fix round {next_round} ({reason})",
+                        entry.issue
+                    ));
+                }
             }
             FlowAction::Merge { pr_number, grant } => {
-                if let Some(hold) = store.land_hold_for(repo_name)? {
-                    // `drover land pause`: the PR is ready, only the merge waits. The grant is re-earned at the
-                    // then-current head once landing resumes.
-                    let reason = land_hold_wait_reason(&hold);
-                    if entry.waiting.as_deref() != Some(reason.as_str()) {
-                        entry.waiting = Some(reason);
-                        entry.updated_at = Store::now_ts();
-                        store.queue_upsert(entry)?;
+                let pre_merge = store.with(|s| {
+                    if let Some(hold) = s.land_hold_for(repo_name)? {
+                        return Ok(PreMerge::Hold(hold));
                     }
-                    continue;
+                    let Some((fresh, open_ask_now)) = s.queue_get_with_open_ask(repo_name, entry.issue)? else {
+                        return Ok(PreMerge::Abort);
+                    };
+                    if fresh.stage != loaded_stage
+                        || open_ask_now
+                        || !crate::flow::unresolved_blockers(&fresh, &done_issues).is_empty()
+                    {
+                        return Ok(PreMerge::Abort);
+                    }
+                    Ok(PreMerge::Proceed)
+                })?;
+                match pre_merge {
+                    PreMerge::Hold(hold) => {
+                        // `drover land pause`: the PR is ready, only the merge waits. The grant is re-earned at the
+                        // then-current head once landing resumes.
+                        let reason = land_hold_wait_reason(&hold);
+                        if entry.waiting.as_deref() != Some(reason.as_str()) {
+                            entry.waiting = Some(reason);
+                            entry.updated_at = Store::now_ts();
+                            store.with(|s| s.queue_save_drive(entry))?;
+                        }
+                        continue;
+                    }
+                    PreMerge::Abort => continue,
+                    PreMerge::Proceed => {}
                 }
                 let sha_str = grant.head().to_string();
                 if let Err(err) = host.merge_pr(pr_number, &grant) {
@@ -1575,20 +1841,22 @@ pub fn drive_repo_with_context(
                     let already_waiting = entry.waiting.as_deref() == Some(HEAVY_WAIT);
                     let msg = format!("{err:#}");
                     if !already_waiting {
-                        store.append_event(
-                            repo_name,
-                            Some(entry.issue),
-                            "merge-failed",
-                            actor,
-                            &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
-                        )?;
+                        store.with(|s| {
+                            s.append_event(
+                                repo_name,
+                                Some(entry.issue),
+                                "merge-failed",
+                                actor,
+                                &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
+                            )
+                        })?;
                     }
                     if heavy.as_deref().is_some_and(|slots| !slots.free()) {
                         // The merge is retried next tick; the rebase lane waits for a slot like any fix lane.
                         if !already_waiting {
                             entry.waiting = Some(HEAVY_WAIT.into());
                             entry.updated_at = Store::now_ts();
-                            store.queue_upsert(entry)?;
+                            store.with(|s| s.queue_save_drive(entry))?;
                             report.actions.push(format!(
                                 "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits for a heavy build slot",
                                 entry.issue
@@ -1604,19 +1872,35 @@ pub fn drive_repo_with_context(
                         cfg.integration,
                         ctx.conventions("fix", &cwd),
                     );
-                    let lane_name = ctx.spawn(entry.issue, "fix", cwd, prompt, false)?;
-                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
-                    entry.stage = IssueStage::Fix;
-                    entry.round += 1;
-                    entry.lane = Some(lane_name.clone());
-                    entry.waiting = Some("merge conflict — rebasing".into());
-                    entry.last_verdict = None;
-                    entry.updated_at = Store::now_ts();
-                    store.queue_upsert(entry)?;
-                    report.actions.push(format!(
-                        "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
-                        entry.issue
-                    ));
+                    let req = SpawnRequest {
+                        expected_stage: loaded_stage,
+                        target_stage: IssueStage::Fix,
+                        role: "fix",
+                        cwd,
+                        prompt,
+                        reviewer: false,
+                        actor,
+                    };
+                    if let Some(lane_name) = ctx.claim_and_spawn(
+                        entry,
+                        req,
+                        &done_issues,
+                        |e| {
+                            e.round += 1;
+                            e.waiting = Some("merge conflict — rebasing".into());
+                            e.last_verdict = None;
+                        },
+                        |_| None,
+                    )? {
+                        hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                        if !loaded_stage.is_in_flight() && !had_pr {
+                            in_flight += 1;
+                        }
+                        report.actions.push(format!(
+                            "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
+                            entry.issue
+                        ));
+                    }
                     continue;
                 }
                 drop(host.comment_issue(
@@ -1629,14 +1913,16 @@ pub fn drive_repo_with_context(
                 entry.waiting = None;
                 entry.lane = None;
                 entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                store.append_event(
-                    repo_name,
-                    Some(entry.issue),
-                    "merged",
-                    actor,
-                    &json!({"pr": pr_number, "head_sha": sha_str, "integration": cfg.integration}),
-                )?;
+                store.with(|s| {
+                    s.queue_save_drive(entry)?;
+                    s.append_event(
+                        repo_name,
+                        Some(entry.issue),
+                        "merged",
+                        actor,
+                        &json!({"pr": pr_number, "head_sha": sha_str, "integration": cfg.integration}),
+                    )
+                })?;
                 if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {
                     if let Ok(ah) = AnvilHost::from_config(cfg) {
                         for m in &cfg.mirror {
@@ -1656,15 +1942,9 @@ pub fn drive_repo_with_context(
                     entry.issue, cfg.integration
                 ));
                 let merged_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
-                match crate::ratchet::store::on_merge(
-                    store,
-                    repo_name,
-                    entry.issue,
-                    pr_number,
-                    &sha_str,
-                    merged_body,
-                    actor,
-                ) {
+                match store.with(|s| {
+                    crate::ratchet::store::on_merge(s, repo_name, entry.issue, pr_number, &sha_str, merged_body, actor)
+                }) {
                     Ok(moved) if !moved.is_empty() => report.actions.push(format!(
                         "{repo_name}#{}: ratchet moved {}",
                         entry.issue,
@@ -1675,21 +1955,10 @@ pub fn drive_repo_with_context(
                         .actions
                         .push(format!("{repo_name}#{}: ratchet not recorded: {e:#}", entry.issue)),
                 }
-                close_rethink_children(
-                    repo_name,
-                    store,
-                    host,
-                    entry,
-                    pr_number,
-                    actor,
-                    &mut report,
-                    &mut touched,
-                )?;
+                close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
             }
             FlowAction::SpawnSpike => {
-                let was_in_flight = entry.stage.is_in_flight();
-                spike_ctx.spawn(entry, &mut report)?;
-                if !was_in_flight && entry.stage.is_in_flight() {
+                if spike_ctx.spawn(entry, loaded_stage, &done_issues, &mut report)? && !loaded_stage.is_in_flight() {
                     in_flight += 1;
                 }
             }
@@ -1699,15 +1968,23 @@ pub fn drive_repo_with_context(
             FlowAction::PromoteSpike => spike_ctx.promote(entry, &mut report)?,
             FlowAction::DropSpike => spike_ctx.drop_spike(entry, &mut report)?,
             FlowAction::EscalateAsk { question, options } => {
-                let ask =
-                    store.open_or_reuse_ask(repo_name, Some(entry.issue), "escalate", &question, &options, actor)?;
-                entry.stage = IssueStage::WaitingAsk;
-                entry.waiting = Some(format!("ask {}", ask.id));
                 entry.updated_at = Store::now_ts();
-                store.queue_upsert(entry)?;
-                report
-                    .actions
-                    .push(format!("{repo_name}#{}: escalated ask {}", entry.issue, ask.id));
+                let pending = PendingDriveAsk::Standard {
+                    kind: "escalate",
+                    question: &question,
+                    options: &options,
+                    waiting: None,
+                };
+                if let Some((ask, created)) =
+                    store.with(|s| s.queue_save_drive_with_ask(entry, Some(pending), None, &[], actor))?
+                {
+                    if created {
+                        opened_asks.push(ask.clone());
+                    }
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: escalated ask {}", entry.issue, ask.id));
+                }
             }
         }
     }

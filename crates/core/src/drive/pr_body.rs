@@ -8,7 +8,7 @@
 //! [`GATE_BODY`]'s modification time, so a lane rewrite of [`GATE_BODY`] counts even when its text is unchanged.
 
 use super::DriveReport;
-use crate::db::Store;
+use crate::db::StoreAccess;
 use crate::host::RepoHost;
 use serde_json::json;
 use std::path::Path;
@@ -220,7 +220,7 @@ pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, 
 /// Record what the sync did: an event and a report line when it pushed or failed. An event that can't be stored
 /// becomes a report line instead of stopping the drive: the push itself already happened.
 pub(super) fn record(
-    store: &Store,
+    store: StoreAccess<'_>,
     repo_name: &str,
     issue: u64,
     actor: &str,
@@ -246,7 +246,7 @@ pub(super) fn record(
         ),
     };
     report.actions.push(format!("{repo_name}#{issue}: {line}"));
-    if let Err(e) = store.append_event(repo_name, Some(issue), kind, actor, &data) {
+    if let Err(e) = store.with(|s| s.append_event(repo_name, Some(issue), kind, actor, &data)) {
         report
             .actions
             .push(format!("{repo_name}#{issue}: {kind} event not recorded: {e:#}"));
@@ -256,7 +256,7 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::{record, sync, untried, LaneBody, Sync, FAILED_BODY, GATE_BODY, GATE_SEEN, LANE_BODY, LIVE_GATE_BODY};
-    use crate::db::Store;
+    use crate::db::{Store, StoreAccess};
     use crate::drive::DriveReport;
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
@@ -543,7 +543,7 @@ mod tests {
             body: "b".into(),
         });
         let mut report = DriveReport::default();
-        record(&reader, "demo", 1, "test", &pushed, 2, &mut report);
+        record(StoreAccess::Direct(&reader), "demo", 1, "test", &pushed, 2, &mut report);
         assert_eq!(report.actions.len(), 2, "{:?}", report.actions);
         assert!(report
             .actions

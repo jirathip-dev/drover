@@ -8,7 +8,9 @@ use super::recipe::{Guard, Metric, Resolved};
 use super::share::RATCHET_JOBS;
 use super::store::{self, RowAt};
 use super::verdict::{judge, Refusal};
+#[cfg(test)]
 use crate::db::Store;
+use crate::db::StoreAccess;
 use anyhow::Result;
 use std::cell::Cell;
 
@@ -165,7 +167,7 @@ fn kept(slot: &Cell<Option<anyhow::Error>>) -> Result<()> {
 /// Each wanted metric's row at `pr`'s trees: the recorded one when the part already ran at them, else a fresh A/B
 /// recorded as `ratchet-row`.
 fn measure_rows(
-    store: &Store,
+    store: StoreAccess<'_>,
     pr: &Pr<'_>,
     lab: &mut dyn Lab,
     wanted: &[(String, Metric)],
@@ -182,7 +184,7 @@ fn measure_rows(
             return Ok(());
         }
     };
-    let known = store::rows_at(store, pr.repo, pr.issue, pr.head_sha, Some(&base_sha))?;
+    let known = store.with(|s| store::rows_at(s, pr.repo, pr.issue, pr.head_sha, Some(&base_sha)))?;
     for (j, m) in wanted {
         if let Some(at) = known.iter().find(|r| r.row.job == *j && r.row.metric == m.name) {
             out.rows.push(at.clone());
@@ -196,7 +198,7 @@ fn measure_rows(
                     base_sha: base_sha.clone(),
                     host: lab.host(),
                 };
-                store::record_row(store, pr.repo, pr.issue, &at, actor)?;
+                store.with(|s| store::record_row(s, pr.repo, pr.issue, &at, actor))?;
                 out.rows.push(at);
             }
             Err(e) => out.errors.push(format!("{j} {}: {e:#}", m.name)),
@@ -216,19 +218,31 @@ fn no_baseline(job: &str, playbook: Option<&str>, out: &Outcome, head_sha: &str)
 }
 
 /// Run the part for `pr`. `lab: None` measures nothing (a host without git trees): the rules still apply.
+#[cfg(test)]
 pub(crate) fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>, actor: &str) -> Result<Outcome> {
+    run_with_access(StoreAccess::Direct(store), pr, lab, actor)
+}
+
+/// Run the part for `pr`, acquiring `store` only around SQLite calls so lab subprocesses never hold the lock.
+pub(crate) fn run_with_access(
+    store: StoreAccess<'_>,
+    pr: &Pr<'_>,
+    lab: Option<&mut (dyn Lab + 'static)>,
+    actor: &str,
+) -> Result<Outcome> {
     let mut out = Outcome::default();
-    let job = store::job_of_issue(store, pr.repo, pr.issue)?;
+    let (job, ideas) = store.with(|s| Ok((store::job_of_issue(s, pr.repo, pr.issue)?, store::ideas(s, pr.repo)?)))?;
     let job_name = job.as_ref().map(|(j, _)| j.as_str());
     let section = link::parse(pr.body);
-    let ideas = store::ideas(store, pr.repo)?;
     let failed = Cell::new(None);
-    let linked = link::link(
-        &section,
-        pr.issue,
-        &ideas,
-        keep_error(&failed, |n| store::idea_elsewhere(store, pr.repo, n)),
-    );
+    let linked = store.with(|s| {
+        Ok(link::link(
+            &section,
+            pr.issue,
+            &ideas,
+            keep_error(&failed, |n| store::idea_elsewhere(s, pr.repo, n)),
+        ))
+    })?;
     kept(&failed)?;
     let linked_job = linked.as_ref().ok().and_then(|l| l.as_ref().map(|(_, j)| j.as_str()));
 
@@ -242,12 +256,14 @@ pub(crate) fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'stati
     }
     out.ran = true;
     if let Some(j) = job_name {
-        let aimed = link::aim(
-            j,
-            &section,
-            &ideas,
-            keep_error(&failed, |n| store::started(store, pr.repo, n)),
-        );
+        let aimed = store.with(|s| {
+            Ok(link::aim(
+                j,
+                &section,
+                &ideas,
+                keep_error(&failed, |n| store::started(s, pr.repo, n)),
+            ))
+        })?;
         kept(&failed)?;
         if let Err(why) = aimed {
             out.refusals.push(Refusal::Aim(why));

@@ -7,7 +7,7 @@ use crate::clean::worktree_hold;
 use crate::config::{
     expand_tilde, home_dir, Config, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
 };
-use crate::db::Store;
+use crate::db::{Store, StoreAccess};
 use crate::host::anvil::AnvilHost;
 use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::model::LaneInfo;
@@ -564,14 +564,14 @@ fn prune_repo_worktrees(
 
 fn housekeep_work_dir(
     cfg: &Config,
-    store: &Store,
+    store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
     now: SystemTime,
     budget_bytes: u64,
     rep: &mut HousekeepReport,
 ) -> Result<()> {
     rep.bytes_before = dir_size_bytes(&cfg.work_dir);
-    let active_entries = store.queue_list(None, false)?;
+    let active_entries = store.with(|s| s.queue_list(None, false))?;
     let active_keys: HashSet<(String, u64)> = active_entries.iter().map(|e| (e.repo.clone(), e.issue)).collect();
 
     let mut idle_candidates: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
@@ -597,18 +597,7 @@ fn housekeep_work_dir(
     }
 
     rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-    if budget_bytes > 0 && rep.bytes_after > budget_bytes {
-        idle_candidates.sort_by_key(|(ts, _, _)| *ts);
-        for (_, base_clone, wt_path) in idle_candidates {
-            if rep.bytes_after <= budget_bytes {
-                break;
-            }
-            if remove_worktree_dir(&base_clone, &wt_path) {
-                rep.removed_worktrees.push(wt_path.display().to_string());
-                rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-            }
-        }
-    }
+    trim_worktrees_to_budget(&cfg.work_dir, budget_bytes, &mut idle_candidates, rep);
     Ok(())
 }
 
@@ -622,18 +611,28 @@ pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str
     housekeep_at(cfg, store, Some(live_cwds), actor, SystemTime::now())
 }
 
-pub(crate) fn housekeep_with_live_cwds(
+pub(crate) fn housekeep_with_access(
     cfg: &Config,
-    store: &Store,
+    store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
     actor: &str,
 ) -> Result<HousekeepReport> {
-    housekeep_at(cfg, store, live_cwds, actor, SystemTime::now())
+    housekeep_at_with_access(cfg, store, live_cwds, actor, SystemTime::now())
 }
 
 pub(crate) fn housekeep_at(
     cfg: &Config,
     store: &Store,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+    now: SystemTime,
+) -> Result<HousekeepReport> {
+    housekeep_at_with_access(cfg, StoreAccess::Direct(store), live_cwds, actor, now)
+}
+
+fn housekeep_at_with_access(
+    cfg: &Config,
+    store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
     actor: &str,
     now: SystemTime,
@@ -661,27 +660,52 @@ pub(crate) fn housekeep_at(
     }
 
     if !rep.removed_worktrees.is_empty() || !rep.removed_derived_data.is_empty() {
-        drop(store.append_event(
-            "drover",
-            None,
-            "housekeep",
-            actor,
-            &json!({
-                "removed": rep.removed_worktrees.len(),
-                "removed_derived_data": rep.removed_derived_data.len(),
-                "held": rep.held.len(),
-                "bytes_before": rep.bytes_before,
-                "bytes_after": rep.bytes_after,
-            }),
-        ));
+        drop(store.with(|s| {
+            s.append_event(
+                "drover",
+                None,
+                "housekeep",
+                actor,
+                &json!({
+                    "removed": rep.removed_worktrees.len(),
+                    "removed_derived_data": rep.removed_derived_data.len(),
+                    "held": rep.held.len(),
+                    "bytes_before": rep.bytes_before,
+                    "bytes_after": rep.bytes_after,
+                }),
+            )
+        }));
     }
 
     if let Some(usage) = disk_usage(&cfg.work_dir) {
         rep.disk_used_pct = Some(usage.used_pct);
-        let _ = maybe_emit_disk_warning(store, &cfg.work_dir, usage, actor);
+        if usage.used_pct > DISK_WARNING_THRESHOLD_PCT {
+            drop(store.with(|s| Ok(maybe_emit_disk_warning(s, &cfg.work_dir, usage, actor))));
+        }
     }
 
     Ok(rep)
+}
+
+fn trim_worktrees_to_budget(
+    work_dir: &Path,
+    budget_bytes: u64,
+    idle_candidates: &mut [(u64, PathBuf, PathBuf)],
+    rep: &mut HousekeepReport,
+) {
+    if budget_bytes == 0 || rep.bytes_after <= budget_bytes {
+        return;
+    }
+    idle_candidates.sort_by_key(|(ts, _, _)| *ts);
+    for (_, base_clone, wt_path) in idle_candidates.iter() {
+        if rep.bytes_after <= budget_bytes {
+            break;
+        }
+        if remove_worktree_dir(base_clone, wt_path) {
+            rep.removed_worktrees.push(wt_path.display().to_string());
+            rep.bytes_after = dir_size_bytes(work_dir);
+        }
+    }
 }
 
 /// One job of a repo as `drover jobs ls` shows it: built-ins (`nightly`, `rethink`, `hotspots`) and configured ones.
@@ -811,7 +835,7 @@ fn format_job_tail(cfg: &Config, repo: &str, raw_tail: &str) -> String {
 fn reap_stalled_job_lane(
     cfg: &Config,
     lanes: &dyn LaneRunner,
-    store: &Store,
+    store: StoreAccess<'_>,
     lane: &LaneInfo,
     now: i64,
     actor: &str,
@@ -829,31 +853,34 @@ fn reap_stalled_job_lane(
         return Ok(false);
     };
     let empty_log = raw_tail.trim().is_empty();
-    let watch = store.lane_watch_observe_job(&lane.name, &fingerprint(&lane.state, &raw_tail), now)?;
+    let fp = fingerprint(&lane.state, &raw_tail);
+    let watch = store.with(|s| s.lane_watch_observe_job(&lane.name, &fp, now))?;
     let Some(silent_secs) = job_lane_stalled(&watch, now, stall_timeout_secs, empty_log) else {
         return Ok(false);
     };
     if lanes.close_lane(&lane.name).is_err() {
         return Ok(false);
     }
-    store.lane_watch_forget(&lane.name)?;
     let tail = format_job_tail(cfg, repo, &raw_tail);
-    store.append_event(
-        repo,
-        None,
-        "lane-ended",
-        actor,
-        &json!({
-            "lane": lane.name,
-            "job": lane.role,
-            "state": lane.state,
-            "exit": lane.exit,
-            "reason": "stalled",
-            "silent_secs": silent_secs,
-            "empty_log": empty_log,
-            "tail": tail,
-        }),
-    )?;
+    store.with(|s| {
+        s.lane_watch_forget(&lane.name)?;
+        s.append_event(
+            repo,
+            None,
+            "lane-ended",
+            actor,
+            &json!({
+                "lane": lane.name,
+                "job": lane.role,
+                "state": lane.state,
+                "exit": lane.exit,
+                "reason": "stalled",
+                "silent_secs": silent_secs,
+                "empty_log": empty_log,
+                "tail": tail,
+            }),
+        )
+    })?;
     Ok(true)
 }
 
@@ -867,7 +894,7 @@ fn reap_stalled_job_lane(
 pub(crate) fn harvest_job_lanes(
     cfg: &Config,
     lanes: &dyn LaneRunner,
-    store: &Store,
+    store: StoreAccess<'_>,
     listed: &[LaneInfo],
     actor: &str,
 ) -> Result<Vec<String>> {
@@ -877,7 +904,7 @@ pub(crate) fn harvest_job_lanes(
         .filter(|l| is_job_lane(l) && l.is_live())
         .map(|l| l.name.as_str())
         .collect();
-    store.lane_watch_prune_jobs(&live_job_names)?;
+    store.with(|s| s.lane_watch_prune_jobs(&live_job_names))?;
 
     let mut closed = Vec::new();
     for lane in listed.iter().filter(|l| is_job_lane(l)) {
@@ -893,19 +920,21 @@ pub(crate) fn harvest_job_lanes(
         }
         let repo = lane.repo.as_deref().unwrap_or("drover");
         let tail = format_job_tail(cfg, repo, &raw_tail);
-        store.append_event(
-            repo,
-            None,
-            "lane-ended",
-            actor,
-            &json!({
-                "lane": lane.name,
-                "job": lane.role,
-                "state": lane.state,
-                "exit": lane.exit,
-                "tail": tail,
-            }),
-        )?;
+        store.with(|s| {
+            s.append_event(
+                repo,
+                None,
+                "lane-ended",
+                actor,
+                &json!({
+                    "lane": lane.name,
+                    "job": lane.role,
+                    "state": lane.state,
+                    "exit": lane.exit,
+                    "tail": tail,
+                }),
+            )
+        })?;
         closed.push(lane.name.clone());
     }
     Ok(closed)
@@ -1107,7 +1136,8 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 };
                 let spawn_res = worktrees.prepare_job(&name, rcfg, jname).and_then(|cwd| {
                     let mcp_servers = lane_mcp_servers(&cwd, &rcfg.mcp)?;
-                    let account = svc.with_store(|s| accounts.for_spawn(s, &agent, rcfg.account.as_deref()))?;
+                    let account = svc
+                        .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &agent, rcfg.account.as_deref()))?;
                     svc.spawn_job_lane(&SpawnSpec {
                         name: lane_name.clone(),
                         repo: name.clone(),

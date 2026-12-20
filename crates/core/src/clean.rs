@@ -242,7 +242,7 @@ impl DroverService {
             .lane_runner()
             .list_lanes(None)
             .map_err(|e| anyhow!("can't list shed lanes, so clean can't tell what is live: {e:#}"))?;
-        let entries = self.with_store(|s| s.queue_list(None, true))?;
+        let entries = self.with_read_store(|s| s.queue_list(None, true))?;
         let mut rep = CleanReport {
             dry_run: !apply,
             ..CleanReport::default()

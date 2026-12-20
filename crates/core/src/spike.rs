@@ -8,12 +8,12 @@
 //! This module holds the text and parsing rules; drive runs the lane (`drive.rs`).
 
 use crate::db::Store;
-use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, WorktreeManager};
+use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, SpawnRequest, WorktreeManager};
 use crate::host::RepoHost;
 use crate::model::{IssueStage, LaneInfo, QueueEntry};
 use anyhow::Result;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Prefix of every spike branch; [`crate::flow::decide`] refuses to merge a PR whose head starts with it.
 pub(crate) const SPIKE_BRANCH_PREFIX: &str = "wip/spike-";
@@ -335,19 +335,26 @@ impl SpikeCtx<'_, '_> {
     fn event(&self, issue: u64, kind: &str, data: &serde_json::Value) -> Result<()> {
         self.lane
             .store
-            .append_event(self.lane.repo_name, Some(issue), kind, self.actor, data)
+            .with(|s| s.append_event(self.lane.repo_name, Some(issue), kind, self.actor, data))
             .map(|_| ())
     }
 
     fn save(&self, entry: &mut QueueEntry) -> Result<()> {
         entry.updated_at = Store::now_ts();
-        self.lane.store.queue_upsert(entry)
+        self.lane.store.with(|s| s.queue_save_drive(entry)).map(|_| ())
     }
 
-    /// Spawn `entry`'s spike lane on its `wip/spike-*` branch and start its time box.
-    pub(crate) fn spawn(&self, entry: &mut QueueEntry, report: &mut DriveReport) -> Result<()> {
+    /// Spawn `entry`'s spike lane on its `wip/spike-*` branch and start its time box. Returns whether the lane
+    /// was claimed, spawned, and committed.
+    pub(crate) fn spawn<S: std::hash::BuildHasher>(
+        &self,
+        entry: &mut QueueEntry,
+        expected_stage: IssueStage,
+        done_issues: &HashSet<u64, S>,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
         let Some(spike) = entry.workflow.spike.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
         let cwd = self.worktrees.prepare(repo, cfg, entry.issue, &spike.branch)?;
@@ -363,30 +370,40 @@ impl SpikeCtx<'_, '_> {
             self.lane.conventions(SPIKE_ROLE, &cwd),
             owner_notes_section(entry)
         );
-        let text = prompt(entry, &title, &body, &spike.branch, spike.timebox_secs, &sections);
-        let lane_name = self.lane.spawn(entry.issue, SPIKE_ROLE, cwd, text, false)?;
-        let now = Store::now_ts();
-        if let Some(sp) = entry.workflow.spike.as_mut() {
-            sp.started_at = Some(now);
-            sp.wrapup_at = None;
-        }
-        entry.stage = IssueStage::Spike;
-        entry.lane = Some(lane_name.clone());
-        entry.waiting = None;
-        entry.title = Some(title);
-        self.save(entry)?;
-        self.event(
-            entry.issue,
-            "spike-started",
-            &json!({"lane": lane_name, "branch": spike.branch, "timebox_secs": spike.timebox_secs}),
-        )?;
+        let req = SpawnRequest {
+            expected_stage,
+            target_stage: IssueStage::Spike,
+            role: SPIKE_ROLE,
+            prompt: prompt(entry, &title, &body, &spike.branch, spike.timebox_secs, &sections),
+            cwd,
+            reviewer: false,
+            actor: self.actor,
+        };
+        let ev_data = |lane: &str| json!({"lane": lane, "branch": spike.branch, "timebox_secs": spike.timebox_secs});
+        let Some(lane_name) = self.lane.claim_and_spawn(
+            entry,
+            req,
+            done_issues,
+            |e| {
+                if let Some(sp) = e.workflow.spike.as_mut() {
+                    sp.started_at = Some(Store::now_ts());
+                    sp.wrapup_at = None;
+                }
+                e.waiting = None;
+                e.title = Some(title);
+            },
+            |lane| Some(("spike-started".into(), ev_data(lane))),
+        )?
+        else {
+            return Ok(false);
+        };
         report.actions.push(format!(
             "{repo}#{}: spawned spike lane {lane_name} on {} (time box {})",
             entry.issue,
             spike.branch,
             format_secs(spike.timebox_secs)
         ));
-        Ok(())
+        Ok(true)
     }
 
     /// The spike lane is over: post its findings note on the issue, or one drover writes when it left none.
@@ -461,7 +478,7 @@ impl SpikeCtx<'_, '_> {
             if elapsed >= spike.timebox_secs.saturating_add(cfg.spike_grace_secs) {
                 let out = lanes.read_lane(&lane_name, FINDINGS_TAIL_LINES).map(|o| cfg.scrub(&o));
                 drop(lanes.close_lane(&lane_name));
-                self.lane.store.lane_watch_forget(&lane_name)?;
+                self.lane.store.with(|s| s.lane_watch_forget(&lane_name))?;
                 self.event(
                     entry.issue,
                     "spike-timebox",

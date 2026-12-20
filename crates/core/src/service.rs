@@ -1,6 +1,6 @@
 use crate::amend::{self, AmendReport};
 use crate::config::{Config, RepoConfig};
-use crate::db::Store;
+use crate::db::{Store, StoreAccess};
 use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
@@ -35,13 +35,16 @@ pub struct DroverService {
     config: RwLock<Config>,
     config_path: Option<PathBuf>,
     store: Arc<Mutex<Store>>,
-    /// Query-only connection for the dashboard reads, so they never wait on `store` while a drive holds it
-    /// through minutes of checks. `None` (in-memory store) reads through `store`.
+    /// Query-only connection for read-only endpoints so they never contend with `store` writes.
+    /// `None` (in-memory store) reads through `store`.
     read_store: Option<Mutex<Store>>,
     lanes: Arc<dyn LaneRunner>,
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
+    /// In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
+    /// takes the write lock once initialized.
+    cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     /// Send pushes on the calling thread instead of a background one (tests).
     push_inline: bool,
@@ -73,6 +76,7 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock: Some(drive_lock_path(&config_state_db)),
@@ -98,6 +102,7 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock: None,
@@ -392,7 +397,7 @@ impl DroverService {
             return Err(anyhow!("amend needs one non-empty line of text"));
         }
         let _ = self
-            .with_store(|s| s.queue_get(repo, issue))?
+            .with_read_store(|s| s.queue_get(repo, issue))?
             .filter(|e| !e.stage.is_terminal())
             .ok_or_else(|| anyhow!("{repo}#{issue} is not queued or in flight: amend only changes live work"))?;
         let line = amend::amendment_line(&civil_date(Store::now_ts()), text);
@@ -458,7 +463,7 @@ impl DroverService {
         let mut rows = Vec::new();
         for name in targets {
             let rcfg = cfg_all.repo(&name)?;
-            let (entries, asks, hold) = self.with_store(|s| {
+            let (entries, asks, hold) = self.with_read_store(|s| {
                 Ok((
                     s.queue_list(Some(&name), true)?,
                     s.list_asks(Some(&name), true)?,
@@ -487,14 +492,14 @@ impl DroverService {
     /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees).
     pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
         let cfg_all = self.read_cfg()?;
-        // Only the queue read holds the store: the checks take seconds and drive, the API and amend need it.
-        let entries = self.with_store(|s| s.queue_list(None, true))?;
+        // Only the queue read holds the read store: the checks take seconds and drive, the API and amend need it.
+        let entries = self.with_read_store(|s| s.queue_list(None, true))?;
         Ok(crate::doctor::run(&cfg_all, &entries))
     }
 
     /// Every merge hold in place (`drover land status`).
     pub fn land_holds(&self) -> Result<Vec<LandHold>> {
-        self.with_store(Store::land_holds)
+        self.with_read_store(Store::land_holds)
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
@@ -553,7 +558,7 @@ impl DroverService {
         if !is_plain_file_name(name) {
             return Ok(None);
         }
-        let Some(ask) = self.with_store(|s| s.get_ask(id))? else {
+        let Some(ask) = self.with_read_store(|s| s.get_ask(id))? else {
             return Ok(None);
         };
         let Some(path) = ask
@@ -855,41 +860,31 @@ impl DroverService {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
-            // The asks this drive opened: diffed under the same store lock as the drive itself, so an ask an API
-            // caller or an overlapping drive opens (and pushes) is never counted here too.
-            let drive = self.with_store(|store| {
-                let before: HashSet<String> = store.list_asks(Some(&name), true)?.into_iter().map(|a| a.id).collect();
-                let rep = drive_repo_with_context(
-                    &name,
-                    &effective_cfg,
-                    store,
-                    host.as_ref(),
-                    self.lanes.as_ref(),
-                    self.worktrees.as_ref(),
-                    actor,
-                    &cfg_all.host_tools,
-                    cfg_all.policy_file.as_deref(),
-                    LaneAccounts {
-                        default: cfg_all.default_account.as_deref(),
-                        rotation: &cfg_all.accounts,
-                    },
-                    cfg.heavy.then_some(&mut heavy_slots),
-                );
-                let opened: Vec<AskRecord> = store
-                    .list_asks(Some(&name), true)?
-                    .into_iter()
-                    .filter(|a| !before.contains(&a.id))
-                    .collect();
-                Ok((rep, opened))
-            });
+            let mut opened = Vec::new();
+            // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
+            // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
+            let rep = drive_repo_with_context(
+                &name,
+                &effective_cfg,
+                StoreAccess::Locked(&self.store),
+                host.as_ref(),
+                self.lanes.as_ref(),
+                self.worktrees.as_ref(),
+                actor,
+                &cfg_all.host_tools,
+                cfg_all.policy_file.as_deref(),
+                LaneAccounts {
+                    default: cfg_all.default_account.as_deref(),
+                    rotation: &cfg_all.accounts,
+                },
+                cfg.heavy.then_some(&mut heavy_slots),
+                &mut opened,
+            );
+            // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+            for ask in &opened {
+                self.push_notify(&name, PushMessage::for_ask(ask));
+            }
             // One repo's failure is logged and skipped so the other repos still drive.
-            let rep = drive.and_then(|(rep, opened)| {
-                // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
-                for ask in &opened {
-                    self.push_notify(&name, PushMessage::for_ask(ask));
-                }
-                rep
-            });
             let mut rep = match rep {
                 Ok(rep) => rep,
                 Err(err) => {
@@ -975,13 +970,20 @@ impl DroverService {
     }
 
     fn push_vapid_key(&self) -> Result<p256::SecretKey> {
-        let raw = if let Some(k) = self.with_store(Store::push_vapid_key)? {
+        if let Some(raw) = self.cached_vapid_key.read().ok().and_then(|g| g.clone()) {
+            return push::key_from_b64(&raw);
+        }
+        let raw = if let Some(k) = self.with_read_store(Store::push_vapid_key)? {
             k
         } else {
             let fresh = push::key_to_b64(&push::generate_key()?);
             self.with_store(|s| s.push_vapid_key_or_insert(&fresh))?
         };
-        push::key_from_b64(&raw)
+        let key = push::key_from_b64(&raw)?;
+        if let Ok(mut g) = self.cached_vapid_key.write() {
+            *g = Some(raw);
+        }
+        Ok(key)
     }
 
     /// Whether alerts are sent (a `[push] subject` is configured).
@@ -991,28 +993,32 @@ impl DroverService {
 
     pub fn push_subscribe(&self, sub: &PushSubscription, actor: &str) -> Result<PushSubscription> {
         push::validate(sub)?;
-        let saved = self.with_store(|s| s.push_subscribe(sub))?;
         let label = sub.label.clone().unwrap_or_default();
-        self.append_event(
-            "drover",
-            None,
-            "push-subscribed",
-            actor,
-            &serde_json::json!({ "label": label }),
-        )?;
-        Ok(saved)
+        self.with_store(|s| {
+            let saved = s.push_subscribe(sub)?;
+            s.append_event(
+                "drover",
+                None,
+                "push-subscribed",
+                actor,
+                &serde_json::json!({ "label": label }),
+            )?;
+            Ok(saved)
+        })
     }
 
     pub fn push_unsubscribe(&self, endpoint: &str, actor: &str) -> Result<bool> {
-        let removed = self.with_store(|s| s.push_unsubscribe(endpoint))?;
-        if removed {
-            self.append_event("drover", None, "push-unsubscribed", actor, &serde_json::json!({}))?;
-        }
-        Ok(removed)
+        self.with_store(|s| {
+            let removed = s.push_unsubscribe(endpoint)?;
+            if removed {
+                s.append_event("drover", None, "push-unsubscribed", actor, &serde_json::json!({}))?;
+            }
+            Ok(removed)
+        })
     }
 
     pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
-        self.with_store(Store::push_subscriptions)
+        self.with_read_store(Store::push_subscriptions)
     }
 
     /// Sends `msg` to every subscription in the background; a no-op when alerts are off or nobody subscribed.
@@ -1051,7 +1057,7 @@ impl DroverService {
     }
 
     pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
-        self.with_store(Store::list_agent_keys)
+        self.with_read_store(Store::list_agent_keys)
     }
 
     pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
@@ -1121,7 +1127,7 @@ impl DroverService {
                 .collect()
         });
         let mut rep =
-            self.with_store(|s| crate::ops::housekeep_with_live_cwds(&cfg_all, s, live_cwds.as_deref(), actor))?;
+            crate::ops::housekeep_with_access(&cfg_all, StoreAccess::Locked(&self.store), live_cwds.as_deref(), actor)?;
         rep.harvested_job_lanes = harvested;
         Ok(rep)
     }
@@ -1129,7 +1135,13 @@ impl DroverService {
     /// Close finished or stalled scheduled job lanes (`issue == 0`) in `listed`; see [`crate::ops::harvest_job_lanes`].
     pub(crate) fn harvest_listed_job_lanes(&self, listed: &[LaneInfo], actor: &str) -> Result<Vec<String>> {
         let cfg = self.read_cfg()?;
-        self.with_store(|s| crate::ops::harvest_job_lanes(&cfg, self.lanes.as_ref(), s, listed, actor))
+        crate::ops::harvest_job_lanes(
+            &cfg,
+            self.lanes.as_ref(),
+            StoreAccess::Locked(&self.store),
+            listed,
+            actor,
+        )
     }
 
     pub(crate) fn worktrees(&self) -> &dyn WorktreeManager {

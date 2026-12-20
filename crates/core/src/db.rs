@@ -9,7 +9,10 @@ use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Most events one [`Store::list_events`] call returns.
@@ -129,6 +132,48 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Short-lived access to a [`Store`]: either directly (unit tests passing `&Store`) or by locking a shared
+/// [`Mutex<Store>`] only for the duration of one SQLite call, never across git, shed, check or host I/O.
+#[derive(Clone, Copy)]
+pub(crate) enum StoreAccess<'a> {
+    Direct(&'a Store),
+    Locked(&'a Mutex<Store>),
+}
+
+impl StoreAccess<'_> {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        match self {
+            Self::Direct(s) => f(s),
+            Self::Locked(m) => {
+                let guard = m.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+                f(&guard)
+            }
+        }
+    }
+}
+
+/// Ask to open atomically alongside a drive queue-entry save so `answer_ask` can never observe the open ask
+/// before `queue_items` reflects `WaitingAsk` and the updated stage/workflow state.
+pub(crate) enum PendingDriveAsk<'a> {
+    Standard {
+        kind: &'a str,
+        question: &'a str,
+        options: &'a [String],
+        /// Explicit `waiting` text, or `None` to use `format!("ask {}", ask.id)`.
+        waiting: Option<&'a str>,
+    },
+    StageApproval {
+        stage: PreImplStage,
+        question: &'a str,
+        images: &'a [String],
+    },
+}
+
+/// Snapshot captured when [`Store::queue_claim_spawn`] claims an entry so a failed Shed spawn can restore it.
+pub(crate) struct SpawnClaim {
+    pub(crate) prev_waiting: Option<String>,
+}
+
 /// What drover has seen of one live lane's output (#23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneWatch {
@@ -167,8 +212,10 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Set busy_timeout first so WAL mode and schema DDL wait instead of returning SQLITE_BUSY when
+        // another connection is writing concurrently.
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
         add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
@@ -404,6 +451,52 @@ impl Store {
         Ok(out)
     }
 
+    fn queue_insert_if_missing(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        actor: &str,
+        front: bool,
+    ) -> Result<QueueEntry> {
+        let now = Self::now_ts();
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        self.in_immediate_tx(|s| {
+            if let Some(existing) = s.queue_get(repo, issue)? {
+                return Ok(existing);
+            }
+            let pos = if front {
+                let min_pos: Option<i64> = s.conn.query_row(
+                    "SELECT MIN(position) FROM queue_items WHERE repo = ?1 AND stage NOT IN ('merged', 'closed')",
+                    params![repo],
+                    |r| r.get(0),
+                )?;
+                min_pos.map_or(0, |m| m.saturating_sub(10))
+            } else {
+                let max_pos: i64 = s.conn.query_row(
+                    "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+                    params![repo],
+                    |r| r.get(0),
+                )?;
+                max_pos + 10
+            };
+            s.conn.execute(
+                "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+                params![repo, issue_i64, pos, title, issue_url, now],
+            )?;
+            let data = if front {
+                serde_json::json!({"position": pos, "title": title, "priority": "front"})
+            } else {
+                serde_json::json!({"position": pos, "title": title})
+            };
+            s.append_event(repo, Some(issue), "queued", actor, &data)?;
+            s.queue_get(repo, issue)?
+                .ok_or_else(|| anyhow!("queue item missing after insert"))
+        })
+    }
+
     pub fn queue_add(
         &self,
         repo: &str,
@@ -412,31 +505,7 @@ impl Store {
         issue_url: Option<&str>,
         actor: &str,
     ) -> Result<QueueEntry> {
-        let now = Self::now_ts();
-        let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        if let Some(existing) = self.queue_get(repo, issue)? {
-            return Ok(existing);
-        }
-        let max_pos: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
-            params![repo],
-            |r| r.get(0),
-        )?;
-        let pos = max_pos + 10;
-        self.conn.execute(
-            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
-            params![repo, issue_i64, pos, title, issue_url, now],
-        )?;
-        self.append_event(
-            repo,
-            Some(issue),
-            "queued",
-            actor,
-            &serde_json::json!({"position": pos, "title": title}),
-        )?;
-        self.queue_get(repo, issue)?
-            .ok_or_else(|| anyhow!("queue item missing after insert"))
+        self.queue_insert_if_missing(repo, issue, title, issue_url, actor, false)
     }
 
     /// Queue `issue` at the front of `repo`'s active queue (ahead of regular backlog items) and emit a `queued`
@@ -449,31 +518,7 @@ impl Store {
         issue_url: Option<&str>,
         actor: &str,
     ) -> Result<QueueEntry> {
-        let now = Self::now_ts();
-        let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        if let Some(existing) = self.queue_get(repo, issue)? {
-            return Ok(existing);
-        }
-        let min_pos: Option<i64> = self.conn.query_row(
-            "SELECT MIN(position) FROM queue_items WHERE repo = ?1 AND stage NOT IN ('merged', 'closed')",
-            params![repo],
-            |r| r.get(0),
-        )?;
-        let pos = min_pos.map_or(0, |m| m.saturating_sub(10));
-        self.conn.execute(
-            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
-            params![repo, issue_i64, pos, title, issue_url, now],
-        )?;
-        self.append_event(
-            repo,
-            Some(issue),
-            "queued",
-            actor,
-            &serde_json::json!({"position": pos, "title": title, "priority": "front"}),
-        )?;
-        self.queue_get(repo, issue)?
-            .ok_or_else(|| anyhow!("queue item missing after insert"))
+        self.queue_insert_if_missing(repo, issue, title, issue_url, actor, true)
     }
 
     /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
@@ -488,42 +533,44 @@ impl Store {
         spike: SpikeState,
         actor: &str,
     ) -> Result<QueueEntry> {
-        if let Some(existing) = self.queue_get(repo, issue)? {
-            if existing.workflow.spike.is_some() {
-                return Ok(existing);
-            }
-            return Err(anyhow!(
-                "{repo}#{issue} is already queued as a normal issue ({}); `drover queue rm {repo} {issue}` first to run it as a spike",
-                existing.stage.as_str()
-            ));
-        }
         let now = Self::now_ts();
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        let max_pos: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
-            params![repo],
-            |r| r.get(0),
-        )?;
-        let pos = max_pos + 10;
-        let (branch, timebox) = (spike.branch.clone(), spike.timebox_secs);
-        let workflow = serde_json::to_string(&WorkflowState {
-            spike: Some(spike),
-            ..WorkflowState::default()
-        })?;
-        self.conn.execute(
-            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at, workflow)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
-            params![repo, issue_i64, pos, title, issue_url, now, workflow],
-        )?;
-        self.append_event(
-            repo,
-            Some(issue),
-            "queued",
-            actor,
-            &serde_json::json!({"position": pos, "title": title, "spike": {"branch": branch, "timebox_secs": timebox}}),
-        )?;
-        self.queue_get(repo, issue)?
-            .ok_or_else(|| anyhow!("queue item missing after insert"))
+        self.in_immediate_tx(|s| {
+            if let Some(existing) = s.queue_get(repo, issue)? {
+                if existing.workflow.spike.is_some() {
+                    return Ok(existing);
+                }
+                return Err(anyhow!(
+                    "{repo}#{issue} is already queued as a normal issue ({}); `drover queue rm {repo} {issue}` first to run it as a spike",
+                    existing.stage.as_str()
+                ));
+            }
+            let max_pos: i64 = s.conn.query_row(
+                "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+                params![repo],
+                |r| r.get(0),
+            )?;
+            let pos = max_pos + 10;
+            let (branch, timebox) = (spike.branch.clone(), spike.timebox_secs);
+            let workflow = serde_json::to_string(&WorkflowState {
+                spike: Some(spike),
+                ..WorkflowState::default()
+            })?;
+            s.conn.execute(
+                "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at, workflow)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
+                params![repo, issue_i64, pos, title, issue_url, now, workflow],
+            )?;
+            s.append_event(
+                repo,
+                Some(issue),
+                "queued",
+                actor,
+                &serde_json::json!({"position": pos, "title": title, "spike": {"branch": branch, "timebox_secs": timebox}}),
+            )?;
+            s.queue_get(repo, issue)?
+                .ok_or_else(|| anyhow!("queue item missing after insert"))
+        })
     }
 
     pub fn queue_get(&self, repo: &str, issue: u64) -> Result<Option<QueueEntry>> {
@@ -619,33 +666,36 @@ impl Store {
         Ok(())
     }
 
-    /// Re-read entry `repo#issue` and let `f` change its `workflow`, then write back only `workflow` and
-    /// `updated_at`, all inside one `BEGIN IMMEDIATE` transaction. A caller that read the entry earlier (and
-    /// then made slow host calls) can't revert the stage, lane or PR that drive set in between. `None` when the
-    /// entry is gone; an `Err` from `f` rolls back.
-    pub(crate) fn queue_update_workflow<R>(
-        &self,
-        repo: &str,
-        issue: u64,
-        f: impl FnOnce(&QueueEntry, &mut WorkflowState) -> Result<R>,
-    ) -> Result<Option<R>> {
+    /// Run `f` inside one `BEGIN IMMEDIATE` transaction so read-modify-write steps are atomic across connections
+    /// and honor `busy_timeout` instead of failing immediately with `SQLITE_BUSY`. If the caller already holds
+    /// an active transaction on this connection, `f` runs inside it and leaves commit/rollback to the outer frame.
+    fn in_immediate_tx<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+        if !self.conn.is_autocommit() {
+            return f(self);
+        }
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<Option<R>> {
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                drop(self.conn.execute_batch("ROLLBACK"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Read `repo#issue` and whether it currently has an open ask from one SQLite snapshot so a concurrent
+    /// `answer_ask` (in-process or from another CLI process) can never land between the two reads.
+    pub(crate) fn queue_get_with_open_ask(&self, repo: &str, issue: u64) -> Result<Option<(QueueEntry, bool)>> {
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| {
             let Some(entry) = self.queue_get(repo, issue)? else {
                 return Ok(None);
             };
-            let mut wf = entry.workflow.clone();
-            let out = f(&entry, &mut wf)?;
-            self.conn.execute(
-                "UPDATE queue_items SET workflow = ?3, updated_at = ?4 WHERE repo = ?1 AND issue = ?2",
-                params![
-                    repo,
-                    i64::try_from(issue).unwrap_or(0),
-                    serde_json::to_string(&wf)?,
-                    Self::now_ts()
-                ],
-            )?;
-            Ok(Some(out))
+            let open_ask = self.has_open_ask(repo, issue)?;
+            Ok(Some((entry, open_ask)))
         })();
         match res {
             Ok(v) => {
@@ -657,6 +707,399 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// Persist drive's changes to an existing queue entry without clobbering concurrent API/CLI updates
+    /// (`position`, `blocked_by`, `owner` amendment notes, concurrent ask answers, or park/unpark) or
+    /// resurrecting a dequeued entry.
+    ///
+    /// Runs inside one `BEGIN IMMEDIATE` transaction. Returns whether the row was updated.
+    pub(crate) fn queue_save_drive(&self, entry: &QueueEntry) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
+                return Ok(false);
+            };
+            s.queue_save_drive_in_tx(&fresh, entry, false)
+        })
+    }
+
+    fn queue_save_drive_in_tx(
+        &self,
+        fresh: &QueueEntry,
+        entry: &QueueEntry,
+        allow_enter_waiting_ask: bool,
+    ) -> Result<bool> {
+        // Never clobber a concurrent `answer_ask` (`WaitingAsk -> Queued | Parked`), `park` (`Queued -> Parked`),
+        // or `unpark` (`Parked -> Queued`) with a stale drive snapshot.
+        if !allow_enter_waiting_ask && entry.stage == IssueStage::WaitingAsk && fresh.stage != IssueStage::WaitingAsk {
+            return Ok(false);
+        }
+        if entry.stage == IssueStage::Parked && fresh.stage != IssueStage::Parked {
+            return Ok(false);
+        }
+        if fresh.stage == IssueStage::Parked && !matches!(entry.stage, IssueStage::Parked | IssueStage::Merged) {
+            return Ok(false);
+        }
+        let mut workflow = entry.workflow.clone();
+        match fresh.workflow.notes.get(crate::amend::OWNER_NOTES_KEY) {
+            Some(notes) => {
+                workflow
+                    .notes
+                    .insert(crate::amend::OWNER_NOTES_KEY.to_string(), notes.clone());
+            }
+            None => {
+                workflow.notes.remove(crate::amend::OWNER_NOTES_KEY);
+            }
+        }
+        let failed = serde_json::to_string(&entry.failed_heads)?;
+        let workflow_json = serde_json::to_string(&workflow)?;
+        let updated = self.conn.execute(
+            "UPDATE queue_items SET
+                stage = ?3,
+                round = ?4,
+                lane = ?5,
+                pr_number = ?6,
+                pr_url = ?7,
+                issue_url = COALESCE(?8, issue_url),
+                title = COALESCE(?9, title),
+                head_sha = ?10,
+                failed_heads = ?11,
+                last_verdict = ?12,
+                waiting = ?13,
+                updated_at = ?14,
+                workflow = ?15
+             WHERE repo = ?1 AND issue = ?2",
+            params![
+                entry.repo,
+                i64::try_from(entry.issue).unwrap_or(0),
+                entry.stage.as_str(),
+                i64::from(entry.round),
+                entry.lane,
+                entry.pr_number.map(|n| i64::try_from(n).unwrap_or(0)),
+                entry.pr_url,
+                entry.issue_url,
+                entry.title,
+                entry.head_sha,
+                failed,
+                entry.last_verdict,
+                entry.waiting.as_deref(),
+                entry.updated_at,
+                workflow_json,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Atomically verify that `repo#issue` is still eligible to start a lane (`fresh.stage == expected_stage`, no
+    /// lane attached, no open ask, and no unresolved blockers) and transition it to `target_stage` before calling
+    /// Shed.
+    ///
+    /// Moving `stage` to an in-flight `target_stage` before Shed runs blocks a concurrent `queue_set_parked(..., true)`
+    /// (which only accepts `queued`), eliminating the race where a live lane runs on a parked issue and escapes
+    /// `max_in_flight`. Returns `Ok(Some(SpawnClaim))` on claim or `Ok(None)` when ineligible.
+    pub(crate) fn queue_claim_spawn<S: BuildHasher>(
+        &self,
+        repo: &str,
+        issue: u64,
+        expected_stage: IssueStage,
+        target_stage: IssueStage,
+        done_issues: &HashSet<u64, S>,
+    ) -> Result<Option<SpawnClaim>> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(repo, issue)? else {
+                return Ok(None);
+            };
+            if fresh.stage != expected_stage || fresh.lane.is_some() {
+                return Ok(None);
+            }
+            if s.has_open_ask(repo, issue)? {
+                return Ok(None);
+            }
+            if !crate::flow::unresolved_blockers(&fresh, done_issues).is_empty() {
+                return Ok(None);
+            }
+            let prev_waiting = fresh.waiting;
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            s.conn.execute(
+                "UPDATE queue_items SET stage = ?3, waiting = ?4, updated_at = ?5 WHERE repo = ?1 AND issue = ?2",
+                params![
+                    repo,
+                    issue_i64,
+                    target_stage.as_str(),
+                    Some("starting lane"),
+                    Self::now_ts(),
+                ],
+            )?;
+            Ok(Some(SpawnClaim { prev_waiting }))
+        })
+    }
+
+    /// Roll back an uncommitted [`Self::queue_claim_spawn`] when Shed fails to spawn the lane, restoring
+    /// `expected_stage` and `prev_waiting` only if the row still holds `target_stage` with no lane attached.
+    pub(crate) fn queue_release_spawn(
+        &self,
+        repo: &str,
+        issue: u64,
+        target_stage: IssueStage,
+        expected_stage: IssueStage,
+        prev_waiting: Option<&str>,
+    ) -> Result<()> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(repo, issue)? else {
+                return Ok(());
+            };
+            if fresh.stage != target_stage || fresh.lane.is_some() {
+                return Ok(());
+            }
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            s.conn.execute(
+                "UPDATE queue_items SET stage = ?3, waiting = ?4, updated_at = ?5 WHERE repo = ?1 AND issue = ?2",
+                params![repo, issue_i64, expected_stage.as_str(), prev_waiting, Self::now_ts(),],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Commit a claimed lane spawn (`entry` with `entry.lane = Some(...)`) and its optional event in one
+    /// `BEGIN IMMEDIATE` transaction. Returns `Ok(false)` without emitting the event if the row was concurrently
+    /// deleted or moved away from `entry.stage`.
+    pub(crate) fn queue_commit_spawn(
+        &self,
+        entry: &QueueEntry,
+        event: Option<(&str, &serde_json::Value)>,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
+                return Ok(false);
+            };
+            if fresh.stage != entry.stage {
+                return Ok(false);
+            }
+            let saved = s.queue_save_drive_in_tx(&fresh, entry, false)?;
+            if saved {
+                if let Some((kind, data)) = event {
+                    s.append_event(&entry.repo, Some(entry.issue), kind, actor, data)?;
+                }
+            }
+            Ok(saved)
+        })
+    }
+
+    /// Persist `FlowAction::Wait`'s waiting reason (and matched PR metadata) without touching `stage`, `round`,
+    /// `lane`, `workflow`, `position`, or `blocked_by`, and aborting if the row was concurrently deleted, changed
+    /// stage (e.g. `answer_ask` or park/unpark), or had its open ask answered.
+    pub(crate) fn queue_save_drive_wait(
+        &self,
+        entry: &QueueEntry,
+        expected_stage: IssueStage,
+        require_open_ask: bool,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
+                return Ok(false);
+            };
+            if fresh.stage != expected_stage {
+                return Ok(false);
+            }
+            if require_open_ask && !s.has_open_ask(&entry.repo, entry.issue)? {
+                return Ok(false);
+            }
+            let updated = s.conn.execute(
+                "UPDATE queue_items SET
+                    pr_number = ?3,
+                    pr_url = ?4,
+                    head_sha = ?5,
+                    last_verdict = ?6,
+                    waiting = ?7,
+                    updated_at = ?8
+                 WHERE repo = ?1 AND issue = ?2",
+                params![
+                    entry.repo,
+                    i64::try_from(entry.issue).unwrap_or(0),
+                    entry.pr_number.map(|n| i64::try_from(n).unwrap_or(0)),
+                    entry.pr_url,
+                    entry.head_sha,
+                    entry.last_verdict,
+                    entry.waiting,
+                    entry.updated_at,
+                ],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
+    /// Atomically forget any finished lane watch, optionally open/reuse a drive ask, persist `entry` (moving it to
+    /// `WaitingAsk` when an ask is opened), and append any accompanying events in one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Because the ask insert and the `WaitingAsk` queue update commit together, a concurrent `answer_ask` can never
+    /// observe the ask before `queue_items` reflects `WaitingAsk` and the updated `workflow` / `round`.
+    pub(crate) fn queue_save_drive_with_ask(
+        &self,
+        entry: &mut QueueEntry,
+        ask: Option<PendingDriveAsk<'_>>,
+        forget_lane: Option<&str>,
+        events: &[(&str, serde_json::Value)],
+        actor: &str,
+    ) -> Result<Option<(AskRecord, bool)>> {
+        self.in_immediate_tx(|s| {
+            if let Some(lane) = forget_lane {
+                s.lane_watch_forget(lane)?;
+            }
+            let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
+                return Ok(None);
+            };
+            if fresh.stage == IssueStage::Parked && entry.stage != IssueStage::Parked {
+                return Ok(None);
+            }
+            for (kind, data) in events {
+                s.append_event(&entry.repo, Some(entry.issue), kind, actor, data)?;
+            }
+            let opened = if let Some(spec) = ask {
+                let (rec, created, wait_text) = match spec {
+                    PendingDriveAsk::Standard {
+                        kind,
+                        question,
+                        options,
+                        waiting,
+                    } => {
+                        let (rec, created) =
+                            s.open_or_reuse_ask_in_tx(&entry.repo, Some(entry.issue), kind, question, options, actor)?;
+                        let wait_text = waiting.map_or_else(|| format!("ask {}", rec.id), ToOwned::to_owned);
+                        (rec, created, wait_text)
+                    }
+                    PendingDriveAsk::StageApproval {
+                        stage,
+                        question,
+                        images,
+                    } => {
+                        let (rec, created) =
+                            s.open_stage_approval_ask(&entry.repo, entry.issue, stage, question, images, actor)?;
+                        let wait_text = format!("ask {}", rec.id);
+                        (rec, created, wait_text)
+                    }
+                };
+                entry.stage = IssueStage::WaitingAsk;
+                entry.waiting = Some(wait_text);
+                Some((rec, created))
+            } else {
+                None
+            };
+            s.queue_save_drive_in_tx(&fresh, entry, opened.is_some())?;
+            Ok(opened)
+        })
+    }
+
+    /// Remove `blocker` from `repo#issue`'s fresh `blocked_by` list inside one `BEGIN IMMEDIATE` transaction without
+    /// touching any other column (`position`, `stage`, `waiting`, `workflow`, etc.) or resurrecting a dequeued row.
+    /// Returns `true` when the row existed and had `blocker` removed (emitting `rethink-unblocked`).
+    pub(crate) fn queue_unblock_rethink_child(
+        &self,
+        repo: &str,
+        issue: u64,
+        blocker: u64,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let Some(mut fresh) = s.queue_get(repo, issue)? else {
+                return Ok(false);
+            };
+            let before = fresh.blocked_by.len();
+            fresh.blocked_by.retain(|b| *b != blocker);
+            if fresh.blocked_by.len() == before {
+                return Ok(false);
+            }
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            s.conn.execute(
+                "UPDATE queue_items SET blocked_by = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
+                params![
+                    serde_json::to_string(&fresh.blocked_by)?,
+                    Self::now_ts(),
+                    repo,
+                    issue_i64
+                ],
+            )?;
+            s.append_event(
+                repo,
+                Some(issue),
+                "rethink-unblocked",
+                actor,
+                &serde_json::json!({"rethink": blocker}),
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Mark `repo#issue` closed as superseded by rethink `blocker` inside one `BEGIN IMMEDIATE` transaction,
+    /// removing `blocker` from its fresh `blocked_by` list without clobbering `position`, other blockers, or
+    /// `workflow` notes and without resurrecting a concurrently dequeued entry.
+    pub(crate) fn queue_close_rethink_child(
+        &self,
+        repo: &str,
+        issue: u64,
+        blocker: u64,
+        pr_number: u64,
+        closed_on_host: bool,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let fresh = s.queue_get(repo, issue)?;
+            let updated = if let Some(mut entry) = fresh {
+                entry.blocked_by.retain(|b| *b != blocker);
+                let issue_i64 = i64::try_from(issue).unwrap_or(0);
+                s.conn.execute(
+                    "UPDATE queue_items SET stage = 'closed', waiting = NULL, blocked_by = ?1, updated_at = ?2
+                     WHERE repo = ?3 AND issue = ?4",
+                    params![
+                        serde_json::to_string(&entry.blocked_by)?,
+                        Self::now_ts(),
+                        repo,
+                        issue_i64
+                    ],
+                )? > 0
+            } else {
+                false
+            };
+            if updated || closed_on_host {
+                s.append_event(
+                    repo,
+                    Some(issue),
+                    "rethink-closed-child",
+                    actor,
+                    &serde_json::json!({"rethink": blocker, "pr": pr_number, "closed": closed_on_host}),
+                )?;
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Re-read entry `repo#issue` and let `f` change its `workflow`, then write back only `workflow` and
+    /// `updated_at`, all inside one `BEGIN IMMEDIATE` transaction. A caller that read the entry earlier (and
+    /// then made slow host calls) can't revert the stage, lane or PR that drive set in between. `None` when the
+    /// entry is gone; an `Err` from `f` rolls back.
+    pub(crate) fn queue_update_workflow<R>(
+        &self,
+        repo: &str,
+        issue: u64,
+        f: impl FnOnce(&QueueEntry, &mut WorkflowState) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.in_immediate_tx(|s| {
+            let Some(entry) = s.queue_get(repo, issue)? else {
+                return Ok(None);
+            };
+            let mut wf = entry.workflow.clone();
+            let out = f(&entry, &mut wf)?;
+            s.conn.execute(
+                "UPDATE queue_items SET workflow = ?3, updated_at = ?4 WHERE repo = ?1 AND issue = ?2",
+                params![
+                    repo,
+                    i64::try_from(issue).unwrap_or(0),
+                    serde_json::to_string(&wf)?,
+                    Self::now_ts()
+                ],
+            )?;
+            Ok(Some(out))
+        })
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
@@ -672,73 +1115,84 @@ impl Store {
     }
 
     pub fn queue_reorder(&self, repo: &str, ordered_issues: &[u64], actor: &str) -> Result<()> {
-        let now = Self::now_ts();
-        for (idx, &issue) in ordered_issues.iter().enumerate() {
-            let pos = i64::try_from((idx + 1) * 10).unwrap_or(10);
-            let issue_i64 = i64::try_from(issue).unwrap_or(0);
-            self.conn.execute(
-                "UPDATE queue_items SET position = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
-                params![pos, now, repo, issue_i64],
+        self.in_immediate_tx(|s| {
+            let now = Self::now_ts();
+            for (idx, &issue) in ordered_issues.iter().enumerate() {
+                let pos = i64::try_from((idx + 1) * 10).unwrap_or(10);
+                let issue_i64 = i64::try_from(issue).unwrap_or(0);
+                s.conn.execute(
+                    "UPDATE queue_items SET position = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
+                    params![pos, now, repo, issue_i64],
+                )?;
+            }
+            s.append_event(
+                repo,
+                None,
+                "queue-reordered",
+                actor,
+                &serde_json::json!({"order": ordered_issues}),
             )?;
-        }
-        self.append_event(
-            repo,
-            None,
-            "queue-reordered",
-            actor,
-            &serde_json::json!({"order": ordered_issues}),
-        )?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn queue_set_blockers(&self, repo: &str, issue: u64, blockers: &[u64], actor: &str) -> Result<()> {
-        let mut entry = self
-            .queue_get(repo, issue)?
-            .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
-        entry.blocked_by = blockers.to_vec();
-        entry.blocked_by.sort_unstable();
-        entry.blocked_by.dedup();
-        entry.updated_at = Self::now_ts();
-        self.queue_upsert(&entry)?;
-        self.append_event(
-            repo,
-            Some(issue),
-            "blockers-updated",
-            actor,
-            &serde_json::json!({"blocked_by": entry.blocked_by}),
-        )?;
-        Ok(())
+        self.in_immediate_tx(|s| {
+            let Some(_) = s.queue_get(repo, issue)? else {
+                return Err(anyhow!("{repo}#{issue} is not queued"));
+            };
+            let mut normalized = blockers.to_vec();
+            normalized.sort_unstable();
+            normalized.dedup();
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            s.conn.execute(
+                "UPDATE queue_items SET blocked_by = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
+                params![serde_json::to_string(&normalized)?, Self::now_ts(), repo, issue_i64],
+            )?;
+            s.append_event(
+                repo,
+                Some(issue),
+                "blockers-updated",
+                actor,
+                &serde_json::json!({"blocked_by": normalized}),
+            )?;
+            Ok(())
+        })
     }
 
     /// Park (`parked`) a `queued` issue so drive skips it, or return a `parked` one to `queued`. Returns whether
     /// the stage changed: asking for the stage it already has is a no-op. Any other stage (in flight, waiting on
     /// an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
     pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
-        let mut entry = self
-            .queue_get(repo, issue)?
-            .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
-        let (from, to) = if parked {
-            (IssueStage::Queued, IssueStage::Parked)
-        } else {
-            (IssueStage::Parked, IssueStage::Queued)
-        };
-        if entry.stage == to {
-            return Ok(false);
-        }
-        if entry.stage != from {
-            return Err(anyhow!(
-                "{repo}#{issue} is {}, not {}",
-                entry.stage.as_str(),
-                from.as_str()
-            ));
-        }
-        entry.stage = to;
-        entry.waiting = parked.then(|| format!("parked by {actor}"));
-        entry.updated_at = Self::now_ts();
-        self.queue_upsert(&entry)?;
-        let kind = if parked { "parked" } else { "unparked" };
-        self.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
-        Ok(true)
+        self.in_immediate_tx(|s| {
+            let entry = s
+                .queue_get(repo, issue)?
+                .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
+            let (from, to) = if parked {
+                (IssueStage::Queued, IssueStage::Parked)
+            } else {
+                (IssueStage::Parked, IssueStage::Queued)
+            };
+            if entry.stage == to {
+                return Ok(false);
+            }
+            if entry.stage != from {
+                return Err(anyhow!(
+                    "{repo}#{issue} is {}, not {}",
+                    entry.stage.as_str(),
+                    from.as_str()
+                ));
+            }
+            let waiting = parked.then(|| format!("parked by {actor}"));
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            s.conn.execute(
+                "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3 WHERE repo = ?4 AND issue = ?5",
+                params![to.as_str(), waiting, Self::now_ts(), repo, issue_i64],
+            )?;
+            let kind = if parked { "parked" } else { "unparked" };
+            s.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
+            Ok(true)
+        })
     }
 
     /// Hold (`held`) or release PR merges for `scope`: a repo name, or [`FLEET_SCOPE`] for every repo. Returns
@@ -800,11 +1254,11 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
-        self.insert_ask(repo, issue, kind, question, options, &[], actor, false)
+        self.in_immediate_tx(|s| s.insert_ask(repo, issue, kind, question, options, &[], actor, false))
     }
 
     /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
-    /// unmarked (and so never reused) by a crash between two writes.
+    /// unmarked (and so never reused) by a crash between two writes. Caller must hold an immediate transaction.
     #[allow(clippy::too_many_arguments, reason = "one column per argument of the asks row")]
     fn insert_ask(
         &self,
@@ -865,10 +1319,9 @@ impl Store {
     }
 
     /// Drive's own asks: reuses the oldest open drive-owned ask for the same `(repo, issue, kind)` so repeated
-    /// drive ticks keep one card instead of stacking duplicates, else opens a new drive-owned one. Explicit asks
-    /// from the CLI, API and MCP go through [`Store::create_ask`]: they are never merged into an existing card,
-    /// and drive never takes one over.
-    pub(crate) fn open_or_reuse_ask(
+    /// drive ticks keep one card instead of stacking duplicates, else opens a new drive-owned one. Caller must
+    /// hold an immediate transaction. Also returns `true` when a brand-new ask was inserted (not reused).
+    fn open_or_reuse_ask_in_tx(
         &self,
         repo: &str,
         issue: Option<u64>,
@@ -876,16 +1329,20 @@ impl Store {
         question: &str,
         options: &[String],
         actor: &str,
-    ) -> Result<AskRecord> {
+    ) -> Result<(AskRecord, bool)> {
         if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
-            return Ok(existing);
+            return Ok((existing, false));
         }
         // Only cards drive opened itself are reused; hand-made asks keep `drive_owned = 0`.
-        self.insert_ask(repo, issue, kind, question, options, &[], actor, true)
+        Ok((
+            self.insert_ask(repo, issue, kind, question, options, &[], actor, true)?,
+            true,
+        ))
     }
 
     /// Drive's owner approval ask for a finished `design` / `architect` stage (`kind` is the stage name), with
-    /// its mockup `images` attached. Like [`Store::open_or_reuse_ask`], an open card for the same stage is reused.
+    /// its mockup `images` attached. An open card for the same stage is reused; the boolean is `true` when a
+    /// brand-new ask was inserted.
     pub fn open_stage_approval_ask(
         &self,
         repo: &str,
@@ -894,13 +1351,32 @@ impl Store {
         question: &str,
         images: &[String],
         actor: &str,
-    ) -> Result<AskRecord> {
+    ) -> Result<(AskRecord, bool)> {
         let kind = stage.as_str();
-        if let Some(existing) = self.find_open_ask(repo, Some(issue), kind)? {
-            return Ok(existing);
-        }
-        let options = [APPROVE_STAGE_OPTION, REQUEST_REVISIONS_OPTION, PARK_OPTION].map(String::from);
-        self.insert_ask(repo, Some(issue), kind, question, &options, images, actor, true)
+        self.in_immediate_tx(|s| {
+            if let Some(existing) = s.find_open_ask(repo, Some(issue), kind)? {
+                return Ok((existing, false));
+            }
+            let options = [APPROVE_STAGE_OPTION, REQUEST_REVISIONS_OPTION, PARK_OPTION].map(String::from);
+            Ok((
+                s.insert_ask(repo, Some(issue), kind, question, &options, images, actor, true)?,
+                true,
+            ))
+        })
+    }
+
+    /// Whether `repo#issue` currently has an open ask.
+    pub(crate) fn has_open_ask(&self, repo: &str, issue: u64) -> Result<bool> {
+        let issue_i = i64::try_from(issue).map_err(|e| anyhow!("issue number {issue} out of range: {e}"))?;
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM asks WHERE repo = ?1 AND issue = ?2 AND status = 'open' LIMIT 1",
+                params![repo, issue_i],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Ask `id`, open or answered.
@@ -966,35 +1442,37 @@ impl Store {
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
         let now = Self::now_ts();
-        let existing = self.get_ask(id)?.ok_or_else(|| anyhow!("ask `{id}` not found"))?;
-        if existing.status != "open" {
-            return Err(anyhow!("ask `{id}` is already {}", existing.status));
-        }
-        let resolved = choice
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|i| existing.options.get(i))
-            .cloned()
-            .unwrap_or_else(|| choice.to_string());
-        self.conn.execute(
-            "UPDATE asks SET status = 'answered', answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4",
-            params![resolved, actor, now, id],
-        )?;
-        self.append_event(
-            &existing.repo,
-            existing.issue,
-            "ask-answered",
-            actor,
-            &serde_json::json!({"id": id, "answer": resolved}),
-        )?;
-        self.apply_answer_to_queue(&existing, &resolved, actor, now)?;
-        Ok(AskRecord {
-            status: "answered".into(),
-            answer: Some(resolved),
-            answered_by: Some(actor.to_string()),
-            answered_at: Some(now),
-            ..existing
+        self.in_immediate_tx(|s| {
+            let existing = s.get_ask(id)?.ok_or_else(|| anyhow!("ask `{id}` not found"))?;
+            if existing.status != "open" {
+                return Err(anyhow!("ask `{id}` is already {}", existing.status));
+            }
+            let resolved = choice
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| existing.options.get(i))
+                .cloned()
+                .unwrap_or_else(|| choice.to_string());
+            s.conn.execute(
+                "UPDATE asks SET status = 'answered', answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4",
+                params![resolved, actor, now, id],
+            )?;
+            s.append_event(
+                &existing.repo,
+                existing.issue,
+                "ask-answered",
+                actor,
+                &serde_json::json!({"id": id, "answer": resolved}),
+            )?;
+            s.apply_answer_to_queue(&existing, &resolved, actor, now)?;
+            Ok(AskRecord {
+                status: "answered".into(),
+                answer: Some(resolved),
+                answered_by: Some(actor.to_string()),
+                answered_at: Some(now),
+                ..existing
+            })
         })
     }
 
@@ -1556,5 +2034,19 @@ impl Store {
             params![lane, secs],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn open_or_reuse_ask(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+    ) -> Result<AskRecord> {
+        let (ask, _) =
+            self.in_immediate_tx(|s| s.open_or_reuse_ask_in_tx(repo, issue, kind, question, options, actor))?;
+        Ok(ask)
     }
 }

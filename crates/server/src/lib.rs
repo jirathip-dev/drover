@@ -325,7 +325,7 @@ mod tests {
         std::fs::write(dir.join("secret.png"), b"not attached")?;
         let svc = test_service()?;
         let images = vec![png.to_string_lossy().into_owned()];
-        let ask = svc.with_store_ro(|s| {
+        let (ask, _) = svc.with_store_ro(|s| {
             s.open_stage_approval_ask(
                 "demo",
                 3,
@@ -724,12 +724,12 @@ mod tests {
 
     type ParkedDrive = (
         Arc<DroverService>,
+        FakeHost,
         std::thread::JoinHandle<Result<Vec<drover_core::drive::DriveReport>>>,
         std::sync::mpsc::Sender<()>,
     );
 
-    /// A file-backed service whose drive is parked inside `run_checks`, holding the store, until the returned
-    /// sender fires.
+    /// A file-backed service whose drive is parked inside `run_checks` until the returned sender fires.
     fn parked_drive(db: &std::path::Path) -> Result<ParkedDrive> {
         let mut cfg = Config::default();
         cfg.repo.insert(
@@ -768,17 +768,17 @@ mod tests {
         let driver = Arc::clone(&svc);
         let drive = std::thread::spawn(move || driver.drive_now(Some("demo"), "test"));
         entered_rx.recv_timeout(Duration::from_secs(30))?;
-        Ok((svc, drive, release_tx))
+        Ok((svc, fake_host, drive, release_tx))
     }
 
-    /// While a drive holds the store through a slow check, the dashboard reads still answer at once (#43).
+    /// While a drive runs a slow check, the dashboard reads still answer at once (#43).
     #[tokio::test]
     async fn read_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-slow-drive-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("drover-slow-drive-reads-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
         let db = dir.join("state.db");
-        let (svc, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
+        let (svc, _host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
 
         let (app, _) = build_router(Arc::clone(&svc));
         for uri in [
@@ -789,7 +789,6 @@ mod tests {
             "/api/v1/asks",
             "/api/v1/stats",
         ] {
-            // Behind the drive's store lock these would wait the whole check out; well under a second is "at once".
             let answered = tokio::time::timeout(Duration::from_secs(1), call(&app, "GET", uri, None)).await;
             let (code, body) = answered.map_err(|_| anyhow::anyhow!("{uri} hung behind the drive"))??;
             assert_eq!(code, StatusCode::OK, "{uri}: {body}");
@@ -805,6 +804,154 @@ mod tests {
             .flat_map(|r| &r.actions)
             .any(|a| a.contains("checks passed"));
         assert!(checked, "{reports:?}");
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    async fn call_within(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        budget: Duration,
+    ) -> Result<Value> {
+        let answered = tokio::time::timeout(budget, call(app, method, uri, body)).await;
+        let (code, body) =
+            answered.map_err(|_| anyhow::anyhow!("{method} {uri} exceeded {budget:?} behind drive"))??;
+        assert_eq!(code, StatusCode::OK, "{method} {uri}: {body}");
+        Ok(body)
+    }
+
+    async fn exercise_writes_during_slow_check(
+        app: &axum::Router,
+        ask_id: &str,
+        issue_number: u64,
+        budget: Duration,
+    ) -> Result<()> {
+        let ans = call_within(
+            app,
+            "POST",
+            &format!("/api/v1/asks/{ask_id}/answer"),
+            Some(json!({ "choice": "Yes" })),
+            budget,
+        )
+        .await?;
+        assert_eq!(ans.get("answer").and_then(Value::as_str), Some("Yes"));
+
+        let queued = call_within(
+            app,
+            "POST",
+            "/api/v1/queue",
+            Some(json!({ "repo": "demo", "issue": issue_number })),
+            budget,
+        )
+        .await?;
+        assert_eq!(queued.get("issue").and_then(Value::as_u64), Some(issue_number));
+
+        let paused = call_within(
+            app,
+            "POST",
+            "/api/v1/repos/demo/pause",
+            Some(json!({ "paused": true })),
+            budget,
+        )
+        .await?;
+        assert_eq!(paused.get("paused").and_then(Value::as_bool), Some(true));
+        let resumed = call_within(
+            app,
+            "POST",
+            "/api/v1/repos/demo/pause",
+            Some(json!({ "paused": false })),
+            budget,
+        )
+        .await?;
+        assert_eq!(resumed.get("paused").and_then(Value::as_bool), Some(false));
+
+        let key_body = call_within(app, "GET", "/api/v1/push/vapid-key", None, budget).await?;
+        let key = key_body
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(drover_core::push::b64url_decode(&key)?.len(), 65);
+        let cached_body = call_within(app, "GET", "/api/v1/push/vapid-key", None, budget).await?;
+        assert_eq!(cached_body.get("key").and_then(Value::as_str), Some(key.as_str()));
+
+        let device = drover_core::push::generate_key()?;
+        let p256dh = drover_core::push::b64url_encode(&drover_core::push::public_bytes(&device));
+        let sub = json!({
+            "endpoint": "https://push.example/during-drive",
+            "keys": { "p256dh": p256dh, "auth": "BTBZMqHH6r4Tts7J_aSIgg" },
+            "label": "laptop",
+        });
+        let sub_body = call_within(app, "POST", "/api/v1/push/subscribe", Some(sub), budget).await?;
+        assert_eq!(sub_body.get("subscribed").and_then(Value::as_bool), Some(true));
+        Ok(())
+    }
+
+    /// While a drive is parked inside a slow check command, write and push endpoints persist to WAL and return in
+    /// <100 ms without waiting for the check to finish (#95).
+    #[tokio::test]
+    async fn write_and_push_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-slow-drive-writes-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("state.db");
+        let (svc, host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
+
+        let kicks = Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, String)>::new()));
+        let kicks_hook = Arc::clone(&kicks);
+        svc.set_kick_hook(Arc::new(move |repo, reason| {
+            if let Ok(mut g) = kicks_hook.lock() {
+                g.push((repo.map(ToString::to_string), reason.to_string()));
+            }
+        }));
+
+        let second = host.create_issue("Second issue", "Queue while checks run", &[])?;
+        let ask = svc.create_ask(
+            "demo",
+            None,
+            "owner",
+            "Approve deploy window?",
+            &["Yes".into(), "No".into()],
+            "test",
+        )?;
+
+        let (app, _) = build_router(Arc::clone(&svc));
+        exercise_writes_during_slow_check(&app, &ask.id, second.number, Duration::from_millis(100)).await?;
+
+        let recorded_kicks = kicks.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
+        assert!(
+            recorded_kicks
+                .iter()
+                .any(|(r, why)| r.as_deref() == Some("demo") && why == "ask answered"),
+            "{recorded_kicks:?}"
+        );
+        assert!(
+            recorded_kicks
+                .iter()
+                .any(|(r, why)| r.as_deref() == Some("demo") && why == "issue queued"),
+            "{recorded_kicks:?}"
+        );
+
+        release.send(())?;
+        let reports = drive.join().map_err(|_| anyhow::anyhow!("drive panicked"))??;
+        assert!(
+            reports
+                .iter()
+                .flat_map(|r| &r.actions)
+                .any(|a| a.contains("checks passed")),
+            "{reports:?}"
+        );
+        let asks = svc.list_asks(Some("demo"), false)?;
+        assert_eq!(
+            asks.iter().find(|a| a.id == ask.id).and_then(|a| a.answer.as_deref()),
+            Some("Yes")
+        );
+        let queue = svc.queue_list(Some("demo"), false)?;
+        assert!(queue.iter().any(|e| e.issue == second.number), "{queue:?}");
+        assert_eq!(svc.push_subscriptions()?.len(), 1);
+
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }

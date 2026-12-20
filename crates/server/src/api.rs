@@ -409,12 +409,16 @@ async fn push_subscribe(
         created_at: 0,
     };
     let actor = body.actor.unwrap_or_else(|| "http".into());
-    let saved = blocking(&st, move |svc| svc.push_subscribe(&sub, &actor))
-        .await?
-        .map_err(ApiError::bad_request_from_err)?;
-    let enabled = blocking(&st, DroverService::push_enabled)
-        .await?
-        .map_err(ApiError::internal)?;
+    let svc = Arc::clone(&st.service);
+    let (saved, enabled) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let saved = svc
+            .push_subscribe(&sub, &actor)
+            .map_err(ApiError::bad_request_from_err)?;
+        let enabled = svc.push_enabled().map_err(ApiError::internal)?;
+        Ok((saved, enabled))
+    })
+    .await
+    .map_err(ApiError::internal)??;
     st.notify();
     Ok(Json(json!({
         "subscribed": true,
