@@ -81,6 +81,8 @@ pub(crate) enum Refusal {
     Aim(String),
     /// `NO_BASELINE`: a `playbook = perf` issue's PR has no ratchet row at its head.
     NoBaseline(String),
+    /// `OWNER_APPROVE`: a PR's `[law]` gate list change was rejected or lacks owner approval.
+    OwnerApprove(String),
 }
 
 impl Refusal {
@@ -90,6 +92,7 @@ impl Refusal {
             Self::Flat { .. } => "RATCHET_FLAT",
             Self::Aim(_) => "RATCHET_AIM",
             Self::NoBaseline(_) => "NO_BASELINE",
+            Self::OwnerApprove(_) => "OWNER_APPROVE",
         }
     }
 }
@@ -145,7 +148,7 @@ impl fmt::Display for Refusal {
                     ),
                 }
             }
-            Self::Aim(why) | Self::NoBaseline(why) => f.write_str(why),
+            Self::Aim(why) | Self::NoBaseline(why) | Self::OwnerApprove(why) => f.write_str(why),
         }
     }
 }

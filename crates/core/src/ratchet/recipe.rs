@@ -169,6 +169,31 @@ pub(crate) const BUILTINS: &[Builtin] = &[
         lang: Lang::Go,
         text: include_str!("../../../../roles/ratchet/shrink/go.toml"),
     },
+    Builtin {
+        job: "bug-tests",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/bug-tests/rust.toml"),
+    },
+    Builtin {
+        job: "bug-tests",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/bug-tests/ts.toml"),
+    },
+    Builtin {
+        job: "invariants",
+        lang: Lang::Any,
+        text: include_str!("../../../../roles/ratchet/invariants/any.toml"),
+    },
+    Builtin {
+        job: "invariants",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/invariants/rust.toml"),
+    },
+    Builtin {
+        job: "invariants",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/invariants/ts.toml"),
+    },
 ];
 
 /// Read access to one tree of a repo: a checkout on disk, or a commit read through git.
@@ -284,9 +309,13 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
         });
     }
     let langs = detect(tree);
+    let has_any_anchor = !langs.is_empty()
+        || tree
+            .read(crate::needs::path(crate::needs::Need::GatekeeperConfig))
+            .is_some();
     let mut used = Vec::new();
     let mut metrics: Vec<Metric> = Vec::new();
-    for lang in langs.iter().copied().chain([Lang::Any]) {
+    for lang in langs.iter().copied().chain(has_any_anchor.then_some(Lang::Any)) {
         for b in builtins.iter().filter(|b| b.job == job && b.lang == lang) {
             let mut parsed = parse(b.text, &format!("roles/ratchet/{job}/{}.toml", lang.as_str()))?;
             if lang == Lang::Ts {
@@ -451,6 +480,97 @@ noise_pct = 3
             registered.insert((b.job.to_string(), b.lang.as_str().to_string()));
         }
         assert_eq!(registered, on_disk, "BUILTINS and roles/ratchet/ must stay in sync");
+        Ok(())
+    }
+
+    #[test]
+    fn bug_tests_and_invariants_builtins_resolve_override_and_skip() -> Result<()> {
+        // Rust repo resolves bug-tests (bugs-covered-rust + mutant-survivors-rust) and invariants (kani + proptest + laws).
+        let rust = files(&[("Cargo.toml", "")]);
+        let Resolved::Recipe { from, metrics } = resolve(&rust, "bug-tests")? else {
+            bail!("expected rust bug-tests recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["bugs-covered-rust", "mutant-survivors-rust"]
+        );
+        assert!(metrics.iter().all(|m| m.guard == Guard::Pr && !m.paths.is_empty()));
+
+        let Resolved::Recipe { from, metrics } = resolve(&rust, "invariants")? else {
+            bail!("expected rust invariants recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust, Lang::Any]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["kani-proofs", "property-tests-rust", "laws"]
+        );
+        assert!(metrics
+            .iter()
+            .all(|m| m.guard == Guard::Pr && m.better == Better::Higher));
+
+        // Multi-language Rust+TS repo resolves both languages cleanly without duplicate metric names.
+        let both = files(&[("Cargo.toml", ""), ("package.json", "{}")]);
+        let Resolved::Recipe { metrics, .. } = resolve(&both, "bug-tests")? else {
+            bail!("expected multi-lang bug-tests");
+        };
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["bugs-covered-rust", "mutant-survivors-rust", "bugs-covered-ts"]
+        );
+        let Resolved::Recipe { metrics, .. } = resolve(&both, "invariants")? else {
+            bail!("expected multi-lang invariants");
+        };
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["kani-proofs", "property-tests-rust", "property-tests-ts", "laws"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_tests_and_invariants_override_and_skip() -> Result<()> {
+        // Gatekeeper-only repo resolves invariants/any.toml, while bug-tests skips quietly.
+        let gk_only = files(&[(".gatekeeper/config.toml", "packs = [\"core\"]\n")]);
+        let Resolved::Recipe { from, metrics } = resolve(&gk_only, "invariants")? else {
+            bail!("expected gatekeeper-only invariants recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Any]));
+        assert_eq!(metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["laws"]);
+        assert!(matches!(resolve(&gk_only, "bug-tests")?, Resolved::Skip(_)));
+
+        // Repo-owned `.drover/ratchet/<job>.toml` overrides built-ins whole.
+        let custom = files(&[
+            ("Cargo.toml", ""),
+            (
+                ".drover/ratchet/bug-tests.toml",
+                "[[metric]]\nname = \"custom-bugs\"\nunit = \"bugs\"\nbetter = \"higher\"\nmeasure = \"echo 1\"\n",
+            ),
+            (
+                ".drover/ratchet/invariants.toml",
+                "[[metric]]\nname = \"custom-laws\"\nunit = \"laws\"\nbetter = \"higher\"\nmeasure = \"echo 2\"\n",
+            ),
+        ]);
+        let Resolved::Recipe { from, metrics } = resolve(&custom, "bug-tests")? else {
+            bail!("expected repo override for bug-tests");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-bugs"]
+        );
+        let Resolved::Recipe { from, metrics } = resolve(&custom, "invariants")? else {
+            bail!("expected repo override for invariants");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-laws"]
+        );
+
+        // Empty repo skips both quietly.
+        assert!(matches!(resolve(&files(&[]), "bug-tests")?, Resolved::Skip(_)));
+        assert!(matches!(resolve(&files(&[]), "invariants")?, Resolved::Skip(_)));
         Ok(())
     }
 

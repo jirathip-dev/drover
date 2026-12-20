@@ -28,13 +28,17 @@ pub(crate) const SPEED_APP: &str = "speed-app";
 pub(crate) const SPEED_BUILD: &str = "speed-build";
 /// Built-in job name for weekly non-test source-line shrink ratchets (S6, absorbs `prune`).
 pub(crate) const SHRINK: &str = "shrink";
+/// Built-in job name for weekly bug-test & mutation-survivor ratchets (S7).
+pub(crate) const BUG_TESTS: &str = "bug-tests";
+/// Built-in job name for weekly formal invariants & property-test ratchets (S8).
+pub(crate) const INVARIANTS: &str = "invariants";
 
 /// Specification of one built-in weekly ratchet job.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinJob {
     pub name: &'static str,
     pub interval_secs: u64,
-    pub playbook: Playbook,
+    pub playbook: Option<Playbook>,
     pub prompt: &'static str,
 }
 
@@ -44,20 +48,32 @@ pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
     BuiltinJob {
         name: SPEED_APP,
         interval_secs: INTERVAL_SECS,
-        playbook: Playbook::Perf,
+        playbook: Some(Playbook::Perf),
         prompt: include_str!("../../../../roles/speed-app.md"),
     },
     BuiltinJob {
         name: SPEED_BUILD,
         interval_secs: INTERVAL_SECS,
-        playbook: Playbook::Perf,
+        playbook: Some(Playbook::Perf),
         prompt: include_str!("../../../../roles/speed-build.md"),
     },
     BuiltinJob {
         name: SHRINK,
         interval_secs: INTERVAL_SECS,
-        playbook: Playbook::Refactor,
+        playbook: Some(Playbook::Refactor),
         prompt: include_str!("../../../../roles/shrink.md"),
+    },
+    BuiltinJob {
+        name: BUG_TESTS,
+        interval_secs: INTERVAL_SECS,
+        playbook: None,
+        prompt: include_str!("../../../../roles/bug-tests.md"),
+    },
+    BuiltinJob {
+        name: INVARIANTS,
+        interval_secs: INTERVAL_SECS,
+        playbook: None,
+        prompt: include_str!("../../../../roles/invariants.md"),
     },
 ];
 
@@ -75,7 +91,7 @@ pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJ
     job.kind = "ratchet".into();
     job.ratchet = true;
     job.interval_secs = job.interval_secs.or(Some(spec.interval_secs));
-    job.playbook = job.playbook.or(Some(spec.playbook));
+    job.playbook = job.playbook.or(spec.playbook);
     job.prompt = job.prompt.or_else(|| Some(spec.prompt.to_string()));
     job
 }
@@ -153,7 +169,16 @@ pub(crate) fn run(
     jcfg: &ScheduledJobConfig,
     actor: &str,
 ) -> Result<(String, String)> {
-    run_with(svc, repo, rcfg, job, jcfg, &ShellRunner, actor)
+    let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
+    run_with(
+        svc,
+        repo,
+        rcfg,
+        job,
+        jcfg,
+        &ShellRunner::with_fixed_bugs(fixed_bugs),
+        actor,
+    )
 }
 
 pub(crate) fn run_with(
@@ -311,8 +336,13 @@ pub struct MeasureLine {
     pub values: Vec<f64>,
 }
 
-/// Measure `job`'s metrics (or just `metric`) in checkout `dir`: the lane's own before/after. Records nothing.
-pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
+fn measure_with_runner(
+    runner: &dyn Runner,
+    dir: &Path,
+    job: &str,
+    metric: Option<&str>,
+    max_minutes: u64,
+) -> Result<Vec<MeasureLine>> {
     let metrics = match resolve(&Dir(dir), job)? {
         Resolved::Skip(why) => return Err(anyhow!("{job}: {why}")),
         Resolved::Recipe { metrics, .. } => metrics,
@@ -325,7 +355,7 @@ pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) ->
     picked
         .into_iter()
         .map(|m| {
-            let values = sample(&ShellRunner, dir, m, &drover, max_minutes.saturating_mul(60))?;
+            let values = sample(runner, dir, m, &drover, max_minutes.saturating_mul(60))?;
             Ok(MeasureLine {
                 job: job.to_string(),
                 metric: m.name.clone(),
@@ -336,6 +366,26 @@ pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) ->
             })
         })
         .collect()
+}
+
+/// Measure `job`'s metrics (or just `metric`) in checkout `dir` without a repo store. Records nothing.
+#[cfg(test)]
+pub(crate) fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
+    measure_with_runner(&ShellRunner::default(), dir, job, metric, max_minutes)
+}
+
+/// Measure `job`'s metrics (or just `metric`) for `repo` in checkout `dir`: the lane's own before/after,
+/// filtering `bug-tests` against merged bug/`repro` issues in drover's event log. Records nothing.
+pub fn measure_for_repo(
+    svc: &DroverService,
+    repo: &str,
+    dir: &Path,
+    job: &str,
+    metric: Option<&str>,
+) -> Result<Vec<MeasureLine>> {
+    let max_minutes = svc.config_snapshot()?.repo(repo)?.ratchet_measure_max_minutes;
+    let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
+    measure_with_runner(&ShellRunner::with_fixed_bugs(fixed_bugs), dir, job, metric, max_minutes)
 }
 
 #[cfg(test)]
@@ -354,17 +404,18 @@ mod tests {
     fn builtin_ratchet_jobs_default_weekly_and_override_key_by_key() {
         let default_jobs = all_ratchet_jobs(&RepoConfig::default());
         let names: Vec<_> = default_jobs.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, [SHRINK, SPEED_APP, SPEED_BUILD]);
+        assert_eq!(names, [BUG_TESTS, INVARIANTS, SHRINK, SPEED_APP, SPEED_BUILD]);
         for (name, jcfg) in &default_jobs {
-            assert!(jcfg.enabled, "{name}");
-            assert!(jcfg.ratchet, "{name}");
-            assert_eq!(jcfg.interval(), INTERVAL_SECS, "{name}");
-            let expected_playbook = if name == SHRINK {
-                Playbook::Refactor
-            } else {
-                Playbook::Perf
+            assert!(
+                jcfg.enabled && jcfg.ratchet && jcfg.interval() == INTERVAL_SECS,
+                "{name}"
+            );
+            let expected_playbook = match name.as_str() {
+                SHRINK => Some(Playbook::Refactor),
+                SPEED_APP | SPEED_BUILD => Some(Playbook::Perf),
+                _ => None,
             };
-            assert_eq!(jcfg.playbook, Some(expected_playbook), "{name}");
+            assert_eq!(jcfg.playbook, expected_playbook, "{name}");
             assert!(
                 jcfg.prompt
                     .as_deref()
@@ -373,33 +424,30 @@ mod tests {
             );
         }
 
+        let cases = [
+            (SHRINK, 3600, Some(Playbook::Refactor)),
+            (SPEED_BUILD, 7200, Some(Playbook::Perf)),
+            (BUG_TESTS, 1800, None),
+        ];
         let mut custom = RepoConfig::default();
-        custom.job.insert(
-            SHRINK.into(),
-            ScheduledJobConfig {
-                enabled: false,
-                interval_secs: Some(3600),
-                ..ScheduledJobConfig::default()
-            },
-        );
-        custom.job.insert(
-            SPEED_BUILD.into(),
-            ScheduledJobConfig {
-                enabled: false,
-                interval_secs: Some(7200),
-                ..ScheduledJobConfig::default()
-            },
-        );
+        for (name, interval, _) in cases {
+            custom.job.insert(
+                name.into(),
+                ScheduledJobConfig {
+                    enabled: false,
+                    interval_secs: Some(interval),
+                    ..ScheduledJobConfig::default()
+                },
+            );
+        }
         let jobs: BTreeMap<_, _> = all_ratchet_jobs(&custom).into_iter().collect();
-        let sh = jobs.get(SHRINK);
-        assert_eq!(sh.map(|j| j.enabled), Some(false));
-        assert_eq!(sh.map(ScheduledJobConfig::interval), Some(3600));
-        assert_eq!(sh.map(|j| j.ratchet), Some(true));
-        assert_eq!(sh.and_then(|j| j.playbook), Some(Playbook::Refactor));
-        let sb = jobs.get(SPEED_BUILD);
-        assert_eq!(sb.map(|j| j.enabled), Some(false));
-        assert_eq!(sb.map(ScheduledJobConfig::interval), Some(7200));
-        assert_eq!(sb.map(|j| j.ratchet), Some(true));
-        assert_eq!(sb.and_then(|j| j.playbook), Some(Playbook::Perf));
+        for (name, interval, playbook) in cases {
+            let job = jobs.get(name);
+            assert_eq!(
+                job.map(|j| (j.enabled, j.interval(), j.ratchet, j.playbook)),
+                Some((false, interval, true, playbook)),
+                "{name}"
+            );
+        }
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! - `--kind idea --share <x>`: file an architect idea issue, queued by its share of the goal (every ratchet job).
 //! - `--kind removal`: file an unqueued `proposal:` issue and one owner ask `[queue it] [keep it]` (`shrink` only).
+//! - `--kind counterexample`: file a `bug`/`repro` issue queued on top (`bug-tests` and `invariants` only).
 
-use super::job::SHRINK;
+use super::job::{BUG_TESTS, INVARIANTS, SHRINK};
 use super::share::{place, Goal, Share};
 use super::store;
 use crate::model::AskRecord;
@@ -33,6 +34,18 @@ pub struct Filed {
     pub queue: Vec<u64>,
 }
 
+/// One filed counterexample bug (`--kind counterexample`, `bug-tests` and `invariants` only).
+#[derive(Debug, Clone, Serialize)]
+pub struct CounterexampleFiled {
+    pub repo: String,
+    pub issue: u64,
+    pub url: String,
+    pub job: String,
+    pub title: String,
+    /// The repo's queue after placing it at the front.
+    pub queue: Vec<u64>,
+}
+
 /// One filed feature-removal proposal (`--kind removal`, `shrink` only).
 #[derive(Debug, Clone, Serialize)]
 pub struct RemovalFiled {
@@ -56,6 +69,11 @@ fn require_ratchet_job_issue(svc: &DroverService, repo: &str, from: u64) -> Resu
     };
     if terminal {
         bail!("REFUSED RATCHET_LANE: #{from} ({job}) is no longer open");
+    }
+    if let Ok(issue) = svc.host(repo).and_then(|h| h.get_issue(from)) {
+        if !issue.state.eq_ignore_ascii_case("open") {
+            bail!("REFUSED RATCHET_LANE: #{from} ({job}) is closed");
+        }
     }
     Ok(job)
 }
@@ -108,6 +126,48 @@ pub fn file_idea(
         job,
         share: share.to_string(),
         ahead: share.ahead(),
+        queue,
+    })
+}
+
+/// File a broken-law or bug counterexample from an open `bug-tests` or `invariants` job issue on `repo`, queued on
+/// top with `bug` and `repro` labels (no owner card). Refused with `RATCHET_LANE` from any other issue or job.
+pub fn file_counterexample(
+    svc: &DroverService,
+    repo: &str,
+    from: u64,
+    title: &str,
+    body: &str,
+    actor: &str,
+) -> Result<CounterexampleFiled> {
+    let job = require_ratchet_job_issue(svc, repo, from)?;
+    if job != BUG_TESTS && job != INVARIANTS {
+        bail!(
+            "REFUSED RATCHET_LANE: --kind counterexample is only allowed from a `{BUG_TESTS}` or `{INVARIANTS}` job \
+             issue (#{from} is `{job}`)"
+        );
+    }
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        bail!("a counterexample needs a --title");
+    }
+    let full_body = format!(
+        "{}\n\n---\nCounterexample filed by `drover ratchet file --kind counterexample` from #{from} (`{job}`).\n",
+        body.trim_end()
+    );
+    let labels = vec!["bug".to_string(), "repro".to_string()];
+    let issue = svc.create_issue(repo, trimmed_title, &full_body, &labels, false, actor)?;
+    drop(svc.queue_add_front_known(repo, issue.number, Some(&issue.title), Some(&issue.url), &labels, actor)?);
+    let queue = svc.with_store(|s| {
+        store::record_counterexample(s, repo, &job, from, issue.number, trimmed_title, actor)?;
+        Ok(s.queue_list(Some(repo), false)?.iter().map(|e| e.issue).collect())
+    })?;
+    Ok(CounterexampleFiled {
+        repo: repo.to_string(),
+        issue: issue.number,
+        url: issue.url,
+        job,
+        title: trimmed_title.to_string(),
         queue,
     })
 }

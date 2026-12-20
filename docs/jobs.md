@@ -61,6 +61,8 @@ so long benchmarks never delay `nightly`, `rethink`, `hotspots`, or `setup`. A c
 | `speed-app` | on, weekly (`ratchet`) | Runtime speed and memory ratchet ([ratchet.md](ratchet.md)); runs when `.drover/ratchet/speed-app.toml` is present and skips quietly otherwise. |
 | `speed-build` | on, weekly (`ratchet`) | Build and test wall-clock ratchet ([ratchet.md](ratchet.md)); resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust (`Cargo.toml`), TS (`package.json`), and Swift (`Package.swift`) recipes, and skips quietly otherwise. |
 | `shrink` | on, weekly (`ratchet`) | Cuts non-test source lines per detected language (absorbs retired `prune`; resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust/TS/Swift/Python/Go recipes, and skips quietly otherwise; see [ratchet.md](ratchet.md)). |
+| `bug-tests` | on, weekly (`ratchet`) | Grows bug-linked tests/seeds and shrinks surviving mutants ([ratchet.md](ratchet.md)); resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust/TS recipes, and skips quietly otherwise. |
+| `invariants` | on, weekly (`ratchet`) | Grows `[law]` gates, Kani proofs, and property tests ([ratchet.md](ratchet.md)); resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in `any`/Rust/TS recipes, and skips quietly otherwise. |
 
 A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
 `enabled = false` switches the job off (`close_gone = false` keeps resolved `setup` issues open; `close_gone = true`

@@ -18,6 +18,7 @@ use std::sync::Arc;
 struct RatchetWorktree {
     root: PathBuf,
     values: BTreeMap<String, (f64, f64)>,
+    law_change: Option<crate::ratchet::invariants::LawListChange>,
 }
 
 impl RatchetWorktree {
@@ -28,7 +29,14 @@ impl RatchetWorktree {
         Ok(Self {
             root,
             values: values.iter().map(|(m, b, h)| ((*m).to_string(), (*b, *h))).collect(),
+            law_change: None,
         })
+    }
+
+    fn with_law_change(name: &str, about: &str) -> Result<Self> {
+        let mut wt = Self::new(name, &[])?;
+        wt.law_change = Some(sample_law_change(about));
+        Ok(wt)
     }
 }
 
@@ -50,18 +58,34 @@ impl WorktreeManager for RatchetWorktree {
         Ok(dir)
     }
 
-    fn ratchet_lab(&self, _cfg: &RepoConfig, _cwd: &Path) -> Option<Box<dyn Lab>> {
-        Some(Box::new(FakeLab {
-            recipes: [
+    fn ratchet_lab(
+        &self,
+        _cfg: &RepoConfig,
+        _cwd: &Path,
+        _fixed_bugs: std::collections::BTreeSet<u64>,
+    ) -> Option<Box<dyn Lab>> {
+        let recipes = if self.law_change.is_some() {
+            BTreeMap::new()
+        } else {
+            [
                 ("speed-app".to_string(), SPEED.to_string()),
                 ("speed-build".to_string(), SPEED_BUILD.to_string()),
             ]
             .into_iter()
-            .collect(),
+            .collect()
+        };
+        let changed = if self.law_change.is_some() {
+            vec![".gatekeeper/gates/law-new.toml".into()]
+        } else {
+            vec![]
+        };
+        Some(Box::new(FakeLab {
+            recipes,
             values: self.values.clone(),
-            changed: vec![],
+            changed,
             measured: vec![],
             broken: vec![],
+            law_change: self.law_change.clone(),
         }))
     }
 }
@@ -129,8 +153,10 @@ fn a_ratchet_job_with_no_recipe_logs_job_skipped_and_files_nothing() -> Result<(
     assert_eq!(host.list_issues(false)?.len(), 0, "a skip files nothing");
     assert_eq!(lanes.with_state(|s| s.spawned.len())?, 0, "a skip spawns no lane");
     // Once per reason per job: a second run logs no extra `job-skipped` events.
+    let before_skips = events(&svc, "job-skipped")?.len();
+    assert_eq!(before_skips, crate::ratchet::job::BUILTIN_JOBS.len());
     svc.run_due_jobs(true, Some("demo"), "test")?;
-    assert_eq!(events(&svc, "job-skipped")?.len(), 3);
+    assert_eq!(events(&svc, "job-skipped")?.len(), before_skips);
     let ls = crate::ratchet::job::ls(&svc, "demo")?;
     assert_eq!(
         ls.iter().find(|l| l.job == "speed-app").and_then(|l| l.skip.as_deref()),
@@ -383,7 +409,7 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     let metric = metrics.first().ok_or_else(|| anyhow!("no metric"))?;
     assert_eq!(lab.ab(metric)?, (vec![100.0], vec![60.0]));
     assert!(root.join("issue-5-ratchet-base/n.txt").exists());
-    let slow = ShellRunner.run(&head, "sleep 5; echo 1", 1);
+    let slow = ShellRunner::default().run(&head, "sleep 5; echo 1", 1);
     assert!(slow.is_err_and(|e| e.to_string().contains("past its budget")));
     drop(std::fs::remove_dir_all(&root));
     Ok(())
@@ -397,7 +423,7 @@ fn a_measure_leaving_a_child_running_still_returns() -> Result<()> {
     use crate::ratchet::measure::Runner;
     let dir = std::env::temp_dir().join(format!("drv-ratchet-child-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let out = ShellRunner.run(&dir, "(sleep 30; echo late) & echo 7", 60)?;
+    let out = ShellRunner::default().run(&dir, "(sleep 30; echo late) & echo 7", 60)?;
     assert_eq!(out.trim(), "7");
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
@@ -417,6 +443,426 @@ fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
     let err = GitLab::new(&dir, "staging", 1, 1).base_sha();
     assert!(err.is_err_and(|e| e.to_string().contains("`origin/staging` is missing")));
     drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn counterexample_files_bug_repro_at_queue_front_and_enforces_lane() -> Result<()> {
+    let (svc, host, _lanes) = demo_service_with(speed_job(), Arc::new(DummyWorktree { checks_ok: true }))?;
+    let existing = host.create_issue("normal work", "", &[])?;
+    svc.queue_add("demo", existing.number, "test")?;
+    let bug_job = host.create_issue("bug-tests: demo week of 2026-12-14", "", &["ratchet".into()])?;
+    let inv_job = host.create_issue("invariants: demo week of 2026-12-14", "", &["ratchet".into()])?;
+    let speed = host.create_issue("speed-app: demo week of 2026-12-14", "", &["ratchet".into()])?;
+    svc.with_store(|s| {
+        store::record_job_issue(s, "demo", "bug-tests", bug_job.number, None, "test")?;
+        store::record_job_issue(s, "demo", "invariants", inv_job.number, None, "test")?;
+        store::record_job_issue(s, "demo", "speed-app", speed.number, Some("perf"), "test")
+    })?;
+
+    let cx1 = file::file_counterexample(
+        &svc,
+        "demo",
+        bug_job.number,
+        "bug: panic on empty input",
+        "repro",
+        "test",
+    )?;
+    let cx2 = file::file_counterexample(&svc, "demo", inv_job.number, "law L2 counterexample", "seed", "test")?;
+    assert_eq!(cx1.job, "bug-tests");
+    assert_eq!(cx2.job, "invariants");
+    assert_eq!(host.get_issue(cx1.issue)?.labels, ["bug", "repro"]);
+    assert_eq!(cx2.queue.first().copied(), Some(cx2.issue));
+    assert_eq!(cx2.queue.get(1).copied(), Some(cx1.issue));
+    assert!(svc.list_asks(Some("demo"), true)?.is_empty(), "no owner card");
+
+    // Refused from non-bug-tests/invariants jobs, non-ratchet issues, or closed ratchet issues.
+    let wrong_job = file::file_counterexample(&svc, "demo", speed.number, "x", "y", "test");
+    assert!(wrong_job.is_err_and(|e| e.to_string().contains("REFUSED RATCHET_LANE")));
+    let non_ratchet = file::file_counterexample(&svc, "demo", existing.number, "x", "y", "test");
+    assert!(non_ratchet.is_err_and(|e| e.to_string().contains("REFUSED RATCHET_LANE")));
+    host.close_issue(bug_job.number)?;
+    let closed = file::file_counterexample(&svc, "demo", bug_job.number, "x", "y", "test");
+    assert!(closed.is_err_and(|e| e.to_string().contains("REFUSED RATCHET_LANE")));
+    Ok(())
+}
+
+fn sample_law_change(about: &str) -> crate::ratchet::invariants::LawListChange {
+    use crate::ratchet::invariants::{diff_law_lists, LawGate};
+    let head = vec![LawGate {
+        name: "law-new".into(),
+        path: ".gatekeeper/gates/law-new.toml".into(),
+        about: about.into(),
+        holds: vec![],
+    }];
+    diff_law_lists(&[], &head).unwrap_or_else(|| crate::ratchet::invariants::LawListChange {
+        base_digest: String::new(),
+        head_digest: String::new(),
+        added: vec![],
+        removed: vec![],
+        diff: String::new(),
+    })
+}
+
+#[test]
+fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::with_law_change(
+        "law-ok",
+        "L4: never drop ratchet rows",
+    )?);
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
+    let issue = host.create_issue("add L4 law", "", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    host.create_pr(
+        "add L4",
+        &format!("Fixes #{}", issue.number),
+        "drover/issue-1",
+        "staging",
+    )?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+
+    // Checks pass and open one `law-list` owner ask; while open, drive waits and refuses merge.
+    let r1 = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r1, "opened law-list owner ask"), "{r1:?}");
+    let asks = svc.list_asks(Some("demo"), true)?;
+    assert_eq!(asks.len(), 1);
+    let ask = asks.first().ok_or_else(|| anyhow!("no ask"))?;
+    assert_eq!(ask.kind, "law-list");
+    assert_eq!(ask.options, ["approve", "reject"]);
+    assert!(svc
+        .drive_now(Some("demo"), "test")?
+        .iter()
+        .all(|r| r.actions.is_empty()));
+
+    // Approving the digest lets the PR pass review and merge cleanly.
+    svc.answer_ask(&ask.id, "approve", "owner")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
+        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
+    assert!(merged);
+    assert_eq!(svc.list_asks(Some("demo"), false)?.len(), 1, "one ask for this digest");
+    Ok(())
+}
+
+#[test]
+fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::with_law_change("law-rej", "L5: overly broad law")?);
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
+    let issue = host.create_issue("add L5 law", "", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let pr = host.create_pr(
+        "add L5",
+        &format!("Fixes #{}", issue.number),
+        "drover/issue-1",
+        "staging",
+    )?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+
+    svc.drive_now(Some("demo"), "test")?;
+    let ask = svc
+        .list_asks(Some("demo"), true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no ask"))?;
+    svc.answer_ask(&ask.id, "reject", "owner")?;
+
+    // Merge guard refuses OWNER_APPROVE and the next drive tick spawns a fix round.
+    let refusal =
+        svc.with_store_ro(|s| crate::ratchet::invariants::merge_law_refusal(s, "demo", 1, &pr.head_sha))??;
+    assert!(refusal.as_deref().is_some_and(|r| r.contains("REFUSED OWNER_APPROVE")));
+    let r = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r, "spawned fix round 1"), "{r:?}");
+    Ok(())
+}
+
+#[test]
+fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::with_law_change(
+        "law-freetext",
+        "L6: never skip checks",
+    )?);
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
+    let issue = host.create_issue("add L6 law", "", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    host.create_pr(
+        "add L6",
+        &format!("Fixes #{}", issue.number),
+        "drover/issue-1",
+        "staging",
+    )?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+
+    svc.drive_now(Some("demo"), "test")?;
+    let ask1 = svc
+        .list_asks(Some("demo"), true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no ask"))?;
+    let digest =
+        crate::ratchet::invariants::extract_ask_digest(&ask1.question).ok_or_else(|| anyhow!("missing digest"))?;
+
+    // Free-text answers like `yes` / `lgtm` must NOT permanently reject the law list or spawn a fix round.
+    svc.answer_ask(&ask1.id, "yes", "owner")?;
+    let approval = svc.with_store_ro(|s| store::law_approval(s, "demo", 1, &digest))??;
+    assert_eq!(approval, store::LawApproval::None);
+    assert_eq!(events(&svc, "checks-fail")?.len(), 0);
+
+    // A fresh open `law-list` ask is re-opened so the PR stays cleanly waiting (not stranded with no card).
+    let open = svc.list_asks(Some("demo"), true)?;
+    assert_eq!(open.len(), 1);
+    let ask2 = open.first().ok_or_else(|| anyhow!("expected reopened ask"))?;
+    assert_ne!(ask2.id, ask1.id);
+    assert_eq!(ask2.kind, "law-list");
+    assert_eq!(ask2.options, ["approve", "reject"]);
+    assert!(svc
+        .drive_now(Some("demo"), "test")?
+        .iter()
+        .all(|r| r.actions.is_empty()));
+
+    // Answering the re-opened ask with explicit `approve` lets the PR pass review and merge cleanly.
+    svc.answer_ask(&ask2.id, "approve", "owner")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
+        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
+    assert!(merged);
+    Ok(())
+}
+
+#[test]
+fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::with_law_change(
+        "law-carry",
+        "L7: approval follows digest across heads",
+    )?);
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
+    let issue = host.create_issue("add L7 law", "", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let pr = host.create_pr(
+        "add L7",
+        &format!("Fixes #{}", issue.number),
+        "drover/issue-1",
+        "staging",
+    )?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+
+    // First head opens one law-list ask; owner approves its digest.
+    svc.drive_now(Some("demo"), "test")?;
+    let ask = svc
+        .list_asks(Some("demo"), true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no ask"))?;
+    svc.answer_ask(&ask.id, "approve", "owner")?;
+
+    // Branch advances to a new head (e.g. merging `staging`) with the exact same law-list digest.
+    let new_sha = "b".repeat(40);
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha = new_sha.clone();
+        }
+    })?;
+
+    // Checks run on the new head without opening a second ask; merge guard allows the new head cleanly.
+    let r_check = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r_check, "checks passed"), "{r_check:?}");
+    assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);
+    assert_eq!(
+        svc.list_asks(Some("demo"), false)?.len(),
+        1,
+        "must not re-ask for an already-approved digest"
+    );
+    let refusal = svc.with_store_ro(|s| crate::ratchet::invariants::merge_law_refusal(s, "demo", 1, &new_sha))??;
+    assert_eq!(refusal, None);
+
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
+        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
+    assert!(merged);
+    Ok(())
+}
+
+fn init_bug_tests_git_repo(head: &Path, base_bug: u64, feat: u64, open_bug: u64) -> Result<()> {
+    std::fs::create_dir_all(head.join("src"))?;
+    std::fs::write(head.join("Cargo.toml"), "[package]\nname = \"x\"\n")?;
+    std::fs::write(
+        head.join("src/lib.rs"),
+        format!("#[test]\nfn bug_{base_bug}_base() {{}}\n"),
+    )?;
+    sh(
+        head,
+        "git init -q -b staging && git -c user.email=t@t -c user.name=t add -A && \
+         git -c user.email=t@t -c user.name=t commit -qm base && git update-ref refs/remotes/origin/staging HEAD && \
+         git checkout -qb drover/issue-10",
+    )?;
+    std::fs::write(
+        head.join("src/lib.rs"),
+        format!(
+            "#[test]\nfn bug_{base_bug}_base() {{}}\n\
+             #[test]\nfn bug_99999_bogus() {{}}\n\
+             #[test]\nfn bug_{feat}_feature() {{}}\n\
+             #[test]\nfn bug_{open_bug}_unmerged() {{}}\n"
+        ),
+    )?;
+    sh(
+        head,
+        "git add -A && git -c user.email=t@t -c user.name=t commit -qm spoof",
+    )
+}
+
+#[test]
+fn bug_tests_counts_only_merged_bug_or_repro_issues_from_drover_log() -> Result<()> {
+    use crate::ratchet::lab::GitLab;
+    use crate::ratchet::recipe::Resolved;
+
+    let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
+    let bug1 = host.create_issue("bug one", "", &["bug".into()])?;
+    svc.queue_add("demo", bug1.number, "test")?;
+    let job_issue = host.create_issue("bug-tests: demo week", "", &["ratchet".into()])?;
+    svc.with_store(|s| store::record_job_issue(s, "demo", "bug-tests", job_issue.number, None, "test"))?;
+    let cx = file::file_counterexample(&svc, "demo", job_issue.number, "repro crash", "proof", "test")?;
+    let feat = host.create_issue("feature work", "", &["enhancement".into()])?;
+    svc.queue_add("demo", feat.number, "test")?;
+    let open_bug = host.create_issue("still open bug", "", &["bug".into()])?;
+    svc.queue_add("demo", open_bug.number, "test")?;
+
+    svc.with_store(|s| {
+        for n in [bug1.number, cx.issue, feat.number] {
+            s.append_event("demo", Some(n), "merged", "test", &serde_json::json!({}))?;
+        }
+        Ok(())
+    })?;
+
+    let fixed = crate::ratchet::bugs::fixed_bug_issues(&svc, "demo")?;
+    let expected: std::collections::BTreeSet<u64> = [bug1.number, cx.issue].into_iter().collect();
+    assert_eq!(fixed, expected);
+
+    let root = std::env::temp_dir().join(format!("drv-ratchet-fixed-bugs-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    let head = root.join("issue-10");
+    init_bug_tests_git_repo(&head, bug1.number, feat.number, open_bug.number)?;
+
+    let mut lab = GitLab::new(&head, "staging", 1, 10).with_fixed_bugs(fixed);
+    let Resolved::Recipe { metrics, .. } = lab.resolve("bug-tests")? else {
+        return Err(anyhow!("bug-tests recipe did not resolve"));
+    };
+    let bugs_metric = metrics
+        .iter()
+        .find(|m| m.name == "bugs-covered-rust")
+        .ok_or_else(|| anyhow!("missing bugs-covered-rust metric"))?;
+    // Adding bug_99999 / feature / unmerged bug tests does NOT raise the metric (1 -> 1: flat).
+    assert_eq!(lab.ab(bugs_metric)?, (vec![1.0], vec![1.0]));
+
+    // Covering the real merged counterexample bug DOES raise the metric (1 -> 2).
+    std::fs::write(
+        head.join("src/lib.rs"),
+        format!(
+            "#[test]\nfn bug_{}_base() {{}}\n#[test]\nfn bug_{}_counterexample() {{}}\n#[test]\nfn bug_99999_bogus() {{}}\n",
+            bug1.number, cx.issue
+        ),
+    )?;
+    sh(
+        &head,
+        "git add -A && git -c user.email=t@t -c user.name=t commit -qm real",
+    )?;
+    assert_eq!(lab.ab(bugs_metric)?, (vec![1.0], vec![2.0]));
+
+    let lines = crate::ratchet::job::measure_for_repo(&svc, "demo", &head, "bug-tests", Some("bugs-covered-rust"))?;
+    assert_eq!(lines.first().map(|l| l.median), Some(2.0));
+    drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}
+
+fn init_s7s8_repo(head: &Path) -> Result<()> {
+    std::fs::create_dir_all(head.join(".gatekeeper/gates/nested"))?;
+    std::fs::create_dir_all(head.join(".gatekeeper/baseline"))?;
+    std::fs::create_dir_all(head.join("src"))?;
+    std::fs::write(head.join("Cargo.toml"), "[package]\nname = \"x\"\n")?;
+    std::fs::write(
+        head.join(".gatekeeper/gates/law-a.toml"),
+        "about = \"L1: base law\"\n[law]\nholds = [\"src/lib.rs\"]\n",
+    )?;
+    std::fs::write(
+        head.join(".gatekeeper/gates/nested/law-sub.toml"),
+        "about = \"L1b: nested base law\"\n[law]\nholds = [\"src/lib.rs\"]\n",
+    )?;
+    std::fs::write(
+        head.join(".gatekeeper/baseline/rust-mutants.txt"),
+        "src/lib.rs:1: mut_a\nsrc/lib.rs:2: mut_b\n",
+    )?;
+    std::fs::write(
+        head.join("src/lib.rs"),
+        "#[test]\nfn bug_1_base() {}\n#[kani::proof]\nfn p1() {}\n",
+    )?;
+    sh(
+        head,
+        "git init -q -b staging && git -c user.email=t@t -c user.name=t add -A && \
+         git -c user.email=t@t -c user.name=t commit -qm base && git update-ref refs/remotes/origin/staging HEAD && \
+         git checkout -qb drover/issue-7",
+    )?;
+    std::fs::write(
+        head.join(".gatekeeper/gates/law-b.toml"),
+        "about = \"L2: new law\"\n[law]\nholds = [\"src/lib.rs\"]\n",
+    )?;
+    std::fs::write(
+        head.join(".gatekeeper/baseline/rust-mutants.txt"),
+        "src/lib.rs:1: mut_a\n",
+    )?;
+    std::fs::write(
+        head.join("src/lib.rs"),
+        "#[test]\nfn bug_1_base() {}\n#[test]\nfn bug_2_head() {}\n#[kani::proof]\nfn p1() {}\n#[kani::proof]\nfn p2() {}\n",
+    )?;
+    sh(
+        head,
+        "git add -A && git -c user.email=t@t -c user.name=t commit -qm head",
+    )
+}
+
+#[test]
+fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Result<()> {
+    use crate::ratchet::bugs::{count_mutant_survivors, scan_bugs};
+    use crate::ratchet::invariants::scan_invariants;
+    use crate::ratchet::lab::{drover_exe, GitLab, ShellRunner};
+    use crate::ratchet::measure::Runner;
+    use crate::ratchet::recipe::{Lang, Resolved};
+
+    let root = std::env::temp_dir().join(format!("drv-ratchet-s7s8-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    let head = root.join("issue-7");
+    init_s7s8_repo(&head)?;
+
+    let mut lab = GitLab::new(&head, "staging", 1, 10);
+    let Resolved::Recipe { metrics: bug_m, .. } = lab.resolve("bug-tests")? else {
+        return Err(anyhow!("bug-tests built-in did not resolve"));
+    };
+    let Resolved::Recipe { metrics: inv_m, .. } = lab.resolve("invariants")? else {
+        return Err(anyhow!("invariants built-in did not resolve"));
+    };
+    assert_eq!(bug_m.len(), 2);
+    assert_eq!(inv_m.len(), 3);
+    // Both base (ls-tree -r) and head (recursive walk) see `.gatekeeper/gates/nested/law-sub.toml`,
+    // so only the newly added `L2: new law` appears in the diff (nothing falsely removed).
+    let change = lab
+        .law_list_change()?
+        .ok_or_else(|| anyhow!("expected law list change"))?;
+    assert_eq!(change.added, ["L2: new law"]);
+    assert!(change.removed.is_empty(), "{:?}", change.removed);
+    assert!(change.diff.contains("+ L2: new law"), "{}", change.diff);
+    assert_eq!(scan_bugs(&head, Some(Lang::Rust), None)?.count, 2);
+    assert_eq!(count_mutant_survivors(&head)?.survivors, 1);
+    let inv = scan_invariants(&head, Some(Lang::Rust))?;
+    assert_eq!((inv.laws_count, inv.kani_count), (3, 2));
+    // Omitting `--kind` in the in-process scanner matches the CLI default (`laws`), not `all`.
+    let default_inv =
+        ShellRunner::default().run(&head, &format!("{} ratchet invariants --root .", drover_exe()), 10)?;
+    assert_eq!(default_inv.trim(), "3");
+    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -663,7 +1109,11 @@ fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
         body: "Fixes #99",
     };
     let out = check::run(&store, &feature_pr, Some(&mut lab), "test")?;
-    assert!(!out.ran && out.ok(), "{out:?}");
+    assert!(out.ok(), "{out:?}");
+    assert!(
+        !out.rows.iter().any(|r| r.row.job == "shrink"),
+        "shrink (guard = \"run\") must not gate feature PRs: {out:?}"
+    );
 
     let host = crate::ratchet::lab::host_name();
     let sample = |v| {
@@ -1048,7 +1498,7 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
             .first()
             .ok_or_else(|| anyhow!("missing parsed metric for {measure_toml}"))?;
         let cmd = measure::command(m, &bin_str);
-        let out = ShellRunner.run(&dir, &cmd, 10)?;
+        let out = ShellRunner::default().run(&dir, &cmd, 10)?;
         assert_eq!(out.trim(), "42", "measure={measure_toml} cmd={cmd}");
     }
     drop(std::fs::remove_dir_all(&dir));
@@ -1059,7 +1509,7 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
 /// refused at config validation time and in the ratchet runner so the custom `cmd` is never silently ignored.
 #[test]
 fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<()> {
-    for job in ["speed-app", "speed-build", "shrink"] {
+    for job in ["speed-app", "speed-build", "shrink", "bug-tests", "invariants"] {
         let dir = std::env::temp_dir().join(format!("drv-builtin-cmd-{job}-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
@@ -1136,7 +1586,15 @@ fn shared_ratchet_config(db_path: PathBuf) -> crate::config::Config {
         check_cmd: Some("cargo test".into()),
         ..RepoConfig::default()
     };
-    for disabled in ["speed-build", "shrink", "rethink", "hotspots", "setup"] {
+    for disabled in [
+        "speed-build",
+        "shrink",
+        "bug-tests",
+        "invariants",
+        "rethink",
+        "hotspots",
+        "setup",
+    ] {
         repo_cfg.job.insert(
             disabled.into(),
             ScheduledJobConfig {
@@ -1276,7 +1734,15 @@ fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()
 
 fn speed_app_only_repo_cfg() -> RepoConfig {
     let mut cfg = RepoConfig::default();
-    for disabled in ["speed-build", "shrink", "rethink", "hotspots", "setup"] {
+    for disabled in [
+        "speed-build",
+        "shrink",
+        "bug-tests",
+        "invariants",
+        "rethink",
+        "hotspots",
+        "setup",
+    ] {
         cfg.job.insert(
             disabled.into(),
             ScheduledJobConfig {

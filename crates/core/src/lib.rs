@@ -1257,47 +1257,46 @@ mod tests {
                    [repo.b]\nprovider = \"anvil\"\nslug = \"b\"\n[repo.b.job.rethink]\ninterval_secs = 3600\n\
                    [repo.b.job.hotspots]\nenabled = false\n\
                    [repo.b.job.shrink]\nenabled = false\n\
-                   [repo.b.job.speed-build]\nenabled = false\n\n\
+                   [repo.b.job.speed-build]\nenabled = false\n\
+                   [repo.b.job.bug-tests]\nenabled = false\n\n\
                    [repo.c]\nprovider = \"anvil\"\nslug = \"c\"\n[repo.c.job.rethink]\nenabled = false\n";
         let cfg: Config = toml::from_str(raw)?;
         let jobs = crate::ops::list_jobs(&cfg, None)?;
-        let rethink = |repo: &str| {
-            jobs.iter()
-                .find(|j| j.repo == repo && j.job == "rethink")
-                .map(|j| (j.interval_secs, j.enabled, j.builtin, j.kind.clone()))
-        };
-        assert_eq!(rethink("a"), Some((86_400, true, true, "rethink".to_string())));
-        assert_eq!(rethink("b"), Some((3600, true, true, "rethink".to_string())));
-        assert_eq!(rethink("c"), Some((86_400, false, true, "rethink".to_string())));
-        let hotspots = |repo: &str| {
-            jobs.iter()
-                .find(|j| j.repo == repo && j.job == "hotspots")
-                .map(|j| (j.interval_secs, j.enabled, j.builtin))
-        };
-        assert_eq!(hotspots("a"), Some((7 * 86_400, true, true)));
-        assert_eq!(hotspots("b"), Some((7 * 86_400, false, true)));
-        let setup = |repo: &str| {
-            jobs.iter()
-                .find(|j| j.repo == repo && j.job == "setup")
-                .map(|j| (j.interval_secs, j.enabled, j.builtin))
-        };
-        assert_eq!(setup("a"), Some((86_400, true, true)));
-        assert_eq!(setup("b"), Some((86_400, true, true)));
-        let ratchet = |repo: &str, name: &str| {
+        let lookup = |repo: &str, name: &str| {
             jobs.iter()
                 .find(|j| j.repo == repo && j.job == name)
-                .map(|j| (j.interval_secs, j.enabled, j.builtin, j.ratchet))
+                .map(|j| (j.interval_secs, j.enabled, j.builtin, j.ratchet, j.kind.as_str()))
         };
-        assert_eq!(ratchet("a", "shrink"), Some((7 * 86_400, true, true, true)));
-        assert_eq!(ratchet("b", "shrink"), Some((7 * 86_400, false, true, true)));
-        assert_eq!(ratchet("a", "speed-app"), Some((7 * 86_400, true, true, true)));
-        assert_eq!(ratchet("a", "speed-build"), Some((7 * 86_400, true, true, true)));
-        assert_eq!(ratchet("b", "speed-build"), Some((7 * 86_400, false, true, true)));
-        // An override is the built-in job, never also a configured agent job (`nightly`, `rethink`, `hotspots`,
-        // `setup`, `speed-app`, `speed-build`, `shrink`).
-        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 7);
+        assert_eq!(lookup("a", "rethink"), Some((86_400, true, true, false, "rethink")));
+        assert_eq!(lookup("b", "rethink"), Some((3600, true, true, false, "rethink")));
+        assert_eq!(lookup("c", "rethink"), Some((86_400, false, true, false, "rethink")));
+        assert_eq!(
+            lookup("a", "hotspots"),
+            Some((7 * 86_400, true, true, false, "hotspots"))
+        );
+        assert_eq!(
+            lookup("b", "hotspots"),
+            Some((7 * 86_400, false, true, false, "hotspots"))
+        );
+        assert_eq!(lookup("a", "setup"), Some((86_400, true, true, false, "setup")));
+        assert_eq!(lookup("b", "setup"), Some((86_400, true, true, false, "setup")));
+        for (repo, name, enabled) in [
+            ("a", "shrink", true),
+            ("b", "shrink", false),
+            ("a", "speed-app", true),
+            ("a", "speed-build", true),
+            ("b", "speed-build", false),
+            ("a", "bug-tests", true),
+            ("b", "bug-tests", false),
+            ("a", "invariants", true),
+        ] {
+            assert_eq!(lookup(repo, name), Some((7 * 86_400, enabled, true, true, "ratchet")));
+        }
+        assert_eq!(
+            jobs.iter().filter(|j| j.repo == "b").count(),
+            4 + crate::ratchet::job::BUILTIN_JOBS.len()
+        );
 
-        // Switched off, the job runner skips it.
         let mut off = BTreeMap::new();
         let _ = off.insert(
             "rethink".to_string(),

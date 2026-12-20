@@ -746,7 +746,15 @@ mod tests {
             slug: "example/demo".into(),
             ..RepoConfig::default()
         };
-        for disabled in ["speed-build", "shrink", "rethink", "hotspots", "setup"] {
+        for disabled in [
+            "speed-build",
+            "shrink",
+            "bug-tests",
+            "invariants",
+            "rethink",
+            "hotspots",
+            "setup",
+        ] {
             rcfg.job.insert(
                 disabled.into(),
                 ScheduledJobConfig {

@@ -1,0 +1,24 @@
+# Built-in invariants metrics for Rust repositories (Cargo.toml):
+# Kani formal proof harnesses (`#[kani::proof]`) and Rust property tests (`proptest!` / `#[proptest]` / `#[quickcheck]`).
+
+[[metric]]
+name = "kani-proofs"
+unit = "proofs"
+better = "higher"
+measure = "{drover} ratchet invariants --root . --kind kani --lang rust"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = ["**/*.rs"]
+budget_secs = 60
+
+[[metric]]
+name = "property-tests-rust"
+unit = "properties"
+better = "higher"
+measure = "{drover} ratchet invariants --root . --kind proptest --lang rust"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = ["**/*.rs"]
+budget_secs = 60

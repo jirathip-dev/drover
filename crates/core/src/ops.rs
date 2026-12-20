@@ -790,8 +790,8 @@ fn is_builtin_job(name: &str) -> bool {
         || crate::ratchet::job::is_builtin(name)
 }
 
-/// Run one ratchet job (`speed-app`, `speed-build`, `shrink`, or configured `ratchet = true`) and record its
-/// `job-<name>` event.
+/// Run one ratchet job (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`, or configured
+/// `ratchet = true`) and record its `job-<name>` event.
 fn run_ratchet_job(
     svc: &DroverService,
     repo: &str,

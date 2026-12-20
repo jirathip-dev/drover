@@ -392,6 +392,7 @@ impl Pass<'_> {
                 issue.number,
                 Some(&issue.title),
                 Some(&issue.url),
+                &issue.labels,
                 self.actor,
             )?;
             true

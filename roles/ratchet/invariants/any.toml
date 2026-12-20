@@ -1,0 +1,13 @@
+# Built-in invariants metric for any repository with Gatekeeper or a detected language:
+# `[law]` gates declared in `.gatekeeper/gates/*.toml`.
+
+[[metric]]
+name = "laws"
+unit = "laws"
+better = "higher"
+measure = "{drover} ratchet invariants --root . --kind laws"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = [".gatekeeper/gates/**"]
+budget_secs = 60

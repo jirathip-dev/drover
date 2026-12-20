@@ -6,6 +6,7 @@ use super::check::Lab;
 use super::measure::{self, Runner};
 use super::recipe::{self, Metric, Resolved, Tree};
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,17 +14,36 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Runs a measure under `sh -c` in its own process group, killing the whole group past its budget.
-pub(crate) struct ShellRunner;
+#[derive(Default)]
+pub(crate) struct ShellRunner {
+    fixed_bugs: Option<BTreeSet<u64>>,
+}
+
+impl ShellRunner {
+    pub(crate) fn with_fixed_bugs(fixed_bugs: BTreeSet<u64>) -> Self {
+        Self {
+            fixed_bugs: Some(fixed_bugs),
+        }
+    }
+}
 
 impl Runner for ShellRunner {
     fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String> {
-        let mut child = Command::new("sh")
+        if let Some(result) = try_run_builtin_scanner(cwd, cmd, self.fixed_bugs.as_ref()) {
+            return result;
+        }
+        let mut command = Command::new("sh");
+        command
             .args(["-c", cmd])
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .process_group(0)
+            .process_group(0);
+        if let Some(ref bugs) = self.fixed_bugs {
+            command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
+        }
+        let mut child = command
             .spawn()
             .with_context(|| format!("starting measure `{cmd}` in {}", cwd.display()))?;
         let mut stdout = child
@@ -124,6 +144,7 @@ pub(crate) struct GitLab {
     deadline: Instant,
     base: Option<String>,
     base_dir: Option<PathBuf>,
+    fixed_bugs: Option<BTreeSet<u64>>,
 }
 
 impl GitLab {
@@ -136,7 +157,14 @@ impl GitLab {
             deadline: Instant::now() + Duration::from_secs(total_minutes.saturating_mul(60)),
             base: None,
             base_dir: None,
+            fixed_bugs: None,
         }
+    }
+
+    /// Filter `bug-tests` counts to merged `--repro` / `bug`-labelled issues from drover's event log.
+    pub(crate) fn with_fixed_bugs(mut self, fixed_bugs: BTreeSet<u64>) -> Self {
+        self.fixed_bugs = Some(fixed_bugs);
+        self
     }
 
     /// The base tree checked out beside the head: `<head>-ratchet-base`, detached at the merge base.
@@ -221,6 +249,183 @@ impl Lab for GitLab {
             max_secs: self.max_secs,
             left_secs: &left_secs,
         };
-        measure::interleaved(&ShellRunner, &base, &self.head, metric, &drover_exe(), limits)
+        let runner = ShellRunner {
+            fixed_bugs: self.fixed_bugs.clone(),
+        };
+        measure::interleaved(&runner, &base, &self.head, metric, &drover_exe(), limits)
     }
+
+    fn law_list_change(&mut self) -> Result<Option<super::invariants::LawListChange>> {
+        let sha = self.base_sha()?;
+        let base = base_law_gates(&self.head, &sha);
+        let head = super::invariants::scan_law_gates_dir(&self.head)?;
+        Ok(super::invariants::diff_law_lists(&base, &head))
+    }
+}
+
+/// Read `[law]` gates from `.gatekeeper/gates/**/*.toml` at commit `sha` via git.
+fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::LawGate> {
+    let Ok(listing) = git_raw(
+        dir,
+        &[
+            "ls-tree",
+            "-z",
+            "-r",
+            "--name-only",
+            sha,
+            super::invariants::gates_dir(),
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<&str> = listing
+        .split('\0')
+        .filter(|p| {
+            Path::new(p)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        })
+        .collect();
+    paths.sort_unstable();
+    let mut out = Vec::new();
+    for path in paths {
+        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if let Ok(text) = git_raw(dir, &["show", &format!("{sha}:{path}")]) {
+            if let Some(gate) = super::invariants::parse_law_gate(stem, path, &text) {
+                out.push(gate);
+            }
+        }
+    }
+    out
+}
+
+enum BuiltinScanner {
+    Bugs {
+        root: PathBuf,
+        lang: Option<recipe::Lang>,
+        mutants: bool,
+    },
+    Invariants {
+        root: PathBuf,
+        kind: String,
+        lang: Option<recipe::Lang>,
+    },
+}
+
+/// Fast-path `{drover} ratchet bugs|invariants ...` measures in-process so `GitLab` works identically inside
+/// `cargo test -p drover-core` (where `current_exe()` is the test harness binary) and avoids fork/exec overhead.
+fn try_run_builtin_scanner(cwd: &Path, cmd: &str, fixed_bugs: Option<&BTreeSet<u64>>) -> Option<Result<String>> {
+    let scanner = parse_builtin_scanner(cwd, cmd)?;
+    Some(run_builtin_scanner(scanner, fixed_bugs))
+}
+
+fn strip_drover_prefix(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    let exe = drover_exe();
+    let quoted = measure::shell_quote(&exe);
+    for prefix in [quoted.as_str(), exe.as_str()] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.starts_with(char::is_whitespace) {
+                return Some(rest.trim_start());
+            }
+        }
+    }
+    None
+}
+
+fn parse_scanner_lang(raw: &str) -> Option<recipe::Lang> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Some(recipe::Lang::Rust),
+        "ts" | "typescript" | "js" | "javascript" => Some(recipe::Lang::Ts),
+        "swift" => Some(recipe::Lang::Swift),
+        "python" | "py" => Some(recipe::Lang::Python),
+        "go" => Some(recipe::Lang::Go),
+        "any" => Some(recipe::Lang::Any),
+        _ => None,
+    }
+}
+
+fn has_shell_meta(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '|' | '&' | ';' | '>' | '<' | '`' | '$' | '\n' | '(' | ')' | '\'' | '"' | '\\' | '*' | '?' | '[' | ']'
+        )
+    })
+}
+
+fn parse_builtin_scanner(cwd: &Path, cmd: &str) -> Option<BuiltinScanner> {
+    let rest = strip_drover_prefix(cmd)?;
+    if has_shell_meta(rest) {
+        return None;
+    }
+    let mut args = rest.split_whitespace();
+    if args.next() != Some("ratchet") {
+        return None;
+    }
+    match args.next()? {
+        "bugs" => parse_bugs_args(cwd, args),
+        "invariants" => parse_invariants_args(cwd, args),
+        _ => None,
+    }
+}
+
+fn parse_bugs_args<'a>(cwd: &Path, mut args: impl Iterator<Item = &'a str>) -> Option<BuiltinScanner> {
+    let mut root = cwd.to_path_buf();
+    let mut lang = None;
+    let mut mutants = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--root" => root = cwd.join(args.next()?),
+            "--lang" => lang = Some(parse_scanner_lang(args.next()?)?),
+            "--mutants" => mutants = true,
+            _ => return None,
+        }
+    }
+    Some(BuiltinScanner::Bugs { root, lang, mutants })
+}
+
+fn parse_invariants_args<'a>(cwd: &Path, mut args: impl Iterator<Item = &'a str>) -> Option<BuiltinScanner> {
+    let mut root = cwd.to_path_buf();
+    let mut kind = String::from(super::invariants::DEFAULT_KIND);
+    let mut lang = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--root" => root = cwd.join(args.next()?),
+            "--kind" => {
+                let normalized = args.next()?.trim().to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "laws" | "kani" | "proptest" | "all") {
+                    return None;
+                }
+                kind = normalized;
+            }
+            "--lang" => lang = Some(parse_scanner_lang(args.next()?)?),
+            _ => return None,
+        }
+    }
+    Some(BuiltinScanner::Invariants { root, kind, lang })
+}
+
+fn run_builtin_scanner(scanner: BuiltinScanner, fixed_bugs: Option<&BTreeSet<u64>>) -> Result<String> {
+    let count = match scanner {
+        BuiltinScanner::Bugs {
+            root, mutants: true, ..
+        } => super::bugs::count_mutant_survivors(&root)?.survivors,
+        BuiltinScanner::Bugs {
+            root,
+            lang,
+            mutants: false,
+        } => super::bugs::scan_bugs(&root, lang, fixed_bugs)?.count,
+        BuiltinScanner::Invariants { root, kind, lang } => {
+            let rep = super::invariants::scan_invariants(&root, lang)?;
+            match kind.as_str() {
+                "laws" => rep.laws_count,
+                "kani" => rep.kani_count,
+                "proptest" => rep.proptest_count,
+                "all" => rep.total,
+                other => bail!("unknown --kind `{other}`"),
+            }
+        }
+    };
+    Ok(format!("{count}\n"))
 }

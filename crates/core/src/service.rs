@@ -369,7 +369,8 @@ impl DroverService {
     pub fn queue_add(&self, repo: &str, issue: u64, actor: &str) -> Result<QueueEntry> {
         let _ = self.read_cfg()?.repo(repo)?;
         let hi = self.verified_issue(repo, issue)?;
-        let entry = self.with_store(|s| s.queue_add(repo, issue, Some(&hi.title), Some(&hi.url), actor))?;
+        let entry =
+            self.with_store(|s| s.queue_add_labeled(repo, issue, Some(&hi.title), Some(&hi.url), &hi.labels, actor))?;
         self.kick(Some(repo), "issue queued");
         Ok(entry)
     }
@@ -382,9 +383,10 @@ impl DroverService {
         issue: u64,
         title: Option<&str>,
         issue_url: Option<&str>,
+        labels: &[String],
         actor: &str,
     ) -> Result<QueueEntry> {
-        let entry = self.with_store(|s| s.queue_add_front(repo, issue, title, issue_url, actor))?;
+        let entry = self.with_store(|s| s.queue_add_front_labeled(repo, issue, title, issue_url, labels, actor))?;
         self.kick(Some(repo), "issue queued");
         Ok(entry)
     }
@@ -738,6 +740,8 @@ impl DroverService {
         let ask = self.with_store(|s| s.answer_ask(id, choice, actor))?;
         if ask.kind == crate::signal::SIGNAL_ASK_KIND {
             self.apply_signal_ask_answer(&ask, actor);
+        } else if ask.kind == crate::ratchet::invariants::LAW_ASK_KIND {
+            crate::ratchet::invariants::apply_law_ask_answer(self, &ask, actor);
         } else if ask.kind == crate::ratchet::file::REMOVAL_ASK_KIND {
             crate::ratchet::file::apply_removal_ask_answer(self, &ask, actor);
         }
@@ -902,8 +906,9 @@ impl DroverService {
     ) -> Result<HostIssue> {
         let issue = self.host(repo)?.create_issue(title, body, labels)?;
         if enqueue {
-            let _ =
-                self.with_store(|s| s.queue_add(repo, issue.number, Some(&issue.title), Some(&issue.url), actor))?;
+            let _ = self.with_store(|s| {
+                s.queue_add_labeled(repo, issue.number, Some(&issue.title), Some(&issue.url), labels, actor)
+            })?;
         }
         Ok(issue)
     }

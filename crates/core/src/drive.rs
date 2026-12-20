@@ -22,7 +22,7 @@ use crate::worktree::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -54,7 +54,12 @@ pub trait WorktreeManager: Send + Sync {
 
     /// The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
     /// Default: none, so the part applies its rules to no measured rows.
-    fn ratchet_lab(&self, _cfg: &RepoConfig, _cwd: &Path) -> Option<Box<dyn crate::ratchet::check::Lab>> {
+    fn ratchet_lab(
+        &self,
+        _cfg: &RepoConfig,
+        _cwd: &Path,
+        _fixed_bugs: BTreeSet<u64>,
+    ) -> Option<Box<dyn crate::ratchet::check::Lab>> {
         None
     }
 
@@ -108,13 +113,21 @@ impl WorktreeManager for GitWorktreeManager {
         branch_facts(&self.work_dir, repo_name, cfg, heads)
     }
 
-    fn ratchet_lab(&self, cfg: &RepoConfig, cwd: &Path) -> Option<Box<dyn crate::ratchet::check::Lab>> {
-        Some(Box::new(crate::ratchet::lab::GitLab::new(
-            cwd,
-            &cfg.integration,
-            cfg.ratchet_measure_max_minutes,
-            cfg.ratchet_check_max_minutes,
-        )))
+    fn ratchet_lab(
+        &self,
+        cfg: &RepoConfig,
+        cwd: &Path,
+        fixed_bugs: BTreeSet<u64>,
+    ) -> Option<Box<dyn crate::ratchet::check::Lab>> {
+        Some(Box::new(
+            crate::ratchet::lab::GitLab::new(
+                cwd,
+                &cfg.integration,
+                cfg.ratchet_measure_max_minutes,
+                cfg.ratchet_check_max_minutes,
+            )
+            .with_fixed_bugs(fixed_bugs),
+        ))
     }
 
     fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
@@ -512,6 +525,18 @@ pub(crate) fn close_issue_best_effort(
         ));
     }
     Ok(())
+}
+
+/// Best-effort attach the host issue's labels onto a `"merged"` event payload so drover's event log
+/// can identify fixed bug/`repro` issues without calling the host later.
+fn attach_issue_labels(host: &dyn RepoHost, issue: u64, data: &mut serde_json::Value) {
+    if let Ok(hi) = host.get_issue(issue) {
+        if !hi.labels.is_empty() {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("labels".into(), json!(hi.labels));
+            }
+        }
+    }
 }
 
 /// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
@@ -1045,6 +1070,7 @@ fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str,
 
 enum PreMerge {
     Hold(LandHold),
+    LawRefused(String),
     Abort,
     Proceed,
 }
@@ -1400,6 +1426,8 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::MarkMerged => {
                 let pr_number = entry.pr_number;
+                let mut data = json!({"pr": entry.pr_number, "head_sha": entry.head_sha, "title": entry.title});
+                attach_issue_labels(host, entry.issue, &mut data);
                 // Best-effort: a PR merged outside drover still closes its issue on the host.
                 close_issue_best_effort(host, store, actor, entry, &mut report)?;
                 entry.stage = IssueStage::Merged;
@@ -1408,13 +1436,7 @@ pub(crate) fn drive_repo_with_context(
                 entry.updated_at = Store::now_ts();
                 store.with(|s| {
                     s.queue_save_drive(entry)?;
-                    s.append_event(
-                        repo_name,
-                        Some(entry.issue),
-                        "merged",
-                        actor,
-                        &json!({"pr": entry.pr_number, "head_sha": entry.head_sha, "title": entry.title}),
-                    )
+                    s.append_event(repo_name, Some(entry.issue), "merged", actor, &data)
                 })?;
                 report
                     .actions
@@ -1612,6 +1634,7 @@ pub(crate) fn drive_repo_with_context(
                         }
                     }
                 }
+                let mut law_waiting = false;
                 if ok {
                     // The `ratchet` part: after a green check, on the same head, so a refusal is a red check.
                     let part = crate::ratchet::check::Pr {
@@ -1620,7 +1643,8 @@ pub(crate) fn drive_repo_with_context(
                         head_sha: &head_sha,
                         body: pr_body,
                     };
-                    let mut lab = worktrees.ratchet_lab(cfg, &cwd);
+                    let fixed_bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, repo_name))?;
+                    let mut lab = worktrees.ratchet_lab(cfg, &cwd, fixed_bugs);
                     let outcome = crate::ratchet::check::run_with_access(store, &part, lab.as_deref_mut(), actor)?;
                     if outcome.ran {
                         ok = outcome.ok();
@@ -1629,6 +1653,14 @@ pub(crate) fn drive_repo_with_context(
                             tail = format!("{tail}\n{}", outcome.report());
                         }
                     }
+                    law_waiting = crate::ratchet::invariants::handle_check_law_change(
+                        store,
+                        &part,
+                        &outcome,
+                        actor,
+                        opened_asks,
+                        &mut report.actions,
+                    )?;
                 }
                 let tail = cfg.scrub(&tail);
                 let state = if ok { "success" } else { "failure" };
@@ -1644,7 +1676,13 @@ pub(crate) fn drive_repo_with_context(
                 }
                 entry.stage = IssueStage::Checking;
                 entry.head_sha = Some(head_sha.clone());
-                entry.waiting = if ok { None } else { Some("checks failed".into()) };
+                entry.waiting = if !ok {
+                    Some("checks failed".into())
+                } else if law_waiting {
+                    Some("waiting on owner ask".into())
+                } else {
+                    None
+                };
                 entry.updated_at = Store::now_ts();
                 store.with(|s| {
                     s.queue_save_drive(entry)?;
@@ -1816,6 +1854,7 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::Merge { pr_number, grant } => {
+                let sha_str = grant.head().to_string();
                 let pre_merge = store.with(|s| {
                     if let Some(hold) = s.land_hold_for(repo_name)? {
                         return Ok(PreMerge::Hold(hold));
@@ -1828,6 +1867,11 @@ pub(crate) fn drive_repo_with_context(
                         || !crate::flow::unresolved_blockers(&fresh, &done_issues).is_empty()
                     {
                         return Ok(PreMerge::Abort);
+                    }
+                    if let Some(reason) =
+                        crate::ratchet::invariants::merge_law_refusal(s, repo_name, entry.issue, &sha_str)?
+                    {
+                        return Ok(PreMerge::LawRefused(reason));
                     }
                     Ok(PreMerge::Proceed)
                 })?;
@@ -1843,10 +1887,27 @@ pub(crate) fn drive_repo_with_context(
                         }
                         continue;
                     }
+                    PreMerge::LawRefused(reason) => {
+                        if entry.waiting.as_deref() != Some(reason.as_str()) {
+                            entry.waiting = Some(reason.clone());
+                            entry.updated_at = Store::now_ts();
+                            store.with(|s| {
+                                s.queue_save_drive(entry)?;
+                                s.append_event(
+                                    repo_name,
+                                    Some(entry.issue),
+                                    "merge-refused",
+                                    actor,
+                                    &json!({"pr": pr_number, "head_sha": sha_str, "reason": reason}),
+                                )
+                            })?;
+                            report.actions.push(format!("{repo_name}#{}: {reason}", entry.issue));
+                        }
+                        continue;
+                    }
                     PreMerge::Abort => continue,
                     PreMerge::Proceed => {}
                 }
-                let sha_str = grant.head().to_string();
                 if let Err(err) = host.merge_pr(pr_number, &grant) {
                     // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
                     // logs nothing until the issue moves on.
@@ -1925,20 +1986,16 @@ pub(crate) fn drive_repo_with_context(
                 entry.waiting = None;
                 entry.lane = None;
                 entry.updated_at = Store::now_ts();
+                let mut merged_data = json!({
+                    "pr": pr_number,
+                    "head_sha": sha_str,
+                    "integration": cfg.integration,
+                    "title": entry.title,
+                });
+                attach_issue_labels(host, entry.issue, &mut merged_data);
                 store.with(|s| {
                     s.queue_save_drive(entry)?;
-                    s.append_event(
-                        repo_name,
-                        Some(entry.issue),
-                        "merged",
-                        actor,
-                        &json!({
-                            "pr": pr_number,
-                            "head_sha": sha_str,
-                            "integration": cfg.integration,
-                            "title": entry.title,
-                        }),
-                    )
+                    s.append_event(repo_name, Some(entry.issue), "merged", actor, &merged_data)
                 })?;
                 if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {
                     if let Ok(ah) = AnvilHost::from_config(cfg) {

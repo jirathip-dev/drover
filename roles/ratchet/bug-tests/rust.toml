@@ -1,0 +1,25 @@
+# Built-in bug-tests metrics for Rust repositories (Cargo.toml):
+# - bugs-covered-rust: fixed bugs linked to a regression test, proptest, or sim seed (`bug_<n>_*` / `bug-<n>.toml`)
+# - mutant-survivors-rust: surviving cargo-mutants entries in `.gatekeeper/baseline/rust-mutants.txt`
+
+[[metric]]
+name = "bugs-covered-rust"
+unit = "bugs"
+better = "higher"
+measure = "{drover} ratchet bugs --root . --lang rust"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = ["**/*.rs", "**/bug-*.toml"]
+budget_secs = 60
+
+[[metric]]
+name = "mutant-survivors-rust"
+unit = "mutants"
+better = "lower"
+measure = "{drover} ratchet bugs --root . --mutants"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = [".gatekeeper/baseline/rust-mutants.txt"]
+budget_secs = 60

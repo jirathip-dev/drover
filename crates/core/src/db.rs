@@ -648,6 +648,7 @@ impl Store {
         issue: u64,
         title: Option<&str>,
         issue_url: Option<&str>,
+        labels: &[String],
         actor: &str,
         front: bool,
     ) -> Result<QueueEntry> {
@@ -677,11 +678,16 @@ impl Store {
                  VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
                 params![repo, issue_i64, pos, title, issue_url, now],
             )?;
-            let data = if front {
+            let mut data = if front {
                 serde_json::json!({"position": pos, "title": title, "priority": "front"})
             } else {
                 serde_json::json!({"position": pos, "title": title})
             };
+            if !labels.is_empty() {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("labels".into(), serde_json::json!(labels));
+                }
+            }
             s.append_event(repo, Some(issue), "queued", actor, &data)?;
             s.queue_get(repo, issue)?
                 .ok_or_else(|| anyhow!("queue item missing after insert"))
@@ -696,20 +702,33 @@ impl Store {
         issue_url: Option<&str>,
         actor: &str,
     ) -> Result<QueueEntry> {
-        self.queue_insert_if_missing(repo, issue, title, issue_url, actor, false)
+        self.queue_insert_if_missing(repo, issue, title, issue_url, &[], actor, false)
     }
 
-    /// Queue `issue` at the front of `repo`'s active queue (ahead of regular backlog items) and emit a `queued`
-    /// event. Idempotent if `issue` is already present in `queue_items`.
-    pub(crate) fn queue_add_front(
+    pub(crate) fn queue_add_labeled(
         &self,
         repo: &str,
         issue: u64,
         title: Option<&str>,
         issue_url: Option<&str>,
+        labels: &[String],
         actor: &str,
     ) -> Result<QueueEntry> {
-        self.queue_insert_if_missing(repo, issue, title, issue_url, actor, true)
+        self.queue_insert_if_missing(repo, issue, title, issue_url, labels, actor, false)
+    }
+
+    /// Queue `issue` at the front of `repo`'s active queue (ahead of regular backlog items) and emit a `queued`
+    /// event. Idempotent if `issue` is already present in `queue_items`.
+    pub(crate) fn queue_add_front_labeled(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        labels: &[String],
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        self.queue_insert_if_missing(repo, issue, title, issue_url, labels, actor, true)
     }
 
     /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike

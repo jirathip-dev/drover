@@ -390,6 +390,8 @@ enum CliFileKind {
     Idea,
     /// A feature removal proposal (`shrink` only): unqueued `proposal:` issue plus owner ask `[queue it] [keep it]`
     Removal,
+    /// A failing repro / counterexample found by `bug-tests` or `invariants`, queued at the front
+    Counterexample,
 }
 
 #[derive(Subcommand)]
@@ -406,7 +408,7 @@ enum RatchetCmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// File from a ratchet job's issue
+    /// File from a ratchet job's issue (`--kind idea`, `--kind removal`, or `--kind counterexample`)
     File {
         repo: String,
         /// The ratchet job's issue this lane works
@@ -420,6 +422,31 @@ enum RatchetCmd {
         title: String,
         #[arg(long)]
         body_file: PathBuf,
+    },
+    /// Measure bug-test coverage or surviving mutants in a checkout (default: `.`)
+    Bugs {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Optional repo name: count only tests linked to merged bug/`repro` issues in drover's event log
+        #[arg(long)]
+        repo: Option<String>,
+        /// Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Count surviving mutants in `.gatekeeper/baseline/rust-mutants.txt` instead of bug tests
+        #[arg(long)]
+        mutants: bool,
+    },
+    /// Measure `[law]` gates, Kani proofs, or property tests in a checkout (default: `.`)
+    Invariants {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// What to count: `laws`, `kani`, `proptest`, or `all`
+        #[arg(long, default_value = drover_core::ratchet::invariants::DEFAULT_KIND)]
+        kind: String,
+        /// Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)
+        #[arg(long)]
+        lang: Option<String>,
     },
     /// Show stored setup gaps (or run a live scan with `--scan` / `--items`)
     Setup {
@@ -501,7 +528,7 @@ enum BenchCmd {
 
 #[derive(Subcommand)]
 enum JobsCmd {
-    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, `shrink`, then configured jobs)
+    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`, then configured jobs)
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -667,6 +694,72 @@ fn print_ratchet_ls(lines: &[drover_core::ratchet::job::JobLine]) {
         };
         println!("{:<12} {every:<4} {issue}{held}", l.job);
     }
+}
+
+fn parse_ratchet_lang(raw: Option<&str>) -> Result<Option<drover_core::ratchet::recipe::Lang>> {
+    use drover_core::ratchet::recipe::Lang;
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let lang = match s.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Lang::Rust,
+        "ts" | "typescript" | "js" | "javascript" => Lang::Ts,
+        "swift" => Lang::Swift,
+        "python" | "py" => Lang::Python,
+        "go" => Lang::Go,
+        "any" => Lang::Any,
+        other => anyhow::bail!("unknown --lang `{other}`; expected rust, ts, swift, python, go, or any"),
+    };
+    Ok(Some(lang))
+}
+
+fn run_ratchet_bugs(
+    root: &std::path::Path,
+    lang: Option<&str>,
+    mutants: bool,
+    fixed_bugs: Option<&std::collections::BTreeSet<u64>>,
+    json: bool,
+) -> Result<()> {
+    if mutants {
+        let rep = drover_core::ratchet::bugs::count_mutant_survivors(root)?;
+        if json {
+            print_json(&rep)?;
+        } else {
+            println!("{}", rep.survivors);
+        }
+        return Ok(());
+    }
+    let lang = parse_ratchet_lang(lang)?;
+    let env_bugs = fixed_bugs
+        .is_none()
+        .then(drover_core::ratchet::bugs::fixed_bugs_from_env)
+        .flatten();
+    let effective = fixed_bugs.or(env_bugs.as_ref());
+    let rep = drover_core::ratchet::bugs::scan_bugs(root, lang, effective)?;
+    if json {
+        print_json(&rep)?;
+    } else {
+        println!("{}", rep.count);
+    }
+    Ok(())
+}
+
+fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>, json: bool) -> Result<()> {
+    let lang = parse_ratchet_lang(lang)?;
+    let rep = drover_core::ratchet::invariants::scan_invariants(root, lang)?;
+    let count = match kind.trim().to_ascii_lowercase().as_str() {
+        "laws" => rep.laws_count,
+        "kani" => rep.kani_count,
+        "proptest" => rep.proptest_count,
+        "all" => rep.total,
+        other => anyhow::bail!("unknown --kind `{other}`; expected laws, kani, proptest, or all"),
+    };
+    if json {
+        print_json(&rep)?;
+    } else {
+        println!("{count}");
+    }
+    Ok(())
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
@@ -950,6 +1043,22 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
             return Ok(());
+        }
+        Cmd::Ratchet {
+            sub:
+                RatchetCmd::Bugs {
+                    root,
+                    repo: None,
+                    lang,
+                    mutants,
+                },
+        } => {
+            return run_ratchet_bugs(&root, lang.as_deref(), mutants, None, cli.json);
+        }
+        Cmd::Ratchet {
+            sub: RatchetCmd::Invariants { root, kind, lang },
+        } => {
+            return run_ratchet_invariants(&root, &kind, lang.as_deref(), cli.json);
         }
         Cmd::Bench { ref sub } => {
             return run_bench(sub, cli.json);
@@ -1338,12 +1447,11 @@ async fn main() -> Result<()> {
                 }
             }
             RatchetCmd::Measure { repo, job, metric, dir } => {
-                let max = svc.config_snapshot()?.repo(&repo)?.ratchet_measure_max_minutes;
                 let dir = match dir {
                     Some(d) => d,
                     None => std::env::current_dir()?,
                 };
-                let lines = drover_core::ratchet::job::measure(&dir, &job, metric.as_deref(), max)?;
+                let lines = drover_core::ratchet::job::measure_for_repo(&svc, &repo, &dir, &job, metric.as_deref())?;
                 if cli.json {
                     print_json(&lines)?;
                 } else {
@@ -1363,7 +1471,9 @@ async fn main() -> Result<()> {
                 title,
                 body_file,
             } => {
-                let share = share.ok_or_else(|| anyhow::anyhow!("--kind idea requires --share <x>"))?;
+                let Some(share) = share else {
+                    anyhow::bail!("--share is required for --kind idea (e.g. `40x`, `50%`, or `all`)");
+                };
                 let body = std::fs::read_to_string(&body_file)?;
                 let filed = drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
                 if cli.json {
@@ -1402,6 +1512,35 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            RatchetCmd::File {
+                repo,
+                from,
+                kind: CliFileKind::Counterexample,
+                share,
+                title,
+                body_file,
+            } => {
+                if share.is_some() {
+                    anyhow::bail!("--share is only used with --kind idea");
+                }
+                let body = std::fs::read_to_string(&body_file)?;
+                let filed = drover_core::ratchet::file::file_counterexample(&svc, &repo, from, &title, &body, "cli")?;
+                if cli.json {
+                    print_json(&filed)?;
+                } else {
+                    println!("filed #{} ({} counterexample): queued at front", filed.issue, filed.job);
+                }
+            }
+            RatchetCmd::Bugs {
+                root,
+                repo: Some(repo),
+                lang,
+                mutants,
+            } => {
+                let fixed = drover_core::ratchet::bugs::fixed_bug_issues(&svc, &repo)?;
+                run_ratchet_bugs(&root, lang.as_deref(), mutants, Some(&fixed), cli.json)?;
+            }
+            RatchetCmd::Bugs { repo: None, .. } | RatchetCmd::Invariants { .. } => {}
             RatchetCmd::Setup { repo, scan, items, dir } => {
                 handle_ratchet_setup(&svc, repo.as_deref(), scan, items, dir.as_deref(), cli.json)?;
             }
@@ -1617,6 +1756,24 @@ mod tests {
             Some(Cmd::Ratchet {
                 sub: RatchetCmd::Setup { repo: Some(r), scan: true, items: false, dir: None }
             }) if r == "demo"
+        ));
+        let ratchet_bugs = Cli::try_parse_from(["drover", "ratchet", "bugs", "--repo", "demo", "--lang", "rust"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            &ratchet_bugs,
+            Some(Cmd::Ratchet {
+                sub: RatchetCmd::Bugs { repo: Some(r), lang: Some(l), mutants: false, .. }
+            }) if r == "demo" && l == "rust"
+        ));
+        let ratchet_inv = Cli::try_parse_from(["drover", "ratchet", "invariants"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            &ratchet_inv,
+            Some(Cmd::Ratchet {
+                sub: RatchetCmd::Invariants { kind, .. }
+            }) if kind == drover_core::ratchet::invariants::DEFAULT_KIND
         ));
     }
 

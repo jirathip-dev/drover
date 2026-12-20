@@ -3,10 +3,11 @@
 //! It runs after a PR's check command passes, in the same drive step, so a refusal is a red check and comes back
 //! as a normal fix round, never a card.
 
+use super::invariants::{short_digest, LawListChange};
 use super::link;
 use super::recipe::{Guard, Metric, Resolved};
 use super::share::RATCHET_JOBS;
-use super::store::{self, RowAt};
+use super::store::{self, LawApproval, RowAt};
 use super::verdict::{judge, Refusal};
 #[cfg(test)]
 use crate::db::Store;
@@ -26,6 +27,10 @@ pub trait Lab {
     fn changed_files(&mut self) -> Result<Vec<String>>;
     /// Base and head values of `metric`, interleaved.
     fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)>;
+    /// Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
+    fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
+        Ok(None)
+    }
 }
 
 /// The PR being checked.
@@ -45,6 +50,10 @@ pub(crate) struct Outcome {
     pub refusals: Vec<Refusal>,
     /// Measurements that could not be taken: they fail the part too.
     pub errors: Vec<String>,
+    /// `[law]` gate list change at this head, when any `[law]` gate was added or reworded.
+    pub law_change: Option<LawListChange>,
+    /// True when `law_change` has neither an approval/rejection nor an already-open owner ask for its digest.
+    pub needs_law_ask: bool,
 }
 
 impl Outcome {
@@ -223,6 +232,34 @@ pub(crate) fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'stati
     run_with_access(StoreAccess::Direct(store), pr, lab, actor)
 }
 
+/// Inspect `lab.law_list_change()` against owner approvals recorded in `store`.
+fn assess_law_change(store: StoreAccess<'_>, pr: &Pr<'_>, lab: &mut dyn Lab, out: &mut Outcome) -> Result<()> {
+    let change = match lab.law_list_change() {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            out.errors.push(format!("the PR's `[law]` gate list: {e:#}"));
+            return Ok(());
+        }
+    };
+    let (approval, open_ask) = store.with(|s| {
+        Ok((
+            store::law_approval(s, pr.repo, pr.issue, &change.head_digest)?,
+            store::has_open_law_ask(s, pr.repo, pr.issue, &change.head_digest)?,
+        ))
+    })?;
+    match approval {
+        LawApproval::Approved => {}
+        LawApproval::Rejected(note) => out.refusals.push(Refusal::OwnerApprove(format!(
+            "owner rejected the `[law]` gate list change (digest {}): {note}",
+            short_digest(&change.head_digest)
+        ))),
+        LawApproval::None => out.needs_law_ask = open_ask.is_none(),
+    }
+    out.law_change = Some(change);
+    Ok(())
+}
+
 /// Run the part for `pr`, acquiring `store` only around SQLite calls so lab subprocesses never hold the lock.
 pub(crate) fn run_with_access(
     store: StoreAccess<'_>,
@@ -248,10 +285,13 @@ pub(crate) fn run_with_access(
 
     let mut lab = lab;
     let wanted = match lab.as_deref_mut() {
-        Some(lab) => wanted(lab, job_name, linked_job, &mut out.errors),
+        Some(lab) => {
+            assess_law_change(store, pr, lab, &mut out)?;
+            wanted(lab, job_name, linked_job, &mut out.errors)
+        }
         None => Vec::new(),
     };
-    if job.is_none() && linked_job.is_none() && wanted.is_empty() && out.errors.is_empty() {
+    if job.is_none() && linked_job.is_none() && wanted.is_empty() && out.law_change.is_none() && out.errors.is_empty() {
         return Ok(out);
     }
     out.ran = true;
@@ -297,6 +337,7 @@ pub(crate) mod tests {
         pub measured: Vec<String>,
         /// Doors that fail: `"base"`, `"changed"`.
         pub broken: Vec<&'static str>,
+        pub law_change: Option<LawListChange>,
     }
 
     impl FakeLab {
@@ -334,6 +375,9 @@ pub(crate) mod tests {
             let (b, h) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
             Ok((vec![b], vec![h]))
         }
+        fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
+            Ok(self.law_change.clone())
+        }
     }
 
     const SPEED: &str = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"true\"\n";
@@ -358,6 +402,7 @@ pub(crate) mod tests {
             changed: vec!["crates/core/src/drive.rs".into()],
             measured: vec![],
             broken: vec![],
+            law_change: None,
         }
     }
 
