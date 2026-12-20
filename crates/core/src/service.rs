@@ -1093,6 +1093,8 @@ impl DroverService {
     }
 
     /// Close finished scheduled job lanes, then remove orphaned worktrees (never a live lane's).
+    /// When shed cannot list lanes, subagent worktree pruning and budget eviction of active/job worktrees are
+    /// skipped so live lanes are never disrupted.
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let listed = self.lanes.list_lanes(None).ok();
@@ -1100,13 +1102,14 @@ impl DroverService {
             Some(all) => self.harvest_listed_job_lanes(all, actor)?,
             None => Vec::new(),
         };
-        let live_cwds: Vec<PathBuf> = listed
-            .unwrap_or_default()
-            .iter()
-            .filter(|l| l.is_live())
-            .map(|l| PathBuf::from(&l.cwd))
-            .collect();
-        let mut rep = self.with_store(|s| crate::ops::housekeep(&cfg_all, s, &live_cwds, actor))?;
+        let live_cwds: Option<Vec<PathBuf>> = listed.map(|all| {
+            all.iter()
+                .filter(|l| l.is_live() && !l.cwd.is_empty())
+                .map(|l| PathBuf::from(&l.cwd))
+                .collect()
+        });
+        let mut rep =
+            self.with_store(|s| crate::ops::housekeep_with_live_cwds(&cfg_all, s, live_cwds.as_deref(), actor))?;
         rep.harvested_job_lanes = harvested;
         Ok(rep)
     }

@@ -50,6 +50,7 @@ mod tests {
     mod events_page;
     mod flow_transitions;
     mod heavy_slots;
+    mod housekeep;
     mod job_lanes;
     mod liveness;
     mod ops;
@@ -882,6 +883,7 @@ mod tests {
 
         let cfg = Config {
             work_dir: tmp.clone(),
+            derived_data_max_age_hours: 0,
             ..Config::default()
         };
         let rep = crate::ops::housekeep(&cfg, &store, &[], "test")?;

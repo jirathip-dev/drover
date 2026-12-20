@@ -210,6 +210,14 @@ pub struct Config {
     pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
+    /// Hours after which stale Xcode `DerivedData` subdirectories are pruned by `housekeep` (default: 24; `0`
+    /// disables). Subdirectories modified within the last hour are never touched.
+    #[serde(default = "default_derived_data_max_age_hours")]
+    pub derived_data_max_age_hours: u64,
+    /// Override for the Xcode `DerivedData` root directory; unset uses `~/Library/Developer/Xcode/DerivedData` on
+    /// macOS and disables `DerivedData` pruning on other platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_data_dir: Option<PathBuf>,
     /// Milliseconds the daemon gathers event kicks (Shed lane events, Anvil webhooks, answered asks) before it
     /// runs the drive tick they ask for, so a burst runs one tick.
     #[serde(default = "default_kick_debounce_ms")]
@@ -648,6 +656,8 @@ impl Default for Config {
             mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
             mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
+            derived_data_max_age_hours: default_derived_data_max_age_hours(),
+            derived_data_dir: None,
             kick_debounce_ms: default_kick_debounce_ms(),
             drive_lock_wait_ms: default_drive_lock_wait_ms(),
             backup: None,
@@ -679,6 +689,7 @@ impl Config {
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
         cfg.ui_dir = cfg.ui_dir.as_deref().map(expand_tilde);
+        cfg.derived_data_dir = cfg.derived_data_dir.as_deref().map(expand_tilde);
         for src in std::iter::once(&mut cfg.self_update.drover).chain(cfg.self_update.ui.as_mut()) {
             src.releases_dir = src.releases_dir.as_deref().map(expand_tilde);
         }
@@ -902,6 +913,10 @@ fn default_health_timeout_secs() -> u64 {
 
 fn default_worktree_budget_gb() -> u64 {
     120
+}
+
+fn default_derived_data_max_age_hours() -> u64 {
+    24
 }
 
 fn default_kick_debounce_ms() -> u64 {

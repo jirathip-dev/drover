@@ -3,6 +3,7 @@
     reason = "backup supervisor prints litestream backoff to stderr"
 )]
 
+use crate::clean::worktree_hold;
 use crate::config::{expand_tilde, home_dir, Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::anvil::AnvilHost;
@@ -29,6 +30,13 @@ pub struct MirrorSyncResult {
     pub detail: String,
 }
 
+/// An orphaned worktree kept by `housekeep` because it has uncommitted or unpushed work (or unreadable git state).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldWorktree {
+    pub target: String,
+    pub why: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HousekeepReport {
     pub removed_worktrees: Vec<String>,
@@ -38,6 +46,15 @@ pub struct HousekeepReport {
     /// Finished scheduled job lanes closed by this pass.
     #[serde(default)]
     pub harvested_job_lanes: Vec<String>,
+    /// Stale Xcode `DerivedData` subdirectories removed by this pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_derived_data: Vec<String>,
+    /// Orphaned subagent worktrees kept because they have uncommitted or unpushed work (or unreadable git state).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldWorktree>,
+    /// Capacity percentage (0..=100) of the filesystem holding `work_dir`, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +181,25 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
     Ok(results)
 }
 
+/// Grace window (1 hour) protecting a recently-modified `.claude/worktrees/*` directory while another live lane
+/// is running in the same repo.
+pub(crate) const CLAUDE_WORKTREE_ACTIVE_GRACE_SECS: u64 = 3600;
+
+/// Minimum age (1 hour) before a `DerivedData` subdirectory may ever be pruned, to avoid colliding with active
+/// Xcode builds.
+pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;
+
+/// Emit a `disk-warning` event when the filesystem holding `work_dir` exceeds this capacity percentage.
+pub(crate) const DISK_WARNING_THRESHOLD_PCT: u8 = 85;
+
+/// Filesystem capacity reading from `df -Pk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskUsage {
+    pub used_pct: u8,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
 fn dir_size_bytes(path: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![path.to_path_buf()];
@@ -193,6 +229,132 @@ fn mtime_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether `path` or any non-symlink descendant was modified within `window_secs` of `now` (or has an mtime
+/// newer than `now`). Short-circuits on the first recent entry; returns `None` if `path` or any descendant
+/// cannot be read so callers fail closed.
+fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
+    let window = Duration::from_secs(window_secs);
+    let is_recent = |m: SystemTime| match now.duration_since(m) {
+        Ok(age) => age <= window,
+        Err(_) => true,
+    };
+    let root_meta = std::fs::symlink_metadata(path).ok()?;
+    if is_recent(root_meta.modified().ok()?) {
+        return Some(true);
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).ok()?;
+        for entry in rd {
+            let entry = entry.ok()?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if is_recent(meta.modified().ok()?) {
+                return Some(true);
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// If `wt_path/.git` is a git worktree link file (`gitdir: <path>`), return the resolved gitdir path.
+fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
+    let dot_git = wt_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(target);
+    Some(if p.is_absolute() { p } else { wt_path.join(p) })
+}
+
+pub(crate) fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
+    if candidate == root || candidate.starts_with(root) {
+        return true;
+    }
+    match (std::fs::canonicalize(candidate), std::fs::canonicalize(root)) {
+        (Ok(c), Ok(r)) => c == r || c.starts_with(&r),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_live_cwd(live_cwds: &[PathBuf], wt: &Path) -> bool {
+    live_cwds.iter().any(|cwd| path_eq_or_inside(cwd, wt))
+}
+
+/// Subagent worktree directories under `<base_clone>/.claude/worktrees/*`, sorted by name.
+pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
+    let root = base_clone.join(".claude").join("worktrees");
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink() && t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((name, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether a subagent worktree under `repo.git/.claude/worktrees/*` should be protected from pruning.
+///
+/// Always protected if a live lane's `cwd` is inside it. Also protected while another live lane is running in the
+/// same repo (outside `.claude/worktrees`) and any file in the subagent worktree (or its gitdir) was modified
+/// within [`CLAUDE_WORKTREE_ACTIVE_GRACE_SECS`], so an active Claude subagent's worktree is never removed out
+/// from under it.
+pub(crate) fn claude_worktree_is_live(
+    repo_path: &Path,
+    base_clone: &Path,
+    wt_path: &Path,
+    live_cwds: &[PathBuf],
+    now: SystemTime,
+) -> bool {
+    if is_live_cwd(live_cwds, wt_path) {
+        return true;
+    }
+    let claude_root = base_clone.join(".claude").join("worktrees");
+    let repo_has_live_parent = live_cwds
+        .iter()
+        .any(|cwd| path_eq_or_inside(cwd, repo_path) && !path_eq_or_inside(cwd, &claude_root));
+    if !repo_has_live_parent {
+        return false;
+    }
+    if has_recent_mtime(wt_path, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
+        return true;
+    }
+    if let Some(gitdir) = worktree_gitdir(wt_path) {
+        if gitdir.is_dir() && has_recent_mtime(&gitdir, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn prune_git_worktrees(base_clone: &Path) {
+    if base_clone.exists() {
+        drop(
+            Command::new("git")
+                .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
+                .output(),
+        );
+    }
+}
+
 pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if base_clone.exists() {
         drop(
@@ -205,40 +367,207 @@ pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
                     "--force",
                     &wt.to_string_lossy(),
                 ])
-                .status(),
+                .output(),
         );
     }
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
     }
-    if base_clone.exists() {
-        drop(
-            Command::new("git")
-                .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
-                .status(),
-        );
-    }
+    prune_git_worktrees(base_clone);
     !wt.exists()
 }
 
-/// Remove completed/orphaned issue worktrees and enforce `worktree_budget_gb`.
-///
-/// `live_cwds` are the working directories of live lanes: they are never removed. Scheduled job worktrees
-/// (`job-<name>`) are reused run to run, so only the budget removes them.
-pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
-    let budget_bytes = cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024);
-    let mut rep = HousekeepReport {
-        removed_worktrees: Vec::new(),
-        bytes_before: 0,
-        bytes_after: 0,
-        budget_bytes,
-        harvested_job_lanes: Vec::new(),
-    };
-    if !cfg.work_dir.exists() {
-        return Ok(rep);
+fn default_derived_data_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(home_dir().join("Library/Developer/Xcode/DerivedData"))
+    } else {
+        None
     }
-    rep.bytes_before = dir_size_bytes(&cfg.work_dir);
+}
 
+fn resolved_derived_data_dir(cfg: &Config) -> Option<PathBuf> {
+    cfg.derived_data_dir.clone().or_else(default_derived_data_dir)
+}
+
+/// Remove subdirectories of `dir` with no entry modified within `max_age_hours` (with a hard 1-hour floor so
+/// active builds are never touched). Returns the removed subdirectory names, sorted.
+pub(crate) fn prune_derived_data(dir: &Path, max_age_hours: u64, now: SystemTime) -> Vec<String> {
+    if max_age_hours == 0 || !dir.is_dir() {
+        return Vec::new();
+    }
+    let max_age_secs = max_age_hours.saturating_mul(3600).max(MIN_DERIVED_DATA_AGE_SECS);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in rd.flatten() {
+        if !entry.file_type().is_ok_and(|t| !t.is_symlink() && t.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if has_recent_mtime(&path, now, max_age_secs) == Some(false) {
+            drop(std::fs::remove_dir_all(&path));
+            if !path.exists() {
+                removed.push(name);
+            }
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Parse POSIX `df -Pk <path>` output into [`DiskUsage`]. Handles spaces in filesystem names and mount paths.
+pub(crate) fn parse_df_pk(output: &str) -> Option<DiskUsage> {
+    let line = output.lines().nth(1)?;
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for w in tokens.windows(4) {
+        let [total_s, used_s, avail_s, pct_s] = *w else {
+            continue;
+        };
+        let Some(pct_num) = pct_s.strip_suffix('%') else {
+            continue;
+        };
+        let (Ok(total_kib), Ok(_used_kib), Ok(avail_kib), Ok(used_pct)) = (
+            total_s.parse::<u64>(),
+            used_s.parse::<u64>(),
+            avail_s.parse::<u64>(),
+            pct_num.parse::<u8>(),
+        ) else {
+            continue;
+        };
+        if used_pct <= 100 {
+            return Some(DiskUsage {
+                used_pct,
+                total_bytes: total_kib.saturating_mul(1024),
+                available_bytes: avail_kib.saturating_mul(1024),
+            });
+        }
+    }
+    None
+}
+
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|p| p.exists())
+}
+
+fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    let target = existing_ancestor(path)?;
+    let out = Command::new("df").arg("-Pk").arg(target).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_pk(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(crate) fn maybe_emit_disk_warning(store: &Store, work_dir: &Path, usage: DiskUsage, actor: &str) -> bool {
+    if usage.used_pct <= DISK_WARNING_THRESHOLD_PCT {
+        return false;
+    }
+    drop(store.append_event(
+        "drover",
+        None,
+        "disk-warning",
+        actor,
+        &json!({
+            "work_dir": work_dir.display().to_string(),
+            "used_pct": usage.used_pct,
+            "threshold_pct": DISK_WARNING_THRESHOLD_PCT,
+            "available_bytes": usage.available_bytes,
+            "total_bytes": usage.total_bytes,
+        }),
+    ));
+    true
+}
+
+fn prune_claude_worktrees(
+    repo_name: &str,
+    repo_path: &Path,
+    base_clone: &Path,
+    live_cwds: &[PathBuf],
+    now: SystemTime,
+    rep: &mut HousekeepReport,
+) {
+    for (name, wt_path) in claude_worktrees(base_clone) {
+        if claude_worktree_is_live(repo_path, base_clone, &wt_path, live_cwds, now) {
+            continue;
+        }
+        let target = format!("{repo_name}/repo.git/.claude/worktrees/{name}");
+        if let Some(why) = worktree_hold(&wt_path, None) {
+            rep.held.push(HeldWorktree { target, why });
+            continue;
+        }
+        if remove_worktree_dir(base_clone, &wt_path) {
+            rep.removed_worktrees.push(target);
+        }
+    }
+    if base_clone.exists()
+        && (base_clone.join("worktrees").exists() || base_clone.join(".claude").join("worktrees").exists())
+    {
+        prune_git_worktrees(base_clone);
+    }
+}
+
+fn prune_repo_worktrees(
+    repo_name: &str,
+    repo_path: &Path,
+    active_keys: &HashSet<(String, u64)>,
+    live_cwds: Option<&[PathBuf]>,
+    now: SystemTime,
+    idle_candidates: &mut Vec<(u64, PathBuf, PathBuf)>,
+    rep: &mut HousekeepReport,
+) {
+    let base_clone = repo_path.join("repo.git");
+    if let Ok(wts) = std::fs::read_dir(repo_path) {
+        for wt_entry in wts.flatten() {
+            let wt_path = wt_entry.path();
+            if !wt_path.is_dir() {
+                continue;
+            }
+            let Some(name) = wt_entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if name == "repo.git"
+                || !(name.starts_with("issue-") || name.starts_with("job-"))
+                || live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &wt_path))
+            {
+                continue;
+            }
+            if let Some(issue_num) = name.strip_prefix("issue-").and_then(|s| s.parse::<u64>().ok()) {
+                if !active_keys.contains(&(repo_name.to_string(), issue_num)) {
+                    if remove_worktree_dir(&base_clone, &wt_path) {
+                        rep.removed_worktrees.push(format!("{repo_name}/{name}"));
+                    }
+                    continue;
+                }
+            }
+            if live_cwds.is_some() {
+                idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
+            }
+        }
+    }
+
+    // Only prune subagent worktrees when shed could list live lanes; without a live-lane list we cannot distinguish
+    // an active subagent's worktree from an orphan.
+    if let Some(cwds) = live_cwds {
+        prune_claude_worktrees(repo_name, repo_path, &base_clone, cwds, now, rep);
+    }
+}
+
+fn housekeep_work_dir(
+    cfg: &Config,
+    store: &Store,
+    live_cwds: Option<&[PathBuf]>,
+    now: SystemTime,
+    budget_bytes: u64,
+    rep: &mut HousekeepReport,
+) -> Result<()> {
+    rep.bytes_before = dir_size_bytes(&cfg.work_dir);
     let active_entries = store.queue_list(None, false)?;
     let active_keys: HashSet<(String, u64)> = active_entries.iter().map(|e| (e.repo.clone(), e.issue)).collect();
 
@@ -252,36 +581,15 @@ pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str
             let Some(repo_name) = rdir.file_name().into_string().ok() else {
                 continue;
             };
-            let base_clone = repo_path.join("repo.git");
-            let Ok(wts) = std::fs::read_dir(&repo_path) else {
-                continue;
-            };
-            for wt_entry in wts.flatten() {
-                let wt_path = wt_entry.path();
-                if !wt_path.is_dir() {
-                    continue;
-                }
-                let Some(name) = wt_entry.file_name().into_string().ok() else {
-                    continue;
-                };
-                if name == "repo.git"
-                    || !(name.starts_with("issue-") || name.starts_with("job-"))
-                    || live_cwds.contains(&wt_path)
-                {
-                    continue;
-                }
-                if let Some(num_s) = name.strip_prefix("issue-") {
-                    if let Ok(issue_num) = num_s.parse::<u64>() {
-                        if !active_keys.contains(&(repo_name.clone(), issue_num)) {
-                            if remove_worktree_dir(&base_clone, &wt_path) {
-                                rep.removed_worktrees.push(format!("{repo_name}/{name}"));
-                            }
-                            continue;
-                        }
-                    }
-                }
-                idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
-            }
+            prune_repo_worktrees(
+                &repo_name,
+                &repo_path,
+                &active_keys,
+                live_cwds,
+                now,
+                &mut idle_candidates,
+                rep,
+            );
         }
     }
 
@@ -298,8 +606,58 @@ pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str
             }
         }
     }
+    Ok(())
+}
 
-    if !rep.removed_worktrees.is_empty() {
+/// Remove completed/orphaned issue worktrees, clean orphaned `repo.git/.claude/worktrees/*` subagent worktrees
+/// (holding any with uncommitted or unpushed work in `held`), stale Xcode `DerivedData`, enforce
+/// `worktree_budget_gb`, and emit a `disk-warning` event if `work_dir`'s filesystem exceeds 85% capacity.
+///
+/// `live_cwds` are the working directories of live lanes: they are never removed. Scheduled job worktrees
+/// (`job-<name>`) are reused run to run, so only the budget removes them.
+pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
+    housekeep_at(cfg, store, Some(live_cwds), actor, SystemTime::now())
+}
+
+pub(crate) fn housekeep_with_live_cwds(
+    cfg: &Config,
+    store: &Store,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+) -> Result<HousekeepReport> {
+    housekeep_at(cfg, store, live_cwds, actor, SystemTime::now())
+}
+
+pub(crate) fn housekeep_at(
+    cfg: &Config,
+    store: &Store,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+    now: SystemTime,
+) -> Result<HousekeepReport> {
+    let budget_bytes = cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024);
+    let mut rep = HousekeepReport {
+        removed_worktrees: Vec::new(),
+        bytes_before: 0,
+        bytes_after: 0,
+        budget_bytes,
+        harvested_job_lanes: Vec::new(),
+        removed_derived_data: Vec::new(),
+        held: Vec::new(),
+        disk_used_pct: None,
+    };
+
+    if cfg.work_dir.exists() {
+        housekeep_work_dir(cfg, store, live_cwds, now, budget_bytes, &mut rep)?;
+    }
+
+    if cfg.derived_data_max_age_hours > 0 {
+        if let Some(dd_dir) = resolved_derived_data_dir(cfg) {
+            rep.removed_derived_data = prune_derived_data(&dd_dir, cfg.derived_data_max_age_hours, now);
+        }
+    }
+
+    if !rep.removed_worktrees.is_empty() || !rep.removed_derived_data.is_empty() {
         drop(store.append_event(
             "drover",
             None,
@@ -307,11 +665,19 @@ pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str
             actor,
             &json!({
                 "removed": rep.removed_worktrees.len(),
+                "removed_derived_data": rep.removed_derived_data.len(),
+                "held": rep.held.len(),
                 "bytes_before": rep.bytes_before,
                 "bytes_after": rep.bytes_after,
             }),
         ));
     }
+
+    if let Some(usage) = disk_usage(&cfg.work_dir) {
+        rep.disk_used_pct = Some(usage.used_pct);
+        let _ = maybe_emit_disk_warning(store, &cfg.work_dir, usage, actor);
+    }
+
     Ok(rep)
 }
 

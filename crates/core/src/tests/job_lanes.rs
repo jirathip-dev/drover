@@ -176,6 +176,7 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     let cfg = Config {
         repo: repos,
         work_dir: tmp.clone(),
+        derived_data_max_age_hours: 0,
         ..Config::default()
     };
     let host_clone = host.clone();
