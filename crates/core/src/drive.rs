@@ -1,8 +1,8 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::flow::{
-    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, stage_feedback_key,
-    FlowAction, IssueFacts, PreImplStage,
+    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
+    stage_feedback_key, FlowAction, IssueFacts, PreImplStage,
 };
 use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::anvil::AnvilHost;
@@ -780,13 +780,16 @@ fn run_update(
 ) -> Result<()> {
     let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
     let (kind, note) = match worktrees.update(repo_name, ctx.cfg, entry.issue, branch, &head_sha) {
-        Ok(UpdateOutcome::Updated { head }) => {
+        Ok(UpdateOutcome::Updated { head, files }) => {
             entry.workflow.update_conflict = None;
             entry.stage = IssueStage::Checking;
             entry.head_sha = Some(head.clone());
             entry.last_verdict = None;
             entry.waiting = None;
-            ("pure-update", json!({"pr": pr_number, "from": head_sha, "to": head}))
+            (
+                "pure-update",
+                json!({"pr": pr_number, "from": head_sha, "to": head, "files": files}),
+            )
         }
         Ok(UpdateOutcome::UpToDate) => ("update-noop", json!({"pr": pr_number, "head_sha": head_sha})),
         Ok(UpdateOutcome::Conflict { files }) => {
@@ -1169,9 +1172,24 @@ pub fn drive_repo_with_context(
         match action {
             FlowAction::Wait { reason } => {
                 if entry.waiting.as_deref() != Some(reason.as_str()) {
-                    entry.waiting = Some(reason);
+                    entry.waiting = Some(reason.clone());
                     entry.updated_at = Store::now_ts();
                     store.queue_upsert(entry)?;
+                    if let Some(overlap) = &facts.overlap {
+                        if reason == overlap_wait_reason(overlap) {
+                            store.append_event(
+                                repo_name,
+                                Some(entry.issue),
+                                "conflict-predicted",
+                                actor,
+                                &json!({
+                                    "pr": entry.pr_number,
+                                    "peer": overlap.issue,
+                                    "files": overlap.files,
+                                }),
+                            )?;
+                        }
+                    }
                 }
             }
             FlowAction::MarkMerged => {

@@ -437,6 +437,43 @@ impl Store {
             .ok_or_else(|| anyhow!("queue item missing after insert"))
     }
 
+    /// Queue `issue` at the front of `repo`'s active queue (ahead of regular backlog items) and emit a `queued`
+    /// event. Idempotent if `issue` is already present in `queue_items`.
+    pub(crate) fn queue_add_front(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let now = Self::now_ts();
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        if let Some(existing) = self.queue_get(repo, issue)? {
+            return Ok(existing);
+        }
+        let min_pos: Option<i64> = self.conn.query_row(
+            "SELECT MIN(position) FROM queue_items WHERE repo = ?1 AND stage NOT IN ('merged', 'closed')",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        let pos = min_pos.map_or(0, |m| m.saturating_sub(10));
+        self.conn.execute(
+            "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+            params![repo, issue_i64, pos, title, issue_url, now],
+        )?;
+        self.append_event(
+            repo,
+            Some(issue),
+            "queued",
+            actor,
+            &serde_json::json!({"position": pos, "title": title, "priority": "front"}),
+        )?;
+        self.queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("queue item missing after insert"))
+    }
+
     /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
     /// state is written with the row, so no drive tick can see it as a normal issue first. An issue already queued
     /// as a spike is returned as it is; one queued normally is refused, as its lanes may already be running.

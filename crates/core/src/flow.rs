@@ -459,17 +459,23 @@ fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     }
     if let Some(o) = &facts.overlap {
         return Some(FlowAction::Wait {
-            reason: format!(
-                "held behind #{} (both PRs change {}); review waits until it lands",
-                o.issue,
-                o.files.join(", ")
-            ),
+            reason: overlap_wait_reason(o),
         });
     }
     facts.behind.then(|| FlowAction::Update {
         pr_number: pr.number,
         head_sha: pr.head_sha.clone(),
     })
+}
+
+/// Human-readable wait reason when a PR's review is held behind an overlapping earlier PR.
+#[must_use]
+pub(crate) fn overlap_wait_reason(overlap: &Overlap) -> String {
+    format!(
+        "held behind #{} (both PRs change {}); review waits until it lands",
+        overlap.issue,
+        overlap.files.join(", ")
+    )
 }
 
 fn laws_facts<'a>(

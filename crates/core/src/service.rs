@@ -290,6 +290,21 @@ impl DroverService {
         Ok(entry)
     }
 
+    /// Queue `issue` of `repo` at top priority (ahead of regular backlog items) using metadata already returned by
+    /// the host, emitting a `queued` event and kicking drive.
+    pub(crate) fn queue_add_front_known(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let entry = self.with_store(|s| s.queue_add_front(repo, issue, title, issue_url, actor))?;
+        self.kick(Some(repo), "issue queued");
+        Ok(entry)
+    }
+
     /// Queue `issue` of `repo` as a spike (drover#2): a time-boxed lane on `wip/spike-<slug>` that answers the
     /// question in the issue body, with no gates, review or PR. `timebox_secs` overrides the repo's
     /// `spike_timebox_secs` (default 2h).
@@ -1120,8 +1135,9 @@ impl DroverService {
         let cfg_all = self.read_cfg()?;
         let rcfg = cfg_all.repo(repo)?;
         let cwd = self.worktrees.prepare_job(repo, rcfg, crate::hotspots::JOB_NAME)?;
+        let events = self.with_read_store(|s| s.events_of_kinds(repo, crate::hotspots::SIGNAL_EVENT_KINDS))?;
         let host = self.host(repo)?;
-        crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, Store::now_ts())
+        crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, &events, Store::now_ts())
     }
 
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {

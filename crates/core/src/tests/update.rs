@@ -351,13 +351,34 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
     // Behind staging: drover merges staging in before running checks or review.
     let new_head = sha('e');
     wt.set_behind(&pr.head_sha, true)?;
-    wt.set_outcome(UpdateOutcome::Updated { head: new_head.clone() })?;
+    wt.set_outcome(UpdateOutcome::Updated {
+        head: new_head.clone(),
+        files: strings(&["src/lib.rs"]),
+    })?;
     assert!(acted(
         &svc.drive_now(Some("demo"), "test")?,
         "pure-update with origin/staging"
     ));
     let updated = wt.updated.lock().map_err(|_| anyhow!("poisoned"))?.clone();
     assert_eq!(updated, vec![("drover/issue-1".to_string(), pr.head_sha.clone())]);
+    let pure_events: Vec<_> = svc
+        .recent_events(Some("demo"), 50)?
+        .into_iter()
+        .filter(|e| e.kind == "pure-update")
+        .collect();
+    assert_eq!(pure_events.len(), 1);
+    assert_eq!(
+        pure_events.first().and_then(|e| e.data.get("files")),
+        Some(&serde_json::json!(["src/lib.rs"]))
+    );
+    let sigs = crate::hotspots::signals_from_events(&pure_events, 0);
+    assert_eq!(
+        sigs.get("src/lib.rs"),
+        Some(&crate::hotspots::FileSignals {
+            conflict_predicted: 0,
+            update_rounds: 1,
+        })
+    );
 
     // The host now reports the pushed merge as the PR head; it is current.
     host.with_state(|s| {
@@ -432,6 +453,31 @@ fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
     let entries = svc.queue_list(Some("demo"), true)?;
     let waiting = entries.iter().find(|e| e.issue == 2).and_then(|e| e.waiting.clone());
     assert!(waiting.is_some_and(|w| w.contains("held behind #1")));
+
+    // Holding PR #2 emits one `conflict-predicted` event (deduplicated across repeat ticks) with its overlapping files.
+    let predicted: Vec<_> = svc
+        .recent_events(Some("demo"), 50)?
+        .into_iter()
+        .filter(|e| e.kind == "conflict-predicted")
+        .collect();
+    assert_eq!(predicted.len(), 1, "{predicted:?}");
+    assert_eq!(predicted.first().and_then(|e| e.issue), Some(2));
+    assert_eq!(
+        predicted.first().and_then(|e| e.data.get("files")),
+        Some(&serde_json::json!(["src/lib.rs"]))
+    );
+    assert_eq!(
+        predicted.first().and_then(|e| e.data.get("peer")),
+        Some(&serde_json::json!(1))
+    );
+    let sigs = crate::hotspots::signals_from_events(&predicted, 0);
+    assert_eq!(
+        sigs.get("src/lib.rs"),
+        Some(&crate::hotspots::FileSignals {
+            conflict_predicted: 1,
+            update_rounds: 0,
+        })
+    );
     Ok(())
 }
 
@@ -469,10 +515,8 @@ fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str)
     git(seed, &["rev-parse", "HEAD"])
 }
 
-#[test]
-fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
-    use crate::worktree::{branch_facts, ensure_issue_worktree, update_branch};
-    let tmp = std::env::temp_dir().join(format!("drover-update-git-{}", std::process::id()));
+fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)> {
+    let tmp = std::env::temp_dir().join(format!("drover-update-{tag}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
     std::fs::create_dir_all(&seed)?;
@@ -482,16 +526,24 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     )?;
     git(&seed, &["init", "-q", "-b", "staging"])?;
     git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-    let base = push_change(&seed, "staging", "", "a.txt", "one\n")?;
-    let clean = push_change(&seed, "drover/issue-1", &base, "b.txt", "pr one\n")?;
-    let clash = push_change(&seed, "drover/issue-2", &base, "a.txt", "pr two\n")?;
-    push_change(&seed, "staging", &base, "a.txt", "staging moved\n")?;
-
     let cfg = RepoConfig {
         clone_url: Some(origin.to_string_lossy().into_owned()),
         integration: "staging".into(),
         ..RepoConfig::default()
     };
+    Ok((tmp, seed, work, cfg))
+}
+
+#[test]
+fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
+    use crate::worktree::{branch_facts, ensure_issue_worktree, update_branch};
+    let (tmp, seed, work, cfg) = init_git_fixture("git")?;
+    let origin = tmp.join("origin.git");
+    let base = push_change(&seed, "staging", "", "a.txt", "one\n")?;
+    let clean = push_change(&seed, "drover/issue-1", &base, "b.txt", "pr one\n")?;
+    let clash = push_change(&seed, "drover/issue-2", &base, "a.txt", "pr two\n")?;
+    push_change(&seed, "staging", &base, "a.txt", "staging moved\n")?;
+
     let unknown = sha('d');
     let facts = branch_facts(&work, "demo", &cfg, &[clean.clone(), clash.clone(), unknown.clone()])?;
     let expect = |behind, files: &[&str]| {
@@ -504,11 +556,12 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     assert_eq!(facts.get(&clash).cloned(), expect(true, &["a.txt"]));
     assert!(!facts.contains_key(&unknown));
 
-    // Clean merge: pushed, keeps the PR head as a parent, and is no longer behind.
+    // Disjoint clean merge: pushed, keeps the PR head as a parent, reports no shared files, and is no longer behind.
     let wt1 = ensure_issue_worktree(&work, "demo", &cfg, 1, "drover/issue-1")?.worktree;
-    let UpdateOutcome::Updated { head } = update_branch(&cfg, &wt1, "drover/issue-1", &clean)? else {
+    let UpdateOutcome::Updated { head, files } = update_branch(&cfg, &wt1, "drover/issue-1", &clean)? else {
         return Err(anyhow!("expected a pushed merge"));
     };
+    assert!(files.is_empty(), "{files:?}");
     assert_eq!(git(&origin, &["rev-parse", "refs/heads/drover/issue-1"])?, head);
     git(&wt1, &["merge-base", "--is-ancestor", &clean, &head])?;
     let after = branch_facts(&work, "demo", &cfg, std::slice::from_ref(&head))?;
@@ -529,6 +582,34 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     );
     assert_eq!(git(&wt2, &["status", "--porcelain"])?, "");
     assert_eq!(git(&origin, &["rev-parse", "refs/heads/drover/issue-2"])?, clash);
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn git_update_merge_reports_shared_files_on_clean_three_way_merge() -> Result<()> {
+    use crate::worktree::{ensure_issue_worktree, update_branch};
+    let (tmp, seed, work, cfg) = init_git_fixture("shared")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "line1\nline2\nline3\nline4\nline5\n")?;
+    let pr_head = push_change(
+        &seed,
+        "drover/issue-3",
+        &base,
+        "a.txt",
+        "line1\nline2\nline3\nline4\npr three\n",
+    )?;
+    push_change(
+        &seed,
+        "staging",
+        &base,
+        "a.txt",
+        "staging moved\nline2\nline3\nline4\nline5\n",
+    )?;
+    let wt = ensure_issue_worktree(&work, "demo", &cfg, 3, "drover/issue-3")?.worktree;
+    let UpdateOutcome::Updated { files, .. } = update_branch(&cfg, &wt, "drover/issue-3", &pr_head)? else {
+        return Err(anyhow!("expected a clean 3-way merge"));
+    };
+    assert_eq!(files, strings(&["a.txt"]));
     drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }

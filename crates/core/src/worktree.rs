@@ -268,8 +268,9 @@ pub struct BranchFacts {
 /// Result of merging `origin/<integration>` into a PR branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    /// A merge commit was pushed; the PR's new head.
-    Updated { head: String },
+    /// A merge commit was pushed; the PR's new head and the files modified on both the PR and integration since their
+    /// merge base (empty when the two sides changed disjoint files).
+    Updated { head: String, files: Vec<String> },
     /// The branch already contains `origin/<integration>`.
     UpToDate,
     /// The merge conflicted in these files and was aborted.
@@ -320,6 +321,25 @@ fn non_empty_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Files modified on both `base` and `head` since their merge base (sorted, deduplicated).
+fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) -> Vec<String> {
+    let diff = |range: &str| {
+        git_with_auth(
+            cfg,
+            &["-c", "core.quotePath=false", "diff", "--name-only", range],
+            Some(cwd),
+        )
+        .map_or_default(|s| non_empty_lines(&s))
+    };
+    let base_files: std::collections::BTreeSet<String> = diff(&format!("{head}...{base}")).into_iter().collect();
+    diff(&format!("{base}...{head}"))
+        .into_iter()
+        .filter(|f| base_files.contains(f))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Merge `origin/<integration>` into `branch` at `head` in the clean worktree `cwd` and push it.
 /// `cwd` must come from [`ensure_issue_worktree`], which has just refreshed `origin/*`.
 ///
@@ -331,6 +351,7 @@ pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &s
     }
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
     let base = format!("origin/{}", cfg.integration);
+    let shared_files = shared_changed_files(cfg, cwd, &base, head);
     let msg = format!("Merge {base} into {branch}");
     let has_name = git_with_auth(cfg, &["config", "--get", "user.name"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
     let has_email =
@@ -375,7 +396,10 @@ pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &s
         &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
         Some(cwd),
     )?;
-    Ok(UpdateOutcome::Updated { head: new_head })
+    Ok(UpdateOutcome::Updated {
+        head: new_head,
+        files: shared_files,
+    })
 }
 
 #[cfg(test)]
