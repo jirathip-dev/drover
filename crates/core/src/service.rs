@@ -136,6 +136,13 @@ impl DroverService {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn replace_config(&self, cfg: Config) -> Result<()> {
+        let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+        *guard = cfg;
+        Ok(())
+    }
+
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         let guard = self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         f(&guard)
@@ -503,12 +510,16 @@ impl DroverService {
         Ok(rows)
     }
 
-    /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees).
+    /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees, setup gaps).
     pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
         let cfg_all = self.read_cfg()?;
-        // Only the queue read holds the read store: the checks take seconds and drive, the API and amend need it.
-        let entries = self.with_read_store(|s| s.queue_list(None, true))?;
-        Ok(crate::doctor::run(&cfg_all, &entries))
+        // Only the queue/setup read holds the read store: the checks take seconds and drive, the API and amend need it.
+        let (entries, setup) = self.with_read_store(|s| {
+            let entries = s.queue_list(None, true)?;
+            let setup = crate::setup_scan::snapshot_from_store(s, &cfg_all, None)?;
+            Ok((entries, setup))
+        })?;
+        Ok(crate::doctor::run_with_setup(&cfg_all, &entries, &setup))
     }
 
     /// Every merge hold in place (`drover land status`).
@@ -1268,6 +1279,48 @@ impl DroverService {
         let events = self.with_read_store(|s| s.events_of_kinds(repo, crate::hotspots::SIGNAL_EVENT_KINDS))?;
         let host = self.host(repo)?;
         crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, &events, Store::now_ts())
+    }
+
+    /// Read-only setup gap view from the latest stored `setup-scanned` events (no git or subprocesses).
+    pub fn setup_snapshot(&self, repo: Option<&str>) -> Result<crate::setup_scan::SetupSnapshot> {
+        let cfg_all = self.read_cfg()?;
+        self.with_read_store(|s| crate::setup_scan::snapshot_from_store(s, &cfg_all, repo))
+    }
+
+    /// Scan `repo`'s job worktree and record one `setup-scanned` event; when `dir` is given, scan that ad-hoc
+    /// checkout without recording `setup-scanned` so feature branches cannot overwrite authoritative scan state.
+    pub fn setup_scan(
+        &self,
+        repo: &str,
+        dir: Option<&std::path::Path>,
+        actor: &str,
+    ) -> Result<crate::setup_scan::ScanResult> {
+        let cfg_all = self.read_cfg()?;
+        let rcfg = cfg_all.repo(repo)?;
+        let cwd = match dir {
+            Some(p) => p.to_path_buf(),
+            None => self.worktrees.prepare_job(repo, rcfg, crate::setup_scan::JOB_NAME)?,
+        };
+        let runner = crate::setup_runner::SystemToolRunner;
+        let scan = crate::setup_scan::scan_with_runner(&cfg_all, repo, &cwd, &runner)?;
+        if dir.is_none() {
+            self.with_store(|s| crate::setup_scan::record_scan_result(s, &scan, actor))?;
+        }
+        Ok(scan)
+    }
+
+    /// Run the built-in daily `setup` job for `repo`: scan checkout, record `setup-scanned`, file/dedupe, close gone.
+    pub(crate) fn run_setup(
+        &self,
+        repo: &str,
+        close_gone: bool,
+        actor: &str,
+    ) -> Result<crate::setup_scan::SetupJobReport> {
+        let cfg_all = self.read_cfg()?;
+        let rcfg = cfg_all.repo(repo)?;
+        let cwd = self.worktrees.prepare_job(repo, rcfg, crate::setup_scan::JOB_NAME)?;
+        let runner = crate::setup_runner::SystemToolRunner;
+        crate::setup_scan::run_setup_job(self, repo, &cwd, close_gone, &runner, actor)
     }
 
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {

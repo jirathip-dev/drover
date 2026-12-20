@@ -14,8 +14,8 @@ use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 use crate::shed::{lane_mcp_servers, LaneRunner, SpawnSpec};
-use crate::worktree::run_repo_check;
-use crate::{hotspots, rethink};
+use crate::worktree::{run_repo_check, run_repo_command_stdout};
+use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -743,6 +743,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
         for (job, builtin) in [
             (rethink::JOB_NAME, rethink::job_config(rcfg)),
             (hotspots::JOB_NAME, hotspots::job_config(rcfg)),
+            (setup_scan::JOB_NAME, setup_scan::job_config(rcfg)),
         ] {
             out.push(JobInfo {
                 repo: name.clone(),
@@ -771,7 +772,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
 
 /// Whether `[repo.<r>.job.<name>]` overrides a built-in job rather than configuring an agent or command job.
 fn is_builtin_job(name: &str) -> bool {
-    name == rethink::JOB_NAME || name == hotspots::JOB_NAME
+    name == rethink::JOB_NAME || name == hotspots::JOB_NAME || name == setup_scan::JOB_NAME
 }
 
 /// Log and report one built-in job run: a run with failed steps is `error`, so it is retried rather than waiting.
@@ -940,6 +941,46 @@ pub(crate) fn harvest_job_lanes(
     Ok(closed)
 }
 
+/// Run a configured `cmd` job; when `close_gone = true`, reconcile `{item, report, fleet?}` JSONL lines on stdout.
+fn run_cmd_job(
+    svc: &DroverService,
+    name: &str,
+    rcfg: &RepoConfig,
+    jname: &str,
+    cmd: &str,
+    close_gone: bool,
+    actor: &str,
+) -> (String, String) {
+    let worktrees = svc.worktrees();
+    let cwd = match worktrees.prepare_job(name, rcfg, jname) {
+        Ok(dir) => dir,
+        Err(e) => return ("error".into(), e.to_string()),
+    };
+    if !close_gone {
+        return match run_repo_check(rcfg, &cwd, cmd) {
+            Ok((true, tail)) => ("pass".into(), tail),
+            Ok((false, tail)) => ("fail".into(), tail),
+            Err(e) => ("error".into(), e.to_string()),
+        };
+    }
+    match run_repo_command_stdout(rcfg, &cwd, cmd) {
+        Ok((true, stdout, _tail)) => {
+            let items = match setup_scan::parse_items_jsonl_checked(&stdout) {
+                Ok(items) => items,
+                Err(e) => return ("error".into(), e.to_string()),
+            };
+            let sha7 = crate::setup_runner::head_sha7(&cwd);
+            match setup_scan::reconcile_items(svc, name, jname, &items, true, &sha7, actor) {
+                Ok(rep) if rep.errors.is_empty() => ("pass".into(), rep.summary()),
+                Ok(rep) => ("error".into(), rep.summary()),
+                Err(e) => ("error".into(), e.to_string()),
+            }
+        }
+        Ok((false, _stdout, tail)) => ("fail".into(), tail),
+        Err(e) => ("error".into(), e.to_string()),
+    }
+}
+
 /// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
 ///
 /// Finished and stalled job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
@@ -989,8 +1030,9 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                     .clone()
                     .or_else(|| {
                         conv.resolve_check_cmd(rcfg.check_cmd.as_deref(), &cwd).map(|c| {
-                            if c == "./.gatekeeper/run check" {
-                                "./.gatekeeper/run check --all".into()
+                            let gk_cmd = crate::needs::gatekeeper_check_cmd();
+                            if c == gk_cmd {
+                                format!("{gk_cmd} --all")
                             } else {
                                 c
                             }
@@ -1064,7 +1106,18 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
             reports.push(builtin_report(svc, &name, hotspots::JOB_NAME, actor, outcome));
         }
 
-        // 4. Configured `[repo.<name>.job.<jname>]` jobs
+        // 4. Built-in `setup` job (daily and on by default; `[repo.<name>.job.setup]` overrides it key by key).
+        let setup_job = setup_scan::job_config(rcfg);
+        if setup_job.enabled
+            && svc.with_store_ro(|s| job_is_due(s, &name, setup_scan::JOB_NAME, setup_job.interval(), force))?
+        {
+            let outcome = svc
+                .run_setup(&name, setup_job.close_gone(), actor)
+                .map(|rep| (rep.errors.is_empty(), rep.summary()));
+            reports.push(builtin_report(svc, &name, setup_scan::JOB_NAME, actor, outcome));
+        }
+
+        // 5. Configured `[repo.<name>.job.<jname>]` jobs
         for (jname, jcfg) in &rcfg.job {
             if !jcfg.enabled || is_builtin_job(jname) {
                 continue;
@@ -1091,14 +1144,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 continue;
             }
             if let Some(cmd) = &jcfg.cmd {
-                let run_res = worktrees
-                    .prepare_job(&name, rcfg, jname)
-                    .and_then(|cwd| run_repo_check(rcfg, &cwd, cmd));
-                let (status, detail) = match run_res {
-                    Ok((true, tail)) => ("pass".into(), tail),
-                    Ok((false, tail)) => ("fail".into(), tail),
-                    Err(e) => ("error".into(), e.to_string()),
-                };
+                let (status, detail) = run_cmd_job(svc, &name, rcfg, jname, cmd, jcfg.close_gone(), actor);
                 drop(svc.append_event(
                     &name,
                     None,

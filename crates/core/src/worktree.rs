@@ -217,6 +217,12 @@ pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> R
     Ok((ok, cfg.scrub(&tail)))
 }
 
+/// Run a repo job command and return `(ok, full_stdout, scrubbed_tail)` so JSONL item jobs are never truncated.
+pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
+    let (ok, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env())?;
+    Ok((ok, stdout, cfg.scrub(&tail)))
+}
+
 /// The variable [`run_check_command`] hands the caller's `PATH` to its shell in.
 const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
 
@@ -230,15 +236,21 @@ fn check_script(check_cmd: &str) -> String {
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
 /// The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+    let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, env)?;
+    Ok((ok, tail))
+}
+
+fn run_shell_command(cwd: &Path, cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String, String)> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
     let out = Command::new("sh")
-        .args(["-lc", &check_script(check_cmd)])
+        .args(["-lc", &check_script(cmd)])
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
         .current_dir(cwd)
         .output()
-        .with_context(|| format!("running check_cmd `{check_cmd}` in {}", cwd.display()))?;
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+        .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut combined = stdout.clone();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.is_empty() {
         combined.push('\n');
@@ -253,7 +265,7 @@ pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, Str
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
-    Ok((out.status.success(), tail))
+    Ok((out.status.success(), stdout, tail))
 }
 
 /// What git knows about one PR head relative to `origin/<integration>`.

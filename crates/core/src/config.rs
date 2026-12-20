@@ -159,6 +159,9 @@ pub struct ScheduledJobConfig {
     /// The playbook mark on the issue a ratchet job files: `perf` or `refactor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playbook: Option<Playbook>,
+    /// Close an open `<job>: <fleet> <item>` issue when the job's check no longer prints that item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_gone: Option<bool>,
     /// Optional agent override for this job's lane (defaults to the repo's `agent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -180,6 +183,7 @@ impl Default for ScheduledJobConfig {
             enabled: default_true(),
             ratchet: false,
             playbook: None,
+            close_gone: None,
             agent: None,
             model: None,
             effort: None,
@@ -969,6 +973,12 @@ impl ScheduledJobConfig {
     #[must_use]
     pub fn interval(&self) -> u64 {
         self.interval_secs.unwrap_or(86_400)
+    }
+
+    /// Whether open `<job>: <fleet> <item>` issues are closed when the job's check no longer prints them.
+    #[must_use]
+    pub(crate) fn close_gone(&self) -> bool {
+        self.close_gone.unwrap_or(false)
     }
 }
 

@@ -1,0 +1,9 @@
+feature = "ratchet"
+when = { always = true }
+
+[[need]]
+id = "ratchet-dir"
+kind = "file"
+path = ".drover/ratchet"
+fix = "add .drover/ratchet/<job>.toml to customize ratchet metrics for this repo"
+required = false

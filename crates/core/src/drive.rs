@@ -417,10 +417,16 @@ pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue:
 }
 
 /// How a lane changes its PR's body: drive pushes the file before the next check run.
-const PR_BODY_HOWTO: &str = "To set or refresh the PR body (for example a new head sha after a push), write the whole \
-     body to `.drover/pr-body.md` in this worktree: drover pushes it to the PR before the next check run, then \
-     removes the file. If the host refuses it, the body is kept in `target/gatekeeper/pr-body.failed.md`: write the \
-     file again to retry.";
+fn pr_body_howto() -> String {
+    format!(
+        "To set or refresh the PR body (for example a new head sha after a push), write the whole \
+         body to `{}` in this worktree: drover pushes it to the PR before the next check run, then \
+         removes the file. If the host refuses it, the body is kept in `{}`: write the \
+         file again to retry.",
+        crate::needs::path(crate::needs::Need::PrBody),
+        pr_body::FAILED_BODY,
+    )
+}
 
 fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
     matched_pr.map_or_else(|| format!("drover/issue-{issue}"), |p| p.head_branch.clone())
@@ -1430,10 +1436,13 @@ pub(crate) fn drive_repo_with_context(
                 let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
                 let task = match stage {
                     PreImplStage::Design => {
-                        "Produce a design: the user-facing behaviour, the chosen approach and alternatives considered, risks, open questions, and how the acceptance criteria will be checked."
+                        "Produce a design: the user-facing behaviour, the chosen approach and alternatives considered, risks, open questions, and how the acceptance criteria will be checked.".to_string()
                     }
                     PreImplStage::Architect => {
-                        "Produce an architecture plan: affected crates/modules and layers (respect `.drover/arch.toml`), interface and data changes, migrations, and a step-by-step implementation plan with the tests to add."
+                        format!(
+                            "Produce an architecture plan: affected crates/modules and layers (respect `{}`), interface and data changes, migrations, and a step-by-step implementation plan with the tests to add.",
+                            crate::needs::path(crate::needs::Need::ArchToml)
+                        )
                     }
                 };
                 let earlier = stage_notes_section(entry);
@@ -1504,8 +1513,9 @@ pub(crate) fn drive_repo_with_context(
                         cfg.integration, entry.issue
                     )
                 };
+                let pr_body_note = pr_body_howto();
                 let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{PR_BODY_HOWTO}",
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{pr_body_note}",
                     entry.issue, cfg.integration
                 );
                 let req = SpawnRequest {
@@ -1568,7 +1578,8 @@ pub(crate) fn drive_repo_with_context(
                 let body_sync = pr_body::sync(host, &cwd, pr_number, live_body, &mut body_warnings);
                 pr_body::record(store, repo_name, entry.issue, actor, &body_sync, pr_number, &mut report);
                 let pr_body = body_sync.body(live_body);
-                let effective_cmd = if (base_check_cmd.starts_with("./.gatekeeper/run check")
+                let gk_cmd = crate::needs::gatekeeper_check_cmd();
+                let effective_cmd = if (base_check_cmd.starts_with(&gk_cmd)
                     || base_check_cmd.starts_with("gatekeeper check"))
                     && !base_check_cmd.contains("--pr-body")
                 {
@@ -1758,8 +1769,9 @@ pub(crate) fn drive_repo_with_context(
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let failure_notes = findings_section(entry, &head_sha);
+                let pr_body_note = pr_body_howto();
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.\n{PR_BODY_HOWTO}",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.\n{pr_body_note}",
                     entry.issue,
                     owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),

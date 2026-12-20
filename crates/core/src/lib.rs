@@ -13,6 +13,7 @@ pub mod liveness;
 mod lockfile;
 pub mod mirror_watch;
 pub mod model;
+pub(crate) mod needs;
 pub mod ops;
 pub mod push;
 pub mod ratchet;
@@ -21,6 +22,8 @@ pub mod repo_ctx;
 pub(crate) mod rethink;
 pub mod self_update;
 pub mod service;
+pub(crate) mod setup_runner;
+pub mod setup_scan;
 pub mod signal;
 pub mod timer;
 pub mod triage;
@@ -60,6 +63,7 @@ mod tests {
     mod pr_body_sync;
     mod ratchet;
     mod review_findings;
+    mod setup;
     mod signal;
     mod spike;
     mod stage_approval;
@@ -1270,8 +1274,15 @@ mod tests {
         };
         assert_eq!(hotspots("a"), Some((7 * 86_400, true, true)));
         assert_eq!(hotspots("b"), Some((7 * 86_400, false, true)));
+        let setup = |repo: &str| {
+            jobs.iter()
+                .find(|j| j.repo == repo && j.job == "setup")
+                .map(|j| (j.interval_secs, j.enabled, j.builtin))
+        };
+        assert_eq!(setup("a"), Some((86_400, true, true)));
+        assert_eq!(setup("b"), Some((86_400, true, true)));
         // An override is the built-in job, never also a configured agent job.
-        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 3);
+        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 4);
 
         // Switched off, the job runner skips it.
         let mut off = BTreeMap::new();

@@ -67,6 +67,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/stats", get(stats))
+        .route("/api/v1/setup", get(setup_snapshot))
         .route("/api/v1/issues", get(all_issues_list))
         .route("/api/v1/queue", get(queue_list).post(queue_add))
         .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
@@ -104,6 +105,14 @@ async fn health() -> Json<Value> {
 async fn stats(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
     let s = blocking(&st, DroverService::stats).await?.map_err(ApiError::internal)?;
     let v = serde_json::to_value(s).map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+async fn setup_snapshot(State(st): State<AppState>, Query(q): Query<RepoFilter>) -> Result<Json<Value>, ApiError> {
+    let snap = blocking(&st, move |svc| svc.setup_snapshot(q.repo.as_deref()))
+        .await?
+        .map_err(ApiError::bad_request_from_err)?;
+    let v = serde_json::to_value(snap).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
 

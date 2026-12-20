@@ -104,7 +104,7 @@ are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` s
 
 ## Jobs
 
-Built-in jobs (`nightly`, `rethink`, `hotspots`) are overridden key by key under the repo, and other
+Built-in jobs (`nightly`, `rethink`, `hotspots`, `setup`) are overridden key by key under the repo, and other
 `[repo.<r>.job.<name>]` tables add jobs that run a `cmd` or spawn an agent lane with `prompt`:
 
 ```toml

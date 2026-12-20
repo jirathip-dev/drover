@@ -1,0 +1,31 @@
+feature = "gatekeeper"
+when = { always = true }
+
+[[need]]
+id = "gatekeeper-config"
+kind = "file"
+path = ".gatekeeper/config.toml"
+fix = "initialize .gatekeeper/config.toml (or set check_cmd in drover.toml)"
+required = false
+
+[[need]]
+id = "gatekeeper-run"
+kind = "file"
+path = ".gatekeeper/run"
+fix = "commit the pinned .gatekeeper/run wrapper so checks run identically everywhere"
+required = false
+
+[[need]]
+id = "gatekeeper-baseline"
+kind = "file"
+path = ".gatekeeper/baseline"
+fix = "commit gatekeeper baselines under .gatekeeper/baseline/"
+required = false
+check = false
+
+[[need]]
+id = "gatekeeper-tool"
+kind = "tool"
+tool = "gatekeeper"
+fix = "install gatekeeper or commit the pinned .gatekeeper/run wrapper"
+required = false

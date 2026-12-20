@@ -212,6 +212,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: RatchetCmd,
     },
+    /// Inspect or scan feature and tool setup gaps
+    Setup {
+        #[command(subcommand)]
+        sub: SetupCmd,
+    },
     /// Run due scheduled/nightly jobs
     Jobs {
         #[command(subcommand)]
@@ -409,11 +414,44 @@ enum RatchetCmd {
         #[arg(long)]
         body_file: PathBuf,
     },
+    /// Show stored setup gaps (or run a live scan with `--scan` / `--items`)
+    Setup {
+        #[arg(long)]
+        repo: Option<String>,
+        /// Run a live scan of the checkout and record a `setup-scanned` event
+        #[arg(long)]
+        scan: bool,
+        /// Run a live scan and print one JSON `{item, report, fleet?}` line per required gap
+        #[arg(long)]
+        items: bool,
+        /// Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetupCmd {
+    /// Scan a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned`
+    Scan {
+        repo: String,
+        /// Print one JSON `{item, report, fleet?}` line per required gap
+        #[arg(long)]
+        items: bool,
+        /// Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Show stored setup gaps from the last `setup-scanned` event (read-only)
+    Ls {
+        #[arg(long)]
+        repo: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum JobsCmd {
-    /// List every job of one or all repos (built-in `nightly` and `rethink`, then configured jobs)
+    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, then configured jobs)
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -1240,7 +1278,11 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            RatchetCmd::Setup { repo, scan, items, dir } => {
+                handle_ratchet_setup(&svc, repo.as_deref(), scan, items, dir.as_deref(), cli.json)?;
+            }
         },
+        Cmd::Setup { sub } => handle_setup_cmd(&svc, sub, cli.json)?,
         Cmd::Jobs { sub } => match sub {
             JobsCmd::Ls { repo } => {
                 let res = drover_core::ops::list_jobs(&svc.config_snapshot()?, repo.as_deref())?;
@@ -1303,10 +1345,144 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn handle_setup_cmd(svc: &DroverService, sub: SetupCmd, json: bool) -> Result<()> {
+    match sub {
+        SetupCmd::Scan { repo, items, dir } => {
+            let scan = svc.setup_scan(&repo, dir.as_deref(), "cli")?;
+            print_setup_scan(&scan, items, json)?;
+        }
+        SetupCmd::Ls { repo } => {
+            let snap = svc.setup_snapshot(repo.as_deref())?;
+            print_setup_snapshot(&snap, json)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_ratchet_setup(
+    svc: &DroverService,
+    repo: Option<&str>,
+    scan: bool,
+    items: bool,
+    dir: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    if !scan && !items {
+        let snap = svc.setup_snapshot(repo)?;
+        return print_setup_snapshot(&snap, json);
+    }
+    let targets: Vec<String> = match repo {
+        Some(r) => vec![r.to_string()],
+        None => svc.config_snapshot()?.repo.keys().cloned().collect(),
+    };
+    let mut scans = Vec::new();
+    for name in targets {
+        scans.push(svc.setup_scan(&name, dir, "cli")?);
+    }
+    if items {
+        for s in &scans {
+            for item in &s.items {
+                println!("{}", serde_json::to_string(item)?);
+            }
+        }
+        return Ok(());
+    }
+    if json {
+        return print_json(&scans);
+    }
+    for s in &scans {
+        print_setup_scan(s, false, false)?;
+    }
+    Ok(())
+}
+
+fn print_setup_scan(scan: &drover_core::setup_scan::ScanResult, items: bool, json: bool) -> Result<()> {
+    if items {
+        for item in &scan.items {
+            println!("{}", serde_json::to_string(item)?);
+        }
+        return Ok(());
+    }
+    if json {
+        return print_json(scan);
+    }
+    if scan.gaps.is_empty() {
+        println!("{}: no setup gaps", scan.repo);
+        return Ok(());
+    }
+    println!("{}: {} gap(s)", scan.repo, scan.gaps.len());
+    for g in &scan.gaps {
+        print_gap_line(g);
+    }
+    Ok(())
+}
+
+fn print_setup_snapshot(snap: &drover_core::setup_scan::SetupSnapshot, json: bool) -> Result<()> {
+    if json {
+        return print_json(snap);
+    }
+    for r in &snap.repos {
+        match r.scanned_at {
+            None => println!("{}: not scanned yet (run `drover setup scan {}`)", r.repo, r.repo),
+            Some(_) if r.gaps.is_empty() => println!("{}: no setup gaps", r.repo),
+            Some(_) => {
+                println!("{}: {} gap(s)", r.repo, r.gaps.len());
+                for g in &r.gaps {
+                    print_gap_line(g);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_gap_line(g: &drover_core::setup_scan::Gap) {
+    let tag = if g.required { "required" } else { "optional" };
+    let scope = match &g.scope {
+        drover_core::setup_scan::Scope::Repo => "repo".to_string(),
+        drover_core::setup_scan::Scope::Tool { tool, fleet } => match fleet {
+            Some(f) => format!("tool:{tool}->{f}"),
+            None => format!("tool:{tool}"),
+        },
+    };
+    println!("  [{tag}] ({scope}) {}: {} — {}", g.id, g.gap, g.fix);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliSignalSeverity, Cmd, PrsCmd};
+    use super::{Cli, CliSignalSeverity, Cmd, PrsCmd, RatchetCmd, SetupCmd};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn setup_and_ratchet_setup_cli_parse() {
+        let scan = Cli::try_parse_from(["drover", "setup", "scan", "demo", "--items"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            &scan,
+            Some(Cmd::Setup {
+                sub: SetupCmd::Scan { repo, items: true, dir: None }
+            }) if repo == "demo"
+        ));
+        let ls = Cli::try_parse_from(["drover", "setup", "ls", "--repo", "demo"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            &ls,
+            Some(Cmd::Setup {
+                sub: SetupCmd::Ls { repo: Some(r) }
+            }) if r == "demo"
+        ));
+        let ratchet_setup = Cli::try_parse_from(["drover", "ratchet", "setup", "--repo", "demo", "--scan"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            &ratchet_setup,
+            Some(Cmd::Ratchet {
+                sub: RatchetCmd::Setup { repo: Some(r), scan: true, items: false, dir: None }
+            }) if r == "demo"
+        ));
+    }
 
     #[test]
     fn signal_cli_parses_beacon_and_queue_flags() {

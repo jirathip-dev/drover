@@ -18,9 +18,9 @@ use std::process::Command;
 /// Lines a rules or lesson file may have: past it, delete the rules a check now enforces.
 pub(crate) const MAX_LINES: usize = 30;
 /// The lessons folder, relative to the repo root.
-pub(crate) const LESSONS_DIR: &str = ".drover/lessons";
+pub(crate) const LESSONS_DIR: &str = crate::needs::path(crate::needs::Need::LessonsDir);
 /// The rules file, relative to the repo root.
-pub(crate) const RULES_FILE: &str = ".drover/rules.md";
+pub(crate) const RULES_FILE: &str = crate::needs::path(crate::needs::Need::RulesMd);
 /// Lesson text, in bytes across all files, that goes into one lane prompt; past it the text is cut with a note.
 pub(crate) const MAX_PROMPT_BYTES: usize = 8 * 1024;
 /// Output kept of a failing check.

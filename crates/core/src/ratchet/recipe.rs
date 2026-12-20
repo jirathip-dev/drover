@@ -147,7 +147,7 @@ impl Tree for Dir<'_> {
 
 /// The repo's own recipe file for `job`.
 pub(crate) fn repo_recipe_path(job: &str) -> String {
-    format!(".drover/ratchet/{job}.toml")
+    format!("{}/{job}.toml", crate::needs::path(crate::needs::Need::RatchetDir))
 }
 
 /// The languages whose marker file is at the tree's root, in [`Lang::MARKERS`] order.

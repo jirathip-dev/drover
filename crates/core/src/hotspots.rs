@@ -93,7 +93,8 @@ pub(crate) fn is_ignored(path: &str) -> bool {
     if base.eq_ignore_ascii_case("README.md") || base.eq_ignore_ascii_case("CHANGELOG.md") {
         return true;
     }
-    p.starts_with("docs/") || p.starts_with(".gatekeeper/baseline/") || p.starts_with("dist/") || p.contains("/dist/")
+    let baseline = crate::needs::gatekeeper_baseline_prefix();
+    p.starts_with("docs/") || p.starts_with(&baseline) || p.starts_with("dist/") || p.contains("/dist/")
 }
 
 /// One first-parent merge (or direct commit) on the integration branch.

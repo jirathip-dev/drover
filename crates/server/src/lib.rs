@@ -1037,6 +1037,47 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn api_setup_reads_latest_setup_scanned_events_without_subprocesses() -> Result<()> {
+        let svc = test_service()?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        // Before any scan: returns configured repo with empty gaps and no scanned_at.
+        let (code, body) = call(&app, "GET", "/api/v1/setup", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/repos/0/repo"), Some(&json!("demo")));
+        assert_eq!(body.pointer("/repos/0/gaps"), Some(&json!([])));
+        assert!(body.pointer("/repos/0/scanned_at").is_none());
+
+        // After a stored `setup-scanned` event: GET /api/v1/setup?repo=demo returns its gaps read-only.
+        svc.append_event(
+            "demo",
+            None,
+            "setup-scanned",
+            "test",
+            &json!({
+                "gaps": [{
+                    "id": "verify-recipe",
+                    "gap": "missing `.drover/verify.md`",
+                    "fix": "write verify recipe",
+                    "scope": { "kind": "repo" },
+                    "required": true,
+                    "feature": "verify"
+                }]
+            }),
+        )?;
+        let (code, body) = call(&app, "GET", "/api/v1/setup?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/repos/0/gaps/0/id"), Some(&json!("verify-recipe")));
+        assert_eq!(body.pointer("/repos/0/gaps/0/required"), Some(&json!(true)));
+        assert!(body.pointer("/repos/0/scanned_at").and_then(Value::as_i64).is_some());
+
+        // Unknown repo -> 400.
+        let (code, _) = call(&app, "GET", "/api/v1/setup?repo=nope", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
     fn demo_service(store: Store, lanes: Arc<FakeLaneRunner>) -> (Arc<DroverService>, FakeHost) {
         let mut repos = std::collections::BTreeMap::new();
         repos.insert(

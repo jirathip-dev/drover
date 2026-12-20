@@ -1,4 +1,5 @@
 use crate::config::{expand_tilde, home_dir, HostToolConfig};
+use crate::needs::{self, Need};
 use std::path::Path;
 
 /// Reads existing `.drover/` and `.gatekeeper/` conventions from a repo worktree
@@ -22,12 +23,12 @@ impl RepoConventions {
             std::fs::read_to_string(p).ok().filter(|s| !s.trim().is_empty())
         };
         Self {
-            rules: read_opt(".drover/rules.md"),
-            docs: read_opt(".drover/docs.md"),
-            arch: read_opt(".drover/arch.toml"),
-            verify: read_opt(".drover/verify.md"),
+            rules: read_opt(needs::path(Need::RulesMd)),
+            docs: read_opt(needs::path(Need::DocsMd)),
+            arch: read_opt(needs::path(Need::ArchToml)),
+            verify: read_opt(needs::path(Need::VerifyRecipe)),
             lessons: crate::lessons::load(worktree),
-            has_gatekeeper: worktree.join(".gatekeeper/config.toml").exists(),
+            has_gatekeeper: worktree.join(needs::path(Need::GatekeeperConfig)).exists(),
         }
     }
 
@@ -35,22 +36,23 @@ impl RepoConventions {
     pub fn prompt_section(&self) -> String {
         let mut out = String::new();
         if let Some(rules) = &self.rules {
-            out.push_str("\n## Repo `.drover/rules.md`\n");
+            out.push_str(&format!("\n## Repo `{}`\n", needs::path(Need::RulesMd)));
             out.push_str(rules.trim());
             out.push('\n');
         }
+        let lessons_dir = needs::path(Need::LessonsDir);
         for (name, text) in &self.lessons {
-            out.push_str(&format!("\n## Repo lesson `.drover/lessons/{name}.md`\n"));
+            out.push_str(&format!("\n## Repo lesson `{lessons_dir}/{name}.md`\n"));
             out.push_str(text.trim());
             out.push('\n');
         }
         if let Some(arch) = &self.arch {
-            out.push_str("\n## Repo `.drover/arch.toml`\n```toml\n");
+            out.push_str(&format!("\n## Repo `{}`\n```toml\n", needs::path(Need::ArchToml)));
             out.push_str(arch.trim());
             out.push_str("\n```\n");
         }
         if let Some(verify) = &self.verify {
-            out.push_str("\n## Repo `.drover/verify.md`\n");
+            out.push_str(&format!("\n## Repo `{}`\n", needs::path(Need::VerifyRecipe)));
             out.push_str(verify.trim());
             out.push('\n');
         }
@@ -63,8 +65,8 @@ impl RepoConventions {
         if let Some(c) = configured.filter(|s| !s.trim().is_empty()) {
             return Some(c.to_string());
         }
-        if worktree.join(".gatekeeper/run").exists() {
-            return Some("./.gatekeeper/run check".into());
+        if worktree.join(needs::path(Need::GatekeeperRun)).exists() {
+            return Some(needs::gatekeeper_check_cmd());
         }
         if self.has_gatekeeper && bin_on_path("gatekeeper") {
             return Some("gatekeeper check".into());

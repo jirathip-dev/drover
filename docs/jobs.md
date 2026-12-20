@@ -46,9 +46,11 @@ only improve. It files one issue a run instead of spawning a job lane, and skips
 | `nightly` | off (`local_nightly = true` turns it on) | Runs the full check on the integration branch; files a `bug` issue when it fails. |
 | `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
 | `hotspots` | on, weekly | Bundles high-churn or conflict-prone source files into at most one weekly summary issue per repo (below). |
+| `setup` | on, daily (`close_gone = true`) | Scans declared feature needs (`crates/core/needs/*.toml`) and `<tool> setup --json`, files each required gap once (`setup: <fleet> <item>`), and auto-closes resolved gaps (`gap fixed at <sha7>`). |
 
 A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
-`enabled = false` switches the job off:
+`enabled = false` switches the job off (`close_gone = false` keeps resolved `setup` issues open; `close_gone = true`
+on a custom `cmd` job reconciles `{item, report, fleet?}` JSONL lines on stdout):
 
 ```toml
 [repo.drover.job.rethink]

@@ -14,7 +14,7 @@ use serde_json::json;
 use std::path::Path;
 
 /// The file a lane writes the whole PR body to. Any non-empty body here is tried, then the file is removed.
-pub(crate) const LANE_BODY: &str = ".drover/pr-body.md";
+pub(crate) const LANE_BODY: &str = crate::needs::path(crate::needs::Need::PrBody);
 /// The file `./.gatekeeper/run check --pr-body` reads. Drive writes the live body here before each gatekeeper run,
 /// so a body that differs from what drive last left here (see [`GATE_SEEN`]) was written by the lane since.
 pub(crate) const GATE_BODY: &str = "target/gatekeeper/pr-body.md";

@@ -575,6 +575,27 @@ impl Store {
         Ok(out)
     }
 
+    /// The single newest event of `kind` per repo (by `seq`), oldest first.
+    pub(crate) fn latest_events_of_kind_per_repo(&self, kind: &str) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.seq, e.ts, e.repo, e.issue, e.kind, e.actor, e.data
+             FROM events e
+             JOIN (
+                 SELECT repo, MAX(seq) AS max_seq
+                 FROM events
+                 WHERE kind = ?1
+                 GROUP BY repo
+             ) latest ON e.repo = latest.repo AND e.seq = latest.max_seq
+             ORDER BY e.seq ASC",
+        )?;
+        let rows = stmt.query_map(params![kind], parse_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     fn queue_insert_if_missing(
         &self,
         repo: &str,
