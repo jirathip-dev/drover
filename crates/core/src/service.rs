@@ -8,10 +8,11 @@ use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::model::{
     AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr,
-    IssueStage, LandHold, LaneInfo, QueueEntry, RepoStatus, StatusSnapshot, FLEET_SCOPE,
+    IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, StatusSnapshot, DEFAULT_DONE_HOURS,
+    FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
-use crate::shed::{provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{is_drover_lane_name, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
@@ -240,11 +241,18 @@ impl DroverService {
     }
 
     pub fn status(&self) -> Result<StatusSnapshot> {
-        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        self.status_with_done_hours(DEFAULT_DONE_HOURS)
+    }
+
+    /// Full daemon status snapshot, with `recent_done` populated for the past `done_hours` hours.
+    pub fn status_with_done_hours(&self, done_hours: u64) -> Result<StatusSnapshot> {
+        let mut active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
         let listed_accounts = self.list_accounts()?;
         self.with_read_store(|store| {
+            enrich_lanes(store, &mut active_lanes, None)?;
             let all_asks = store.list_asks(None, true)?;
             let recent_events = store.recent_events(None, 30)?;
+            let recent_done = store.recent_done(None, done_hours)?;
             let mut repos = Vec::new();
             let cfg_all = self.read_cfg()?;
             for (name, rcfg) in &cfg_all.repo {
@@ -285,6 +293,7 @@ impl DroverService {
                 active_lanes,
                 open_asks: all_asks,
                 recent_events,
+                recent_done,
                 accounts,
             })
         })
@@ -292,6 +301,11 @@ impl DroverService {
 
     pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
         self.with_read_store(|s| s.queue_list(repo, include_terminal))
+    }
+
+    /// Recently merged issues within the past `done_hours` hours, newest first.
+    pub fn recent_done(&self, repo: Option<&str>, done_hours: u64) -> Result<Vec<RecentDoneItem>> {
+        self.with_read_store(|s| s.recent_done(repo, done_hours))
     }
 
     /// Queue `issue` of `repo`, after checking on the host that it is an issue that exists: a PR number or a
@@ -523,11 +537,92 @@ impl DroverService {
     }
 
     pub fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
-        self.lanes.list_lanes(repo)
+        let mut lanes = self.lanes.list_lanes(repo)?;
+        self.with_read_store(|store| enrich_lanes(store, &mut lanes, repo))?;
+        Ok(lanes)
     }
 
     pub fn read_lane_tail(&self, name: &str, lines: usize) -> Result<String> {
         self.lanes.read_lane(name, lines)
+    }
+
+    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a
+    /// partial round nor respawns it until unparked), and emit a `lane-stopped` workflow event.
+    pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to stop non-drover session `{name}`: lane name must start with `drv-`"
+            ));
+        }
+        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        // Detach and park before Shed emits Reply/Exited so a woken drive tick never harvests or respawns the lane.
+        let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
+        if let Err(err) = self.lanes.stop_lane(name) {
+            if let Some(ref snap) = stopped {
+                drop(self.with_store(|s| s.queue_restore_stopped_lane(name, snap)));
+            }
+            return Err(err);
+        }
+        let parked = stopped.as_ref().is_some_and(|s| s.parked);
+        if let Some(snap) = stopped {
+            repo = repo.or(Some(snap.repo));
+            issue = issue.or(Some(snap.issue));
+        }
+        let repo_name = repo.unwrap_or_else(|| "drover".into());
+        self.with_store(|s| {
+            s.lane_watch_forget(name)?;
+            s.append_event(
+                &repo_name,
+                issue,
+                "lane-stopped",
+                actor,
+                &serde_json::json!({"lane": name, "action": "stop", "parked": parked}),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the
+    /// next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
+    pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to kill non-drover session `{name}`: lane name must start with `drv-`"
+            ));
+        }
+        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        self.lanes.kill_lane(name)?;
+        self.with_store(|s| {
+            s.lane_watch_forget(name)?;
+            if let Some((q_repo, q_issue)) = s.queue_clear_lane(name)? {
+                repo = repo.or(Some(q_repo));
+                issue = issue.or(Some(q_issue));
+            }
+            let repo_name = repo.unwrap_or_else(|| "drover".into());
+            s.append_event(
+                &repo_name,
+                issue,
+                "lane-killed",
+                actor,
+                &serde_json::json!({"lane": name, "action": "kill"}),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Best-effort lookup of `(repo, issue)` for a lane from Shed labels or active queue rows.
+    fn resolve_lane_target(&self, name: &str) -> (Option<String>, Option<u64>) {
+        if let Ok(lanes) = self.lanes.list_lanes(None) {
+            if let Some(lane) = lanes.into_iter().find(|l| l.name == name) {
+                if lane.repo.is_some() || lane.issue.is_some() {
+                    return (lane.repo, lane.issue);
+                }
+            }
+        }
+        if let Ok(Some((repo, issue))) = self.with_read_store(|s| s.queue_find_by_lane(name)) {
+            return (Some(repo), Some(issue));
+        }
+        (None, None)
     }
 
     pub fn create_ask(
@@ -1252,4 +1347,57 @@ fn account_summaries(
             })
         })
         .collect()
+}
+
+/// Fill in `branch`, `pr_number`, and fallback `since` on each lane from its active queue row and spawn event(s).
+fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>) -> Result<()> {
+    if lanes.is_empty() {
+        return Ok(());
+    }
+    let queue = store.queue_list(repo_filter, false)?;
+    for lane in lanes.iter_mut() {
+        let matched = queue
+            .iter()
+            .find(|e| e.lane.as_deref() == Some(lane.name.as_str()))
+            .or_else(|| {
+                let repo = lane.repo.as_deref()?;
+                let issue = lane.issue?;
+                queue.iter().find(|e| e.repo == repo && e.issue == issue)
+            });
+        if let Some(entry) = matched {
+            if lane.pr_number.is_none() {
+                lane.pr_number = entry.pr_number;
+            }
+            if let Some(spike) = &entry.workflow.spike {
+                if lane.branch.is_none() && !spike.branch.is_empty() {
+                    lane.branch = Some(spike.branch.clone());
+                }
+                if lane.since.is_none() {
+                    lane.since = spike.started_at;
+                }
+            }
+        }
+        if lane.branch.is_none() || lane.pr_number.is_none() || lane.since.is_none() {
+            let repo = lane.repo.as_deref().or_else(|| matched.map(|e| e.repo.as_str()));
+            let issue = lane.issue.or_else(|| matched.map(|e| e.issue));
+            let meta = store.lane_spawn_meta(&lane.name, repo, issue)?;
+            if lane.branch.is_none() {
+                lane.branch = meta.branch;
+            }
+            if lane.pr_number.is_none() {
+                lane.pr_number = meta.pr_number;
+            }
+            if lane.since.is_none() {
+                lane.since = meta.since;
+            }
+        }
+        if lane.branch.is_none() {
+            if let Some(entry) = matched {
+                if entry.workflow.spike.is_none() {
+                    lane.branch = Some(format!("drover/issue-{}", entry.issue));
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -23,6 +23,7 @@ fn lane(name: &str, issue: u64, state: &str) -> LaneInfo {
         exit: None,
         acp: None,
         account: None,
+        ..LaneInfo::default()
     }
 }
 

@@ -53,6 +53,7 @@ mod tests {
     mod heavy_slots;
     mod housekeep;
     mod job_lanes;
+    mod lane_telemetry;
     mod liveness;
     mod ops;
     mod parity;
@@ -1997,6 +1998,7 @@ mod tests {
                     exit: None,
                     acp: None,
                     account: None,
+                    ..crate::model::LaneInfo::default()
                 },
             );
         })
@@ -2136,6 +2138,12 @@ mod tests {
         }
         fn close_lane(&self, name: &str) -> Result<()> {
             self.inner.close_lane(name)
+        }
+        fn stop_lane(&self, name: &str) -> Result<()> {
+            self.inner.stop_lane(name)
+        }
+        fn kill_lane(&self, name: &str) -> Result<()> {
+            self.inner.kill_lane(name)
         }
         fn send_lane(&self, name: &str, text: &str) -> Result<()> {
             self.inner.send_lane(name, text)

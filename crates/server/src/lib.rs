@@ -1036,4 +1036,220 @@ mod tests {
         );
         Ok(())
     }
+
+    fn demo_service(store: Store, lanes: Arc<FakeLaneRunner>) -> (Arc<DroverService>, FakeHost) {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "demo".to_string(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "example/demo".into(),
+                ..RepoConfig::default()
+            },
+        );
+        let fake_host = FakeHost::new();
+        let host = fake_host.clone();
+        let svc = Arc::new(DroverService::with_components(
+            Config {
+                repo: repos,
+                ..Config::default()
+            },
+            store,
+            lanes,
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        (svc, fake_host)
+    }
+
+    #[tokio::test]
+    async fn status_and_lanes_endpoints_expose_lane_telemetry_and_branch_pr() -> Result<()> {
+        let store = Store::open_memory()?;
+        store.append_event_at(
+            1_797_700_000,
+            "demo",
+            Some(96),
+            "spawn-impl",
+            "drover",
+            &json!({"lane": "drv-demo-96-impl", "branch": "drover/issue-96", "pr": 148}),
+        )?;
+        let lanes = Arc::new(FakeLaneRunner::new());
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-96-impl".into(),
+                drover_core::model::LaneInfo {
+                    name: "drv-demo-96-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(96),
+                    role: Some("impl".into()),
+                    state: "working".into(),
+                    cwd: "/tmp/demo-96".into(),
+                    model: Some("claude-opus-4-6".into()),
+                    effort: Some("high".into()),
+                    since: Some(1_797_700_000),
+                    tok_s: Some(47),
+                    rss_bytes: Some(128 * 1024 * 1024),
+                    cpu_pct: Some(22),
+                    ..drover_core::model::LaneInfo::default()
+                },
+            );
+        })?;
+        let (svc, _) = demo_service(store, lanes);
+        let (app, _) = build_router(svc);
+
+        for (uri, ptr) in [("/api/v1/status", "/active_lanes/0"), ("/api/v1/lanes", "/0")] {
+            let (code, body) = call(&app, "GET", uri, None).await?;
+            assert_eq!(code, StatusCode::OK, "{uri}: {body}");
+            let lane = body
+                .pointer(ptr)
+                .ok_or_else(|| anyhow::anyhow!("missing lane at {uri}{ptr}: {body}"))?;
+            assert_eq!(lane.get("model"), Some(&json!("claude-opus-4-6")));
+            assert_eq!(lane.get("effort"), Some(&json!("high")));
+            assert_eq!(lane.get("since"), Some(&json!(1_797_700_000)));
+            assert_eq!(lane.get("tok_s"), Some(&json!(47)));
+            assert_eq!(lane.get("rss_bytes"), Some(&json!(128 * 1024 * 1024)));
+            assert_eq!(lane.get("cpu_pct"), Some(&json!(22)));
+            assert_eq!(lane.get("branch"), Some(&json!("drover/issue-96")));
+            assert_eq!(lane.get("pr_number"), Some(&json!(148)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_stop_and_kill_endpoints_control_drover_lanes_and_reject_non_drover() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-42-impl".into(),
+                drover_core::model::LaneInfo {
+                    name: "drv-demo-42-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(42),
+                    role: Some("impl".into()),
+                    state: "working".into(),
+                    cwd: "/tmp".into(),
+                    ..drover_core::model::LaneInfo::default()
+                },
+            );
+        })?;
+        let (svc, _) = demo_service(Store::open_memory()?, lanes.clone());
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let (code, _) = call(&app, "POST", "/api/v1/lanes/user-shell/stop", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = call(&app, "POST", "/api/v1/lanes/user-shell/kill", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, body) = call(&app, "POST", "/api/v1/lanes/drv-demo-42-impl/stop", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("action"), Some(&json!("stop")));
+        assert_eq!(lanes.with_state(|s| s.stopped.clone())?, vec!["drv-demo-42-impl"]);
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/lanes/drv-demo-42-impl/kill",
+            Some(json!({ "actor": "dashboard" })),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("action"), Some(&json!("kill")));
+        assert_eq!(lanes.with_state(|s| s.killed.clone())?, vec!["drv-demo-42-impl"]);
+
+        let events = svc.recent_events(Some("demo"), 10)?;
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "lane-stopped" && e.issue == Some(42) && e.actor == "http"));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "lane-killed" && e.issue == Some(42) && e.actor == "dashboard"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_stop_parks_and_kill_respawns_across_drive_tick() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, host) = demo_service(Store::open_memory()?, lanes.clone());
+        let stop_issue = host.create_issue("Stop via HTTP", "body", &[])?;
+        let kill_issue = host.create_issue("Kill via HTTP", "body", &[])?;
+        svc.queue_add("demo", stop_issue.number, "test")?;
+        svc.queue_add("demo", kill_issue.number, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let stop_lane = format!("drv-demo-{}-impl", stop_issue.number);
+        let kill_lane = format!("drv-demo-{}-impl", kill_issue.number);
+
+        let (code, body) = call(&app, "POST", &format!("/api/v1/lanes/{stop_lane}/stop"), None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let (code, body) = call(&app, "POST", &format!("/api/v1/lanes/{kill_lane}/kill"), None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+
+        svc.drive_now(Some("demo"), "test")?;
+
+        let queue = svc.queue_list(Some("demo"), false)?;
+        let stopped = queue
+            .iter()
+            .find(|q| q.issue == stop_issue.number)
+            .ok_or_else(|| anyhow::anyhow!("missing stopped queue row"))?;
+        assert_eq!(stopped.stage, drover_core::model::IssueStage::Parked);
+        assert_eq!(stopped.lane, None);
+        assert_eq!(stopped.round, 0);
+
+        let killed = queue
+            .iter()
+            .find(|q| q.issue == kill_issue.number)
+            .ok_or_else(|| anyhow::anyhow!("missing killed queue row"))?;
+        assert_eq!(killed.stage, drover_core::model::IssueStage::Impl);
+        assert_eq!(killed.lane.as_deref(), Some(kill_lane.as_str()));
+        assert_eq!(killed.round, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_and_queue_endpoints_expose_recent_done_and_keep_queue_array_compat() -> Result<()> {
+        let store = Store::open_memory()?;
+        store.append_event(
+            "demo",
+            Some(9),
+            "merged",
+            "drover",
+            &json!({"pr": 99, "head_sha": "1111aaaa", "title": "Recent merge"}),
+        )?;
+        let now = store.recent_events(Some("demo"), 1)?.first().map_or(0, |e| e.ts);
+        store.append_event_at(
+            now - 36 * 3600,
+            "demo",
+            Some(8),
+            "merged",
+            "drover",
+            &json!({"pr": 88, "head_sha": "2222bbbb", "title": "Two-day merge"}),
+        )?;
+        let (svc, host) = demo_service(store, Arc::new(FakeLaneRunner::new()));
+        let issue = host.create_issue("Queued item", "body", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        let (app, _) = build_router(svc);
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(body.pointer("/recent_done/0/issue"), Some(&json!(9)));
+        assert_eq!(body.pointer("/recent_done/0/merge_sha"), Some(&json!("1111aaaa")));
+
+        let (code, body) = call(&app, "GET", "/api/v1/status?done_hours=72", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(2));
+        assert_eq!(body.pointer("/recent_done/1/issue"), Some(&json!(8)));
+
+        let (code, body) = call(&app, "GET", "/api/v1/queue", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+
+        let (code, body) = call(&app, "GET", "/api/v1/queue?done_hours=72&repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("done_hours"), Some(&json!(72)));
+        assert_eq!(body.get("items").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(2));
+        Ok(())
+    }
 }

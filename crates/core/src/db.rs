@@ -1,8 +1,8 @@
 use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::{
-    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, SpikeDecision, SpikeState, WorkflowState,
-    APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION, ROUND_GRANT_ANSWERS,
-    ROUND_GRANT_PHRASES,
+    AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, RecentDoneItem, SpikeDecision, SpikeState,
+    WorkflowState, APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION,
+    ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -174,6 +174,16 @@ pub(crate) struct SpawnClaim {
     pub(crate) prev_waiting: Option<String>,
 }
 
+/// Snapshot captured when [`Store::queue_stop_lane`] detaches and parks a lane's queue entry before Shed
+/// stops it, so a failed Shed stop can restore the row cleanly.
+pub(crate) struct StoppedLane {
+    pub(crate) repo: String,
+    pub(crate) issue: u64,
+    pub(crate) parked: bool,
+    prev_stage: IssueStage,
+    prev_waiting: Option<String>,
+}
+
 /// What drover has seen of one live lane's output (#23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneWatch {
@@ -183,6 +193,14 @@ pub(crate) struct LaneWatch {
     pub nudged: bool,
     /// Stall respawns of the lane under this name since it last recovered.
     pub respawns: u32,
+}
+
+/// Metadata extracted from a lane's spawn event(s) for enriching [`crate::model::LaneInfo`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LaneSpawnMeta {
+    pub branch: Option<String>,
+    pub pr_number: Option<u64>,
+    pub since: Option<i64>,
 }
 
 impl Store {
@@ -271,7 +289,18 @@ impl Store {
         actor: &str,
         data: &Value,
     ) -> Result<EventRecord> {
-        let ts = Self::now_ts();
+        self.append_event_at(Self::now_ts(), repo, issue, kind, actor, data)
+    }
+
+    pub fn append_event_at(
+        &self,
+        ts: i64,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        actor: &str,
+        data: &Value,
+    ) -> Result<EventRecord> {
         let json = serde_json::to_string(data)?;
         self.conn.execute(
             "INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -370,6 +399,101 @@ impl Store {
             1.0
         };
         Ok((total, daily, today, avg_rounds))
+    }
+
+    /// Issues with a `merged` event in the past `done_hours` hours, newest first (deduplicated per `(repo, issue)`).
+    pub fn recent_done(&self, repo: Option<&str>, done_hours: u64) -> Result<Vec<RecentDoneItem>> {
+        self.recent_done_at(repo, done_hours, Self::now_ts())
+    }
+
+    /// [`Self::recent_done`] evaluated against an explicit `now` timestamp (unix seconds).
+    pub(crate) fn recent_done_at(&self, repo: Option<&str>, done_hours: u64, now: i64) -> Result<Vec<RecentDoneItem>> {
+        if done_hours == 0 {
+            return Ok(Vec::new());
+        }
+        let window_secs = i64::try_from(done_hours).unwrap_or(i64::MAX).saturating_mul(3600);
+        let cutoff = now.saturating_sub(window_secs);
+        let mut args: Vec<rusqlite::types::Value> = vec![cutoff.into()];
+        let repo_clause = if let Some(r) = repo {
+            args.push(r.to_string().into());
+            " AND e.repo = ?2"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT e.repo, e.issue, e.ts, e.data, q.title, q.pr_number, q.head_sha
+             FROM events e
+             LEFT JOIN queue_items q ON q.repo = e.repo AND q.issue = e.issue
+             WHERE e.kind = 'merged' AND e.issue IS NOT NULL AND e.ts >= ?1{repo_clause}
+             ORDER BY e.ts DESC, e.seq DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), read_recent_done_raw)?;
+        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(item) = build_recent_done_item(row?) {
+                if seen.insert((item.repo.clone(), item.issue)) {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Latest spawn metadata (`branch`, `pr_number`, `since`) for `lane` from `spawn-*` / `spike-started` events.
+    pub(crate) fn lane_spawn_meta(&self, lane: &str, repo: Option<&str>, issue: Option<u64>) -> Result<LaneSpawnMeta> {
+        let mut meta = LaneSpawnMeta::default();
+        let mut args: Vec<rusqlite::types::Value> = vec![lane.to_string().into()];
+        let repo_clause = if let Some(r) = repo {
+            args.push(r.to_string().into());
+            " AND repo = ?2"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT ts, data FROM events
+             WHERE (kind LIKE 'spawn-%' OR kind = 'spike-started')
+               AND json_extract(data, '$.lane') = ?1{repo_clause}
+             ORDER BY seq DESC LIMIT 1"
+        );
+        let row: Option<(i64, String)> = self
+            .conn
+            .prepare(&sql)?
+            .query_row(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((ts, data_raw)) = row {
+            if ts > 0 {
+                meta.since = Some(ts);
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&data_raw) {
+                meta.branch = v
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                meta.pr_number = v.get("pr").or_else(|| v.get("pr_number")).and_then(Value::as_u64);
+            }
+        }
+        // Older `spawn-review`/`spawn-fix` events may omit `branch`; fall back to the issue's latest spawn event with one.
+        if meta.branch.is_none() {
+            if let (Some(r), Some(num)) = (repo, issue.and_then(|n| i64::try_from(n).ok())) {
+                let branch: Option<String> = self
+                    .conn
+                    .prepare(
+                        "SELECT json_extract(data, '$.branch') FROM events
+                         WHERE repo = ?1 AND issue = ?2
+                           AND (kind LIKE 'spawn-%' OR kind = 'spike-started')
+                           AND json_extract(data, '$.branch') IS NOT NULL
+                         ORDER BY seq DESC LIMIT 1",
+                    )?
+                    .query_row(params![r, num], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                meta.branch = branch.filter(|s| !s.is_empty());
+            }
+        }
+        Ok(meta)
     }
 
     /// The latest `limit` events (at most 500), newest first. Shorthand for [`Self::list_events`] with no cursor or
@@ -616,6 +740,95 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Find the `(repo, issue)` of an active queue row currently pointing at `lane`, if any.
+    pub(crate) fn queue_find_by_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .prepare("SELECT repo, issue FROM queue_items WHERE lane = ?1 LIMIT 1")?
+            .query_row(params![lane], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.and_then(|(repo, issue)| u64::try_from(issue).ok().map(|n| (repo, n))))
+    }
+
+    /// Clear `lane` from any queue row pointing at it, returning the matched `(repo, issue)` if one existed.
+    pub(crate) fn queue_clear_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
+        self.in_immediate_tx(|s| {
+            let found = s.queue_find_by_lane(lane)?;
+            if found.is_some() {
+                s.conn.execute(
+                    "UPDATE queue_items SET lane = NULL, updated_at = ?2 WHERE lane = ?1",
+                    params![lane, Self::now_ts()],
+                )?;
+            }
+            Ok(found)
+        })
+    }
+
+    /// Detach `lane` from any queue row pointing at it and park non-terminal rows (without changing `round`) so
+    /// drive neither harvests the stopped lane nor respawns it. Returns the previous row state for rollback if
+    /// Shed fails to stop the terminal.
+    pub(crate) fn queue_stop_lane(&self, lane: &str, actor: &str) -> Result<Option<StoppedLane>> {
+        self.in_immediate_tx(|s| {
+            let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
+                return Ok(None);
+            };
+            let Some(entry) = s.queue_get(&repo, issue)? else {
+                return Ok(None);
+            };
+            let now = Self::now_ts();
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            let parked = !entry.stage.is_terminal();
+            if parked {
+                let waiting = format!("stopped by {actor}");
+                s.conn.execute(
+                    "UPDATE queue_items SET lane = NULL, stage = ?3, waiting = ?4, updated_at = ?5
+                     WHERE repo = ?1 AND issue = ?2 AND lane = ?6",
+                    params![repo, issue_i64, IssueStage::Parked.as_str(), waiting, now, lane],
+                )?;
+            } else {
+                s.conn.execute(
+                    "UPDATE queue_items SET lane = NULL, updated_at = ?3
+                     WHERE repo = ?1 AND issue = ?2 AND lane = ?4",
+                    params![repo, issue_i64, now, lane],
+                )?;
+            }
+            Ok(Some(StoppedLane {
+                repo,
+                issue,
+                parked,
+                prev_stage: entry.stage,
+                prev_waiting: entry.waiting,
+            }))
+        })
+    }
+
+    /// Roll back [`Self::queue_stop_lane`] when Shed refuses or fails to stop `lane`, restoring its previous
+    /// `lane`, `stage`, and `waiting` only if no other change has already reattached a lane or unparked it.
+    pub(crate) fn queue_restore_stopped_lane(&self, lane: &str, stopped: &StoppedLane) -> Result<()> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(&stopped.repo, stopped.issue)? else {
+                return Ok(());
+            };
+            if fresh.lane.is_some() || (stopped.parked && fresh.stage != IssueStage::Parked) {
+                return Ok(());
+            }
+            let issue_i64 = i64::try_from(stopped.issue).unwrap_or(0);
+            s.conn.execute(
+                "UPDATE queue_items SET lane = ?3, stage = ?4, waiting = ?5, updated_at = ?6
+                 WHERE repo = ?1 AND issue = ?2",
+                params![
+                    stopped.repo,
+                    issue_i64,
+                    lane,
+                    stopped.prev_stage.as_str(),
+                    stopped.prev_waiting,
+                    Self::now_ts(),
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn queue_upsert(&self, entry: &QueueEntry) -> Result<()> {
@@ -1874,6 +2087,59 @@ impl Store {
             .optional()
             .map_err(Into::into)
     }
+}
+
+struct RecentDoneRaw {
+    repo: String,
+    issue: i64,
+    merged_at: i64,
+    data_raw: String,
+    q_title: Option<String>,
+    q_pr: Option<i64>,
+    q_sha: Option<String>,
+}
+
+fn read_recent_done_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecentDoneRaw> {
+    Ok(RecentDoneRaw {
+        repo: r.get(0)?,
+        issue: r.get(1)?,
+        merged_at: r.get(2)?,
+        data_raw: r.get(3)?,
+        q_title: r.get(4)?,
+        q_pr: r.get(5)?,
+        q_sha: r.get(6)?,
+    })
+}
+
+fn build_recent_done_item(raw: RecentDoneRaw) -> Option<RecentDoneItem> {
+    let issue = u64::try_from(raw.issue).ok()?;
+    let data: Value = serde_json::from_str(&raw.data_raw).unwrap_or(Value::Null);
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| raw.q_title.filter(|s| !s.is_empty()));
+    let pr_number = data
+        .get("pr")
+        .or_else(|| data.get("pr_number"))
+        .and_then(Value::as_u64)
+        .or_else(|| raw.q_pr.and_then(|n| u64::try_from(n).ok()));
+    let merge_sha = data
+        .get("merge_sha")
+        .or_else(|| data.get("head_sha"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| raw.q_sha.filter(|s| !s.is_empty()));
+    Some(RecentDoneItem {
+        repo: raw.repo,
+        issue,
+        title,
+        pr_number,
+        merge_sha,
+        merged_at: raw.merged_at,
+    })
 }
 
 /// An ask answer that parks the issue: exactly one of [`PARK_ANSWERS`], case-insensitive and trimmed. Free text

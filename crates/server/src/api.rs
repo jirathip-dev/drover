@@ -75,6 +75,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/queue/{repo}/{issue}/park", post(queue_park))
         .route("/api/v1/lanes", get(lanes_list))
         .route("/api/v1/lanes/{name}/tail", get(lane_tail))
+        .route("/api/v1/lanes/{name}/stop", post(lane_stop))
+        .route("/api/v1/lanes/{name}/kill", post(lane_kill))
         .route("/api/v1/asks", get(asks_list).post(ask_create))
         .route("/api/v1/asks/{id}/answer", post(ask_answer))
         .route("/api/v1/asks/{id}/images/{name}", get(ask_image))
@@ -123,8 +125,14 @@ async fn all_issues_list(State(st): State<AppState>, Query(q): Query<AllIssuesQu
     Ok(Json(v))
 }
 
-async fn status(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let snap = blocking(&st, DroverService::status)
+#[derive(Deserialize)]
+struct StatusQuery {
+    done_hours: Option<u64>,
+}
+
+async fn status(State(st): State<AppState>, Query(q): Query<StatusQuery>) -> Result<Json<Value>, ApiError> {
+    let done_hours = q.done_hours.unwrap_or(drover_core::model::DEFAULT_DONE_HOURS);
+    let snap = blocking(&st, move |svc| svc.status_with_done_hours(done_hours))
         .await?
         .map_err(ApiError::internal)?;
     let v = serde_json::to_value(snap).map_err(ApiError::internal)?;
@@ -135,14 +143,29 @@ async fn status(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
 struct QueueQuery {
     repo: Option<String>,
     all: Option<bool>,
+    done_hours: Option<u64>,
 }
 
 async fn queue_list(State(st): State<AppState>, Query(q): Query<QueueQuery>) -> Result<Json<Value>, ApiError> {
-    let items = blocking(&st, move |svc| {
-        svc.queue_list(q.repo.as_deref(), q.all.unwrap_or(false))
-    })
-    .await?
-    .map_err(ApiError::internal)?;
+    let all = q.all.unwrap_or(false);
+    if let Some(done_hours) = q.done_hours {
+        let (items, recent_done) = blocking(&st, move |svc| {
+            let repo = q.repo.as_deref();
+            let items = svc.queue_list(repo, all)?;
+            let recent_done = svc.recent_done(repo, done_hours)?;
+            Ok((items, recent_done))
+        })
+        .await?
+        .map_err(ApiError::internal)?;
+        return Ok(Json(json!({
+            "items": items,
+            "recent_done": recent_done,
+            "done_hours": done_hours,
+        })));
+    }
+    let items = blocking(&st, move |svc| svc.queue_list(q.repo.as_deref(), all))
+        .await?
+        .map_err(ApiError::internal)?;
     let v = serde_json::to_value(items).map_err(ApiError::internal)?;
     Ok(Json(v))
 }
@@ -284,6 +307,39 @@ async fn lane_tail(
         .await?
         .map_err(ApiError::internal)?;
     Ok(Json(json!({ "name": name, "tail": tail })))
+}
+
+#[derive(Deserialize, Default)]
+struct LaneControlBody {
+    actor: Option<String>,
+}
+
+async fn lane_stop(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    body: Option<Json<LaneControlBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.and_then(|b| b.0.actor).unwrap_or_else(|| "http".into());
+    let lane = name.clone();
+    blocking(&st, move |svc| svc.stop_lane(&lane, &actor))
+        .await?
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(json!({ "ok": true, "name": name, "action": "stop" })))
+}
+
+async fn lane_kill(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    body: Option<Json<LaneControlBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = body.and_then(|b| b.0.actor).unwrap_or_else(|| "http".into());
+    let lane = name.clone();
+    blocking(&st, move |svc| svc.kill_lane(&lane, &actor))
+        .await?
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(json!({ "ok": true, "name": name, "action": "kill" })))
 }
 
 #[derive(Deserialize)]

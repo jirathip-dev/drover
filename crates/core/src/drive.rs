@@ -1407,7 +1407,7 @@ pub(crate) fn drive_repo_with_context(
                         Some(entry.issue),
                         "merged",
                         actor,
-                        &json!({"pr": entry.pr_number}),
+                        &json!({"pr": entry.pr_number, "head_sha": entry.head_sha, "title": entry.title}),
                     )
                 })?;
                 report
@@ -1693,7 +1693,7 @@ pub(crate) fn drive_repo_with_context(
                     |lane_name| {
                         Some((
                             "spawn-review".into(),
-                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
+                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name, "branch": branch}),
                         ))
                     },
                 )? {
@@ -1736,7 +1736,7 @@ pub(crate) fn drive_repo_with_context(
                     |lane_name| {
                         Some((
                             "spawn-verify".into(),
-                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name}),
+                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name, "branch": branch}),
                         ))
                     },
                 )? {
@@ -1789,7 +1789,7 @@ pub(crate) fn drive_repo_with_context(
                     |lane_name| {
                         Some((
                             "spawn-fix".into(),
-                            json!({"pr": pr_number, "round": next_round, "reason": reason, "lane": lane_name}),
+                            json!({"pr": pr_number, "round": next_round, "reason": reason, "lane": lane_name, "branch": branch}),
                         ))
                     },
                 )? {
@@ -1920,7 +1920,12 @@ pub(crate) fn drive_repo_with_context(
                         Some(entry.issue),
                         "merged",
                         actor,
-                        &json!({"pr": pr_number, "head_sha": sha_str, "integration": cfg.integration}),
+                        &json!({
+                            "pr": pr_number,
+                            "head_sha": sha_str,
+                            "integration": cfg.integration,
+                            "title": entry.title,
+                        }),
                     )
                 })?;
                 if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {

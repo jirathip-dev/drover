@@ -343,6 +343,7 @@ mod tests {
             exit: None,
             acp: None,
             account: None,
+            ..LaneInfo::default()
         }
     }
 
