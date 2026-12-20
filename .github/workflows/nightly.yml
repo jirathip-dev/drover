@@ -1,0 +1,43 @@
+name: nightly
+# #107: daily scheduled and manually dispatched run of the gatekeeper nightly gates (laws-deep, weekly rust/mutants).
+on:
+  schedule:
+    - cron: '20 19 * * *' # 02:20 ICT
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nightly:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: tools
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-mutants@27.1.0, cargo-nextest@0.9.152
+      - name: gates (nightly)
+        env:
+          DROVER_PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+        run: ./.gatekeeper/run check --ci --nightly
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gatekeeper-nightly-${{ matrix.os }}
+          path: target/gatekeeper/
+          if-no-files-found: ignore
