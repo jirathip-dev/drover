@@ -808,4 +808,85 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
+
+    fn account_row(name: &str, state: &str, window: Option<(&str, u32, u64)>) -> drover_core::model::AccountInfo {
+        let max_used_pct = window.map(|(_, pct, _)| pct);
+        let windows = window
+            .map(|(label, used_pct, resets_at)| drover_core::model::UsageWindow {
+                label: label.into(),
+                used_pct,
+                resets_at: Some(resets_at),
+            })
+            .into_iter()
+            .collect();
+        drover_core::model::AccountInfo {
+            name: name.into(),
+            state: state.into(),
+            limited_until: None,
+            max_used_pct,
+            left_pct: max_used_pct.map(|p| 100_u32.saturating_sub(p)),
+            windows,
+            ending: false,
+            runs: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_returns_all_signed_in_providers_with_windows() -> Result<()> {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "demo".to_string(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "example/demo".into(),
+                agent: "claude".into(),
+                ..RepoConfig::default()
+            },
+        );
+        let fake_host = FakeHost::new();
+        let lanes = Arc::new(FakeLaneRunner::new());
+        lanes.with_state(|s| {
+            s.accounts.insert(
+                "antigravity-acp".into(),
+                vec![account_row("work", "signed_in", Some(("quota", 5, 1_797_742_511)))],
+            );
+            s.accounts.insert(
+                "codex".into(),
+                vec![account_row("guyjrt", "signed_in", Some(("7d", 0, 1_798_330_355)))],
+            );
+            s.accounts
+                .insert("gemini".into(), vec![account_row("default", "signed_out", None)]);
+        })?;
+        let svc = Arc::new(DroverService::with_components(
+            Config {
+                repo: repos,
+                ..Config::default()
+            },
+            Store::open_memory()?,
+            lanes,
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(fake_host.clone())) }),
+        ));
+        let (app, _) = build_router(svc);
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let providers: Vec<&str> = body
+            .get("accounts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("accounts not array"))?
+            .iter()
+            .filter_map(|p| p.get("provider").and_then(Value::as_str))
+            .collect();
+        assert_eq!(providers, vec!["antigravity-acp", "claude", "codex"]);
+        assert_eq!(body.pointer("/accounts/0/accounts/0/left_pct"), Some(&json!(95)));
+        assert_eq!(
+            body.pointer("/accounts/0/accounts/0/windows/0/label"),
+            Some(&json!("quota"))
+        );
+        assert_eq!(
+            body.pointer("/accounts/0/accounts/0/windows/0/resets_at"),
+            Some(&json!(1_797_742_511_u64))
+        );
+        Ok(())
+    }
 }

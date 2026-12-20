@@ -15,7 +15,7 @@ use crate::shed::{provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -206,23 +206,28 @@ impl DroverService {
         Ok(arc)
     }
 
-    /// Each configured provider's accounts as Shed lists them, read outside the store lock; a provider Shed can't
-    /// list shows none.
+    /// Every configured provider and every Shed provider with at least one signed-in account, read outside the store
+    /// lock; a configured provider Shed can't list shows none.
     fn list_accounts(&self) -> Result<Vec<(String, Vec<AccountInfo>)>> {
         let cfg_all = self.read_cfg()?;
-        let providers: BTreeSet<String> = cfg_all
+        let configured: BTreeSet<String> = cfg_all
             .repo
             .values()
             .flat_map(|r| std::iter::once(&r.agent).chain(r.review_agent.as_ref()))
+            .filter(|a| !a.trim().is_empty())
             .map(|a| provider_of(a))
             .collect();
-        Ok(providers
-            .into_iter()
-            .map(|p| {
-                let listed = self.lanes.accounts(&p).unwrap_or_default();
-                (p, listed)
-            })
-            .collect())
+        let all = self.lanes.all_accounts().unwrap_or_default();
+        let mut result: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
+        for (provider, accounts) in all {
+            if configured.contains(&provider) || accounts.iter().any(AccountInfo::is_signed_in) {
+                result.insert(provider, accounts);
+            }
+        }
+        for provider in configured {
+            result.entry(provider).or_default();
+        }
+        Ok(result.into_iter().collect())
     }
 
     pub fn status(&self) -> Result<StatusSnapshot> {
@@ -286,6 +291,21 @@ impl DroverService {
         let _ = self.read_cfg()?.repo(repo)?;
         let hi = self.verified_issue(repo, issue)?;
         let entry = self.with_store(|s| s.queue_add(repo, issue, Some(&hi.title), Some(&hi.url), actor))?;
+        self.kick(Some(repo), "issue queued");
+        Ok(entry)
+    }
+
+    /// Queue `issue` of `repo` at top priority (ahead of regular backlog items) using metadata already returned by
+    /// the host, emitting a `queued` event and kicking drive.
+    pub(crate) fn queue_add_front_known(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let entry = self.with_store(|s| s.queue_add_front(repo, issue, title, issue_url, actor))?;
         self.kick(Some(repo), "issue queued");
         Ok(entry)
     }
@@ -552,6 +572,9 @@ impl DroverService {
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
         let ask = self.with_store(|s| s.answer_ask(id, choice, actor))?;
+        if ask.kind == crate::signal::SIGNAL_ASK_KIND {
+            self.apply_signal_ask_answer(&ask, actor);
+        }
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);
         }
@@ -1120,8 +1143,9 @@ impl DroverService {
         let cfg_all = self.read_cfg()?;
         let rcfg = cfg_all.repo(repo)?;
         let cwd = self.worktrees.prepare_job(repo, rcfg, crate::hotspots::JOB_NAME)?;
+        let events = self.with_read_store(|s| s.events_of_kinds(repo, crate::hotspots::SIGNAL_EVENT_KINDS))?;
         let host = self.host(repo)?;
-        crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, Store::now_ts())
+        crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, &events, Store::now_ts())
     }
 
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {

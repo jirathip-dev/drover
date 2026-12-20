@@ -21,6 +21,7 @@ pub mod repo_ctx;
 pub(crate) mod rethink;
 pub mod self_update;
 pub mod service;
+pub mod signal;
 pub mod timer;
 pub mod triage;
 pub(crate) mod ui_sync;
@@ -56,9 +57,11 @@ mod tests {
     mod pr_body_sync;
     mod ratchet;
     mod review_findings;
+    mod signal;
     mod spike;
     mod stage_approval;
     mod stage_rounds;
+    mod status_accounts;
     mod update;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
@@ -1342,6 +1345,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             agent: "claude".into(),
             model: None,
+            effort: None,
             account: None,
             prompt: String::new(),
             env: BTreeMap::new(),
@@ -2986,6 +2990,94 @@ mod tests {
         assert!(r.iter().all(|r| !r.target.ends_with("@staging")), "{r:?}");
         let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
         assert_eq!(titles, vec!["nightly: demo `nightly` failed on main".to_string()]);
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_auto_queues_nightly_bugs_at_front_of_queue() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
+        // Seed two regular backlog items first (positions 10 and 20).
+        let backlog_a = fake_host.create_issue("backlog A", "", &[])?;
+        let backlog_b = fake_host.create_issue("backlog B", "", &[])?;
+        let qa = svc.queue_add("demo", backlog_a.number, "test")?;
+        let qb = svc.queue_add("demo", backlog_b.number, "test")?;
+        assert!(qa.position < qb.position);
+
+        let gh = FakeGh::new();
+        let reports = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(reports.iter().filter(|r| r.status == "filed").count(), 2, "{reports:?}");
+
+        let queue = svc.queue_list(Some("demo"), false)?;
+        assert_eq!(queue.len(), 4, "{queue:?}");
+        // Both newly filed nightly bugs sit ahead of the regular backlog items.
+        let front_titles: Vec<&str> = queue.iter().take(2).filter_map(|e| e.title.as_deref()).collect();
+        assert!(
+            front_titles.contains(&"nightly: demo `ci` failed on staging")
+                && front_titles.contains(&"nightly: demo `nightly` failed on main"),
+            "nightly bugs must be queued ahead of backlog: {queue:?}"
+        );
+        let tail_issues: Vec<u64> = queue.iter().skip(2).map(|e| e.issue).collect();
+        assert_eq!(tail_issues, vec![backlog_a.number, backlog_b.number]);
+        assert!(
+            queue.get(1).is_some_and(|n| n.position < qa.position),
+            "nightly position must be strictly ahead of backlog: {queue:?}"
+        );
+
+        // A `queued` event is emitted for each newly auto-queued nightly bug.
+        let queued_events: Vec<u64> = svc
+            .recent_events(Some("demo"), 100)?
+            .into_iter()
+            .filter(|e| e.kind == "queued")
+            .filter_map(|e| e.issue)
+            .collect();
+        let nightly_issues: Vec<u64> = queue.iter().take(2).map(|e| e.issue).collect();
+        for n in &nightly_issues {
+            assert!(
+                queued_events.contains(n),
+                "missing queued event for nightly #{n}: {queued_events:?}"
+            );
+        }
+
+        // A second pass while open does not duplicate queue items or emit extra `queued` events.
+        gh.ci_run_id.store(99, std::sync::atomic::Ordering::SeqCst);
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        let queued_events_after: usize = svc
+            .recent_events(Some("demo"), 100)?
+            .into_iter()
+            .filter(|e| e.kind == "queued")
+            .count();
+        assert_eq!(queued_events_after, queued_events.len());
+        drop(std::fs::remove_dir_all(&tmp));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_watch_does_not_auto_queue_when_repo_is_paused() -> Result<()> {
+        use crate::mirror_watch::watch_mirrors;
+        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (svc, fake_host, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            paused: true,
+            mirror: vec![demo_mirror()],
+            ..RepoConfig::default()
+        })?;
+        let gh = FakeGh::new();
+        let reports = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        assert_eq!(reports.iter().filter(|r| r.status == "filed").count(), 2, "{reports:?}");
+        assert_eq!(fake_host.list_issues(true)?.len(), 2);
+        assert!(
+            svc.queue_list(Some("demo"), false)?.is_empty(),
+            "paused repo must not auto-queue nightly issues"
+        );
+        let queued_events = svc
+            .recent_events(Some("demo"), 100)?
+            .into_iter()
+            .filter(|e| e.kind == "queued")
+            .count();
+        assert_eq!(queued_events, 0);
         drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }

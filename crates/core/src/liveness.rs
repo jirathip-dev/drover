@@ -88,7 +88,7 @@ pub(crate) fn rotation_order(configured: &[String], listed: &[AccountInfo]) -> V
     if configured.is_empty() {
         listed
             .iter()
-            .filter(|a| a.state != "signed_out" && a.state != "unknown")
+            .filter(|a| a.is_signed_in())
             .map(|a| a.name.clone())
             .collect()
     } else {
@@ -150,7 +150,12 @@ impl Watch<'_> {
         listed: &mut BTreeMap<String, Option<Vec<AccountInfo>>>,
         report: &mut DriveReport,
     ) -> Result<bool> {
-        let provider = provider_of(lane.acp.as_deref().unwrap_or(&self.cfg.agent));
+        let fallback_agent = if matches!(lane.role.as_deref(), Some("review" | "verify")) {
+            self.cfg.review_agent.as_deref().unwrap_or(&self.cfg.agent)
+        } else {
+            &self.cfg.agent
+        };
+        let provider = provider_of(lane.acp.as_deref().unwrap_or(fallback_agent));
         // Listed once per provider per tick; a failed listing rotates nothing, as headroom can't be known.
         let Some(accounts) = listed
             .entry(provider.clone())
@@ -308,6 +313,8 @@ mod tests {
             state: state.into(),
             limited_until: None,
             max_used_pct: used,
+            left_pct: used.map(|p| 100_u32.saturating_sub(p)),
+            windows: Vec::new(),
             ending: false,
             runs: 0,
         }

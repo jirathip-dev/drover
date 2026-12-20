@@ -1,8 +1,8 @@
-use crate::model::{AccountInfo, LaneInfo};
+use crate::model::{AccountInfo, LaneInfo, UsageWindow};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
-    Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams, SendParams, TerminalInfo,
+    ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams, SendParams, TerminalInfo,
 };
 use shed_client::{Calls, Shed, Streamed};
 use std::collections::BTreeMap;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 pub const OWNER_LABEL_KEY: &str = "owner";
 pub const OWNER_LABEL_VAL: &str = "drover";
+const LANE_NAME_PREFIX: &str = "drv-";
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -22,6 +23,7 @@ pub struct SpawnSpec {
     pub cwd: PathBuf,
     pub agent: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
     pub prompt: String,
     pub env: BTreeMap<String, String>,
@@ -42,13 +44,23 @@ pub trait LaneRunner: Send + Sync {
     fn accounts(&self, _provider: &str) -> Result<Vec<AccountInfo>> {
         Ok(Vec::new())
     }
+
+    /// Every account Shed lists across all providers (`shed account ls`), grouped by normalized provider in Shed's
+    /// order.
+    fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
+        Ok(BTreeMap::new())
+    }
 }
 
-/// The Shed account provider for an agent: `claude` and `claude-acp` are both `claude`.
+/// The Shed account provider for an agent, matching `shed account ls`: `claude`/`claude-acp` are `claude`,
+/// `codex`/`codex-acp` are `codex`, and `antigravity`/`antigravity-acp` stay `antigravity-acp`.
 #[must_use]
 pub(crate) fn provider_of(agent: &str) -> String {
-    let acp = resolve_acp_agent(agent);
-    acp.strip_suffix("-acp").map_or_else(|| acp.clone(), ToOwned::to_owned)
+    match resolve_acp_agent(agent).as_str() {
+        "claude-acp" => "claude".into(),
+        "codex-acp" => "codex".into(),
+        other => other.to_string(),
+    }
 }
 
 /// One `shed account ls` row as drover reads it.
@@ -59,14 +71,24 @@ fn map_account(a: shed_client::proto::Account) -> AccountInfo {
         .and_then(|f| serde_json::to_value(f.state).ok())
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "unknown".into());
+    let windows: Vec<UsageWindow> = a.usage.map_or_default(|u| {
+        u.windows
+            .into_iter()
+            .map(|w| UsageWindow {
+                label: w.id,
+                used_pct: w.used_pct,
+                resets_at: w.resets_at,
+            })
+            .collect()
+    });
+    let max_used_pct = windows.iter().map(|w| w.used_pct).max();
     AccountInfo {
         name: a.name,
         state,
         limited_until: a.limited_until,
-        max_used_pct: a
-            .usage
-            .as_ref()
-            .and_then(|u| u.windows.iter().map(|w| w.used_pct).max()),
+        max_used_pct,
+        left_pct: max_used_pct.map(|p| 100_u32.saturating_sub(p)),
+        windows,
         ending: a
             .ends
             .as_ref()
@@ -90,7 +112,7 @@ impl ShedRunner {
             .timeout(Some(Duration::from_secs(15)))
     }
 
-    fn map_terminal(t: TerminalInfo) -> LaneInfo {
+    pub(crate) fn map_terminal(t: TerminalInfo) -> LaneInfo {
         let flow_state = serde_json::to_value(t.flow.state)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -105,7 +127,7 @@ impl ShedRunner {
                 )
         });
         let turn_done = t.session.as_ref().and_then(|s| s.turn_ended).is_some() && !is_active_reported;
-        let state = if !t.live() || matches!(flow_state.as_str(), "done" | "asleep" | "exited" | "gone") {
+        let state = if !t.live() || is_reapable_lane_state(&flow_state) {
             flow_state
         } else if turn_done {
             "done".into()
@@ -130,6 +152,69 @@ impl ShedRunner {
             account: t.account,
         }
     }
+
+    /// Reap an existing stale (`asleep`/`done`/`exited`/`gone`) `drv-*` session after `NAME_TAKEN` and retry `run`
+    /// once. Never kills a genuinely active (`starting`/`running`/`working`/etc.) lane.
+    fn reap_stale_and_retry(
+        client: &Shed,
+        params: &RunParams,
+        name: &str,
+        name_taken: shed_client::Error,
+    ) -> Result<TerminalInfo> {
+        let should_reap = match client.get(name) {
+            Ok(existing) => is_reapable_terminal(existing),
+            Err(e) if e.is(ErrorCode::NoSuchTerminal) => {
+                // The colliding session vanished between `run` and `get`; retry directly.
+                return client
+                    .run(params)
+                    .with_context(|| format!("spawning shed lane `{name}`"));
+            }
+            Err(_) => {
+                // `get` failed; fall back to the holder state carried in the `NAME_TAKEN` payload.
+                name_taken_flow_state(&name_taken).is_some_and(is_reapable_lane_state)
+            }
+        };
+
+        if !should_reap {
+            return Err(name_taken).with_context(|| format!("spawning shed lane `{name}`"));
+        }
+
+        client
+            .close(name)
+            .with_context(|| format!("reaping stale shed lane `{name}` before respawn"))?;
+        client
+            .run(params)
+            .with_context(|| format!("spawning shed lane `{name}` after reaping stale session"))
+    }
+}
+
+/// Whether a lane state represents a non-live / stale session that is safe to reap on `NAME_TAKEN`.
+#[must_use]
+pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
+    matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
+}
+
+/// Whether `name` follows drover's lane naming prefix (`drv-*`).
+#[must_use]
+fn is_drover_lane_name(name: &str) -> bool {
+    name.starts_with(LANE_NAME_PREFIX)
+}
+
+/// Whether a colliding Shed terminal is drover-owned (or unowned) and in a stale/reapable state.
+fn is_reapable_terminal(term: TerminalInfo) -> bool {
+    let drover_owned = term.labels.get(OWNER_LABEL_KEY).is_none_or(|v| v == OWNER_LABEL_VAL);
+    drover_owned && is_reapable_lane_state(&ShedRunner::map_terminal(term).state)
+}
+
+/// Extract the colliding holder's flow state from a Shed `NAME_TAKEN` RPC error payload, if present.
+fn name_taken_flow_state(err: &shed_client::Error) -> Option<&str> {
+    let shed_client::Error::Rpc(rpc) = err else {
+        return None;
+    };
+    rpc.data
+        .as_deref()
+        .and_then(|d| d.pointer("/flow/state"))
+        .and_then(Value::as_str)
 }
 
 fn resolve_acp_agent(agent: &str) -> String {
@@ -302,6 +387,7 @@ impl LaneRunner for ShedRunner {
             cwd: spec.cwd.clone(),
             acp: Some(acp.clone()),
             model: spec.model.clone(),
+            effort: spec.effort.clone(),
             account: spec.account.clone(),
             policy: Some(Policy::Allow),
             env: spec.env.clone(),
@@ -311,9 +397,13 @@ impl LaneRunner for ShedRunner {
         };
 
         let client = self.client();
-        let term = client
-            .run(&params)
-            .with_context(|| format!("spawning shed lane `{}`", spec.name))?;
+        let term = match client.run(&params) {
+            Ok(term) => term,
+            Err(err) if err.is(ErrorCode::NameTaken) && is_drover_lane_name(&spec.name) => {
+                Self::reap_stale_and_retry(&client, &params, &spec.name, err)?
+            }
+            Err(err) => return Err(err).with_context(|| format!("spawning shed lane `{}`", spec.name)),
+        };
         client
             .send(&SendParams {
                 name: spec.name.clone(),
@@ -354,11 +444,25 @@ impl LaneRunner for ShedRunner {
     }
 
     fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
+        let provider = provider_of(provider);
         let rows = self
             .client()
-            .accounts(Some(provider))
+            .accounts(Some(&provider))
             .with_context(|| format!("listing shed `{provider}` accounts"))?;
         Ok(rows.into_iter().map(map_account).collect())
+    }
+
+    fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
+        let rows = self
+            .client()
+            .accounts(None)
+            .with_context(|| format!("listing shed accounts via {}", self.socket.display()))?;
+        let mut by_provider: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
+        for row in rows {
+            let provider = provider_of(&row.provider);
+            by_provider.entry(provider).or_default().push(map_account(row));
+        }
+        Ok(by_provider)
     }
 }
 
@@ -462,7 +566,27 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
-        self.with_state(|s| s.accounts.get(provider).cloned().unwrap_or_default())
+        let key = provider_of(provider);
+        self.with_state(|s| {
+            s.accounts
+                .get(&key)
+                .or_else(|| s.accounts.get(provider))
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
+    fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
+        self.with_state(|s| {
+            let mut by_provider: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
+            for (provider, accounts) in &s.accounts {
+                by_provider
+                    .entry(provider_of(provider))
+                    .or_default()
+                    .extend(accounts.iter().cloned());
+            }
+            by_provider
+        })
     }
 }
 
@@ -472,10 +596,350 @@ pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    format!("drv-{clean}-{issue}-{role}")
+    format!("{LANE_NAME_PREFIX}{clean}-{issue}-{role}")
 }
 
 #[must_use]
 pub fn shed_socket_exists(path: &Path) -> bool {
     path.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shed_client::fake::Server;
+    use shed_client::proto::flow::{Flow, Life};
+    use shed_client::proto::{AcpSession, Method, Reported, RpcError};
+
+    fn test_spec(name: &str) -> SpawnSpec {
+        SpawnSpec {
+            name: name.to_string(),
+            repo: "plush".into(),
+            issue: 50,
+            role: "fix".into(),
+            cwd: PathBuf::from("/tmp"),
+            agent: "codex".into(),
+            model: None,
+            effort: None,
+            account: None,
+            prompt: "fix issue 50".into(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+        }
+    }
+
+    fn drover_labels() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (OWNER_LABEL_KEY.to_string(), OWNER_LABEL_VAL.to_string()),
+            ("repo".to_string(), "plush".to_string()),
+            ("issue".to_string(), "50".to_string()),
+            ("role".to_string(), "fix".to_string()),
+        ])
+    }
+
+    fn reported(state: &str) -> Result<Reported> {
+        Ok(serde_json::from_value(json!({ "state": state }))?)
+    }
+
+    fn flow(state: Life) -> Flow<Life> {
+        Flow {
+            state,
+            since: 0,
+            row: String::new(),
+            stuck: None,
+        }
+    }
+
+    fn seed_terminal(server: &Server, name: &str, labels: BTreeMap<String, String>) -> Result<String> {
+        let info = server
+            .with(|w| {
+                w.run(RunParams {
+                    name: Some(name.to_string()),
+                    labels,
+                    ..RunParams::default()
+                })
+            })
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(info.id)
+    }
+
+    #[test]
+    fn map_terminal_treats_asleep_done_exited_and_gone_as_non_live_and_reapable() -> Result<()> {
+        let server = Server::start()?;
+        let name = "drv-plush-50-fix";
+        seed_terminal(&server, name, drover_labels())?;
+        let working_rep = reported("working")?;
+
+        // `asleep`, `done`, `exited`, and `gone` are non-live and reapable even with stale `reported: working`.
+        for (life, expected_state, pid) in [
+            (Life::Asleep, "asleep", Some(1)),
+            (Life::Done, "done", Some(1)),
+            (Life::Exited, "exited", None),
+            (Life::Gone, "gone", None),
+        ] {
+            let term = server.with(|w| {
+                let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+                t.flow = flow(life);
+                t.reported = Some(working_rep.clone());
+                t.pid = pid;
+                Ok::<_, anyhow::Error>(t.clone())
+            })?;
+            let lane = ShedRunner::map_terminal(term.clone());
+            assert_eq!(lane.state, expected_state);
+            assert!(!lane.is_live(), "{expected_state} lane must be non-live / harvestable");
+            assert!(is_reapable_lane_state(&lane.state));
+            assert!(is_reapable_terminal(term));
+        }
+
+        // `running` with `turn_ended` and no active report maps to `done` (non-live and reapable).
+        let session: AcpSession = serde_json::from_value(json!({ "id": "s1", "turn_ended": 100 }))?;
+        let turn_ended_term = server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow = flow(Life::Running);
+            t.reported = None;
+            t.pid = Some(1);
+            t.session = Some(session);
+            Ok::<_, anyhow::Error>(t.clone())
+        })?;
+        let turn_ended_lane = ShedRunner::map_terminal(turn_ended_term.clone());
+        assert_eq!(turn_ended_lane.state, "done");
+        assert!(!turn_ended_lane.is_live());
+        assert!(is_reapable_terminal(turn_ended_term));
+        Ok(())
+    }
+
+    #[test]
+    fn map_terminal_keeps_active_lane_states_live_and_non_reapable() -> Result<()> {
+        let server = Server::start()?;
+        let name = "drv-plush-50-fix";
+        seed_terminal(&server, name, drover_labels())?;
+
+        for (life, rep, expected_state) in [
+            (Life::Running, Some("working"), "working"),
+            (Life::Running, None, "running"),
+            (Life::Starting, None, "starting"),
+            (Life::Running, Some("rate-limited"), "rate-limited"),
+            (Life::Running, Some("blocked"), "blocked"),
+        ] {
+            let rep_val = rep.map(reported).transpose()?;
+            let active_term = server.with(|w| {
+                let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+                t.flow = flow(life);
+                t.reported = rep_val;
+                t.session = None;
+                Ok::<_, anyhow::Error>(t.clone())
+            })?;
+            let lane = ShedRunner::map_terminal(active_term.clone());
+            assert_eq!(lane.state, expected_state);
+            assert!(lane.is_live(), "{expected_state} must stay live");
+            assert!(
+                !is_reapable_terminal(active_term),
+                "{expected_state} must not be reapable"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_lane_reaps_asleep_drv_session_on_name_taken_and_succeeds() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let name = "drv-plush-50-fix";
+
+        let old_id = seed_terminal(&server, name, drover_labels())?;
+        // Shed hibernates the idle lane into `asleep` (even if reported still says working).
+        let working_rep = reported("working")?;
+        server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow = flow(Life::Asleep);
+            t.reported = Some(working_rep);
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        // Listing sees it as non-live `asleep`.
+        let listed = runner.list_lanes(Some("plush"))?;
+        assert_eq!(listed.len(), 1);
+        let first = listed.first().ok_or_else(|| anyhow!("expected listed lane"))?;
+        assert_eq!(first.state, "asleep");
+        assert!(!first.is_live());
+
+        // Spawning the same lane name reaps the asleep session (`kill` + `rm`) and spawns cleanly.
+        let spawned = runner.spawn_lane(&test_spec(name))?;
+        assert_eq!(spawned.name, name);
+        assert_eq!(spawned.state, "running");
+        assert!(spawned.is_live());
+
+        let new_id = server.with(|w| w.terminal(name).map(|t| t.id.clone()).map_err(|e| anyhow!("{e}")))?;
+        assert_ne!(new_id, old_id, "must have created a fresh terminal run");
+
+        let methods: Vec<Method> = server.seen().into_iter().map(|(m, _)| m).collect();
+        assert!(methods.contains(&Method::Get), "expected inspect via get: {methods:?}");
+        assert!(
+            methods.contains(&Method::Kill),
+            "expected kill during reap: {methods:?}"
+        );
+        assert!(methods.contains(&Method::Rm), "expected rm during reap: {methods:?}");
+        assert!(
+            methods.contains(&Method::Send),
+            "expected prompt send after respawn: {methods:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_lane_reaps_done_drv_session_on_name_taken_and_succeeds() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let name = "drv-loom-136-fix";
+
+        let old_id = seed_terminal(&server, name, drover_labels())?;
+        let done_rep = reported("done")?;
+        server.with(|w| w.report(name, done_rep)).map_err(|e| anyhow!("{e}"))?;
+
+        let spawned = runner.spawn_lane(&test_spec(name))?;
+        assert_eq!(spawned.name, name);
+        assert_eq!(spawned.state, "running");
+
+        let new_id = server.with(|w| w.terminal(name).map(|t| t.id.clone()).map_err(|e| anyhow!("{e}")))?;
+        assert_ne!(new_id, old_id);
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_lane_never_kills_actively_working_or_running_session_on_name_taken() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let name = "drv-plush-50-fix";
+
+        let old_id = seed_terminal(&server, name, drover_labels())?;
+        let working_rep = reported("working")?;
+        server
+            .with(|w| w.report(name, working_rep))
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let err = runner
+            .spawn_lane(&test_spec(name))
+            .err()
+            .ok_or_else(|| anyhow!("expected NAME_TAKEN error for active working lane"))?;
+        assert!(
+            err.to_string().contains("spawning shed lane") && format!("{err:#}").contains("NAME_TAKEN"),
+            "unexpected error: {err:#}"
+        );
+
+        let methods: Vec<Method> = server.seen().into_iter().map(|(m, _)| m).collect();
+        assert!(
+            !methods.contains(&Method::Kill),
+            "must never kill a working lane: {methods:?}"
+        );
+        assert!(
+            !methods.contains(&Method::Rm),
+            "must never rm a working lane: {methods:?}"
+        );
+        assert!(
+            !methods.contains(&Method::Send),
+            "must not send prompt on failed spawn: {methods:?}"
+        );
+
+        let still_id = server.with(|w| w.terminal(name).map(|t| t.id.clone()).map_err(|e| anyhow!("{e}")))?;
+        assert_eq!(still_id, old_id, "working lane must remain untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_lane_never_reaps_non_drv_or_foreign_owner_asleep_session() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let hibernated = reported("hibernated")?;
+
+        // Non-`drv-*` terminal that is asleep: never reaped.
+        let shell_name = "user-shell";
+        seed_terminal(&server, shell_name, BTreeMap::new())?;
+        server
+            .with(|w| w.report(shell_name, hibernated.clone()))
+            .map_err(|e| anyhow!("{e}"))?;
+        assert!(runner.spawn_lane(&test_spec(shell_name)).is_err());
+
+        // `drv-*` terminal explicitly owned by someone else: never reaped.
+        let foreign_name = "drv-foreign-1-impl";
+        seed_terminal(
+            &server,
+            foreign_name,
+            BTreeMap::from([(OWNER_LABEL_KEY.to_string(), "someone-else".to_string())]),
+        )?;
+        server
+            .with(|w| w.report(foreign_name, hibernated))
+            .map_err(|e| anyhow!("{e}"))?;
+        assert!(runner.spawn_lane(&test_spec(foreign_name)).is_err());
+
+        let methods: Vec<Method> = server.seen().into_iter().map(|(m, _)| m).collect();
+        assert!(
+            !methods.contains(&Method::Kill),
+            "must not kill non-drover sessions: {methods:?}"
+        );
+        assert!(
+            !methods.contains(&Method::Rm),
+            "must not rm non-drover sessions: {methods:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_lane_falls_back_to_name_taken_payload_when_get_fails() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let name = "drv-plush-50-fix";
+
+        seed_terminal(&server, name, drover_labels())?;
+        let hibernated = reported("hibernated")?;
+        server
+            .with(|w| w.report(name, hibernated))
+            .map_err(|e| anyhow!("{e}"))?;
+        server.fail(Method::Get, RpcError::new(ErrorCode::Internal, "get unavailable"));
+
+        let spawned = runner.spawn_lane(&test_spec(name))?;
+        assert_eq!(spawned.name, name);
+        assert_eq!(spawned.state, "running");
+
+        // When `get` fails AND the NAME_TAKEN payload says `running`, never reap.
+        let err = runner
+            .spawn_lane(&test_spec(name))
+            .err()
+            .ok_or_else(|| anyhow!("expected NAME_TAKEN error for running lane"))?;
+        assert!(format!("{err:#}").contains("NAME_TAKEN"), "unexpected error: {err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_lane_retries_when_colliding_session_vanishes_before_get() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let name = "drv-plush-50-fix";
+
+        seed_terminal(&server, name, drover_labels())?;
+        let hibernated = reported("hibernated")?;
+        server
+            .with(|w| w.report(name, hibernated))
+            .map_err(|e| anyhow!("{e}"))?;
+
+        // Simulate the colliding session disappearing between `run` (NAME_TAKEN) and `get`.
+        server.handle(Method::Get, move |w, _params| {
+            w.terminals.remove(name);
+            Err(RpcError::new(ErrorCode::NoSuchTerminal, name))
+        });
+
+        let spawned = runner.spawn_lane(&test_spec(name))?;
+        assert_eq!(spawned.name, name);
+        assert_eq!(spawned.state, "running");
+
+        let methods: Vec<Method> = server.seen().into_iter().map(|(m, _)| m).collect();
+        assert!(
+            !methods.contains(&Method::Kill),
+            "no kill needed once vanished: {methods:?}"
+        );
+        assert!(
+            !methods.contains(&Method::Rm),
+            "no rm needed once vanished: {methods:?}"
+        );
+        Ok(())
+    }
 }

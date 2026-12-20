@@ -330,6 +330,7 @@ struct Pass<'a> {
     svc: &'a DroverService,
     gh: &'a dyn GhRunner,
     repo: &'a str,
+    paused: bool,
     actor: &'a str,
     events: Vec<EventRecord>,
     /// Limit for each `git` call.
@@ -359,6 +360,45 @@ impl Pass<'_> {
         Ok(self.open_titles.as_ref().and_then(|t| t.get(title).copied()))
     }
 
+    fn file_red_issue(
+        &mut self,
+        slug: &str,
+        kind: &str,
+        branch: &str,
+        run: &GhRun,
+        title: &str,
+    ) -> Result<(u64, bool)> {
+        let body = format!(
+            "GitHub Actions workflow `{}` on mirror `{slug}` concluded `{}` on `{branch}` (`{kind}` watch).\n\n\
+             - Run: {}\n- Commit: `{}`\n\nFiled automatically by the drover mirror watch.",
+            run.workflow_name, run.conclusion, run.url, run.head_sha
+        );
+        let issue = self.svc.create_issue(
+            self.repo,
+            title,
+            &body,
+            &["nightly".into(), "bug".into()],
+            false,
+            self.actor,
+        )?;
+        if let Some(t) = self.open_titles.as_mut() {
+            t.insert(title.to_string(), issue.number);
+        }
+        let queued = if self.paused {
+            false
+        } else {
+            let _ = self.svc.queue_add_front_known(
+                self.repo,
+                issue.number,
+                Some(&issue.title),
+                Some(&issue.url),
+                self.actor,
+            )?;
+            true
+        };
+        Ok((issue.number, queued))
+    }
+
     fn red_run(&mut self, slug: &str, kind: &str, branch: &str, run: &GhRun) -> Result<()> {
         let target = format!("{}@{branch}", run.workflow_name);
         if run_seen(&self.events, slug, run.database_id) {
@@ -366,31 +406,16 @@ impl Pass<'_> {
             return Ok(());
         }
         let title = issue_title(self.repo, &run.workflow_name, branch);
-        let (number, status) = if let Some(n) = self.open_issue(&title)? {
-            (n, "open")
+        let (number, status, queued) = if let Some(n) = self.open_issue(&title)? {
+            (n, "open", false)
         } else {
-            let body = format!(
-                "GitHub Actions workflow `{}` on mirror `{slug}` concluded `{}` on `{branch}` (`{kind}` watch).\n\n\
-                 - Run: {}\n- Commit: `{}`\n\nFiled automatically by the drover mirror watch.",
-                run.workflow_name, run.conclusion, run.url, run.head_sha
-            );
-            let issue = self.svc.create_issue(
-                self.repo,
-                &title,
-                &body,
-                &["nightly".into(), "bug".into()],
-                false,
-                self.actor,
-            )?;
-            if let Some(t) = self.open_titles.as_mut() {
-                t.insert(title, issue.number);
-            }
-            (issue.number, "filed")
+            let (n, queued) = self.file_red_issue(slug, kind, branch, run, &title)?;
+            (n, "filed", queued)
         };
         let data = json!({
             "mirror": slug, "watch": kind, "workflow": run.workflow_name, "branch": branch,
             "run_id": run.database_id, "conclusion": run.conclusion, "url": run.url, "sha": run.head_sha,
-            "filed": status == "filed",
+            "filed": status == "filed", "queued": queued,
         });
         self.svc
             .append_event(self.repo, Some(number), "mirror-ci-red", self.actor, &data)?;
@@ -837,6 +862,7 @@ pub fn watch_mirrors(
             svc,
             gh,
             repo: &name,
+            paused: rcfg.paused,
             actor,
             events,
             timeout: cfg_all.mirror_watch_timeout(),

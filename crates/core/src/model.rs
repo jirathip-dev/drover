@@ -376,6 +376,18 @@ pub struct StatusSnapshot {
     pub accounts: Vec<AccountSummary>,
 }
 
+/// One Shed usage window for an account (e.g. `7d`, `5h`, `30d`, `quota`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// Shed's window label (e.g. `7d`, `5h`, `30d`, `quota`).
+    pub label: String,
+    /// Percentage used in this window (`0..=100`).
+    pub used_pct: u32,
+    /// When this window resets, unix seconds; omitted when Shed doesn't report a reset time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+
 /// One Shed account and what Shed last read of its quota.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
@@ -385,9 +397,15 @@ pub struct AccountInfo {
     /// While at its limit: when the limit ends, unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limited_until: Option<u64>,
-    /// The fullest usage window's percentage used, when Shed has a reading.
+    /// The fullest usage window's percentage used (`0..=100`), when Shed has a reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_used_pct: Option<u32>,
+    /// Remaining headroom (`100 - max_used_pct`, saturating at `0`), when Shed has a reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_pct: Option<u32>,
+    /// Per-window usage and reset metadata reported by Shed (e.g. `7d`, `5h`, `30d`, `quota`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<UsageWindow>,
     /// Its end date is today or past, so Shed's `auto` skips it too.
     #[serde(default)]
     pub ending: bool,
@@ -397,6 +415,12 @@ pub struct AccountInfo {
 }
 
 impl AccountInfo {
+    /// Signed in (including `at_limit` and `switched`, which are signed in and waiting out a limit).
+    #[must_use]
+    pub(crate) fn is_signed_in(&self) -> bool {
+        self.state != "signed_out" && self.state != "unknown"
+    }
+
     /// Signed in, not at a limit that is still running at `now`, and not at 100% of any usage window.
     #[must_use]
     pub(crate) fn has_headroom(&self, now: u64) -> bool {
@@ -407,7 +431,7 @@ impl AccountInfo {
     }
 }
 
-/// `/api/v1/status`'s account section for one provider (an agent such as `claude`).
+/// `/api/v1/status`'s account section for one provider (e.g. `antigravity-acp`, `claude`, `codex`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSummary {
     pub provider: String,

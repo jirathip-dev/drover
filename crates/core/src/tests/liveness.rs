@@ -48,6 +48,8 @@ fn acct(name: &str, state: &str) -> AccountInfo {
         state: state.into(),
         limited_until: None,
         max_used_pct: None,
+        left_pct: None,
+        windows: Vec::new(),
         ending: false,
         runs: 0,
     }
@@ -349,5 +351,110 @@ fn a_lane_name_let_go_of_any_other_way_starts_a_fresh_watch() -> Result<()> {
     let fresh = store.lane_watch_observe(LANE, &fingerprint("running", ""), now, 1200)?;
     assert!(!fresh.nudged);
     assert_eq!(fresh.respawns, 0);
+    Ok(())
+}
+
+#[test]
+fn provider_of_matches_shed_account_providers() {
+    use crate::shed::provider_of;
+
+    assert_eq!(provider_of("claude"), "claude");
+    assert_eq!(provider_of("claude-acp"), "claude");
+    assert_eq!(provider_of("codex"), "codex");
+    assert_eq!(provider_of("codex-acp"), "codex");
+    assert_eq!(provider_of("antigravity"), "antigravity-acp");
+    assert_eq!(provider_of("antigravity-acp"), "antigravity-acp");
+    assert_eq!(provider_of("  antigravity-acp  "), "antigravity-acp");
+    assert_eq!(provider_of("gemini"), "gemini");
+}
+
+fn acct_used(name: &str, state: &str, used_pct: Option<u32>) -> AccountInfo {
+    let mut a = acct(name, state);
+    a.max_used_pct = used_pct;
+    a
+}
+
+fn assert_antigravity_rotated_event_and_status(svc: &DroverService) -> Result<()> {
+    let event = svc
+        .recent_events(Some("demo"), 50)?
+        .into_iter()
+        .find(|e| e.kind == "account-rotated")
+        .ok_or_else(|| anyhow!("no account-rotated event"))?;
+    assert_eq!(
+        event.data.get("provider").and_then(|v| v.as_str()),
+        Some("antigravity-acp")
+    );
+    assert_eq!(event.data.get("from").and_then(|v| v.as_str()), Some("work"));
+    assert_eq!(event.data.get("to").and_then(|v| v.as_str()), Some("work-syn"));
+
+    let status = svc.status()?;
+    let ag = status
+        .accounts
+        .iter()
+        .find(|a| a.provider == "antigravity-acp")
+        .ok_or_else(|| anyhow!("no antigravity-acp accounts in status"))?;
+    assert_eq!(ag.active.as_deref(), Some("work-syn"));
+    assert_eq!(ag.rotation, vec!["work".to_string(), "work-syn".to_string()]);
+    assert_eq!(ag.accounts.len(), 3);
+    Ok(())
+}
+
+fn run_antigravity_rotation(configured_agent: &str) -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        agent: configured_agent.into(),
+        model: Some("gemini-4-neon".into()),
+        effort: Some("high".into()),
+        account: Some("work".into()),
+        ..RepoConfig::default()
+    })?;
+    let set_accounts = |rows: Vec<AccountInfo>| lanes.with_state(|s| s.accounts.insert("antigravity-acp".into(), rows));
+    set_accounts(vec![
+        acct("default", "signed_out"),
+        acct_used("work", "signed_in", Some(100)),
+        acct_used("work-syn", "signed_in", Some(83)),
+    ])?;
+
+    let issue = host.create_issue("Antigravity quota", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let last_spawn = || -> Result<crate::shed::SpawnSpec> {
+        lanes
+            .with_state(|s| s.spawned.last().cloned())?
+            .ok_or_else(|| anyhow!("no spawn"))
+    };
+    assert_eq!(last_spawn()?.account.as_deref(), Some("work"));
+    assert_eq!(last_spawn()?.effort.as_deref(), Some("high"));
+
+    rate_limit(&lanes, "work")?;
+    let rotated = svc.drive_now(Some("demo"), "test")?;
+    assert!(
+        acted(&rotated, "rotated antigravity-acp to account work-syn"),
+        "{rotated:?}"
+    );
+    assert_eq!(last_spawn()?.account.as_deref(), Some("work-syn"));
+    assert_eq!(last_spawn()?.effort.as_deref(), Some("high"));
+    assert_antigravity_rotated_event_and_status(&svc)?;
+
+    // When `work-syn` fills up and `work` has headroom again, rotation wraps back to `work`.
+    set_accounts(vec![
+        acct("default", "signed_out"),
+        acct_used("work", "signed_in", Some(5)),
+        acct("work-syn", "at_limit"),
+    ])?;
+    rate_limit(&lanes, "work-syn")?;
+    let wrapped = svc.drive_now(Some("demo"), "test")?;
+    assert!(
+        acted(&wrapped, "rotated antigravity-acp to account work"),
+        "{wrapped:?}"
+    );
+    assert_eq!(last_spawn()?.account.as_deref(), Some("work"));
+    Ok(())
+}
+
+#[test]
+fn antigravity_lanes_look_up_and_rotate_antigravity_acp_accounts() -> Result<()> {
+    for configured_agent in ["antigravity-acp", "antigravity"] {
+        run_antigravity_rotation(configured_agent)?;
+    }
     Ok(())
 }

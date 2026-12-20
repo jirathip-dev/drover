@@ -48,6 +48,23 @@ impl From<CliProvider> for ProviderKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliSignalSeverity {
+    Crash,
+    Error,
+    Warn,
+}
+
+impl From<CliSignalSeverity> for drover_core::signal::SignalSeverity {
+    fn from(s: CliSignalSeverity) -> Self {
+        match s {
+            CliSignalSeverity::Crash => Self::Crash,
+            CliSignalSeverity::Error => Self::Error,
+            CliSignalSeverity::Warn => Self::Warn,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Initialize config file if it does not exist
@@ -108,6 +125,25 @@ enum Cmd {
     Asks {
         #[command(subcommand)]
         sub: AsksCmd,
+    },
+    /// Record an inbound signal (Beacon Signals Hub): deduped issue + crash auto-queue or warning owner-ask
+    Signal {
+        repo: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        text: String,
+        /// File as an issue (auto-queues at the front when paired with `--severity crash`)
+        #[arg(long)]
+        issue: bool,
+        /// Auto-queue the filed issue at the front of the repo's queue (when unpaused)
+        #[arg(long)]
+        queue: bool,
+        /// Signal severity (`crash`, `error`, or `warn`)
+        #[arg(long, value_enum, default_value_t = CliSignalSeverity::Warn)]
+        severity: CliSignalSeverity,
     },
     /// Show recent workflow events
     Events {
@@ -996,6 +1032,33 @@ async fn main() -> Result<()> {
                 print_json(&ask)?;
             }
         },
+        Cmd::Signal {
+            repo,
+            source,
+            key,
+            text,
+            issue,
+            queue,
+            severity,
+        } => {
+            let rep = svc.signal(
+                &drover_core::signal::SignalRequest {
+                    repo,
+                    source,
+                    key,
+                    text,
+                    issue,
+                    queue,
+                    severity: severity.into(),
+                },
+                "cli",
+            )?;
+            if cli.json {
+                print_json(&rep)?;
+            } else {
+                println!("{}", rep.reference);
+            }
+        }
         Cmd::Events { repo, limit } => {
             let evs = svc.recent_events(repo.as_deref(), limit)?;
             if cli.json {
@@ -1242,8 +1305,64 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Cmd, PrsCmd};
+    use super::{Cli, CliSignalSeverity, Cmd, PrsCmd};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn signal_cli_parses_beacon_and_queue_flags() {
+        let default = Cli::try_parse_from([
+            "drover",
+            "signal",
+            "demo",
+            "--source",
+            "beacon",
+            "--key",
+            "sig-1",
+            "--text",
+            "High error rate",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            &default,
+            Some(Cmd::Signal {
+                repo,
+                source,
+                key,
+                text,
+                issue: false,
+                queue: false,
+                severity: CliSignalSeverity::Warn,
+            }) if repo == "demo" && source == "beacon" && key == "sig-1" && text == "High error rate"
+        ));
+
+        let crash = Cli::try_parse_from([
+            "drover",
+            "signal",
+            "demo",
+            "--source",
+            "beacon",
+            "--key",
+            "crash-1",
+            "--text",
+            "Worker panic",
+            "--issue",
+            "--queue",
+            "--severity",
+            "crash",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            &crash,
+            Some(Cmd::Signal {
+                issue: true,
+                queue: true,
+                severity: CliSignalSeverity::Crash,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn prs_edit_takes_a_body_or_a_body_file_not_both() {
