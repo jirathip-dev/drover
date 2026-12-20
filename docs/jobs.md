@@ -24,8 +24,14 @@ list lanes, no job lane spawns that tick.
 max_job_lanes = 2
 ```
 
-Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes. Each closed lane logs a
-`lane-ended` event with its `job` name and the end of its output (`tail`).
+Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes and reap stalled ones. Live job lanes
+are fingerprinted on every pass: a job lane that stays empty past `min(stall_timeout_secs, 300)` seconds, or whose
+output does not change for `stall_timeout_secs` seconds, is closed (`kill` + `rm`) so it never blocks `max_job_lanes`
+indefinitely (`stall_timeout_secs = 0` turns stall reaping off). Each closed lane logs a `lane-ended` event with its
+`job` name, the end of its output (`tail`), and `"reason": "stalled"` when reaped for stalling.
+
+Job lanes inherit the repo's `agent`, `model`, `effort`, and active account unless overridden on the job table
+(`agent`, `model`, `effort`).
 
 ## Ratchet jobs
 

@@ -42,11 +42,7 @@ pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
         kind: JOB_NAME.into(),
         interval_secs: Some(86_400),
-        cmd: None,
-        prompt: None,
-        enabled: true,
-        ratchet: false,
-        playbook: None,
+        ..ScheduledJobConfig::default()
     });
     job.kind = JOB_NAME.into();
     job.interval_secs = job.interval_secs.or(Some(86_400));

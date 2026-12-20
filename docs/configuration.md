@@ -98,7 +98,9 @@ recovery: the lane's next silence is nudged again, and its respawn count starts 
 `rate-limited` makes drover switch to the next account in `accounts` that shed shows with headroom (signed in, no
 running limit, every usage window under 100%) and respawn it there (`account-rotated`). New lanes of that
 provider then start on the picked account, ahead of `[repo].account` and `default_account`. `/api/v1/status`
-lists each provider's active account, rotation order and quota under `accounts`.
+lists each provider's active account, rotation order and quota under `accounts`. Scheduled job lanes (`issue == 0`)
+are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
+`stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
 
 ## Jobs
 

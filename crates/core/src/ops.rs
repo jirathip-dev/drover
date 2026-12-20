@@ -4,9 +4,12 @@
 )]
 
 use crate::clean::worktree_hold;
-use crate::config::{expand_tilde, home_dir, Config, ProviderKind, RepoConfig};
+use crate::config::{
+    expand_tilde, home_dir, Config, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
+};
 use crate::db::Store;
 use crate::host::anvil::AnvilHost;
+use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
@@ -792,9 +795,75 @@ fn is_job_lane(lane: &LaneInfo) -> bool {
     lane.issue == Some(0)
 }
 
-/// Close every finished scheduled job lane in `listed`, logging a `lane-ended` event with the end of its output
-/// (scrubbed of the repo's private names). Returns the closed lanes' names. A lane that fails to close is left for
-/// the next pass, without an event.
+/// Scrub and trim the end of a job lane's output for its `lane-ended` event.
+fn format_job_tail(cfg: &Config, repo: &str, raw_tail: &str) -> String {
+    let scrubbed = cfg
+        .repo
+        .get(repo)
+        .map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
+    let trimmed = scrubbed.trim();
+    let skip = trimmed.chars().count().saturating_sub(1200);
+    trimmed.chars().skip(skip).collect()
+}
+
+/// Reap `lane` if it has been silent past its empty-log startup timeout or `stall_timeout_secs`, returning `true`
+/// when it was closed and logged.
+fn reap_stalled_job_lane(
+    cfg: &Config,
+    lanes: &dyn LaneRunner,
+    store: &Store,
+    lane: &LaneInfo,
+    now: i64,
+    actor: &str,
+) -> Result<bool> {
+    let repo = lane.repo.as_deref().unwrap_or("drover");
+    let stall_timeout_secs = cfg
+        .repo
+        .get(repo)
+        .map_or(DEFAULT_STALL_TIMEOUT_SECS, |r| r.stall_timeout_secs);
+    if stall_timeout_secs == 0 {
+        return Ok(false);
+    }
+    // Output that can't be read this tick says nothing about progress.
+    let Ok(raw_tail) = lanes.read_lane(&lane.name, 120) else {
+        return Ok(false);
+    };
+    let empty_log = raw_tail.trim().is_empty();
+    let watch = store.lane_watch_observe_job(&lane.name, &fingerprint(&lane.state, &raw_tail), now)?;
+    let Some(silent_secs) = job_lane_stalled(&watch, now, stall_timeout_secs, empty_log) else {
+        return Ok(false);
+    };
+    if lanes.close_lane(&lane.name).is_err() {
+        return Ok(false);
+    }
+    store.lane_watch_forget(&lane.name)?;
+    let tail = format_job_tail(cfg, repo, &raw_tail);
+    store.append_event(
+        repo,
+        None,
+        "lane-ended",
+        actor,
+        &json!({
+            "lane": lane.name,
+            "job": lane.role,
+            "state": lane.state,
+            "exit": lane.exit,
+            "reason": "stalled",
+            "silent_secs": silent_secs,
+            "empty_log": empty_log,
+            "tail": tail,
+        }),
+    )?;
+    Ok(true)
+}
+
+/// Close every finished or stalled scheduled job lane (`issue == 0`) in `listed`, logging a `lane-ended` event
+/// with the end of its output (scrubbed of the repo's private names).
+///
+/// Live job lanes are fingerprinted on every pass: a lane with an empty log past the startup timeout or unchanged
+/// output past `stall_timeout_secs` is closed and logged with `reason: "stalled"`. `stall_timeout_secs = 0` turns
+/// stall reaping off for that repo. Returns the closed lanes' names. A lane that fails to close is left for the
+/// next pass, without an event.
 pub(crate) fn harvest_job_lanes(
     cfg: &Config,
     lanes: &dyn LaneRunner,
@@ -802,16 +871,28 @@ pub(crate) fn harvest_job_lanes(
     listed: &[LaneInfo],
     actor: &str,
 ) -> Result<Vec<String>> {
+    let now = Store::now_ts();
+    let live_job_names: Vec<&str> = listed
+        .iter()
+        .filter(|l| is_job_lane(l) && l.is_live())
+        .map(|l| l.name.as_str())
+        .collect();
+    store.lane_watch_prune_jobs(&live_job_names)?;
+
     let mut closed = Vec::new();
-    for lane in listed.iter().filter(|l| is_job_lane(l) && !l.is_live()) {
-        let tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
+    for lane in listed.iter().filter(|l| is_job_lane(l)) {
+        if lane.is_live() {
+            if reap_stalled_job_lane(cfg, lanes, store, lane, now, actor)? {
+                closed.push(lane.name.clone());
+            }
+            continue;
+        }
+        let raw_tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
         if lanes.close_lane(&lane.name).is_err() {
             continue;
         }
         let repo = lane.repo.as_deref().unwrap_or("drover");
-        let tail = cfg.repo.get(repo).map_or(tail.clone(), |r| r.scrub(&tail));
-        let skip = tail.trim().chars().count().saturating_sub(1200);
-        let tail: String = tail.trim().chars().skip(skip).collect();
+        let tail = format_job_tail(cfg, repo, &raw_tail);
         store.append_event(
             repo,
             None,
@@ -832,7 +913,7 @@ pub(crate) fn harvest_job_lanes(
 
 /// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
 ///
-/// Finished job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
+/// Finished and stalled job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
 /// `max_job_lanes` live job lanes per repo: a due job past the cap reports `deferred` and stays due, so the next
 /// tick starts it once a slot frees up.
 pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<JobRunReport>> {
@@ -842,11 +923,19 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
 
     // `None` when shed can't list lanes: then no agent job spawns, as drover can't tell how many already run.
     let listed = svc.list_lanes(None).ok();
-    if let Some(all) = &listed {
-        drop(svc.harvest_listed_job_lanes(all, actor));
-    }
-    let live_job_lanes: Option<Vec<LaneInfo>> =
-        listed.map(|all| all.into_iter().filter(|l| is_job_lane(l) && l.is_live()).collect());
+    let harvested: HashSet<String> = match &listed {
+        Some(all) => svc
+            .harvest_listed_job_lanes(all, actor)
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        None => HashSet::new(),
+    };
+    let live_job_lanes: Option<Vec<LaneInfo>> = listed.map(|all| {
+        all.into_iter()
+            .filter(|l| is_job_lane(l) && l.is_live() && !harvested.contains(&l.name))
+            .collect()
+    });
 
     let mut reports = Vec::new();
     for name in targets {
@@ -1011,18 +1100,24 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         jname, jcfg.kind, rcfg.integration
                     )
                 });
+                let (agent, model, effort) = resolve_job_agent(rcfg, jcfg);
+                let accounts = LaneAccounts {
+                    default: cfg_all.default_account.as_deref(),
+                    rotation: &cfg_all.accounts,
+                };
                 let spawn_res = worktrees.prepare_job(&name, rcfg, jname).and_then(|cwd| {
                     let mcp_servers = lane_mcp_servers(&cwd, &rcfg.mcp)?;
+                    let account = svc.with_store(|s| accounts.for_spawn(s, &agent, rcfg.account.as_deref()))?;
                     svc.spawn_job_lane(&SpawnSpec {
                         name: lane_name.clone(),
                         repo: name.clone(),
                         issue: 0,
                         role: jname.clone(),
                         cwd,
-                        agent: rcfg.agent.clone(),
-                        model: rcfg.model.clone(),
-                        effort: rcfg.effort.clone(),
-                        account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
+                        agent,
+                        model,
+                        effort,
+                        account,
                         prompt,
                         env: rcfg.lane_env(),
                         mcp_servers,
@@ -1030,12 +1125,19 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 });
                 let (status, detail) = match spawn_res {
                     Ok(lane) => {
+                        let now = Store::now_ts();
+                        let fp = fingerprint(&lane.state, "");
+                        drop(svc.with_store(|s| {
+                            s.lane_watch_forget(&lane.name)?;
+                            let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
+                            Ok(())
+                        }));
                         if let Some(running) = repo_job_lanes.as_mut() {
                             running.push(lane.name.clone());
                         }
                         ("spawned".into(), lane.name)
                     }
-                    Err(e) => ("error".into(), e.to_string()),
+                    Err(e) => ("error".into(), format!("{e:#}")),
                 };
                 drop(svc.append_event(
                     &name,
@@ -1054,6 +1156,20 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
         }
     }
     Ok(reports)
+}
+
+/// Agent, model and effort for a scheduled job lane: uses the repo's configured `agent` / `model` / `effort`
+/// unless the job explicitly overrides them. When a job overrides `agent` to a different agent without setting
+/// `model`, the repo's `model` is not carried over so an incompatible model is never passed to the override agent.
+fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, Option<String>, Option<String>) {
+    let job_agent = jcfg.agent.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (agent, model) = match job_agent {
+        Some(a) if a != rcfg.agent => (a.to_string(), jcfg.model.clone()),
+        Some(a) => (a.to_string(), jcfg.model.clone().or_else(|| rcfg.model.clone())),
+        None => (rcfg.agent.clone(), jcfg.model.clone().or_else(|| rcfg.model.clone())),
+    };
+    let effort = jcfg.effort.clone().or_else(|| rcfg.effort.clone());
+    (agent, model, effort)
 }
 
 /// Why agent job lane `lane_name` must wait, or `None` when it may spawn now. `running` lists the repo's live job

@@ -108,7 +108,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         changed_at INTEGER NOT NULL,
         nudged INTEGER NOT NULL DEFAULT 0,
         respawns INTEGER NOT NULL DEFAULT 0,
-        since INTEGER NOT NULL DEFAULT 0
+        since INTEGER NOT NULL DEFAULT 0,
+        is_job INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS active_accounts (
@@ -173,6 +174,7 @@ impl Store {
         add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
         add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
         add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
 
@@ -1307,6 +1309,32 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Records scheduled job lane `lane`'s output `fingerprint` at `now` and returns its watch: `changed_at`
+    /// moves to `now` when the fingerprint differs from the last one (or the lane is new).
+    pub(crate) fn lane_watch_observe_job(&self, lane: &str, fingerprint: &str, now: i64) -> Result<LaneWatch> {
+        self.conn.execute(
+            "INSERT INTO lane_watch (lane, fingerprint, changed_at, since, is_job) VALUES (?1, ?2, ?3, ?3, 1)
+             ON CONFLICT(lane) DO UPDATE SET
+                changed_at = CASE WHEN fingerprint = excluded.fingerprint THEN changed_at ELSE excluded.changed_at END,
+                fingerprint = excluded.fingerprint,
+                is_job = 1",
+            params![lane, fingerprint, now],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT changed_at, nudged, respawns FROM lane_watch WHERE lane = ?1",
+                params![lane],
+                |r| {
+                    Ok(LaneWatch {
+                        changed_at: r.get(0)?,
+                        nudged: r.get(1)?,
+                        respawns: r.get(2)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
     /// Forgets `lane`'s watch: it ended, was escalated, or moved account.
     pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
         self.conn
@@ -1314,13 +1342,29 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets every watch whose lane no queue entry holds any more, however the entry let go of it (harvest, park,
-    /// merge, a CLI verb), so a later lane under the same name starts with no nudge and no respawns.
+    /// Forgets every issue-lane watch whose lane no queue entry holds any more, however the entry let go of it
+    /// (harvest, park, merge, a CLI verb), so a later lane under the same name starts with no nudge and no
+    /// respawns. Scheduled job lane watches (`is_job = 1`) are pruned separately by [`Self::lane_watch_prune_jobs`].
     pub(crate) fn lane_watch_prune(&self) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM lane_watch WHERE lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
+            "DELETE FROM lane_watch WHERE is_job = 0 AND lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
             [],
         )?;
+        Ok(())
+    }
+
+    /// Forgets every scheduled job lane watch whose lane is no longer live in Shed, so the next run of that job
+    /// starts with a fresh silence clock.
+    pub(crate) fn lane_watch_prune_jobs(&self, live_job_lanes: &[&str]) -> Result<()> {
+        if live_job_lanes.is_empty() {
+            self.conn.execute("DELETE FROM lane_watch WHERE is_job = 1", [])?;
+        } else {
+            let names_json = serde_json::to_string(live_job_lanes)?;
+            self.conn.execute(
+                "DELETE FROM lane_watch WHERE is_job = 1 AND lane NOT IN (SELECT value FROM json_each(?1))",
+                params![names_json],
+            )?;
+        }
         Ok(())
     }
 

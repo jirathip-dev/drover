@@ -213,7 +213,11 @@ impl DroverService {
         let configured: BTreeSet<String> = cfg_all
             .repo
             .values()
-            .flat_map(|r| std::iter::once(&r.agent).chain(r.review_agent.as_ref()))
+            .flat_map(|r| {
+                std::iter::once(&r.agent)
+                    .chain(r.review_agent.as_ref())
+                    .chain(r.job.values().filter_map(|j| j.agent.as_ref()))
+            })
             .filter(|a| !a.trim().is_empty())
             .map(|a| provider_of(a))
             .collect();
@@ -807,17 +811,24 @@ impl DroverService {
             }
             None => cfg_all.repo.keys().cloned().collect(),
         };
-        let listed_lanes = self.lanes.list_lanes(None).ok();
-        if let Some(all) = &listed_lanes {
+        let mut listed_lanes = self.lanes.list_lanes(None).ok();
+        if let Some(all) = &mut listed_lanes {
             // Job lanes belong to no queue entry, so no repo drive below would ever close them.
-            if let Err(err) = self.harvest_listed_job_lanes(all, actor) {
-                drop(self.append_event(
-                    "drover",
-                    None,
-                    "job-harvest-failed",
-                    actor,
-                    &serde_json::json!({ "error": format!("{err:#}") }),
-                ));
+            match self.harvest_listed_job_lanes(all, actor) {
+                Ok(closed) if !closed.is_empty() => {
+                    let closed_set: HashSet<String> = closed.into_iter().collect();
+                    all.retain(|l| !closed_set.contains(&l.name));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    drop(self.append_event(
+                        "drover",
+                        None,
+                        "job-harvest-failed",
+                        actor,
+                        &serde_json::json!({ "error": format!("{err:#}") }),
+                    ));
+                }
             }
         }
         let live_lanes = listed_lanes.clone().unwrap_or_default();
@@ -1092,7 +1103,7 @@ impl DroverService {
         crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
     }
 
-    /// Close finished scheduled job lanes, then remove orphaned worktrees (never a live lane's).
+    /// Close finished or stalled scheduled job lanes, then remove orphaned worktrees (never a live lane's).
     /// When shed cannot list lanes, subagent worktree pruning and budget eviction of active/job worktrees are
     /// skipped so live lanes are never disrupted.
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
@@ -1102,9 +1113,10 @@ impl DroverService {
             Some(all) => self.harvest_listed_job_lanes(all, actor)?,
             None => Vec::new(),
         };
+        let harvested_set: HashSet<&str> = harvested.iter().map(String::as_str).collect();
         let live_cwds: Option<Vec<PathBuf>> = listed.map(|all| {
             all.iter()
-                .filter(|l| l.is_live() && !l.cwd.is_empty())
+                .filter(|l| l.is_live() && !l.cwd.is_empty() && !harvested_set.contains(l.name.as_str()))
                 .map(|l| PathBuf::from(&l.cwd))
                 .collect()
         });
@@ -1114,7 +1126,7 @@ impl DroverService {
         Ok(rep)
     }
 
-    /// Close the finished scheduled job lanes (`issue == 0`) in `listed`; see [`crate::ops::harvest_job_lanes`].
+    /// Close finished or stalled scheduled job lanes (`issue == 0`) in `listed`; see [`crate::ops::harvest_job_lanes`].
     pub(crate) fn harvest_listed_job_lanes(&self, listed: &[LaneInfo], actor: &str) -> Result<Vec<String>> {
         let cfg = self.read_cfg()?;
         self.with_store(|s| crate::ops::harvest_job_lanes(&cfg, self.lanes.as_ref(), s, listed, actor))

@@ -64,11 +64,10 @@ fn speed_job() -> RepoConfig {
     let job = ScheduledJobConfig {
         kind: "ratchet".into(),
         interval_secs: Some(7 * 86_400),
-        cmd: None,
         prompt: Some("Make drive, status and serve 100x faster.".into()),
-        enabled: true,
         ratchet: true,
         playbook: Some(Playbook::Perf),
+        ..ScheduledJobConfig::default()
     };
     RepoConfig {
         job: [("speed-app".to_string(), job)].into_iter().collect(),

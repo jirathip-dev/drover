@@ -159,6 +159,32 @@ pub struct ScheduledJobConfig {
     /// The playbook mark on the issue a ratchet job files: `perf` or `refactor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playbook: Option<Playbook>,
+    /// Optional agent override for this job's lane (defaults to the repo's `agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Optional model override for this job's lane (defaults to the repo's `model` when using the repo's `agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort override for this job's lane (defaults to the repo's `effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl Default for ScheduledJobConfig {
+    fn default() -> Self {
+        Self {
+            kind: default_job_kind(),
+            interval_secs: None,
+            cmd: None,
+            prompt: None,
+            enabled: default_true(),
+            ratchet: false,
+            playbook: None,
+            agent: None,
+            model: None,
+            effort: None,
+        }
+    }
 }
 
 /// A ratchet job issue's playbook. `perf`: its PR's baseline is the `ratchet` check part's row (`NO_BASELINE`
@@ -867,8 +893,11 @@ fn default_max_rounds() -> u32 {
     3
 }
 
+/// Default silence timeout before a lane is considered stalled (20 minutes).
+pub(crate) const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1200;
+
 fn default_stall_timeout_secs() -> u64 {
-    1200
+    DEFAULT_STALL_TIMEOUT_SECS
 }
 
 fn default_spike_timebox_secs() -> u64 {

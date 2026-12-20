@@ -52,6 +52,37 @@ pub(crate) enum StallStep {
     Escalate,
 }
 
+/// Early startup silence timeout (seconds) for a scheduled job lane (`issue == 0`) that has produced no output yet.
+pub(crate) const JOB_EMPTY_LOG_TIMEOUT_SECS: u64 = 300;
+
+/// Silence timeout in seconds for a live scheduled job lane (`issue == 0`), or `0` when stall watching is off.
+///
+/// A job lane with an empty log uses the shorter startup timeout (`JOB_EMPTY_LOG_TIMEOUT_SECS`, capped by
+/// `stall_timeout_secs` when that is smaller); once it has output, unchanged output is reaped after
+/// `stall_timeout_secs`.
+#[must_use]
+pub(crate) fn job_stall_timeout_secs(stall_timeout_secs: u64, empty_log: bool) -> u64 {
+    if stall_timeout_secs == 0 {
+        0
+    } else if empty_log {
+        stall_timeout_secs.min(JOB_EMPTY_LOG_TIMEOUT_SECS)
+    } else {
+        stall_timeout_secs
+    }
+}
+
+/// Whether a live scheduled job lane has been silent long enough to reap, returning its silence duration in seconds.
+#[must_use]
+pub(crate) fn job_lane_stalled(watch: &LaneWatch, now: i64, stall_timeout_secs: u64, empty_log: bool) -> Option<i64> {
+    let timeout_secs = job_stall_timeout_secs(stall_timeout_secs, empty_log);
+    if timeout_secs == 0 {
+        return None;
+    }
+    let timeout = i64::try_from(timeout_secs).unwrap_or(i64::MAX);
+    let silent_secs = now.saturating_sub(watch.changed_at);
+    (silent_secs >= timeout).then_some(silent_secs)
+}
+
 /// The step for a lane last changed at `watch.changed_at`, at `now`: nothing until `timeout_secs` of silence, then a
 /// nudge, then (silent a timeout after the nudge) a respawn while fewer than `max_rounds` were spent, then an
 /// owner ask. A `timeout_secs` of `0` turns the watch off.
@@ -340,6 +371,21 @@ mod tests {
             StallStep::Fine,
             "0 turns it off"
         );
+    }
+
+    #[test]
+    fn job_lane_stall_uses_empty_log_startup_timeout_and_stall_timeout_secs() {
+        assert_eq!(job_stall_timeout_secs(1200, true), JOB_EMPTY_LOG_TIMEOUT_SECS);
+        assert_eq!(job_stall_timeout_secs(1200, false), 1200);
+        assert_eq!(job_stall_timeout_secs(120, true), 120);
+        assert_eq!(job_stall_timeout_secs(0, true), 0);
+        assert_eq!(job_stall_timeout_secs(0, false), 0);
+
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 299, 1200, true), None);
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 300, 1200, true), Some(300));
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 1199, 1200, false), None);
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 1200, 1200, false), Some(1200));
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 99_999, 0, true), None);
     }
 
     #[test]
