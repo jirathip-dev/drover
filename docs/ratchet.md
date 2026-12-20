@@ -104,7 +104,31 @@ drover ratchet file drover 3320 --kind idea --share 40x --title "drive: projecti
 and records `ratchet-filed`. Ideas of 10x or more (half the code, or `all`) go ahead of every other queued idea, the
 rest after them; each group is ordered by share, biggest first. Other queue entries keep their places.
 
-## Not in S1
+## Setup gaps and the daily `setup` job (S2)
 
-The gap registry and `setup` job (S2), the Setup screen (S3), each job's file, prompt and built-in recipe
-(S4–S8), `--kind removal` and `--kind counterexample`, `RATCHET_LANE`, and the network leg (S9).
+Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) is declared once in `crates/core/needs/*.toml`
+and collected by `crates/core/build.rs` into the `Need` enum and `needs::path(Need)`. A unit test enforces that no
+non-test code in `crates/core/src/` names those paths literally outside `needs.rs`.
+
+`drover setup scan <repo>` (and the built-in daily `setup` job) evaluates each applicable need, checks configured
+ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any tools in
+`.agents/tools.toml`). It records one `setup-scanned` event holding the full gap list.
+
+- Required repo gaps file `setup: <repo> <id>` once (deduped by open issue title/marker, queued at end).
+- Required tool gaps (`scope = "tool"`) route to the tool's attached fleet (`setup: <tool-fleet> <tool>:<id>`), so
+  multiple callers keep a single issue. Unattached tools are listed on `/api/v1/setup` and `drover setup ls` only.
+- With `close_gone = true` (the `setup` default), a gap that disappears on a later scan comments `gap fixed at <sha7>`,
+  closes the issue, and logs a `gap-closed` event.
+- `GET /api/v1/setup`, `drover setup ls`, `drover ratchet setup`, and `drover doctor` read the latest stored
+  `setup-scanned` events without touching git or spawning subprocesses.
+
+```sh
+drover setup scan drover --items                             # scan checkout and print fileable JSONL items
+drover setup ls --repo drover                                # read-only view from last setup-scanned event
+drover ratchet setup --repo drover                           # same read-only view (or pass --scan / --items)
+```
+
+## Not yet in S1–S2
+
+The Setup UI screen (S3), each job's file, prompt and built-in recipe (S4–S8), `--kind removal` and
+`--kind counterexample`, `RATCHET_LANE`, and the network leg (S9).

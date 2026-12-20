@@ -1,0 +1,9 @@
+feature = "shed"
+when = { always = true }
+
+[[need]]
+id = "shed-tool"
+kind = "tool"
+tool = "shed"
+fix = "install shed so drover can run agent lanes"
+required = false

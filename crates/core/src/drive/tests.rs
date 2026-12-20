@@ -143,7 +143,7 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
                 lanes: &lanes,
                 host_tools: &[],
                 policy_file: None,
-                store: &store,
+                store: crate::db::StoreAccess::Direct(&store),
                 accounts: LaneAccounts::default(),
             };
             ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), false)?;

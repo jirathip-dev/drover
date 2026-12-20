@@ -23,6 +23,7 @@ fn lane(name: &str, issue: u64, state: &str) -> LaneInfo {
         exit: None,
         acp: None,
         account: None,
+        ..LaneInfo::default()
     }
 }
 
@@ -411,6 +412,98 @@ fn worktree_hold_releases_a_squash_merged_head_once_its_branch_is_pruned() -> Re
         worktree_hold(&wt, Some("0123abc")).is_some(),
         "another head is still held"
     );
+    drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}
+
+fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
+    let claude_wts = bare.join(".claude/worktrees");
+    std::fs::create_dir_all(&claude_wts)?;
+    let wt = claude_wts.join(name);
+    let wt_s = wt.to_string_lossy().into_owned();
+    sh_git(bare, &["worktree", "add", "--detach", &wt_s, "origin/staging"], &[])?;
+    Ok(wt)
+}
+
+#[test]
+fn clean_prunes_orphaned_claude_worktrees_on_apply_only() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("drv-clean-claude-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&root)?;
+    let (origin, work) = fixture(&root)?;
+    let bare = work.join("demo/repo.git");
+    let orphan = add_claude_worktree(&bare, "agent-orphan")?;
+    let live = add_claude_worktree(&bare, "agent-live")?;
+
+    let (svc, lanes) = clean_service(&origin, &work)?;
+    lanes.with_state(|s| {
+        let mut l = lane("drv-demo-sub", 99, "running");
+        l.cwd = live.to_string_lossy().into_owned();
+        s.lanes.insert(l.name.clone(), l);
+    })?;
+
+    let dry = svc.clean(Some("demo"), false, WIP_STALE_DAYS, "test")?;
+    assert!(dry
+        .worktrees
+        .iter()
+        .any(|i| i.target.ends_with("agent-orphan") && !i.done));
+    assert!(!dry.worktrees.iter().any(|i| i.target.ends_with("agent-live")));
+    assert!(orphan.exists(), "dry run removes nothing");
+
+    let done = svc.clean(Some("demo"), true, WIP_STALE_DAYS, "test")?;
+    assert!(done
+        .worktrees
+        .iter()
+        .any(|i| i.target.ends_with("agent-orphan") && i.done && i.error.is_none()));
+    assert!(!orphan.exists() && live.exists());
+    let wt_list = sh_git(&bare, &["worktree", "list", "--porcelain"], &[])?;
+    assert!(!wt_list.contains("agent-orphan") && wt_list.contains("agent-live"));
+
+    drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}
+
+#[test]
+fn clean_holds_dirty_and_unpushed_claude_worktrees() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("drv-clean-claude-hold-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&root)?;
+    let (origin, work) = fixture(&root)?;
+    let bare = work.join("demo/repo.git");
+
+    let clean_wt = add_claude_worktree(&bare, "agent-clean")?;
+    let dirty_wt = add_claude_worktree(&bare, "agent-dirty")?;
+    let unpushed_wt = add_claude_worktree(&bare, "agent-unpushed")?;
+    std::fs::write(dirty_wt.join("wip.txt"), "unsaved\n")?;
+    sh_git(&unpushed_wt, &["commit", "--allow-empty", "-m", "subagent wip"], &[])?;
+
+    let (svc, _lanes) = clean_service(&origin, &work)?;
+    let done = svc.clean(Some("demo"), true, WIP_STALE_DAYS, "test")?;
+
+    assert!(done
+        .worktrees
+        .iter()
+        .any(|i| i.target.ends_with("agent-clean") && i.done && i.error.is_none()));
+    assert!(!done.worktrees.iter().any(|i| i.target.ends_with("agent-dirty")));
+    assert!(!done.worktrees.iter().any(|i| i.target.ends_with("agent-unpushed")));
+    assert!(
+        done.held
+            .iter()
+            .any(|i| i.target.ends_with("agent-dirty") && i.why.contains("uncommitted changes")),
+        "dirty subagent worktree must be held: {:?}",
+        done.held
+    );
+    assert!(
+        done.held
+            .iter()
+            .any(|i| i.target.ends_with("agent-unpushed") && i.why.contains("1 commit(s) not on origin")),
+        "unpushed subagent worktree must be held: {:?}",
+        done.held
+    );
+    assert!(!clean_wt.exists(), "clean orphaned subagent worktree must be removed");
+    assert!(dirty_wt.exists(), "dirty subagent worktree must be kept");
+    assert!(unpushed_wt.exists(), "unpushed subagent worktree must be kept");
+
     drop(std::fs::remove_dir_all(&root));
     Ok(())
 }

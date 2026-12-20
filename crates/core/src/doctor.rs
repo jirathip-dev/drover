@@ -292,18 +292,20 @@ fn gatekeeper_checks(cfg: &Config) -> Vec<Check> {
             if let Some(cmd) = r.check_cmd.as_deref().filter(|c| !c.trim().is_empty()) {
                 return Check::ok(label, format!("check_cmd `{cmd}`"));
             }
-            if git_ok(&bare, &["cat-file", "-e", &at(".gatekeeper/run")]) {
-                return Check::ok(label, "pinned `./.gatekeeper/run check`");
+            let gk_run = crate::needs::path(crate::needs::Need::GatekeeperRun);
+            let gk_cfg = crate::needs::path(crate::needs::Need::GatekeeperConfig);
+            if git_ok(&bare, &["cat-file", "-e", &at(gk_run)]) {
+                return Check::ok(label, format!("pinned `{}`", crate::needs::gatekeeper_check_cmd()));
             }
-            if git_ok(&bare, &["cat-file", "-e", &at(".gatekeeper/config.toml")]) {
+            if git_ok(&bare, &["cat-file", "-e", &at(gk_cfg)]) {
                 return if global {
                     Check::ok(label, "`gatekeeper check` (from PATH)")
                 } else {
                     Check::new(
                         label,
                         Status::Fail,
-                        "has .gatekeeper/config.toml but no `.gatekeeper/run` and no `gatekeeper` on PATH: its gate never runs",
-                        Some("install gatekeeper, or commit the pinned `.gatekeeper/run` wrapper".into()),
+                        format!("has {gk_cfg} but no `{gk_run}` and no `gatekeeper` on PATH: its gate never runs"),
+                        Some(format!("install gatekeeper, or commit the pinned `{gk_run}` wrapper")),
                     )
                 };
             }
@@ -311,7 +313,7 @@ fn gatekeeper_checks(cfg: &Config) -> Vec<Check> {
                 label,
                 Status::Warn,
                 "no gatekeeper and no check_cmd: checks fall back to cargo defaults",
-                Some(format!("set `check_cmd` under [repo.{name}] or add .gatekeeper/")),
+                Some(format!("set `check_cmd` under [repo.{name}] or add `{gk_cfg}`")),
             )
         })
         .collect()
@@ -474,10 +476,30 @@ pub(crate) fn worktree_check(repo: &str, repo_dir: &Path, entries: &[QueueEntry]
     )
 }
 
-/// Run every check against `entries` (every queue entry). Takes no store: the checks shell out and wait on
-/// sockets for seconds, so the caller reads the queue and lets go of the store before calling this.
+/// One `Warn` row per required gap from each repo's last `setup-scanned` event (read-only).
+pub(crate) fn setup_gap_checks(setup: &crate::setup_scan::SetupSnapshot) -> Vec<Check> {
+    let mut out = Vec::new();
+    for repo in &setup.repos {
+        for gap in repo.gaps.iter().filter(|g| g.required) {
+            out.push(Check::new(
+                format!("setup {} {}", repo.repo, gap.id),
+                Status::Warn,
+                gap.gap.clone(),
+                Some(gap.fix.clone()),
+            ));
+        }
+    }
+    out
+}
+
+/// Run every check against `entries` (every queue entry) and the last stored `setup-scanned` snapshot.
+/// Takes no store: the checks shell out and wait on sockets for seconds, so the caller reads the store first.
 #[must_use]
-pub fn run(cfg: &Config, entries: &[QueueEntry]) -> DoctorReport {
+pub(crate) fn run_with_setup(
+    cfg: &Config,
+    entries: &[QueueEntry],
+    setup: &crate::setup_scan::SetupSnapshot,
+) -> DoctorReport {
     let mut checks = shed_checks(cfg);
     checks.extend(anvil_checks(cfg));
     checks.extend(gatekeeper_checks(cfg));
@@ -487,7 +509,14 @@ pub fn run(cfg: &Config, entries: &[QueueEntry]) -> DoctorReport {
             .keys()
             .map(|name| worktree_check(name, &cfg.work_dir.join(name), entries)),
     );
+    checks.extend(setup_gap_checks(setup));
     DoctorReport { checks }
+}
+
+/// Run every check against `entries` (every queue entry), without stored setup gaps.
+#[must_use]
+pub fn run(cfg: &Config, entries: &[QueueEntry]) -> DoctorReport {
+    run_with_setup(cfg, entries, &crate::setup_scan::SetupSnapshot::default())
 }
 
 #[cfg(test)]

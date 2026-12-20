@@ -2,6 +2,7 @@
 //!
 //! - shed lanes that are no longer live, whose queued issue is terminal or has moved on to another lane;
 //! - issue worktrees with no queued or in-flight issue, unless dirty, unpushed or a live lane's cwd;
+//! - orphaned subagent worktrees under `repo.git/.claude/worktrees/*`, unless dirty, unpushed or owned by a live lane;
 //! - remote `drover/issue-N` branches whose issue is merged, closed or dequeued-and-closed on the host, with no
 //!   open PR and no live lane (an open issue drover never queued keeps its branch: it may be someone's work;
 //!   a branch whose issue did not merge through drover is kept unless its tip is on the integration branch);
@@ -12,13 +13,14 @@
 
 use crate::config::RepoConfig;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
-use crate::ops::remove_worktree_dir;
+use crate::ops::{claude_worktree_is_live, claude_worktrees, is_live_cwd, prune_git_worktrees, remove_worktree_dir};
 use crate::service::DroverService;
 use crate::worktree::git_with_auth;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 /// Prefix of drover's issue branches.
 pub(crate) const ISSUE_BRANCH_PREFIX: &str = "drover/issue-";
@@ -137,7 +139,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// Why worktree `wt` must be kept even though no issue needs it: uncommitted or unpushed work. `merged_head` is
 /// the PR head its issue merged at: a squash merge leaves those commits off every remote branch once the PR
 /// branch is pruned, but the host took them as the PR head and landed them, so that exact HEAD is not held.
-fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<String> {
+pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<String> {
     let Some(status) = git(wt, &["status", "--porcelain"]) else {
         return Some("not a readable git worktree".into());
     };
@@ -240,7 +242,7 @@ impl DroverService {
             .lane_runner()
             .list_lanes(None)
             .map_err(|e| anyhow!("can't list shed lanes, so clean can't tell what is live: {e:#}"))?;
-        let entries = self.with_store(|s| s.queue_list(None, true))?;
+        let entries = self.with_read_store(|s| s.queue_list(None, true))?;
         let mut rep = CleanReport {
             dry_run: !apply,
             ..CleanReport::default()
@@ -306,10 +308,14 @@ impl DroverService {
         apply: bool,
         rep: &mut CleanReport,
     ) {
+        let live_cwds: Vec<PathBuf> = lanes
+            .iter()
+            .filter(|l| l.is_live() && !l.cwd.is_empty())
+            .map(|l| PathBuf::from(&l.cwd))
+            .collect();
         for (n, wt) in issue_worktrees(repo_dir) {
             let wt_s = wt.to_string_lossy().into_owned();
-            let lane_cwd = lanes.iter().any(|l| l.is_live() && Path::new(&l.cwd) == wt);
-            if issue_active(repo, n, entries, lanes) || lane_cwd {
+            if issue_active(repo, n, entries, lanes) || is_live_cwd(&live_cwds, &wt) {
                 continue;
             }
             let merged_head = entries
@@ -333,6 +339,52 @@ impl DroverService {
                 }
             }
             rep.worktrees.push(it);
+        }
+
+        Self::clean_claude_worktrees(repo, repo_dir, bare, &live_cwds, apply, rep);
+    }
+
+    fn clean_claude_worktrees(
+        repo: &str,
+        repo_dir: &Path,
+        bare: &Path,
+        live_cwds: &[PathBuf],
+        apply: bool,
+        rep: &mut CleanReport,
+    ) {
+        let now = SystemTime::now();
+        for (_name, wt) in claude_worktrees(bare) {
+            if claude_worktree_is_live(repo_dir, bare, &wt, live_cwds, now) {
+                continue;
+            }
+            let wt_s = wt.to_string_lossy().into_owned();
+            if let Some(why) = worktree_hold(&wt, None) {
+                rep.held.push(item(
+                    repo,
+                    wt_s,
+                    format!("orphaned subagent worktree under repo.git/.claude/worktrees, but it has {why}"),
+                ));
+                continue;
+            }
+            let mut it = item(
+                repo,
+                wt_s,
+                "orphaned subagent worktree under repo.git/.claude/worktrees",
+            );
+            if apply {
+                if remove_worktree_dir(bare, &wt) {
+                    it.done = true;
+                } else {
+                    it.error = Some("the folder is still there".into());
+                }
+            }
+            rep.worktrees.push(it);
+        }
+        if apply
+            && bare.exists()
+            && (bare.join("worktrees").exists() || bare.join(".claude").join("worktrees").exists())
+        {
+            prune_git_worktrees(bare);
         }
     }
 

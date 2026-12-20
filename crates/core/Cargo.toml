@@ -24,5 +24,9 @@ sha2.workspace = true
 shed-client.workspace = true
 toml.workspace = true
 
+[build-dependencies]
+serde.workspace = true
+toml.workspace = true
+
 [dev-dependencies]
 shed-client = { workspace = true, features = ["fake"] }

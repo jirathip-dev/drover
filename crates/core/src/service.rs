@@ -1,6 +1,6 @@
 use crate::amend::{self, AmendReport};
 use crate::config::{Config, RepoConfig};
-use crate::db::Store;
+use crate::db::{Store, StoreAccess};
 use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
@@ -8,10 +8,11 @@ use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::model::{
     AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr,
-    IssueStage, LandHold, LaneInfo, QueueEntry, RepoStatus, StatusSnapshot, FLEET_SCOPE,
+    IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, StatusSnapshot, DEFAULT_DONE_HOURS,
+    FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
-use crate::shed::{provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{is_drover_lane_name, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
@@ -35,13 +36,16 @@ pub struct DroverService {
     config: RwLock<Config>,
     config_path: Option<PathBuf>,
     store: Arc<Mutex<Store>>,
-    /// Query-only connection for the dashboard reads, so they never wait on `store` while a drive holds it
-    /// through minutes of checks. `None` (in-memory store) reads through `store`.
+    /// Query-only connection for read-only endpoints so they never contend with `store` writes.
+    /// `None` (in-memory store) reads through `store`.
     read_store: Option<Mutex<Store>>,
     lanes: Arc<dyn LaneRunner>,
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
+    /// In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
+    /// takes the write lock once initialized.
+    cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     /// Send pushes on the calling thread instead of a background one (tests).
     push_inline: bool,
@@ -73,6 +77,7 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock: Some(drive_lock_path(&config_state_db)),
@@ -98,6 +103,7 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock: None,
@@ -128,6 +134,13 @@ impl DroverService {
         self.push_transport = transport;
         self.push_inline = true;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_config(&self, cfg: Config) -> Result<()> {
+        let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+        *guard = cfg;
+        Ok(())
     }
 
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
@@ -213,7 +226,11 @@ impl DroverService {
         let configured: BTreeSet<String> = cfg_all
             .repo
             .values()
-            .flat_map(|r| std::iter::once(&r.agent).chain(r.review_agent.as_ref()))
+            .flat_map(|r| {
+                std::iter::once(&r.agent)
+                    .chain(r.review_agent.as_ref())
+                    .chain(r.job.values().filter_map(|j| j.agent.as_ref()))
+            })
             .filter(|a| !a.trim().is_empty())
             .map(|a| provider_of(a))
             .collect();
@@ -231,11 +248,18 @@ impl DroverService {
     }
 
     pub fn status(&self) -> Result<StatusSnapshot> {
-        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        self.status_with_done_hours(DEFAULT_DONE_HOURS)
+    }
+
+    /// Full daemon status snapshot, with `recent_done` populated for the past `done_hours` hours.
+    pub fn status_with_done_hours(&self, done_hours: u64) -> Result<StatusSnapshot> {
+        let mut active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
         let listed_accounts = self.list_accounts()?;
         self.with_read_store(|store| {
+            enrich_lanes(store, &mut active_lanes, None)?;
             let all_asks = store.list_asks(None, true)?;
             let recent_events = store.recent_events(None, 30)?;
+            let recent_done = store.recent_done(None, done_hours)?;
             let mut repos = Vec::new();
             let cfg_all = self.read_cfg()?;
             for (name, rcfg) in &cfg_all.repo {
@@ -276,6 +300,7 @@ impl DroverService {
                 active_lanes,
                 open_asks: all_asks,
                 recent_events,
+                recent_done,
                 accounts,
             })
         })
@@ -283,6 +308,11 @@ impl DroverService {
 
     pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
         self.with_read_store(|s| s.queue_list(repo, include_terminal))
+    }
+
+    /// Recently merged issues within the past `done_hours` hours, newest first.
+    pub fn recent_done(&self, repo: Option<&str>, done_hours: u64) -> Result<Vec<RecentDoneItem>> {
+        self.with_read_store(|s| s.recent_done(repo, done_hours))
     }
 
     /// Queue `issue` of `repo`, after checking on the host that it is an issue that exists: a PR number or a
@@ -388,7 +418,7 @@ impl DroverService {
             return Err(anyhow!("amend needs one non-empty line of text"));
         }
         let _ = self
-            .with_store(|s| s.queue_get(repo, issue))?
+            .with_read_store(|s| s.queue_get(repo, issue))?
             .filter(|e| !e.stage.is_terminal())
             .ok_or_else(|| anyhow!("{repo}#{issue} is not queued or in flight: amend only changes live work"))?;
         let line = amend::amendment_line(&civil_date(Store::now_ts()), text);
@@ -454,7 +484,7 @@ impl DroverService {
         let mut rows = Vec::new();
         for name in targets {
             let rcfg = cfg_all.repo(&name)?;
-            let (entries, asks, hold) = self.with_store(|s| {
+            let (entries, asks, hold) = self.with_read_store(|s| {
                 Ok((
                     s.queue_list(Some(&name), true)?,
                     s.list_asks(Some(&name), true)?,
@@ -480,17 +510,21 @@ impl DroverService {
         Ok(rows)
     }
 
-    /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees).
+    /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees, setup gaps).
     pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
         let cfg_all = self.read_cfg()?;
-        // Only the queue read holds the store: the checks take seconds and drive, the API and amend need it.
-        let entries = self.with_store(|s| s.queue_list(None, true))?;
-        Ok(crate::doctor::run(&cfg_all, &entries))
+        // Only the queue/setup read holds the read store: the checks take seconds and drive, the API and amend need it.
+        let (entries, setup) = self.with_read_store(|s| {
+            let entries = s.queue_list(None, true)?;
+            let setup = crate::setup_scan::snapshot_from_store(s, &cfg_all, None)?;
+            Ok((entries, setup))
+        })?;
+        Ok(crate::doctor::run_with_setup(&cfg_all, &entries, &setup))
     }
 
     /// Every merge hold in place (`drover land status`).
     pub fn land_holds(&self) -> Result<Vec<LandHold>> {
-        self.with_store(Store::land_holds)
+        self.with_read_store(Store::land_holds)
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
@@ -514,11 +548,92 @@ impl DroverService {
     }
 
     pub fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
-        self.lanes.list_lanes(repo)
+        let mut lanes = self.lanes.list_lanes(repo)?;
+        self.with_read_store(|store| enrich_lanes(store, &mut lanes, repo))?;
+        Ok(lanes)
     }
 
     pub fn read_lane_tail(&self, name: &str, lines: usize) -> Result<String> {
         self.lanes.read_lane(name, lines)
+    }
+
+    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a
+    /// partial round nor respawns it until unparked), and emit a `lane-stopped` workflow event.
+    pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to stop non-drover session `{name}`: lane name must start with `drv-`"
+            ));
+        }
+        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        // Detach and park before Shed emits Reply/Exited so a woken drive tick never harvests or respawns the lane.
+        let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
+        if let Err(err) = self.lanes.stop_lane(name) {
+            if let Some(ref snap) = stopped {
+                drop(self.with_store(|s| s.queue_restore_stopped_lane(name, snap)));
+            }
+            return Err(err);
+        }
+        let parked = stopped.as_ref().is_some_and(|s| s.parked);
+        if let Some(snap) = stopped {
+            repo = repo.or(Some(snap.repo));
+            issue = issue.or(Some(snap.issue));
+        }
+        let repo_name = repo.unwrap_or_else(|| "drover".into());
+        self.with_store(|s| {
+            s.lane_watch_forget(name)?;
+            s.append_event(
+                &repo_name,
+                issue,
+                "lane-stopped",
+                actor,
+                &serde_json::json!({"lane": name, "action": "stop", "parked": parked}),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the
+    /// next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
+    pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to kill non-drover session `{name}`: lane name must start with `drv-`"
+            ));
+        }
+        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        self.lanes.kill_lane(name)?;
+        self.with_store(|s| {
+            s.lane_watch_forget(name)?;
+            if let Some((q_repo, q_issue)) = s.queue_clear_lane(name)? {
+                repo = repo.or(Some(q_repo));
+                issue = issue.or(Some(q_issue));
+            }
+            let repo_name = repo.unwrap_or_else(|| "drover".into());
+            s.append_event(
+                &repo_name,
+                issue,
+                "lane-killed",
+                actor,
+                &serde_json::json!({"lane": name, "action": "kill"}),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Best-effort lookup of `(repo, issue)` for a lane from Shed labels or active queue rows.
+    fn resolve_lane_target(&self, name: &str) -> (Option<String>, Option<u64>) {
+        if let Ok(lanes) = self.lanes.list_lanes(None) {
+            if let Some(lane) = lanes.into_iter().find(|l| l.name == name) {
+                if lane.repo.is_some() || lane.issue.is_some() {
+                    return (lane.repo, lane.issue);
+                }
+            }
+        }
+        if let Ok(Some((repo, issue))) = self.with_read_store(|s| s.queue_find_by_lane(name)) {
+            return (Some(repo), Some(issue));
+        }
+        (None, None)
     }
 
     pub fn create_ask(
@@ -549,7 +664,7 @@ impl DroverService {
         if !is_plain_file_name(name) {
             return Ok(None);
         }
-        let Some(ask) = self.with_store(|s| s.get_ask(id))? else {
+        let Some(ask) = self.with_read_store(|s| s.get_ask(id))? else {
             return Ok(None);
         };
         let Some(path) = ask
@@ -807,17 +922,24 @@ impl DroverService {
             }
             None => cfg_all.repo.keys().cloned().collect(),
         };
-        let listed_lanes = self.lanes.list_lanes(None).ok();
-        if let Some(all) = &listed_lanes {
+        let mut listed_lanes = self.lanes.list_lanes(None).ok();
+        if let Some(all) = &mut listed_lanes {
             // Job lanes belong to no queue entry, so no repo drive below would ever close them.
-            if let Err(err) = self.harvest_listed_job_lanes(all, actor) {
-                drop(self.append_event(
-                    "drover",
-                    None,
-                    "job-harvest-failed",
-                    actor,
-                    &serde_json::json!({ "error": format!("{err:#}") }),
-                ));
+            match self.harvest_listed_job_lanes(all, actor) {
+                Ok(closed) if !closed.is_empty() => {
+                    let closed_set: HashSet<String> = closed.into_iter().collect();
+                    all.retain(|l| !closed_set.contains(&l.name));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    drop(self.append_event(
+                        "drover",
+                        None,
+                        "job-harvest-failed",
+                        actor,
+                        &serde_json::json!({ "error": format!("{err:#}") }),
+                    ));
+                }
             }
         }
         let live_lanes = listed_lanes.clone().unwrap_or_default();
@@ -844,41 +966,31 @@ impl DroverService {
                 effective_cfg.max_in_flight = 0;
             }
             let host = self.host(&name)?;
-            // The asks this drive opened: diffed under the same store lock as the drive itself, so an ask an API
-            // caller or an overlapping drive opens (and pushes) is never counted here too.
-            let drive = self.with_store(|store| {
-                let before: HashSet<String> = store.list_asks(Some(&name), true)?.into_iter().map(|a| a.id).collect();
-                let rep = drive_repo_with_context(
-                    &name,
-                    &effective_cfg,
-                    store,
-                    host.as_ref(),
-                    self.lanes.as_ref(),
-                    self.worktrees.as_ref(),
-                    actor,
-                    &cfg_all.host_tools,
-                    cfg_all.policy_file.as_deref(),
-                    LaneAccounts {
-                        default: cfg_all.default_account.as_deref(),
-                        rotation: &cfg_all.accounts,
-                    },
-                    cfg.heavy.then_some(&mut heavy_slots),
-                );
-                let opened: Vec<AskRecord> = store
-                    .list_asks(Some(&name), true)?
-                    .into_iter()
-                    .filter(|a| !before.contains(&a.id))
-                    .collect();
-                Ok((rep, opened))
-            });
+            let mut opened = Vec::new();
+            // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
+            // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
+            let rep = drive_repo_with_context(
+                &name,
+                &effective_cfg,
+                StoreAccess::Locked(&self.store),
+                host.as_ref(),
+                self.lanes.as_ref(),
+                self.worktrees.as_ref(),
+                actor,
+                &cfg_all.host_tools,
+                cfg_all.policy_file.as_deref(),
+                LaneAccounts {
+                    default: cfg_all.default_account.as_deref(),
+                    rotation: &cfg_all.accounts,
+                },
+                cfg.heavy.then_some(&mut heavy_slots),
+                &mut opened,
+            );
+            // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+            for ask in &opened {
+                self.push_notify(&name, PushMessage::for_ask(ask));
+            }
             // One repo's failure is logged and skipped so the other repos still drive.
-            let rep = drive.and_then(|(rep, opened)| {
-                // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
-                for ask in &opened {
-                    self.push_notify(&name, PushMessage::for_ask(ask));
-                }
-                rep
-            });
             let mut rep = match rep {
                 Ok(rep) => rep,
                 Err(err) => {
@@ -964,13 +1076,20 @@ impl DroverService {
     }
 
     fn push_vapid_key(&self) -> Result<p256::SecretKey> {
-        let raw = if let Some(k) = self.with_store(Store::push_vapid_key)? {
+        if let Some(raw) = self.cached_vapid_key.read().ok().and_then(|g| g.clone()) {
+            return push::key_from_b64(&raw);
+        }
+        let raw = if let Some(k) = self.with_read_store(Store::push_vapid_key)? {
             k
         } else {
             let fresh = push::key_to_b64(&push::generate_key()?);
             self.with_store(|s| s.push_vapid_key_or_insert(&fresh))?
         };
-        push::key_from_b64(&raw)
+        let key = push::key_from_b64(&raw)?;
+        if let Ok(mut g) = self.cached_vapid_key.write() {
+            *g = Some(raw);
+        }
+        Ok(key)
     }
 
     /// Whether alerts are sent (a `[push] subject` is configured).
@@ -980,28 +1099,32 @@ impl DroverService {
 
     pub fn push_subscribe(&self, sub: &PushSubscription, actor: &str) -> Result<PushSubscription> {
         push::validate(sub)?;
-        let saved = self.with_store(|s| s.push_subscribe(sub))?;
         let label = sub.label.clone().unwrap_or_default();
-        self.append_event(
-            "drover",
-            None,
-            "push-subscribed",
-            actor,
-            &serde_json::json!({ "label": label }),
-        )?;
-        Ok(saved)
+        self.with_store(|s| {
+            let saved = s.push_subscribe(sub)?;
+            s.append_event(
+                "drover",
+                None,
+                "push-subscribed",
+                actor,
+                &serde_json::json!({ "label": label }),
+            )?;
+            Ok(saved)
+        })
     }
 
     pub fn push_unsubscribe(&self, endpoint: &str, actor: &str) -> Result<bool> {
-        let removed = self.with_store(|s| s.push_unsubscribe(endpoint))?;
-        if removed {
-            self.append_event("drover", None, "push-unsubscribed", actor, &serde_json::json!({}))?;
-        }
-        Ok(removed)
+        self.with_store(|s| {
+            let removed = s.push_unsubscribe(endpoint)?;
+            if removed {
+                s.append_event("drover", None, "push-unsubscribed", actor, &serde_json::json!({}))?;
+            }
+            Ok(removed)
+        })
     }
 
     pub fn push_subscriptions(&self) -> Result<Vec<PushSubscription>> {
-        self.with_store(Store::push_subscriptions)
+        self.with_read_store(Store::push_subscriptions)
     }
 
     /// Sends `msg` to every subscription in the background; a no-op when alerts are off or nobody subscribed.
@@ -1040,7 +1163,7 @@ impl DroverService {
     }
 
     pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
-        self.with_store(Store::list_agent_keys)
+        self.with_read_store(Store::list_agent_keys)
     }
 
     pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
@@ -1092,7 +1215,9 @@ impl DroverService {
         crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
     }
 
-    /// Close finished scheduled job lanes, then remove orphaned worktrees (never a live lane's).
+    /// Close finished or stalled scheduled job lanes, then remove orphaned worktrees (never a live lane's).
+    /// When shed cannot list lanes, subagent worktree pruning and budget eviction of active/job worktrees are
+    /// skipped so live lanes are never disrupted.
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let listed = self.lanes.list_lanes(None).ok();
@@ -1100,21 +1225,29 @@ impl DroverService {
             Some(all) => self.harvest_listed_job_lanes(all, actor)?,
             None => Vec::new(),
         };
-        let live_cwds: Vec<PathBuf> = listed
-            .unwrap_or_default()
-            .iter()
-            .filter(|l| l.is_live())
-            .map(|l| PathBuf::from(&l.cwd))
-            .collect();
-        let mut rep = self.with_store(|s| crate::ops::housekeep(&cfg_all, s, &live_cwds, actor))?;
+        let harvested_set: HashSet<&str> = harvested.iter().map(String::as_str).collect();
+        let live_cwds: Option<Vec<PathBuf>> = listed.map(|all| {
+            all.iter()
+                .filter(|l| l.is_live() && !l.cwd.is_empty() && !harvested_set.contains(l.name.as_str()))
+                .map(|l| PathBuf::from(&l.cwd))
+                .collect()
+        });
+        let mut rep =
+            crate::ops::housekeep_with_access(&cfg_all, StoreAccess::Locked(&self.store), live_cwds.as_deref(), actor)?;
         rep.harvested_job_lanes = harvested;
         Ok(rep)
     }
 
-    /// Close the finished scheduled job lanes (`issue == 0`) in `listed`; see [`crate::ops::harvest_job_lanes`].
+    /// Close finished or stalled scheduled job lanes (`issue == 0`) in `listed`; see [`crate::ops::harvest_job_lanes`].
     pub(crate) fn harvest_listed_job_lanes(&self, listed: &[LaneInfo], actor: &str) -> Result<Vec<String>> {
         let cfg = self.read_cfg()?;
-        self.with_store(|s| crate::ops::harvest_job_lanes(&cfg, self.lanes.as_ref(), s, listed, actor))
+        crate::ops::harvest_job_lanes(
+            &cfg,
+            self.lanes.as_ref(),
+            StoreAccess::Locked(&self.store),
+            listed,
+            actor,
+        )
     }
 
     pub(crate) fn worktrees(&self) -> &dyn WorktreeManager {
@@ -1146,6 +1279,48 @@ impl DroverService {
         let events = self.with_read_store(|s| s.events_of_kinds(repo, crate::hotspots::SIGNAL_EVENT_KINDS))?;
         let host = self.host(repo)?;
         crate::hotspots::run(repo, rcfg, host.as_ref(), &cwd, &events, Store::now_ts())
+    }
+
+    /// Read-only setup gap view from the latest stored `setup-scanned` events (no git or subprocesses).
+    pub fn setup_snapshot(&self, repo: Option<&str>) -> Result<crate::setup_scan::SetupSnapshot> {
+        let cfg_all = self.read_cfg()?;
+        self.with_read_store(|s| crate::setup_scan::snapshot_from_store(s, &cfg_all, repo))
+    }
+
+    /// Scan `repo`'s job worktree and record one `setup-scanned` event; when `dir` is given, scan that ad-hoc
+    /// checkout without recording `setup-scanned` so feature branches cannot overwrite authoritative scan state.
+    pub fn setup_scan(
+        &self,
+        repo: &str,
+        dir: Option<&std::path::Path>,
+        actor: &str,
+    ) -> Result<crate::setup_scan::ScanResult> {
+        let cfg_all = self.read_cfg()?;
+        let rcfg = cfg_all.repo(repo)?;
+        let cwd = match dir {
+            Some(p) => p.to_path_buf(),
+            None => self.worktrees.prepare_job(repo, rcfg, crate::setup_scan::JOB_NAME)?,
+        };
+        let runner = crate::setup_runner::SystemToolRunner;
+        let scan = crate::setup_scan::scan_with_runner(&cfg_all, repo, &cwd, &runner)?;
+        if dir.is_none() {
+            self.with_store(|s| crate::setup_scan::record_scan_result(s, &scan, actor))?;
+        }
+        Ok(scan)
+    }
+
+    /// Run the built-in daily `setup` job for `repo`: scan checkout, record `setup-scanned`, file/dedupe, close gone.
+    pub(crate) fn run_setup(
+        &self,
+        repo: &str,
+        close_gone: bool,
+        actor: &str,
+    ) -> Result<crate::setup_scan::SetupJobReport> {
+        let cfg_all = self.read_cfg()?;
+        let rcfg = cfg_all.repo(repo)?;
+        let cwd = self.worktrees.prepare_job(repo, rcfg, crate::setup_scan::JOB_NAME)?;
+        let runner = crate::setup_runner::SystemToolRunner;
+        crate::setup_scan::run_setup_job(self, repo, &cwd, close_gone, &runner, actor)
     }
 
     pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
@@ -1225,4 +1400,57 @@ fn account_summaries(
             })
         })
         .collect()
+}
+
+/// Fill in `branch`, `pr_number`, and fallback `since` on each lane from its active queue row and spawn event(s).
+fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>) -> Result<()> {
+    if lanes.is_empty() {
+        return Ok(());
+    }
+    let queue = store.queue_list(repo_filter, false)?;
+    for lane in lanes.iter_mut() {
+        let matched = queue
+            .iter()
+            .find(|e| e.lane.as_deref() == Some(lane.name.as_str()))
+            .or_else(|| {
+                let repo = lane.repo.as_deref()?;
+                let issue = lane.issue?;
+                queue.iter().find(|e| e.repo == repo && e.issue == issue)
+            });
+        if let Some(entry) = matched {
+            if lane.pr_number.is_none() {
+                lane.pr_number = entry.pr_number;
+            }
+            if let Some(spike) = &entry.workflow.spike {
+                if lane.branch.is_none() && !spike.branch.is_empty() {
+                    lane.branch = Some(spike.branch.clone());
+                }
+                if lane.since.is_none() {
+                    lane.since = spike.started_at;
+                }
+            }
+        }
+        if lane.branch.is_none() || lane.pr_number.is_none() || lane.since.is_none() {
+            let repo = lane.repo.as_deref().or_else(|| matched.map(|e| e.repo.as_str()));
+            let issue = lane.issue.or_else(|| matched.map(|e| e.issue));
+            let meta = store.lane_spawn_meta(&lane.name, repo, issue)?;
+            if lane.branch.is_none() {
+                lane.branch = meta.branch;
+            }
+            if lane.pr_number.is_none() {
+                lane.pr_number = meta.pr_number;
+            }
+            if lane.since.is_none() {
+                lane.since = meta.since;
+            }
+        }
+        if lane.branch.is_none() {
+            if let Some(entry) = matched {
+                if entry.workflow.spike.is_none() {
+                    lane.branch = Some(format!("drover/issue-{}", entry.issue));
+                }
+            }
+        }
+    }
+    Ok(())
 }

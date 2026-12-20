@@ -1,0 +1,10 @@
+feature = "drive"
+when = { always = true }
+
+[[need]]
+id = "pr-body"
+kind = "file"
+path = ".drover/pr-body.md"
+fix = "lane-local PR body file; written by lanes and removed by drive"
+required = false
+check = false

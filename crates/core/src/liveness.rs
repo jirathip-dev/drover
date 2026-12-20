@@ -6,9 +6,9 @@
 //! next account with headroom (the configured `accounts` order, else Shed's signed-in accounts) and is closed so
 //! drive respawns it there. Every step is a `lane-stalled` or `account-rotated` event.
 
-use crate::db::{LaneWatch, Store};
+use crate::db::{LaneWatch, PendingDriveAsk, StoreAccess};
 use crate::drive::DriveReport;
-use crate::model::{AccountInfo, IssueStage, LaneInfo, QueueEntry, PARK_OPTION};
+use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, PARK_OPTION};
 use crate::shed::{provider_of, LaneRunner};
 use anyhow::Result;
 use serde_json::json;
@@ -35,9 +35,15 @@ pub struct LaneAccounts<'a> {
 impl LaneAccounts<'_> {
     /// The account a new lane of `agent` starts on: the last rotation's pick, else the repo's `account`, else
     /// `default_account`.
-    pub(crate) fn for_spawn(&self, store: &Store, agent: &str, repo_account: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn for_spawn(
+        &self,
+        store: StoreAccess<'_>,
+        agent: &str,
+        repo_account: Option<&str>,
+    ) -> Result<Option<String>> {
+        let provider = provider_of(agent);
         Ok(store
-            .active_account(&provider_of(agent))?
+            .with(|s| s.active_account(&provider))?
             .or_else(|| repo_account.map(ToOwned::to_owned))
             .or_else(|| self.default.map(ToOwned::to_owned)))
     }
@@ -50,6 +56,37 @@ pub(crate) enum StallStep {
     Nudge,
     Respawn,
     Escalate,
+}
+
+/// Early startup silence timeout (seconds) for a scheduled job lane (`issue == 0`) that has produced no output yet.
+pub(crate) const JOB_EMPTY_LOG_TIMEOUT_SECS: u64 = 300;
+
+/// Silence timeout in seconds for a live scheduled job lane (`issue == 0`), or `0` when stall watching is off.
+///
+/// A job lane with an empty log uses the shorter startup timeout (`JOB_EMPTY_LOG_TIMEOUT_SECS`, capped by
+/// `stall_timeout_secs` when that is smaller); once it has output, unchanged output is reaped after
+/// `stall_timeout_secs`.
+#[must_use]
+pub(crate) fn job_stall_timeout_secs(stall_timeout_secs: u64, empty_log: bool) -> u64 {
+    if stall_timeout_secs == 0 {
+        0
+    } else if empty_log {
+        stall_timeout_secs.min(JOB_EMPTY_LOG_TIMEOUT_SECS)
+    } else {
+        stall_timeout_secs
+    }
+}
+
+/// Whether a live scheduled job lane has been silent long enough to reap, returning its silence duration in seconds.
+#[must_use]
+pub(crate) fn job_lane_stalled(watch: &LaneWatch, now: i64, stall_timeout_secs: u64, empty_log: bool) -> Option<i64> {
+    let timeout_secs = job_stall_timeout_secs(stall_timeout_secs, empty_log);
+    if timeout_secs == 0 {
+        return None;
+    }
+    let timeout = i64::try_from(timeout_secs).unwrap_or(i64::MAX);
+    let silent_secs = now.saturating_sub(watch.changed_at);
+    (silent_secs >= timeout).then_some(silent_secs)
 }
 
 /// The step for a lane last changed at `watch.changed_at`, at `now`: nothing until `timeout_secs` of silence, then a
@@ -121,7 +158,7 @@ pub(crate) fn next_account(
 pub(crate) struct Watch<'a> {
     pub repo_name: &'a str,
     pub cfg: &'a crate::config::RepoConfig,
-    pub store: &'a Store,
+    pub store: StoreAccess<'a>,
     pub lanes: &'a dyn LaneRunner,
     pub accounts: LaneAccounts<'a>,
     pub actor: &'a str,
@@ -139,7 +176,7 @@ impl Watch<'_> {
         entry.lane = None;
         entry.waiting = None;
         entry.updated_at = self.now;
-        self.store.queue_upsert(entry)
+        self.store.with(|s| s.queue_save_drive(entry)).map(|_| ())
     }
 
     /// Moves a rate-limited lane to the next account with headroom. Returns whether it moved.
@@ -175,16 +212,20 @@ impl Watch<'_> {
         let Some(to) = next_account(&order, current.as_deref(), accounts, self.now_u64()) else {
             return Ok(false);
         };
-        self.store.set_active_account(&provider, &to)?;
-        self.store.lane_watch_forget(&lane.name)?;
+        self.store.with(|s| {
+            s.set_active_account(&provider, &to)?;
+            s.lane_watch_forget(&lane.name)
+        })?;
         self.release(entry, &lane.name)?;
-        self.store.append_event(
-            self.repo_name,
-            Some(entry.issue),
-            "account-rotated",
-            self.actor,
-            &json!({"lane": lane.name, "provider": provider, "from": current, "to": to}),
-        )?;
+        self.store.with(|s| {
+            s.append_event(
+                self.repo_name,
+                Some(entry.issue),
+                "account-rotated",
+                self.actor,
+                &json!({"lane": lane.name, "provider": provider, "from": current, "to": to}),
+            )
+        })?;
         report.actions.push(format!(
             "{}#{}: lane {} rate-limited on {}; rotated {provider} to account {to}",
             self.repo_name,
@@ -196,33 +237,52 @@ impl Watch<'_> {
     }
 
     /// Closes a lane that stalled again after `respawns` respawns and asks the owner what to do.
-    fn escalate(&self, entry: &mut QueueEntry, lane: &LaneInfo, respawns: u32, report: &mut DriveReport) -> Result<()> {
+    fn escalate(
+        &self,
+        entry: &mut QueueEntry,
+        lane: &LaneInfo,
+        respawns: u32,
+        report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
+    ) -> Result<()> {
         let (issue, repo) = (entry.issue, self.repo_name);
-        self.store.lane_watch_forget(&lane.name)?;
-        self.release(entry, &lane.name)?;
-        self.store.open_or_reuse_ask(
-            repo,
-            Some(issue),
-            "owner",
-            &format!(
-                "{repo}#{issue} lane `{}` stalled again after {respawns} respawn(s) — how should we proceed?",
-                lane.name
-            ),
-            &[RETRY_LANE_OPTION.into(), PARK_OPTION.into()],
-            self.actor,
-        )?;
-        entry.stage = IssueStage::WaitingAsk;
-        entry.waiting = Some("waiting on owner ask".into());
-        self.store.queue_upsert(entry)?;
-        report.actions.push(format!(
-            "{repo}#{issue}: lane {} stalled after {respawns} respawn(s), escalated ask",
+        drop(self.lanes.close_lane(&lane.name));
+        entry.lane = None;
+        entry.updated_at = self.now;
+        let prompt = format!(
+            "{repo}#{issue} lane `{}` stalled again after {respawns} respawn(s) — how should we proceed?",
             lane.name
-        ));
+        );
+        let options = [RETRY_LANE_OPTION.into(), PARK_OPTION.into()];
+        let ask = PendingDriveAsk::Standard {
+            kind: "owner",
+            question: &prompt,
+            options: &options,
+            waiting: Some("waiting on owner ask"),
+        };
+        if let Some((ask, created)) = self
+            .store
+            .with(|s| s.queue_save_drive_with_ask(entry, Some(ask), Some(&lane.name), &[], self.actor))?
+        {
+            if created {
+                opened_asks.push(ask);
+            }
+            report.actions.push(format!(
+                "{repo}#{issue}: lane {} stalled after {respawns} respawn(s), escalated ask",
+                lane.name
+            ));
+        }
         Ok(())
     }
 
     /// Nudges, respawns or escalates a lane whose output has not changed for `stall_timeout_secs`.
-    fn check_stall(&self, entry: &mut QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> Result<()> {
+    fn check_stall(
+        &self,
+        entry: &mut QueueEntry,
+        lane: &LaneInfo,
+        report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
+    ) -> Result<()> {
         if self.cfg.stall_timeout_secs == 0 {
             return Ok(());
         }
@@ -231,9 +291,10 @@ impl Watch<'_> {
             return Ok(());
         };
         let timeout = i64::try_from(self.cfg.stall_timeout_secs).unwrap_or(i64::MAX);
+        let fp = fingerprint(&lane.state, &tail);
         let watch = self
             .store
-            .lane_watch_observe(&lane.name, &fingerprint(&lane.state, &tail), self.now, timeout)?;
+            .with(|s| s.lane_watch_observe(&lane.name, &fp, self.now, timeout))?;
         let step = stall_step(&watch, self.now, self.cfg.stall_timeout_secs, self.cfg.max_rounds);
         let silent_secs = self.now.saturating_sub(watch.changed_at);
         let (issue, repo) = (entry.issue, self.repo_name);
@@ -241,7 +302,7 @@ impl Watch<'_> {
             StallStep::Fine => return Ok(()),
             StallStep::Nudge => {
                 let sent = self.lanes.send_lane(&lane.name, NUDGE_TEXT);
-                self.store.lane_watch_set(&lane.name, self.now, true)?;
+                self.store.with(|s| s.lane_watch_set(&lane.name, self.now, true))?;
                 report.actions.push(format!(
                     "{repo}#{issue}: lane {} silent {silent_secs}s, nudged",
                     lane.name
@@ -250,7 +311,7 @@ impl Watch<'_> {
                        "error": sent.err().map(|e| format!("{e:#}"))})
             }
             StallStep::Respawn => {
-                let respawns = self.store.lane_watch_respawned(&lane.name, self.now)?;
+                let respawns = self.store.with(|s| s.lane_watch_respawned(&lane.name, self.now))?;
                 self.release(entry, &lane.name)?;
                 report.actions.push(format!(
                     "{repo}#{issue}: lane {} silent {silent_secs}s after a nudge, closed for respawn {respawns}/{}",
@@ -259,13 +320,13 @@ impl Watch<'_> {
                 json!({"lane": lane.name, "action": "respawn", "silent_secs": silent_secs, "respawns": respawns})
             }
             StallStep::Escalate => {
-                self.escalate(entry, lane, watch.respawns, report)?;
+                self.escalate(entry, lane, watch.respawns, report, opened_asks)?;
                 json!({"lane": lane.name, "action": "escalate", "silent_secs": silent_secs,
                        "respawns": watch.respawns})
             }
         };
         self.store
-            .append_event(repo, Some(issue), "lane-stalled", self.actor, &action)?;
+            .with(|s| s.append_event(repo, Some(issue), "lane-stalled", self.actor, &action))?;
         Ok(())
     }
 }
@@ -276,8 +337,9 @@ pub(crate) fn watch_lanes(
     entries: &mut [QueueEntry],
     lane_by_name: &HashMap<String, LaneInfo>,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
-    w.store.lane_watch_prune()?;
+    w.store.with(crate::db::Store::lane_watch_prune)?;
     let mut listed: BTreeMap<String, Option<Vec<AccountInfo>>> = BTreeMap::new();
     for entry in entries.iter_mut() {
         // A spike lane is never respawned on a stall or a quota stop: its time box ends it (drive.rs).
@@ -298,7 +360,7 @@ pub(crate) fn watch_lanes(
             w.rotate(entry, &lane, &mut listed, report)?;
             continue;
         }
-        w.check_stall(entry, &lane, report)?;
+        w.check_stall(entry, &lane, report, opened_asks)?;
     }
     Ok(())
 }
@@ -340,6 +402,21 @@ mod tests {
             StallStep::Fine,
             "0 turns it off"
         );
+    }
+
+    #[test]
+    fn job_lane_stall_uses_empty_log_startup_timeout_and_stall_timeout_secs() {
+        assert_eq!(job_stall_timeout_secs(1200, true), JOB_EMPTY_LOG_TIMEOUT_SECS);
+        assert_eq!(job_stall_timeout_secs(1200, false), 1200);
+        assert_eq!(job_stall_timeout_secs(120, true), 120);
+        assert_eq!(job_stall_timeout_secs(0, true), 0);
+        assert_eq!(job_stall_timeout_secs(0, false), 0);
+
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 299, 1200, true), None);
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 300, 1200, true), Some(300));
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 1199, 1200, false), None);
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 1200, 1200, false), Some(1200));
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 99_999, 0, true), None);
     }
 
     #[test]

@@ -325,7 +325,7 @@ mod tests {
         std::fs::write(dir.join("secret.png"), b"not attached")?;
         let svc = test_service()?;
         let images = vec![png.to_string_lossy().into_owned()];
-        let ask = svc.with_store_ro(|s| {
+        let (ask, _) = svc.with_store_ro(|s| {
             s.open_stage_approval_ask(
                 "demo",
                 3,
@@ -724,12 +724,12 @@ mod tests {
 
     type ParkedDrive = (
         Arc<DroverService>,
+        FakeHost,
         std::thread::JoinHandle<Result<Vec<drover_core::drive::DriveReport>>>,
         std::sync::mpsc::Sender<()>,
     );
 
-    /// A file-backed service whose drive is parked inside `run_checks`, holding the store, until the returned
-    /// sender fires.
+    /// A file-backed service whose drive is parked inside `run_checks` until the returned sender fires.
     fn parked_drive(db: &std::path::Path) -> Result<ParkedDrive> {
         let mut cfg = Config::default();
         cfg.repo.insert(
@@ -768,17 +768,17 @@ mod tests {
         let driver = Arc::clone(&svc);
         let drive = std::thread::spawn(move || driver.drive_now(Some("demo"), "test"));
         entered_rx.recv_timeout(Duration::from_secs(30))?;
-        Ok((svc, drive, release_tx))
+        Ok((svc, fake_host, drive, release_tx))
     }
 
-    /// While a drive holds the store through a slow check, the dashboard reads still answer at once (#43).
+    /// While a drive runs a slow check, the dashboard reads still answer at once (#43).
     #[tokio::test]
     async fn read_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-slow-drive-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("drover-slow-drive-reads-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
         let db = dir.join("state.db");
-        let (svc, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
+        let (svc, _host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
 
         let (app, _) = build_router(Arc::clone(&svc));
         for uri in [
@@ -789,7 +789,6 @@ mod tests {
             "/api/v1/asks",
             "/api/v1/stats",
         ] {
-            // Behind the drive's store lock these would wait the whole check out; well under a second is "at once".
             let answered = tokio::time::timeout(Duration::from_secs(1), call(&app, "GET", uri, None)).await;
             let (code, body) = answered.map_err(|_| anyhow::anyhow!("{uri} hung behind the drive"))??;
             assert_eq!(code, StatusCode::OK, "{uri}: {body}");
@@ -805,6 +804,154 @@ mod tests {
             .flat_map(|r| &r.actions)
             .any(|a| a.contains("checks passed"));
         assert!(checked, "{reports:?}");
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    async fn call_within(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        budget: Duration,
+    ) -> Result<Value> {
+        let answered = tokio::time::timeout(budget, call(app, method, uri, body)).await;
+        let (code, body) =
+            answered.map_err(|_| anyhow::anyhow!("{method} {uri} exceeded {budget:?} behind drive"))??;
+        assert_eq!(code, StatusCode::OK, "{method} {uri}: {body}");
+        Ok(body)
+    }
+
+    async fn exercise_writes_during_slow_check(
+        app: &axum::Router,
+        ask_id: &str,
+        issue_number: u64,
+        budget: Duration,
+    ) -> Result<()> {
+        let ans = call_within(
+            app,
+            "POST",
+            &format!("/api/v1/asks/{ask_id}/answer"),
+            Some(json!({ "choice": "Yes" })),
+            budget,
+        )
+        .await?;
+        assert_eq!(ans.get("answer").and_then(Value::as_str), Some("Yes"));
+
+        let queued = call_within(
+            app,
+            "POST",
+            "/api/v1/queue",
+            Some(json!({ "repo": "demo", "issue": issue_number })),
+            budget,
+        )
+        .await?;
+        assert_eq!(queued.get("issue").and_then(Value::as_u64), Some(issue_number));
+
+        let paused = call_within(
+            app,
+            "POST",
+            "/api/v1/repos/demo/pause",
+            Some(json!({ "paused": true })),
+            budget,
+        )
+        .await?;
+        assert_eq!(paused.get("paused").and_then(Value::as_bool), Some(true));
+        let resumed = call_within(
+            app,
+            "POST",
+            "/api/v1/repos/demo/pause",
+            Some(json!({ "paused": false })),
+            budget,
+        )
+        .await?;
+        assert_eq!(resumed.get("paused").and_then(Value::as_bool), Some(false));
+
+        let key_body = call_within(app, "GET", "/api/v1/push/vapid-key", None, budget).await?;
+        let key = key_body
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(drover_core::push::b64url_decode(&key)?.len(), 65);
+        let cached_body = call_within(app, "GET", "/api/v1/push/vapid-key", None, budget).await?;
+        assert_eq!(cached_body.get("key").and_then(Value::as_str), Some(key.as_str()));
+
+        let device = drover_core::push::generate_key()?;
+        let p256dh = drover_core::push::b64url_encode(&drover_core::push::public_bytes(&device));
+        let sub = json!({
+            "endpoint": "https://push.example/during-drive",
+            "keys": { "p256dh": p256dh, "auth": "BTBZMqHH6r4Tts7J_aSIgg" },
+            "label": "laptop",
+        });
+        let sub_body = call_within(app, "POST", "/api/v1/push/subscribe", Some(sub), budget).await?;
+        assert_eq!(sub_body.get("subscribed").and_then(Value::as_bool), Some(true));
+        Ok(())
+    }
+
+    /// While a drive is parked inside a slow check command, write and push endpoints persist to WAL and return in
+    /// <100 ms without waiting for the check to finish (#95).
+    #[tokio::test]
+    async fn write_and_push_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-slow-drive-writes-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("state.db");
+        let (svc, host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
+
+        let kicks = Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, String)>::new()));
+        let kicks_hook = Arc::clone(&kicks);
+        svc.set_kick_hook(Arc::new(move |repo, reason| {
+            if let Ok(mut g) = kicks_hook.lock() {
+                g.push((repo.map(ToString::to_string), reason.to_string()));
+            }
+        }));
+
+        let second = host.create_issue("Second issue", "Queue while checks run", &[])?;
+        let ask = svc.create_ask(
+            "demo",
+            None,
+            "owner",
+            "Approve deploy window?",
+            &["Yes".into(), "No".into()],
+            "test",
+        )?;
+
+        let (app, _) = build_router(Arc::clone(&svc));
+        exercise_writes_during_slow_check(&app, &ask.id, second.number, Duration::from_millis(100)).await?;
+
+        let recorded_kicks = kicks.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
+        assert!(
+            recorded_kicks
+                .iter()
+                .any(|(r, why)| r.as_deref() == Some("demo") && why == "ask answered"),
+            "{recorded_kicks:?}"
+        );
+        assert!(
+            recorded_kicks
+                .iter()
+                .any(|(r, why)| r.as_deref() == Some("demo") && why == "issue queued"),
+            "{recorded_kicks:?}"
+        );
+
+        release.send(())?;
+        let reports = drive.join().map_err(|_| anyhow::anyhow!("drive panicked"))??;
+        assert!(
+            reports
+                .iter()
+                .flat_map(|r| &r.actions)
+                .any(|a| a.contains("checks passed")),
+            "{reports:?}"
+        );
+        let asks = svc.list_asks(Some("demo"), false)?;
+        assert_eq!(
+            asks.iter().find(|a| a.id == ask.id).and_then(|a| a.answer.as_deref()),
+            Some("Yes")
+        );
+        let queue = svc.queue_list(Some("demo"), false)?;
+        assert!(queue.iter().any(|e| e.issue == second.number), "{queue:?}");
+        assert_eq!(svc.push_subscriptions()?.len(), 1);
+
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
@@ -887,6 +1034,263 @@ mod tests {
             body.pointer("/accounts/0/accounts/0/windows/0/resets_at"),
             Some(&json!(1_797_742_511_u64))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_setup_reads_latest_setup_scanned_events_without_subprocesses() -> Result<()> {
+        let svc = test_service()?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        // Before any scan: returns configured repo with empty gaps and no scanned_at.
+        let (code, body) = call(&app, "GET", "/api/v1/setup", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/repos/0/repo"), Some(&json!("demo")));
+        assert_eq!(body.pointer("/repos/0/gaps"), Some(&json!([])));
+        assert!(body.pointer("/repos/0/scanned_at").is_none());
+
+        // After a stored `setup-scanned` event: GET /api/v1/setup?repo=demo returns its gaps read-only.
+        svc.append_event(
+            "demo",
+            None,
+            "setup-scanned",
+            "test",
+            &json!({
+                "gaps": [{
+                    "id": "verify-recipe",
+                    "gap": "missing `.drover/verify.md`",
+                    "fix": "write verify recipe",
+                    "scope": { "kind": "repo" },
+                    "required": true,
+                    "feature": "verify"
+                }]
+            }),
+        )?;
+        let (code, body) = call(&app, "GET", "/api/v1/setup?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/repos/0/gaps/0/id"), Some(&json!("verify-recipe")));
+        assert_eq!(body.pointer("/repos/0/gaps/0/required"), Some(&json!(true)));
+        assert!(body.pointer("/repos/0/scanned_at").and_then(Value::as_i64).is_some());
+
+        // Unknown repo -> 400.
+        let (code, _) = call(&app, "GET", "/api/v1/setup?repo=nope", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    fn demo_service(store: Store, lanes: Arc<FakeLaneRunner>) -> (Arc<DroverService>, FakeHost) {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "demo".to_string(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "example/demo".into(),
+                ..RepoConfig::default()
+            },
+        );
+        let fake_host = FakeHost::new();
+        let host = fake_host.clone();
+        let svc = Arc::new(DroverService::with_components(
+            Config {
+                repo: repos,
+                ..Config::default()
+            },
+            store,
+            lanes,
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        (svc, fake_host)
+    }
+
+    #[tokio::test]
+    async fn status_and_lanes_endpoints_expose_lane_telemetry_and_branch_pr() -> Result<()> {
+        let store = Store::open_memory()?;
+        store.append_event_at(
+            1_797_700_000,
+            "demo",
+            Some(96),
+            "spawn-impl",
+            "drover",
+            &json!({"lane": "drv-demo-96-impl", "branch": "drover/issue-96", "pr": 148}),
+        )?;
+        let lanes = Arc::new(FakeLaneRunner::new());
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-96-impl".into(),
+                drover_core::model::LaneInfo {
+                    name: "drv-demo-96-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(96),
+                    role: Some("impl".into()),
+                    state: "working".into(),
+                    cwd: "/tmp/demo-96".into(),
+                    model: Some("claude-opus-4-6".into()),
+                    effort: Some("high".into()),
+                    since: Some(1_797_700_000),
+                    tok_s: Some(47),
+                    rss_bytes: Some(128 * 1024 * 1024),
+                    cpu_pct: Some(22),
+                    ..drover_core::model::LaneInfo::default()
+                },
+            );
+        })?;
+        let (svc, _) = demo_service(store, lanes);
+        let (app, _) = build_router(svc);
+
+        for (uri, ptr) in [("/api/v1/status", "/active_lanes/0"), ("/api/v1/lanes", "/0")] {
+            let (code, body) = call(&app, "GET", uri, None).await?;
+            assert_eq!(code, StatusCode::OK, "{uri}: {body}");
+            let lane = body
+                .pointer(ptr)
+                .ok_or_else(|| anyhow::anyhow!("missing lane at {uri}{ptr}: {body}"))?;
+            assert_eq!(lane.get("model"), Some(&json!("claude-opus-4-6")));
+            assert_eq!(lane.get("effort"), Some(&json!("high")));
+            assert_eq!(lane.get("since"), Some(&json!(1_797_700_000)));
+            assert_eq!(lane.get("tok_s"), Some(&json!(47)));
+            assert_eq!(lane.get("rss_bytes"), Some(&json!(128 * 1024 * 1024)));
+            assert_eq!(lane.get("cpu_pct"), Some(&json!(22)));
+            assert_eq!(lane.get("branch"), Some(&json!("drover/issue-96")));
+            assert_eq!(lane.get("pr_number"), Some(&json!(148)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_stop_and_kill_endpoints_control_drover_lanes_and_reject_non_drover() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-42-impl".into(),
+                drover_core::model::LaneInfo {
+                    name: "drv-demo-42-impl".into(),
+                    repo: Some("demo".into()),
+                    issue: Some(42),
+                    role: Some("impl".into()),
+                    state: "working".into(),
+                    cwd: "/tmp".into(),
+                    ..drover_core::model::LaneInfo::default()
+                },
+            );
+        })?;
+        let (svc, _) = demo_service(Store::open_memory()?, lanes.clone());
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let (code, _) = call(&app, "POST", "/api/v1/lanes/user-shell/stop", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = call(&app, "POST", "/api/v1/lanes/user-shell/kill", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, body) = call(&app, "POST", "/api/v1/lanes/drv-demo-42-impl/stop", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("action"), Some(&json!("stop")));
+        assert_eq!(lanes.with_state(|s| s.stopped.clone())?, vec!["drv-demo-42-impl"]);
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/lanes/drv-demo-42-impl/kill",
+            Some(json!({ "actor": "dashboard" })),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("action"), Some(&json!("kill")));
+        assert_eq!(lanes.with_state(|s| s.killed.clone())?, vec!["drv-demo-42-impl"]);
+
+        let events = svc.recent_events(Some("demo"), 10)?;
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "lane-stopped" && e.issue == Some(42) && e.actor == "http"));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "lane-killed" && e.issue == Some(42) && e.actor == "dashboard"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_stop_parks_and_kill_respawns_across_drive_tick() -> Result<()> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let (svc, host) = demo_service(Store::open_memory()?, lanes.clone());
+        let stop_issue = host.create_issue("Stop via HTTP", "body", &[])?;
+        let kill_issue = host.create_issue("Kill via HTTP", "body", &[])?;
+        svc.queue_add("demo", stop_issue.number, "test")?;
+        svc.queue_add("demo", kill_issue.number, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let stop_lane = format!("drv-demo-{}-impl", stop_issue.number);
+        let kill_lane = format!("drv-demo-{}-impl", kill_issue.number);
+
+        let (code, body) = call(&app, "POST", &format!("/api/v1/lanes/{stop_lane}/stop"), None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let (code, body) = call(&app, "POST", &format!("/api/v1/lanes/{kill_lane}/kill"), None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+
+        svc.drive_now(Some("demo"), "test")?;
+
+        let queue = svc.queue_list(Some("demo"), false)?;
+        let stopped = queue
+            .iter()
+            .find(|q| q.issue == stop_issue.number)
+            .ok_or_else(|| anyhow::anyhow!("missing stopped queue row"))?;
+        assert_eq!(stopped.stage, drover_core::model::IssueStage::Parked);
+        assert_eq!(stopped.lane, None);
+        assert_eq!(stopped.round, 0);
+
+        let killed = queue
+            .iter()
+            .find(|q| q.issue == kill_issue.number)
+            .ok_or_else(|| anyhow::anyhow!("missing killed queue row"))?;
+        assert_eq!(killed.stage, drover_core::model::IssueStage::Impl);
+        assert_eq!(killed.lane.as_deref(), Some(kill_lane.as_str()));
+        assert_eq!(killed.round, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_and_queue_endpoints_expose_recent_done_and_keep_queue_array_compat() -> Result<()> {
+        let store = Store::open_memory()?;
+        store.append_event(
+            "demo",
+            Some(9),
+            "merged",
+            "drover",
+            &json!({"pr": 99, "head_sha": "1111aaaa", "title": "Recent merge"}),
+        )?;
+        let now = store.recent_events(Some("demo"), 1)?.first().map_or(0, |e| e.ts);
+        store.append_event_at(
+            now - 36 * 3600,
+            "demo",
+            Some(8),
+            "merged",
+            "drover",
+            &json!({"pr": 88, "head_sha": "2222bbbb", "title": "Two-day merge"}),
+        )?;
+        let (svc, host) = demo_service(store, Arc::new(FakeLaneRunner::new()));
+        let issue = host.create_issue("Queued item", "body", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        let (app, _) = build_router(svc);
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(body.pointer("/recent_done/0/issue"), Some(&json!(9)));
+        assert_eq!(body.pointer("/recent_done/0/merge_sha"), Some(&json!("1111aaaa")));
+
+        let (code, body) = call(&app, "GET", "/api/v1/status?done_hours=72", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(2));
+        assert_eq!(body.pointer("/recent_done/1/issue"), Some(&json!(8)));
+
+        let (code, body) = call(&app, "GET", "/api/v1/queue", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+
+        let (code, body) = call(&app, "GET", "/api/v1/queue?done_hours=72&repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("done_hours"), Some(&json!(72)));
+        assert_eq!(body.get("items").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(2));
         Ok(())
     }
 }

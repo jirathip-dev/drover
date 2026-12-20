@@ -98,11 +98,13 @@ recovery: the lane's next silence is nudged again, and its respawn count starts 
 `rate-limited` makes drover switch to the next account in `accounts` that shed shows with headroom (signed in, no
 running limit, every usage window under 100%) and respawn it there (`account-rotated`). New lanes of that
 provider then start on the picked account, ahead of `[repo].account` and `default_account`. `/api/v1/status`
-lists each provider's active account, rotation order and quota under `accounts`.
+lists each provider's active account, rotation order and quota under `accounts`. Scheduled job lanes (`issue == 0`)
+are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
+`stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
 
 ## Jobs
 
-Built-in jobs (`nightly`, `rethink`, `hotspots`) are overridden key by key under the repo, and other
+Built-in jobs (`nightly`, `rethink`, `hotspots`, `setup`) are overridden key by key under the repo, and other
 `[repo.<r>.job.<name>]` tables add jobs that run a `cmd` or spawn an agent lane with `prompt`:
 
 ```toml
@@ -151,3 +153,19 @@ The UI fetches `GET /api/v1/push/vapid-key`, registers `/sw.js`, and posts `Push
 optional `label`) to `POST /api/v1/push/subscribe`. `DELETE /api/v1/push/subscribe` with `{"endpoint": …}` turns a
 device off. Subscriptions and the VAPID key live in `drover.db`. Devices the push service reports as gone
 (404/410) are pruned.
+
+## Housekeeping
+
+```toml
+worktree_budget_gb = 120          # total work_dir size limit (counts repo.git/.claude/worktrees; evicts idle issue/job worktrees when over)
+derived_data_max_age_hours = 24   # macOS: prune Xcode DerivedData dirs older than this (0 disables; 1h hard floor)
+# derived_data_dir = "~/Library/Developer/Xcode/DerivedData"  # optional override
+```
+
+`drover housekeep` (and the daemon's hourly pass) prunes finished issue worktrees, removes clean orphaned subagent
+worktrees under `<repo>/repo.git/.claude/worktrees/*` (with `git worktree prune`; skipped if shed cannot list lanes, and
+holding any with uncommitted or unpushed work or unreadable git state in `held`, matching `drover clean`), and on macOS
+removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (never touching directories modified within
+the last hour). Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
+`worktree_budget_gb`, evicting the oldest idle `issue-*`/`job-*` worktrees until under budget. When the filesystem
+holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.

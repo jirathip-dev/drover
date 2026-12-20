@@ -144,7 +144,7 @@ pub struct HostPr {
     pub url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneInfo {
     pub name: String,
     pub repo: Option<String>,
@@ -157,6 +157,30 @@ pub struct LaneInfo {
     /// The Shed account the lane runs on, when it was started on one by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The active ACP model id/name reported by Shed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The active ACP reasoning/thinking effort reported by Shed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// When the lane started or entered its current state, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// Output tokens per generating second reported by Shed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tok_s: Option<u64>,
+    /// Process tree resident memory in bytes reported by Shed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
+    /// Process tree CPU usage in percent of one core reported by Shed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<u64>,
+    /// Git branch the lane is working on, from its queue row or spawn event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Pull request number linked to this lane, from its queue row or spawn event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
 }
 
 impl LaneInfo {
@@ -355,6 +379,23 @@ pub struct RepoStatus {
     pub heavy: bool,
 }
 
+/// Default lookback window in hours for `recent_done` merged issues.
+pub const DEFAULT_DONE_HOURS: u64 = 24;
+
+/// One recently merged issue (within `done_hours`, default 24h), newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentDoneItem {
+    pub repo: String,
+    pub issue: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_sha: Option<String>,
+    pub merged_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub now: i64,
@@ -371,6 +412,9 @@ pub struct StatusSnapshot {
     pub active_lanes: Vec<LaneInfo>,
     pub open_asks: Vec<AskRecord>,
     pub recent_events: Vec<EventRecord>,
+    /// Issues merged within the requested window (`done_hours`, default 24h), newest first.
+    #[serde(default)]
+    pub recent_done: Vec<RecentDoneItem>,
     /// Per provider: the account new lanes start on and each account's quota (#23).
     #[serde(default)]
     pub accounts: Vec<AccountSummary>,

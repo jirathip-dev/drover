@@ -37,6 +37,16 @@ pub trait LaneRunner: Send + Sync {
     fn read_lane(&self, name: &str, lines: usize) -> Result<String>;
     fn close_lane(&self, name: &str) -> Result<()>;
 
+    /// Gracefully stop a drover-owned lane (cancel the active ACP turn, or signal a non-ACP process).
+    fn stop_lane(&self, name: &str) -> Result<()> {
+        self.close_lane(name)
+    }
+
+    /// Forcibly terminate and remove a drover-owned lane.
+    fn kill_lane(&self, name: &str) -> Result<()> {
+        self.close_lane(name)
+    }
+
     /// Type `text` into lane `name` as a new prompt (owner notes, the stall nudge).
     fn send_lane(&self, name: &str, text: &str) -> Result<()>;
 
@@ -140,6 +150,16 @@ impl ShedRunner {
         } else {
             flow_state
         };
+        let (model, effort, tok_s) = acp_session_telemetry(t.session.as_ref());
+        let since = (t.flow.since > 0).then(|| i64::try_from(t.flow.since).ok()).flatten();
+        let rss_bytes = t.resources.map(|r| r.rss_mb.saturating_mul(1024 * 1024));
+        let cpu_pct = t.resources.map(|r| r.cpu_pct);
+        let branch = t.labels.get("branch").filter(|s| !s.is_empty()).cloned();
+        let pr_number = t
+            .labels
+            .get("pr")
+            .or_else(|| t.labels.get("pr_number"))
+            .and_then(|s| s.parse::<u64>().ok());
         LaneInfo {
             name: t.name,
             repo: t.labels.get("repo").cloned(),
@@ -150,7 +170,41 @@ impl ShedRunner {
             exit: t.exit,
             acp: t.acp,
             account: t.account,
+            model,
+            effort,
+            since,
+            tok_s,
+            rss_bytes,
+            cpu_pct,
+            branch,
+            pr_number,
         }
+    }
+
+    /// Validate that `name` is a drover-owned `drv-*` terminal before stopping or killing it.
+    fn verify_drover_lane(client: &Shed, name: &str, action: &str) -> Result<TerminalInfo> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to {action} non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
+            ));
+        }
+        let term = match client.get(name) {
+            Ok(term) => term,
+            Err(e) if e.is(ErrorCode::NoSuchTerminal) => {
+                return Err(anyhow!("no such lane `{name}`"));
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspecting shed lane `{name}` before {action}")),
+        };
+        if let Some(owner) = term
+            .labels
+            .get(OWNER_LABEL_KEY)
+            .filter(|v| v.as_str() != OWNER_LABEL_VAL)
+        {
+            return Err(anyhow!(
+                "refusing to {action} lane `{name}`: owned by `{owner}`, not `{OWNER_LABEL_VAL}`"
+            ));
+        }
+        Ok(term)
     }
 
     /// Reap an existing stale (`asleep`/`done`/`exited`/`gone`) `drv-*` session after `NAME_TAKEN` and retry `run`
@@ -194,9 +248,25 @@ pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
 }
 
+/// Extract `(model, effort, tok_s)` from Shed's optional ACP session telemetry.
+fn acp_session_telemetry(
+    session: Option<&shed_client::proto::AcpSession>,
+) -> (Option<String>, Option<String>, Option<u64>) {
+    let Some(s) = session else {
+        return (None, None, None);
+    };
+    let model = s.model.as_deref().filter(|v| !v.is_empty()).map(ToOwned::to_owned);
+    let effort = s.effort.as_deref().filter(|v| !v.is_empty()).map(ToOwned::to_owned);
+    let tok_s = s
+        .stats
+        .as_ref()
+        .and_then(|st| st.turn.output_rate.or(st.total.output_rate));
+    (model, effort, tok_s)
+}
+
 /// Whether `name` follows drover's lane naming prefix (`drv-*`).
 #[must_use]
-fn is_drover_lane_name(name: &str) -> bool {
+pub(crate) fn is_drover_lane_name(name: &str) -> bool {
     name.starts_with(LANE_NAME_PREFIX)
 }
 
@@ -433,6 +503,29 @@ impl LaneRunner for ShedRunner {
             .with_context(|| format!("closing shed lane `{name}`"))
     }
 
+    fn stop_lane(&self, name: &str) -> Result<()> {
+        let client = self.client();
+        let term = Self::verify_drover_lane(&client, name, "stop")?;
+        if term.acp.is_some() {
+            client
+                .cancel(name)
+                .with_context(|| format!("stopping shed lane `{name}`"))
+        } else {
+            client
+                .kill(name)
+                .map(|_| ())
+                .with_context(|| format!("stopping shed lane `{name}`"))
+        }
+    }
+
+    fn kill_lane(&self, name: &str) -> Result<()> {
+        let client = self.client();
+        let _term = Self::verify_drover_lane(&client, name, "kill")?;
+        client
+            .close(name)
+            .with_context(|| format!("killing shed lane `{name}`"))
+    }
+
     fn send_lane(&self, name: &str, text: &str) -> Result<()> {
         self.client()
             .send(&SendParams {
@@ -473,6 +566,10 @@ pub struct FakeLaneState {
     pub spawned: Vec<SpawnSpec>,
     /// Every `send_lane` call: `(lane, text)`.
     pub sent: Vec<(String, String)>,
+    /// Every `stop_lane` call: lane name.
+    pub stopped: Vec<String>,
+    /// Every `kill_lane` call: lane name.
+    pub killed: Vec<String>,
     /// When set, `list_lanes` fails, as a shed outage would.
     pub fail_list: bool,
     /// When set, `read_lane` fails, as a shed outage would.
@@ -534,6 +631,10 @@ impl LaneRunner for FakeLaneRunner {
                 exit: None,
                 acp: Some(spec.agent.clone()),
                 account: spec.account.clone(),
+                model: spec.model.clone(),
+                effort: spec.effort.clone(),
+                since: Some(crate::db::Store::now_ts()),
+                ..LaneInfo::default()
             };
             s.lanes.insert(spec.name.clone(), info.clone());
             s.spawned.push(spec.clone());
@@ -552,6 +653,39 @@ impl LaneRunner for FakeLaneRunner {
         self.with_state(|s| {
             s.lanes.remove(name);
         })
+    }
+
+    fn stop_lane(&self, name: &str) -> Result<()> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to stop non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
+            ));
+        }
+        self.with_state(|s| {
+            if let Some(lane) = s.lanes.get_mut(name) {
+                lane.state = "done".into();
+                s.stopped.push(name.to_string());
+                Ok(())
+            } else {
+                Err(anyhow!("no lane `{name}`"))
+            }
+        })?
+    }
+
+    fn kill_lane(&self, name: &str) -> Result<()> {
+        if !is_drover_lane_name(name) {
+            return Err(anyhow!(
+                "refusing to kill non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
+            ));
+        }
+        self.with_state(|s| {
+            if s.lanes.remove(name).is_some() {
+                s.killed.push(name.to_string());
+                Ok(())
+            } else {
+                Err(anyhow!("no lane `{name}`"))
+            }
+        })?
     }
 
     fn send_lane(&self, name: &str, text: &str) -> Result<()> {
@@ -939,6 +1073,174 @@ mod tests {
         assert!(
             !methods.contains(&Method::Rm),
             "no rm needed once vanished: {methods:?}"
+        );
+        Ok(())
+    }
+
+    fn stats_json(turn_rate: Option<u64>, total_rate: Option<u64>) -> Value {
+        json!({
+            "turns": 1,
+            "turn": { "generating_ms": 1000, "tools_ms": 0, "waiting_ms": 0, "output_rate": turn_rate },
+            "total": { "generating_ms": 2000, "tools_ms": 0, "waiting_ms": 0, "output_rate": total_rate }
+        })
+    }
+
+    #[test]
+    fn map_terminal_populates_telemetry_fields_from_shed_session_and_resources() -> Result<()> {
+        let server = Server::start()?;
+        let name = "drv-drover-96-impl";
+        let mut labels = drover_labels();
+        labels.insert("branch".into(), "drover/issue-96".into());
+        labels.insert("pr_number".into(), "142".into());
+        seed_terminal(&server, name, labels)?;
+
+        let session: AcpSession = serde_json::from_value(json!({
+            "id": "sess-1",
+            "model": "claude-opus-4-6",
+            "effort": "high",
+            "stats": stats_json(Some(42), Some(31))
+        }))?;
+        let resources: shed_client::proto::Resources = serde_json::from_value(json!({
+            "rss_mb": 256,
+            "cpu_pct": 18
+        }))?;
+        let term = server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow = Flow {
+                state: Life::Running,
+                since: 1_797_700_123,
+                row: String::new(),
+                stuck: None,
+            };
+            t.acp = Some("claude-acp".into());
+            t.session = Some(session);
+            t.resources = Some(resources);
+            Ok::<_, anyhow::Error>(t.clone())
+        })?;
+        let lane = ShedRunner::map_terminal(term);
+        assert_eq!(lane.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(lane.effort.as_deref(), Some("high"));
+        assert_eq!(lane.since, Some(1_797_700_123));
+        assert_eq!(lane.tok_s, Some(42), "turn output_rate takes precedence");
+        assert_eq!(lane.rss_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(lane.cpu_pct, Some(18));
+        assert_eq!(lane.branch.as_deref(), Some("drover/issue-96"));
+        assert_eq!(lane.pr_number, Some(142));
+        Ok(())
+    }
+
+    #[test]
+    fn map_terminal_falls_back_to_total_tok_s_and_omits_absent_fields() -> Result<()> {
+        let server = Server::start()?;
+        let name = "drv-drover-96-fallback";
+        seed_terminal(&server, name, drover_labels())?;
+        let session: AcpSession = serde_json::from_value(json!({
+            "id": "sess-2",
+            "stats": stats_json(None, Some(29))
+        }))?;
+        let term = server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow = flow(Life::Running);
+            t.session = Some(session);
+            t.resources = None;
+            Ok::<_, anyhow::Error>(t.clone())
+        })?;
+        let lane = ShedRunner::map_terminal(term);
+        assert_eq!(lane.tok_s, Some(29));
+        assert_eq!(lane.since, None, "since == 0 maps to None");
+        let serialized = serde_json::to_value(&lane)?;
+        let obj = serialized
+            .as_object()
+            .ok_or_else(|| anyhow!("LaneInfo must serialize to an object"))?;
+        for absent in [
+            "model",
+            "effort",
+            "since",
+            "rss_bytes",
+            "cpu_pct",
+            "branch",
+            "pr_number",
+        ] {
+            assert!(!obj.contains_key(absent), "absent `{absent}` must be omitted: {obj:?}");
+        }
+        assert_eq!(obj.get("tok_s"), Some(&json!(29)));
+        Ok(())
+    }
+
+    #[test]
+    fn stop_lane_cancels_acp_kills_non_acp_and_rejects_unowned_sessions() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+
+        // ACP drover lane: stop sends cancel (Method::Send), not Kill/Rm.
+        let acp_name = "drv-drover-96-impl";
+        seed_terminal(&server, acp_name, drover_labels())?;
+        server.with(|w| {
+            let t = w.terminal(acp_name).map_err(|e| anyhow!("{e}"))?;
+            t.acp = Some("claude-acp".into());
+            Ok::<_, anyhow::Error>(())
+        })?;
+        runner.stop_lane(acp_name)?;
+        let seen = server.seen();
+        assert!(seen.iter().any(|(m, _)| *m == Method::Get));
+        assert!(seen.iter().any(|(m, _)| *m == Method::Send));
+        assert!(!seen.iter().any(|(m, _)| *m == Method::Kill || *m == Method::Rm));
+
+        // Non-ACP drover lane: stop sends Method::Kill (without Rm).
+        let raw_name = "drv-drover-96-raw";
+        seed_terminal(&server, raw_name, drover_labels())?;
+        let before_raw = server.seen().len();
+        runner.stop_lane(raw_name)?;
+        let raw_methods: Vec<Method> = server.seen().into_iter().skip(before_raw).map(|(m, _)| m).collect();
+        assert!(raw_methods.contains(&Method::Kill), "{raw_methods:?}");
+        assert!(!raw_methods.contains(&Method::Rm), "{raw_methods:?}");
+
+        // Non-`drv-*` and foreign-owned `drv-*` sessions are refused without sending/killing/removing.
+        seed_terminal(&server, "user-shell", BTreeMap::new())?;
+        seed_terminal(
+            &server,
+            "drv-foreign-1-impl",
+            BTreeMap::from([(OWNER_LABEL_KEY.to_string(), "someone-else".to_string())]),
+        )?;
+        let before_refuse = server.seen().len();
+        assert!(runner.stop_lane("user-shell").is_err());
+        assert!(runner.stop_lane("drv-foreign-1-impl").is_err());
+        let refused_methods: Vec<Method> = server.seen().into_iter().skip(before_refuse).map(|(m, _)| m).collect();
+        assert!(
+            !refused_methods
+                .iter()
+                .any(|m| matches!(m, Method::Send | Method::Kill | Method::Rm)),
+            "refused stop must not mutate terminals: {refused_methods:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kill_lane_closes_drover_lane_and_rejects_unowned_sessions() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+
+        let name = "drv-drover-96-review";
+        seed_terminal(&server, name, drover_labels())?;
+        runner.kill_lane(name)?;
+        let methods: Vec<Method> = server.seen().into_iter().map(|(m, _)| m).collect();
+        assert!(methods.contains(&Method::Get), "{methods:?}");
+        assert!(methods.contains(&Method::Kill), "{methods:?}");
+        assert!(methods.contains(&Method::Rm), "{methods:?}");
+
+        seed_terminal(&server, "user-shell", BTreeMap::new())?;
+        seed_terminal(
+            &server,
+            "drv-foreign-2-impl",
+            BTreeMap::from([(OWNER_LABEL_KEY.to_string(), "other".to_string())]),
+        )?;
+        let before_refuse = server.seen().len();
+        assert!(runner.kill_lane("user-shell").is_err());
+        assert!(runner.kill_lane("drv-foreign-2-impl").is_err());
+        let refused_methods: Vec<Method> = server.seen().into_iter().skip(before_refuse).map(|(m, _)| m).collect();
+        assert!(
+            !refused_methods.iter().any(|m| matches!(m, Method::Kill | Method::Rm)),
+            "refused kill must not kill/rm terminals: {refused_methods:?}"
         );
         Ok(())
     }

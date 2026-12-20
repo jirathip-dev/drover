@@ -3,15 +3,19 @@
     reason = "backup supervisor prints litestream backoff to stderr"
 )]
 
-use crate::config::{expand_tilde, home_dir, Config, ProviderKind, RepoConfig};
-use crate::db::Store;
+use crate::clean::worktree_hold;
+use crate::config::{
+    expand_tilde, home_dir, Config, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
+};
+use crate::db::{Store, StoreAccess};
 use crate::host::anvil::AnvilHost;
+use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 use crate::shed::{lane_mcp_servers, LaneRunner, SpawnSpec};
-use crate::worktree::run_repo_check;
-use crate::{hotspots, rethink};
+use crate::worktree::{run_repo_check, run_repo_command_stdout};
+use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,6 +33,13 @@ pub struct MirrorSyncResult {
     pub detail: String,
 }
 
+/// An orphaned worktree kept by `housekeep` because it has uncommitted or unpushed work (or unreadable git state).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldWorktree {
+    pub target: String,
+    pub why: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HousekeepReport {
     pub removed_worktrees: Vec<String>,
@@ -38,6 +49,15 @@ pub struct HousekeepReport {
     /// Finished scheduled job lanes closed by this pass.
     #[serde(default)]
     pub harvested_job_lanes: Vec<String>,
+    /// Stale Xcode `DerivedData` subdirectories removed by this pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_derived_data: Vec<String>,
+    /// Orphaned subagent worktrees kept because they have uncommitted or unpushed work (or unreadable git state).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldWorktree>,
+    /// Capacity percentage (0..=100) of the filesystem holding `work_dir`, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +184,25 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
     Ok(results)
 }
 
+/// Grace window (1 hour) protecting a recently-modified `.claude/worktrees/*` directory while another live lane
+/// is running in the same repo.
+pub(crate) const CLAUDE_WORKTREE_ACTIVE_GRACE_SECS: u64 = 3600;
+
+/// Minimum age (1 hour) before a `DerivedData` subdirectory may ever be pruned, to avoid colliding with active
+/// Xcode builds.
+pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;
+
+/// Emit a `disk-warning` event when the filesystem holding `work_dir` exceeds this capacity percentage.
+pub(crate) const DISK_WARNING_THRESHOLD_PCT: u8 = 85;
+
+/// Filesystem capacity reading from `df -Pk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskUsage {
+    pub used_pct: u8,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
 fn dir_size_bytes(path: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![path.to_path_buf()];
@@ -193,6 +232,132 @@ fn mtime_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether `path` or any non-symlink descendant was modified within `window_secs` of `now` (or has an mtime
+/// newer than `now`). Short-circuits on the first recent entry; returns `None` if `path` or any descendant
+/// cannot be read so callers fail closed.
+fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
+    let window = Duration::from_secs(window_secs);
+    let is_recent = |m: SystemTime| match now.duration_since(m) {
+        Ok(age) => age <= window,
+        Err(_) => true,
+    };
+    let root_meta = std::fs::symlink_metadata(path).ok()?;
+    if is_recent(root_meta.modified().ok()?) {
+        return Some(true);
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).ok()?;
+        for entry in rd {
+            let entry = entry.ok()?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if is_recent(meta.modified().ok()?) {
+                return Some(true);
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// If `wt_path/.git` is a git worktree link file (`gitdir: <path>`), return the resolved gitdir path.
+fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
+    let dot_git = wt_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(target);
+    Some(if p.is_absolute() { p } else { wt_path.join(p) })
+}
+
+pub(crate) fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
+    if candidate == root || candidate.starts_with(root) {
+        return true;
+    }
+    match (std::fs::canonicalize(candidate), std::fs::canonicalize(root)) {
+        (Ok(c), Ok(r)) => c == r || c.starts_with(&r),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_live_cwd(live_cwds: &[PathBuf], wt: &Path) -> bool {
+    live_cwds.iter().any(|cwd| path_eq_or_inside(cwd, wt))
+}
+
+/// Subagent worktree directories under `<base_clone>/.claude/worktrees/*`, sorted by name.
+pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
+    let root = base_clone.join(".claude").join("worktrees");
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink() && t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((name, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether a subagent worktree under `repo.git/.claude/worktrees/*` should be protected from pruning.
+///
+/// Always protected if a live lane's `cwd` is inside it. Also protected while another live lane is running in the
+/// same repo (outside `.claude/worktrees`) and any file in the subagent worktree (or its gitdir) was modified
+/// within [`CLAUDE_WORKTREE_ACTIVE_GRACE_SECS`], so an active Claude subagent's worktree is never removed out
+/// from under it.
+pub(crate) fn claude_worktree_is_live(
+    repo_path: &Path,
+    base_clone: &Path,
+    wt_path: &Path,
+    live_cwds: &[PathBuf],
+    now: SystemTime,
+) -> bool {
+    if is_live_cwd(live_cwds, wt_path) {
+        return true;
+    }
+    let claude_root = base_clone.join(".claude").join("worktrees");
+    let repo_has_live_parent = live_cwds
+        .iter()
+        .any(|cwd| path_eq_or_inside(cwd, repo_path) && !path_eq_or_inside(cwd, &claude_root));
+    if !repo_has_live_parent {
+        return false;
+    }
+    if has_recent_mtime(wt_path, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
+        return true;
+    }
+    if let Some(gitdir) = worktree_gitdir(wt_path) {
+        if gitdir.is_dir() && has_recent_mtime(&gitdir, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn prune_git_worktrees(base_clone: &Path) {
+    if base_clone.exists() {
+        drop(
+            Command::new("git")
+                .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
+                .output(),
+        );
+    }
+}
+
 pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if base_clone.exists() {
         drop(
@@ -205,41 +370,208 @@ pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
                     "--force",
                     &wt.to_string_lossy(),
                 ])
-                .status(),
+                .output(),
         );
     }
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
     }
-    if base_clone.exists() {
-        drop(
-            Command::new("git")
-                .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
-                .status(),
-        );
-    }
+    prune_git_worktrees(base_clone);
     !wt.exists()
 }
 
-/// Remove completed/orphaned issue worktrees and enforce `worktree_budget_gb`.
-///
-/// `live_cwds` are the working directories of live lanes: they are never removed. Scheduled job worktrees
-/// (`job-<name>`) are reused run to run, so only the budget removes them.
-pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
-    let budget_bytes = cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024);
-    let mut rep = HousekeepReport {
-        removed_worktrees: Vec::new(),
-        bytes_before: 0,
-        bytes_after: 0,
-        budget_bytes,
-        harvested_job_lanes: Vec::new(),
-    };
-    if !cfg.work_dir.exists() {
-        return Ok(rep);
+fn default_derived_data_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(home_dir().join("Library/Developer/Xcode/DerivedData"))
+    } else {
+        None
     }
-    rep.bytes_before = dir_size_bytes(&cfg.work_dir);
+}
 
-    let active_entries = store.queue_list(None, false)?;
+fn resolved_derived_data_dir(cfg: &Config) -> Option<PathBuf> {
+    cfg.derived_data_dir.clone().or_else(default_derived_data_dir)
+}
+
+/// Remove subdirectories of `dir` with no entry modified within `max_age_hours` (with a hard 1-hour floor so
+/// active builds are never touched). Returns the removed subdirectory names, sorted.
+pub(crate) fn prune_derived_data(dir: &Path, max_age_hours: u64, now: SystemTime) -> Vec<String> {
+    if max_age_hours == 0 || !dir.is_dir() {
+        return Vec::new();
+    }
+    let max_age_secs = max_age_hours.saturating_mul(3600).max(MIN_DERIVED_DATA_AGE_SECS);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in rd.flatten() {
+        if !entry.file_type().is_ok_and(|t| !t.is_symlink() && t.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if has_recent_mtime(&path, now, max_age_secs) == Some(false) {
+            drop(std::fs::remove_dir_all(&path));
+            if !path.exists() {
+                removed.push(name);
+            }
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Parse POSIX `df -Pk <path>` output into [`DiskUsage`]. Handles spaces in filesystem names and mount paths.
+pub(crate) fn parse_df_pk(output: &str) -> Option<DiskUsage> {
+    let line = output.lines().nth(1)?;
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for w in tokens.windows(4) {
+        let [total_s, used_s, avail_s, pct_s] = *w else {
+            continue;
+        };
+        let Some(pct_num) = pct_s.strip_suffix('%') else {
+            continue;
+        };
+        let (Ok(total_kib), Ok(_used_kib), Ok(avail_kib), Ok(used_pct)) = (
+            total_s.parse::<u64>(),
+            used_s.parse::<u64>(),
+            avail_s.parse::<u64>(),
+            pct_num.parse::<u8>(),
+        ) else {
+            continue;
+        };
+        if used_pct <= 100 {
+            return Some(DiskUsage {
+                used_pct,
+                total_bytes: total_kib.saturating_mul(1024),
+                available_bytes: avail_kib.saturating_mul(1024),
+            });
+        }
+    }
+    None
+}
+
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|p| p.exists())
+}
+
+fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    let target = existing_ancestor(path)?;
+    let out = Command::new("df").arg("-Pk").arg(target).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_pk(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(crate) fn maybe_emit_disk_warning(store: &Store, work_dir: &Path, usage: DiskUsage, actor: &str) -> bool {
+    if usage.used_pct <= DISK_WARNING_THRESHOLD_PCT {
+        return false;
+    }
+    drop(store.append_event(
+        "drover",
+        None,
+        "disk-warning",
+        actor,
+        &json!({
+            "work_dir": work_dir.display().to_string(),
+            "used_pct": usage.used_pct,
+            "threshold_pct": DISK_WARNING_THRESHOLD_PCT,
+            "available_bytes": usage.available_bytes,
+            "total_bytes": usage.total_bytes,
+        }),
+    ));
+    true
+}
+
+fn prune_claude_worktrees(
+    repo_name: &str,
+    repo_path: &Path,
+    base_clone: &Path,
+    live_cwds: &[PathBuf],
+    now: SystemTime,
+    rep: &mut HousekeepReport,
+) {
+    for (name, wt_path) in claude_worktrees(base_clone) {
+        if claude_worktree_is_live(repo_path, base_clone, &wt_path, live_cwds, now) {
+            continue;
+        }
+        let target = format!("{repo_name}/repo.git/.claude/worktrees/{name}");
+        if let Some(why) = worktree_hold(&wt_path, None) {
+            rep.held.push(HeldWorktree { target, why });
+            continue;
+        }
+        if remove_worktree_dir(base_clone, &wt_path) {
+            rep.removed_worktrees.push(target);
+        }
+    }
+    if base_clone.exists()
+        && (base_clone.join("worktrees").exists() || base_clone.join(".claude").join("worktrees").exists())
+    {
+        prune_git_worktrees(base_clone);
+    }
+}
+
+fn prune_repo_worktrees(
+    repo_name: &str,
+    repo_path: &Path,
+    active_keys: &HashSet<(String, u64)>,
+    live_cwds: Option<&[PathBuf]>,
+    now: SystemTime,
+    idle_candidates: &mut Vec<(u64, PathBuf, PathBuf)>,
+    rep: &mut HousekeepReport,
+) {
+    let base_clone = repo_path.join("repo.git");
+    if let Ok(wts) = std::fs::read_dir(repo_path) {
+        for wt_entry in wts.flatten() {
+            let wt_path = wt_entry.path();
+            if !wt_path.is_dir() {
+                continue;
+            }
+            let Some(name) = wt_entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if name == "repo.git"
+                || !(name.starts_with("issue-") || name.starts_with("job-"))
+                || live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &wt_path))
+            {
+                continue;
+            }
+            if let Some(issue_num) = name.strip_prefix("issue-").and_then(|s| s.parse::<u64>().ok()) {
+                if !active_keys.contains(&(repo_name.to_string(), issue_num)) {
+                    if remove_worktree_dir(&base_clone, &wt_path) {
+                        rep.removed_worktrees.push(format!("{repo_name}/{name}"));
+                    }
+                    continue;
+                }
+            }
+            if live_cwds.is_some() {
+                idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
+            }
+        }
+    }
+
+    // Only prune subagent worktrees when shed could list live lanes; without a live-lane list we cannot distinguish
+    // an active subagent's worktree from an orphan.
+    if let Some(cwds) = live_cwds {
+        prune_claude_worktrees(repo_name, repo_path, &base_clone, cwds, now, rep);
+    }
+}
+
+fn housekeep_work_dir(
+    cfg: &Config,
+    store: StoreAccess<'_>,
+    live_cwds: Option<&[PathBuf]>,
+    now: SystemTime,
+    budget_bytes: u64,
+    rep: &mut HousekeepReport,
+) -> Result<()> {
+    rep.bytes_before = dir_size_bytes(&cfg.work_dir);
+    let active_entries = store.with(|s| s.queue_list(None, false))?;
     let active_keys: HashSet<(String, u64)> = active_entries.iter().map(|e| (e.repo.clone(), e.issue)).collect();
 
     let mut idle_candidates: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
@@ -252,67 +584,128 @@ pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str
             let Some(repo_name) = rdir.file_name().into_string().ok() else {
                 continue;
             };
-            let base_clone = repo_path.join("repo.git");
-            let Ok(wts) = std::fs::read_dir(&repo_path) else {
-                continue;
-            };
-            for wt_entry in wts.flatten() {
-                let wt_path = wt_entry.path();
-                if !wt_path.is_dir() {
-                    continue;
-                }
-                let Some(name) = wt_entry.file_name().into_string().ok() else {
-                    continue;
-                };
-                if name == "repo.git"
-                    || !(name.starts_with("issue-") || name.starts_with("job-"))
-                    || live_cwds.contains(&wt_path)
-                {
-                    continue;
-                }
-                if let Some(num_s) = name.strip_prefix("issue-") {
-                    if let Ok(issue_num) = num_s.parse::<u64>() {
-                        if !active_keys.contains(&(repo_name.clone(), issue_num)) {
-                            if remove_worktree_dir(&base_clone, &wt_path) {
-                                rep.removed_worktrees.push(format!("{repo_name}/{name}"));
-                            }
-                            continue;
-                        }
-                    }
-                }
-                idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
-            }
+            prune_repo_worktrees(
+                &repo_name,
+                &repo_path,
+                &active_keys,
+                live_cwds,
+                now,
+                &mut idle_candidates,
+                rep,
+            );
         }
     }
 
     rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-    if budget_bytes > 0 && rep.bytes_after > budget_bytes {
-        idle_candidates.sort_by_key(|(ts, _, _)| *ts);
-        for (_, base_clone, wt_path) in idle_candidates {
-            if rep.bytes_after <= budget_bytes {
-                break;
-            }
-            if remove_worktree_dir(&base_clone, &wt_path) {
-                rep.removed_worktrees.push(wt_path.display().to_string());
-                rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-            }
+    trim_worktrees_to_budget(&cfg.work_dir, budget_bytes, &mut idle_candidates, rep);
+    Ok(())
+}
+
+/// Remove completed/orphaned issue worktrees, clean orphaned `repo.git/.claude/worktrees/*` subagent worktrees
+/// (holding any with uncommitted or unpushed work in `held`), stale Xcode `DerivedData`, enforce
+/// `worktree_budget_gb`, and emit a `disk-warning` event if `work_dir`'s filesystem exceeds 85% capacity.
+///
+/// `live_cwds` are the working directories of live lanes: they are never removed. Scheduled job worktrees
+/// (`job-<name>`) are reused run to run, so only the budget removes them.
+pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
+    housekeep_at(cfg, store, Some(live_cwds), actor, SystemTime::now())
+}
+
+pub(crate) fn housekeep_with_access(
+    cfg: &Config,
+    store: StoreAccess<'_>,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+) -> Result<HousekeepReport> {
+    housekeep_at_with_access(cfg, store, live_cwds, actor, SystemTime::now())
+}
+
+pub(crate) fn housekeep_at(
+    cfg: &Config,
+    store: &Store,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+    now: SystemTime,
+) -> Result<HousekeepReport> {
+    housekeep_at_with_access(cfg, StoreAccess::Direct(store), live_cwds, actor, now)
+}
+
+fn housekeep_at_with_access(
+    cfg: &Config,
+    store: StoreAccess<'_>,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+    now: SystemTime,
+) -> Result<HousekeepReport> {
+    let budget_bytes = cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024);
+    let mut rep = HousekeepReport {
+        removed_worktrees: Vec::new(),
+        bytes_before: 0,
+        bytes_after: 0,
+        budget_bytes,
+        harvested_job_lanes: Vec::new(),
+        removed_derived_data: Vec::new(),
+        held: Vec::new(),
+        disk_used_pct: None,
+    };
+
+    if cfg.work_dir.exists() {
+        housekeep_work_dir(cfg, store, live_cwds, now, budget_bytes, &mut rep)?;
+    }
+
+    if cfg.derived_data_max_age_hours > 0 {
+        if let Some(dd_dir) = resolved_derived_data_dir(cfg) {
+            rep.removed_derived_data = prune_derived_data(&dd_dir, cfg.derived_data_max_age_hours, now);
         }
     }
 
-    if !rep.removed_worktrees.is_empty() {
-        drop(store.append_event(
-            "drover",
-            None,
-            "housekeep",
-            actor,
-            &json!({
-                "removed": rep.removed_worktrees.len(),
-                "bytes_before": rep.bytes_before,
-                "bytes_after": rep.bytes_after,
-            }),
-        ));
+    if !rep.removed_worktrees.is_empty() || !rep.removed_derived_data.is_empty() {
+        drop(store.with(|s| {
+            s.append_event(
+                "drover",
+                None,
+                "housekeep",
+                actor,
+                &json!({
+                    "removed": rep.removed_worktrees.len(),
+                    "removed_derived_data": rep.removed_derived_data.len(),
+                    "held": rep.held.len(),
+                    "bytes_before": rep.bytes_before,
+                    "bytes_after": rep.bytes_after,
+                }),
+            )
+        }));
     }
+
+    if let Some(usage) = disk_usage(&cfg.work_dir) {
+        rep.disk_used_pct = Some(usage.used_pct);
+        if usage.used_pct > DISK_WARNING_THRESHOLD_PCT {
+            drop(store.with(|s| Ok(maybe_emit_disk_warning(s, &cfg.work_dir, usage, actor))));
+        }
+    }
+
     Ok(rep)
+}
+
+fn trim_worktrees_to_budget(
+    work_dir: &Path,
+    budget_bytes: u64,
+    idle_candidates: &mut [(u64, PathBuf, PathBuf)],
+    rep: &mut HousekeepReport,
+) {
+    if budget_bytes == 0 || rep.bytes_after <= budget_bytes {
+        return;
+    }
+    idle_candidates.sort_by_key(|(ts, _, _)| *ts);
+    for (_, base_clone, wt_path) in idle_candidates.iter() {
+        if rep.bytes_after <= budget_bytes {
+            break;
+        }
+        if remove_worktree_dir(base_clone, wt_path) {
+            rep.removed_worktrees.push(wt_path.display().to_string());
+            rep.bytes_after = dir_size_bytes(work_dir);
+        }
+    }
 }
 
 /// One job of a repo as `drover jobs ls` shows it: built-ins (`nightly`, `rethink`, `hotspots`) and configured ones.
@@ -350,6 +743,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
         for (job, builtin) in [
             (rethink::JOB_NAME, rethink::job_config(rcfg)),
             (hotspots::JOB_NAME, hotspots::job_config(rcfg)),
+            (setup_scan::JOB_NAME, setup_scan::job_config(rcfg)),
         ] {
             out.push(JobInfo {
                 repo: name.clone(),
@@ -378,7 +772,7 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
 
 /// Whether `[repo.<r>.job.<name>]` overrides a built-in job rather than configuring an agent or command job.
 fn is_builtin_job(name: &str) -> bool {
-    name == rethink::JOB_NAME || name == hotspots::JOB_NAME
+    name == rethink::JOB_NAME || name == hotspots::JOB_NAME || name == setup_scan::JOB_NAME
 }
 
 /// Log and report one built-in job run: a run with failed steps is `error`, so it is retried rather than waiting.
@@ -426,27 +820,52 @@ fn is_job_lane(lane: &LaneInfo) -> bool {
     lane.issue == Some(0)
 }
 
-/// Close every finished scheduled job lane in `listed`, logging a `lane-ended` event with the end of its output
-/// (scrubbed of the repo's private names). Returns the closed lanes' names. A lane that fails to close is left for
-/// the next pass, without an event.
-pub(crate) fn harvest_job_lanes(
+/// Scrub and trim the end of a job lane's output for its `lane-ended` event.
+fn format_job_tail(cfg: &Config, repo: &str, raw_tail: &str) -> String {
+    let scrubbed = cfg
+        .repo
+        .get(repo)
+        .map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
+    let trimmed = scrubbed.trim();
+    let skip = trimmed.chars().count().saturating_sub(1200);
+    trimmed.chars().skip(skip).collect()
+}
+
+/// Reap `lane` if it has been silent past its empty-log startup timeout or `stall_timeout_secs`, returning `true`
+/// when it was closed and logged.
+fn reap_stalled_job_lane(
     cfg: &Config,
     lanes: &dyn LaneRunner,
-    store: &Store,
-    listed: &[LaneInfo],
+    store: StoreAccess<'_>,
+    lane: &LaneInfo,
+    now: i64,
     actor: &str,
-) -> Result<Vec<String>> {
-    let mut closed = Vec::new();
-    for lane in listed.iter().filter(|l| is_job_lane(l) && !l.is_live()) {
-        let tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
-        if lanes.close_lane(&lane.name).is_err() {
-            continue;
-        }
-        let repo = lane.repo.as_deref().unwrap_or("drover");
-        let tail = cfg.repo.get(repo).map_or(tail.clone(), |r| r.scrub(&tail));
-        let skip = tail.trim().chars().count().saturating_sub(1200);
-        let tail: String = tail.trim().chars().skip(skip).collect();
-        store.append_event(
+) -> Result<bool> {
+    let repo = lane.repo.as_deref().unwrap_or("drover");
+    let stall_timeout_secs = cfg
+        .repo
+        .get(repo)
+        .map_or(DEFAULT_STALL_TIMEOUT_SECS, |r| r.stall_timeout_secs);
+    if stall_timeout_secs == 0 {
+        return Ok(false);
+    }
+    // Output that can't be read this tick says nothing about progress.
+    let Ok(raw_tail) = lanes.read_lane(&lane.name, 120) else {
+        return Ok(false);
+    };
+    let empty_log = raw_tail.trim().is_empty();
+    let fp = fingerprint(&lane.state, &raw_tail);
+    let watch = store.with(|s| s.lane_watch_observe_job(&lane.name, &fp, now))?;
+    let Some(silent_secs) = job_lane_stalled(&watch, now, stall_timeout_secs, empty_log) else {
+        return Ok(false);
+    };
+    if lanes.close_lane(&lane.name).is_err() {
+        return Ok(false);
+    }
+    let tail = format_job_tail(cfg, repo, &raw_tail);
+    store.with(|s| {
+        s.lane_watch_forget(&lane.name)?;
+        s.append_event(
             repo,
             None,
             "lane-ended",
@@ -456,17 +875,115 @@ pub(crate) fn harvest_job_lanes(
                 "job": lane.role,
                 "state": lane.state,
                 "exit": lane.exit,
+                "reason": "stalled",
+                "silent_secs": silent_secs,
+                "empty_log": empty_log,
                 "tail": tail,
             }),
-        )?;
+        )
+    })?;
+    Ok(true)
+}
+
+/// Close every finished or stalled scheduled job lane (`issue == 0`) in `listed`, logging a `lane-ended` event
+/// with the end of its output (scrubbed of the repo's private names).
+///
+/// Live job lanes are fingerprinted on every pass: a lane with an empty log past the startup timeout or unchanged
+/// output past `stall_timeout_secs` is closed and logged with `reason: "stalled"`. `stall_timeout_secs = 0` turns
+/// stall reaping off for that repo. Returns the closed lanes' names. A lane that fails to close is left for the
+/// next pass, without an event.
+pub(crate) fn harvest_job_lanes(
+    cfg: &Config,
+    lanes: &dyn LaneRunner,
+    store: StoreAccess<'_>,
+    listed: &[LaneInfo],
+    actor: &str,
+) -> Result<Vec<String>> {
+    let now = Store::now_ts();
+    let live_job_names: Vec<&str> = listed
+        .iter()
+        .filter(|l| is_job_lane(l) && l.is_live())
+        .map(|l| l.name.as_str())
+        .collect();
+    store.with(|s| s.lane_watch_prune_jobs(&live_job_names))?;
+
+    let mut closed = Vec::new();
+    for lane in listed.iter().filter(|l| is_job_lane(l)) {
+        if lane.is_live() {
+            if reap_stalled_job_lane(cfg, lanes, store, lane, now, actor)? {
+                closed.push(lane.name.clone());
+            }
+            continue;
+        }
+        let raw_tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
+        if lanes.close_lane(&lane.name).is_err() {
+            continue;
+        }
+        let repo = lane.repo.as_deref().unwrap_or("drover");
+        let tail = format_job_tail(cfg, repo, &raw_tail);
+        store.with(|s| {
+            s.append_event(
+                repo,
+                None,
+                "lane-ended",
+                actor,
+                &json!({
+                    "lane": lane.name,
+                    "job": lane.role,
+                    "state": lane.state,
+                    "exit": lane.exit,
+                    "tail": tail,
+                }),
+            )
+        })?;
         closed.push(lane.name.clone());
     }
     Ok(closed)
 }
 
+/// Run a configured `cmd` job; when `close_gone = true`, reconcile `{item, report, fleet?}` JSONL lines on stdout.
+fn run_cmd_job(
+    svc: &DroverService,
+    name: &str,
+    rcfg: &RepoConfig,
+    jname: &str,
+    cmd: &str,
+    close_gone: bool,
+    actor: &str,
+) -> (String, String) {
+    let worktrees = svc.worktrees();
+    let cwd = match worktrees.prepare_job(name, rcfg, jname) {
+        Ok(dir) => dir,
+        Err(e) => return ("error".into(), e.to_string()),
+    };
+    if !close_gone {
+        return match run_repo_check(rcfg, &cwd, cmd) {
+            Ok((true, tail)) => ("pass".into(), tail),
+            Ok((false, tail)) => ("fail".into(), tail),
+            Err(e) => ("error".into(), e.to_string()),
+        };
+    }
+    match run_repo_command_stdout(rcfg, &cwd, cmd) {
+        Ok((true, stdout, _tail)) => {
+            let items = match setup_scan::parse_items_jsonl_checked(&stdout) {
+                Ok(items) => items,
+                Err(e) => return ("error".into(), e.to_string()),
+            };
+            let sha7 = crate::setup_runner::head_sha7(&cwd);
+            match setup_scan::reconcile_items(svc, name, jname, &items, true, &sha7, actor) {
+                Ok(rep) if rep.errors.is_empty() => ("pass".into(), rep.summary()),
+                Ok(rep) => ("error".into(), rep.summary()),
+                Err(e) => ("error".into(), e.to_string()),
+            }
+        }
+        Ok((false, _stdout, tail)) => ("fail".into(), tail),
+        Err(e) => ("error".into(), e.to_string()),
+    }
+}
+
 /// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
 ///
-/// Finished job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
+/// Finished and stalled job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
 /// `max_job_lanes` live job lanes per repo: a due job past the cap reports `deferred` and stays due, so the next
 /// tick starts it once a slot frees up.
 pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<JobRunReport>> {
@@ -476,11 +993,19 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
 
     // `None` when shed can't list lanes: then no agent job spawns, as drover can't tell how many already run.
     let listed = svc.list_lanes(None).ok();
-    if let Some(all) = &listed {
-        drop(svc.harvest_listed_job_lanes(all, actor));
-    }
-    let live_job_lanes: Option<Vec<LaneInfo>> =
-        listed.map(|all| all.into_iter().filter(|l| is_job_lane(l) && l.is_live()).collect());
+    let harvested: HashSet<String> = match &listed {
+        Some(all) => svc
+            .harvest_listed_job_lanes(all, actor)
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        None => HashSet::new(),
+    };
+    let live_job_lanes: Option<Vec<LaneInfo>> = listed.map(|all| {
+        all.into_iter()
+            .filter(|l| is_job_lane(l) && l.is_live() && !harvested.contains(&l.name))
+            .collect()
+    });
 
     let mut reports = Vec::new();
     for name in targets {
@@ -505,8 +1030,9 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                     .clone()
                     .or_else(|| {
                         conv.resolve_check_cmd(rcfg.check_cmd.as_deref(), &cwd).map(|c| {
-                            if c == "./.gatekeeper/run check" {
-                                "./.gatekeeper/run check --all".into()
+                            let gk_cmd = crate::needs::gatekeeper_check_cmd();
+                            if c == gk_cmd {
+                                format!("{gk_cmd} --all")
                             } else {
                                 c
                             }
@@ -580,7 +1106,18 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
             reports.push(builtin_report(svc, &name, hotspots::JOB_NAME, actor, outcome));
         }
 
-        // 4. Configured `[repo.<name>.job.<jname>]` jobs
+        // 4. Built-in `setup` job (daily and on by default; `[repo.<name>.job.setup]` overrides it key by key).
+        let setup_job = setup_scan::job_config(rcfg);
+        if setup_job.enabled
+            && svc.with_store_ro(|s| job_is_due(s, &name, setup_scan::JOB_NAME, setup_job.interval(), force))?
+        {
+            let outcome = svc
+                .run_setup(&name, setup_job.close_gone(), actor)
+                .map(|rep| (rep.errors.is_empty(), rep.summary()));
+            reports.push(builtin_report(svc, &name, setup_scan::JOB_NAME, actor, outcome));
+        }
+
+        // 5. Configured `[repo.<name>.job.<jname>]` jobs
         for (jname, jcfg) in &rcfg.job {
             if !jcfg.enabled || is_builtin_job(jname) {
                 continue;
@@ -607,14 +1144,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 continue;
             }
             if let Some(cmd) = &jcfg.cmd {
-                let run_res = worktrees
-                    .prepare_job(&name, rcfg, jname)
-                    .and_then(|cwd| run_repo_check(rcfg, &cwd, cmd));
-                let (status, detail) = match run_res {
-                    Ok((true, tail)) => ("pass".into(), tail),
-                    Ok((false, tail)) => ("fail".into(), tail),
-                    Err(e) => ("error".into(), e.to_string()),
-                };
+                let (status, detail) = run_cmd_job(svc, &name, rcfg, jname, cmd, jcfg.close_gone(), actor);
                 drop(svc.append_event(
                     &name,
                     None,
@@ -645,18 +1175,25 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         jname, jcfg.kind, rcfg.integration
                     )
                 });
+                let (agent, model, effort) = resolve_job_agent(rcfg, jcfg);
+                let accounts = LaneAccounts {
+                    default: cfg_all.default_account.as_deref(),
+                    rotation: &cfg_all.accounts,
+                };
                 let spawn_res = worktrees.prepare_job(&name, rcfg, jname).and_then(|cwd| {
                     let mcp_servers = lane_mcp_servers(&cwd, &rcfg.mcp)?;
+                    let account = svc
+                        .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &agent, rcfg.account.as_deref()))?;
                     svc.spawn_job_lane(&SpawnSpec {
                         name: lane_name.clone(),
                         repo: name.clone(),
                         issue: 0,
                         role: jname.clone(),
                         cwd,
-                        agent: rcfg.agent.clone(),
-                        model: rcfg.model.clone(),
-                        effort: rcfg.effort.clone(),
-                        account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
+                        agent,
+                        model,
+                        effort,
+                        account,
                         prompt,
                         env: rcfg.lane_env(),
                         mcp_servers,
@@ -664,12 +1201,19 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                 });
                 let (status, detail) = match spawn_res {
                     Ok(lane) => {
+                        let now = Store::now_ts();
+                        let fp = fingerprint(&lane.state, "");
+                        drop(svc.with_store(|s| {
+                            s.lane_watch_forget(&lane.name)?;
+                            let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
+                            Ok(())
+                        }));
                         if let Some(running) = repo_job_lanes.as_mut() {
                             running.push(lane.name.clone());
                         }
                         ("spawned".into(), lane.name)
                     }
-                    Err(e) => ("error".into(), e.to_string()),
+                    Err(e) => ("error".into(), format!("{e:#}")),
                 };
                 drop(svc.append_event(
                     &name,
@@ -688,6 +1232,20 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
         }
     }
     Ok(reports)
+}
+
+/// Agent, model and effort for a scheduled job lane: uses the repo's configured `agent` / `model` / `effort`
+/// unless the job explicitly overrides them. When a job overrides `agent` to a different agent without setting
+/// `model`, the repo's `model` is not carried over so an incompatible model is never passed to the override agent.
+fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, Option<String>, Option<String>) {
+    let job_agent = jcfg.agent.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (agent, model) = match job_agent {
+        Some(a) if a != rcfg.agent => (a.to_string(), jcfg.model.clone()),
+        Some(a) => (a.to_string(), jcfg.model.clone().or_else(|| rcfg.model.clone())),
+        None => (rcfg.agent.clone(), jcfg.model.clone().or_else(|| rcfg.model.clone())),
+    };
+    let effort = jcfg.effort.clone().or_else(|| rcfg.effort.clone());
+    (agent, model, effort)
 }
 
 /// Why agent job lane `lane_name` must wait, or `None` when it may spawn now. `running` lists the repo's live job

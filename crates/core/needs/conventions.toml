@@ -1,0 +1,37 @@
+feature = "conventions"
+when = { always = true }
+
+[[need]]
+id = "rules-md"
+kind = "file"
+path = ".drover/rules.md"
+fix = "add .drover/rules.md listing repo invariants and the gates that enforce them"
+required = false
+
+[[need]]
+id = "docs-md"
+kind = "file"
+path = ".drover/docs.md"
+fix = "add .drover/docs.md summarizing crate architecture for agent lanes"
+required = false
+
+[[need]]
+id = "arch-toml"
+kind = "file"
+path = ".drover/arch.toml"
+fix = "add .drover/arch.toml declaring crate layers and allowed dependencies"
+required = false
+
+[[need]]
+id = "lessons-dir"
+kind = "file"
+path = ".drover/lessons"
+fix = "add .drover/lessons/<topic>.md when recurring review lessons need durable rules"
+required = false
+
+[[need]]
+id = "tools-toml"
+kind = "file"
+path = ".agents/tools.toml"
+fix = "add .agents/tools.toml if this repo declares extra tool CLIs for setup scanning"
+required = false

@@ -15,12 +15,8 @@ use std::sync::Arc;
 fn agent_job() -> ScheduledJobConfig {
     ScheduledJobConfig {
         kind: "triage".into(),
-        interval_secs: None,
-        cmd: None,
         prompt: Some("Triage the backlog.".into()),
-        enabled: true,
-        ratchet: false,
-        playbook: None,
+        ..ScheduledJobConfig::default()
     }
 }
 
@@ -176,6 +172,7 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     let cfg = Config {
         repo: repos,
         work_dir: tmp.clone(),
+        derived_data_max_age_hours: 0,
         ..Config::default()
     };
     let host_clone = host.clone();
@@ -232,5 +229,218 @@ fn a_harvested_job_lane_tail_is_scrubbed_of_private_names() -> Result<()> {
         .to_string();
     assert!(tail.contains("Filed #3"), "{ended:?}");
     assert!(!tail.to_lowercase().contains("acme"), "{tail}");
+    Ok(())
+}
+
+fn backdate_job(svc: &DroverService, lane: &str, secs: i64) -> Result<()> {
+    svc.with_store_ro(|s| s.lane_watch_backdate(lane, secs))?
+}
+
+fn assert_no_lane_ended(svc: &DroverService) -> Result<()> {
+    assert_eq!(lane_ended_events(svc)?, Vec::<serde_json::Value>::new());
+    Ok(())
+}
+
+#[test]
+fn stalled_empty_log_running_job_lane_is_reaped_and_unblocks_next_job() -> Result<()> {
+    let (svc, _host, lanes) = demo_service(three_jobs(1))?;
+    let first = svc.run_due_jobs(false, Some("demo"), "test")?;
+    assert_eq!(status(&first, "audit").as_deref(), Some("spawned"));
+    assert_eq!(status(&first, "docs").as_deref(), Some("deferred"));
+
+    // A normal drive tick (which also prunes issue watches) keeps a fresh job lane and its watch intact.
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    backdate_job(&svc, "drv-demo-job-audit", 250)?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1, "under 300s empty-log timeout");
+    assert_no_lane_ended(&svc)?;
+
+    // Past the 300s empty-log startup timeout, the running ghost lane is reaped and the deferred job starts.
+    backdate_job(&svc, "drv-demo-job-audit", 100)?;
+    let next = svc.run_due_jobs(false, Some("demo"), "test")?;
+    assert_eq!(status(&next, "docs").as_deref(), Some("spawned"), "{next:?}");
+    let live: Vec<String> = lanes.list_lanes(Some("demo"))?.into_iter().map(|l| l.name).collect();
+    assert_eq!(live, vec!["drv-demo-job-docs".to_string()]);
+
+    let ended = lane_ended_events(&svc)?;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    let ev = ended.first().ok_or_else(|| anyhow::anyhow!("missing lane-ended"))?;
+    assert_eq!(ev.get("lane").and_then(|v| v.as_str()), Some("drv-demo-job-audit"));
+    assert_eq!(ev.get("job").and_then(|v| v.as_str()), Some("audit"));
+    assert_eq!(ev.get("reason").and_then(|v| v.as_str()), Some("stalled"));
+    assert_eq!(ev.get("empty_log").and_then(serde_json::Value::as_bool), Some(true));
+    assert!(ev
+        .get("silent_secs")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|s| s >= 300));
+    Ok(())
+}
+
+#[test]
+fn stalled_unchanged_output_job_lane_is_reaped_after_stall_timeout_and_scrubbed() -> Result<()> {
+    let (svc, _host, lanes) = demo_service(RepoConfig {
+        private_names: vec!["Acme Corp".into()],
+        ..three_jobs(1)
+    })?;
+    let _ = svc.run_due_jobs(false, Some("demo"), "test")?;
+    lanes.with_state(|s| {
+        s.tails
+            .insert("drv-demo-job-audit".into(), "Scanning Acme Corp repo...".into());
+    })?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+
+    // Non-empty output uses stall_timeout_secs (1200s), not the 300s empty-log startup timeout.
+    backdate_job(&svc, "drv-demo-job-audit", 400)?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
+    assert_no_lane_ended(&svc)?;
+
+    // Once unchanged output exceeds stall_timeout_secs, harvest_job_lanes closes it and logs a scrubbed event.
+    backdate_job(&svc, "drv-demo-job-audit", 900)?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(Some("demo"))?, Vec::new(), "stalled job lane closed");
+
+    let ended = lane_ended_events(&svc)?;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    let ev = ended.first().ok_or_else(|| anyhow::anyhow!("missing lane-ended"))?;
+    assert_eq!(ev.get("reason").and_then(|v| v.as_str()), Some("stalled"));
+    assert_eq!(ev.get("empty_log").and_then(serde_json::Value::as_bool), Some(false));
+    let tail = ev.get("tail").and_then(|v| v.as_str()).unwrap_or_default();
+    assert!(tail.contains("Scanning *** repo..."), "{tail}");
+    assert!(!tail.to_lowercase().contains("acme"), "{tail}");
+    Ok(())
+}
+
+#[test]
+fn actively_producing_job_lane_is_preserved_past_stall_timeout() -> Result<()> {
+    let (svc, _host, lanes) = demo_service(three_jobs(1))?;
+    let _ = svc.run_due_jobs(false, Some("demo"), "test")?;
+    lanes.with_state(|s| s.tails.insert("drv-demo-job-audit".into(), "step 1".into()))?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+
+    // Even past stall_timeout_secs, fresh output resets the silence clock and keeps the job lane alive.
+    backdate_job(&svc, "drv-demo-job-audit", 1300)?;
+    lanes.with_state(|s| s.tails.insert("drv-demo-job-audit".into(), "step 1\nstep 2".into()))?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
+    assert_no_lane_ended(&svc)?;
+
+    // Still within stall_timeout_secs after the new output: stays alive.
+    backdate_job(&svc, "drv-demo-job-audit", 600)?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
+    assert_no_lane_ended(&svc)?;
+    Ok(())
+}
+
+#[test]
+fn stall_timeout_zero_and_read_error_preserve_running_job_lane() -> Result<()> {
+    let (svc, _host, lanes) = demo_service(RepoConfig {
+        stall_timeout_secs: 0,
+        ..three_jobs(1)
+    })?;
+    let _ = svc.run_due_jobs(false, Some("demo"), "test")?;
+    backdate_job(&svc, "drv-demo-job-audit", 100_000)?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1, "0 disables stall reaping");
+    assert_no_lane_ended(&svc)?;
+
+    // A transient read_lane failure must not be mistaken for an empty log.
+    let (svc2, _host2, lanes2) = demo_service(three_jobs(1))?;
+    let _ = svc2.run_due_jobs(false, Some("demo"), "test")?;
+    backdate_job(&svc2, "drv-demo-job-audit", 2000)?;
+    lanes2.with_state(|s| s.fail_read = true)?;
+    let _ = svc2.drive_now(Some("demo"), "test")?;
+    assert_eq!(
+        lanes2.list_lanes(Some("demo"))?.len(),
+        1,
+        "read failure must not reap a job lane"
+    );
+    assert_no_lane_ended(&svc2)?;
+    Ok(())
+}
+
+fn sendmeter_job_service() -> Result<(DroverService, Arc<FakeLaneRunner>)> {
+    let host = FakeHost::new();
+    let lanes = Arc::new(FakeLaneRunner::new());
+    let jobs = BTreeMap::from([
+        (
+            "advisory".to_string(),
+            ScheduledJobConfig {
+                kind: "advisory".into(),
+                ..ScheduledJobConfig::default()
+            },
+        ),
+        (
+            "deps".to_string(),
+            ScheduledJobConfig {
+                kind: "deps".into(),
+                agent: Some("claude".into()),
+                ..ScheduledJobConfig::default()
+            },
+        ),
+    ]);
+    let repos = BTreeMap::from([(
+        "sendmeter".to_string(),
+        RepoConfig {
+            provider: ProviderKind::Forgejo,
+            slug: "example/sendmeter".into(),
+            agent: "antigravity-acp".into(),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("high".into()),
+            max_job_lanes: 2,
+            job: jobs,
+            ..RepoConfig::default()
+        },
+    )]);
+    let cfg = Config {
+        repo: repos,
+        default_account: Some("alice".into()),
+        ..Config::default()
+    };
+    let store = Store::open_memory()?;
+    store.set_active_account("antigravity-acp", "work-syn")?;
+    let svc = DroverService::with_components(
+        cfg,
+        store,
+        lanes.clone(),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    );
+    Ok((svc, lanes))
+}
+
+#[test]
+fn scheduled_job_lanes_respect_repo_agent_job_override_and_active_account() -> Result<()> {
+    let (svc, lanes) = sendmeter_job_service()?;
+    let reports = svc.run_due_jobs(false, Some("sendmeter"), "test")?;
+    assert_eq!(status(&reports, "advisory").as_deref(), Some("spawned"), "{reports:?}");
+    assert_eq!(status(&reports, "deps").as_deref(), Some("spawned"), "{reports:?}");
+
+    let spawned = lanes.with_state(|s| s.spawned.clone())?;
+    let advisory = spawned
+        .iter()
+        .find(|sp| sp.role == "advisory")
+        .ok_or_else(|| anyhow::anyhow!("advisory spawn missing"))?;
+    assert_eq!(advisory.agent, "antigravity-acp");
+    assert_eq!(advisory.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(advisory.effort.as_deref(), Some("high"));
+    assert_eq!(
+        advisory.account.as_deref(),
+        Some("work-syn"),
+        "must pick provider's rotated active account over default_account"
+    );
+
+    let deps = spawned
+        .iter()
+        .find(|sp| sp.role == "deps")
+        .ok_or_else(|| anyhow::anyhow!("deps spawn missing"))?;
+    assert_eq!(deps.agent, "claude");
+    assert_eq!(
+        deps.model, None,
+        "overriding agent must not carry over the repo's incompatible model"
+    );
+    assert_eq!(deps.effort.as_deref(), Some("high"));
+    assert_eq!(deps.account.as_deref(), Some("alice"));
     Ok(())
 }

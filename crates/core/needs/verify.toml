@@ -1,0 +1,9 @@
+feature = "verify"
+when = { role = "verify" }
+
+[[need]]
+id = "verify-recipe"
+kind = "file"
+path = ".drover/verify.md"
+fix = "write .drover/verify.md describing how to verify changes in this repo"
+required = true

@@ -7,10 +7,10 @@
 //! When the rethink issue's PR merges, [`on_merged`] closes those children and ticks the digest lines.
 
 use crate::config::{RepoConfig, ScheduledJobConfig};
-use crate::db::Store;
+use crate::db::{Store, StoreAccess};
 use crate::drive::match_pr_for_issue;
 use crate::host::RepoHost;
-use crate::model::{HostIssue, HostPr, IssueStage, LaneInfo, QueueEntry};
+use crate::model::{HostIssue, HostPr, LaneInfo};
 use crate::shed::LaneRunner;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -42,11 +42,7 @@ pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
         kind: JOB_NAME.into(),
         interval_secs: Some(86_400),
-        cmd: None,
-        prompt: None,
-        enabled: true,
-        ratchet: false,
-        playbook: None,
+        ..ScheduledJobConfig::default()
     });
     job.kind = JOB_NAME.into();
     job.interval_secs = job.interval_secs.or(Some(86_400));
@@ -717,7 +713,7 @@ pub(crate) struct MergeFollowThrough {
 /// One merged rethink issue being followed through.
 struct Merged<'a> {
     repo: &'a str,
-    store: &'a Store,
+    store: StoreAccess<'a>,
     host: &'a dyn RepoHost,
     issue: u64,
     pr_number: u64,
@@ -727,35 +723,43 @@ struct Merged<'a> {
 impl Merged<'_> {
     fn event(&self, issue: u64, kind: &str, data: &serde_json::Value) -> Result<()> {
         self.store
-            .append_event(self.repo, Some(issue), kind, self.actor, data)?;
+            .with(|s| s.append_event(self.repo, Some(issue), kind, self.actor, data))?;
         Ok(())
     }
 
-    /// Close `child` with one comment linking the PR (when still open) and take it out of the queue.
-    /// Returns whether it was closed now. A failed host lookup is an error: the child is left untouched rather
-    /// than closed in the queue while it may still be open on the host.
-    fn close_child(&self, child: &mut QueueEntry, pr_link: &str) -> Result<bool> {
-        let still_open = is_open(&self.host.get_issue(child.issue)?);
+    /// Close child `child_issue` with one comment linking the PR (when still open) and mark its queue entry closed
+    /// without clobbering concurrent edits or resurrecting a removed row. Returns `(closed_on_host, updated_row)`.
+    /// A failed host lookup is an error: the child is left untouched rather than closed in the queue while it may
+    /// still be open on the host.
+    fn close_child(&self, child_issue: u64, pr_link: &str) -> Result<(bool, bool)> {
+        let still_open = is_open(&self.host.get_issue(child_issue)?);
         if still_open {
             // The comment is marked done in the store, so a retry after a failed close never posts it twice.
-            if !self.store.has_event(self.repo, child.issue, COMMENTED_EVENT)? {
+            if !self
+                .store
+                .with(|s| s.has_event(self.repo, child_issue, COMMENTED_EVENT))?
+            {
                 let why = format!(
                     "Closed as superseded by rethink #{}: fixed by PR {pr_link}.",
                     self.issue
                 );
-                self.host.comment_issue(child.issue, &why)?;
+                self.host.comment_issue(child_issue, &why)?;
                 let data = json!({"rethink": self.issue, "pr": self.pr_number});
-                self.event(child.issue, COMMENTED_EVENT, &data)?;
+                self.event(child_issue, COMMENTED_EVENT, &data)?;
             }
-            self.host.close_issue(child.issue)?;
+            self.host.close_issue(child_issue)?;
         }
-        child.stage = IssueStage::Closed;
-        child.waiting = None;
-        child.updated_at = Store::now_ts();
-        self.store.queue_upsert(child)?;
-        let data = json!({"rethink": self.issue, "pr": self.pr_number, "closed": still_open});
-        self.event(child.issue, "rethink-closed-child", &data)?;
-        Ok(still_open)
+        let updated = self.store.with(|s| {
+            s.queue_close_rethink_child(
+                self.repo,
+                child_issue,
+                self.issue,
+                self.pr_number,
+                still_open,
+                self.actor,
+            )
+        })?;
+        Ok((still_open, updated))
     }
 
     /// Tick the digest lines `body` lists on every open digest issue. Returns `(digest, lines ticked)` per digest
@@ -790,15 +794,101 @@ impl Merged<'_> {
         }
         Ok((ticked_on, lines.len().saturating_sub(found.len())))
     }
+
+    fn follow_through_child(
+        &self,
+        child_issue: u64,
+        keep: &HashSet<u64>,
+        pr_link: &str,
+        out: &mut MergeFollowThrough,
+    ) -> Result<()> {
+        // Re-check fresh state before host calls so a child removed or manually unblocked during an earlier
+        // child's HTTP calls is never touched or resurrected.
+        let still_blocked = self
+            .store
+            .with(|s| s.queue_get(self.repo, child_issue))?
+            .is_some_and(|e| !e.stage.is_terminal() && e.blocked_by.contains(&self.issue));
+        if !still_blocked {
+            return Ok(());
+        }
+        let done = if keep.contains(&child_issue) {
+            self.store
+                .with(|s| s.queue_unblock_rethink_child(self.repo, child_issue, self.issue, self.actor))
+                .map(|updated| {
+                    (
+                        updated,
+                        updated.then(|| {
+                            format!(
+                                "{}#{child_issue}: unblocked (not fixed by rethink #{})",
+                                self.repo, self.issue
+                            )
+                        }),
+                    )
+                })
+        } else {
+            self.close_child(child_issue, pr_link).map(|(closed, updated)| {
+                (
+                    updated,
+                    closed.then(|| {
+                        format!(
+                            "{}#{child_issue}: closed as superseded by rethink #{}",
+                            self.repo, self.issue
+                        )
+                    }),
+                )
+            })
+        };
+        match done {
+            Ok((touched, action)) => {
+                if touched {
+                    out.touched.push(child_issue);
+                }
+                out.actions.extend(action);
+            }
+            Err(e) => out.failures.push(format!("{}#{child_issue}: {e:#}", self.repo)),
+        }
+        Ok(())
+    }
+
+    fn follow_through_digest(&self, body: &str, out: &mut MergeFollowThrough) {
+        match self.tick_digest(body) {
+            Ok((ticked_on, missing)) => {
+                out.actions.extend(ticked_on.into_iter().map(|(digest, ticked)| {
+                    format!("{}#{digest}: ticked {ticked} follow-up line(s) fixed", self.repo)
+                }));
+                if missing > 0 {
+                    // Ticked or removed by hand, or the digest was closed: nothing to retry, but never silent.
+                    out.actions.push(format!(
+                        "{}#{}: {missing} listed follow-up line(s) not found unticked on an open digest",
+                        self.repo, self.issue
+                    ));
+                }
+            }
+            Err(e) => out.failures.push(format!("{} digest: {e:#}", self.repo)),
+        }
+    }
 }
 
 /// After `issue`'s PR merged: if it is a rethink issue, close each still-open child blocked on it (one comment
 /// linking the PR), unblock the children any of `notes` or the PR body lists under `## Not fixed`, and tick its digest
 /// lines fixed. A failing child or digest step is recorded in [`MergeFollowThrough::failures`] and the rest go on;
 /// the failed children keep their blocker, so calling this again retries only them.
+#[cfg(test)]
 pub(crate) fn on_merged(
     repo: &str,
     store: &Store,
+    host: &dyn RepoHost,
+    issue: u64,
+    pr_number: u64,
+    notes: &[&str],
+    actor: &str,
+) -> Result<MergeFollowThrough> {
+    on_merged_with_access(repo, StoreAccess::Direct(store), host, issue, pr_number, notes, actor)
+}
+
+pub(crate) fn on_merged_with_access(
+    repo: &str,
+    store: StoreAccess<'_>,
     host: &dyn RepoHost,
     issue: u64,
     pr_number: u64,
@@ -825,43 +915,16 @@ pub(crate) fn on_merged(
     let mut texts = notes.to_vec();
     texts.push(pr.body.as_str());
     let keep = not_fixed(&texts);
-    let children = store.queue_list(Some(repo), false)?;
-    for mut child in children.into_iter().filter(|e| e.blocked_by.contains(&issue)) {
-        child.blocked_by.retain(|b| *b != issue);
-        let n = child.issue;
-        let done = if keep.contains(&n) {
-            store
-                .queue_upsert(&child)
-                .and_then(|()| m.event(n, "rethink-unblocked", &json!({"rethink": issue})))
-                .map(|()| Some(format!("{repo}#{n}: unblocked (not fixed by rethink #{issue})")))
-        } else {
-            m.close_child(&mut child, &pr_link)
-                .map(|closed| closed.then(|| format!("{repo}#{n}: closed as superseded by rethink #{issue}")))
-        };
-        match done {
-            Ok(action) => {
-                out.touched.push(n);
-                out.actions.extend(action);
-            }
-            Err(e) => out.failures.push(format!("{repo}#{n}: {e:#}")),
-        }
+    let child_issues: Vec<u64> = store
+        .with(|s| s.queue_list(Some(repo), false))?
+        .into_iter()
+        .filter(|e| e.blocked_by.contains(&issue))
+        .map(|e| e.issue)
+        .collect();
+    for n in child_issues {
+        m.follow_through_child(n, &keep, &pr_link, &mut out)?;
     }
-    match m.tick_digest(&rethink.body) {
-        Ok((ticked_on, missing)) => {
-            out.actions.extend(
-                ticked_on
-                    .into_iter()
-                    .map(|(digest, ticked)| format!("{repo}#{digest}: ticked {ticked} follow-up line(s) fixed")),
-            );
-            if missing > 0 {
-                // Ticked or removed by hand, or the digest was closed: nothing to retry, but never silent.
-                out.actions.push(format!(
-                    "{repo}#{issue}: {missing} listed follow-up line(s) not found unticked on an open digest"
-                ));
-            }
-        }
-        Err(e) => out.failures.push(format!("{repo} digest: {e:#}")),
-    }
+    m.follow_through_digest(&rethink.body, &mut out);
     Ok(out)
 }
 

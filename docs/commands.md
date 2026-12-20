@@ -63,7 +63,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover land resume [repo]` | Releases the hold |
 | `drover land status` | Lists the holds in place |
 | `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
-| `drover housekeep` | Prunes finished or idle issue worktrees and keeps them under `worktree_budget_gb` |
+| `drover housekeep` | Prunes finished/idle worktrees, clean orphaned `repo.git/.claude/worktrees/*` (holding dirty/unpushed ones), stale macOS Xcode `DerivedData`, keeps worktrees under `worktree_budget_gb`, and emits `disk-warning` above 85% disk usage |
 | `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |
 | `drover triage fold <repo> <issue> --spec <file>` | Folds the issue's `## Amendments` into a new current spec |
 | `drover triage label <repo> <issue> <label>...` | Adds labels |
@@ -85,6 +85,9 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover ratchet ls <repo>` | Each ratchet job of a repo: its skip line, or each metric's held value ([ratchet](ratchet.md)) |
 | `drover ratchet measure <repo> --job j [--metric m] [--dir d]` | Measures a job's metrics in a checkout (default: this directory); records nothing |
 | `drover ratchet file <repo> <from> --kind idea --share s --title t --body-file f` | Files an idea from a ratchet job's issue, queued by its share of the goal (`40x`, `50%` or `all`) |
+| `drover ratchet setup [--repo r] [--scan] [--items] [--dir d]` | Shows stored setup gaps from the last `setup-scanned` event, or runs a live scan (`--scan` / `--items`) |
+| `drover setup scan <repo> [--items] [--dir d]` | Scans a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned` |
+| `drover setup ls [--repo r]` | Shows stored setup gaps from the last `setup-scanned` event (read-only) |
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
 | `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |

@@ -24,8 +24,14 @@ list lanes, no job lane spawns that tick.
 max_job_lanes = 2
 ```
 
-Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes. Each closed lane logs a
-`lane-ended` event with its `job` name and the end of its output (`tail`).
+Drive ticks, `drover jobs run` and `drover housekeep` close finished job lanes and reap stalled ones. Live job lanes
+are fingerprinted on every pass: a job lane that stays empty past `min(stall_timeout_secs, 300)` seconds, or whose
+output does not change for `stall_timeout_secs` seconds, is closed (`kill` + `rm`) so it never blocks `max_job_lanes`
+indefinitely (`stall_timeout_secs = 0` turns stall reaping off). Each closed lane logs a `lane-ended` event with its
+`job` name, the end of its output (`tail`), and `"reason": "stalled"` when reaped for stalling.
+
+Job lanes inherit the repo's `agent`, `model`, `effort`, and active account unless overridden on the job table
+(`agent`, `model`, `effort`).
 
 ## Ratchet jobs
 
@@ -40,9 +46,11 @@ only improve. It files one issue a run instead of spawning a job lane, and skips
 | `nightly` | off (`local_nightly = true` turns it on) | Runs the full check on the integration branch; files a `bug` issue when it fails. |
 | `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
 | `hotspots` | on, weekly | Bundles high-churn or conflict-prone source files into at most one weekly summary issue per repo (below). |
+| `setup` | on, daily (`close_gone = true`) | Scans declared feature needs (`crates/core/needs/*.toml`) and `<tool> setup --json`, files each required gap once (`setup: <fleet> <item>`), and auto-closes resolved gaps (`gap fixed at <sha7>`). |
 
 A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
-`enabled = false` switches the job off:
+`enabled = false` switches the job off (`close_gone = false` keeps resolved `setup` issues open; `close_gone = true`
+on a custom `cmd` job reconciles `{item, report, fleet?}` JSONL lines on stdout):
 
 ```toml
 [repo.drover.job.rethink]
