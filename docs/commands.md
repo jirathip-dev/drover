@@ -88,6 +88,9 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover ratchet setup [--repo r] [--scan] [--items] [--dir d]` | Shows stored setup gaps from the last `setup-scanned` event, or runs a live scan (`--scan` / `--items`) |
 | `drover setup scan <repo> [--items] [--dir d]` | Scans a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned` |
 | `drover setup ls [--repo r]` | Shows stored setup gaps from the last `setup-scanned` event (read-only) |
+| `drover bench status [--ms] [--iters n]` | Measures mean milliseconds per `DroverService::status()` call over a deterministic in-memory fleet (used by `.drover/ratchet/speed-app.toml`) |
+| `drover bench idle-pass [--peak-mb] [--passes n]` | Runs idle `drive_now` passes over a deterministic in-memory fleet and prints peak resident memory in MiB (Linux `VmHWM` / macOS `/usr/bin/time -l`) |
+| `drover bench wall [--prep cmd] [--clean-rust-workspace] [--pm-install] [--pm-script s] [-- cmd...]` | Measures a build or test command's wall-clock duration in milliseconds for `speed-build` recipes |
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
 | `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |

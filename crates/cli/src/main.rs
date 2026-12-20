@@ -212,6 +212,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: RatchetCmd,
     },
+    /// Run built-in runtime benchmarks (`status`, `idle-pass`) or wall-clock command timings (`wall`)
+    Bench {
+        #[command(subcommand)]
+        sub: BenchCmd,
+    },
     /// Inspect or scan feature and tool setup gaps
     Setup {
         #[command(subcommand)]
@@ -450,8 +455,51 @@ enum SetupCmd {
 }
 
 #[derive(Subcommand)]
+enum BenchCmd {
+    /// Measure mean ms per `DroverService::status()` call over a deterministic in-memory fleet
+    Status {
+        /// Output milliseconds per call (default unit; accepted explicitly for recipe readability)
+        #[arg(long)]
+        ms: bool,
+        /// Number of status iterations to average
+        #[arg(long, default_value_t = drover_core::ratchet::bench::DEFAULT_STATUS_ITERS)]
+        iters: u32,
+    },
+    /// Run idle `drive_now` passes over a deterministic in-memory fleet and print peak RSS memory (MiB)
+    IdlePass {
+        /// Output peak resident memory in MiB (default unit; accepted explicitly for recipe readability)
+        #[arg(long)]
+        peak_mb: bool,
+        /// Number of idle drive passes to run
+        #[arg(long, default_value_t = drover_core::ratchet::bench::DEFAULT_IDLE_PASSES)]
+        passes: u32,
+        /// Internal child mode invoked under `/usr/bin/time -l` on macOS to measure true peak RSS
+        #[arg(long, hide = true)]
+        inner: bool,
+    },
+    /// Time a build or test command's wall-clock duration in milliseconds
+    Wall {
+        /// Untimed shell prep command run via `sh -c` before starting the timer
+        #[arg(long)]
+        prep: Option<String>,
+        /// Warm Cargo dependencies and clean only workspace packages before timing
+        #[arg(long)]
+        clean_rust_workspace: bool,
+        /// Install JS/TS dependencies with the detected package manager before timing (cached via `node_modules` stamp)
+        #[arg(long)]
+        pm_install: bool,
+        /// Run `<detected package manager> run <script>` when defined in `package.json`
+        #[arg(long)]
+        pm_script: Option<String>,
+        /// Command and arguments to time (after `--`)
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum JobsCmd {
-    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, then configured jobs)
+    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, then configured jobs)
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -598,9 +646,6 @@ enum KeyCmd {
 }
 
 fn print_ratchet_ls(lines: &[drover_core::ratchet::job::JobLine]) {
-    if lines.is_empty() {
-        println!("no ratchet jobs (set ratchet = true on a [repo.<r>.job.<name>])");
-    }
     for l in lines {
         let every = format!("{}d", l.every_secs / 86_400);
         if let Some(skip) = &l.skip {
@@ -760,6 +805,57 @@ fn self_update(
     Ok(())
 }
 
+fn run_bench(sub: &BenchCmd, json: bool) -> Result<()> {
+    let (metric, unit, value) = match sub {
+        BenchCmd::Status { ms: _, iters } => ("status-ms", "ms", drover_core::ratchet::bench::status_ms(*iters)?),
+        BenchCmd::IdlePass {
+            peak_mb: _,
+            passes,
+            inner: true,
+        } => {
+            drover_core::ratchet::bench::run_idle_passes(*passes)?;
+            return Ok(());
+        }
+        BenchCmd::IdlePass {
+            peak_mb: _,
+            passes,
+            inner: false,
+        } => {
+            let exe = this_exe()?;
+            (
+                "idle-pass-mem",
+                "MiB",
+                drover_core::ratchet::bench::idle_pass_peak_mb(*passes, Some(&exe))?,
+            )
+        }
+        BenchCmd::Wall {
+            prep,
+            clean_rust_workspace,
+            pm_install,
+            pm_script,
+            cmd,
+        } => {
+            let cwd = std::env::current_dir().context("determining current directory")?;
+            let spec = drover_core::ratchet::bench::WallSpec {
+                prep: prep.clone(),
+                clean_rust_workspace: *clean_rust_workspace,
+                pm_install: *pm_install,
+                pm_script: pm_script.clone(),
+                cmd: cmd.clone(),
+            };
+            ("wall-ms", "ms", drover_core::ratchet::bench::wall_ms(&cwd, &spec)?)
+        }
+    };
+    if json {
+        print_json(&serde_json::json!({ "metric": metric, "unit": unit, "value": value }))?;
+    } else if value.abs() < 10.0 {
+        println!("{value:.4}");
+    } else {
+        println!("{value:.2}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // `drover <version> (<sha>)`: `self-update` reads the commit back from a downloaded binary.
@@ -852,6 +948,9 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
             return Ok(());
+        }
+        Cmd::Bench { ref sub } => {
+            return run_bench(sub, cli.json);
         }
         _ => {}
     }
@@ -1289,7 +1388,14 @@ async fn main() -> Result<()> {
                 print_json(&res)?;
             }
             JobsCmd::Run { repo, force } => {
-                let res = svc.run_due_jobs(force, repo.as_deref(), "cli")?;
+                let mut res = svc.run_due_non_ratchet_jobs(force, repo.as_deref(), "cli")?;
+                let ratchet = svc.run_due_ratchet_jobs_notifying(force, repo.as_deref(), "cli", || {
+                    for r in &res {
+                        eprintln!("completed {} {}: {} ({})", r.repo, r.job, r.status, r.detail);
+                    }
+                    eprintln!("waiting for another drover ratchet pass to release ratchet.lock...");
+                })?;
+                res.extend(ratchet);
                 print_json(&res)?;
             }
         },
@@ -1339,7 +1445,12 @@ async fn main() -> Result<()> {
                 println!("revoked={ok}");
             }
         },
-        Cmd::Init | Cmd::Attach { .. } | Cmd::Lessons { .. } | Cmd::SelfUpdate { .. } | Cmd::Timer { .. } => {}
+        Cmd::Init
+        | Cmd::Attach { .. }
+        | Cmd::Lessons { .. }
+        | Cmd::Bench { .. }
+        | Cmd::SelfUpdate { .. }
+        | Cmd::Timer { .. } => {}
     }
 
     Ok(())
@@ -1450,7 +1561,7 @@ fn print_gap_line(g: &drover_core::setup_scan::Gap) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliSignalSeverity, Cmd, PrsCmd, RatchetCmd, SetupCmd};
+    use super::{BenchCmd, Cli, CliSignalSeverity, Cmd, PrsCmd, RatchetCmd, SetupCmd};
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -1614,5 +1725,85 @@ mod tests {
             Vec::<String>::new(),
             "docs/commands.md does not document these commands"
         );
+    }
+
+    #[test]
+    fn bench_cli_parses_status_and_idle_pass_invocations() {
+        let status = Cli::try_parse_from(["drover", "bench", "status", "--ms"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            status,
+            Some(Cmd::Bench {
+                sub: BenchCmd::Status { ms: true, .. }
+            })
+        ));
+        let idle = Cli::try_parse_from(["drover", "bench", "idle-pass", "--peak-mb"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            idle,
+            Some(Cmd::Bench {
+                sub: BenchCmd::IdlePass {
+                    peak_mb: true,
+                    inner: false,
+                    ..
+                }
+            })
+        ));
+        let idle_inner = Cli::try_parse_from(["drover", "bench", "idle-pass", "--passes", "3", "--inner"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            idle_inner,
+            Some(Cmd::Bench {
+                sub: BenchCmd::IdlePass {
+                    passes: 3,
+                    inner: true,
+                    ..
+                }
+            })
+        ));
+    }
+
+    #[test]
+    fn bench_cli_parses_wall_invocations() {
+        let wall = Cli::try_parse_from([
+            "drover",
+            "bench",
+            "wall",
+            "--clean-rust-workspace",
+            "--",
+            "cargo",
+            "check",
+            "--workspace",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            wall,
+            Some(Cmd::Bench {
+                sub: BenchCmd::Wall {
+                    clean_rust_workspace: true,
+                    pm_install: false,
+                    pm_script: None,
+                    cmd,
+                    ..
+                }
+            }) if cmd == ["cargo", "check", "--workspace"]
+        ));
+        let pm = Cli::try_parse_from(["drover", "bench", "wall", "--pm-install", "--pm-script", "build"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            pm,
+            Some(Cmd::Bench {
+                sub: BenchCmd::Wall {
+                    pm_install: true,
+                    pm_script: Some(script),
+                    ..
+                }
+            }) if script == "build"
+        ));
     }
 }

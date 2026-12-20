@@ -1,8 +1,9 @@
 # Jobs
 
 Jobs run on a timer per repo (`interval_secs`, 86400 by default). A job is due once that long has passed since
-its last completed run (its last `job-<name>` event that is not an error). A run that errored is retried on the
-next tick. `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
+its last completed run (its last `job-<name>` event that is not an error). Non-ratchet runs that errored are retried
+on the next tick; ratchet jobs wait their full interval after an error so a failing benchmark never loops every 15
+minutes (`--force` still retries). `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
 `drover serve` does so on its own. Paused repos skip jobs unless `--force` is given.
 
 ## Where jobs run
@@ -35,8 +36,18 @@ Job lanes inherit the repo's `agent`, `model`, `effort`, and active account unle
 
 ## Ratchet jobs
 
-A configured job with `ratchet = true` is a ratchet job: a weekly goal with a number drover measures and that may
-only improve. It files one issue a run instead of spawning a job lane, and skips quietly without a recipe. See
+A ratchet job is a weekly goal with a number drover measures and that may only improve. `speed-app` and `speed-build`
+are reserved built-in weekly ratchet jobs enabled on every repo by default (existing `[repo.<r>.job.<name>]` tables
+override them key by key; setting a custom `cmd` on them fails config validation — rename the custom job or move its
+measurement into `.drover/ratchet/<job>.toml`); any other `[repo.<r>.job.<name>]` with `ratchet = true` runs the
+same loop. Each run files one issue instead of spawning a job lane, and skips quietly when no recipe applies. Failed
+ratchet runs back off starting at 1 hour (doubling on consecutive errors up to 1 day, capped at the job's interval)
+so broken builds do not re-benchmark every 15-minute tick yet transient failures retry without waiting a week. In
+`drover serve`, ratchet jobs run on a separate serialized background loop (and HTTP/MCP `jobs run` returns `queued`
+for due ratchet jobs immediately; `drover mcp` over stdio waits briefly for a queued background pass before exiting)
+so long benchmarks never delay `nightly`, `rethink`, `hotspots`, or `setup`. A cross-process advisory lock next to
+`state_db` (`drover.ratchet.lock`) also keeps `drover jobs run` and `drover serve` from benchmarking concurrently
+(daemon ticks skip while held; CLI prints finished non-ratchet jobs and a wait notice on stderr before waiting). See
 [ratchet.md](ratchet.md).
 
 ## Built-in jobs
@@ -47,6 +58,8 @@ only improve. It files one issue a run instead of spawning a job lane, and skips
 | `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
 | `hotspots` | on, weekly | Bundles high-churn or conflict-prone source files into at most one weekly summary issue per repo (below). |
 | `setup` | on, daily (`close_gone = true`) | Scans declared feature needs (`crates/core/needs/*.toml`) and `<tool> setup --json`, files each required gap once (`setup: <fleet> <item>`), and auto-closes resolved gaps (`gap fixed at <sha7>`). |
+| `speed-app` | on, weekly (`ratchet`) | Runtime speed and memory ratchet ([ratchet.md](ratchet.md)); runs when `.drover/ratchet/speed-app.toml` is present and skips quietly otherwise. |
+| `speed-build` | on, weekly (`ratchet`) | Build and test wall-clock ratchet ([ratchet.md](ratchet.md)); resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust (`Cargo.toml`), TS (`package.json`), and Swift (`Package.swift`) recipes, and skips quietly otherwise. |
 
 A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
 `enabled = false` switches the job off (`close_gone = false` keeps resolved `setup` issues open; `close_gone = true`

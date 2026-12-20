@@ -303,10 +303,11 @@ fn repo_key_present(rcfg: &RepoConfig, dotted: &str) -> bool {
 
 fn scan_ratchet_recipes(rcfg: &RepoConfig, cwd: &Path) -> Vec<Gap> {
     let mut out = Vec::new();
-    for (job_name, jcfg) in &rcfg.job {
-        if !jcfg.enabled || !jcfg.ratchet {
+    for (job_name, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+        if !jcfg.enabled {
             continue;
         }
+        let job_name = job_name.as_str();
         match recipe::resolve(&Dir(cwd), job_name) {
             Ok(Resolved::Recipe { .. }) => {}
             Ok(Resolved::Skip(why)) => out.push(Gap {

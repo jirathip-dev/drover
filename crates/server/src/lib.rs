@@ -143,8 +143,22 @@ pub async fn serve(
             loop {
                 interval.tick().await;
                 let s = Arc::clone(&svc_jobs);
-                drop(tokio::task::spawn_blocking(move || s.run_due_jobs(false, None, "daemon")).await);
+                drop(tokio::task::spawn_blocking(move || s.run_due_non_ratchet_jobs(false, None, "daemon")).await);
                 drop(tx_jobs.send(()));
+            }
+        });
+
+        let svc_ratchet = Arc::clone(&service);
+        let tx_ratchet = events_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_mins(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let s = Arc::clone(&svc_ratchet);
+                drop(tokio::task::spawn_blocking(move || s.run_due_ratchet_jobs_if_idle(false, None, "daemon")).await);
+                drop(tx_ratchet.send(()));
             }
         });
     }

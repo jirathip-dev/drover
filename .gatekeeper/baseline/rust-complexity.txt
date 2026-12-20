@@ -2,7 +2,6 @@ crates/cli/src/main.rs: fn main: over 60 lines
 crates/core/src/drive.rs: fn drive_repo_with_context: cognitive complexity over 25
 crates/core/src/drive.rs: fn drive_repo_with_context: over 60 lines
 crates/core/src/flow.rs: fn decide: over 60 lines
-crates/core/src/ops.rs: fn run_due_jobs: over 60 lines
 crates/core/src/service.rs: fn drive_now: over 60 lines
 crates/server/src/lib.rs: fn serve: over 60 lines
 crates/server/src/mcp.rs: fn call_tool: over 60 lines

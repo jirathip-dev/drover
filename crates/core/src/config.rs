@@ -739,6 +739,14 @@ impl Config {
             for m in &r.mirror {
                 m.validate(name)?;
             }
+            for (jname, jcfg) in &r.job {
+                if crate::ratchet::job::is_builtin(jname) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
+                    return Err(anyhow!(
+                        "repo `{name}`: `[repo.{name}.job.{jname}]` cannot set `cmd` because `{jname}` is a built-in ratchet job; rename the custom job or move its measurement into `{ratchet_dir}/{jname}.toml`"
+                    ));
+                }
+            }
         }
         if let Some(r) = &self.ui_sync_repo {
             self.repo(r).with_context(|| "ui_sync_repo")?;

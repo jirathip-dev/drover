@@ -33,6 +33,7 @@ impl RatchetWorktree {
 }
 
 const SPEED: &str = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 42\"\n";
+const SPEED_BUILD: &str = "[[metric]]\nname = \"build-rust-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 100\"\nruns = 5\nnoise_pct = 5\n";
 
 impl WorktreeManager for RatchetWorktree {
     fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
@@ -51,7 +52,12 @@ impl WorktreeManager for RatchetWorktree {
 
     fn ratchet_lab(&self, _cfg: &RepoConfig, _cwd: &Path) -> Option<Box<dyn Lab>> {
         Some(Box::new(FakeLab {
-            recipes: [("speed-app".to_string(), SPEED.to_string())].into_iter().collect(),
+            recipes: [
+                ("speed-app".to_string(), SPEED.to_string()),
+                ("speed-build".to_string(), SPEED_BUILD.to_string()),
+            ]
+            .into_iter()
+            .collect(),
             values: self.values.clone(),
             changed: vec![],
             measured: vec![],
@@ -102,15 +108,30 @@ fn a_ratchet_job_with_no_recipe_logs_job_skipped_and_files_nothing() -> Result<(
         rep.detail,
         "skip: no recipe for rust (add .drover/ratchet/speed-app.toml)"
     );
+    let build_rep = reports
+        .iter()
+        .find(|r| r.job == "speed-build")
+        .ok_or_else(|| anyhow!("{reports:?}"))?;
+    assert_eq!(build_rep.status, "skipped");
+    assert_eq!(
+        build_rep.detail,
+        "skip: no recipe for no detected language (add .drover/ratchet/speed-build.toml)"
+    );
     assert_eq!(host.list_issues(false)?.len(), 0, "a skip files nothing");
     assert_eq!(lanes.with_state(|s| s.spawned.len())?, 0, "a skip spawns no lane");
-    // Once per reason: a second run logs no second `job-skipped`.
+    // Once per reason per job: a second run logs no extra `job-skipped` events.
     svc.run_due_jobs(true, Some("demo"), "test")?;
-    assert_eq!(events(&svc, "job-skipped")?.len(), 1);
+    assert_eq!(events(&svc, "job-skipped")?.len(), 2);
     let ls = crate::ratchet::job::ls(&svc, "demo")?;
     assert_eq!(
-        ls.first().and_then(|l| l.skip.clone()).as_deref(),
+        ls.iter().find(|l| l.job == "speed-app").and_then(|l| l.skip.as_deref()),
         Some(rep.detail.as_str())
+    );
+    assert_eq!(
+        ls.iter()
+            .find(|l| l.job == "speed-build")
+            .and_then(|l| l.skip.as_deref()),
+        Some(build_rep.detail.as_str())
     );
     Ok(())
 }
@@ -211,13 +232,13 @@ fn filed_ideas_queue_whole_goal_and_10x_ideas_ahead_of_the_rest() -> Result<()> 
 }
 
 /// Queue a ratchet job issue, spawn its impl lane and open its PR with `body`.
-fn open_job_pr(svc: &DroverService, host: &dyn RepoHost, body: &str) -> Result<()> {
-    let issue = host.create_issue("speed-app: demo week of 2026-12-14", "", &[])?;
-    svc.with_store(|s| store::record_job_issue(s, "demo", "speed-app", issue.number, Some("perf"), "test"))?;
+fn open_job_pr(svc: &DroverService, host: &dyn RepoHost, job: &str, body: &str) -> Result<()> {
+    let issue = host.create_issue(&format!("{job}: demo week of 2026-12-14"), "", &[])?;
+    svc.with_store(|s| store::record_job_issue(s, "demo", job, issue.number, Some("perf"), "test"))?;
     svc.queue_add("demo", issue.number, "test")?;
     svc.drive_now(Some("demo"), "test")?;
     host.create_pr(
-        "speed-app week",
+        &format!("{job} week"),
         body,
         &format!("drover/issue-{}", issue.number),
         "staging",
@@ -225,24 +246,36 @@ fn open_job_pr(svc: &DroverService, host: &dyn RepoHost, body: &str) -> Result<(
     Ok(())
 }
 
+/// Open a job PR with a valid `Whole goal:` body, finish its impl lane, assert checks fail, and return the tail.
+fn run_worse_job_pr(
+    svc: &DroverService,
+    host: &dyn RepoHost,
+    lanes: &crate::shed::FakeLaneRunner,
+    job: &str,
+) -> Result<String> {
+    open_job_pr(
+        svc,
+        host,
+        job,
+        "Fixes #1\n\n## Biggest idea\nWhole goal: not possible:\n```\nx\n```\n```\ny\n```\n",
+    )?;
+    finish(lanes, "drv-demo-1-impl", "done")?;
+    let reports = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "checks failed"), "{reports:?}");
+    let fail = events(svc, "checks-fail")?;
+    Ok(fail
+        .first()
+        .and_then(|d| d.get("tail"))
+        .and_then(|t| t.as_str())
+        .unwrap_or_default()
+        .to_string())
+}
+
 #[test]
 fn a_worse_job_pr_comes_back_as_a_fix_round_naming_ratchet_worse() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("worse", &[("status-ms", 10.0, 20.0)])?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    open_job_pr(
-        &svc,
-        &host,
-        "Fixes #1\n\n## Biggest idea\nWhole goal: not possible:\n```\nx\n```\n```\ny\n```\n",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
-    let reports = svc.drive_now(Some("demo"), "test")?;
-    assert!(acted(&reports, "checks failed"), "{reports:?}");
-    let fail = events(&svc, "checks-fail")?;
-    let tail = fail
-        .first()
-        .and_then(|d| d.get("tail"))
-        .and_then(|t| t.as_str())
-        .unwrap_or_default();
+    let tail = run_worse_job_pr(&svc, &host, &lanes, "speed-app")?;
     assert!(tail.contains("REFUSED RATCHET_WORSE: status-ms 10 → 20 ms"), "{tail}");
     assert!(tail.contains("REFUSED RATCHET_FLAT"), "{tail}");
     Ok(())
@@ -253,7 +286,7 @@ fn a_better_job_pr_merges_and_moves_the_held_value() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("better", &[("status-ms", 10.0, 5.0)])?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
     let body = "Fixes #1\n\n## Biggest idea\nWhole goal: not possible:\n```\nx\n```\n```\ny\n```\n";
-    open_job_pr(&svc, &host, body)?;
+    open_job_pr(&svc, &host, "speed-app", body)?;
     svc.with_store(|s| {
         store::record_run(
             s,
@@ -371,5 +404,814 @@ fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
     let err = GitLab::new(&dir, "staging", 1, 1).base_sha();
     assert!(err.is_err_and(|e| e.to_string().contains("`origin/staging` is missing")));
     drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Built-in `speed-app` and `speed-build` run weekly on a default repo without any `[repo.<r>.job.*]` config,
+/// carry their built-in prompts and `playbook:perf` labels, and respect `enabled = false`.
+#[test]
+fn builtin_speed_app_and_speed_build_run_by_default_and_honor_disable() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::new("builtins", &[])?);
+    let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    let app_dir = wt.root.join("job-speed-app/.drover/ratchet");
+    let build_dir = wt.root.join("job-speed-build/.drover/ratchet");
+    std::fs::create_dir_all(&app_dir)?;
+    std::fs::create_dir_all(&build_dir)?;
+    std::fs::write(app_dir.join("speed-app.toml"), SPEED)?;
+    std::fs::write(build_dir.join("speed-build.toml"), SPEED_BUILD)?;
+
+    let reports = svc.run_due_jobs(true, Some("demo"), "test")?;
+    assert!(
+        reports.iter().any(|r| r.job == "speed-app" && r.status == "filed"),
+        "{reports:?}"
+    );
+    assert!(
+        reports.iter().any(|r| r.job == "speed-build" && r.status == "filed"),
+        "{reports:?}"
+    );
+    let issues = host.list_issues(false)?;
+    let app_issue = issues
+        .iter()
+        .find(|i| i.title.starts_with("speed-app: demo week of "))
+        .ok_or_else(|| anyhow!("missing speed-app issue: {issues:?}"))?;
+    let build_issue = issues
+        .iter()
+        .find(|i| i.title.starts_with("speed-build: demo week of "))
+        .ok_or_else(|| anyhow!("missing speed-build issue: {issues:?}"))?;
+    assert_eq!(app_issue.labels, ["ratchet", "playbook:perf"]);
+    assert_eq!(build_issue.labels, ["ratchet", "playbook:perf"]);
+    assert!(app_issue.body.contains("# Role: `speed-app`"), "{}", app_issue.body);
+    assert!(
+        build_issue.body.contains("# Role: `speed-build`"),
+        "{}",
+        build_issue.body
+    );
+
+    // Turning `speed-build` off skips it completely while `speed-app` still runs.
+    let mut cfg = RepoConfig::default();
+    cfg.job.insert(
+        "speed-build".into(),
+        ScheduledJobConfig {
+            enabled: false,
+            ..ScheduledJobConfig::default()
+        },
+    );
+    let wt_off = Arc::new(RatchetWorktree::new("builtins-off", &[])?);
+    let (svc_off, _host_off, _lanes_off) = demo_service_with(cfg, wt_off)?;
+    let rep_off = svc_off.run_due_jobs(true, Some("demo"), "test")?;
+    assert!(rep_off.iter().all(|r| r.job != "speed-build"), "{rep_off:?}");
+    assert!(rep_off.iter().any(|r| r.job == "speed-app"), "{rep_off:?}");
+    Ok(())
+}
+
+/// `speed-build` PR A/B interleaved measurement rejects regressions past the 5% noise band and records `ratchet-row`.
+#[test]
+fn speed_build_pr_ab_rejects_regression_past_noise_band_and_records_ratchet_row() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::new("build-worse", &[("build-rust-ms", 100.0, 115.0)])?);
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
+    let tail = run_worse_job_pr(&svc, &host, &lanes, "speed-build")?;
+    assert!(
+        tail.contains("REFUSED RATCHET_WORSE: build-rust-ms 100 → 115 ms"),
+        "{tail}"
+    );
+    let rows = events(&svc, "ratchet-row")?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows.first().and_then(|r| r["job"].as_str()), Some("speed-build"));
+    assert_eq!(rows.first().and_then(|r| r["metric"].as_str()), Some("build-rust-ms"));
+    Ok(())
+}
+
+const BROKEN_SPEED: &str =
+    "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"false\"\nruns = 1\nnoise_pct = 0\n";
+
+/// Finding #1: a ratchet job that errors backs off briefly (1h, doubling on consecutive errors up to 1d) so it
+/// does not hammer every 15-minute tick yet retries automatically without stalling for a full week; `force = true`
+/// still retries immediately, and a completed run still waits out its full weekly interval.
+#[test]
+fn a_failing_ratchet_job_backs_off_briefly_then_retries_without_waiting_a_week() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::new("err-backoff", &[])?);
+    let (svc, host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
+    let recipe_path = wt.root.join("job-speed-app/.drover/ratchet/speed-app.toml");
+    std::fs::create_dir_all(wt.root.join("job-speed-app/.drover/ratchet"))?;
+    std::fs::write(&recipe_path, BROKEN_SPEED)?;
+
+    let run = |force: bool| svc.run_due_jobs(force, Some("demo"), "test");
+    assert!(run(false)?.iter().any(|r| r.job == "speed-app" && r.status == "error"));
+    // Immediate tick and 30m later remain backed off.
+    assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
+    svc.with_store(|s| s.shift_event_timestamps_for_test(-1_800))?;
+    assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
+
+    // Past the 1h initial backoff (well short of a week), it retries automatically.
+    svc.with_store(|s| s.shift_event_timestamps_for_test(-1_860))?;
+    assert!(run(false)?.iter().any(|r| r.job == "speed-app" && r.status == "error"));
+
+    // Second consecutive error doubles backoff to 2h; fixing the recipe recovers once 2h elapses.
+    svc.with_store(|s| s.shift_event_timestamps_for_test(-3_600))?;
+    assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
+    std::fs::write(&recipe_path, SPEED)?;
+    svc.with_store(|s| s.shift_event_timestamps_for_test(-3_660))?;
+    assert!(run(false)?.iter().any(|r| r.job == "speed-app" && r.status == "filed"));
+
+    // A completed run keeps its full weekly interval even if a manual `--force` run later errors.
+    for issue in host.list_issues(false)? {
+        svc.queue_remove("demo", issue.number, "test")?;
+    }
+    std::fs::write(&recipe_path, BROKEN_SPEED)?;
+    assert!(run(true)?.iter().any(|r| r.job == "speed-app" && r.status == "error"));
+    svc.with_store(|s| s.shift_event_timestamps_for_test(-7_200))?;
+    assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
+    Ok(())
+}
+
+struct GatedRatchetWorktree {
+    inner: RatchetWorktree,
+    entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+    finished: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl GatedRatchetWorktree {
+    fn signal(pair: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+        if let Ok(mut g) = pair.0.lock() {
+            *g = true;
+            pair.1.notify_all();
+        }
+    }
+
+    fn wait(pair: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+        if let Ok(mut g) = pair.0.lock() {
+            while !*g {
+                g = pair.1.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+impl WorktreeManager for GatedRatchetWorktree {
+    fn prepare(&self, r: &str, c: &RepoConfig, i: u64, b: &str) -> Result<PathBuf> {
+        self.inner.prepare(r, c, i, b)
+    }
+    fn run_checks(&self, d: &Path, c: &str, e: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        self.inner.run_checks(d, c, e)
+    }
+    fn prepare_job(&self, r: &str, c: &RepoConfig, job: &str) -> Result<PathBuf> {
+        if job == "speed-app" {
+            Self::signal(&self.entered);
+            Self::wait(&self.release);
+            let dir = self.inner.prepare_job(r, c, job)?;
+            Self::signal(&self.finished);
+            return Ok(dir);
+        }
+        self.inner.prepare_job(r, c, job)
+    }
+}
+
+/// Finding #2: `run_due_non_ratchet_jobs` never blocks on ratchet jobs, and `run_due_jobs_nonblocking` returns
+/// immediately with `queued` reports while a serialized background thread executes the ratchet run.
+#[test]
+fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result<()> {
+    use std::sync::{Condvar, Mutex};
+
+    let wt = Arc::new(GatedRatchetWorktree {
+        inner: RatchetWorktree::new("nonblocking", &[])?,
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+        finished: (Mutex::new(false), Condvar::new()),
+    });
+    let mut cfg = RepoConfig::default();
+    cfg.job.insert(
+        "speed-build".into(),
+        ScheduledJobConfig {
+            enabled: false,
+            ..ScheduledJobConfig::default()
+        },
+    );
+    let (svc, _host, _lanes) = demo_service_with(cfg, wt.clone())?;
+    let svc = Arc::new(svc);
+
+    // Non-ratchet pass must not touch `speed-app` at all (would deadlock on the gate if it did).
+    let fast = svc.run_due_non_ratchet_jobs(true, Some("demo"), "daemon")?;
+    assert!(fast.iter().all(|r| r.job != "speed-app"), "{fast:?}");
+
+    // Non-blocking call returns immediately with `status = "queued"` while the gate is still closed.
+    let reports = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    assert!(
+        reports.iter().any(|r| r.job == "speed-app" && r.status == "queued"),
+        "{reports:?}"
+    );
+
+    // Wait for the background worker to reach `prepare_job("speed-app")`, release it, and wait for completion.
+    GatedRatchetWorktree::wait(&wt.entered);
+    GatedRatchetWorktree::signal(&wt.release);
+    GatedRatchetWorktree::wait(&wt.finished);
+    let _ = svc.run_due_ratchet_jobs(false, Some("demo"), "test")?;
+    assert!(
+        !events(&svc, "job-speed-app")?.is_empty(),
+        "background ratchet worker must record job-speed-app event"
+    );
+    Ok(())
+}
+
+/// Finding #4: `{drover}` installed under a path with spaces/quotes executes cleanly under `ShellRunner` (`sh -c`)
+/// whether a recipe writes `{drover}` unquoted, double-quoted (`"{drover}"`), single-quoted (`'{drover}'`), or
+/// inside a larger double-quoted string.
+#[test]
+fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
+    use crate::ratchet::lab::ShellRunner;
+    use crate::ratchet::measure::{self, Runner};
+    use crate::ratchet::recipe;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("drv's space path-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir)?;
+    let bin = dir.join("drover");
+    std::fs::write(&bin, "#!/bin/sh\necho 42\n")?;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+    let bin_str = bin.display().to_string();
+
+    for measure_toml in [
+        "{drover} bench status",
+        r#"\"{drover}\" bench status"#,
+        "'{drover}' bench status",
+        r#"sh -c \"exec \\\"{drover}\\\" bench status\""#,
+        r#"test \"bin={drover}\" != \"\" && \"{drover}\" bench status"#,
+    ] {
+        let toml_text = format!(
+            "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"{measure_toml}\"\nruns = 1\nnoise_pct = 0\n"
+        );
+        let parsed = recipe::parse(&toml_text, "test.toml")?;
+        let m = parsed
+            .first()
+            .ok_or_else(|| anyhow!("missing parsed metric for {measure_toml}"))?;
+        let cmd = measure::command(m, &bin_str);
+        let out = ShellRunner.run(&dir, &cmd, 10)?;
+        assert_eq!(out.trim(), "42", "measure={measure_toml} cmd={cmd}");
+    }
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Finding #6: configuring a custom `cmd` on built-in ratchet job names (`speed-app`, `speed-build`) is refused
+/// at config validation time and in the ratchet runner so the custom `cmd` is never silently ignored.
+#[test]
+fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<()> {
+    for job in ["speed-app", "speed-build"] {
+        let dir = std::env::temp_dir().join(format!("drv-builtin-cmd-{job}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        let cfg_path = dir.join("drover.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[repo.demo]\nprovider = \"forgejo\"\nslug = \"org/demo\"\n[repo.demo.job.{job}]\ncmd = \"echo hi\"\n"
+            ),
+        )?;
+        let err = crate::config::Config::load(&cfg_path);
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(
+            err.is_err_and(|e| e.to_string().contains(job) && e.to_string().contains("cmd")),
+            "expected Config::load to refuse `cmd` on built-in ratchet job `{job}`"
+        );
+    }
+
+    // Even if a config bypasses `Config::load`, the ratchet job runner refuses `cmd` instead of ignoring it.
+    let wt = Arc::new(RatchetWorktree::new("builtin-cmd-run", &[])?);
+    let mut cfg = RepoConfig::default();
+    cfg.job.insert(
+        "speed-build".into(),
+        ScheduledJobConfig {
+            cmd: Some("echo hi".into()),
+            ..ScheduledJobConfig::default()
+        },
+    );
+    let (svc, _host, _lanes) = demo_service_with(cfg, wt)?;
+    let reports = svc.run_due_ratchet_jobs(true, Some("demo"), "test")?;
+    let rep = reports
+        .iter()
+        .find(|r| r.job == "speed-build")
+        .ok_or_else(|| anyhow!("missing speed-build report: {reports:?}"))?;
+    assert_eq!(rep.status, "error", "{rep:?}");
+    assert!(rep.detail.contains("cannot run a custom `cmd`"), "{rep:?}");
+    Ok(())
+}
+
+struct CountingRatchetWorktree {
+    inner: RatchetWorktree,
+    speed_app_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl WorktreeManager for CountingRatchetWorktree {
+    fn prepare(&self, r: &str, c: &RepoConfig, i: u64, b: &str) -> Result<PathBuf> {
+        self.inner.prepare(r, c, i, b)
+    }
+    fn run_checks(&self, d: &Path, c: &str, e: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        self.inner.run_checks(d, c, e)
+    }
+    fn prepare_job(&self, r: &str, c: &RepoConfig, job: &str) -> Result<PathBuf> {
+        if job == "speed-app" {
+            self.speed_app_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.prepare_job(r, c, job)
+    }
+}
+
+struct SharedRatchetFixture {
+    state_dir: PathBuf,
+    host: crate::host::fake::FakeHost,
+    daemon_wt: Arc<GatedRatchetWorktree>,
+    cli_wt: Arc<CountingRatchetWorktree>,
+    cli_calls: Arc<std::sync::atomic::AtomicUsize>,
+    svc_daemon: Arc<DroverService>,
+    svc_cli: Arc<DroverService>,
+}
+
+fn shared_ratchet_config(db_path: PathBuf) -> crate::config::Config {
+    let mut repo_cfg = RepoConfig {
+        provider: crate::config::ProviderKind::Forgejo,
+        slug: "example/demo".into(),
+        check_cmd: Some("cargo test".into()),
+        ..RepoConfig::default()
+    };
+    for disabled in ["speed-build", "rethink", "hotspots", "setup"] {
+        repo_cfg.job.insert(
+            disabled.into(),
+            ScheduledJobConfig {
+                enabled: false,
+                ..ScheduledJobConfig::default()
+            },
+        );
+    }
+    crate::config::Config {
+        state_db: db_path,
+        repo: [("demo".to_string(), repo_cfg)].into_iter().collect(),
+        ..crate::config::Config::default()
+    }
+}
+
+impl SharedRatchetFixture {
+    fn new(name: &str) -> Result<Self> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, Mutex};
+
+        let state_dir = std::env::temp_dir().join(format!("drv-ratchet-lock-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&state_dir));
+        std::fs::create_dir_all(&state_dir)?;
+        let db_path = state_dir.join("drover.db");
+        let cfg = shared_ratchet_config(db_path.clone());
+        let host = crate::host::fake::FakeHost::new();
+        let daemon_wt = Arc::new(GatedRatchetWorktree {
+            inner: RatchetWorktree::new(&format!("{name}-daemon"), &[])?,
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+            finished: (Mutex::new(false), Condvar::new()),
+        });
+        let cli_calls = Arc::new(AtomicUsize::new(0));
+        let cli_wt = Arc::new(CountingRatchetWorktree {
+            inner: RatchetWorktree::new(&format!("{name}-cli"), &[])?,
+            speed_app_calls: Arc::clone(&cli_calls),
+        });
+        for root in [&daemon_wt.inner.root, &cli_wt.inner.root] {
+            let app_dir = root.join("job-speed-app/.drover/ratchet");
+            std::fs::create_dir_all(&app_dir)?;
+            std::fs::write(app_dir.join("speed-app.toml"), SPEED)?;
+        }
+        let open_svc = |wt: Arc<dyn WorktreeManager>| -> Result<Arc<DroverService>> {
+            let h = host.clone();
+            Ok(Arc::new(DroverService::with_components(
+                cfg.clone(),
+                crate::db::Store::open(&db_path)?,
+                Arc::new(crate::shed::FakeLaneRunner::new()),
+                wt,
+                Arc::new(move |_| Ok(Box::new(h.clone()))),
+            )))
+        };
+        let svc_daemon = open_svc(daemon_wt.clone())?;
+        let svc_cli = open_svc(cli_wt.clone())?;
+        Ok(Self {
+            state_dir,
+            host,
+            daemon_wt,
+            cli_wt,
+            cli_calls,
+            svc_daemon,
+            svc_cli,
+        })
+    }
+}
+
+impl Drop for SharedRatchetFixture {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.daemon_wt.inner.root));
+        drop(std::fs::remove_dir_all(&self.cli_wt.inner.root));
+        drop(std::fs::remove_dir_all(&self.state_dir));
+    }
+}
+
+/// Two separate `DroverService` instances sharing one on-disk `state_db` (e.g. `drover serve` and CLI
+/// `drover jobs run`) share the advisory `ratchet.lock` file:
+/// - `run_due_ratchet_jobs_if_idle` (daemon) skips immediately without blocking while the other service holds it.
+/// - `run_due_jobs` (CLI) waits for the holder to finish, then reads the shared DB and skips instead of re-measuring
+///   or filing a duplicate weekly issue.
+#[test]
+fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let fx = SharedRatchetFixture::new("shared-db")?;
+    let daemon_handle = {
+        let svc = Arc::clone(&fx.svc_daemon);
+        std::thread::spawn(move || svc.run_due_ratchet_jobs_if_idle(false, Some("demo"), "daemon"))
+    };
+    GatedRatchetWorktree::wait(&fx.daemon_wt.entered);
+
+    // Non-blocking daemon tick on the second service skips immediately while `drover.ratchet.lock` is held.
+    let skipped = fx
+        .svc_cli
+        .run_due_ratchet_jobs_if_idle(false, Some("demo"), "daemon-2")?;
+    assert!(skipped.is_empty(), "daemon tick must skip: {skipped:?}");
+    assert_eq!(fx.cli_calls.load(Ordering::SeqCst), 0);
+
+    // Blocking CLI `drover jobs run` on the second service waits until the daemon releases the lock.
+    let (cli_tx, cli_rx) = std::sync::mpsc::channel();
+    let cli_handle = {
+        let svc = Arc::clone(&fx.svc_cli);
+        std::thread::spawn(move || {
+            let res = svc.run_due_jobs(false, Some("demo"), "cli");
+            cli_tx.send(()).ok();
+            res
+        })
+    };
+    assert!(cli_rx.recv_timeout(Duration::from_millis(250)).is_err());
+    assert_eq!(fx.cli_calls.load(Ordering::SeqCst), 0);
+
+    // Release the daemon; CLI then acquires the lock, reads `job-speed-app` from the shared DB, and does not re-run.
+    GatedRatchetWorktree::signal(&fx.daemon_wt.release);
+    let daemon_reports = daemon_handle
+        .join()
+        .map_err(|_| anyhow!("daemon ratchet thread panicked"))??;
+    assert!(
+        daemon_reports
+            .iter()
+            .any(|r| r.job == "speed-app" && r.status == "filed"),
+        "{daemon_reports:?}"
+    );
+    cli_rx.recv_timeout(Duration::from_secs(10))?;
+    let cli_reports = cli_handle.join().map_err(|_| anyhow!("cli jobs thread panicked"))??;
+    assert!(cli_reports.iter().all(|r| r.job != "speed-app"), "{cli_reports:?}");
+    assert_eq!(fx.cli_calls.load(Ordering::SeqCst), 0);
+
+    let speed_issues: Vec<_> = fx
+        .host
+        .list_issues(false)?
+        .into_iter()
+        .filter(|i| i.title.starts_with("speed-app: "))
+        .collect();
+    assert_eq!(speed_issues.len(), 1, "must file weekly issue once: {speed_issues:?}");
+    Ok(())
+}
+
+fn speed_app_only_repo_cfg() -> RepoConfig {
+    let mut cfg = RepoConfig::default();
+    for disabled in ["speed-build", "rethink", "hotspots", "setup"] {
+        cfg.job.insert(
+            disabled.into(),
+            ScheduledJobConfig {
+                enabled: false,
+                ..ScheduledJobConfig::default()
+            },
+        );
+    }
+    cfg
+}
+
+fn write_speed_app_recipe(root: &Path) -> Result<()> {
+    let app_dir = root.join("job-speed-app/.drover/ratchet");
+    std::fs::create_dir_all(&app_dir)?;
+    std::fs::write(app_dir.join("speed-app.toml"), SPEED)?;
+    Ok(())
+}
+
+#[test]
+fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_scopes() -> Result<()> {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    // Part 1: Calling `drover_jobs_run { force: true }` twice while the first is already active must NOT queue a
+    // second identical pass (otherwise a multi-hour benchmark runs twice in a row).
+    let wt_dup = Arc::new(GatedRatchetWorktree {
+        inner: RatchetWorktree::new("worker-dedupe-active", &[])?,
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+        finished: (Mutex::new(false), Condvar::new()),
+    });
+    write_speed_app_recipe(&wt_dup.inner.root)?;
+    let (svc_dup, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt_dup.clone())?;
+    let svc_dup = Arc::new(svc_dup);
+
+    let first = svc_dup.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    assert!(first.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
+    GatedRatchetWorktree::wait(&wt_dup.entered);
+
+    // Same `(repo, force=true)` and weaker `(repo, force=false)` requests are covered by the active request.
+    svc_dup.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    assert_eq!(svc_dup.ratchet_worker_snapshot(), (true, 0));
+    svc_dup.run_due_jobs_nonblocking(true, Some("demo"), "mcp:alice")?;
+    assert_eq!(svc_dup.ratchet_worker_snapshot(), (true, 0));
+    svc_dup.run_due_jobs_nonblocking(false, Some("demo"), "mcp:bob")?;
+    assert_eq!(svc_dup.ratchet_worker_snapshot(), (true, 0));
+
+    GatedRatchetWorktree::signal(&wt_dup.release);
+    assert!(svc_dup.wait_for_ratchet_worker(Duration::from_secs(10)));
+    assert_eq!(svc_dup.ratchet_worker_snapshot(), (false, 0));
+    assert_eq!(
+        events(&svc_dup, "job-speed-app")?.len(),
+        1,
+        "duplicate requests while active must not run a second pass"
+    );
+    drop(std::fs::remove_dir_all(&wt_dup.inner.root));
+
+    // Part 2: A stronger (`force=true`) or broader (`repo=None`) request arriving while a narrower pass is active
+    // queues once and coalesces any subsequent duplicates in `pending`.
+    let wt = Arc::new(GatedRatchetWorktree {
+        inner: RatchetWorktree::new("worker-dedupe", &[])?,
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+        finished: (Mutex::new(false), Condvar::new()),
+    });
+    write_speed_app_recipe(&wt.inner.root)?;
+    let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
+    let svc = Arc::new(svc);
+
+    let first = svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
+    assert!(first.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
+    GatedRatchetWorktree::wait(&wt.entered);
+
+    // Covered by active `(Some("demo"), false)`: stays at 0 pending.
+    svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 0));
+    svc.run_due_jobs_nonblocking(false, Some("demo"), "mcp:alice")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 0));
+    // Stronger `force=true` queues once, then broader fleet-wide `None` coalesces it in place.
+    svc.run_due_jobs_nonblocking(true, Some("demo"), "mcp:bob")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 1));
+    svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 1));
+    svc.run_due_jobs_nonblocking(true, None, "http")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 1));
+    svc.run_due_jobs_nonblocking(false, Some("demo"), "mcp:carol")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 1));
+
+    GatedRatchetWorktree::signal(&wt.release);
+    assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
+    assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
+    // Initial pass + single coalesced stronger pending pass.
+    assert_eq!(events(&svc, "job-speed-app")?.len(), 2);
+    drop(std::fs::remove_dir_all(&wt.inner.root));
+    Ok(())
+}
+
+struct PanickingRatchetWorktree {
+    inner: RatchetWorktree,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl WorktreeManager for PanickingRatchetWorktree {
+    fn prepare(&self, r: &str, c: &RepoConfig, i: u64, b: &str) -> Result<PathBuf> {
+        self.inner.prepare(r, c, i, b)
+    }
+    fn run_checks(&self, d: &Path, c: &str, e: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        self.inner.run_checks(d, c, e)
+    }
+    fn prepare_job(&self, r: &str, c: &RepoConfig, job: &str) -> Result<PathBuf> {
+        if job == "speed-app" && self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            GatedRatchetWorktree::signal(&self.entered);
+            GatedRatchetWorktree::wait(&self.release);
+            std::panic::panic_any("simulated benchmark panic");
+        }
+        self.inner.prepare_job(r, c, job)
+    }
+}
+
+#[test]
+fn ratchet_worker_recovers_after_panic_and_clears_running_and_poisoned_lock() -> Result<()> {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    let wt = Arc::new(PanickingRatchetWorktree {
+        inner: RatchetWorktree::new("worker-panic", &[])?,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+    });
+    write_speed_app_recipe(&wt.inner.root)?;
+    let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
+    let svc = Arc::new(svc);
+
+    // Queue a stronger follow-up pass while the first (`force=false`) is about to panic: the panic poisons
+    // `ratchet_run_lock`, yet the worker must log a `job-ratchet` error event, still drain the queued second pass
+    // instead of stranding it in `pending`, and then clear `running`.
+    let queued = svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
+    assert!(queued.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
+    GatedRatchetWorktree::wait(&wt.entered);
+    svc.run_due_jobs_nonblocking(true, Some("demo"), "mcp:follow-up")?;
+    assert_eq!(svc.ratchet_worker_snapshot(), (true, 1));
+    GatedRatchetWorktree::signal(&wt.release);
+    assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
+    assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
+    assert!(
+        events(&svc, "job-speed-app")?.len() == 1,
+        "queued follow-up pass must run after first pass panics"
+    );
+    let err_evs = events(&svc, "job-ratchet")?;
+    assert!(
+        err_evs.iter().any(|v| v["status"] == "error"
+            && v["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("simulated benchmark panic"))),
+        "panic in background ratchet worker must record a job-ratchet error event: {err_evs:?}"
+    );
+
+    // Even an uncaught worker unwind clears `active_worker` via `RatchetWorkerGuard::drop`.
+    svc.run_panicking_ratchet_worker_guard_for_test();
+    assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
+
+    // `run_due_ratchet_jobs_if_idle` recovers `TryLockError::Poisoned` instead of skipping forever.
+    let daemon_reports = svc.run_due_ratchet_jobs_if_idle(true, Some("demo"), "daemon")?;
+    assert!(
+        daemon_reports.iter().any(|r| r.job == "speed-app"),
+        "{daemon_reports:?}"
+    );
+
+    // A subsequent background call still spawns a fresh worker and completes cleanly.
+    let again = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    assert!(again.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
+    assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
+    assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
+    drop(std::fs::remove_dir_all(&wt.inner.root));
+    Ok(())
+}
+
+#[test]
+fn ratchet_worker_records_error_event_when_background_run_fails() -> Result<()> {
+    use std::time::Duration;
+
+    let wt = Arc::new(RatchetWorktree::new("worker-bg-err", &[])?);
+    write_speed_app_recipe(&wt.root)?;
+    let blocker_file = wt.root.join("not-a-dir");
+    std::fs::write(&blocker_file, "x")?;
+    let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
+    let svc = Arc::new(svc.with_ratchet_lock_for_test(Some(blocker_file.join("drover.ratchet.lock"))));
+
+    let queued = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    assert!(queued.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
+    assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
+
+    let err_evs = events(&svc, "job-ratchet")?;
+    assert!(
+        err_evs.iter().any(|v| v["status"] == "error"),
+        "background ratchet lock failure must record a job-ratchet error event: {err_evs:?}"
+    );
+    drop(std::fs::remove_dir_all(&wt.root));
+    Ok(())
+}
+
+#[test]
+fn run_due_ratchet_jobs_notifying_invokes_callback_when_locked_and_skips_when_none_due() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let fx = SharedRatchetFixture::new("wait-callback")?;
+    let daemon_handle = {
+        let svc = Arc::clone(&fx.svc_daemon);
+        std::thread::spawn(move || svc.run_due_ratchet_jobs_if_idle(false, Some("demo"), "daemon"))
+    };
+    GatedRatchetWorktree::wait(&fx.daemon_wt.entered);
+
+    // While `drover.ratchet.lock` is held and `speed-app` is still due, `on_wait` fires before blocking.
+    let wait_calls = Arc::new(AtomicUsize::new(0));
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    let cli_handle = {
+        let svc = Arc::clone(&fx.svc_cli);
+        let calls = Arc::clone(&wait_calls);
+        std::thread::spawn(move || {
+            svc.run_due_ratchet_jobs_notifying(false, Some("demo"), "cli", || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                wait_tx.send(()).ok();
+            })
+        })
+    };
+    wait_rx.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(wait_calls.load(Ordering::SeqCst), 1);
+
+    GatedRatchetWorktree::signal(&fx.daemon_wt.release);
+    daemon_handle.join().map_err(|_| anyhow!("daemon thread panicked"))??;
+    let cli_reports = cli_handle.join().map_err(|_| anyhow!("cli thread panicked"))??;
+    assert!(cli_reports.is_empty(), "daemon already completed it: {cli_reports:?}");
+
+    // Now that `speed-app` is no longer due, a non-forced call must return immediately without waiting on a
+    // forced daemon pass holding the lock (and without firing `on_wait`).
+    let fx2 = SharedRatchetFixture::new("skip-callback")?;
+    // First complete `speed-app` on `svc_cli` so it is not due, then dequeue the filed issue so a forced daemon pass
+    // enters `prepare_job` and holds `drover.ratchet.lock`.
+    let done = fx2.svc_cli.run_due_ratchet_jobs(false, Some("demo"), "cli")?;
+    assert!(done.iter().any(|r| r.job == "speed-app" && r.status == "filed"));
+    for issue in fx2.host.list_issues(false)? {
+        fx2.svc_cli.queue_remove("demo", issue.number, "test")?;
+    }
+    let forced_daemon = {
+        let svc = Arc::clone(&fx2.svc_daemon);
+        std::thread::spawn(move || svc.run_due_ratchet_jobs_if_idle(true, Some("demo"), "daemon"))
+    };
+    GatedRatchetWorktree::wait(&fx2.daemon_wt.entered);
+
+    let skipped_wait = AtomicUsize::new(0);
+    let skipped = fx2
+        .svc_cli
+        .run_due_ratchet_jobs_notifying(false, Some("demo"), "cli", || {
+            skipped_wait.fetch_add(1, Ordering::SeqCst);
+        })?;
+    assert!(skipped.is_empty());
+    assert_eq!(
+        skipped_wait.load(Ordering::SeqCst),
+        0,
+        "must not block or fire on_wait when no ratchet jobs are due"
+    );
+
+    GatedRatchetWorktree::signal(&fx2.daemon_wt.release);
+    forced_daemon
+        .join()
+        .map_err(|_| anyhow!("forced daemon thread panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn ratchet_worker_spawn_failure_does_not_strand_pending_or_report_queued() -> Result<()> {
+    use std::time::Duration;
+
+    let wt = Arc::new(RatchetWorktree::new("worker-spawn-err", &[])?);
+    write_speed_app_recipe(&wt.root)?;
+    let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
+    let svc = Arc::new(svc);
+
+    let reports =
+        svc.run_due_jobs_nonblocking_with(true, Some("demo"), "http", crate::ops::list_due_ratchet_jobs, |_, _| {
+            Err(std::io::Error::other("simulated thread spawn error"))
+        })?;
+    let rep = reports
+        .iter()
+        .find(|r| r.job == "speed-app")
+        .ok_or_else(|| anyhow!("missing speed-app report: {reports:?}"))?;
+    assert_eq!(rep.status, "error", "{rep:?}");
+    assert!(
+        rep.detail.contains("failed to start background ratchet runner"),
+        "{rep:?}"
+    );
+    assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
+
+    // A later normal call still spawns and runs cleanly.
+    let ok_reports = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    assert!(ok_reports.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
+    assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
+    assert_eq!(events(&svc, "job-speed-app")?.len(), 1);
+    drop(std::fs::remove_dir_all(&wt.root));
+    Ok(())
+}
+
+#[test]
+fn run_due_jobs_nonblocking_preserves_non_ratchet_reports_when_listing_ratchet_fails() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::new("list-due-err", &[])?);
+    let mut cfg = speed_app_only_repo_cfg();
+    cfg.job.insert(
+        "ping".into(),
+        ScheduledJobConfig {
+            cmd: Some("echo ok".into()),
+            ..ScheduledJobConfig::default()
+        },
+    );
+    let (svc, _host, _lanes) = demo_service_with(cfg, wt.clone())?;
+    let svc = Arc::new(svc);
+
+    let reports = svc.run_due_jobs_nonblocking_with(
+        true,
+        Some("demo"),
+        "http",
+        |_, _, _| Err(anyhow!("simulated store error")),
+        |_, _| Ok(()),
+    )?;
+    assert!(
+        reports.iter().any(|r| r.job == "ping" && r.status == "pass"),
+        "non-ratchet job report must be preserved: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.job == "ratchet" && r.status == "error" && r.detail.contains("simulated store error")),
+        "expected ratchet error report: {reports:?}"
+    );
+    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }

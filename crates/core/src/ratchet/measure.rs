@@ -69,9 +69,80 @@ pub(crate) fn budget(m: &Metric, max_secs: u64) -> u64 {
     m.budget_secs.map_or(max_secs, |b| b.min(max_secs))
 }
 
-/// `m.measure` with `{drover}` replaced by `drover`.
+/// Quote `s` for POSIX `sh -c` when it is empty or contains spaces or shell metacharacters.
+pub(crate) fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@'));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Escape `s` for placement inside a POSIX single-quoted string (`'...'`).
+fn escape_single_quoted(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// Escape `s` for placement inside a POSIX double-quoted string (`"..."`).
+fn escape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// `m.measure` with `{drover}` replaced safely for its POSIX shell quote context:
+/// unquoted occurrences are shell-quoted, while occurrences inside `'...'` or `"..."` are escaped for that quote
+/// context so recipes using `"{drover}"`, `'{drover}'`, or double-quoted strings keep working on paths with spaces
+/// or shell metacharacters.
 pub(crate) fn command(m: &Metric, drover: &str) -> String {
-    m.measure.replace("{drover}", drover)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    const PLACEHOLDER: &str = "{drover}";
+    let mut out = String::with_capacity(m.measure.len());
+    let mut rest = m.measure.as_str();
+    let mut quote = Quote::None;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(PLACEHOLDER) {
+            match quote {
+                Quote::None => out.push_str(&shell_quote(drover)),
+                Quote::Single => out.push_str(&escape_single_quoted(drover)),
+                Quote::Double => out.push_str(&escape_double_quoted(drover)),
+            }
+            rest = after;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        rest = chars.as_str();
+        out.push(ch);
+        match (quote, ch) {
+            (Quote::None | Quote::Double, '\\') => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                    rest = chars.as_str();
+                }
+            }
+            (Quote::None, '\'') => quote = Quote::Single,
+            (Quote::None, '"') => quote = Quote::Double,
+            (Quote::Single, '\'') | (Quote::Double, '"') => quote = Quote::None,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Run `m` `runs` times in `cwd`; the values.
@@ -231,5 +302,45 @@ mod tests {
         assert_eq!(budget(&metric(1), 30), 30);
         assert_eq!(budget(&metric(1), 600), 60);
         Ok(())
+    }
+
+    #[test]
+    fn command_shell_quotes_drover_paths_with_spaces_or_quotes() {
+        let mut m = metric(1);
+        assert_eq!(command(&m, "/bin/drover"), "/bin/drover bench status");
+        assert_eq!(
+            command(&m, "/Users/me/Library/Application Support/drover/drover"),
+            "'/Users/me/Library/Application Support/drover/drover' bench status"
+        );
+        assert_eq!(
+            command(&m, "/tmp/it's a dir/drover"),
+            "'/tmp/it'\\''s a dir/drover' bench status"
+        );
+        assert_eq!(shell_quote(""), "''");
+
+        // Double-quoted placeholder escapes `$`, `"`, `\`, `` ` `` without injecting literal single quotes.
+        m.measure = "\"{drover}\" bench status".into();
+        assert_eq!(
+            command(&m, "/tmp/my $dir/drover"),
+            "\"/tmp/my \\$dir/drover\" bench status"
+        );
+        assert_eq!(
+            command(&m, "/tmp/it's a dir/drover"),
+            "\"/tmp/it's a dir/drover\" bench status"
+        );
+
+        // Single-quoted placeholder escapes embedded single quotes without double-wrapping.
+        m.measure = "'{drover}' bench status".into();
+        assert_eq!(
+            command(&m, "/tmp/it's a dir/drover"),
+            "'/tmp/it'\\''s a dir/drover' bench status"
+        );
+
+        // Larger double-quoted string does not get literal single quotes injected.
+        m.measure = "echo \"bin={drover}\" && sh -c \"exec \\\"{drover}\\\" bench\"".into();
+        assert_eq!(
+            command(&m, "/tmp/my dir/drover"),
+            "echo \"bin=/tmp/my dir/drover\" && sh -c \"exec \\\"/tmp/my dir/drover\\\" bench\""
+        );
     }
 }

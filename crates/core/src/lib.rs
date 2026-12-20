@@ -1255,7 +1255,8 @@ mod tests {
     fn rethink_is_a_builtin_job_overridable_key_by_key() -> Result<()> {
         let raw = "[repo.a]\nprovider = \"anvil\"\nslug = \"a\"\n\n\
                    [repo.b]\nprovider = \"anvil\"\nslug = \"b\"\n[repo.b.job.rethink]\ninterval_secs = 3600\n\
-                   [repo.b.job.hotspots]\nenabled = false\n\n\
+                   [repo.b.job.hotspots]\nenabled = false\n\
+                   [repo.b.job.speed-build]\nenabled = false\n\n\
                    [repo.c]\nprovider = \"anvil\"\nslug = \"c\"\n[repo.c.job.rethink]\nenabled = false\n";
         let cfg: Config = toml::from_str(raw)?;
         let jobs = crate::ops::list_jobs(&cfg, None)?;
@@ -1281,8 +1282,17 @@ mod tests {
         };
         assert_eq!(setup("a"), Some((86_400, true, true)));
         assert_eq!(setup("b"), Some((86_400, true, true)));
-        // An override is the built-in job, never also a configured agent job.
-        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 4);
+        let ratchet = |repo: &str, name: &str| {
+            jobs.iter()
+                .find(|j| j.repo == repo && j.job == name)
+                .map(|j| (j.interval_secs, j.enabled, j.builtin, j.ratchet))
+        };
+        assert_eq!(ratchet("a", "speed-app"), Some((7 * 86_400, true, true, true)));
+        assert_eq!(ratchet("a", "speed-build"), Some((7 * 86_400, true, true, true)));
+        assert_eq!(ratchet("b", "speed-build"), Some((7 * 86_400, false, true, true)));
+        // An override is the built-in job, never also a configured agent job (`nightly`, `rethink`, `hotspots`,
+        // `setup`, `speed-app`, `speed-build`).
+        assert_eq!(jobs.iter().filter(|j| j.repo == "b").count(), 6);
 
         // Switched off, the job runner skips it.
         let mut off = BTreeMap::new();

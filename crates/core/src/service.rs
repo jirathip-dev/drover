@@ -16,9 +16,9 @@ use crate::shed::{is_drover_lane_name, provider_of, LaneRunner, ShedRunner, Spaw
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 /// A bare file name: not empty, no path separator, NUL, or leading dot (so never `.` or `..`).
 fn is_plain_file_name(name: &str) -> bool {
@@ -30,6 +30,52 @@ pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Se
 /// Asked to run a drive tick soon: `(repo, reason)`, `None` for every repo. The daemon installs one so a change
 /// made through the service (an answered ask, a new queue entry) is acted on without waiting for the next tick.
 pub type KickHook = Arc<dyn Fn(Option<&str>, &str) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RatchetRequest {
+    force: bool,
+    repo: Option<String>,
+    actor: String,
+}
+
+impl RatchetRequest {
+    /// Whether `self` already subsumes `other` (same or fleet-wide repo scope, equal or stronger `force`).
+    fn covers(&self, other: &Self) -> bool {
+        let scope_ok = self.repo.is_none() || self.repo == other.repo;
+        scope_ok && (self.force || !other.force)
+    }
+}
+
+#[derive(Debug, Default)]
+struct RatchetWorker {
+    active_worker: Option<u64>,
+    next_worker_id: u64,
+    active_request: Option<RatchetRequest>,
+    pending: VecDeque<RatchetRequest>,
+}
+
+impl RatchetWorker {
+    /// Queue `req` deduplicated by `(repo, force)` ignoring `actor`:
+    /// skip if already covered by the in-flight request or a pending one, upgrade a matching `repo` entry's `force`,
+    /// and drop narrower pending entries covered by `None`.
+    fn enqueue(&mut self, req: RatchetRequest) {
+        if self.active_request.as_ref().is_some_and(|a| a.covers(&req)) {
+            return;
+        }
+        if self.pending.iter().any(|p| p.covers(&req)) {
+            return;
+        }
+        if let Some(existing) = self.pending.iter_mut().find(|p| p.repo == req.repo) {
+            existing.force |= req.force;
+            existing.actor = req.actor;
+            return;
+        }
+        if req.repo.is_none() {
+            self.pending.retain(|p| !req.covers(p));
+        }
+        self.pending.push_back(req);
+    }
+}
 
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
 pub struct DroverService {
@@ -52,6 +98,16 @@ pub struct DroverService {
     /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
     drive_lock: Option<PathBuf>,
     kick_hook: RwLock<Option<KickHook>>,
+    /// Serializes ratchet measurement runs within one service instance so concurrent ticks or API calls never distort
+    /// timings (also covers in-memory test stores that have no lock file).
+    ratchet_run_lock: Mutex<()>,
+    /// Advisory lock file serializing ratchet measurement runs across processes sharing `state_db` (CLI vs daemon).
+    /// `None` for in-memory stores.
+    ratchet_lock: Option<PathBuf>,
+    /// Coordinates non-blocking background ratchet passes queued by HTTP/MCP `run_jobs`.
+    ratchet_worker: Mutex<RatchetWorker>,
+    /// Notified whenever the active background ratchet worker clears `active_worker`.
+    ratchet_worker_done: Condvar,
 }
 
 impl DroverService {
@@ -82,6 +138,10 @@ impl DroverService {
             push_inline: false,
             drive_lock: Some(drive_lock_path(&config_state_db)),
             kick_hook: RwLock::new(None),
+            ratchet_run_lock: Mutex::new(()),
+            ratchet_lock: Some(ratchet_lock_path(&config_state_db)),
+            ratchet_worker: Mutex::new(RatchetWorker::default()),
+            ratchet_worker_done: Condvar::new(),
         })
     }
 
@@ -94,6 +154,7 @@ impl DroverService {
     ) -> Self {
         // A reader that fails to open only costs the split: reads fall back to `store`.
         let read_store = store.reader().ok().flatten().map(Mutex::new);
+        let ratchet_lock = store.path().map(|p| ratchet_lock_path(&p));
         Self {
             config: RwLock::new(config),
             config_path: None,
@@ -108,6 +169,10 @@ impl DroverService {
             push_inline: false,
             drive_lock: None,
             kick_hook: RwLock::new(None),
+            ratchet_run_lock: Mutex::new(()),
+            ratchet_lock,
+            ratchet_worker: Mutex::new(RatchetWorker::default()),
+            ratchet_worker_done: Condvar::new(),
         }
     }
 
@@ -125,22 +190,6 @@ impl DroverService {
         if let Some(hook) = hook {
             hook(repo, reason);
         }
-    }
-
-    /// Sends Web Push through `transport` on the calling thread, so tests see each post as it happens.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_inline_push(mut self, transport: Arc<dyn PushTransport>) -> Self {
-        self.push_transport = transport;
-        self.push_inline = true;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn replace_config(&self, cfg: Config) -> Result<()> {
-        let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-        *guard = cfg;
-        Ok(())
     }
 
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
@@ -1192,7 +1241,7 @@ impl DroverService {
         })
     }
 
-    pub fn spawn_job_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
+    pub(crate) fn spawn_job_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
         self.lanes.spawn_lane(spec)
     }
 
@@ -1323,8 +1372,273 @@ impl DroverService {
         crate::setup_scan::run_setup_job(self, repo, &cwd, close_gone, &runner, actor)
     }
 
-    pub fn run_due_jobs(&self, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::JobRunReport>> {
-        crate::ops::run_due_jobs(self, force, repo, actor)
+    /// Run all due non-ratchet jobs (`nightly`, `rethink`, `hotspots`, `setup`, and custom non-ratchet jobs).
+    pub fn run_due_non_ratchet_jobs(
+        &self,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::JobRunReport>> {
+        crate::ops::run_due_non_ratchet_jobs(self, force, repo, actor)
+    }
+
+    /// Run all due ratchet jobs sequentially under the service's in-process and cross-process ratchet locks.
+    pub(crate) fn run_due_ratchet_jobs(
+        &self,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::JobRunReport>> {
+        self.run_due_ratchet_jobs_notifying(force, repo, actor, || {})
+    }
+
+    /// Run all due ratchet jobs, skipping lock acquisition when no ratchet jobs are due and invoking
+    /// `on_wait` once before blocking when another thread or process currently holds the ratchet lock.
+    pub fn run_due_ratchet_jobs_notifying<F>(
+        &self,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+        mut on_wait: F,
+    ) -> Result<Vec<crate::ops::JobRunReport>>
+    where
+        F: FnMut(),
+    {
+        if crate::ops::list_due_ratchet_jobs(self, force, repo)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut notified = false;
+        let _guard = match self.ratchet_run_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                notified = true;
+                on_wait();
+                self.ratchet_run_lock.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
+        let _file_guard = self
+            .ratchet_lock
+            .as_deref()
+            .map(|path| {
+                acquire_ratchet_lock_notifying(path, || {
+                    if !notified {
+                        notified = true;
+                        on_wait();
+                    }
+                })
+            })
+            .transpose()?;
+        crate::ops::run_due_ratchet_jobs(self, force, repo, actor)
+    }
+
+    /// Run due ratchet jobs only when no other ratchet pass (in this process or another sharing `state_db`) is
+    /// currently running (used by the daemon's periodic tick).
+    pub fn run_due_ratchet_jobs_if_idle(
+        &self,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::JobRunReport>> {
+        let _guard = match self.ratchet_run_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(Vec::new()),
+        };
+        let _file_guard = match self.ratchet_lock.as_deref() {
+            Some(path) => match try_acquire_ratchet_lock(path)? {
+                Some(file) => Some(file),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+        crate::ops::run_due_ratchet_jobs(self, force, repo, actor)
+    }
+
+    /// Run due non-ratchet jobs immediately and schedule any due ratchet jobs onto a serialized background worker
+    /// so HTTP/MCP `run_jobs` calls never hang on long build/test benchmarks.
+    pub fn run_due_jobs_nonblocking(
+        self: &Arc<Self>,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::JobRunReport>> {
+        self.run_due_jobs_nonblocking_with(
+            force,
+            repo,
+            actor,
+            crate::ops::list_due_ratchet_jobs,
+            spawn_ratchet_worker_thread,
+        )
+    }
+
+    pub(crate) fn run_due_jobs_nonblocking_with<L, S>(
+        self: &Arc<Self>,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+        list_due: L,
+        spawn: S,
+    ) -> Result<Vec<crate::ops::JobRunReport>>
+    where
+        L: FnOnce(&Self, bool, Option<&str>) -> Result<Vec<(String, String)>>,
+        S: FnOnce(Arc<Self>, u64) -> std::io::Result<()>,
+    {
+        let mut reports = self.run_due_non_ratchet_jobs(force, repo, actor)?;
+        let due_ratchet = match list_due(self, force, repo) {
+            Ok(due) => due,
+            Err(e) if reports.is_empty() => return Err(e),
+            Err(e) => {
+                reports.push(crate::ops::JobRunReport {
+                    repo: repo.unwrap_or("*").into(),
+                    job: "ratchet".into(),
+                    status: "error".into(),
+                    detail: format!("failed to list due ratchet jobs: {e:#}"),
+                });
+                return Ok(reports);
+            }
+        };
+        if due_ratchet.is_empty() {
+            return Ok(reports);
+        }
+        let req = RatchetRequest {
+            force,
+            repo: repo.map(str::to_string),
+            actor: actor.to_string(),
+        };
+        let (status, detail) = match self.enqueue_ratchet_with(req, spawn) {
+            Ok(()) => (
+                "queued".to_string(),
+                "scheduled in background ratchet runner".to_string(),
+            ),
+            Err(e) => (
+                "error".to_string(),
+                format!("failed to start background ratchet runner: {e}"),
+            ),
+        };
+        for (repo_name, job_name) in due_ratchet {
+            reports.push(crate::ops::JobRunReport {
+                repo: repo_name,
+                job: job_name,
+                status: status.clone(),
+                detail: detail.clone(),
+            });
+        }
+        Ok(reports)
+    }
+
+    fn enqueue_ratchet_with<S>(self: &Arc<Self>, req: RatchetRequest, spawn: S) -> std::io::Result<()>
+    where
+        S: FnOnce(Arc<Self>, u64) -> std::io::Result<()>,
+    {
+        let mut w = self.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if w.active_worker.is_none() {
+            let id = w.next_worker_id;
+            spawn(Arc::clone(self), id)?;
+            w.next_worker_id = id.wrapping_add(1);
+            w.active_worker = Some(id);
+        }
+        w.enqueue(req);
+        Ok(())
+    }
+
+    /// Wait up to `timeout` for any in-flight background ratchet worker to finish draining its queue (used before
+    /// `drover mcp` exits). Returns `true` if the worker finished before `timeout`, or `false` if it is still
+    /// active (e.g. waiting behind a long benchmark or another process holding `ratchet.lock`).
+    pub fn wait_for_ratchet_worker(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut w = self.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
+        while w.active_worker.is_some() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = self
+                .ratchet_worker_done
+                .wait_timeout(w, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            w = guard;
+            if wait_res.timed_out() && w.active_worker.is_some() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct RatchetWorkerGuard {
+    svc: Arc<DroverService>,
+    id: u64,
+}
+
+impl Drop for RatchetWorkerGuard {
+    fn drop(&mut self) {
+        let mut w = self.svc.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if w.active_worker == Some(self.id) {
+            w.active_worker = None;
+            w.active_request = None;
+            self.svc.ratchet_worker_done.notify_all();
+        }
+    }
+}
+
+fn spawn_ratchet_worker_thread(svc: Arc<DroverService>, id: u64) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("drover-ratchet-jobs".into())
+        .spawn(move || run_ratchet_worker_loop(&svc, id))
+        .map(|_| ())
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".into()
+    }
+}
+
+fn run_ratchet_worker_loop(svc: &Arc<DroverService>, id: u64) {
+    let _guard = RatchetWorkerGuard {
+        svc: Arc::clone(svc),
+        id,
+    };
+    loop {
+        let next = {
+            let mut w = svc.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
+            let item = w.pending.pop_front();
+            w.active_request.clone_from(&item);
+            if item.is_none() && w.active_worker == Some(id) {
+                w.active_worker = None;
+                svc.ratchet_worker_done.notify_all();
+            }
+            item
+        };
+        let Some(req) = next else { break };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            svc.run_due_ratchet_jobs(req.force, req.repo.as_deref(), &req.actor)
+        }));
+        let err_msg = match res {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(payload) => Some(format!(
+                "background ratchet runner panicked: {}",
+                panic_payload_message(payload.as_ref())
+            )),
+        };
+        if let Some(error) = err_msg {
+            let scope = req.repo.as_deref().unwrap_or(FLEET_SCOPE);
+            drop(svc.append_event(
+                scope,
+                None,
+                "job-ratchet",
+                &req.actor,
+                &serde_json::json!({ "status": "error", "error": error }),
+            ));
+        }
     }
 }
 
@@ -1376,6 +1690,49 @@ fn acquire_drive_lock(path: &std::path::Path, wait: std::time::Duration) -> Resu
         path.display(),
         wait.as_millis()
     ))
+}
+
+/// `<state_db>.ratchet.lock` (replacing the DB extension), next to the state database.
+fn ratchet_lock_path(state_db: &std::path::Path) -> PathBuf {
+    state_db.with_extension("ratchet.lock")
+}
+
+fn open_ratchet_lock_file(path: &std::path::Path) -> Result<std::fs::File> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| anyhow!("open ratchet lock {}: {e}", path.display()))
+}
+
+/// Try the exclusive advisory lock on `path` without blocking; if another process holds it, invoke `on_wait` and
+/// then block until the lock is released.
+fn acquire_ratchet_lock_notifying(path: &std::path::Path, on_wait: impl FnOnce()) -> Result<std::fs::File> {
+    let file = open_ratchet_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            on_wait();
+            file.lock()
+                .map_err(|e| anyhow!("lock ratchet lock {}: {e}", path.display()))?;
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("lock ratchet lock {}: {e}", path.display())),
+    }
+}
+
+/// Try to take the exclusive advisory lock on `path` without blocking; returns `Ok(None)` when another process holds it.
+fn try_acquire_ratchet_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    let file = open_ratchet_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("lock ratchet lock {}: {e}", path.display())),
+    }
 }
 
 fn active_in_flight_cap(cfg: &Config) -> usize {
@@ -1453,4 +1810,62 @@ fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>
         }
     }
     Ok(())
+}
+
+// Test-only helpers live at the end of the file: gatekeeper's test-sleeps and test-health gates treat every line
+// after a file's first `#[cfg(test)]` as test code.
+#[cfg(test)]
+impl DroverService {
+    /// Sends Web Push through `transport` on the calling thread, so tests see each post as it happens.
+    #[must_use]
+    pub(crate) fn with_inline_push(mut self, transport: Arc<dyn PushTransport>) -> Self {
+        self.push_transport = transport;
+        self.push_inline = true;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_ratchet_lock_for_test(mut self, path: Option<PathBuf>) -> Self {
+        self.ratchet_lock = path;
+        self
+    }
+
+    pub(crate) fn replace_config(&self, cfg: Config) -> Result<()> {
+        let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+        *guard = cfg;
+        Ok(())
+    }
+
+    pub(crate) fn ratchet_worker_snapshot(&self) -> (bool, usize) {
+        let w = self.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
+        (w.active_worker.is_some(), w.pending.len())
+    }
+
+    /// Run all due jobs (non-ratchet and ratchet) synchronously in tests.
+    pub(crate) fn run_due_jobs(
+        &self,
+        force: bool,
+        repo: Option<&str>,
+        actor: &str,
+    ) -> Result<Vec<crate::ops::JobRunReport>> {
+        let mut reports = self.run_due_non_ratchet_jobs(force, repo, actor)?;
+        reports.extend(self.run_due_ratchet_jobs(force, repo, actor)?);
+        Ok(reports)
+    }
+
+    pub(crate) fn run_panicking_ratchet_worker_guard_for_test(self: &Arc<Self>) {
+        let id = {
+            let mut w = self.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
+            let id = w.next_worker_id;
+            w.next_worker_id = id.wrapping_add(1);
+            w.active_worker = Some(id);
+            id
+        };
+        let svc = Arc::clone(self);
+        let handle = std::thread::spawn(move || {
+            let _guard = RatchetWorkerGuard { svc, id };
+            std::panic::panic_any("simulated ratchet worker unwind");
+        });
+        drop(handle.join());
+    }
 }

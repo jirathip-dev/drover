@@ -122,12 +122,34 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
     }
 }
 
+/// Bound how long `drover mcp` over stdio waits for a queued background ratchet pass on EOF so closing stdin never
+/// hangs a lane for hours while another process (e.g. `drover serve`) holds `drover.ratchet.lock`.
+const STDIO_RATCHET_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Run the MCP server over newline-delimited JSON-RPC on stdin/stdout.
-pub fn serve_stdio(svc: &DroverService) -> Result<()> {
+pub fn serve_stdio(svc: &Arc<DroverService>) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    serve_stdio_io_with_timeout(svc, stdin.lock(), &mut stdout, STDIO_RATCHET_DRAIN_TIMEOUT)
+}
+
+/// Run the MCP server over `reader`/`writer`, waiting up to `drain_timeout` for any queued background ratchet pass
+/// before returning so short one-shot runs finish cleanly without hanging if another process holds `ratchet.lock`.
+fn serve_stdio_io_with_timeout<R: BufRead, W: Write>(
+    svc: &Arc<DroverService>,
+    reader: R,
+    writer: &mut W,
+    drain_timeout: std::time::Duration,
+) -> Result<()> {
+    let mut res = Ok(());
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                res = Err(e.into());
+                break;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -137,15 +159,23 @@ pub fn serve_stdio(svc: &DroverService) -> Result<()> {
             Err(e) => Some(RpcResponse::err(None, -32700, format!("parse error: {e}"))),
         };
         if let Some(r) = resp {
-            serde_json::to_writer(&mut stdout, &r)?;
-            stdout.write_all(b"\n")?;
-            stdout.flush()?;
+            let write_res = (|| -> Result<()> {
+                serde_json::to_writer(&mut *writer, &r)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                res = Err(e);
+                break;
+            }
         }
     }
-    Ok(())
+    let _ = svc.wait_for_ratchet_worker(drain_timeout);
+    res
 }
 
-pub fn handle_request(svc: &DroverService, actor: &str, req: &RpcRequest) -> Option<RpcResponse> {
+pub fn handle_request(svc: &Arc<DroverService>, actor: &str, req: &RpcRequest) -> Option<RpcResponse> {
     if req.method.starts_with("notifications/") {
         return None;
     }
@@ -221,7 +251,7 @@ fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
         .map_or_default(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
 }
 
-fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Result<Value> {
+fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, args: &Value) -> Result<Value> {
     match name {
         "drover_status" => Ok(serde_json::to_value(svc.status()?)?),
         "drover_queue_list" => {
@@ -343,7 +373,7 @@ fn call_tool(svc: &DroverService, actor: &str, name: &str, args: &Value) -> Resu
         "drover_jobs_run" => {
             let repo = opt_str(args, "repo");
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            Ok(serde_json::to_value(svc.run_due_jobs(force, repo, actor)?)?)
+            Ok(serde_json::to_value(svc.run_due_jobs_nonblocking(force, repo, actor)?)?)
         }
         "drover_drive" => {
             let repo = opt_str(args, "repo");
@@ -608,8 +638,21 @@ pub fn tool_definitions() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::tool_definitions;
+    use super::{serve_stdio_io_with_timeout, tool_definitions, STDIO_RATCHET_DRAIN_TIMEOUT};
+    use anyhow::Result;
+    use drover_core::config::{Config, ProviderKind, RepoConfig, ScheduledJobConfig};
+    use drover_core::db::Store;
+    use drover_core::drive::WorktreeManager;
+    use drover_core::host::fake::FakeHost;
+    use drover_core::host::RepoHost;
+    use drover_core::shed::FakeLaneRunner;
+    use drover_core::DroverService;
     use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::io::{self, Cursor, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::Duration;
 
     const MCP_DOC: &str = include_str!("../../../docs/mcp.md");
 
@@ -626,5 +669,238 @@ mod tests {
             let row = format!("| `{name}` |");
             assert!(MCP_DOC.contains(&row), "docs/mcp.md has no row for `{name}`");
         }
+    }
+
+    struct GatedStdioWorktree {
+        root: PathBuf,
+        gated: bool,
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    impl GatedStdioWorktree {
+        fn new(root: PathBuf, gated: bool) -> Self {
+            Self {
+                root,
+                gated,
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        fn signal(pair: &(Mutex<bool>, Condvar)) {
+            let mut g = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *g = true;
+            pair.1.notify_all();
+        }
+
+        fn wait(pair: &(Mutex<bool>, Condvar)) {
+            let mut g = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*g {
+                g = pair.1.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    impl WorktreeManager for GatedStdioWorktree {
+        fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<PathBuf> {
+            Ok(self.root.join(format!("issue-{issue}")))
+        }
+        fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
+            Ok((true, "ok".into()))
+        }
+        fn prepare_job(&self, _: &str, _: &RepoConfig, job: &str) -> Result<PathBuf> {
+            let dir = self.root.join(format!("job-{job}"));
+            std::fs::create_dir_all(&dir)?;
+            if self.gated && job == "speed-app" {
+                Self::signal(&self.entered);
+                Self::wait(&self.release);
+            }
+            Ok(dir)
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedBuf {
+        buf: Arc<Mutex<Vec<u8>>>,
+        flushed: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            GatedStdioWorktree::signal(&self.flushed);
+            Ok(())
+        }
+    }
+
+    fn speed_app_only_config() -> Config {
+        let mut rcfg = RepoConfig {
+            provider: ProviderKind::Forgejo,
+            slug: "example/demo".into(),
+            ..RepoConfig::default()
+        };
+        for disabled in ["speed-build", "rethink", "hotspots", "setup"] {
+            rcfg.job.insert(
+                disabled.into(),
+                ScheduledJobConfig {
+                    enabled: false,
+                    ..ScheduledJobConfig::default()
+                },
+            );
+        }
+        Config {
+            repo: [("demo".to_string(), rcfg)].into_iter().collect(),
+            ..Config::default()
+        }
+    }
+
+    fn write_stdio_speed_app_recipe(root: &Path) -> Result<()> {
+        let app_dir = root.join("job-speed-app/.drover/ratchet");
+        std::fs::create_dir_all(&app_dir)?;
+        std::fs::write(
+            app_dir.join("speed-app.toml"),
+            "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 42\"\n",
+        )?;
+        Ok(())
+    }
+
+    fn stdio_ratchet_service() -> Result<(PathBuf, Arc<GatedStdioWorktree>, Arc<DroverService>)> {
+        let root = std::env::temp_dir().join(format!("drv-mcp-stdio-ratchet-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        write_stdio_speed_app_recipe(&root)?;
+        let wt = Arc::new(GatedStdioWorktree::new(root.clone(), true));
+        let host = FakeHost::new();
+        let svc = Arc::new(DroverService::with_components(
+            speed_app_only_config(),
+            Store::open_memory()?,
+            Arc::new(FakeLaneRunner::new()),
+            wt.clone(),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        Ok((root, wt, svc))
+    }
+
+    #[test]
+    fn serve_stdio_waits_for_background_ratchet_worker_before_exit() -> Result<()> {
+        let (root, wt, svc) = stdio_ratchet_service()?;
+        let req_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drover_jobs_run","arguments":{"repo":"demo","force":true}}}"#;
+        let out = SharedBuf {
+            buf: Arc::new(Mutex::new(Vec::new())),
+            flushed: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let svc_t = Arc::clone(&svc);
+        let mut out_t = out.clone();
+        let handle = std::thread::spawn(move || {
+            let res = serve_stdio_io_with_timeout(
+                &svc_t,
+                Cursor::new(format!("{req_line}\n")),
+                &mut out_t,
+                STDIO_RATCHET_DRAIN_TIMEOUT,
+            );
+            done_tx.send(()).ok();
+            res
+        });
+
+        // Response is flushed while the background ratchet worker is still gated, and stdio has not exited yet.
+        GatedStdioWorktree::wait(&out.flushed);
+        GatedStdioWorktree::wait(&wt.entered);
+        let written = String::from_utf8(out.buf.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
+        assert!(written.contains("queued"), "expected immediate queued reply: {written}");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "serve_stdio_io must not exit before background ratchet worker finishes"
+        );
+
+        GatedStdioWorktree::signal(&wt.release);
+        done_rx.recv_timeout(Duration::from_secs(10))?;
+        handle.join().map_err(|_| anyhow::anyhow!("stdio thread panicked"))??;
+
+        let evs = svc.recent_events(Some("demo"), 20)?;
+        assert!(
+            evs.iter().any(|e| e.kind == "job-speed-app"),
+            "background ratchet job must finish before stdio exit: {evs:?}"
+        );
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn serve_stdio_drain_times_out_when_another_process_holds_ratchet_lock() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("drv-mcp-stdio-lock-timeout-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root)?;
+        let db_path = root.join("drover.db");
+        let daemon_root = root.join("daemon-wt");
+        let stdio_root = root.join("stdio-wt");
+        write_stdio_speed_app_recipe(&daemon_root)?;
+        write_stdio_speed_app_recipe(&stdio_root)?;
+
+        let daemon_wt = Arc::new(GatedStdioWorktree::new(daemon_root, true));
+        let host = FakeHost::new();
+        let host_daemon = host.clone();
+        let svc_daemon = Arc::new(DroverService::with_components(
+            speed_app_only_config(),
+            Store::open(&db_path)?,
+            Arc::new(FakeLaneRunner::new()),
+            daemon_wt.clone(),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host_daemon.clone())) }),
+        ));
+        let svc_stdio = Arc::new(DroverService::with_components(
+            speed_app_only_config(),
+            Store::open(&db_path)?,
+            Arc::new(FakeLaneRunner::new()),
+            Arc::new(GatedStdioWorktree::new(stdio_root, false)),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+
+        // Hold the shared `drover.ratchet.lock` in a simulated daemon thread.
+        let daemon_handle = {
+            let s = Arc::clone(&svc_daemon);
+            std::thread::spawn(move || s.run_due_ratchet_jobs_if_idle(true, Some("demo"), "daemon"))
+        };
+        GatedStdioWorktree::wait(&daemon_wt.entered);
+
+        // Stdio session queues a ratchet pass and immediately hits EOF; drain must time out promptly instead of
+        // hanging until the daemon's long benchmark releases `drover.ratchet.lock`.
+        let req_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drover_jobs_run","arguments":{"repo":"demo","force":true}}}"#;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let svc_t = Arc::clone(&svc_stdio);
+        let stdio_handle = std::thread::spawn(move || -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            serve_stdio_io_with_timeout(
+                &svc_t,
+                Cursor::new(format!("{req_line}\n")),
+                &mut out,
+                Duration::from_millis(150),
+            )?;
+            done_tx.send(()).ok();
+            Ok(out)
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow::anyhow!("stdio drain hung while another process held ratchet.lock"))?;
+        let written = String::from_utf8(
+            stdio_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("stdio thread panicked"))??,
+        )?;
+        assert!(written.contains("queued"), "expected queued reply: {written}");
+
+        // Release the daemon lock and wait for background cleanup before removing the temp directory.
+        GatedStdioWorktree::signal(&daemon_wt.release);
+        daemon_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("daemon thread panicked"))??;
+        assert!(svc_stdio.wait_for_ratchet_worker(Duration::from_secs(10)));
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
     }
 }

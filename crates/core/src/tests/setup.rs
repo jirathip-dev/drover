@@ -1006,3 +1006,57 @@ fn malformed_close_gone_command_output_returns_error_and_keeps_issues_open() -> 
     assert_eq!(host.list_issues(true)?.len(), 1);
     Ok(())
 }
+
+/// Finding #5: `scan_ratchet_recipes` iterates built-in ratchet jobs (`all_ratchet_jobs`) so a broken
+/// `.drover/ratchet/speed-build.toml` shows up as a required setup gap without needing `ratchet = true` in config.
+#[test]
+fn broken_builtin_ratchet_recipe_shows_up_as_required_setup_gap() -> Result<()> {
+    let wt = DirWorktree::new("broken-builtin-recipe")?;
+    std::fs::create_dir_all(wt.root.join(".drover/ratchet"))?;
+    std::fs::write(wt.root.join(".drover/ratchet/speed-build.toml"), "not = [valid toml")?;
+
+    let mut cfg = Config::default();
+    cfg.repo.insert(
+        "demo".into(),
+        RepoConfig {
+            slug: "org/demo".into(),
+            ..RepoConfig::default()
+        },
+    );
+    let runner = FakeToolRunner::new(&[]);
+    let res = scan_with_runner(&cfg, "demo", &wt.root, &runner)?;
+    assert!(
+        res.gaps
+            .iter()
+            .any(|g| g.id == "ratchet-recipe-speed-build" && g.required),
+        "expected required gap for broken built-in speed-build recipe: {:?}",
+        res.gaps
+    );
+    assert!(
+        res.items.iter().any(|i| i.item == "ratchet-recipe-speed-build"),
+        "expected required item for broken built-in speed-build recipe: {:?}",
+        res.items
+    );
+
+    // Disabling the built-in job silences its recipe check.
+    let mut cfg_off = Config::default();
+    let mut rcfg_off = RepoConfig {
+        slug: "org/demo".into(),
+        ..RepoConfig::default()
+    };
+    rcfg_off.job.insert(
+        "speed-build".into(),
+        ScheduledJobConfig {
+            enabled: false,
+            ..ScheduledJobConfig::default()
+        },
+    );
+    cfg_off.repo.insert("demo".into(), rcfg_off);
+    let res_off = scan_with_runner(&cfg_off, "demo", &wt.root, &runner)?;
+    assert!(
+        res_off.gaps.iter().all(|g| g.id != "ratchet-recipe-speed-build"),
+        "disabled built-in speed-build must not emit a gap: {:?}",
+        res_off.gaps
+    );
+    Ok(())
+}

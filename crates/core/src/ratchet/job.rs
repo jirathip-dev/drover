@@ -16,7 +16,75 @@ use crate::host::civil_date;
 use crate::service::DroverService;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Default run interval for built-in weekly ratchet jobs: 7 days.
+pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
+
+/// Built-in job name for runtime speed and memory ratchets (S4).
+pub(crate) const SPEED_APP: &str = "speed-app";
+/// Built-in job name for build and test wall-clock ratchets (S5).
+pub(crate) const SPEED_BUILD: &str = "speed-build";
+
+/// Specification of one built-in weekly ratchet job.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuiltinJob {
+    pub name: &'static str,
+    pub interval_secs: u64,
+    pub playbook: Playbook,
+    pub prompt: &'static str,
+}
+
+/// Built-in weekly ratchet jobs enabled by default on every repo (overridable key by key under
+/// `[repo.<r>.job.<name>]`; `enabled = false` switches one off).
+pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
+    BuiltinJob {
+        name: SPEED_APP,
+        interval_secs: INTERVAL_SECS,
+        playbook: Playbook::Perf,
+        prompt: include_str!("../../../../roles/speed-app.md"),
+    },
+    BuiltinJob {
+        name: SPEED_BUILD,
+        interval_secs: INTERVAL_SECS,
+        playbook: Playbook::Perf,
+        prompt: include_str!("../../../../roles/speed-build.md"),
+    },
+];
+
+/// Whether `name` is one of the built-in ratchet jobs.
+#[must_use]
+pub(crate) fn is_builtin(name: &str) -> bool {
+    BUILTIN_JOBS.iter().any(|b| b.name == name)
+}
+
+/// Effective configuration of built-in ratchet job `spec` on `rcfg`: weekly and on by default, overridden key by
+/// key by `[repo.<r>.job.<name>]`.
+#[must_use]
+pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJobConfig {
+    let mut job = rcfg.job.get(spec.name).cloned().unwrap_or_default();
+    job.kind = "ratchet".into();
+    job.ratchet = true;
+    job.interval_secs = job.interval_secs.or(Some(spec.interval_secs));
+    job.playbook = job.playbook.or(Some(spec.playbook));
+    job.prompt = job.prompt.or_else(|| Some(spec.prompt.to_string()));
+    job
+}
+
+/// Every ratchet job of `rcfg`: the built-ins (with any `[repo.<r>.job.<name>]` override applied) plus any other
+/// configured `ratchet = true` job, in deterministic name order.
+#[must_use]
+pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobConfig)> {
+    let mut jobs: BTreeMap<String, ScheduledJobConfig> = BUILTIN_JOBS
+        .iter()
+        .map(|spec| (spec.name.to_string(), builtin_config(rcfg, spec)))
+        .collect();
+    for (name, jcfg) in rcfg.job.iter().filter(|(n, j)| j.ratchet && !is_builtin(n)) {
+        jobs.insert(name.clone(), jcfg.clone());
+    }
+    jobs.into_iter().collect()
+}
 
 /// The Monday (UTC) of the week holding unix time `ts`, as `YYYY-MM-DD`.
 pub(crate) fn monday(ts: i64) -> String {
@@ -89,6 +157,12 @@ pub(crate) fn run_with(
     runner: &dyn Runner,
     actor: &str,
 ) -> Result<(String, String)> {
+    if is_builtin(job) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
+        return Err(anyhow!(
+            "job `{job}` is a built-in ratchet job and cannot run a custom `cmd`; rename the custom job or configure `{ratchet_dir}/{job}.toml`"
+        ));
+    }
     let goal = Goal::of(job).ok_or_else(|| {
         anyhow!(
             "job `{job}` has ratchet = true but is not a ratchet job ({})",
@@ -168,14 +242,15 @@ pub struct JobLine {
     pub held: Vec<HeldLine>,
 }
 
-/// Every `ratchet = true` job of `repo` with its skip line or held values.
+/// Every built-in or configured `ratchet = true` job of `repo` with its skip line or held values.
 pub fn ls(svc: &DroverService, repo: &str) -> Result<Vec<JobLine>> {
     let cfg = svc.config_snapshot()?;
     let rcfg = cfg.repo(repo)?;
+    let jobs = all_ratchet_jobs(rcfg);
     svc.with_store_ro(|s| -> Result<Vec<JobLine>> {
         let seeded = s.events_of_kinds(repo, &[store::SEEDED])?;
         let mut out = Vec::new();
-        for (job, jcfg) in rcfg.job.iter().filter(|(_, j)| j.ratchet) {
+        for (job, jcfg) in &jobs {
             let mut metrics: Vec<String> = Vec::new();
             for e in seeded
                 .iter()
@@ -265,5 +340,35 @@ mod tests {
         assert_eq!(monday(day(2026, 12, 20)), "2026-12-14");
         assert_eq!(monday(day(2026, 12, 21) + 3600), "2026-12-21");
         assert_eq!(monday(day(1970, 1, 1)), "1969-12-29");
+    }
+
+    #[test]
+    fn builtin_ratchet_jobs_default_weekly_perf_and_override_key_by_key() {
+        let default_jobs = all_ratchet_jobs(&RepoConfig::default());
+        let names: Vec<_> = default_jobs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, [SPEED_APP, SPEED_BUILD]);
+        for (_, jcfg) in &default_jobs {
+            assert!(jcfg.enabled);
+            assert!(jcfg.ratchet);
+            assert_eq!(jcfg.interval(), INTERVAL_SECS);
+            assert_eq!(jcfg.playbook, Some(Playbook::Perf));
+            assert!(jcfg.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()));
+        }
+
+        let mut custom = RepoConfig::default();
+        custom.job.insert(
+            SPEED_BUILD.into(),
+            ScheduledJobConfig {
+                enabled: false,
+                interval_secs: Some(3600),
+                ..ScheduledJobConfig::default()
+            },
+        );
+        let jobs: BTreeMap<_, _> = all_ratchet_jobs(&custom).into_iter().collect();
+        let sb = jobs.get(SPEED_BUILD);
+        assert_eq!(sb.map(|j| j.enabled), Some(false));
+        assert_eq!(sb.map(ScheduledJobConfig::interval), Some(3600));
+        assert_eq!(sb.map(|j| j.ratchet), Some(true));
+        assert_eq!(sb.and_then(|j| j.playbook), Some(Playbook::Perf));
     }
 }

@@ -1,6 +1,7 @@
-//! Ratchet jobs (ADR `docs/architecture/ratchet-jobs`, slice S1): weekly goal jobs whose number drover measures
-//! and that may only improve.
+//! Ratchet jobs (ADR `docs/architecture/ratchet-jobs`, slices S1, S4–S5): weekly goal jobs whose number drover
+//! measures and that may only improve.
 //!
+//! - [`bench`]: built-in benchmarks (`status-ms`, `idle-pass-mem`) and wall-clock timing for `speed-app` / `speed-build`.
 //! - [`recipe`]: how a job finds its recipe in a repo; no recipe is a quiet skip.
 //! - [`measure`]: interleaved runs, medians and the noise band.
 //! - [`store`]: held values, rows and filed ideas in the event log.
@@ -8,9 +9,10 @@
 //! - [`link`]: `Idea: #N` and `Whole goal:` in a PR body.
 //! - [`check`]: the `ratchet` check part.
 //! - [`share`], [`file`]: each job's whole goal, and `drover ratchet file --kind idea --share`.
-//! - [`prompt`]: `roles/ratchet.md` and its hedging rule.
-//! - [`job`]: the weekly run, `drover ratchet ls` and `drover ratchet measure`.
+//! - [`prompt`]: `roles/ratchet.md`, built-in job prompts, and the hedging rule.
+//! - [`job`]: built-in weekly ratchet jobs (`speed-app`, `speed-build`), `drover ratchet ls` and `measure`.
 
+pub mod bench;
 pub mod check;
 pub mod file;
 pub mod job;

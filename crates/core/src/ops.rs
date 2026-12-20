@@ -755,6 +755,18 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
                 ratchet: false,
             });
         }
+        for spec in crate::ratchet::job::BUILTIN_JOBS {
+            let builtin = crate::ratchet::job::builtin_config(rcfg, spec);
+            out.push(JobInfo {
+                repo: name.clone(),
+                job: spec.name.into(),
+                interval_secs: builtin.interval(),
+                kind: builtin.kind,
+                enabled: builtin.enabled,
+                builtin: true,
+                ratchet: true,
+            });
+        }
         for (jname, jcfg) in rcfg.job.iter().filter(|(j, _)| !is_builtin_job(j)) {
             out.push(JobInfo {
                 repo: name.clone(),
@@ -772,7 +784,36 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
 
 /// Whether `[repo.<r>.job.<name>]` overrides a built-in job rather than configuring an agent or command job.
 fn is_builtin_job(name: &str) -> bool {
-    name == rethink::JOB_NAME || name == hotspots::JOB_NAME || name == setup_scan::JOB_NAME
+    name == rethink::JOB_NAME
+        || name == hotspots::JOB_NAME
+        || name == setup_scan::JOB_NAME
+        || crate::ratchet::job::is_builtin(name)
+}
+
+/// Run one ratchet job (`speed-app`, `speed-build`, or configured `ratchet = true`) and record its `job-<name>` event.
+fn run_ratchet_job(
+    svc: &DroverService,
+    repo: &str,
+    rcfg: &RepoConfig,
+    jname: &str,
+    jcfg: &ScheduledJobConfig,
+    actor: &str,
+) -> JobRunReport {
+    let (status, detail) = crate::ratchet::job::run(svc, repo, rcfg, jname, jcfg, actor)
+        .unwrap_or_else(|e| ("error".into(), format!("{e:#}")));
+    drop(svc.append_event(
+        repo,
+        None,
+        &format!("job-{jname}"),
+        actor,
+        &json!({ "kind": jcfg.kind, "status": status, "detail": detail, "ratchet": true }),
+    ));
+    JobRunReport {
+        repo: repo.to_string(),
+        job: jname.to_string(),
+        status,
+        detail,
+    }
 }
 
 /// Log and report one built-in job run: a run with failed steps is `error`, so it is retried rather than waiting.
@@ -813,6 +854,50 @@ fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, for
         Ok(Some(ts)) => now.saturating_sub(ts) >= i64::try_from(interval_secs).unwrap_or(86_400),
         Ok(None) | Err(_) => true,
     }
+}
+
+/// Initial backoff before automatically retrying a failed ratchet job (1 hour).
+pub(crate) const RATCHET_ERROR_BACKOFF_SECS: i64 = 3_600;
+/// Maximum automatic retry backoff across consecutive failed ratchet runs (1 day).
+pub(crate) const RATCHET_ERROR_BACKOFF_MAX_SECS: i64 = 86_400;
+
+/// Whether ratchet job `job_name` is due: completed runs wait out `interval_secs`; failed attempts back off
+/// starting at 1 hour (doubling on consecutive errors up to 1 day, capped at `interval_secs`) so broken builds
+/// do not hammer every 15-minute tick yet transient failures retry without waiting a full week.
+fn ratchet_job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, force: bool) -> bool {
+    ratchet_job_is_due_at(store, repo, job_name, interval_secs, force, Store::now_ts())
+}
+
+pub(crate) fn ratchet_job_is_due_at(
+    store: &Store,
+    repo: &str,
+    job_name: &str,
+    interval_secs: u64,
+    force: bool,
+    now: i64,
+) -> bool {
+    if force {
+        return true;
+    }
+    let kind = format!("job-{job_name}");
+    let interval = i64::try_from(interval_secs).unwrap_or(86_400);
+    let Ok(hist) = store.job_history(repo, &kind) else {
+        return true;
+    };
+    if let Some(ok_ts) = hist.last_completed_ts {
+        if now.saturating_sub(ok_ts) < interval {
+            return false;
+        }
+    }
+    if let Some(err_ts) = hist.last_error_ts {
+        let shift = hist.consecutive_errors.saturating_sub(1).min(5);
+        let backoff = RATCHET_ERROR_BACKOFF_SECS
+            .saturating_mul(1_i64 << shift)
+            .min(RATCHET_ERROR_BACKOFF_MAX_SECS)
+            .min(interval);
+        return now.saturating_sub(err_ts) >= backoff;
+    }
+    true
 }
 
 /// Whether `lane` is a scheduled job lane: drover spawns those with issue `0`.
@@ -981,12 +1066,68 @@ fn run_cmd_job(
     }
 }
 
-/// Run any due `local_nightly` or configured `[repo.<r>.job.<name>]` jobs on unpaused repos.
+/// List `(repo, job)` pairs for every enabled ratchet job currently due on unpaused repos.
+pub(crate) fn list_due_ratchet_jobs(
+    svc: &DroverService,
+    force: bool,
+    repo: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    let cfg_all = svc.config_snapshot()?;
+    let targets = cfg_all.target_repos(repo)?;
+    let mut due = Vec::new();
+    for name in targets {
+        let rcfg = cfg_all.repo(&name)?;
+        if rcfg.paused && !force {
+            continue;
+        }
+        for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+            if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
+                due.push((name.clone(), jname));
+            }
+        }
+    }
+    Ok(due)
+}
+
+/// Run all due built-in and configured ratchet jobs on unpaused repos.
+///
+/// Kept separate from [`run_due_non_ratchet_jobs`] so long build/test benchmarks never delay `nightly`, `setup`,
+/// `rethink`, `hotspots`, or agent jobs on other repos.
+pub(crate) fn run_due_ratchet_jobs(
+    svc: &DroverService,
+    force: bool,
+    repo: Option<&str>,
+    actor: &str,
+) -> Result<Vec<JobRunReport>> {
+    let cfg_all = svc.config_snapshot()?;
+    let targets = cfg_all.target_repos(repo)?;
+    let mut reports = Vec::new();
+    for name in targets {
+        let rcfg = cfg_all.repo(&name)?;
+        if rcfg.paused && !force {
+            continue;
+        }
+        for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+            if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
+                reports.push(run_ratchet_job(svc, &name, rcfg, &jname, &jcfg, actor));
+            }
+        }
+    }
+    Ok(reports)
+}
+
+/// Run any due non-ratchet jobs (`local_nightly`, `rethink`, `hotspots`, `setup`, and custom non-ratchet jobs)
+/// on unpaused repos.
 ///
 /// Finished and stalled job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
 /// `max_job_lanes` live job lanes per repo: a due job past the cap reports `deferred` and stays due, so the next
 /// tick starts it once a slot frees up.
-pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor: &str) -> Result<Vec<JobRunReport>> {
+pub(crate) fn run_due_non_ratchet_jobs(
+    svc: &DroverService,
+    force: bool,
+    repo: Option<&str>,
+    actor: &str,
+) -> Result<Vec<JobRunReport>> {
     let cfg_all = svc.config_snapshot()?;
     let targets = cfg_all.target_repos(repo)?;
     let worktrees = svc.worktrees();
@@ -1013,225 +1154,232 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
         if rcfg.paused && !force {
             continue;
         }
-        let mut repo_job_lanes: Option<Vec<String>> = live_job_lanes.as_ref().map(|all| {
+        let repo_job_lanes: Option<Vec<String>> = live_job_lanes.as_ref().map(|all| {
             all.iter()
                 .filter(|l| l.repo.as_deref() == Some(name.as_str()))
                 .map(|l| l.name.clone())
                 .collect()
         });
-
-        // 1. Built-in local_nightly check
-        if rcfg.local_nightly && svc.with_store_ro(|s| job_is_due(s, &name, "nightly", 86_400, force))? {
-            let res = (|| -> Result<(bool, String)> {
-                let cwd = worktrees.prepare_job(&name, rcfg, "nightly")?;
-                let conv = RepoConventions::load(&cwd);
-                let cmd = rcfg
-                    .nightly_cmd
-                    .clone()
-                    .or_else(|| {
-                        conv.resolve_check_cmd(rcfg.check_cmd.as_deref(), &cwd).map(|c| {
-                            let gk_cmd = crate::needs::gatekeeper_check_cmd();
-                            if c == gk_cmd {
-                                format!("{gk_cmd} --all")
-                            } else {
-                                c
-                            }
-                        })
-                    })
-                    .unwrap_or_else(|| "true".into());
-                run_repo_check(rcfg, &cwd, &cmd)
-            })();
-            match res {
-                Ok((true, tail)) => {
-                    drop(svc.append_event(&name, None, "job-nightly", actor, &json!({ "ok": true, "tail": tail })));
-                    reports.push(JobRunReport {
-                        repo: name.clone(),
-                        job: "nightly".into(),
-                        status: "pass".into(),
-                        detail: "nightly checks green".into(),
-                    });
-                }
-                Ok((false, tail)) => {
-                    drop(svc.append_event(&name, None, "job-nightly", actor, &json!({ "ok": false, "tail": tail })));
-                    drop(svc.create_issue(
-                        &name,
-                        &format!("nightly: {name} checks failed"),
-                        &format!(
-                            "Automated `local_nightly` check failed on `{}`:\n\n```\n{tail}\n```",
-                            rcfg.integration
-                        ),
-                        &["nightly".into(), "bug".into()],
-                        false,
-                        actor,
-                    ));
-                    reports.push(JobRunReport {
-                        repo: name.clone(),
-                        job: "nightly".into(),
-                        status: "fail".into(),
-                        detail: tail,
-                    });
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    drop(svc.append_event(&name, None, "job-nightly", actor, &json!({ "ok": false, "error": msg })));
-                    reports.push(JobRunReport {
-                        repo: name.clone(),
-                        job: "nightly".into(),
-                        status: "error".into(),
-                        detail: msg,
-                    });
-                }
-            }
-        }
-
-        // 2. Built-in `rethink` job (on by default; `[repo.<name>.job.rethink]` overrides it key by key).
-        let rethink_job = crate::rethink::job_config(rcfg);
-        if rethink_job.enabled
-            && svc.with_store_ro(|s| job_is_due(s, &name, rethink::JOB_NAME, rethink_job.interval(), force))?
-        {
-            let outcome = svc
-                .run_rethink(&name, actor)
-                .map(|rep| (rep.errors.is_empty(), rep.summary()));
-            reports.push(builtin_report(svc, &name, rethink::JOB_NAME, actor, outcome));
-        }
-
-        // 3. Built-in `hotspots` job (weekly and on by default; `[repo.<name>.job.hotspots]` overrides it).
-        let hotspots_job = hotspots::job_config(rcfg);
-        if hotspots_job.enabled
-            && svc.with_store_ro(|s| job_is_due(s, &name, hotspots::JOB_NAME, hotspots_job.interval(), force))?
-        {
-            let outcome = svc
-                .run_hotspots(&name)
-                .map(|rep| (rep.errors.is_empty(), rep.summary()));
-            reports.push(builtin_report(svc, &name, hotspots::JOB_NAME, actor, outcome));
-        }
-
-        // 4. Built-in `setup` job (daily and on by default; `[repo.<name>.job.setup]` overrides it key by key).
-        let setup_job = setup_scan::job_config(rcfg);
-        if setup_job.enabled
-            && svc.with_store_ro(|s| job_is_due(s, &name, setup_scan::JOB_NAME, setup_job.interval(), force))?
-        {
-            let outcome = svc
-                .run_setup(&name, setup_job.close_gone(), actor)
-                .map(|rep| (rep.errors.is_empty(), rep.summary()));
-            reports.push(builtin_report(svc, &name, setup_scan::JOB_NAME, actor, outcome));
-        }
-
-        // 5. Configured `[repo.<name>.job.<jname>]` jobs
-        for (jname, jcfg) in &rcfg.job {
-            if !jcfg.enabled || is_builtin_job(jname) {
-                continue;
-            }
-            if !svc.with_store_ro(|s| job_is_due(s, &name, jname, jcfg.interval(), force))? {
-                continue;
-            }
-            if jcfg.ratchet {
-                let (status, detail) = crate::ratchet::job::run(svc, &name, rcfg, jname, jcfg, actor)
-                    .unwrap_or_else(|e| ("error".into(), format!("{e:#}")));
-                drop(svc.append_event(
-                    &name,
-                    None,
-                    &format!("job-{jname}"),
-                    actor,
-                    &json!({ "kind": jcfg.kind, "status": status, "detail": detail, "ratchet": true }),
-                ));
-                reports.push(JobRunReport {
-                    repo: name.clone(),
-                    job: jname.clone(),
-                    status,
-                    detail,
-                });
-                continue;
-            }
-            if let Some(cmd) = &jcfg.cmd {
-                let (status, detail) = run_cmd_job(svc, &name, rcfg, jname, cmd, jcfg.close_gone(), actor);
-                drop(svc.append_event(
-                    &name,
-                    None,
-                    &format!("job-{jname}"),
-                    actor,
-                    &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
-                ));
-                reports.push(JobRunReport {
-                    repo: name.clone(),
-                    job: jname.clone(),
-                    status,
-                    detail,
-                });
-            } else {
-                let lane_name = format!("drv-{name}-job-{jname}");
-                if let Some(wait) = job_lane_wait(repo_job_lanes.as_deref(), &lane_name, rcfg.max_job_lanes) {
-                    reports.push(JobRunReport {
-                        repo: name.clone(),
-                        job: jname.clone(),
-                        status: "deferred".into(),
-                        detail: wait,
-                    });
-                    continue;
-                }
-                let prompt = jcfg.prompt.clone().unwrap_or_else(|| {
-                    format!(
-                        "Run scheduled `{}` job (`{}`) for repository `{name}` on `{}`. File clear, actionable Anvil issues for real findings and exit cleanly.",
-                        jname, jcfg.kind, rcfg.integration
-                    )
-                });
-                let (agent, model, effort) = resolve_job_agent(rcfg, jcfg);
-                let accounts = LaneAccounts {
-                    default: cfg_all.default_account.as_deref(),
-                    rotation: &cfg_all.accounts,
-                };
-                let spawn_res = worktrees.prepare_job(&name, rcfg, jname).and_then(|cwd| {
-                    let mcp_servers = lane_mcp_servers(&cwd, &rcfg.mcp)?;
-                    let account = svc
-                        .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &agent, rcfg.account.as_deref()))?;
-                    svc.spawn_job_lane(&SpawnSpec {
-                        name: lane_name.clone(),
-                        repo: name.clone(),
-                        issue: 0,
-                        role: jname.clone(),
-                        cwd,
-                        agent,
-                        model,
-                        effort,
-                        account,
-                        prompt,
-                        env: rcfg.lane_env(),
-                        mcp_servers,
-                    })
-                });
-                let (status, detail) = match spawn_res {
-                    Ok(lane) => {
-                        let now = Store::now_ts();
-                        let fp = fingerprint(&lane.state, "");
-                        drop(svc.with_store(|s| {
-                            s.lane_watch_forget(&lane.name)?;
-                            let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
-                            Ok(())
-                        }));
-                        if let Some(running) = repo_job_lanes.as_mut() {
-                            running.push(lane.name.clone());
-                        }
-                        ("spawned".into(), lane.name)
-                    }
-                    Err(e) => ("error".into(), format!("{e:#}")),
-                };
-                drop(svc.append_event(
-                    &name,
-                    None,
-                    &format!("job-{jname}"),
-                    actor,
-                    &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
-                ));
-                reports.push(JobRunReport {
-                    repo: name.clone(),
-                    job: jname.clone(),
-                    status,
-                    detail,
-                });
-            }
-        }
+        let ctx = JobRunCtx {
+            svc,
+            cfg_all: &cfg_all,
+            worktrees,
+            name: &name,
+            rcfg,
+            actor,
+        };
+        run_repo_non_ratchet_jobs(&ctx, repo_job_lanes, force, &mut reports)?;
     }
     Ok(reports)
+}
+
+struct JobRunCtx<'a> {
+    svc: &'a DroverService,
+    cfg_all: &'a crate::config::Config,
+    worktrees: &'a dyn crate::drive::WorktreeManager,
+    name: &'a str,
+    rcfg: &'a RepoConfig,
+    actor: &'a str,
+}
+
+impl JobRunCtx<'_> {
+    fn is_due(&self, job: &str, interval: u64, force: bool) -> Result<bool> {
+        self.svc
+            .with_store_ro(|s| job_is_due(s, self.name, job, interval, force))
+    }
+
+    fn record_builtin(&self, job: &str, outcome: Result<(bool, String)>, reports: &mut Vec<JobRunReport>) {
+        reports.push(builtin_report(self.svc, self.name, job, self.actor, outcome));
+    }
+}
+
+fn run_repo_non_ratchet_jobs(
+    ctx: &JobRunCtx<'_>,
+    mut repo_job_lanes: Option<Vec<String>>,
+    force: bool,
+    reports: &mut Vec<JobRunReport>,
+) -> Result<()> {
+    if ctx.rcfg.local_nightly && ctx.is_due("nightly", 86_400, force)? {
+        reports.push(run_local_nightly_job(ctx));
+    }
+    let rethink_job = crate::rethink::job_config(ctx.rcfg);
+    if rethink_job.enabled && ctx.is_due(rethink::JOB_NAME, rethink_job.interval(), force)? {
+        let out = ctx
+            .svc
+            .run_rethink(ctx.name, ctx.actor)
+            .map(|r| (r.errors.is_empty(), r.summary()));
+        ctx.record_builtin(rethink::JOB_NAME, out, reports);
+    }
+    let hotspots_job = hotspots::job_config(ctx.rcfg);
+    if hotspots_job.enabled && ctx.is_due(hotspots::JOB_NAME, hotspots_job.interval(), force)? {
+        let out = ctx
+            .svc
+            .run_hotspots(ctx.name)
+            .map(|r| (r.errors.is_empty(), r.summary()));
+        ctx.record_builtin(hotspots::JOB_NAME, out, reports);
+    }
+    let setup_job = setup_scan::job_config(ctx.rcfg);
+    if setup_job.enabled && ctx.is_due(setup_scan::JOB_NAME, setup_job.interval(), force)? {
+        let out = ctx
+            .svc
+            .run_setup(ctx.name, setup_job.close_gone(), ctx.actor)
+            .map(|r| (r.errors.is_empty(), r.summary()));
+        ctx.record_builtin(setup_scan::JOB_NAME, out, reports);
+    }
+    for (jname, jcfg) in &ctx.rcfg.job {
+        if jcfg.enabled && !is_builtin_job(jname) && !jcfg.ratchet && ctx.is_due(jname, jcfg.interval(), force)? {
+            reports.push(run_custom_non_ratchet_job(ctx, jname, jcfg, &mut repo_job_lanes));
+        }
+    }
+    Ok(())
+}
+
+fn run_local_nightly_job(ctx: &JobRunCtx<'_>) -> JobRunReport {
+    let res = (|| -> Result<(bool, String)> {
+        let cwd = ctx.worktrees.prepare_job(ctx.name, ctx.rcfg, "nightly")?;
+        let conv = RepoConventions::load(&cwd);
+        let cmd = ctx
+            .rcfg
+            .nightly_cmd
+            .clone()
+            .or_else(|| {
+                conv.resolve_check_cmd(ctx.rcfg.check_cmd.as_deref(), &cwd).map(|c| {
+                    let gk_cmd = crate::needs::gatekeeper_check_cmd();
+                    if c == gk_cmd {
+                        format!("{gk_cmd} --all")
+                    } else {
+                        c
+                    }
+                })
+            })
+            .unwrap_or_else(|| "true".into());
+        run_repo_check(ctx.rcfg, &cwd, &cmd)
+    })();
+    let (status, detail, payload) = match res {
+        Ok((true, tail)) => (
+            "pass",
+            "nightly checks green".into(),
+            json!({ "ok": true, "tail": tail }),
+        ),
+        Ok((false, tail)) => {
+            drop(ctx.svc.create_issue(
+                ctx.name,
+                &format!("nightly: {} checks failed", ctx.name),
+                &format!(
+                    "Automated `local_nightly` check failed on `{}`:\n\n```\n{tail}\n```",
+                    ctx.rcfg.integration
+                ),
+                &["nightly".into(), "bug".into()],
+                false,
+                ctx.actor,
+            ));
+            let payload = json!({ "ok": false, "tail": tail });
+            ("fail", tail, payload)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let payload = json!({ "ok": false, "error": msg });
+            ("error", msg, payload)
+        }
+    };
+    drop(ctx.svc.append_event(ctx.name, None, "job-nightly", ctx.actor, &payload));
+    JobRunReport {
+        repo: ctx.name.to_string(),
+        job: "nightly".into(),
+        status: status.into(),
+        detail,
+    }
+}
+
+fn run_custom_non_ratchet_job(
+    ctx: &JobRunCtx<'_>,
+    jname: &str,
+    jcfg: &ScheduledJobConfig,
+    repo_job_lanes: &mut Option<Vec<String>>,
+) -> JobRunReport {
+    let (status, detail) = if let Some(cmd) = &jcfg.cmd {
+        run_cmd_job(ctx.svc, ctx.name, ctx.rcfg, jname, cmd, jcfg.close_gone(), ctx.actor)
+    } else {
+        let lane_name = format!("drv-{}-job-{jname}", ctx.name);
+        if let Some(wait) = job_lane_wait(repo_job_lanes.as_deref(), &lane_name, ctx.rcfg.max_job_lanes) {
+            return JobRunReport {
+                repo: ctx.name.to_string(),
+                job: jname.to_string(),
+                status: "deferred".into(),
+                detail: wait,
+            };
+        }
+        spawn_custom_agent_job(ctx, jname, jcfg, &lane_name, repo_job_lanes)
+    };
+    drop(ctx.svc.append_event(
+        ctx.name,
+        None,
+        &format!("job-{jname}"),
+        ctx.actor,
+        &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
+    ));
+    JobRunReport {
+        repo: ctx.name.to_string(),
+        job: jname.to_string(),
+        status,
+        detail,
+    }
+}
+
+fn spawn_custom_agent_job(
+    ctx: &JobRunCtx<'_>,
+    jname: &str,
+    jcfg: &ScheduledJobConfig,
+    lane_name: &str,
+    repo_job_lanes: &mut Option<Vec<String>>,
+) -> (String, String) {
+    let prompt = jcfg.prompt.clone().unwrap_or_else(|| {
+        format!(
+            "Run scheduled `{}` job (`{}`) for repository `{}` on `{}`. File clear, actionable Anvil issues for real findings and exit cleanly.",
+            jname, jcfg.kind, ctx.name, ctx.rcfg.integration
+        )
+    });
+    let (agent, model, effort) = resolve_job_agent(ctx.rcfg, jcfg);
+    let accounts = LaneAccounts {
+        default: ctx.cfg_all.default_account.as_deref(),
+        rotation: &ctx.cfg_all.accounts,
+    };
+    let spawn_res = ctx.worktrees.prepare_job(ctx.name, ctx.rcfg, jname).and_then(|cwd| {
+        let mcp_servers = lane_mcp_servers(&cwd, &ctx.rcfg.mcp)?;
+        let account = ctx
+            .svc
+            .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &agent, ctx.rcfg.account.as_deref()))?;
+        ctx.svc.spawn_job_lane(&SpawnSpec {
+            name: lane_name.to_string(),
+            repo: ctx.name.to_string(),
+            issue: 0,
+            role: jname.to_string(),
+            cwd,
+            agent,
+            model,
+            effort,
+            account,
+            prompt,
+            env: ctx.rcfg.lane_env(),
+            mcp_servers,
+        })
+    });
+    match spawn_res {
+        Ok(lane) => {
+            let now = Store::now_ts();
+            let fp = fingerprint(&lane.state, "");
+            drop(ctx.svc.with_store(|s| {
+                s.lane_watch_forget(&lane.name)?;
+                let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
+                Ok(())
+            }));
+            if let Some(running) = repo_job_lanes.as_mut() {
+                running.push(lane.name.clone());
+            }
+            ("spawned".into(), lane.name)
+        }
+        Err(e) => ("error".into(), format!("{e:#}")),
+    }
 }
 
 /// Agent, model and effort for a scheduled job lane: uses the repo's configured `agent` / `model` / `effort`

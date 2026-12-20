@@ -1,0 +1,22 @@
+# Built-in speed-build metrics for Swift repositories (Package.swift).
+# Per-run cap comes from the repo's `ratchet_measure_max_minutes` (default 30m) so a cold first compile won't time out.
+
+[[metric]]
+name = "build-swift-ms"
+unit = "ms"
+better = "lower"
+measure = "{drover} bench wall --prep \"swift package clean\" -- swift build"
+runs = 5
+noise_pct = 5
+guard = "run"
+setup = ["swift"]
+
+[[metric]]
+name = "test-swift-ms"
+unit = "ms"
+better = "lower"
+measure = "{drover} bench wall --prep \"swift build --build-tests\" -- swift test --skip-build"
+runs = 5
+noise_pct = 5
+guard = "run"
+setup = ["swift"]

@@ -1,21 +1,31 @@
 # Ratchet jobs
 
 A ratchet job is a weekly job with a number drover measures and that may only improve: speed, src lines, bugs
-covered, invariants checked. This is slice S1 of [the ADR](architecture/ratchet-jobs/README.md): the recipe
-loader, the measurements, the held values, the `ratchet` check part, its refusals, `drover ratchet` and the shared
-role prompt. The jobs themselves (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`) and their
-built-in recipes come in S4–S8.
+covered, invariants checked. Slices S1, S2, S4, and S5 of [the ADR](architecture/ratchet-jobs/README.md) are live: the
+recipe loader, measurements, held values, the `ratchet` check part, refusals, `drover ratchet`, `drover bench`, the
+shared role prompt (`roles/ratchet.md`), the gap registry and daily `setup` job, and the built-in weekly `speed-app`
+and `speed-build` jobs with their prompts and recipes. The Setup UI screen (S3) and `shrink`, `bug-tests`, `invariants`,
+and the network leg come in S6–S9.
 
-## Turning one on
+## Built-in and configured ratchet jobs
 
-A ratchet job is a configured job with `ratchet = true`, named after one of the five jobs:
+`speed-app` and `speed-build` are built-in weekly (`604800s`) ratchet jobs with `playbook = "perf"`, enabled on every
+repo by default and overridable key by key under `[repo.<r>.job.<name>]` (`enabled = false` switches one off; setting
+a custom `cmd` on a built-in ratchet job name is refused):
+
+| Job | Role prompt | Recipe resolution |
+|---|---|---|
+| `speed-app` | `roles/speed-app.md` | Repo-owned `.drover/ratchet/speed-app.toml` only (skips quietly without one). Drover's own recipe measures `idle-pass-mem` and `status-ms` via `cargo run --release -q -p drover -- bench ...`. |
+| `speed-build` | `roles/speed-build.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in language recipes in `roles/ratchet/speed-build/{rust,ts,swift}.toml` (skips quietly when none apply). |
+
+Any other configured job with `ratchet = true` runs the same weekly ratchet loop:
 
 ```toml
-[repo.drover.job.speed-app]
+[repo.drover.job.shrink]
 interval_secs = 604800
 ratchet = true
-playbook = "perf"            # or "refactor"; the mark on the issue it files
-prompt = "Make the drive pass, status and serve 100x faster."
+playbook = "refactor"        # or "perf"; the mark on the issue it files
+prompt = "Cut source lines in half while keeping behavior and tests intact."
 ```
 
 Each run:
@@ -54,7 +64,8 @@ budget_secs = 300
 ```
 
 A bad recipe fails at load, naming the file and metric: `runs < 5` with `noise_pct > 0`, `guard = "pr"` without
-`paths`, a duplicate name, or a `{` placeholder other than `{drover}`.
+`paths`, a duplicate name, or a `{` placeholder other than `{drover}` (drover substitutes `{drover}` safely for its
+shell quote context, whether written unquoted, single-quoted, or double-quoted).
 
 ## The `ratchet` check part
 
@@ -110,9 +121,9 @@ Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) is declared 
 and collected by `crates/core/build.rs` into the `Need` enum and `needs::path(Need)`. A unit test enforces that no
 non-test code in `crates/core/src/` names those paths literally outside `needs.rs`.
 
-`drover setup scan <repo>` (and the built-in daily `setup` job) evaluates each applicable need, checks configured
-ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any tools in
-`.agents/tools.toml`). It records one `setup-scanned` event holding the full gap list.
+`drover setup scan <repo>` (and the built-in daily `setup` job) evaluates each applicable need, checks built-in and
+configured ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any
+tools in `.agents/tools.toml`). It records one `setup-scanned` event holding the full gap list.
 
 - Required repo gaps file `setup: <repo> <id>` once (deduped by open issue title/marker, queued at end).
 - Required tool gaps (`scope = "tool"`) route to the tool's attached fleet (`setup: <tool-fleet> <tool>:<id>`), so
@@ -128,7 +139,7 @@ drover setup ls --repo drover                                # read-only view fr
 drover ratchet setup --repo drover                           # same read-only view (or pass --scan / --items)
 ```
 
-## Not yet in S1–S2
+## Not yet in S1–S2, S4–S5
 
-The Setup UI screen (S3), each job's file, prompt and built-in recipe (S4–S8), `--kind removal` and
-`--kind counterexample`, `RATCHET_LANE`, and the network leg (S9).
+The Setup UI screen (S3), the remaining ratchet jobs and built-in recipes (`shrink` S6, `bug-tests` S7,
+`invariants` S8), `--kind removal` and `--kind counterexample`, `RATCHET_LANE`, and the network leg (S9).

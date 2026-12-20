@@ -768,7 +768,7 @@ async fn ops_jobs_run(State(st): State<AppState>, body: Option<Json<OpsRepoBody>
         None => (None, false),
     };
     let svc = Arc::clone(&st.service);
-    let res = tokio::task::spawn_blocking(move || svc.run_due_jobs(force, repo.as_deref(), "http"))
+    let res = tokio::task::spawn_blocking(move || svc.run_due_jobs_nonblocking(force, repo.as_deref(), "http"))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;

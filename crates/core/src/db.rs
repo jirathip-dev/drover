@@ -11,7 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::hash::BuildHasher;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -128,6 +128,13 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         since INTEGER NOT NULL
     );";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct JobHistory {
+    pub last_completed_ts: Option<i64>,
+    pub last_error_ts: Option<i64>,
+    pub consecutive_errors: u32,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -217,13 +224,18 @@ impl Store {
         Self::init(conn)
     }
 
+    /// On-disk database path for this store, or `None` for an in-memory store.
+    pub(crate) fn path(&self) -> Option<PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
     /// A second, query-only connection to this store's database file, so reads never queue behind a writer
     /// holding this one (WAL lets them run side by side). `None` for an in-memory store, which has no file.
     pub(crate) fn reader(&self) -> Result<Option<Self>> {
-        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+        let Some(path) = self.path() else {
             return Ok(None);
         };
-        let conn = Connection::open(path).with_context(|| format!("opening sqlite reader {path}"))?;
+        let conn = Connection::open(&path).with_context(|| format!("opening sqlite reader {}", path.display()))?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "query_only", true)?;
         Ok(Some(Self { conn }))
@@ -354,6 +366,40 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Summary of a job's recent event history for scheduling/backoff decisions (ignoring `deferred` runs).
+    pub(crate) fn job_history(&self, repo: &str, kind: &str) -> Result<JobHistory> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
+        let mut rows = stmt.query(params![repo, kind])?;
+        let mut last_error_ts = None;
+        let mut consecutive_errors = 0u32;
+        let mut last_completed_ts = None;
+        while let Some(row) = rows.next()? {
+            let ts: i64 = row.get(0)?;
+            let data: String = row.get(1)?;
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            if v.get("status").and_then(Value::as_str) == Some("deferred") {
+                continue;
+            }
+            let errored = v.get("status").and_then(Value::as_str) == Some("error") || v.get("error").is_some();
+            if errored {
+                if last_error_ts.is_none() {
+                    last_error_ts = Some(ts);
+                }
+                consecutive_errors = consecutive_errors.saturating_add(1);
+            } else {
+                last_completed_ts = Some(ts);
+                break;
+            }
+        }
+        Ok(JobHistory {
+            last_completed_ts,
+            last_error_ts,
+            consecutive_errors,
+        })
     }
 
     pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
@@ -2335,5 +2381,11 @@ impl Store {
         let (ask, _) =
             self.in_immediate_tx(|s| s.open_or_reuse_ask_in_tx(repo, issue, kind, question, options, actor))?;
         Ok(ask)
+    }
+
+    pub(crate) fn shift_event_timestamps_for_test(&self, delta_secs: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE events SET ts = ts + ?1", params![delta_secs])?;
+        Ok(())
     }
 }
