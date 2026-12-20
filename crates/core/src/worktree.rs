@@ -49,6 +49,7 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
         &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
         Some(&bare),
     ));
+    ensure_lane_excludes(&bare);
     Ok(bare)
 }
 
@@ -71,7 +72,7 @@ pub fn ensure_issue_worktree(
 
     if wt.exists() {
         // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
-        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt)).is_ok_and(|s| s.trim().is_empty());
+        let clean = is_dirty(cfg, &wt).is_ok_and(|dirty| !dirty);
         if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
             drop(git_with_auth(
                 cfg,
@@ -153,7 +154,7 @@ pub(crate) fn ensure_job_worktree(
     let wt = work_dir.join(repo_name).join(job_worktree_dir(job));
     let base_ref = format!("origin/{}", cfg.integration);
     if wt.exists() {
-        let clean = git_with_auth(cfg, &["status", "--porcelain"], Some(&wt)).is_ok_and(|s| s.trim().is_empty());
+        let clean = is_dirty(cfg, &wt).is_ok_and(|dirty| !dirty);
         if clean {
             drop(git_with_auth(cfg, &["checkout", "--detach", &base_ref], Some(&wt)));
         }
@@ -183,12 +184,18 @@ fn configure_lane_hygiene(bare: &Path, wt: &Path) {
             drop(std::fs::write(&settings_path, format!("{text}\n")));
         }
     }
+    ensure_lane_excludes(bare);
+}
+
+fn ensure_lane_excludes(bare: &Path) {
     let exclude = bare.join("info").join("exclude");
     if let Some(parent) = exclude.parent() {
         drop(std::fs::create_dir_all(parent));
     }
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    // Lane-local files: a committed `.drover/pr-body.md` would reach every later lane's PR body.
+    // Lane-local files: a committed `.drover/pr-body.md` would reach every later lane's PR body, and
+    // harness-injected untracked files like `antigravity-acp`'s `skills/system/run-workflow/SKILL.md`
+    // must never stall `is_dirty` or `update_branch`.
     let missing: Vec<&str> = LANE_LOCAL_FILES
         .iter()
         .copied()
@@ -207,8 +214,18 @@ fn configure_lane_hygiene(bare: &Path, wt: &Path) {
     }
 }
 
-/// Files each lane worktree keeps to itself, never committed: listed in the bare repo's `info/exclude`.
-const LANE_LOCAL_FILES: [&str; 2] = [".claude/settings.local.json", crate::drive::LANE_PR_BODY];
+/// Files and directories each lane worktree keeps to itself, never committed: listed in the bare repo's `info/exclude`.
+const LANE_LOCAL_FILES: [&str; 3] = [
+    ".claude/settings.local.json",
+    crate::drive::LANE_PR_BODY,
+    "skills/system/run-workflow/",
+];
+
+/// Whether worktree `cwd` has uncommitted tracked or non-excluded untracked changes.
+pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
+    let status = git_with_auth(cfg, &["status", "--porcelain"], Some(cwd))?;
+    Ok(!status.trim().is_empty())
+}
 
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
 /// has the repo's private names scrubbed.
@@ -357,8 +374,7 @@ fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) ->
 ///
 /// A merge (not a rebase) never rewrites pushed history, so no force-push is needed.
 pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
-    let dirty = git_with_auth(cfg, &["status", "--porcelain"], Some(cwd))?;
-    if !dirty.trim().is_empty() {
+    if is_dirty(cfg, cwd)? {
         return Err(anyhow!("worktree {} has uncommitted changes", cwd.display()));
     }
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
@@ -438,7 +454,11 @@ mod hygiene_tests {
         );
 
         let exclude = std::fs::read_to_string(bare.join("info/exclude"))?;
-        for file in [".claude/settings.local.json", ".drover/pr-body.md"] {
+        for file in [
+            ".claude/settings.local.json",
+            ".drover/pr-body.md",
+            "skills/system/run-workflow/",
+        ] {
             assert_eq!(exclude.lines().filter(|l| l.trim() == file).count(), 1, "{file}");
         }
         drop(std::fs::remove_dir_all(&root));

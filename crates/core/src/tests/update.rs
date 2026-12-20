@@ -505,7 +505,11 @@ fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str)
     if !from.is_empty() {
         git(seed, &["checkout", "-q", "-B", branch, from])?;
     }
-    std::fs::write(seed.join(file), content)?;
+    let path = seed.join(file);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, content)?;
     git(seed, &["add", file])?;
     git(seed, &["commit", "-q", "-m", &format!("{branch}: {file}")])?;
     git(
@@ -610,6 +614,101 @@ fn git_update_merge_reports_shared_files_on_clean_three_way_merge() -> Result<()
         return Err(anyhow!("expected a clean 3-way merge"));
     };
     assert_eq!(files, strings(&["a.txt"]));
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+/// Point `repo`'s `core.excludesFile` at an empty file inside `tmp` so the host's global gitignore
+/// cannot mask missing `info/exclude` entries or prevent committing test fixtures at excluded paths.
+fn isolate_global_excludes(tmp: &Path, repo: &Path) -> Result<()> {
+    let empty = tmp.join("empty-global-ignore");
+    std::fs::write(&empty, "")?;
+    git(repo, &["config", "core.excludesFile", &empty.to_string_lossy()])?;
+    Ok(())
+}
+
+#[test]
+fn untracked_antigravity_skill_does_not_mark_worktree_dirty_or_block_update_branch() -> Result<()> {
+    use crate::worktree::{ensure_issue_worktree, is_dirty, update_branch};
+    let (tmp, seed, work, cfg) = init_git_fixture("antigravity-untracked")?;
+    let origin = tmp.join("origin.git");
+    let base = push_change(&seed, "staging", "", "a.txt", "one\n")?;
+    let pr_head = push_change(&seed, "drover/issue-102", &base, "b.txt", "pr\n")?;
+    push_change(&seed, "staging", &base, "a.txt", "two\n")?;
+
+    let paths = ensure_issue_worktree(&work, "demo", &cfg, 102, "drover/issue-102")?;
+    isolate_global_excludes(&tmp, &paths.worktree)?;
+
+    // Drop the untracked harness file `antigravity-acp` writes into every lane worktree's CWD.
+    let skill = paths.worktree.join("skills/system/run-workflow/SKILL.md");
+    if let Some(parent) = skill.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&skill, "# run-workflow\n")?;
+
+    assert!(
+        !is_dirty(&cfg, &paths.worktree)?,
+        "untracked skill file must be ignored"
+    );
+    let UpdateOutcome::Updated { head, files } = update_branch(&cfg, &paths.worktree, "drover/issue-102", &pr_head)?
+    else {
+        return Err(anyhow!("expected clean update_branch with untracked skill file"));
+    };
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(git(&origin, &["rev-parse", "refs/heads/drover/issue-102"])?, head);
+
+    // Existing worktree upgrade path: even if `bare/info/exclude` lacked the entry previously,
+    // `ensure_issue_worktree` populates it before checking cleanliness and advances the worktree.
+    std::fs::write(paths.bare.join("info/exclude"), "")?;
+    assert!(
+        is_dirty(&cfg, &paths.worktree)?,
+        "without info/exclude the untracked skill file would mark the worktree dirty"
+    );
+    git(&seed, &["fetch", "-q", "origin"])?;
+    let next_head = push_change(&seed, "drover/issue-102", &head, "c.txt", "more\n")?;
+    let refreshed = ensure_issue_worktree(&work, "demo", &cfg, 102, "drover/issue-102")?;
+    assert!(!is_dirty(&cfg, &refreshed.worktree)?);
+    assert_eq!(git(&refreshed.worktree, &["rev-parse", "HEAD"])?, next_head);
+
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn tracked_antigravity_skill_path_remains_affected_by_dirty_check_and_update_branch() -> Result<()> {
+    use crate::worktree::{ensure_issue_worktree, is_dirty, update_branch};
+    let (tmp, seed, work, cfg) = init_git_fixture("antigravity-tracked")?;
+    isolate_global_excludes(&tmp, &seed)?;
+
+    let skill_rel = "skills/system/run-workflow/SKILL.md";
+    let base = push_change(&seed, "staging", "", skill_rel, "tracked v1\n")?;
+    let pr_head = push_change(&seed, "drover/issue-103", &base, "feature.txt", "feat\n")?;
+    push_change(&seed, "staging", &base, "other.txt", "upstream\n")?;
+
+    let paths = ensure_issue_worktree(&work, "demo", &cfg, 103, "drover/issue-103")?;
+    isolate_global_excludes(&tmp, &paths.worktree)?;
+
+    assert!(!is_dirty(&cfg, &paths.worktree)?);
+
+    // Modifying a tracked file at the excluded path must still mark the worktree dirty and stop update_branch.
+    std::fs::write(paths.worktree.join(skill_rel), "tracked local edit\n")?;
+    assert!(is_dirty(&cfg, &paths.worktree)?);
+    let err = update_branch(&cfg, &paths.worktree, "drover/issue-103", &pr_head)
+        .err()
+        .ok_or_else(|| anyhow!("expected update_branch to reject dirty tracked skill file"))?;
+    assert!(err.to_string().contains("uncommitted changes"), "{err}");
+
+    // Reverting the tracked edit restores cleanliness so update_branch succeeds.
+    git(&paths.worktree, &["checkout", "--", skill_rel])?;
+    assert!(!is_dirty(&cfg, &paths.worktree)?);
+    let UpdateOutcome::Updated { files, .. } = update_branch(&cfg, &paths.worktree, "drover/issue-103", &pr_head)?
+    else {
+        return Err(anyhow!(
+            "expected update_branch to succeed after reverting tracked edit"
+        ));
+    };
+    assert!(files.is_empty(), "{files:?}");
+
     drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
