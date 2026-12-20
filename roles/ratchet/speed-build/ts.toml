@@ -1,0 +1,22 @@
+# Built-in speed-build metrics for TypeScript / JavaScript repositories (package.json).
+# Per-run cap comes from the repo's `ratchet_measure_max_minutes` (default 30m) so a cold install/build won't time out.
+
+[[metric]]
+name = "build-ts-ms"
+unit = "ms"
+better = "lower"
+measure = "{drover} bench wall --pm-install --pm-script build"
+runs = 5
+noise_pct = 5
+guard = "run"
+setup = ["node"]
+
+[[metric]]
+name = "test-ts-ms"
+unit = "ms"
+better = "lower"
+measure = "{drover} bench wall --pm-install --pm-script test"
+runs = 5
+noise_pct = 5
+guard = "run"
+setup = ["node"]

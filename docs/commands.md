@@ -85,9 +85,16 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover ratchet ls <repo>` | Each ratchet job of a repo: its skip line, or each metric's held value ([ratchet](ratchet.md)) |
 | `drover ratchet measure <repo> --job j [--metric m] [--dir d]` | Measures a job's metrics in a checkout (default: this directory); records nothing |
 | `drover ratchet file <repo> <from> --kind idea --share s --title t --body-file f` | Files an idea from a ratchet job's issue, queued by its share of the goal (`40x`, `50%` or `all`) |
+| `drover ratchet file <repo> <from> --kind removal --title t --body-file f` | Files an unqueued `proposal:` feature-removal issue and `[queue it] [keep it]` owner ask (`shrink` only) |
+| `drover ratchet file <repo> <from> --kind counterexample --title t --body-file f` | Files a `bug`/`repro` issue at the front of the queue with no owner card (`bug-tests` and `invariants` only) |
+| `drover ratchet bugs [--root dir] [--lang l] [--repo r] [--mutants]` | Counts bug-linked tests/seeds (`bug_<n>_*`, `bug-<n>.toml`) — filtered to merged bug/`repro` issues when `--repo` is given — or surviving mutants in `.gatekeeper/baseline/rust-mutants.txt` |
+| `drover ratchet invariants [--root dir] [--kind laws\|kani\|proptest\|all] [--lang l]` | Counts `[law]` gates in `.gatekeeper/gates/*.toml`, Kani proof harnesses, or property tests |
 | `drover ratchet setup [--repo r] [--scan] [--items] [--dir d]` | Shows stored setup gaps from the last `setup-scanned` event, or runs a live scan (`--scan` / `--items`) |
 | `drover setup scan <repo> [--items] [--dir d]` | Scans a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned` |
 | `drover setup ls [--repo r]` | Shows stored setup gaps from the last `setup-scanned` event (read-only) |
+| `drover bench status [--ms] [--iters n]` | Measures mean milliseconds per `DroverService::status()` call over a deterministic in-memory fleet (used by `.drover/ratchet/speed-app.toml`) |
+| `drover bench idle-pass [--peak-mb] [--passes n]` | Runs idle `drive_now` passes over a deterministic in-memory fleet and prints peak resident memory in MiB (Linux `VmHWM` / macOS `/usr/bin/time -l`) |
+| `drover bench wall [--prep cmd] [--clean-rust-workspace] [--pm-install] [--pm-script s] [-- cmd...]` | Measures a build or test command's wall-clock duration in milliseconds for `speed-build` recipes |
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
 | `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |

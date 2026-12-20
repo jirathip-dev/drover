@@ -1,0 +1,13 @@
+# Built-in bug-tests metric for TypeScript / JavaScript repositories (package.json):
+# fixed bugs linked to a regression test, property test, or sim seed (`bug_<n>_*` / `bug-<n>.toml`).
+
+[[metric]]
+name = "bugs-covered-ts"
+unit = "bugs"
+better = "higher"
+measure = "{drover} ratchet bugs --root . --lang ts"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs", "**/bug-*.toml"]
+budget_secs = 60

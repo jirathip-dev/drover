@@ -16,7 +16,99 @@ use crate::host::civil_date;
 use crate::service::DroverService;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Default run interval for built-in weekly ratchet jobs: 7 days.
+pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
+
+/// Built-in job name for runtime speed and memory ratchets (S4).
+pub(crate) const SPEED_APP: &str = "speed-app";
+/// Built-in job name for build and test wall-clock ratchets (S5).
+pub(crate) const SPEED_BUILD: &str = "speed-build";
+/// Built-in job name for weekly non-test source-line shrink ratchets (S6, absorbs `prune`).
+pub(crate) const SHRINK: &str = "shrink";
+/// Built-in job name for weekly bug-test & mutation-survivor ratchets (S7).
+pub(crate) const BUG_TESTS: &str = "bug-tests";
+/// Built-in job name for weekly formal invariants & property-test ratchets (S8).
+pub(crate) const INVARIANTS: &str = "invariants";
+
+/// Specification of one built-in weekly ratchet job.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuiltinJob {
+    pub name: &'static str,
+    pub interval_secs: u64,
+    pub playbook: Option<Playbook>,
+    pub prompt: &'static str,
+}
+
+/// Built-in weekly ratchet jobs enabled by default on every repo (overridable key by key under
+/// `[repo.<r>.job.<name>]`; `enabled = false` switches one off).
+pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
+    BuiltinJob {
+        name: SPEED_APP,
+        interval_secs: INTERVAL_SECS,
+        playbook: Some(Playbook::Perf),
+        prompt: include_str!("../../../../roles/speed-app.md"),
+    },
+    BuiltinJob {
+        name: SPEED_BUILD,
+        interval_secs: INTERVAL_SECS,
+        playbook: Some(Playbook::Perf),
+        prompt: include_str!("../../../../roles/speed-build.md"),
+    },
+    BuiltinJob {
+        name: SHRINK,
+        interval_secs: INTERVAL_SECS,
+        playbook: Some(Playbook::Refactor),
+        prompt: include_str!("../../../../roles/shrink.md"),
+    },
+    BuiltinJob {
+        name: BUG_TESTS,
+        interval_secs: INTERVAL_SECS,
+        playbook: None,
+        prompt: include_str!("../../../../roles/bug-tests.md"),
+    },
+    BuiltinJob {
+        name: INVARIANTS,
+        interval_secs: INTERVAL_SECS,
+        playbook: None,
+        prompt: include_str!("../../../../roles/invariants.md"),
+    },
+];
+
+/// Whether `name` is one of the built-in ratchet jobs.
+#[must_use]
+pub(crate) fn is_builtin(name: &str) -> bool {
+    BUILTIN_JOBS.iter().any(|b| b.name == name)
+}
+
+/// Effective configuration of built-in ratchet job `spec` on `rcfg`: weekly and on by default, overridden key by
+/// key by `[repo.<r>.job.<name>]`.
+#[must_use]
+pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJobConfig {
+    let mut job = rcfg.job.get(spec.name).cloned().unwrap_or_default();
+    job.kind = "ratchet".into();
+    job.ratchet = true;
+    job.interval_secs = job.interval_secs.or(Some(spec.interval_secs));
+    job.playbook = job.playbook.or(spec.playbook);
+    job.prompt = job.prompt.or_else(|| Some(spec.prompt.to_string()));
+    job
+}
+
+/// Every ratchet job of `rcfg`: the built-ins (with any `[repo.<r>.job.<name>]` override applied) plus any other
+/// configured `ratchet = true` job, in deterministic name order.
+#[must_use]
+pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobConfig)> {
+    let mut jobs: BTreeMap<String, ScheduledJobConfig> = BUILTIN_JOBS
+        .iter()
+        .map(|spec| (spec.name.to_string(), builtin_config(rcfg, spec)))
+        .collect();
+    for (name, jcfg) in rcfg.job.iter().filter(|(n, j)| j.ratchet && !is_builtin(n)) {
+        jobs.insert(name.clone(), jcfg.clone());
+    }
+    jobs.into_iter().collect()
+}
 
 /// The Monday (UTC) of the week holding unix time `ts`, as `YYYY-MM-DD`.
 pub(crate) fn monday(ts: i64) -> String {
@@ -77,7 +169,16 @@ pub(crate) fn run(
     jcfg: &ScheduledJobConfig,
     actor: &str,
 ) -> Result<(String, String)> {
-    run_with(svc, repo, rcfg, job, jcfg, &ShellRunner, actor)
+    let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
+    run_with(
+        svc,
+        repo,
+        rcfg,
+        job,
+        jcfg,
+        &ShellRunner::with_fixed_bugs(fixed_bugs),
+        actor,
+    )
 }
 
 pub(crate) fn run_with(
@@ -89,6 +190,12 @@ pub(crate) fn run_with(
     runner: &dyn Runner,
     actor: &str,
 ) -> Result<(String, String)> {
+    if is_builtin(job) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
+        return Err(anyhow!(
+            "job `{job}` is a built-in ratchet job and cannot run a custom `cmd`; rename the custom job or configure `{ratchet_dir}/{job}.toml`"
+        ));
+    }
     let goal = Goal::of(job).ok_or_else(|| {
         anyhow!(
             "job `{job}` has ratchet = true but is not a ratchet job ({})",
@@ -168,14 +275,15 @@ pub struct JobLine {
     pub held: Vec<HeldLine>,
 }
 
-/// Every `ratchet = true` job of `repo` with its skip line or held values.
+/// Every built-in or configured `ratchet = true` job of `repo` with its skip line or held values.
 pub fn ls(svc: &DroverService, repo: &str) -> Result<Vec<JobLine>> {
     let cfg = svc.config_snapshot()?;
     let rcfg = cfg.repo(repo)?;
+    let jobs = all_ratchet_jobs(rcfg);
     svc.with_store_ro(|s| -> Result<Vec<JobLine>> {
         let seeded = s.events_of_kinds(repo, &[store::SEEDED])?;
         let mut out = Vec::new();
-        for (job, jcfg) in rcfg.job.iter().filter(|(_, j)| j.ratchet) {
+        for (job, jcfg) in &jobs {
             let mut metrics: Vec<String> = Vec::new();
             for e in seeded
                 .iter()
@@ -228,8 +336,13 @@ pub struct MeasureLine {
     pub values: Vec<f64>,
 }
 
-/// Measure `job`'s metrics (or just `metric`) in checkout `dir`: the lane's own before/after. Records nothing.
-pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
+fn measure_with_runner(
+    runner: &dyn Runner,
+    dir: &Path,
+    job: &str,
+    metric: Option<&str>,
+    max_minutes: u64,
+) -> Result<Vec<MeasureLine>> {
     let metrics = match resolve(&Dir(dir), job)? {
         Resolved::Skip(why) => return Err(anyhow!("{job}: {why}")),
         Resolved::Recipe { metrics, .. } => metrics,
@@ -242,7 +355,7 @@ pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) ->
     picked
         .into_iter()
         .map(|m| {
-            let values = sample(&ShellRunner, dir, m, &drover, max_minutes.saturating_mul(60))?;
+            let values = sample(runner, dir, m, &drover, max_minutes.saturating_mul(60))?;
             Ok(MeasureLine {
                 job: job.to_string(),
                 metric: m.name.clone(),
@@ -255,6 +368,26 @@ pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) ->
         .collect()
 }
 
+/// Measure `job`'s metrics (or just `metric`) in checkout `dir` without a repo store. Records nothing.
+#[cfg(test)]
+pub(crate) fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
+    measure_with_runner(&ShellRunner::default(), dir, job, metric, max_minutes)
+}
+
+/// Measure `job`'s metrics (or just `metric`) for `repo` in checkout `dir`: the lane's own before/after,
+/// filtering `bug-tests` against merged bug/`repro` issues in drover's event log. Records nothing.
+pub fn measure_for_repo(
+    svc: &DroverService,
+    repo: &str,
+    dir: &Path,
+    job: &str,
+    metric: Option<&str>,
+) -> Result<Vec<MeasureLine>> {
+    let max_minutes = svc.config_snapshot()?.repo(repo)?.ratchet_measure_max_minutes;
+    let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
+    measure_with_runner(&ShellRunner::with_fixed_bugs(fixed_bugs), dir, job, metric, max_minutes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +398,56 @@ mod tests {
         assert_eq!(monday(day(2026, 12, 20)), "2026-12-14");
         assert_eq!(monday(day(2026, 12, 21) + 3600), "2026-12-21");
         assert_eq!(monday(day(1970, 1, 1)), "1969-12-29");
+    }
+
+    #[test]
+    fn builtin_ratchet_jobs_default_weekly_and_override_key_by_key() {
+        let default_jobs = all_ratchet_jobs(&RepoConfig::default());
+        let names: Vec<_> = default_jobs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, [BUG_TESTS, INVARIANTS, SHRINK, SPEED_APP, SPEED_BUILD]);
+        for (name, jcfg) in &default_jobs {
+            assert!(
+                jcfg.enabled && jcfg.ratchet && jcfg.interval() == INTERVAL_SECS,
+                "{name}"
+            );
+            let expected_playbook = match name.as_str() {
+                SHRINK => Some(Playbook::Refactor),
+                SPEED_APP | SPEED_BUILD => Some(Playbook::Perf),
+                _ => None,
+            };
+            assert_eq!(jcfg.playbook, expected_playbook, "{name}");
+            assert!(
+                jcfg.prompt
+                    .as_deref()
+                    .is_some_and(|p| p.contains(&format!("# Role: `{name}`"))),
+                "{name}"
+            );
+        }
+
+        let cases = [
+            (SHRINK, 3600, Some(Playbook::Refactor)),
+            (SPEED_BUILD, 7200, Some(Playbook::Perf)),
+            (BUG_TESTS, 1800, None),
+        ];
+        let mut custom = RepoConfig::default();
+        for (name, interval, _) in cases {
+            custom.job.insert(
+                name.into(),
+                ScheduledJobConfig {
+                    enabled: false,
+                    interval_secs: Some(interval),
+                    ..ScheduledJobConfig::default()
+                },
+            );
+        }
+        let jobs: BTreeMap<_, _> = all_ratchet_jobs(&custom).into_iter().collect();
+        for (name, interval, playbook) in cases {
+            let job = jobs.get(name);
+            assert_eq!(
+                job.map(|j| (j.enabled, j.interval(), j.ratchet, j.playbook)),
+                Some((false, interval, true, playbook)),
+                "{name}"
+            );
+        }
     }
 }

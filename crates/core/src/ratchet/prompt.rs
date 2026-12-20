@@ -85,6 +85,12 @@ mod tests {
                 assert_eq!(hedges(&text), Vec::<String>::new(), "{}", path.display());
             }
         }
+        for builtin in crate::ratchet::job::BUILTIN_JOBS {
+            let path = roles_dir().join(format!("{}.md", builtin.name));
+            assert!(path.is_file(), "missing built-in role prompt {}", path.display());
+            assert!(!builtin.prompt.trim().is_empty(), "empty prompt for {}", builtin.name);
+            assert_eq!(hedges(builtin.prompt), Vec::<String>::new(), "{}", builtin.name);
+        }
         // The head says the whole goal, in order.
         let goal = HEAD.find("whole goal").unwrap_or(usize::MAX);
         let idea = HEAD.find("reach the whole goal on its own").unwrap_or(0);

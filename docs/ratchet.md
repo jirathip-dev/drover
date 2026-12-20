@@ -1,21 +1,35 @@
 # Ratchet jobs
 
 A ratchet job is a weekly job with a number drover measures and that may only improve: speed, src lines, bugs
-covered, invariants checked. This is slice S1 of [the ADR](architecture/ratchet-jobs/README.md): the recipe
-loader, the measurements, the held values, the `ratchet` check part, its refusals, `drover ratchet` and the shared
-role prompt. The jobs themselves (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`) and their
-built-in recipes come in S4–S8.
+covered, invariants checked. Slices S1, S2, and S4–S8 of [the ADR](architecture/ratchet-jobs/README.md) are live: the
+recipe loader, measurements, held values, the `ratchet` check part, refusals, law-list approval, `drover ratchet`,
+`drover bench`, the shared role prompt (`roles/ratchet.md`), the gap registry and daily `setup` job, and all five
+built-in weekly ratchet jobs (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`) with their prompts and
+recipes. The Setup UI screen (S3) and the network leg (S9) remain.
 
-## Turning one on
+## Built-in and configured ratchet jobs
 
-A ratchet job is a configured job with `ratchet = true`, named after one of the five jobs:
+`speed-app`, `speed-build`, `shrink`, `bug-tests`, and `invariants` are built-in weekly (`604800s`) ratchet jobs
+enabled on every repo by default and overridable key by key under `[repo.<r>.job.<name>]` (`enabled = false` switches
+one off; setting a custom `cmd` on a built-in ratchet job name is refused). `shrink` absorbs the retired `prune` job
+(`[repo.<r>.job.prune]` is a config load error naming `shrink`):
+
+| Job | Playbook | Role prompt | Recipe resolution |
+|---|---|---|---|
+| `speed-app` | `perf` | `roles/speed-app.md` | Repo-owned `.drover/ratchet/speed-app.toml` only (skips quietly without one). Drover's own recipe measures `idle-pass-mem` and `status-ms` via `cargo run --release -q -p drover -- bench ...`. |
+| `speed-build` | `perf` | `roles/speed-build.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in language recipes in `roles/ratchet/speed-build/{rust,ts,swift}.toml` (skips quietly when none apply). |
+| `shrink` | `refactor` | `roles/shrink.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in language src-line recipes in `roles/ratchet/shrink/{rust,ts,swift,python,go}.toml` (`guard = "run"`, skips quietly when none apply). |
+| `bug-tests` | none | `roles/bug-tests.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in recipes in `roles/ratchet/bug-tests/{rust,ts}.toml` (`bugs-covered-rust`/`ts` higher, `mutant-survivors-rust` lower, `guard = "pr"`). |
+| `invariants` | none | `roles/invariants.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in recipes in `roles/ratchet/invariants/{any,rust,ts}.toml` (`laws`, `kani-proofs`, `property-tests-rust`/`ts`, `better = "higher"`, `guard = "pr"`). |
+
+Any other configured job with `ratchet = true` runs the same weekly ratchet loop:
 
 ```toml
-[repo.drover.job.speed-app]
+[repo.drover.job.shrink]
 interval_secs = 604800
 ratchet = true
-playbook = "perf"            # or "refactor"; the mark on the issue it files
-prompt = "Make the drive pass, status and serve 100x faster."
+playbook = "refactor"        # or "perf"; the mark on the issue it files
+prompt = "Cut source lines in half while keeping behavior and tests intact."
 ```
 
 Each run:
@@ -26,8 +40,9 @@ Each run:
 3. measures each metric at the head and records it against the held value: `ratchet-seeded` (first value, or
    another host), `ratchet-slipped` (worse past the band; restoring it is the issue's first task, and the issue
    names the PRs merged since), or nothing (held);
-4. files `<job>: <repo> week of <monday>`, labelled `ratchet` and `playbook:<x>`, queued at the end. Its body is
-   `roles/ratchet.md`, the `Ratchet` table of held values, the job's whole goal and its `prompt`.
+4. files `<job>: <repo> week of <monday>`, labelled `ratchet` (and `playbook:<x>` when set), queued at the end. Its
+   body is `roles/ratchet.md`, the `Ratchet` table of held values, the job's whole goal, its built-in role prompt
+   (e.g. `roles/bug-tests.md` or `roles/invariants.md`), and any repo `prompt`.
 
 `ratchet_measure_max_minutes` on the repo (default 30) caps one measure run; a metric's `budget_secs` is capped by it.
 `ratchet_check_max_minutes` (default 60) caps all of one PR check's measure runs together: a run gets what is left
@@ -39,6 +54,11 @@ killed when it exits.
 `.drover/ratchet/<job>.toml` in the repo is used whole. Without it, drover's built-ins for each detected language
 (`Cargo.toml` rust, `package.json` ts, `Package.swift` swift, `pyproject.toml` python, `go.mod` go) plus the job's
 `any` recipe apply. With neither, the job skips.
+
+Built-in `shrink` recipes (`roles/ratchet/shrink/{rust,ts,swift,python,go}.toml`) count tracked non-test source lines
+using `git ls-files` pathspec filters (`runs = 1`, `noise_pct = 0`, `guard = "run"`, `better = "lower"`). Because
+`guard = "run"` (owner decision `q6844`), source-line counts gate only `shrink`'s own PRs (and PRs linked to a
+`shrink` idea); any slip from feature PRs is recorded and restored by the next weekly `shrink` run.
 
 ```toml
 [[metric]]
@@ -54,7 +74,8 @@ budget_secs = 300
 ```
 
 A bad recipe fails at load, naming the file and metric: `runs < 5` with `noise_pct > 0`, `guard = "pr"` without
-`paths`, a duplicate name, or a `{` placeholder other than `{drover}`.
+`paths`, a duplicate name, or a `{` placeholder other than `{drover}` (drover substitutes `{drover}` safely for its
+shell quote context, whether written unquoted, single-quoted, or double-quoted).
 
 ## The `ratchet` check part
 
@@ -71,11 +92,21 @@ A refusal makes the check red, so it comes back as an ordinary fix round with th
 | `RATCHET_WORSE` | a metric is past its band in the wrong direction (any PR the part runs on) |
 | `RATCHET_FLAT` | a ratchet job's PR moved no metric past its band and names no idea, or names one that isn't a filed idea of this repo |
 | `RATCHET_AIM` | a ratchet job's PR has no valid `Whole goal:` line (below) |
+| `RATCHET_LANE` | `drover ratchet file` called from a non-ratchet or closed issue, or with a kind that job may not file (`removal` is `shrink`-only; `counterexample` is `bug-tests`/`invariants`-only) |
 | `NO_BASELINE` | a `playbook = "perf"` job's PR has no ratchet row at its head |
+| `OWNER_APPROVE` | a PR adds or rewords `[law]` gate `about` lines without owner approval of the law-list digest |
 
 A PR naming `Idea: #N` may leave every metric flat; it is still never allowed worse. When a PR merges, each metric
 whose row was better moves its held value (`ratchet-moved`), and an `Idea: #N` link records a `ratchet-slice`, which
 marks the idea started.
+
+### Law-list approval (`OWNER_APPROVE`)
+
+When any PR adds or rewords a `[law]` gate's `about` line in `.gatekeeper/gates/*.toml`, drover computes the sha256
+digest of the sorted `about` lines and opens one `law-list` owner ask (`[approve]` / `[reject]`) showing the diff.
+Approval is keyed by digest: further commits keeping the same law list do not open another card, rewording opens a
+new card, and rejection marks the head failed so the lane comes back for a fix round. Deleting a `[law]` gate is
+refused directly by `RATCHET_WORSE` on the `laws` metric.
 
 ## The PR body
 
@@ -96,13 +127,23 @@ followed by a fenced command and its fenced output.
 
 ```sh
 drover ratchet ls drover                                     # each ratchet job: its skip line or held values
-drover ratchet measure drover --job speed-app --metric status-ms   # a lane's own before/after; records nothing
-drover ratchet file drover 3320 --kind idea --share 40x --title "drive: projections in state.db" --body-file plan.md
+drover ratchet measure drover --job shrink                   # a lane's own before/after; records nothing
+drover ratchet file drover 3320 --kind idea --share 50% --title "collapse duplicate host codecs" --body-file plan.md
+drover ratchet file drover 3320 --kind removal --title "remove legacy phone view" --body-file why.md
+drover ratchet file drover 3325 --kind counterexample --title "bug: panic on empty input" --body-file repro.md
+drover ratchet bugs --root . --lang rust --repo drover       # count bug-linked tests/seeds for merged bug/repro issues (--mutants for survivors)
+drover ratchet invariants --root . --kind laws               # count [law] gates (--kind kani|proptest|all)
 ```
 
-`file` works only from an issue a ratchet job filed. It files the idea with the repo's architect label, queues it,
-and records `ratchet-filed`. Ideas of 10x or more (half the code, or `all`) go ahead of every other queued idea, the
-rest after them; each group is ordered by share, biggest first. Other queue entries keep their places.
+`file` works only from an open issue a ratchet job filed (`RATCHET_LANE` otherwise):
+
+- `--kind idea --share <x>`: files the idea with the repo's architect label, queues it, and records `ratchet-filed`.
+  Ideas of 10x or more (half the code, or `all`) go ahead of every other queued idea, the rest after them; each
+  group is ordered by share, biggest first. Other queue entries keep their places.
+- `--kind removal` (`shrink` only): files an unqueued `proposal: <title>` issue and opens one owner ask
+  (`[queue it] [keep it]`). Answering `queue it` enqueues the proposal; answering `keep it` closes it on the host.
+- `--kind counterexample` (`bug-tests` and `invariants` only): files a `["bug", "repro"]` issue and queues it at the
+  front of the queue with no owner card.
 
 ## Setup gaps and the daily `setup` job (S2)
 
@@ -110,11 +151,12 @@ Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) is declared 
 and collected by `crates/core/build.rs` into the `Need` enum and `needs::path(Need)`. A unit test enforces that no
 non-test code in `crates/core/src/` names those paths literally outside `needs.rs`.
 
-`drover setup scan <repo>` (and the built-in daily `setup` job) evaluates each applicable need, checks configured
-ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any tools in
-`.agents/tools.toml`). It records one `setup-scanned` event holding the full gap list.
+`drover setup scan <repo>` (and the built-in daily `setup` job) evaluates each applicable need, checks built-in and
+configured ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any
+tools in `.agents/tools.toml`). It records one `setup-scanned` event holding the full gap list.
 
-- Required repo gaps file `setup: <repo> <id>` once (deduped by open issue title/marker, queued at end).
+- Required repo gaps file `setup: <repo> <id>` once into the backlog (deduped by open issue title/marker; never
+  auto-queued).
 - Required tool gaps (`scope = "tool"`) route to the tool's attached fleet (`setup: <tool-fleet> <tool>:<id>`), so
   multiple callers keep a single issue. Unattached tools are listed on `/api/v1/setup` and `drover setup ls` only.
 - With `close_gone = true` (the `setup` default), a gap that disappears on a later scan comments `gap fixed at <sha7>`,
@@ -128,7 +170,6 @@ drover setup ls --repo drover                                # read-only view fr
 drover ratchet setup --repo drover                           # same read-only view (or pass --scan / --items)
 ```
 
-## Not yet in S1–S2
+## Not yet landed
 
-The Setup UI screen (S3), each job's file, prompt and built-in recipe (S4–S8), `--kind removal` and
-`--kind counterexample`, `RATCHET_LANE`, and the network leg (S9).
+The Setup UI screen (S3) and the network leg (S9).

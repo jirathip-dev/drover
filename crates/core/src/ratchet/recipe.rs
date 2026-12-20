@@ -127,8 +127,74 @@ pub(crate) struct Builtin {
     pub text: &'static str,
 }
 
-/// drover's built-in recipes. S1 ships the loader only; each job's slice adds its files here (ADR §4).
-pub(crate) const BUILTINS: &[Builtin] = &[];
+/// drover's built-in recipes (`roles/ratchet/<job>/<lang>.toml`).
+pub(crate) const BUILTINS: &[Builtin] = &[
+    Builtin {
+        job: "speed-build",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/speed-build/rust.toml"),
+    },
+    Builtin {
+        job: "speed-build",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/speed-build/ts.toml"),
+    },
+    Builtin {
+        job: "speed-build",
+        lang: Lang::Swift,
+        text: include_str!("../../../../roles/ratchet/speed-build/swift.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/shrink/rust.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/shrink/ts.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Swift,
+        text: include_str!("../../../../roles/ratchet/shrink/swift.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Python,
+        text: include_str!("../../../../roles/ratchet/shrink/python.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Go,
+        text: include_str!("../../../../roles/ratchet/shrink/go.toml"),
+    },
+    Builtin {
+        job: "bug-tests",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/bug-tests/rust.toml"),
+    },
+    Builtin {
+        job: "bug-tests",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/bug-tests/ts.toml"),
+    },
+    Builtin {
+        job: "invariants",
+        lang: Lang::Any,
+        text: include_str!("../../../../roles/ratchet/invariants/any.toml"),
+    },
+    Builtin {
+        job: "invariants",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/invariants/rust.toml"),
+    },
+    Builtin {
+        job: "invariants",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/invariants/ts.toml"),
+    },
+];
 
 /// Read access to one tree of a repo: a checkout on disk, or a commit read through git.
 pub(crate) trait Tree {
@@ -199,6 +265,35 @@ fn check_metrics(metrics: &[Metric], origin: &str) -> Result<()> {
     Ok(())
 }
 
+/// Extract the script name from a built-in measure command using `--pm-script <name>` or `--pm-script=<name>`.
+fn pm_script_arg(measure: &str) -> Option<&str> {
+    let mut parts = measure.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if tok == "--pm-script" {
+            return parts.next().map(|s| s.trim_matches(['"', '\'']));
+        }
+        if let Some(val) = tok.strip_prefix("--pm-script=") {
+            return Some(val.trim_matches(['"', '\'']));
+        }
+    }
+    None
+}
+
+/// Omit built-in TS `--pm-script <name>` metrics whose script is absent or npm's default placeholder in `package.json`.
+fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Vec<Metric> {
+    let pkg = tree.read("package.json");
+    metrics
+        .into_iter()
+        .filter(|m| {
+            let Some(script) = pm_script_arg(&m.measure) else {
+                return true;
+            };
+            pkg.as_deref()
+                .is_some_and(|json| super::bench::package_has_script(json, script).unwrap_or(false))
+        })
+        .collect()
+}
+
 /// Resolve `job`'s recipe at `tree` with drover's [`BUILTINS`].
 pub(crate) fn resolve(tree: &dyn Tree, job: &str) -> Result<Resolved> {
     resolve_with(tree, job, BUILTINS)
@@ -214,12 +309,22 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
         });
     }
     let langs = detect(tree);
+    let has_any_anchor = !langs.is_empty()
+        || tree
+            .read(crate::needs::path(crate::needs::Need::GatekeeperConfig))
+            .is_some();
     let mut used = Vec::new();
     let mut metrics: Vec<Metric> = Vec::new();
-    for lang in langs.iter().copied().chain([Lang::Any]) {
+    for lang in langs.iter().copied().chain(has_any_anchor.then_some(Lang::Any)) {
         for b in builtins.iter().filter(|b| b.job == job && b.lang == lang) {
-            metrics.extend(parse(b.text, &format!("roles/ratchet/{job}/{}.toml", lang.as_str()))?);
-            used.push(lang);
+            let mut parsed = parse(b.text, &format!("roles/ratchet/{job}/{}.toml", lang.as_str()))?;
+            if lang == Lang::Ts {
+                parsed = filter_ts_pm_scripts(tree, parsed);
+            }
+            if !parsed.is_empty() {
+                metrics.extend(parsed);
+                used.push(lang);
+            }
         }
     }
     if metrics.is_empty() {
@@ -346,5 +451,294 @@ noise_pct = 3
         assert!(parse(brace, "f").is_err());
         let upper = "[[metric]]\nname = \"T\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"true\"\n";
         assert!(parse(upper, "f").is_err());
+    }
+
+    #[test]
+    fn every_builtin_recipe_file_is_registered_and_parses_cleanly() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ratchet_dir = root.join("roles/ratchet");
+        let mut on_disk = BTreeSet::new();
+        for job_entry in std::fs::read_dir(&ratchet_dir)? {
+            let job_entry = job_entry?;
+            if !job_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let job = job_entry.file_name().to_string_lossy().into_owned();
+            for file_entry in std::fs::read_dir(job_entry.path())? {
+                let file_entry = file_entry?;
+                let name = file_entry.file_name().to_string_lossy().into_owned();
+                if let Some(stem) = name.strip_suffix(".toml") {
+                    on_disk.insert((job.clone(), stem.to_string()));
+                }
+            }
+        }
+        let mut registered = BTreeSet::new();
+        for b in BUILTINS {
+            let origin = format!("roles/ratchet/{}/{}.toml", b.job, b.lang.as_str());
+            let metrics = parse(b.text, &origin)?;
+            assert!(!metrics.is_empty(), "{origin} has no metrics");
+            registered.insert((b.job.to_string(), b.lang.as_str().to_string()));
+        }
+        assert_eq!(registered, on_disk, "BUILTINS and roles/ratchet/ must stay in sync");
+        Ok(())
+    }
+
+    #[test]
+    fn bug_tests_and_invariants_builtins_resolve_override_and_skip() -> Result<()> {
+        // Rust repo resolves bug-tests (bugs-covered-rust + mutant-survivors-rust) and invariants (kani + proptest + laws).
+        let rust = files(&[("Cargo.toml", "")]);
+        let Resolved::Recipe { from, metrics } = resolve(&rust, "bug-tests")? else {
+            bail!("expected rust bug-tests recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["bugs-covered-rust", "mutant-survivors-rust"]
+        );
+        assert!(metrics.iter().all(|m| m.guard == Guard::Pr && !m.paths.is_empty()));
+
+        let Resolved::Recipe { from, metrics } = resolve(&rust, "invariants")? else {
+            bail!("expected rust invariants recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust, Lang::Any]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["kani-proofs", "property-tests-rust", "laws"]
+        );
+        assert!(metrics
+            .iter()
+            .all(|m| m.guard == Guard::Pr && m.better == Better::Higher));
+
+        // Multi-language Rust+TS repo resolves both languages cleanly without duplicate metric names.
+        let both = files(&[("Cargo.toml", ""), ("package.json", "{}")]);
+        let Resolved::Recipe { metrics, .. } = resolve(&both, "bug-tests")? else {
+            bail!("expected multi-lang bug-tests");
+        };
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["bugs-covered-rust", "mutant-survivors-rust", "bugs-covered-ts"]
+        );
+        let Resolved::Recipe { metrics, .. } = resolve(&both, "invariants")? else {
+            bail!("expected multi-lang invariants");
+        };
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["kani-proofs", "property-tests-rust", "property-tests-ts", "laws"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_tests_and_invariants_override_and_skip() -> Result<()> {
+        // Gatekeeper-only repo resolves invariants/any.toml, while bug-tests skips quietly.
+        let gk_only = files(&[(".gatekeeper/config.toml", "packs = [\"core\"]\n")]);
+        let Resolved::Recipe { from, metrics } = resolve(&gk_only, "invariants")? else {
+            bail!("expected gatekeeper-only invariants recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Any]));
+        assert_eq!(metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["laws"]);
+        assert!(matches!(resolve(&gk_only, "bug-tests")?, Resolved::Skip(_)));
+
+        // Repo-owned `.drover/ratchet/<job>.toml` overrides built-ins whole.
+        let custom = files(&[
+            ("Cargo.toml", ""),
+            (
+                ".drover/ratchet/bug-tests.toml",
+                "[[metric]]\nname = \"custom-bugs\"\nunit = \"bugs\"\nbetter = \"higher\"\nmeasure = \"echo 1\"\n",
+            ),
+            (
+                ".drover/ratchet/invariants.toml",
+                "[[metric]]\nname = \"custom-laws\"\nunit = \"laws\"\nbetter = \"higher\"\nmeasure = \"echo 2\"\n",
+            ),
+        ]);
+        let Resolved::Recipe { from, metrics } = resolve(&custom, "bug-tests")? else {
+            bail!("expected repo override for bug-tests");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-bugs"]
+        );
+        let Resolved::Recipe { from, metrics } = resolve(&custom, "invariants")? else {
+            bail!("expected repo override for invariants");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-laws"]
+        );
+
+        // Empty repo skips both quietly.
+        assert!(matches!(resolve(&files(&[]), "bug-tests")?, Resolved::Skip(_)));
+        assert!(matches!(resolve(&files(&[]), "invariants")?, Resolved::Skip(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn shrink_builtins_resolve_for_all_five_languages_override_and_skip() -> Result<()> {
+        for (marker, lang, expected_metric) in [
+            ("Cargo.toml", Lang::Rust, "src-lines-rust"),
+            ("package.json", Lang::Ts, "src-lines-ts"),
+            ("Package.swift", Lang::Swift, "src-lines-swift"),
+            ("pyproject.toml", Lang::Python, "src-lines-python"),
+            ("go.mod", Lang::Go, "src-lines-go"),
+        ] {
+            let tree = files(&[(marker, "")]);
+            let Resolved::Recipe { from, metrics } = resolve(&tree, "shrink")? else {
+                bail!("expected built-in shrink recipe for {marker}");
+            };
+            assert_eq!(from, Source::Builtin(vec![lang]));
+            assert_eq!(metrics.len(), 1);
+            let m = metrics.first().ok_or_else(|| anyhow::anyhow!("missing metric"))?;
+            assert_eq!(m.name, expected_metric);
+            assert_eq!(m.unit, "lines");
+            assert_eq!(m.better, Better::Lower);
+            assert_eq!(m.runs, 1);
+            assert!(m.noise_pct.abs() < f64::EPSILON);
+            assert_eq!(m.guard, Guard::Run);
+        }
+
+        // Multi-language repo resolves one metric per detected language.
+        let multi = files(&[("Cargo.toml", ""), ("package.json", "{}"), ("go.mod", "")]);
+        let Resolved::Recipe { from, metrics } = resolve(&multi, "shrink")? else {
+            bail!("expected multi-language shrink recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust, Lang::Ts, Lang::Go]));
+        let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["src-lines-rust", "src-lines-ts", "src-lines-go"]);
+
+        // Repo-owned `.drover/ratchet/shrink.toml` overrides language built-ins whole.
+        let custom = files(&[
+            ("Cargo.toml", ""),
+            (
+                ".drover/ratchet/shrink.toml",
+                "[[metric]]\nname = \"custom-lines\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 10\"\n",
+            ),
+        ]);
+        let Resolved::Recipe { from, metrics } = resolve(&custom, "shrink")? else {
+            bail!("expected repo override for shrink");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-lines"]
+        );
+
+        // No detected language skips quietly.
+        assert_eq!(
+            resolve(&files(&[]), "shrink")?,
+            Resolved::Skip("no recipe for no detected language (add .drover/ratchet/shrink.toml)".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drover_speed_app_and_speed_build_resolve_and_skip_as_specified() -> Result<()> {
+        // Drover's own checkout resolves `.drover/ratchet/speed-app.toml` and built-in Rust `speed-build`.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Resolved::Recipe { from, metrics } = resolve(&Dir(&root), "speed-app")? else {
+            bail!("expected drover's own speed-app recipe");
+        };
+        assert_eq!(from, Source::Repo);
+        let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["idle-pass-mem", "status-ms"]);
+
+        // `speed-app` skips quietly on any repo without `.drover/ratchet/speed-app.toml`.
+        let rust_only = files(&[("Cargo.toml", "")]);
+        assert_eq!(
+            resolve(&rust_only, "speed-app")?,
+            Resolved::Skip("no recipe for rust (add .drover/ratchet/speed-app.toml)".into())
+        );
+
+        // `speed-build` resolves Rust, TS, Swift, and multi-language built-ins.
+        let Resolved::Recipe { from, metrics } = resolve(&rust_only, "speed-build")? else {
+            bail!("expected rust speed-build recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["build-rust-ms", "test-rust-ms"]
+        );
+
+        let ts_and_swift = files(&[
+            ("package.json", r#"{"scripts":{"build":"tsc","test":"vitest run"}}"#),
+            ("Package.swift", ""),
+        ]);
+        let Resolved::Recipe { from, metrics } = resolve(&ts_and_swift, "speed-build")? else {
+            bail!("expected ts+swift speed-build recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Ts, Lang::Swift]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["build-ts-ms", "test-ts-ms", "build-swift-ms", "test-swift-ms"]
+        );
+
+        // Repo-owned `.drover/ratchet/speed-build.toml` overrides language built-ins whole.
+        let custom_build = files(&[
+            ("Cargo.toml", ""),
+            (
+                ".drover/ratchet/speed-build.toml",
+                "[[metric]]\nname = \"custom-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n",
+            ),
+        ]);
+        let Resolved::Recipe { from, metrics } = resolve(&custom_build, "speed-build")? else {
+            bail!("expected repo override for speed-build");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-ms"]
+        );
+
+        // Languages without a built-in speed-build recipe skip quietly.
+        let py_only = files(&[("pyproject.toml", "")]);
+        assert_eq!(
+            resolve(&py_only, "speed-build")?,
+            Resolved::Skip("no recipe for python (add .drover/ratchet/speed-build.toml)".into())
+        );
+        assert_eq!(
+            resolve(&files(&[]), "speed-build")?,
+            Resolved::Skip("no recipe for no detected language (add .drover/ratchet/speed-build.toml)".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ts_speed_build_filters_missing_and_npm_placeholder_scripts() -> Result<()> {
+        let ts_build_only = files(&[(
+            "package.json",
+            r#"{"scripts":{"build":"vite build","test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )]);
+        let Resolved::Recipe { from, metrics } = resolve(&ts_build_only, "speed-build")? else {
+            bail!("expected ts build-only recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Ts]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["build-ts-ms"]
+        );
+
+        let ts_no_scripts = files(&[("package.json", "{}")]);
+        assert_eq!(
+            resolve(&ts_no_scripts, "speed-build")?,
+            Resolved::Skip("no recipe for ts (add .drover/ratchet/speed-build.toml)".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_accepts_quoted_drover_placeholder() -> Result<()> {
+        for measure in [
+            r#"\"{drover}\" bench status"#,
+            "'{drover}' bench status",
+            r#"sh -c \"exec '{drover}' bench status\""#,
+        ] {
+            let text = format!(
+                "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"{measure}\"\n"
+            );
+            let parsed = parse(&text, "test.toml")?;
+            assert_eq!(parsed.len(), 1, "expected quoted {{drover}} to parse: {measure}");
+        }
+        Ok(())
     }
 }

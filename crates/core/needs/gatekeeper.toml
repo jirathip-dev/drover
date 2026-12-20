@@ -24,6 +24,14 @@ required = false
 check = false
 
 [[need]]
+id = "gatekeeper-gates"
+kind = "file"
+path = ".gatekeeper/gates"
+fix = "add local gate and [law] definitions under .gatekeeper/gates/"
+required = false
+check = false
+
+[[need]]
 id = "gatekeeper-tool"
 kind = "tool"
 tool = "gatekeeper"

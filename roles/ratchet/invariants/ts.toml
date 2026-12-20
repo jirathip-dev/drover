@@ -1,0 +1,13 @@
+# Built-in invariants metric for TypeScript / JavaScript repositories (package.json):
+# property-based tests (`fc.assert(...)`).
+
+[[metric]]
+name = "property-tests-ts"
+unit = "properties"
+better = "higher"
+measure = "{drover} ratchet invariants --root . --kind proptest --lang ts"
+runs = 1
+noise_pct = 0
+guard = "pr"
+paths = ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"]
+budget_secs = 60

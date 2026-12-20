@@ -20,6 +20,7 @@ use crate::model::EventRecord;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 pub(crate) const SEEDED: &str = "ratchet-seeded";
 pub(crate) const MOVED: &str = "ratchet-moved";
@@ -29,6 +30,8 @@ pub(crate) const ROW: &str = "ratchet-row";
 pub(crate) const FILED: &str = "ratchet-filed";
 pub(crate) const SLICE: &str = "ratchet-slice";
 pub(crate) const JOB_SKIPPED: &str = "job-skipped";
+pub(crate) const LAW_CHANGE: &str = "law-list-change";
+pub(crate) const LAW_DECISION: &str = "law-list-decision";
 
 /// A metric's held value: the latest `ratchet-seeded` or `ratchet-moved`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -324,6 +327,180 @@ pub(crate) fn record_idea(
                 "share": share.to_string()}),
     )?;
     Ok(())
+}
+
+/// Record a counterexample bug `drover ratchet file --kind counterexample` filed.
+pub(crate) fn record_counterexample(
+    store: &Store,
+    repo: &str,
+    job: &str,
+    from: u64,
+    issue: u64,
+    title: &str,
+    actor: &str,
+) -> Result<()> {
+    store.append_event(
+        repo,
+        Some(issue),
+        FILED,
+        actor,
+        &json!({"kind": "counterexample", "job": job, "from": from, "issue": issue, "title": title}),
+    )?;
+    Ok(())
+}
+
+/// Record a feature removal proposal `drover ratchet file --kind removal` filed.
+pub(crate) fn record_removal(
+    store: &Store,
+    repo: &str,
+    job: &str,
+    from: u64,
+    issue: u64,
+    title: &str,
+    ask_id: &str,
+    actor: &str,
+) -> Result<()> {
+    store.append_event(
+        repo,
+        Some(issue),
+        FILED,
+        actor,
+        &json!({"kind": "removal", "job": job, "from": from, "issue": issue, "title": title, "ask_id": ask_id}),
+    )?;
+    Ok(())
+}
+
+/// Owner decision state for one `(repo, issue, law-list digest)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LawApproval {
+    None,
+    Approved,
+    Rejected(String),
+}
+
+/// Record that `issue` at `head_sha` introduces or rewords `[law]` gates with `digest`.
+pub(crate) fn record_law_change(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    head_sha: &str,
+    digest: &str,
+    ask_id: Option<&str>,
+    actor: &str,
+) -> Result<()> {
+    store.append_event(
+        repo,
+        Some(issue),
+        LAW_CHANGE,
+        actor,
+        &json!({"issue": issue, "head_sha": head_sha, "digest": digest, "ask_id": ask_id}),
+    )?;
+    Ok(())
+}
+
+/// Record the owner's approve/reject decision for `(repo, issue, digest)`.
+pub(crate) fn record_law_decision(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    digest: &str,
+    ask_id: &str,
+    approved: bool,
+    answer: &str,
+    actor: &str,
+) -> Result<()> {
+    let decision = if approved { "approve" } else { "reject" };
+    store.append_event(
+        repo,
+        Some(issue),
+        LAW_DECISION,
+        actor,
+        &json!({"issue": issue, "digest": digest, "ask_id": ask_id, "decision": decision, "answer": answer}),
+    )?;
+    Ok(())
+}
+
+/// Latest owner decision for `(repo, issue, digest)`.
+pub(crate) fn law_approval(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<LawApproval> {
+    let latest = store
+        .events_of_kinds(repo, &[LAW_DECISION])?
+        .into_iter()
+        .rev()
+        .find(|e| e.issue == Some(issue) && s(&e.data, "digest") == digest);
+    Ok(match latest {
+        Some(e) if s(&e.data, "decision") == "approve" => LawApproval::Approved,
+        Some(e) => LawApproval::Rejected(s(&e.data, "answer").to_string()),
+        None => LawApproval::None,
+    })
+}
+
+/// Latest `[law]` list digest recorded for `(repo, issue, head_sha)`, if any.
+pub(crate) fn latest_law_digest_at_head(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    head_sha: &str,
+) -> Result<Option<String>> {
+    Ok(store
+        .events_of_kinds(repo, &[LAW_CHANGE])?
+        .into_iter()
+        .rev()
+        .find(|e| e.issue == Some(issue) && s(&e.data, "head_sha") == head_sha)
+        .map(|e| s(&e.data, "digest").to_string())
+        .filter(|d| !d.is_empty()))
+}
+
+/// Open `law-list` owner ask ID for `(repo, issue, digest)`, if one is already waiting.
+pub(crate) fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<Option<String>> {
+    Ok(store
+        .list_asks(Some(repo), true)?
+        .into_iter()
+        .find(|a| {
+            a.issue == Some(issue)
+                && a.kind == super::invariants::LAW_ASK_KIND
+                && super::invariants::extract_ask_digest(&a.question).as_deref() == Some(digest)
+        })
+        .map(|a| a.id))
+}
+
+fn event_marks_bug(e: &EventRecord) -> bool {
+    let has_bug_label = e.data.get("labels").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .any(|label| crate::rethink::BUG_LABELS.iter().any(|b| label.eq_ignore_ascii_case(b)))
+    });
+    let is_repro = e.data.get("repro").and_then(Value::as_bool) == Some(true)
+        || e.data
+            .get("playbook")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("repro"));
+    let is_counterexample = e.kind == FILED && s(&e.data, "kind") == "counterexample";
+    has_bug_label || is_repro || is_counterexample
+}
+
+/// Pure projection of fixed bugs in `events`: issues that have a `"merged"` event and were queued `--repro`,
+/// filed as a counterexample, or labelled `bug`/`repro` on any logged event.
+pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
+    let mut merged = BTreeSet::new();
+    let mut bugs = BTreeSet::new();
+    for e in events {
+        let Some(issue) = e.issue else { continue };
+        if e.kind == "merged" {
+            merged.insert(issue);
+        }
+        if event_marks_bug(e) {
+            bugs.insert(issue);
+        }
+    }
+    merged.intersection(&bugs).copied().collect()
+}
+
+/// Merged issues on `repo` that were queued `--repro`, filed as a counterexample, or labelled `bug`/`repro`
+/// in drover's event log (ADR S7).
+pub(crate) fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
+    Ok(fixed_bug_issues_in(
+        &store.events_of_kinds(repo, &["merged", "queued", FILED])?,
+    ))
 }
 
 fn ideas_in(events: &[EventRecord]) -> Ideas {

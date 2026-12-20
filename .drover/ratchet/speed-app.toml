@@ -1,0 +1,23 @@
+# drover's own runtime speed-app metrics (S4).
+# Each command builds and runs this checkout's release binary so PR A/B compares base vs head code.
+# Per-run cap comes from the repo's `ratchet_measure_max_minutes` (default 30m) so a cold release build won't time out.
+
+[[metric]]
+name = "idle-pass-mem"
+unit = "MiB"
+better = "lower"
+measure = "cargo run --release -q -p drover -- bench idle-pass --peak-mb"
+runs = 5
+noise_pct = 3
+guard = "run"
+setup = ["rust"]
+
+[[metric]]
+name = "status-ms"
+unit = "ms"
+better = "lower"
+measure = "cargo run --release -q -p drover -- bench status --ms"
+runs = 7
+noise_pct = 5
+guard = "run"
+setup = ["rust"]

@@ -24,6 +24,11 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - drover is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#32).
+- **Upgrade note (reserved built-in job names)**: `speed-app` and `speed-build` are now built-in weekly ratchet jobs
+  enabled on every repo by default (#98). Any existing `[repo.<r>.job.speed-app]` or `[repo.<r>.job.speed-build]`
+  table now overrides the built-in ratchet job (setting `enabled = false` switches it off); setting a custom `cmd`
+  on either name fails config validation. Rename any custom job using those names, or move its measurement into
+  `.drover/ratchet/<job>.toml`.
 
 ## [0.1.0]
 

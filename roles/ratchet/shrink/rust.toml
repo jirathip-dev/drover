@@ -1,0 +1,11 @@
+# Built-in shrink metric for Rust repositories (Cargo.toml): non-test source lines.
+
+[[metric]]
+name = "src-lines-rust"
+unit = "lines"
+better = "lower"
+measure = "git rev-parse --git-dir >/dev/null && git ls-files -z -- ':(glob)**/*.rs' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/benches/**' ':(exclude,glob)**/examples/**' ':(exclude,glob)**/target/**' ':(exclude,glob)**/*_test.rs' ':(exclude,glob)**/*_tests.rs' ':(exclude,glob)**/tests.rs' | xargs -0 grep -ha '' -- 2>/dev/null | wc -l | tr -d ' '"
+runs = 1
+noise_pct = 0
+guard = "run"
+budget_secs = 60

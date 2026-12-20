@@ -268,7 +268,14 @@ impl DroverService {
     ) -> Result<SignalReport> {
         let auto_queue = should_auto_queue(req);
         let (queued, ask_id, reference) = if auto_queue && !paused {
-            let _ = self.queue_add_front_known(repo, filed.number, Some(&filed.title), Some(&filed.url), actor)?;
+            let _ = self.queue_add_front_known(
+                repo,
+                filed.number,
+                Some(&filed.title),
+                Some(&filed.url),
+                &filed.labels,
+                actor,
+            )?;
             (true, None, format!("queued #{}", filed.number))
         } else {
             let question = signal_ask_question(repo, filed.number, title, source, key, req.severity, auto_queue);
@@ -324,7 +331,10 @@ impl DroverService {
             let hi = self.host(&ask.repo).ok().and_then(|h| h.get_issue(issue_n).ok());
             let title = hi.as_ref().map(|i| i.title.as_str());
             let url = hi.as_ref().map(|i| i.url.as_str());
-            if let Err(err) = self.with_store(|s| s.queue_add_front(&ask.repo, issue_n, title, url, actor)) {
+            let labels = hi.as_ref().map_or(&[][..], |i| i.labels.as_slice());
+            if let Err(err) =
+                self.with_store(|s| s.queue_add_front_labeled(&ask.repo, issue_n, title, url, labels, actor))
+            {
                 self.log_signal_ask_error(&ask.repo, issue_n, &ask.id, "queue", &err, actor);
             }
         } else if answer.eq_ignore_ascii_case(SIGNAL_CLOSE_AS_NOISE_OPTION) {

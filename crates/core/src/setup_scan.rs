@@ -2,6 +2,7 @@
 //!
 //! Only this module writes `setup-scanned` events. Read paths (`/api/v1/setup`, `drover doctor`) read the
 //! latest stored `setup-scanned` event per repo without touching git or spawning subprocesses.
+//! Filed setup gap issues go into the forge backlog only and are never auto-queued.
 
 use crate::config::{Config, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
@@ -303,10 +304,11 @@ fn repo_key_present(rcfg: &RepoConfig, dotted: &str) -> bool {
 
 fn scan_ratchet_recipes(rcfg: &RepoConfig, cwd: &Path) -> Vec<Gap> {
     let mut out = Vec::new();
-    for (job_name, jcfg) in &rcfg.job {
-        if !jcfg.enabled || !jcfg.ratchet {
+    for (job_name, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+        if !jcfg.enabled {
             continue;
         }
+        let job_name = job_name.as_str();
         match recipe::resolve(&Dir(cwd), job_name) {
             Ok(Resolved::Recipe { .. }) => {}
             Ok(Resolved::Skip(why)) => out.push(Gap {
@@ -652,7 +654,8 @@ pub(crate) fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str
     Ok(SetupSnapshot { repos })
 }
 
-/// Run the daily built-in `setup` job on `repo`: scan checkout, record `setup-scanned`, file/dedupe, and auto-close.
+/// Run the daily built-in `setup` job on `repo`: scan checkout, record `setup-scanned`, file/dedupe in the backlog
+/// (never auto-queued), and auto-close resolved gaps.
 pub(crate) fn run_setup_job(
     svc: &DroverService,
     repo: &str,
@@ -808,7 +811,8 @@ fn file_missing_items(
                 it.report, it.item
             )
         };
-        match svc.create_issue(fleet, &title, &body, &label, true, actor) {
+        // Advisory setup/discovery gaps are filed into the forge backlog only — never auto-queued.
+        match svc.create_issue(fleet, &title, &body, &label, false, actor) {
             Ok(iss) => report.filed.push(format!("{fleet}#{} {title}", iss.number)),
             Err(e) => report.errors.push(format!("{fleet}: filing `{title}` failed: {e}")),
         }

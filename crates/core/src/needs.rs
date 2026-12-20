@@ -305,6 +305,12 @@ const AFTER_MOD: &str = \".agents/caught-after-mod\";
                 i = next_i;
                 continue;
             }
+            if b == b'\'' {
+                if let Some(next_i) = skip_char_literal(bytes, i) {
+                    i = next_i;
+                    continue;
+                }
+            }
             i += 1;
         }
         out

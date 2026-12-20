@@ -1,0 +1,11 @@
+# Built-in shrink metric for Go repositories (go.mod): non-test source lines.
+
+[[metric]]
+name = "src-lines-go"
+unit = "lines"
+better = "lower"
+measure = "git rev-parse --git-dir >/dev/null && git ls-files -z -- ':(glob)**/*.go' ':(exclude,glob)**/*_test.go' ':(exclude,glob)**/vendor/**' ':(exclude,glob)**/testdata/**' | xargs -0 grep -ha '' -- 2>/dev/null | wc -l | tr -d ' '"
+runs = 1
+noise_pct = 0
+guard = "run"
+budget_secs = 60

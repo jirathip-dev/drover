@@ -1,0 +1,22 @@
+# Built-in speed-build metrics for Rust repositories (Cargo.toml).
+# Per-run cap comes from the repo's `ratchet_measure_max_minutes` (default 30m) so a cold first compile won't time out.
+
+[[metric]]
+name = "build-rust-ms"
+unit = "ms"
+better = "lower"
+measure = "{drover} bench wall --clean-rust-workspace -- cargo check --workspace --quiet"
+runs = 5
+noise_pct = 5
+guard = "run"
+setup = ["rust"]
+
+[[metric]]
+name = "test-rust-ms"
+unit = "ms"
+better = "lower"
+measure = "{drover} bench wall --prep \"cargo test --workspace --no-run --quiet\" -- cargo test --workspace --quiet"
+runs = 5
+noise_pct = 5
+guard = "run"
+setup = ["rust"]
