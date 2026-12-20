@@ -125,7 +125,8 @@ non-test code in `crates/core/src/` names those paths literally outside `needs.r
 configured ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any
 tools in `.agents/tools.toml`). It records one `setup-scanned` event holding the full gap list.
 
-- Required repo gaps file `setup: <repo> <id>` once (deduped by open issue title/marker, queued at end).
+- Required repo gaps file `setup: <repo> <id>` once into the backlog (deduped by open issue title/marker; never
+  auto-queued).
 - Required tool gaps (`scope = "tool"`) route to the tool's attached fleet (`setup: <tool-fleet> <tool>:<id>`), so
   multiple callers keep a single issue. Unattached tools are listed on `/api/v1/setup` and `drover setup ls` only.
 - With `close_gone = true` (the `setup` default), a gap that disappears on a later scan comments `gap fixed at <sha7>`,

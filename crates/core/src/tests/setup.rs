@@ -491,21 +491,23 @@ fn daily_setup_job_dedupes_auto_closes_and_reopens_on_regression() -> Result<()>
     let (_wt, svc, host, cwd) = verify_demo_fixture("dedupe-autoclose")?;
     let (_, runner) = gk_rule_runners();
 
-    // Run 1: `.drover/verify.md` missing -> files one required gap issue; optional gaps are not filed.
+    // Run 1: `.drover/verify.md` missing -> files one required gap issue in backlog only (never auto-queued).
     let rep1 = run_setup_job(&svc, "demo", &cwd, true, &runner, "test")?;
     assert_eq!((rep1.filed.len(), rep1.closed.len()), (1, 0));
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
     let open1 = host.list_issues(true)?;
     let first_open = open1.first().ok_or_else(|| anyhow!("missing open issue"))?;
     assert_eq!(first_open.title, "setup: demo verify-recipe");
     assert!(first_open.labels.iter().any(|l| l == "setup"));
     let issue_num = first_open.number;
 
-    // Run 2: still missing -> zero duplicates.
+    // Run 2: still missing -> zero duplicates, still unqueued.
     let rep2 = run_setup_job(&svc, "demo", &cwd, true, &runner, "test")?;
     assert_eq!((rep2.filed.len(), rep2.closed.len()), (0, 0));
     assert_eq!(host.list_issues(true)?.len(), 1);
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
 
-    // Fix the gap: close_gone = false keeps open; close_gone = true comments, closes, updates queue, logs event.
+    // Fix the gap: close_gone = false keeps open; close_gone = true comments, closes, logs event (no queue entry).
     std::fs::create_dir_all(cwd.join(".drover"))?;
     std::fs::write(cwd.join(".drover/verify.md"), "# Verify\ncargo test\n")?;
     assert_eq!(
@@ -520,10 +522,7 @@ fn daily_setup_job_dedupes_auto_closes_and_reopens_on_regression() -> Result<()>
 
     let comments = issue_comments(&host, issue_num)?;
     assert!(comments.iter().any(|c| c.starts_with("gap fixed at ")));
-    assert_eq!(
-        svc.with_store_ro(|s| s.queue_get("demo", issue_num))??.map(|e| e.stage),
-        Some(IssueStage::Closed)
-    );
+    assert_eq!(svc.with_store_ro(|s| s.queue_get("demo", issue_num))??, None);
     let closed_ev = svc
         .recent_events(Some("demo"), 50)?
         .into_iter()
@@ -534,10 +533,11 @@ fn daily_setup_job_dedupes_auto_closes_and_reopens_on_regression() -> Result<()>
         Some("verify-recipe")
     );
 
-    // Gap regresses -> fresh issue is filed because the title is free again.
+    // Gap regresses -> fresh issue is filed in backlog only because the title is free again.
     std::fs::remove_file(cwd.join(".drover/verify.md"))?;
     assert_eq!(run_setup_job(&svc, "demo", &cwd, true, &runner, "test")?.filed.len(), 1);
     assert_ne!(host.list_issues(true)?.first().map(|i| i.number), Some(issue_num));
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
     Ok(())
 }
 
@@ -632,6 +632,7 @@ fn generic_close_gone_command_job_files_and_auto_closes_items() -> Result<()> {
     let open = host.list_issues(true)?;
     assert_eq!(open.len(), 1);
     assert_eq!(open.first().map(|i| i.title.as_str()), Some("lint-gap: demo rust-fmt"));
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
 
     // Second run with marker still present -> zero duplicates.
     let _ = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -894,8 +895,10 @@ fn close_gone_skips_in_flight_or_busy_issues() -> Result<()> {
         .first()
         .ok_or_else(|| anyhow!("missing verify issue"))?
         .number;
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(Some("demo"), true))??, Vec::new());
 
-    // Move issue to Impl stage with an active lane and fix the gap on disk -> must NOT close!
+    // Owner manually queues the backlog setup issue and a lane starts working on it -> must NOT close!
+    let _ = svc.queue_add("demo", issue_num, "owner")?;
     set_queue_stage(&svc, "demo", issue_num, IssueStage::Impl, Some("drv-demo-1-impl"))?;
     std::fs::create_dir_all(cwd.join(".drover"))?;
     std::fs::write(cwd.join(".drover/verify.md"), "# Verify\n")?;
@@ -905,13 +908,17 @@ fn close_gone_skips_in_flight_or_busy_issues() -> Result<()> {
     );
     assert_eq!(host.list_issues(true)?.len(), 1);
 
-    // Once lane ends and issue returns to Queued with no active lane -> closes cleanly.
+    // Once lane ends and issue returns to Queued with no active lane -> closes cleanly and updates the queue entry.
     set_queue_stage(&svc, "demo", issue_num, IssueStage::Queued, None)?;
     assert_eq!(
         run_setup_job(&svc, "demo", &cwd, true, &runner, "test")?.closed.len(),
         1
     );
     assert_eq!(host.list_issues(true)?.len(), 0);
+    assert_eq!(
+        svc.with_store_ro(|s| s.queue_get("demo", issue_num))??.map(|e| e.stage),
+        Some(IssueStage::Closed)
+    );
     Ok(())
 }
 
@@ -1057,6 +1064,81 @@ fn broken_builtin_ratchet_recipe_shows_up_as_required_setup_gap() -> Result<()> 
         res_off.gaps.iter().all(|g| g.id != "ratchet-recipe-speed-build"),
         "disabled built-in speed-build must not emit a gap: {:?}",
         res_off.gaps
+    );
+    Ok(())
+}
+
+fn backlog_demo_and_gk_fixture(name: &str) -> Result<(Arc<DirWorktree>, DroverService, FakeHost, FakeHost, PathBuf)> {
+    let wt = Arc::new(DirWorktree::new(name)?);
+    let demo_cfg = RepoConfig {
+        roles: vec!["impl".into(), "rev".into(), "verify".into()],
+        ..RepoConfig::default()
+    };
+    let (svc, hosts) = multi_repo_service(
+        vec![("demo", demo_cfg), ("gatekeeper", RepoConfig::default())],
+        wt_arc(&wt),
+    )?;
+    let demo_host = hosts.get("demo").ok_or_else(|| anyhow!("missing demo host"))?.clone();
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gk host"))?
+        .clone();
+    let cwd = wt.root.join("demo-job-setup");
+    std::fs::create_dir_all(&cwd)?;
+    Ok((wt, svc, demo_host, gk_host, cwd))
+}
+
+/// Regression test for drover#121: the daily `setup` job must file required repo and tool gaps into the forge
+/// backlog (deduped by `<!-- drover-setup-gap: ... -->` while open) without ever auto-queuing them, while still
+/// surfacing gaps via `setup_snapshot` (`/api/v1/setup`) and allowing the owner to queue selectively.
+#[test]
+fn setup_job_files_gaps_in_backlog_only_never_auto_queues() -> Result<()> {
+    let (_wt, svc, demo_host, gk_host, cwd) = backlog_demo_and_gk_fixture("backlog-only-never-auto-queues")?;
+    let tool_gaps = concat!(
+        r#"{"gap":"rust/coverage","fix":"install cargo-llvm-cov","scope":"repo"}"#,
+        "\n",
+        r#"{"gap":"swift/law","fix":"teach gatekeeper swift laws","scope":"tool"}"#,
+    );
+    let runner = FakeToolRunner::new(&[("gatekeeper", Some(0), tool_gaps, ""), ("shed", Some(0), "", "")]);
+
+    let rep = run_setup_job(&svc, "demo", &cwd, true, &runner, "scheduler")?;
+    assert_eq!(rep.filed.len(), 3);
+    let demo_open = demo_host.list_issues(true)?;
+    let gk_open = gk_host.list_issues(true)?;
+    assert_eq!((demo_open.len(), gk_open.len()), (2, 1));
+    assert!(demo_open.iter().all(|i| i.body.contains("<!-- drover-setup-gap: ")));
+    assert!(gk_open
+        .iter()
+        .all(|i| i.body.contains("<!-- drover-setup-gap: gatekeeper:swift/law -->")));
+
+    // Never auto-queued: both active and full queue_list stay empty across all repos.
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, false))??, Vec::new());
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
+
+    // `/api/v1/setup` snapshot still exposes all recorded gaps read-only.
+    let snap = svc.setup_snapshot(Some("demo"))?;
+    let demo_snap = snap.repos.first().ok_or_else(|| anyhow!("missing demo snapshot"))?;
+    for expected in ["verify-recipe", "gatekeeper:rust/coverage", "gatekeeper:swift/law"] {
+        assert!(demo_snap.gaps.iter().any(|g| g.id == expected));
+    }
+
+    // Re-running dedupes open backlog issues by marker and keeps the queue empty.
+    let rep2 = run_setup_job(&svc, "demo", &cwd, true, &runner, "scheduler")?;
+    assert_eq!(rep2.filed.len(), 0);
+    assert_eq!(
+        (demo_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (2, 1)
+    );
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
+
+    // Owner can still manually queue a selected setup issue from the backlog.
+    let chosen = first_open_number(&demo_host)?;
+    let _ = svc.queue_add("demo", chosen, "owner")?;
+    let queued = svc.with_store_ro(|s| s.queue_list(None, false))??;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued.first().map(|e| (e.repo.as_str(), e.issue)),
+        Some(("demo", chosen))
     );
     Ok(())
 }
