@@ -2,7 +2,7 @@ use crate::model::{AccountInfo, LaneInfo, UsageWindow};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
-    ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams, SendParams, TerminalInfo,
+    ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams, TerminalInfo,
 };
 use shed_client::{Calls, Shed, Streamed};
 use std::collections::BTreeMap;
@@ -475,11 +475,7 @@ impl LaneRunner for ShedRunner {
             Err(err) => return Err(err).with_context(|| format!("spawning shed lane `{}`", spec.name)),
         };
         client
-            .send(&SendParams {
-                name: spec.name.clone(),
-                text: spec.prompt.clone(),
-                ..SendParams::default()
-            })
+            .prompt(&spec.name, &spec.prompt)
             .with_context(|| format!("sending prompt to shed lane `{}`", spec.name))?;
         Ok(Self::map_terminal(term))
     }
@@ -528,11 +524,7 @@ impl LaneRunner for ShedRunner {
 
     fn send_lane(&self, name: &str, text: &str) -> Result<()> {
         self.client()
-            .send(&SendParams {
-                name: name.to_string(),
-                text: text.to_string(),
-                ..SendParams::default()
-            })
+            .prompt(name, text)
             .with_context(|| format!("sending to shed lane `{name}`"))
     }
 
@@ -1242,6 +1234,50 @@ mod tests {
             !refused_methods.iter().any(|m| matches!(m, Method::Kill | Method::Rm)),
             "refused kill must not kill/rm terminals: {refused_methods:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_131_spawn_and_send_lane_frame_multiline_prompts_as_single_acp_turn() -> Result<()> {
+        let server = Server::start()?;
+        let runner = ShedRunner::new(server.socket());
+        let name = "drv-drover-131-review";
+        let mut spec = test_spec(name);
+        spec.prompt = "Review PR #1\nline two\n+ diff line\nVERDICT: PASS".to_string();
+
+        runner.spawn_lane(&spec)?;
+        let followup = "Owner note line 1\nOwner note line 2";
+        runner.send_lane(name, followup)?;
+
+        let sent_texts: Vec<String> = server
+            .seen()
+            .into_iter()
+            .filter_map(|(m, params)| {
+                if m == Method::Send {
+                    params.get("text").and_then(Value::as_str).map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            sent_texts.len(),
+            2,
+            "expected one framed send per prompt: {sent_texts:?}"
+        );
+
+        for (raw, expected) in sent_texts.iter().zip([spec.prompt.as_str(), followup]) {
+            let json_line = raw
+                .strip_prefix('\x1e')
+                .and_then(|rest| rest.strip_suffix('\n'))
+                .ok_or_else(|| anyhow!("prompt must be RS-framed single JSON line: {raw:?}"))?;
+            assert!(
+                !json_line.contains('\n'),
+                "framed prompt payload must not contain raw newlines: {json_line:?}"
+            );
+            let parsed: Value = serde_json::from_str(json_line)?;
+            assert_eq!(parsed.get("prompt").and_then(Value::as_str), Some(expected));
+        }
         Ok(())
     }
 }
