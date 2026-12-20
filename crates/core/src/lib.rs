@@ -21,6 +21,7 @@ pub mod repo_ctx;
 pub(crate) mod rethink;
 pub mod self_update;
 pub mod service;
+pub mod signal;
 pub mod timer;
 pub mod triage;
 pub(crate) mod ui_sync;
@@ -56,6 +57,7 @@ mod tests {
     mod pr_body_sync;
     mod ratchet;
     mod review_findings;
+    mod signal;
     mod spike;
     mod stage_approval;
     mod stage_rounds;
