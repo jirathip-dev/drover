@@ -15,7 +15,7 @@ use crate::shed::{provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -206,23 +206,28 @@ impl DroverService {
         Ok(arc)
     }
 
-    /// Each configured provider's accounts as Shed lists them, read outside the store lock; a provider Shed can't
-    /// list shows none.
+    /// Every configured provider and every Shed provider with at least one signed-in account, read outside the store
+    /// lock; a configured provider Shed can't list shows none.
     fn list_accounts(&self) -> Result<Vec<(String, Vec<AccountInfo>)>> {
         let cfg_all = self.read_cfg()?;
-        let providers: BTreeSet<String> = cfg_all
+        let configured: BTreeSet<String> = cfg_all
             .repo
             .values()
             .flat_map(|r| std::iter::once(&r.agent).chain(r.review_agent.as_ref()))
+            .filter(|a| !a.trim().is_empty())
             .map(|a| provider_of(a))
             .collect();
-        Ok(providers
-            .into_iter()
-            .map(|p| {
-                let listed = self.lanes.accounts(&p).unwrap_or_default();
-                (p, listed)
-            })
-            .collect())
+        let all = self.lanes.all_accounts().unwrap_or_default();
+        let mut result: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
+        for (provider, accounts) in all {
+            if configured.contains(&provider) || accounts.iter().any(AccountInfo::is_signed_in) {
+                result.insert(provider, accounts);
+            }
+        }
+        for provider in configured {
+            result.entry(provider).or_default();
+        }
+        Ok(result.into_iter().collect())
     }
 
     pub fn status(&self) -> Result<StatusSnapshot> {

@@ -1,4 +1,4 @@
-use crate::model::{AccountInfo, LaneInfo};
+use crate::model::{AccountInfo, LaneInfo, UsageWindow};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
@@ -44,6 +44,12 @@ pub trait LaneRunner: Send + Sync {
     fn accounts(&self, _provider: &str) -> Result<Vec<AccountInfo>> {
         Ok(Vec::new())
     }
+
+    /// Every account Shed lists across all providers (`shed account ls`), grouped by normalized provider in Shed's
+    /// order.
+    fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
+        Ok(BTreeMap::new())
+    }
 }
 
 /// The Shed account provider for an agent, matching `shed account ls`: `claude`/`claude-acp` are `claude`,
@@ -65,14 +71,24 @@ fn map_account(a: shed_client::proto::Account) -> AccountInfo {
         .and_then(|f| serde_json::to_value(f.state).ok())
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "unknown".into());
+    let windows: Vec<UsageWindow> = a.usage.map_or_default(|u| {
+        u.windows
+            .into_iter()
+            .map(|w| UsageWindow {
+                label: w.id,
+                used_pct: w.used_pct,
+                resets_at: w.resets_at,
+            })
+            .collect()
+    });
+    let max_used_pct = windows.iter().map(|w| w.used_pct).max();
     AccountInfo {
         name: a.name,
         state,
         limited_until: a.limited_until,
-        max_used_pct: a
-            .usage
-            .as_ref()
-            .and_then(|u| u.windows.iter().map(|w| w.used_pct).max()),
+        max_used_pct,
+        left_pct: max_used_pct.map(|p| 100_u32.saturating_sub(p)),
+        windows,
         ending: a
             .ends
             .as_ref()
@@ -428,11 +444,25 @@ impl LaneRunner for ShedRunner {
     }
 
     fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
+        let provider = provider_of(provider);
         let rows = self
             .client()
-            .accounts(Some(provider))
+            .accounts(Some(&provider))
             .with_context(|| format!("listing shed `{provider}` accounts"))?;
         Ok(rows.into_iter().map(map_account).collect())
+    }
+
+    fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
+        let rows = self
+            .client()
+            .accounts(None)
+            .with_context(|| format!("listing shed accounts via {}", self.socket.display()))?;
+        let mut by_provider: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
+        for row in rows {
+            let provider = provider_of(&row.provider);
+            by_provider.entry(provider).or_default().push(map_account(row));
+        }
+        Ok(by_provider)
     }
 }
 
@@ -536,7 +566,27 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
-        self.with_state(|s| s.accounts.get(provider).cloned().unwrap_or_default())
+        let key = provider_of(provider);
+        self.with_state(|s| {
+            s.accounts
+                .get(&key)
+                .or_else(|| s.accounts.get(provider))
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
+    fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
+        self.with_state(|s| {
+            let mut by_provider: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
+            for (provider, accounts) in &s.accounts {
+                by_provider
+                    .entry(provider_of(provider))
+                    .or_default()
+                    .extend(accounts.iter().cloned());
+            }
+            by_provider
+        })
     }
 }
 

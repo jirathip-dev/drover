@@ -88,7 +88,7 @@ pub(crate) fn rotation_order(configured: &[String], listed: &[AccountInfo]) -> V
     if configured.is_empty() {
         listed
             .iter()
-            .filter(|a| a.state != "signed_out" && a.state != "unknown")
+            .filter(|a| a.is_signed_in())
             .map(|a| a.name.clone())
             .collect()
     } else {
@@ -313,6 +313,8 @@ mod tests {
             state: state.into(),
             limited_until: None,
             max_used_pct: used,
+            left_pct: used.map(|p| 100_u32.saturating_sub(p)),
+            windows: Vec::new(),
             ending: false,
             runs: 0,
         }

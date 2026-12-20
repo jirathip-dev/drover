@@ -59,6 +59,7 @@ mod tests {
     mod spike;
     mod stage_approval;
     mod stage_rounds;
+    mod status_accounts;
     mod update;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
