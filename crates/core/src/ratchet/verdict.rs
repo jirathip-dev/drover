@@ -6,7 +6,7 @@ use std::fmt;
 
 /// One metric of the `ratchet` check part at a PR head: medians of interleaved runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Row {
+pub struct Row {
     pub job: String,
     pub metric: String,
     pub unit: String,

@@ -7,6 +7,8 @@
 //! | `ratchet-slipped` | the job's weekly run, finding the integration head worse than held |
 //! | `ratchet-run` | the job's weekly run, naming the issue it filed |
 //! | `ratchet-row` | the `ratchet` check part, one per metric at a PR head |
+//! | `ratchet-network-breach` | the `ratchet` check part, hard `[network]` budget breaches and findings at a PR head |
+//! | `ratchet-network-finding-delivered` | `drive`, recording HAR findings delivered for a PR `(head_sha, base_sha)` |
 //! | `ratchet-filed` | `drover ratchet file` |
 //! | `ratchet-slice` | a merge of a PR naming `Idea: #N` |
 //! | `job-skipped` | a ratchet job with no recipe, once per changed reason |
@@ -27,6 +29,8 @@ pub(crate) const MOVED: &str = "ratchet-moved";
 pub(crate) const SLIPPED: &str = "ratchet-slipped";
 pub(crate) const RUN: &str = "ratchet-run";
 pub(crate) const ROW: &str = "ratchet-row";
+pub(crate) const NETWORK_BREACH: &str = "ratchet-network-breach";
+pub(crate) const NETWORK_FINDING_DELIVERED: &str = "ratchet-network-finding-delivered";
 pub(crate) const FILED: &str = "ratchet-filed";
 pub(crate) const SLICE: &str = "ratchet-slice";
 pub(crate) const JOB_SKIPPED: &str = "job-skipped";
@@ -302,6 +306,153 @@ pub(crate) fn rows_at(
         {
             Some(slot) => *slot = at,
             None => out.push(at),
+        }
+    }
+    Ok(out)
+}
+
+/// Key identifying one PR's `[network]` measurement at exact `(head_sha, base_sha)` trees.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NetworkBreachKey<'a> {
+    pub repo: &'a str,
+    pub issue: u64,
+    pub job: &'a str,
+    pub head_sha: &'a str,
+    pub base_sha: &'a str,
+}
+
+/// Complete cached `[network]` budget verdict, recorded metric names, and scrubbed findings at one `(head_sha, base_sha)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetworkCache {
+    pub breaches: Vec<String>,
+    pub metrics: Vec<String>,
+    pub findings: Vec<crate::har::HarFinding>,
+}
+
+/// Atomically record a `[network]` capture's rows, budget breaches (including empty), and scrubbed findings in one
+/// SQLite transaction so an interrupted write can never leave partial `net-*` rows without their verdict or findings.
+pub(crate) fn record_network_measurement(
+    store: &Store,
+    key: &NetworkBreachKey<'_>,
+    rows: &[RowAt],
+    breaches: &[String],
+    findings: &[crate::har::HarFinding],
+    actor: &str,
+) -> Result<()> {
+    let metrics: Vec<&str> = rows.iter().map(|r| r.row.metric.as_str()).collect();
+    store.in_immediate_tx(|s| {
+        for at in rows {
+            record_row(s, key.repo, key.issue, at, actor)?;
+        }
+        s.append_event(
+            key.repo,
+            Some(key.issue),
+            NETWORK_BREACH,
+            actor,
+            &json!({
+                "job": key.job,
+                "head_sha": key.head_sha,
+                "base_sha": key.base_sha,
+                "breaches": breaches,
+                "metrics": metrics,
+                "findings": findings,
+            }),
+        )?;
+        Ok(())
+    })
+}
+
+/// Stored complete `[network]` cache record for `key` (`None` if no complete breach record exists).
+pub(crate) fn network_breaches_at(store: &Store, key: &NetworkBreachKey<'_>) -> Result<Option<NetworkCache>> {
+    let latest = store
+        .events_of_kinds(key.repo, &[NETWORK_BREACH])?
+        .into_iter()
+        .rev()
+        .find(|e| {
+            e.issue == Some(key.issue)
+                && s(&e.data, "job") == key.job
+                && s(&e.data, "head_sha") == key.head_sha
+                && s(&e.data, "base_sha") == key.base_sha
+        });
+    let Some(ev) = latest else {
+        return Ok(None);
+    };
+    let Some(breaches_arr) = ev.data.get("breaches").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(metrics_arr) = ev.data.get("metrics").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let breaches: Option<Vec<String>> = breaches_arr
+        .iter()
+        .map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    let metrics: Option<Vec<String>> = metrics_arr
+        .iter()
+        .map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    let findings: Vec<crate::har::HarFinding> = match ev.data.get("findings") {
+        Some(val) => match serde_json::from_value(val.clone()) {
+            Ok(parsed) => parsed,
+            Err(_) => return Ok(None),
+        },
+        None => Vec::new(),
+    };
+    match (breaches, metrics) {
+        (Some(breaches), Some(metrics)) if !metrics.is_empty() => Ok(Some(NetworkCache {
+            breaches,
+            metrics,
+            findings,
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// Record that the HAR findings identified by `dedupe_keys` were delivered (filed, deduped, or held locally)
+/// for `(repo, issue, head_sha, base_sha)`.
+pub(crate) fn record_network_findings_delivered(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    head_sha: &str,
+    base_sha: &str,
+    dedupe_keys: &[String],
+    actor: &str,
+) -> Result<()> {
+    if dedupe_keys.is_empty() {
+        return Ok(());
+    }
+    store.append_event(
+        repo,
+        Some(issue),
+        NETWORK_FINDING_DELIVERED,
+        actor,
+        &json!({
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "dedupe_keys": dedupe_keys,
+        }),
+    )?;
+    Ok(())
+}
+
+/// Dedupe keys of HAR findings already delivered for `(repo, issue, head_sha, base_sha)`.
+pub(crate) fn delivered_network_findings_at(
+    store: &Store,
+    repo: &str,
+    issue: u64,
+    head_sha: &str,
+    base_sha: &str,
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for e in store.events_of_kinds(repo, &[NETWORK_FINDING_DELIVERED])? {
+        if e.issue != Some(issue) || s(&e.data, "head_sha") != head_sha || s(&e.data, "base_sha") != base_sha {
+            continue;
+        }
+        if let Some(arr) = e.data.get("dedupe_keys").and_then(Value::as_array) {
+            for k in arr.iter().filter_map(Value::as_str) {
+                out.insert(k.to_string());
+            }
         }
     }
     Ok(out)

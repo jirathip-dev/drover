@@ -248,22 +248,7 @@ impl DroverService {
             ..CleanReport::default()
         };
 
-        for lane in &lanes {
-            let Some(lrepo) = lane.repo.as_deref() else { continue };
-            if !targets.iter().any(|t| t == lrepo) {
-                continue;
-            }
-            if let Some(why) = lane_prunable(lane, &entries) {
-                let mut it = item(lrepo, lane.name.clone(), why);
-                if apply {
-                    match self.lane_runner().close_lane(&lane.name) {
-                        Ok(()) => it.done = true,
-                        Err(e) => it.error = Some(format!("{e:#}")),
-                    }
-                }
-                rep.lanes.push(it);
-            }
-        }
+        self.clean_lanes(&targets, &entries, &lanes, apply, &mut rep);
 
         let now = crate::db::Store::now_ts();
         for name in &targets {
@@ -297,6 +282,40 @@ impl DroverService {
             )?;
         }
         Ok(rep)
+    }
+
+    fn clean_lanes(
+        &self,
+        targets: &[String],
+        entries: &[QueueEntry],
+        lanes: &[LaneInfo],
+        apply: bool,
+        rep: &mut CleanReport,
+    ) {
+        for lane in lanes {
+            let Some(lrepo) = lane.repo.as_deref() else { continue };
+            if !targets.iter().any(|t| t == lrepo) {
+                continue;
+            }
+            let Some(why) = lane_prunable(lane, entries) else {
+                continue;
+            };
+            let mut it = item(lrepo, lane.name.clone(), why);
+            if apply {
+                match self.lane_runner().close_lane(&lane.name) {
+                    Ok(()) => {
+                        if (lane.role.as_deref() == Some("verify") || lane.name.ends_with("-verify"))
+                            && !lane.cwd.is_empty()
+                        {
+                            crate::har::clear_har_files(Path::new(&lane.cwd));
+                        }
+                        it.done = true;
+                    }
+                    Err(e) => it.error = Some(format!("{e:#}")),
+                }
+            }
+            rep.lanes.push(it);
+        }
     }
 
     fn clean_worktrees(

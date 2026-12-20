@@ -376,6 +376,10 @@ pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
     }
+    let har_dir = crate::har::default_har_dir(wt);
+    if crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har_dir) {
+        drop(std::fs::remove_dir_all(&har_dir));
+    }
     prune_git_worktrees(base_clone);
     !wt.exists()
 }
@@ -516,6 +520,34 @@ fn prune_claude_worktrees(
     }
 }
 
+fn prune_orphan_har_dir(
+    repo_name: &str,
+    name: &str,
+    har_path: &Path,
+    active_keys: &HashSet<(String, u64)>,
+    live_cwds: Option<&[PathBuf]>,
+    rep: &mut HousekeepReport,
+) -> bool {
+    let Some(issue_num) = crate::har::issue_har_owner_number(name) else {
+        return false;
+    };
+    if !crate::har::is_verified_issue_har_dir(har_path) {
+        return false;
+    }
+    let owner_path = har_path.with_file_name(format!("issue-{issue_num}"));
+    if live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &owner_path)) {
+        return true;
+    }
+    let issue_inactive = !active_keys.contains(&(repo_name.to_string(), issue_num));
+    if issue_inactive || !owner_path.exists() {
+        drop(std::fs::remove_dir_all(har_path));
+        if !har_path.exists() {
+            rep.removed_worktrees.push(format!("{repo_name}/{name}"));
+        }
+    }
+    true
+}
+
 fn prune_repo_worktrees(
     repo_name: &str,
     repo_path: &Path,
@@ -539,6 +571,9 @@ fn prune_repo_worktrees(
                 || !(name.starts_with("issue-") || name.starts_with("job-"))
                 || live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &wt_path))
             {
+                continue;
+            }
+            if prune_orphan_har_dir(repo_name, &name, &wt_path, active_keys, live_cwds, rep) {
                 continue;
             }
             if let Some(issue_num) = name.strip_prefix("issue-").and_then(|s| s.parse::<u64>().ok()) {

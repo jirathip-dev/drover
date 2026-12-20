@@ -968,7 +968,7 @@ impl Store {
     /// Run `f` inside one `BEGIN IMMEDIATE` transaction so read-modify-write steps are atomic across connections
     /// and honor `busy_timeout` instead of failing immediately with `SQLITE_BUSY`. If the caller already holds
     /// an active transaction on this connection, `f` runs inside it and leaves commit/rollback to the outer frame.
-    fn in_immediate_tx<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+    pub(crate) fn in_immediate_tx<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
         if !self.conn.is_autocommit() {
             return f(self);
         }

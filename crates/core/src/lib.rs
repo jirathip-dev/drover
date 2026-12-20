@@ -5,6 +5,7 @@ pub mod db;
 pub mod doctor;
 pub mod drive;
 pub mod flow;
+pub mod har;
 pub mod heavy;
 pub mod host;
 pub(crate) mod hotspots;
@@ -53,6 +54,7 @@ mod tests {
     mod drive_concurrency;
     mod events_page;
     mod flow_transitions;
+    mod har;
     mod heavy_slots;
     mod housekeep;
     mod job_lanes;

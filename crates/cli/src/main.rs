@@ -462,6 +462,26 @@ enum RatchetCmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Scrub and analyze HAR captures in a directory (deletes raw HARs; optionally files repro bugs)
+    Har {
+        /// Configured repository name
+        repo: String,
+        /// Directory containing `<screen>.har` files
+        #[arg(long)]
+        dir: PathBuf,
+        /// Slow request threshold in milliseconds (default: 800)
+        #[arg(long)]
+        slow_ms: Option<u64>,
+        /// Allowed host(s) for unknown-host checks (may be repeated)
+        #[arg(long)]
+        allow_host: Vec<String>,
+        /// File unsafe/N+1/unbounded findings as deduped `--repro` bugs on `repo` (security findings are held locally on public GitHub trackers)
+        #[arg(long)]
+        file: bool,
+        /// Delete scrubbed `.har` files instead of keeping redacted copies on disk
+        #[arg(long)]
+        delete_after: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1544,6 +1564,27 @@ async fn main() -> Result<()> {
             RatchetCmd::Setup { repo, scan, items, dir } => {
                 handle_ratchet_setup(&svc, repo.as_deref(), scan, items, dir.as_deref(), cli.json)?;
             }
+            RatchetCmd::Har {
+                repo,
+                dir,
+                slow_ms,
+                allow_host,
+                file,
+                delete_after,
+            } => {
+                handle_ratchet_har(
+                    &svc,
+                    &HarCliOpts {
+                        repo,
+                        dir,
+                        slow_ms,
+                        allow_host,
+                        file,
+                        delete_after,
+                    },
+                    cli.json,
+                )?;
+            }
         },
         Cmd::Setup { sub } => handle_setup_cmd(&svc, sub, cli.json)?,
         Cmd::Jobs { sub } => match sub {
@@ -1723,6 +1764,92 @@ fn print_gap_line(g: &drover_core::setup_scan::Gap) {
     println!("  [{tag}] ({scope}) {}: {} — {}", g.id, g.gap, g.fix);
 }
 
+struct HarCliOpts {
+    repo: String,
+    dir: PathBuf,
+    slow_ms: Option<u64>,
+    allow_host: Vec<String>,
+    file: bool,
+    delete_after: bool,
+}
+
+fn validate_har_dir(dir: &std::path::Path) -> Result<()> {
+    let meta = std::fs::metadata(dir).with_context(|| format!("invalid --dir `{}`", dir.display()))?;
+    if !meta.is_dir() {
+        anyhow::bail!("--dir `{}` is not a directory", dir.display());
+    }
+    Ok(())
+}
+
+fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Result<()> {
+    let cfg_snap = svc.config_snapshot()?;
+    let _ = cfg_snap.repo(&opts.repo)?;
+    validate_har_dir(&opts.dir)?;
+    let scrubbed = drover_core::har::scrub_dir(&opts.dir, !opts.delete_after)?;
+    let mut cfg = drover_core::har::AnalysisConfig::default();
+    if let Some(ms) = opts.slow_ms {
+        cfg.slow_ms = ms;
+    }
+    if !opts.allow_host.is_empty() {
+        cfg.allow_hosts.clone_from(&opts.allow_host);
+    }
+    let report = drover_core::har::analyze(&scrubbed, &cfg);
+    let filed = if opts.file && !report.findings.is_empty() {
+        let paired: Vec<_> = report.findings.iter().cloned().map(|f| (f, None)).collect();
+        drover_core::har::file_findings(svc, &opts.repo, &paired, "cli")?
+    } else {
+        Vec::new()
+    };
+    if json {
+        return print_json(&serde_json::json!({
+            "report": report,
+            "filed": filed,
+        }));
+    }
+    print_har_report(&report, cfg.slow_ms, &filed);
+    Ok(())
+}
+
+fn print_har_report(report: &drover_core::har::HarReport, slow_ms: u64, filed: &[drover_core::har::FiledFinding]) {
+    println!(
+        "HAR summary: {} requests, {} bytes, {} dupes, {} slow (>{slow_ms}ms), max waterfall {}ms",
+        report.requests, report.bytes, report.dupes, report.slow, report.max_waterfall_ms
+    );
+    for s in &report.screens {
+        println!(
+            "  screen `{}`: {} reqs, {} bytes, {} dupes, {} slow, waterfall {}ms",
+            s.screen, s.requests, s.bytes, s.dupes, s.slow, s.waterfall_ms
+        );
+        for ep in &s.slowest_endpoints {
+            println!(
+                "    slowest: {} {}{} ({:.0}ms, {} bytes, status {})",
+                ep.method, ep.host, ep.path, ep.time_ms, ep.bytes, ep.status
+            );
+        }
+    }
+    for b in &report.budget_breaches {
+        println!("  budget breach: {}", b.detail);
+    }
+    for f in &report.findings {
+        println!(
+            "  finding [{}]: {} ({}{}, screen `{}`)",
+            f.class().as_str(),
+            f.kind.summary(),
+            f.host,
+            f.path,
+            f.screen
+        );
+    }
+    for f in filed {
+        if f.held_public {
+            println!("  held (public tracker): {} on `{}`", f.kind, f.screen);
+        } else if let Some(issue) = f.issue {
+            let tag = if f.deduped { "deduped" } else { "filed" };
+            println!("  {tag} #{issue}: {} on `{}`", f.kind, f.screen);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BenchCmd, Cli, CliSignalSeverity, Cmd, PrsCmd, RatchetCmd, SetupCmd};
@@ -1775,6 +1902,185 @@ mod tests {
                 sub: RatchetCmd::Invariants { kind, .. }
             }) if kind == drover_core::ratchet::invariants::DEFAULT_KIND
         ));
+    }
+
+    #[test]
+    fn ratchet_har_cli_parse() {
+        let parsed = Cli::try_parse_from([
+            "drover",
+            "ratchet",
+            "har",
+            "demo",
+            "--dir",
+            "/tmp/hars",
+            "--slow-ms",
+            "300",
+            "--allow-host",
+            "app.example",
+            "--file",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            &parsed,
+            Some(Cmd::Ratchet {
+                sub: RatchetCmd::Har {
+                    repo,
+                    dir,
+                    slow_ms: Some(300),
+                    allow_host,
+                    file: true,
+                    delete_after: false,
+                }
+            }) if repo == "demo" && dir == std::path::Path::new("/tmp/hars") && allow_host == &["app.example"]
+        ));
+    }
+
+    #[test]
+    fn ratchet_har_help_mentions_public_tracker_policy_and_default_slow_ms() -> anyhow::Result<()> {
+        let cmd = Cli::command();
+        let mut har_cmd = cmd
+            .get_subcommands()
+            .find(|c| c.get_name() == "ratchet")
+            .and_then(|c| c.get_subcommands().find(|s| s.get_name() == "har"))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing `drover ratchet har` subcommand"))?;
+        let help = har_cmd.render_long_help().to_string();
+        assert!(
+            help.contains("security findings are held locally on public GitHub trackers"),
+            "help text must mention public GitHub tracker policy:\n{help}"
+        );
+        let default_slow = drover_core::har::AnalysisConfig::default().slow_ms;
+        assert!(
+            help.contains(&format!("default: {default_slow}")),
+            "help text must match AnalysisConfig::default().slow_ms ({default_slow}):\n{help}"
+        );
+        Ok(())
+    }
+
+    const RAW_HAR_WITH_SECRET: &str = r#"{"log":{"entries":[{"startedDateTime":"2026-01-01T00:00:00.000Z","time":100.0,"request":{"method":"GET","url":"https://app.example/api","headers":[{"name":"Authorization","value":"Bearer supersecret99"}],"queryString":[],"cookies":[]},"response":{"status":200,"headers":[],"cookies":[],"content":{"size":2,"mimeType":"application/json","text":"{}"}}}]}}"#;
+
+    struct HarFixture {
+        root: std::path::PathBuf,
+        har_dir: std::path::PathBuf,
+        har_file: std::path::PathBuf,
+        svc: super::DroverService,
+    }
+
+    impl Drop for HarFixture {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.root));
+        }
+    }
+
+    fn setup_har_fixture(name: &str) -> anyhow::Result<HarFixture> {
+        let root = std::env::temp_dir().join(format!("drover-cli-har-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let har_dir = root.join("hars");
+        std::fs::create_dir_all(&har_dir)?;
+        let har_file = har_dir.join("home.har");
+        std::fs::write(&har_file, RAW_HAR_WITH_SECRET)?;
+        let mut cfg = super::Config {
+            state_db: root.join("state.db"),
+            ..super::Config::default()
+        };
+        cfg.repo.insert("demo".into(), super::RepoConfig::default());
+        Ok(HarFixture {
+            root,
+            har_dir,
+            har_file,
+            svc: super::DroverService::open(cfg)?,
+        })
+    }
+
+    fn har_opts(repo: &str, dir: std::path::PathBuf, allow_host: Vec<String>, delete_after: bool) -> super::HarCliOpts {
+        super::HarCliOpts {
+            repo: repo.into(),
+            dir,
+            slow_ms: None,
+            allow_host,
+            file: false,
+            delete_after,
+        }
+    }
+
+    #[test]
+    fn ratchet_har_validates_repo_and_dir_before_scrubbing() -> anyhow::Result<()> {
+        let fx = setup_har_fixture("val")?;
+
+        // Unknown repo must fail BEFORE touching any HAR files in --dir.
+        let bad_repo = super::handle_ratchet_har(
+            &fx.svc,
+            &har_opts("unknown-repo", fx.har_dir.clone(), Vec::new(), true),
+            true,
+        );
+        assert!(bad_repo.is_err(), "unknown repo must be rejected");
+        assert_eq!(
+            std::fs::read_to_string(&fx.har_file)?,
+            RAW_HAR_WITH_SECRET,
+            "raw HAR must not be scrubbed/deleted when repo is invalid"
+        );
+
+        // Missing --dir must fail instead of silently succeeding with 0 requests.
+        let missing_dir = super::handle_ratchet_har(
+            &fx.svc,
+            &har_opts("demo", fx.root.join("does-not-exist"), Vec::new(), false),
+            true,
+        );
+        assert!(missing_dir.is_err(), "missing --dir must be rejected");
+
+        // Regular file passed as --dir must fail and leave the file untouched.
+        let file_as_dir =
+            super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_file.clone(), Vec::new(), true), true);
+        assert!(file_as_dir.is_err(), "non-directory --dir must be rejected");
+        assert_eq!(
+            std::fs::read_to_string(&fx.har_file)?,
+            RAW_HAR_WITH_SECRET,
+            "file passed to --dir must not be mutated"
+        );
+
+        // Valid configured repo + valid directory succeeds and scrubs secrets.
+        let valid = har_opts("demo", fx.har_dir.clone(), vec!["app.example".into()], false);
+        super::handle_ratchet_har(&fx.svc, &valid, true)?;
+        let scrubbed = std::fs::read_to_string(&fx.har_file)?;
+        assert!(!scrubbed.contains("supersecret99"), "secret must be scrubbed");
+        assert!(
+            scrubbed.contains("<redacted>"),
+            "scrubbed HAR should remain with redaction marker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_har_scrubs_multipart_and_rejects_malformed_hars_safely() -> anyhow::Result<()> {
+        let fx = setup_har_fixture("edges")?;
+        std::fs::write(
+            &fx.har_file,
+            r#"{"log":{"entries":[{"request":{"method":"POST","url":"https://user:password@app.example/?token=canary","postData":{"mimeType":"multipart/form-data; boundary=xyz","text":"--xyz\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nCanaryPass42\r\n--xyz--\r\n"}},"response":{"status":200}}]}}"#,
+        )?;
+        super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_dir.clone(), Vec::new(), false), true)?;
+        let retained = std::fs::read_to_string(&fx.har_file)?;
+        assert!(!retained.contains("CanaryPass42"), "{retained}");
+        assert!(!retained.contains("user:password"), "{retained}");
+        assert!(retained.contains("https://<redacted>@app.example/"), "{retained}");
+
+        for bad in [
+            r#"{"log":{"entries":[{"request":{"cookies":"session=CanarySensitive42","method":"POST","url":"https://app.example/"},"response":{"status":200}}]}}"#,
+            r#"{"log":{}}"#,
+        ] {
+            std::fs::write(&fx.har_file, bad)?;
+            let err =
+                super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_dir.clone(), Vec::new(), false), true)
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("malformed HAR must fail"))?;
+            let rendered = format!("{err:#}");
+            assert!(!fx.har_file.exists(), "raw malformed HAR must be deleted");
+            assert!(
+                !rendered.contains("CanarySensitive42"),
+                "error leaked secret: {rendered}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

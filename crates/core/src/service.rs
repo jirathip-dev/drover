@@ -77,6 +77,14 @@ impl RatchetWorker {
     }
 }
 
+#[derive(Default)]
+struct LaneTarget {
+    repo: Option<String>,
+    issue: Option<u64>,
+    role: Option<String>,
+    cwd: Option<PathBuf>,
+}
+
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
 pub struct DroverService {
     config: RwLock<Config>,
@@ -195,6 +203,10 @@ impl DroverService {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         let guard = self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         f(&guard)
+    }
+
+    pub(crate) fn store_access(&self) -> crate::db::StoreAccess<'_> {
+        crate::db::StoreAccess::Locked(&self.store)
     }
 
     /// [`Self::with_store`] for read-only work: on the query-only connection when there is one, so a drive
@@ -609,14 +621,15 @@ impl DroverService {
     }
 
     /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a
-    /// partial round nor respawns it until unparked), and emit a `lane-stopped` workflow event.
+    /// partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a
+    /// `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
                 "refusing to stop non-drover session `{name}`: lane name must start with `drv-`"
             ));
         }
-        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        let mut target = self.resolve_lane_target(name);
         // Detach and park before Shed emits Reply/Exited so a woken drive tick never harvests or respawns the lane.
         let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
         if let Err(err) = self.lanes.stop_lane(name) {
@@ -627,15 +640,16 @@ impl DroverService {
         }
         let parked = stopped.as_ref().is_some_and(|s| s.parked);
         if let Some(snap) = stopped {
-            repo = repo.or(Some(snap.repo));
-            issue = issue.or(Some(snap.issue));
+            target.repo = target.repo.or(Some(snap.repo));
+            target.issue = target.issue.or(Some(snap.issue));
         }
-        let repo_name = repo.unwrap_or_else(|| "drover".into());
+        self.cleanup_terminated_lane_hars(name, &target);
+        let repo_name = target.repo.unwrap_or_else(|| "drover".into());
         self.with_store(|s| {
             s.lane_watch_forget(name)?;
             s.append_event(
                 &repo_name,
-                issue,
+                target.issue,
                 "lane-stopped",
                 actor,
                 &serde_json::json!({"lane": name, "action": "stop", "parked": parked}),
@@ -644,47 +658,82 @@ impl DroverService {
         })
     }
 
-    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the
-    /// next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, remove any raw HAR captures left behind, clear its
+    /// queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed`
+    /// workflow event.
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
                 "refusing to kill non-drover session `{name}`: lane name must start with `drv-`"
             ));
         }
-        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        let mut target = self.resolve_lane_target(name);
         self.lanes.kill_lane(name)?;
-        self.with_store(|s| {
+        if target.cwd.is_some() {
+            self.cleanup_terminated_lane_hars(name, &target);
+        }
+        let store_res = self.with_store(|s| {
             s.lane_watch_forget(name)?;
             if let Some((q_repo, q_issue)) = s.queue_clear_lane(name)? {
-                repo = repo.or(Some(q_repo));
-                issue = issue.or(Some(q_issue));
+                target.repo.get_or_insert(q_repo);
+                target.issue.get_or_insert(q_issue);
             }
-            let repo_name = repo.unwrap_or_else(|| "drover".into());
+            let repo_name = target.repo.as_deref().unwrap_or("drover");
             s.append_event(
-                &repo_name,
-                issue,
+                repo_name,
+                target.issue,
                 "lane-killed",
                 actor,
                 &serde_json::json!({"lane": name, "action": "kill"}),
             )?;
             Ok(())
-        })
+        });
+        if target.cwd.is_none() {
+            self.cleanup_terminated_lane_hars(name, &target);
+        }
+        store_res
     }
 
-    /// Best-effort lookup of `(repo, issue)` for a lane from Shed labels or active queue rows.
-    fn resolve_lane_target(&self, name: &str) -> (Option<String>, Option<u64>) {
+    /// Best-effort lookup of `(repo, issue, role, cwd)` for a lane from Shed labels or active queue rows.
+    fn resolve_lane_target(&self, name: &str) -> LaneTarget {
+        let mut target = LaneTarget::default();
         if let Ok(lanes) = self.lanes.list_lanes(None) {
             if let Some(lane) = lanes.into_iter().find(|l| l.name == name) {
-                if lane.repo.is_some() || lane.issue.is_some() {
-                    return (lane.repo, lane.issue);
+                target.repo = lane.repo;
+                target.issue = lane.issue;
+                target.role = lane.role;
+                if !lane.cwd.is_empty() {
+                    target.cwd = Some(PathBuf::from(lane.cwd));
                 }
             }
         }
-        if let Ok(Some((repo, issue))) = self.with_read_store(|s| s.queue_find_by_lane(name)) {
-            return (Some(repo), Some(issue));
+        if target.repo.is_none() || target.issue.is_none() {
+            if let Ok(Some((repo, issue))) = self.with_read_store(|s| s.queue_find_by_lane(name)) {
+                target.repo = target.repo.or(Some(repo));
+                target.issue = target.issue.or(Some(issue));
+            }
         }
-        (None, None)
+        target
+    }
+
+    /// Remove any raw HAR captures left by a manually stopped or killed lane so credentials never persist on disk.
+    fn cleanup_terminated_lane_hars(&self, name: &str, target: &LaneTarget) {
+        let is_verify = target.role.as_deref() == Some("verify") || name.ends_with("-verify");
+        let fallback_cwd = if target.cwd.is_none() {
+            target.repo.as_deref().zip(target.issue).and_then(|(r, n)| {
+                self.read_cfg()
+                    .ok()
+                    .map(|c| c.work_dir.join(r).join(format!("issue-{n}")))
+            })
+        } else {
+            None
+        };
+        let Some(cwd) = target.cwd.as_deref().or(fallback_cwd.as_deref()) else {
+            return;
+        };
+        if is_verify || crate::har::is_issue_worktree_dir(cwd) {
+            crate::har::clear_har_files(cwd);
+        }
     }
 
     pub fn create_ask(

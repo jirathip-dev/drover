@@ -80,6 +80,11 @@ pub trait WorktreeManager: Send + Sync {
         Ok(None)
     }
 
+    /// Existing local worktree path for `issue`, if known, without running git or network commands.
+    fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
+        None
+    }
+
     /// Delete remote branch `branch`; a branch that is already gone is fine. Default: nothing to do.
     fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
         Ok(())
@@ -94,6 +99,10 @@ impl WorktreeManager for GitWorktreeManager {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
         let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
         Ok(paths.worktree)
+    }
+
+    fn issue_worktree(&self, repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
+        Some(self.work_dir.join(repo_name).join(format!("issue-{issue}")))
     }
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -323,6 +332,14 @@ impl LaneCtx<'_> {
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
+        let mut env = cfg.lane_env();
+        if role == "verify" {
+            crate::har::clear_har_files(&cwd);
+            env.insert(
+                crate::har::HAR_DIR_ENV.to_string(),
+                crate::har::resolve_verify_har_dir(&cwd).display().to_string(),
+            );
+        }
         self.lanes.spawn_lane(&SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
@@ -334,7 +351,7 @@ impl LaneCtx<'_> {
             effort,
             account,
             prompt,
-            env: cfg.lane_env(),
+            env,
             mcp_servers,
         })?;
         Ok(name)
@@ -367,6 +384,7 @@ impl LaneCtx<'_> {
         else {
             return Ok(None);
         };
+        let cwd_for_cleanup = (req.role == "verify").then(|| req.cwd.clone());
         let lane_name = match self.spawn(entry.issue, req.role, req.cwd, req.prompt, req.reviewer) {
             Ok(name) => name,
             Err(err) => {
@@ -395,10 +413,16 @@ impl LaneCtx<'_> {
             Ok(true) => Ok(Some(lane_name)),
             Ok(false) => {
                 drop(self.lanes.close_lane(&lane_name));
+                if let Some(cwd) = cwd_for_cleanup {
+                    crate::har::clear_har_files(&cwd);
+                }
                 Ok(None)
             }
             Err(err) => {
                 drop(self.lanes.close_lane(&lane_name));
+                if let Some(cwd) = cwd_for_cleanup {
+                    crate::har::clear_har_files(&cwd);
+                }
                 Err(err)
             }
         }
@@ -1167,7 +1191,12 @@ pub(crate) fn drive_repo_with_context(
             continue;
         };
         let Some(lane) = lane_by_name.get(&lane_name) else {
-            // Lane disappeared from shed — clear stale reference so flow can recover.
+            // Lane disappeared from shed — scrub/harvest any verify HARs before clearing stale reference so flow can recover.
+            if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
+                if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
+                    harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, &mut report);
+                }
+            }
             entry.lane = None;
             entry.updated_at = Store::now_ts();
             store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
@@ -1206,6 +1235,17 @@ pub(crate) fn drive_repo_with_context(
             spike_ctx.finish(entry, out, &why, &mut report)?;
             store.with(|s| s.lane_watch_forget(&lane_name))?;
         } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            if entry.stage == IssueStage::Verify || lane.role.as_deref() == Some("verify") {
+                harvest_verify_hars(
+                    repo_name,
+                    cfg,
+                    store,
+                    host,
+                    &PathBuf::from(&lane.cwd),
+                    actor,
+                    &mut report,
+                );
+            }
             let out = read.unwrap_or_default();
             harvest_verdict(
                 host,
@@ -1245,6 +1285,17 @@ pub(crate) fn drive_repo_with_context(
                 opened_asks,
             )?;
         } else {
+            if lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify") {
+                harvest_verify_hars(
+                    repo_name,
+                    cfg,
+                    store,
+                    host,
+                    &PathBuf::from(&lane.cwd),
+                    actor,
+                    &mut report,
+                );
+            }
             store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
         }
     }
@@ -1254,6 +1305,7 @@ pub(crate) fn drive_repo_with_context(
         repo_name,
         cfg,
         store,
+        host,
         lanes,
         accounts,
         actor,
@@ -1646,6 +1698,32 @@ pub(crate) fn drive_repo_with_context(
                     let fixed_bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, repo_name))?;
                     let mut lab = worktrees.ratchet_lab(cfg, &cwd, fixed_bugs);
                     let outcome = crate::ratchet::check::run_with_access(store, &part, lab.as_deref_mut(), actor)?;
+                    if !outcome.network_findings.is_empty() {
+                        let delivered = file_har_findings_for_drive(
+                            repo_name,
+                            cfg,
+                            store,
+                            host,
+                            &outcome.network_findings,
+                            actor,
+                            &mut report,
+                        );
+                        if !delivered.is_empty() {
+                            if let Some(base_sha) = outcome.network_base_sha.as_deref() {
+                                store.with(|s| {
+                                    crate::ratchet::store::record_network_findings_delivered(
+                                        s,
+                                        repo_name,
+                                        entry.issue,
+                                        &head_sha,
+                                        base_sha,
+                                        &delivered,
+                                        actor,
+                                    )
+                                })?;
+                            }
+                        }
+                    }
                     if outcome.ran {
                         ok = outcome.ok();
                         // Green rows are already `ratchet-row` events: only a red part goes into the tail.
@@ -1759,8 +1837,14 @@ pub(crate) fn drive_repo_with_context(
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let body = host.get_issue(entry.issue).map_or_default(|i| i.body);
+                let har_dir = crate::har::resolve_verify_har_dir(&cwd);
+                let har_note = format!(
+                    "Network HAR captures saved to `${}` (`{}` as `<screen>.har`) are automatically scrubbed and analyzed when verify finishes.",
+                    crate::har::HAR_DIR_ENV,
+                    har_dir.display()
+                );
                 let prompt = format!(
-                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n\nIssue description:\n{body}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{har_note}\n\nIssue description:\n{body}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
                     ctx.conventions("verify", &cwd),
                     diff_excerpt(host, pr_number),
@@ -2065,6 +2149,84 @@ pub(crate) fn drive_repo_with_context(
 
     report.in_flight = in_flight;
     Ok(report)
+}
+
+/// Scrub verify and explore HAR folders for `cwd`, run HAR safety/pathology analysis, and file deduped findings.
+/// Errors are logged to `report.actions` so one bad HAR or host failure never aborts a drive pass.
+pub(crate) fn harvest_verify_hars(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: StoreAccess<'_>,
+    host: &dyn RepoHost,
+    cwd: &Path,
+    actor: &str,
+    report: &mut DriveReport,
+) {
+    let dirs = crate::har::har_dirs_for_worktree(cwd);
+    let analysis_cfg = match crate::ratchet::recipe::resolve(&crate::ratchet::recipe::Dir(cwd), "speed-app") {
+        Ok(crate::ratchet::recipe::Resolved::Recipe { network: Some(net), .. }) => net.analysis_config(),
+        _ => crate::har::AnalysisConfig::default(),
+    };
+    let mut findings = Vec::new();
+    for dir in dirs {
+        if !crate::har::is_non_symlink_dir(&dir) {
+            continue;
+        }
+        match crate::har::scrub_dir_with_errors(&dir, true) {
+            Ok((scrubbed, errs)) => {
+                for err in errs {
+                    report
+                        .actions
+                        .push(format!("{repo_name}: HAR scrub in `{}` failed: {err:#}", dir.display()));
+                }
+                for finding in crate::har::findings(&scrubbed, &analysis_cfg) {
+                    findings.push((finding, None));
+                }
+            }
+            Err(err) => {
+                report
+                    .actions
+                    .push(format!("{repo_name}: HAR scrub in `{}` failed: {err:#}", dir.display()));
+            }
+        }
+    }
+    if !findings.is_empty() {
+        drop(file_har_findings_for_drive(
+            repo_name, cfg, store, host, &findings, actor, report,
+        ));
+    }
+}
+
+/// File deduped HAR findings, record human-readable action notes (and any errors) in `report`, and return
+/// the dedupe keys of findings that were successfully delivered (filed, deduped, or held locally).
+fn file_har_findings_for_drive(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: StoreAccess<'_>,
+    host: &dyn RepoHost,
+    findings: &[(crate::har::HarFinding, Option<String>)],
+    actor: &str,
+    report: &mut DriveReport,
+) -> Vec<String> {
+    let res = crate::har::file_findings_best_effort_detailed(repo_name, cfg, store, host, findings, actor);
+    for err in res.errors {
+        report.actions.push(format!("{repo_name}: {err}"));
+    }
+    for f in res.filed {
+        if f.held_public && !f.deduped {
+            report.actions.push(format!(
+                "{repo_name}: held public security HAR finding ({}) on `{}`",
+                f.kind, f.screen
+            ));
+        } else if let Some(issue) = f.issue {
+            if !f.deduped {
+                report
+                    .actions
+                    .push(format!("{repo_name}: filed HAR finding #{issue} ({})", f.kind));
+            }
+        }
+    }
+    res.delivered_keys
 }
 
 mod pr_body;
