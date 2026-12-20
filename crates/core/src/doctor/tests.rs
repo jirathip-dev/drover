@@ -140,6 +140,17 @@ fn worktrees_are_flagged_dirty_or_unowned() -> Result<()> {
     Ok(())
 }
 
+fn shed_account_statuses(accounts: serde_json::Value, demo: RepoConfig) -> Result<BTreeMap<String, Status>> {
+    let server = Server::start()?;
+    server.answer(Method::AccountLs, accounts);
+    let cfg = Config {
+        shed_socket: server.socket().to_path_buf(),
+        repo: BTreeMap::from([("demo".to_string(), demo)]),
+        ..Config::default()
+    };
+    Ok(shed_checks(&cfg).into_iter().map(|c| (c.name, c.status)).collect())
+}
+
 #[test]
 fn shed_rows_report_the_socket_and_accounts() -> Result<()> {
     let missing = Config {
@@ -151,32 +162,40 @@ fn shed_rows_report_the_socket_and_accounts() -> Result<()> {
         .first()
         .is_some_and(|c| c.status == Status::Fail && c.detail.starts_with("no socket")));
 
-    let server = Server::start()?;
-    server.answer(
-        Method::AccountLs,
+    let statuses = shed_account_statuses(
         json!([
             {"provider": "claude", "name": "work", "flow": {"state": "signed_in", "since": 1, "row": "r"}},
             {"provider": "claude", "name": "old", "flow": {"state": "signed_out", "since": 1, "row": "r"}}
         ]),
-    );
-    let mut repo = BTreeMap::new();
-    repo.insert(
-        "demo".to_string(),
         RepoConfig {
             agent: "claude".into(),
             account: Some("old".into()),
             ..RepoConfig::default()
         },
-    );
-    let cfg = Config {
-        shed_socket: server.socket().to_path_buf(),
-        repo,
-        ..Config::default()
-    };
-    let rows = shed_checks(&cfg);
-    let status = |name: &str| rows.iter().find(|c| c.name == name).map(|c| c.status);
-    assert_eq!(status("shed"), Some(Status::Ok));
-    assert_eq!(status("account claude"), Some(Status::Ok));
-    assert_eq!(status("account `old`"), Some(Status::Fail));
+    )?;
+    assert_eq!(statuses.get("shed").copied(), Some(Status::Ok));
+    assert_eq!(statuses.get("account claude").copied(), Some(Status::Ok));
+    assert_eq!(statuses.get("account `old`").copied(), Some(Status::Fail));
+    Ok(())
+}
+
+#[test]
+fn antigravity_agents_match_shed_antigravity_acp_provider() -> Result<()> {
+    let statuses = shed_account_statuses(
+        json!([
+            {"provider": "antigravity-acp", "name": "work", "flow": {"state": "signed_in", "since": 1, "row": "r"}},
+            {"provider": "antigravity-acp", "name": "work-syn", "flow": {"state": "signed_in", "since": 1, "row": "r"}}
+        ]),
+        RepoConfig {
+            agent: "antigravity".into(),
+            review_agent: Some("antigravity-acp".into()),
+            account: Some("work".into()),
+            ..RepoConfig::default()
+        },
+    )?;
+    assert_eq!(statuses.get("shed").copied(), Some(Status::Ok));
+    assert_eq!(statuses.get("account antigravity-acp").copied(), Some(Status::Ok));
+    assert_eq!(statuses.get("account antigravity"), None);
+    assert_eq!(statuses.get("account `work`").copied(), Some(Status::Ok));
     Ok(())
 }

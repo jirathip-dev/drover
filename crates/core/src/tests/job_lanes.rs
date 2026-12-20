@@ -194,6 +194,7 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
         cwd: cwd.clone(),
         agent: "claude".into(),
         model: None,
+        effort: None,
         account: None,
         prompt: String::new(),
         env: BTreeMap::new(),

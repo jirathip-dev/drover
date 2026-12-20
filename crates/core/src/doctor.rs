@@ -202,8 +202,9 @@ fn wanted_accounts(cfg: &Config) -> (BTreeSet<String>, BTreeSet<String>) {
     let agents = cfg
         .repo
         .values()
-        .flat_map(|r| std::iter::once(r.agent.clone()).chain(r.review_agent.clone()))
+        .flat_map(|r| std::iter::once(r.agent.as_str()).chain(r.review_agent.as_deref()))
         .filter(|a| !a.trim().is_empty())
+        .map(crate::shed::provider_of)
         .collect();
     let named = cfg
         .repo

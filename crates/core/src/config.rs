@@ -453,19 +453,24 @@ pub struct RepoConfig {
     /// The most all of one PR check's ratchet measure runs may take together, in minutes; past it the part fails.
     #[serde(default = "default_ratchet_check_max_minutes")]
     pub ratchet_check_max_minutes: u64,
-    /// Default ACP agent for impl/fix lanes (e.g. `claude` or `codex`).
+    /// Default ACP agent for impl/fix lanes (e.g. `claude`, `codex`, or `antigravity-acp`).
     #[serde(default = "default_agent")]
     pub agent: String,
     /// Optional model override for impl/fix lanes.
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional reasoning effort for impl/fix lanes (e.g. `low`, `medium`, `high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub account: Option<String>,
-    /// Optional agent/model override for review lanes.
+    /// Optional agent/model/effort override for review lanes.
     #[serde(default)]
     pub review_agent: Option<String>,
     #[serde(default)]
     pub review_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_effort: Option<String>,
     /// Names that must never appear in this repo's public output (client and employer names). Given to check runs
     /// and lanes as `$DROVER_PRIVATE_NAMES` (one per line), scrubbed from stored check and lane logs, never shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -519,9 +524,11 @@ impl Default for RepoConfig {
             ratchet_check_max_minutes: default_ratchet_check_max_minutes(),
             agent: default_agent(),
             model: None,
+            effort: None,
             account: None,
             review_agent: None,
             review_model: None,
+            review_effort: None,
             private_names: Vec::new(),
             env: BTreeMap::new(),
             mcp: Vec::new(),

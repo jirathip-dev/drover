@@ -284,16 +284,17 @@ impl LaneCtx<'_> {
         )
     }
 
-    /// Spawn the `role` lane for `issue`; reviewer roles use the review agent/model. Returns the lane name.
+    /// Spawn the `role` lane for `issue`; reviewer roles use the review agent/model/effort. Returns the lane name.
     pub(crate) fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
         let cfg = self.cfg;
-        let (agent, model) = if reviewer {
+        let (agent, model, effort) = if reviewer {
             (
                 cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone()),
                 cfg.review_model.clone().or_else(|| cfg.model.clone()),
+                cfg.review_effort.clone().or_else(|| cfg.effort.clone()),
             )
         } else {
-            (cfg.agent.clone(), cfg.model.clone())
+            (cfg.agent.clone(), cfg.model.clone(), cfg.effort.clone())
         };
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
@@ -306,6 +307,7 @@ impl LaneCtx<'_> {
             cwd,
             agent,
             model,
+            effort,
             account,
             prompt,
             env: cfg.lane_env(),

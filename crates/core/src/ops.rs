@@ -655,6 +655,7 @@ pub fn run_due_jobs(svc: &DroverService, force: bool, repo: Option<&str>, actor:
                         cwd,
                         agent: rcfg.agent.clone(),
                         model: rcfg.model.clone(),
+                        effort: rcfg.effort.clone(),
                         account: rcfg.account.clone().or_else(|| cfg_all.default_account.clone()),
                         prompt,
                         env: rcfg.lane_env(),

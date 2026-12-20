@@ -133,6 +133,7 @@ fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, o
         cwd: PathBuf::from("/tmp"),
         agent: "claude".into(),
         model: None,
+        effort: None,
         account: None,
         prompt: String::new(),
         env: BTreeMap::new(),
@@ -246,6 +247,7 @@ fn shed_runner_passes_scoped_mcp_and_strict_config() -> Result<()> {
             cwd: PathBuf::from("/tmp"),
             agent: agent.into(),
             model: None,
+            effort: None,
             account: None,
             prompt: "go".into(),
             env: BTreeMap::from([(PRIVATE_NAMES_ENV.to_string(), "Acme".to_string())]),
@@ -261,7 +263,69 @@ fn shed_runner_passes_scoped_mcp_and_strict_config() -> Result<()> {
         let strict_flag = run.pointer("/meta/claudeCode/options/strictMcpConfig").cloned();
         assert_eq!(strict_flag, strict.then_some(Value::Bool(true)), "{agent}: {run}");
         assert_eq!(run.pointer(&format!("/env/{PRIVATE_NAMES_ENV}")), Some(&json!("Acme")));
+        assert_eq!(run.get("effort"), None, "unset effort is omitted from RunParams: {run}");
     }
+    Ok(())
+}
+
+#[test]
+fn effort_and_review_effort_parse_round_trip_and_forward_to_shed() -> Result<()> {
+    let raw = r#"
+[repo.demo]
+provider = "anvil"
+slug = "demo"
+agent = "antigravity-acp"
+model = "gemini-4-neon"
+effort = "high"
+review_agent = "codex"
+review_model = "gpt-5.4"
+review_effort = "medium"
+
+[repo.plain]
+provider = "anvil"
+slug = "plain"
+"#;
+    let cfg: crate::config::Config = toml::from_str(raw)?;
+    let demo = cfg.repo("demo")?;
+    assert_eq!(demo.effort.as_deref(), Some("high"));
+    assert_eq!(demo.review_effort.as_deref(), Some("medium"));
+    let plain = cfg.repo("plain")?;
+    assert_eq!(plain.effort, None);
+    assert_eq!(plain.review_effort, None);
+
+    let serialized = toml::to_string_pretty(&cfg)?;
+    let back: crate::config::Config = toml::from_str(&serialized)?;
+    assert_eq!(back.repo("demo")?.effort.as_deref(), Some("high"));
+    assert_eq!(back.repo("demo")?.review_effort.as_deref(), Some("medium"));
+    assert_eq!(back.repo("plain")?.effort, None);
+    assert_eq!(back.repo("plain")?.review_effort, None);
+
+    let server = Server::start()?;
+    let runner = ShedRunner::new(server.socket());
+    runner.spawn_lane(&SpawnSpec {
+        name: "drv-demo-85-impl".into(),
+        repo: "demo".into(),
+        issue: 85,
+        role: "impl".into(),
+        cwd: PathBuf::from("/tmp"),
+        agent: "antigravity".into(),
+        model: Some("gemini-4-neon".into()),
+        effort: Some("high".into()),
+        account: Some("work".into()),
+        prompt: "go".into(),
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+    })?;
+    let run = server
+        .seen()
+        .into_iter()
+        .rev()
+        .find_map(|(m, v)| (m == Method::Run).then_some(v))
+        .ok_or_else(|| anyhow!("no run call"))?;
+    assert_eq!(run.get("acp"), Some(&json!("antigravity-acp")), "{run}");
+    assert_eq!(run.get("model"), Some(&json!("gemini-4-neon")), "{run}");
+    assert_eq!(run.get("effort"), Some(&json!("high")), "{run}");
+    assert_eq!(run.get("account"), Some(&json!("work")), "{run}");
     Ok(())
 }
 

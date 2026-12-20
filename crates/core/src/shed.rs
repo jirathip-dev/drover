@@ -23,6 +23,7 @@ pub struct SpawnSpec {
     pub cwd: PathBuf,
     pub agent: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
     pub prompt: String,
     pub env: BTreeMap<String, String>,
@@ -45,11 +46,15 @@ pub trait LaneRunner: Send + Sync {
     }
 }
 
-/// The Shed account provider for an agent: `claude` and `claude-acp` are both `claude`.
+/// The Shed account provider for an agent, matching `shed account ls`: `claude`/`claude-acp` are `claude`,
+/// `codex`/`codex-acp` are `codex`, and `antigravity`/`antigravity-acp` stay `antigravity-acp`.
 #[must_use]
 pub(crate) fn provider_of(agent: &str) -> String {
-    let acp = resolve_acp_agent(agent);
-    acp.strip_suffix("-acp").map_or_else(|| acp.clone(), ToOwned::to_owned)
+    match resolve_acp_agent(agent).as_str() {
+        "claude-acp" => "claude".into(),
+        "codex-acp" => "codex".into(),
+        other => other.to_string(),
+    }
 }
 
 /// One `shed account ls` row as drover reads it.
@@ -366,6 +371,7 @@ impl LaneRunner for ShedRunner {
             cwd: spec.cwd.clone(),
             acp: Some(acp.clone()),
             model: spec.model.clone(),
+            effort: spec.effort.clone(),
             account: spec.account.clone(),
             policy: Some(Policy::Allow),
             env: spec.env.clone(),
@@ -564,6 +570,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             agent: "codex".into(),
             model: None,
+            effort: None,
             account: None,
             prompt: "fix issue 50".into(),
             env: BTreeMap::new(),

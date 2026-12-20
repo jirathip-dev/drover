@@ -150,7 +150,12 @@ impl Watch<'_> {
         listed: &mut BTreeMap<String, Option<Vec<AccountInfo>>>,
         report: &mut DriveReport,
     ) -> Result<bool> {
-        let provider = provider_of(lane.acp.as_deref().unwrap_or(&self.cfg.agent));
+        let fallback_agent = if matches!(lane.role.as_deref(), Some("review" | "verify")) {
+            self.cfg.review_agent.as_deref().unwrap_or(&self.cfg.agent)
+        } else {
+            &self.cfg.agent
+        };
+        let provider = provider_of(lane.acp.as_deref().unwrap_or(fallback_agent));
         // Listed once per provider per tick; a failed listing rotates nothing, as headroom can't be known.
         let Some(accounts) = listed
             .entry(provider.clone())

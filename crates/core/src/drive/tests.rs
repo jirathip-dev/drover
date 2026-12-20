@@ -116,3 +116,59 @@ fn a_diff_excerpt_is_the_prs_diff() {
     assert!(excerpt.starts_with("diff --git"), "{excerpt}");
     assert!(excerpt.contains("pr #7"), "{excerpt}");
 }
+
+#[test]
+fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Result<()> {
+    use super::LaneCtx;
+    use crate::config::RepoConfig;
+    use crate::db::Store;
+    use crate::liveness::LaneAccounts;
+    use crate::shed::FakeLaneRunner;
+    use std::path::PathBuf;
+
+    let spawn_pair =
+        |effort: Option<&str>, review_effort: Option<&str>| -> anyhow::Result<(Option<String>, Option<String>)> {
+            let cfg = RepoConfig {
+                agent: "antigravity-acp".into(),
+                model: Some("gemini-4-neon".into()),
+                effort: effort.map(ToOwned::to_owned),
+                review_effort: review_effort.map(ToOwned::to_owned),
+                ..RepoConfig::default()
+            };
+            let lanes = FakeLaneRunner::new();
+            let store = Store::open_memory()?;
+            let ctx = LaneCtx {
+                repo_name: "demo",
+                cfg: &cfg,
+                lanes: &lanes,
+                host_tools: &[],
+                policy_file: None,
+                store: &store,
+                accounts: LaneAccounts::default(),
+            };
+            ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), false)?;
+            ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), true)?;
+            let spawned = lanes.with_state(|s| s.spawned.clone())?;
+            let impl_effort = spawned.first().and_then(|sp| sp.effort.clone());
+            let review_effort = spawned.get(1).and_then(|sp| sp.effort.clone());
+            Ok((impl_effort, review_effort))
+        };
+
+    assert_eq!(
+        spawn_pair(Some("high"), Some("medium"))?,
+        (Some("high".into()), Some("medium".into())),
+        "review_effort overrides effort for reviewer lanes"
+    );
+    assert_eq!(
+        spawn_pair(Some("high"), None)?,
+        (Some("high".into()), Some("high".into())),
+        "reviewer lanes fall back to effort when review_effort is unset"
+    );
+    assert_eq!(
+        spawn_pair(None, Some("low"))?,
+        (None, Some("low".into())),
+        "review_effort alone applies only to reviewer lanes"
+    );
+    assert_eq!(spawn_pair(None, None)?, (None, None));
+    Ok(())
+}

@@ -1342,6 +1342,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             agent: "claude".into(),
             model: None,
+            effort: None,
             account: None,
             prompt: String::new(),
             env: BTreeMap::new(),
