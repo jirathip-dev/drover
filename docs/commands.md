@@ -85,6 +85,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover ratchet ls <repo>` | Each ratchet job of a repo: its skip line, or each metric's held value ([ratchet](ratchet.md)) |
 | `drover ratchet measure <repo> --job j [--metric m] [--dir d]` | Measures a job's metrics in a checkout (default: this directory); records nothing |
 | `drover ratchet file <repo> <from> --kind idea --share s --title t --body-file f` | Files an idea from a ratchet job's issue, queued by its share of the goal (`40x`, `50%` or `all`) |
+| `drover ratchet file <repo> <from> --kind removal --title t --body-file f` | Files an unqueued `proposal:` feature-removal issue and `[queue it] [keep it]` owner ask (`shrink` only) |
 | `drover ratchet setup [--repo r] [--scan] [--items] [--dir d]` | Shows stored setup gaps from the last `setup-scanned` event, or runs a live scan (`--scan` / `--items`) |
 | `drover setup scan <repo> [--items] [--dir d]` | Scans a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned` |
 | `drover setup ls [--repo r]` | Shows stored setup gaps from the last `setup-scanned` event (read-only) |

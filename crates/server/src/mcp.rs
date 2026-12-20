@@ -616,7 +616,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "drover_jobs_run",
-            "Run due scheduled jobs (local_nightly, triage, deps, advisory, prune, security) across active repos.",
+            "Run due scheduled jobs (local_nightly, rethink, hotspots, shrink, triage, deps, advisory, security) across active repos.",
             &json!({
                 "type": "object",
                 "properties": {
@@ -746,7 +746,7 @@ mod tests {
             slug: "example/demo".into(),
             ..RepoConfig::default()
         };
-        for disabled in ["speed-build", "rethink", "hotspots", "setup"] {
+        for disabled in ["speed-build", "shrink", "rethink", "hotspots", "setup"] {
             rcfg.job.insert(
                 disabled.into(),
                 ScheduledJobConfig {

@@ -108,6 +108,15 @@ fn a_ratchet_job_with_no_recipe_logs_job_skipped_and_files_nothing() -> Result<(
         rep.detail,
         "skip: no recipe for rust (add .drover/ratchet/speed-app.toml)"
     );
+    let shrink_rep = reports
+        .iter()
+        .find(|r| r.job == "shrink")
+        .ok_or_else(|| anyhow!("{reports:?}"))?;
+    assert_eq!(shrink_rep.status, "skipped");
+    assert_eq!(
+        shrink_rep.detail,
+        "skip: no recipe for no detected language (add .drover/ratchet/shrink.toml)"
+    );
     let build_rep = reports
         .iter()
         .find(|r| r.job == "speed-build")
@@ -121,11 +130,15 @@ fn a_ratchet_job_with_no_recipe_logs_job_skipped_and_files_nothing() -> Result<(
     assert_eq!(lanes.with_state(|s| s.spawned.len())?, 0, "a skip spawns no lane");
     // Once per reason per job: a second run logs no extra `job-skipped` events.
     svc.run_due_jobs(true, Some("demo"), "test")?;
-    assert_eq!(events(&svc, "job-skipped")?.len(), 2);
+    assert_eq!(events(&svc, "job-skipped")?.len(), 3);
     let ls = crate::ratchet::job::ls(&svc, "demo")?;
     assert_eq!(
         ls.iter().find(|l| l.job == "speed-app").and_then(|l| l.skip.as_deref()),
         Some(rep.detail.as_str())
+    );
+    assert_eq!(
+        ls.iter().find(|l| l.job == "shrink").and_then(|l| l.skip.as_deref()),
+        Some(shrink_rep.detail.as_str())
     );
     assert_eq!(
         ls.iter()
@@ -407,6 +420,395 @@ fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
     Ok(())
 }
 
+/// Write `files` into `dir` and initialize a git repository with one commit on `staging`.
+fn init_git_repo(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
+    drop(std::fs::remove_dir_all(dir));
+    std::fs::create_dir_all(dir)?;
+    for (rel, content) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, content)?;
+    }
+    sh(
+        dir,
+        "git init -q -b staging && git -c user.email=t@t -c user.name=t add -A && \
+         git -c user.email=t@t -c user.name=t commit -qm init && \
+         git update-ref refs/remotes/origin/staging HEAD",
+    )
+}
+
+struct ShrinkLangCase {
+    label: &'static str,
+    metric: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    expected: f64,
+}
+
+const SHRINK_LANG_CASES: &[ShrinkLangCase] = &[
+    ShrinkLangCase {
+        label: "rust",
+        metric: "src-lines-rust",
+        files: &[
+            ("Cargo.toml", "[package]\nname = \"x\"\n"),
+            ("src/lib.rs", "pub fn a() {}\npub fn b() {}\n"),
+            ("src/no_nl.rs", "pub fn c() {}"),
+            ("tests/int.rs", "fn t1() {}\nfn t2() {}\n"),
+            ("crates/a/src/tests/unit.rs", "fn t3() {}\n"),
+            ("crates/a/src/tests.rs", "fn t4() {}\n"),
+            ("src/foo_test.rs", "fn t5() {}\n"),
+            ("src/foo_tests.rs", "fn t6() {}\n"),
+            ("benches/b.rs", "fn b1() {}\n"),
+            ("examples/e.rs", "fn e1() {}\n"),
+        ],
+        expected: 3.0,
+    },
+    ShrinkLangCase {
+        label: "ts",
+        metric: "src-lines-ts",
+        files: &[
+            ("package.json", "{}\n"),
+            ("src/app.ts", "export const a = 1;\nexport const b = 2;\n"),
+            ("src/view.tsx", "export const V = () => null;\n"),
+            ("src/util.js", "export const u = 3;\n"),
+            ("src/app.test.ts", "test('x', () => {});\n"),
+            ("src/view.spec.tsx", "test('y', () => {});\n"),
+            ("src/types.d.ts", "declare const x: number;\n"),
+            ("src/__tests__/helper.ts", "export const h = 1;\n"),
+            ("dist/bundle.js", "console.log(1);\n"),
+            ("e2e/flow.ts", "export const e = 1;\n"),
+        ],
+        expected: 4.0,
+    },
+    ShrinkLangCase {
+        label: "swift",
+        metric: "src-lines-swift",
+        files: &[
+            ("Package.swift", "// swift-tools-version: 5.9\n"),
+            ("Sources/App/Main.swift", "let a = 1\nlet b = 2\n"),
+            ("Sources/App/Helper.swift", "let c = 3\n"),
+            ("Tests/AppTests/MainTests.swift", "let t = 1\n"),
+            ("Sources/App/HelperTest.swift", "let t2 = 2\n"),
+            (".build/gen.swift", "let g = 1\n"),
+        ],
+        expected: 3.0,
+    },
+    ShrinkLangCase {
+        label: "python",
+        metric: "src-lines-python",
+        files: &[
+            ("pyproject.toml", "[project]\nname = \"x\"\n"),
+            ("pkg/mod.py", "def a():\n    return 1\n"),
+            ("pkg/my_test_helper.py", "X = 1\n"),
+            ("pkg/test_mod.py", "def test_a(): pass\n"),
+            ("pkg/mod_test.py", "def test_b(): pass\n"),
+            ("tests/test_int.py", "def test_c(): pass\n"),
+            ("conftest.py", "import pytest\n"),
+            (".venv/lib.py", "Y = 2\n"),
+        ],
+        expected: 3.0,
+    },
+    ShrinkLangCase {
+        label: "go",
+        metric: "src-lines-go",
+        files: &[
+            ("go.mod", "module example.com/x\n"),
+            ("main.go", "package main\nfunc main() {}\n"),
+            ("pkg/a.go", "package pkg\nfunc A() {}\n"),
+            ("pkg/a_test.go", "package pkg\nfunc TestA() {}\n"),
+            ("vendor/dep/d.go", "package dep\n"),
+            ("pkg/testdata/sample.go", "package sample\n"),
+        ],
+        expected: 4.0,
+    },
+    ShrinkLangCase {
+        label: "rust-empty",
+        metric: "src-lines-rust",
+        files: &[
+            ("Cargo.toml", "[package]\nname = \"empty\"\n"),
+            ("tests/only_test.rs", "fn t() {}\n"),
+        ],
+        expected: 0.0,
+    },
+];
+
+/// Built-in `shrink` recipes count non-test source lines accurately for Rust, TypeScript, Swift, Python, and Go,
+/// excluding test/vendor/build files, counting lines without trailing newlines, and returning 0 when no source files
+/// remain.
+#[test]
+fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() -> Result<()> {
+    for case in SHRINK_LANG_CASES {
+        let dir = std::env::temp_dir().join(format!("drv-shrink-{}-{}", case.label, std::process::id()));
+        init_git_repo(&dir, case.files)?;
+        let lines = crate::ratchet::job::measure(&dir, "shrink", None, 1)?;
+        assert_eq!(lines.len(), 1, "{}: {lines:?}", case.label);
+        let got = lines.first().ok_or_else(|| anyhow!("{}: missing metric", case.label))?;
+        assert_eq!(got.job, "shrink", "{}", case.label);
+        assert_eq!(got.metric, case.metric, "{}", case.label);
+        assert_eq!(got.unit, "lines", "{}", case.label);
+        assert!(
+            (got.median - case.expected).abs() < f64::EPSILON,
+            "{}: expected {}, got {}",
+            case.label,
+            case.expected,
+            got.median
+        );
+        assert!(got.band_pct.abs() < f64::EPSILON, "{}: band 0", case.label);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    Ok(())
+}
+
+/// Built-in `shrink` runs weekly on a default repo without explicit config, seeds language src-line counts, and files
+/// a `playbook:refactor` issue with `roles/shrink.md`.
+#[test]
+fn builtin_shrink_runs_weekly_and_seeds_held_counts() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::new("shrink-builtin", &[])?);
+    let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    init_git_repo(
+        &wt.root.join("job-shrink"),
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn one() {}\npub fn two() {}\n"),
+            ("tests/smoke.rs", "fn test_one() {}\n"),
+            ("package.json", "{}\n"),
+            ("web/app.ts", "export const x = 1;\n"),
+            ("web/app.test.ts", "test('x', () => {});\n"),
+        ],
+    )?;
+
+    let reports = svc.run_due_jobs(true, Some("demo"), "test")?;
+    assert!(
+        reports.iter().any(|r| r.job == "shrink" && r.status == "filed"),
+        "{reports:?}"
+    );
+    let issues = host.list_issues(false)?;
+    let shrink_issue = issues
+        .iter()
+        .find(|i| i.title.starts_with("shrink: demo week of "))
+        .ok_or_else(|| anyhow!("missing shrink issue: {issues:?}"))?;
+    assert_eq!(shrink_issue.labels, ["ratchet", "playbook:refactor"]);
+    assert!(shrink_issue.body.contains("# Role: `shrink`"), "{}", shrink_issue.body);
+    assert!(shrink_issue
+        .body
+        .contains("| src-lines-rust | none | 2 lines | seeded (first) |"));
+    assert!(shrink_issue
+        .body
+        .contains("| src-lines-ts | none | 1 lines | seeded (first) |"));
+    assert_eq!(
+        svc.with_store_ro(|s| store::held(s, "demo", "shrink", "src-lines-rust"))??
+            .map(|h| h.value),
+        Some(2.0)
+    );
+    assert_eq!(
+        svc.with_store_ro(|s| store::held(s, "demo", "shrink", "src-lines-ts"))??
+            .map(|h| h.value),
+        Some(1.0)
+    );
+    Ok(())
+}
+
+/// Setting `enabled = false` on `[repo.<r>.job.shrink]` suppresses the built-in weekly run.
+#[test]
+fn builtin_shrink_honors_enabled_false() -> Result<()> {
+    let mut cfg = RepoConfig::default();
+    cfg.job.insert(
+        "shrink".into(),
+        ScheduledJobConfig {
+            enabled: false,
+            ..ScheduledJobConfig::default()
+        },
+    );
+    let wt = Arc::new(RatchetWorktree::new("shrink-off", &[])?);
+    let (svc, _host, _lanes) = demo_service_with(cfg, wt)?;
+    let reports = svc.run_due_jobs(true, Some("demo"), "test")?;
+    assert!(reports.iter().all(|r| r.job != "shrink"), "{reports:?}");
+    Ok(())
+}
+
+fn setup_shrink_branch(name: &str) -> Result<(PathBuf, PathBuf)> {
+    let root = std::env::temp_dir().join(format!("drv-shrink-{name}-{}", std::process::id()));
+    let head = root.join("issue-7");
+    init_git_repo(
+        &head,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn a() {}\npub fn b() {}\npub fn c() {}\n"),
+        ],
+    )?;
+    sh(
+        &head,
+        "git checkout -qb drover/issue-7 && \
+         printf 'pub fn a() {}\\npub fn b() {}\\npub fn c() {}\\npub fn d() {}\\npub fn e() {}\\n' > src/lib.rs && \
+         git add -A && git -c user.email=t@t -c user.name=t commit -qm grow",
+    )?;
+    Ok((root, head))
+}
+
+/// `guard = "run"` on built-in `shrink` recipes skips unrelated feature PRs; any slip is flagged on the next weekly
+/// run.
+#[test]
+fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
+    use crate::ratchet::check::{self, Pr};
+    use crate::ratchet::lab::GitLab;
+
+    let (root, head) = setup_shrink_branch("feat")?;
+    let store = crate::db::Store::open_memory()?;
+    let mut lab = GitLab::new(&head, "staging", 1, 5);
+    let feature_pr = Pr {
+        repo: "demo",
+        issue: 99,
+        head_sha: "grow1",
+        body: "Fixes #99",
+    };
+    let out = check::run(&store, &feature_pr, Some(&mut lab), "test")?;
+    assert!(!out.ran && out.ok(), "{out:?}");
+
+    let host = crate::ratchet::lab::host_name();
+    let sample = |v| {
+        [store::Measured {
+            metric: "src-lines-rust".into(),
+            unit: "lines".into(),
+            better: crate::ratchet::recipe::Better::Lower,
+            value: v,
+            band_pct: 0.0,
+        }]
+    };
+    store::record_run(&store, "demo", "shrink", "base1", &host, &sample(2.0), "test")?;
+    let next = store::record_run(&store, "demo", "shrink", "feat1", &host, &sample(4.0), "test")?;
+    assert_eq!(next.first().map(|(_, s, _)| s), Some(&store::Step::Slip));
+
+    drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}
+
+/// `shrink`'s own PRs refuse regressions (`RATCHET_WORSE`) while accepting cuts and moving the held count on merge.
+#[test]
+fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
+    use crate::ratchet::check::{self, Pr};
+    use crate::ratchet::lab::GitLab;
+
+    let (root, head) = setup_shrink_branch("own")?;
+    let store = crate::db::Store::open_memory()?;
+    let mut lab = GitLab::new(&head, "staging", 1, 5);
+    store::record_job_issue(&store, "demo", "shrink", 7, Some("refactor"), "test")?;
+
+    let shrink_pr = Pr {
+        repo: "demo",
+        issue: 7,
+        head_sha: "grow1",
+        body: "Fixes #7\n\n## Biggest idea\nWhole goal: not possible:\n```\nx\n```\n```\ny\n```\n",
+    };
+    let worse = check::run(&store, &shrink_pr, Some(&mut lab), "test")?;
+    assert!(worse.ran && !worse.ok(), "{worse:?}");
+    assert!(
+        worse
+            .report()
+            .contains("REFUSED RATCHET_WORSE: src-lines-rust 3 → 5 lines"),
+        "{}",
+        worse.report()
+    );
+
+    sh(
+        &head,
+        "printf 'pub fn a() {}\\n' > src/lib.rs && \
+         git add -A && git -c user.email=t@t -c user.name=t commit -qm shrink",
+    )?;
+    let cut_pr = Pr {
+        head_sha: "cut1",
+        ..shrink_pr
+    };
+    let better = check::run(&store, &cut_pr, Some(&mut lab), "test")?;
+    assert!(better.ran && better.ok(), "{better:?}");
+    let moved = store::on_merge(&store, "demo", 7, 70, "cut1", cut_pr.body, "test")?;
+    assert_eq!(moved, ["src-lines-rust"]);
+    assert_eq!(
+        store::held(&store, "demo", "shrink", "src-lines-rust")?.map(|h| h.value),
+        Some(1.0)
+    );
+
+    drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}
+
+/// `drover ratchet file --kind removal` enforces `RATCHET_LANE` so only open `shrink` job issues may file removals.
+#[test]
+fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
+    let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
+    let speed_issue = host.create_issue("speed-app: demo week of 2026-12-14", "", &[])?;
+    svc.queue_add("demo", speed_issue.number, "test")?;
+    svc.with_store(|s| store::record_job_issue(s, "demo", "speed-app", speed_issue.number, Some("perf"), "test"))?;
+
+    let wrong_job = file::file_removal(&svc, "demo", speed_issue.number, "remove flag", "evidence", "test")
+        .err()
+        .map_or_default(|e| format!("{e:#}"));
+    assert!(wrong_job.contains("RATCHET_LANE"), "{wrong_job}");
+
+    let not_ratchet = file::file_removal(&svc, "demo", 999, "remove flag", "evidence", "test")
+        .err()
+        .map_or_default(|e| format!("{e:#}"));
+    assert!(not_ratchet.contains("RATCHET_LANE"), "{not_ratchet}");
+    Ok(())
+}
+
+/// `drover ratchet file --kind removal` files an unqueued `proposal:` issue with owner ask `[queue it] [keep it]` and
+/// queues or closes the proposal when the owner answers.
+#[test]
+fn shrink_removal_files_unqueued_proposal_and_acts_on_owner_answer() -> Result<()> {
+    let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
+    let shrink_issue = host.create_issue("shrink: demo week of 2026-12-14", "", &[])?;
+    svc.queue_add("demo", shrink_issue.number, "test")?;
+    svc.with_store(|s| store::record_job_issue(s, "demo", "shrink", shrink_issue.number, Some("refactor"), "test"))?;
+
+    let first = file::file_removal(
+        &svc,
+        "demo",
+        shrink_issue.number,
+        "remove legacy phone view",
+        "No callers in repo or live config.",
+        "test",
+    )?;
+    assert_eq!(first.title, "proposal: remove legacy phone view");
+    assert!(!svc
+        .queue_list(Some("demo"), false)?
+        .iter()
+        .any(|e| e.issue == first.issue));
+    assert_eq!(host.get_issue(first.issue)?.labels, ["proposal", "shrink"]);
+    let ask = svc
+        .list_asks(Some("demo"), true)?
+        .into_iter()
+        .find(|a| a.id == first.ask_id)
+        .ok_or_else(|| anyhow!("missing removal ask"))?;
+    assert_eq!(ask.options, ["queue it", "keep it"]);
+    assert!(events(&svc, "ratchet-filed")?
+        .iter()
+        .any(|e| e["kind"] == "removal" && e["issue"] == first.issue));
+
+    svc.answer_ask(&first.ask_id, "queue it", "owner")?;
+    assert!(svc
+        .queue_list(Some("demo"), false)?
+        .iter()
+        .any(|e| e.issue == first.issue));
+
+    let second = file::file_removal(
+        &svc,
+        "demo",
+        shrink_issue.number,
+        "proposal: remove old export",
+        "Zero usage.",
+        "test",
+    )?;
+    assert_eq!(second.title, "proposal: remove old export");
+    svc.answer_ask(&second.ask_id, "keep it", "owner")?;
+    assert_eq!(host.get_issue(second.issue)?.state, "closed");
+    assert!(!svc
+        .queue_list(Some("demo"), false)?
+        .iter()
+        .any(|e| e.issue == second.issue));
+    Ok(())
+}
+
 /// Built-in `speed-app` and `speed-build` run weekly on a default repo without any `[repo.<r>.job.*]` config,
 /// carry their built-in prompts and `playbook:perf` labels, and respect `enabled = false`.
 #[test]
@@ -653,11 +1055,11 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
     Ok(())
 }
 
-/// Finding #6: configuring a custom `cmd` on built-in ratchet job names (`speed-app`, `speed-build`) is refused
-/// at config validation time and in the ratchet runner so the custom `cmd` is never silently ignored.
+/// Finding #6: configuring a custom `cmd` on built-in ratchet job names (`speed-app`, `speed-build`, `shrink`) is
+/// refused at config validation time and in the ratchet runner so the custom `cmd` is never silently ignored.
 #[test]
 fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<()> {
-    for job in ["speed-app", "speed-build"] {
+    for job in ["speed-app", "speed-build", "shrink"] {
         let dir = std::env::temp_dir().join(format!("drv-builtin-cmd-{job}-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
@@ -734,7 +1136,7 @@ fn shared_ratchet_config(db_path: PathBuf) -> crate::config::Config {
         check_cmd: Some("cargo test".into()),
         ..RepoConfig::default()
     };
-    for disabled in ["speed-build", "rethink", "hotspots", "setup"] {
+    for disabled in ["speed-build", "shrink", "rethink", "hotspots", "setup"] {
         repo_cfg.job.insert(
             disabled.into(),
             ScheduledJobConfig {
@@ -874,7 +1276,7 @@ fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()
 
 fn speed_app_only_repo_cfg() -> RepoConfig {
     let mut cfg = RepoConfig::default();
-    for disabled in ["speed-build", "rethink", "hotspots", "setup"] {
+    for disabled in ["speed-build", "shrink", "rethink", "hotspots", "setup"] {
         cfg.job.insert(
             disabled.into(),
             ScheduledJobConfig {

@@ -26,6 +26,8 @@ pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
 pub(crate) const SPEED_APP: &str = "speed-app";
 /// Built-in job name for build and test wall-clock ratchets (S5).
 pub(crate) const SPEED_BUILD: &str = "speed-build";
+/// Built-in job name for weekly non-test source-line shrink ratchets (S6, absorbs `prune`).
+pub(crate) const SHRINK: &str = "shrink";
 
 /// Specification of one built-in weekly ratchet job.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +52,12 @@ pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
         interval_secs: INTERVAL_SECS,
         playbook: Playbook::Perf,
         prompt: include_str!("../../../../roles/speed-build.md"),
+    },
+    BuiltinJob {
+        name: SHRINK,
+        interval_secs: INTERVAL_SECS,
+        playbook: Playbook::Refactor,
+        prompt: include_str!("../../../../roles/shrink.md"),
     },
 ];
 
@@ -343,31 +351,54 @@ mod tests {
     }
 
     #[test]
-    fn builtin_ratchet_jobs_default_weekly_perf_and_override_key_by_key() {
+    fn builtin_ratchet_jobs_default_weekly_and_override_key_by_key() {
         let default_jobs = all_ratchet_jobs(&RepoConfig::default());
         let names: Vec<_> = default_jobs.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, [SPEED_APP, SPEED_BUILD]);
-        for (_, jcfg) in &default_jobs {
-            assert!(jcfg.enabled);
-            assert!(jcfg.ratchet);
-            assert_eq!(jcfg.interval(), INTERVAL_SECS);
-            assert_eq!(jcfg.playbook, Some(Playbook::Perf));
-            assert!(jcfg.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()));
+        assert_eq!(names, [SHRINK, SPEED_APP, SPEED_BUILD]);
+        for (name, jcfg) in &default_jobs {
+            assert!(jcfg.enabled, "{name}");
+            assert!(jcfg.ratchet, "{name}");
+            assert_eq!(jcfg.interval(), INTERVAL_SECS, "{name}");
+            let expected_playbook = if name == SHRINK {
+                Playbook::Refactor
+            } else {
+                Playbook::Perf
+            };
+            assert_eq!(jcfg.playbook, Some(expected_playbook), "{name}");
+            assert!(
+                jcfg.prompt
+                    .as_deref()
+                    .is_some_and(|p| p.contains(&format!("# Role: `{name}`"))),
+                "{name}"
+            );
         }
 
         let mut custom = RepoConfig::default();
         custom.job.insert(
-            SPEED_BUILD.into(),
+            SHRINK.into(),
             ScheduledJobConfig {
                 enabled: false,
                 interval_secs: Some(3600),
                 ..ScheduledJobConfig::default()
             },
         );
+        custom.job.insert(
+            SPEED_BUILD.into(),
+            ScheduledJobConfig {
+                enabled: false,
+                interval_secs: Some(7200),
+                ..ScheduledJobConfig::default()
+            },
+        );
         let jobs: BTreeMap<_, _> = all_ratchet_jobs(&custom).into_iter().collect();
+        let sh = jobs.get(SHRINK);
+        assert_eq!(sh.map(|j| j.enabled), Some(false));
+        assert_eq!(sh.map(ScheduledJobConfig::interval), Some(3600));
+        assert_eq!(sh.map(|j| j.ratchet), Some(true));
+        assert_eq!(sh.and_then(|j| j.playbook), Some(Playbook::Refactor));
         let sb = jobs.get(SPEED_BUILD);
         assert_eq!(sb.map(|j| j.enabled), Some(false));
-        assert_eq!(sb.map(ScheduledJobConfig::interval), Some(3600));
+        assert_eq!(sb.map(ScheduledJobConfig::interval), Some(7200));
         assert_eq!(sb.map(|j| j.ratchet), Some(true));
         assert_eq!(sb.and_then(|j| j.playbook), Some(Playbook::Perf));
     }

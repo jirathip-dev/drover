@@ -137,7 +137,7 @@ pub struct BackupConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledJobConfig {
-    /// `nightly`, `triage`, `deps`, `advisory`, `prune`, `security`, `integration`, or `command`.
+    /// `nightly`, `triage`, `deps`, `advisory`, `shrink`, `security`, `integration`, or `command`.
     #[serde(default = "default_job_kind")]
     pub kind: String,
     /// Interval between runs in seconds. Unset: the built-in job's own default, else 86400 (daily); see
@@ -147,7 +147,7 @@ pub struct ScheduledJobConfig {
     /// Optional shell command to run (for `command` or custom `nightly` jobs).
     #[serde(default)]
     pub cmd: Option<String>,
-    /// Optional prompt for agent-driven jobs (e.g. `triage`, `deps`, `advisory`, `prune`).
+    /// Optional prompt for agent-driven jobs (e.g. `triage`, `deps`, `advisory`, `security`).
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default = "default_true")]
@@ -740,6 +740,12 @@ impl Config {
                 m.validate(name)?;
             }
             for (jname, jcfg) in &r.job {
+                if jname == "prune" || jcfg.kind.eq_ignore_ascii_case("prune") {
+                    return Err(anyhow!(
+                        "repo `{name}`: job `prune` was retired and absorbed into the built-in `shrink` ratchet job; \
+                         configure `[repo.{name}.job.shrink]` (or remove `[repo.{name}.job.{jname}]`) instead"
+                    ));
+                }
                 if crate::ratchet::job::is_builtin(jname) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                     let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
                     return Err(anyhow!(

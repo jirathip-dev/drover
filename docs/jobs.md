@@ -36,10 +36,10 @@ Job lanes inherit the repo's `agent`, `model`, `effort`, and active account unle
 
 ## Ratchet jobs
 
-A ratchet job is a weekly goal with a number drover measures and that may only improve. `speed-app` and `speed-build`
-are reserved built-in weekly ratchet jobs enabled on every repo by default (existing `[repo.<r>.job.<name>]` tables
-override them key by key; setting a custom `cmd` on them fails config validation — rename the custom job or move its
-measurement into `.drover/ratchet/<job>.toml`); any other `[repo.<r>.job.<name>]` with `ratchet = true` runs the
+A ratchet job is a weekly goal with a number drover measures and that may only improve. `speed-app`, `speed-build`,
+and `shrink` are reserved built-in weekly ratchet jobs enabled on every repo by default (existing `[repo.<r>.job.<name>]`
+tables override them key by key; setting a custom `cmd` on them fails config validation — rename the custom job or move
+its measurement into `.drover/ratchet/<job>.toml`); any other `[repo.<r>.job.<name>]` with `ratchet = true` runs the
 same loop. Each run files one issue instead of spawning a job lane, and skips quietly when no recipe applies. Failed
 ratchet runs back off starting at 1 hour (doubling on consecutive errors up to 1 day, capped at the job's interval)
 so broken builds do not re-benchmark every 15-minute tick yet transient failures retry without waiting a week. In
@@ -60,6 +60,7 @@ so long benchmarks never delay `nightly`, `rethink`, `hotspots`, or `setup`. A c
 | `setup` | on, daily (`close_gone = true`) | Scans declared feature needs (`crates/core/needs/*.toml`) and `<tool> setup --json`, files each required gap once into the backlog (`setup: <fleet> <item>`, never auto-queued), and auto-closes resolved gaps (`gap fixed at <sha7>`). |
 | `speed-app` | on, weekly (`ratchet`) | Runtime speed and memory ratchet ([ratchet.md](ratchet.md)); runs when `.drover/ratchet/speed-app.toml` is present and skips quietly otherwise. |
 | `speed-build` | on, weekly (`ratchet`) | Build and test wall-clock ratchet ([ratchet.md](ratchet.md)); resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust (`Cargo.toml`), TS (`package.json`), and Swift (`Package.swift`) recipes, and skips quietly otherwise. |
+| `shrink` | on, weekly (`ratchet`) | Cuts non-test source lines per detected language (absorbs retired `prune`; resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust/TS/Swift/Python/Go recipes, and skips quietly otherwise; see [ratchet.md](ratchet.md)). |
 
 A built-in job is overridden key by key under `[repo.<r>.job.<name>]`. Keys left out keep their defaults, and
 `enabled = false` switches the job off (`close_gone = false` keeps resolved `setup` issues open; `close_gone = true`

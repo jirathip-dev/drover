@@ -144,6 +144,31 @@ pub(crate) const BUILTINS: &[Builtin] = &[
         lang: Lang::Swift,
         text: include_str!("../../../../roles/ratchet/speed-build/swift.toml"),
     },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Rust,
+        text: include_str!("../../../../roles/ratchet/shrink/rust.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Ts,
+        text: include_str!("../../../../roles/ratchet/shrink/ts.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Swift,
+        text: include_str!("../../../../roles/ratchet/shrink/swift.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Python,
+        text: include_str!("../../../../roles/ratchet/shrink/python.toml"),
+    },
+    Builtin {
+        job: "shrink",
+        lang: Lang::Go,
+        text: include_str!("../../../../roles/ratchet/shrink/go.toml"),
+    },
 ];
 
 /// Read access to one tree of a repo: a checkout on disk, or a commit read through git.
@@ -426,6 +451,64 @@ noise_pct = 3
             registered.insert((b.job.to_string(), b.lang.as_str().to_string()));
         }
         assert_eq!(registered, on_disk, "BUILTINS and roles/ratchet/ must stay in sync");
+        Ok(())
+    }
+
+    #[test]
+    fn shrink_builtins_resolve_for_all_five_languages_override_and_skip() -> Result<()> {
+        for (marker, lang, expected_metric) in [
+            ("Cargo.toml", Lang::Rust, "src-lines-rust"),
+            ("package.json", Lang::Ts, "src-lines-ts"),
+            ("Package.swift", Lang::Swift, "src-lines-swift"),
+            ("pyproject.toml", Lang::Python, "src-lines-python"),
+            ("go.mod", Lang::Go, "src-lines-go"),
+        ] {
+            let tree = files(&[(marker, "")]);
+            let Resolved::Recipe { from, metrics } = resolve(&tree, "shrink")? else {
+                bail!("expected built-in shrink recipe for {marker}");
+            };
+            assert_eq!(from, Source::Builtin(vec![lang]));
+            assert_eq!(metrics.len(), 1);
+            let m = metrics.first().ok_or_else(|| anyhow::anyhow!("missing metric"))?;
+            assert_eq!(m.name, expected_metric);
+            assert_eq!(m.unit, "lines");
+            assert_eq!(m.better, Better::Lower);
+            assert_eq!(m.runs, 1);
+            assert!(m.noise_pct.abs() < f64::EPSILON);
+            assert_eq!(m.guard, Guard::Run);
+        }
+
+        // Multi-language repo resolves one metric per detected language.
+        let multi = files(&[("Cargo.toml", ""), ("package.json", "{}"), ("go.mod", "")]);
+        let Resolved::Recipe { from, metrics } = resolve(&multi, "shrink")? else {
+            bail!("expected multi-language shrink recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Rust, Lang::Ts, Lang::Go]));
+        let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["src-lines-rust", "src-lines-ts", "src-lines-go"]);
+
+        // Repo-owned `.drover/ratchet/shrink.toml` overrides language built-ins whole.
+        let custom = files(&[
+            ("Cargo.toml", ""),
+            (
+                ".drover/ratchet/shrink.toml",
+                "[[metric]]\nname = \"custom-lines\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 10\"\n",
+            ),
+        ]);
+        let Resolved::Recipe { from, metrics } = resolve(&custom, "shrink")? else {
+            bail!("expected repo override for shrink");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["custom-lines"]
+        );
+
+        // No detected language skips quietly.
+        assert_eq!(
+            resolve(&files(&[]), "shrink")?,
+            Resolved::Skip("no recipe for no detected language (add .drover/ratchet/shrink.toml)".into())
+        );
         Ok(())
     }
 

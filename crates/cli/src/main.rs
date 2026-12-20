@@ -388,6 +388,8 @@ enum TimerCmd {
 enum CliFileKind {
     /// An idea bigger than one PR: an architect issue queued by its share of the goal
     Idea,
+    /// A feature removal proposal (`shrink` only): unqueued `proposal:` issue plus owner ask `[queue it] [keep it]`
+    Removal,
 }
 
 #[derive(Subcommand)]
@@ -411,9 +413,9 @@ enum RatchetCmd {
         from: u64,
         #[arg(long, value_enum)]
         kind: CliFileKind,
-        /// The idea's estimated share of the goal: `40x`, `50%` or `all`
+        /// The idea's estimated share of the goal: `40x`, `50%` or `all` (required for `--kind idea`)
         #[arg(long)]
-        share: String,
+        share: Option<String>,
         #[arg(long)]
         title: String,
         #[arg(long)]
@@ -499,7 +501,7 @@ enum BenchCmd {
 
 #[derive(Subcommand)]
 enum JobsCmd {
-    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, then configured jobs)
+    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, `shrink`, then configured jobs)
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -1361,6 +1363,7 @@ async fn main() -> Result<()> {
                 title,
                 body_file,
             } => {
+                let share = share.ok_or_else(|| anyhow::anyhow!("--kind idea requires --share <x>"))?;
                 let body = std::fs::read_to_string(&body_file)?;
                 let filed = drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
                 if cli.json {
@@ -1374,6 +1377,28 @@ async fn main() -> Result<()> {
                     println!(
                         "filed #{} ({} idea, {}): queued {place}",
                         filed.issue, filed.job, filed.share
+                    );
+                }
+            }
+            RatchetCmd::File {
+                repo,
+                from,
+                kind: CliFileKind::Removal,
+                share,
+                title,
+                body_file,
+            } => {
+                if share.is_some() {
+                    anyhow::bail!("--share only applies to --kind idea");
+                }
+                let body = std::fs::read_to_string(&body_file)?;
+                let filed = drover_core::ratchet::file::file_removal(&svc, &repo, from, &title, &body, "cli")?;
+                if cli.json {
+                    print_json(&filed)?;
+                } else {
+                    println!(
+                        "filed #{} ({}, unqueued; owner ask {})",
+                        filed.issue, filed.title, filed.ask_id
                     );
                 }
             }

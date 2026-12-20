@@ -1,0 +1,11 @@
+# Built-in shrink metric for Python repositories (pyproject.toml): non-test source lines.
+
+[[metric]]
+name = "src-lines-python"
+unit = "lines"
+better = "lower"
+measure = "git rev-parse --git-dir >/dev/null && git ls-files -z -- ':(glob)**/*.py' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/test/**' ':(exclude,glob)**/.venv/**' ':(exclude,glob)**/venv/**' ':(exclude,glob)**/build/**' ':(exclude,glob)**/dist/**' ':(exclude,glob)**/test_*.py' ':(exclude,glob)**/*_test.py' ':(exclude,glob)**/conftest.py' | xargs -0 grep -ha '' -- 2>/dev/null | wc -l | tr -d ' '"
+runs = 1
+noise_pct = 0
+guard = "run"
+budget_secs = 60

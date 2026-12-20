@@ -326,6 +326,27 @@ pub(crate) fn record_idea(
     Ok(())
 }
 
+/// Record a feature removal proposal `drover ratchet file --kind removal` filed.
+pub(crate) fn record_removal(
+    store: &Store,
+    repo: &str,
+    job: &str,
+    from: u64,
+    issue: u64,
+    title: &str,
+    ask_id: &str,
+    actor: &str,
+) -> Result<()> {
+    store.append_event(
+        repo,
+        Some(issue),
+        FILED,
+        actor,
+        &json!({"kind": "removal", "job": job, "from": from, "issue": issue, "title": title, "ask_id": ask_id}),
+    )?;
+    Ok(())
+}
+
 fn ideas_in(events: &[EventRecord]) -> Ideas {
     events
         .iter()

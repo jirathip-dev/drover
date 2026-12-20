@@ -1,0 +1,11 @@
+# Built-in shrink metric for Swift repositories (Package.swift): non-test source lines.
+
+[[metric]]
+name = "src-lines-swift"
+unit = "lines"
+better = "lower"
+measure = "git rev-parse --git-dir >/dev/null && git ls-files -z -- ':(glob)**/*.swift' ':(exclude,glob)**/Tests/**' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/.build/**' ':(exclude,glob)**/*Tests.swift' ':(exclude,glob)**/*Test.swift' ':(exclude,glob)**/Package.swift' | xargs -0 grep -ha '' -- 2>/dev/null | wc -l | tr -d ' '"
+runs = 1
+noise_pct = 0
+guard = "run"
+budget_secs = 60

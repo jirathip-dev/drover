@@ -738,6 +738,8 @@ impl DroverService {
         let ask = self.with_store(|s| s.answer_ask(id, choice, actor))?;
         if ask.kind == crate::signal::SIGNAL_ASK_KIND {
             self.apply_signal_ask_answer(&ask, actor);
+        } else if ask.kind == crate::ratchet::file::REMOVAL_ASK_KIND {
+            crate::ratchet::file::apply_removal_ask_answer(self, &ask, actor);
         }
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);

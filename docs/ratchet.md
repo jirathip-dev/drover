@@ -1,22 +1,24 @@
 # Ratchet jobs
 
 A ratchet job is a weekly job with a number drover measures and that may only improve: speed, src lines, bugs
-covered, invariants checked. Slices S1, S2, S4, and S5 of [the ADR](architecture/ratchet-jobs/README.md) are live: the
+covered, invariants checked. Slices S1, S2, and S4–S6 of [the ADR](architecture/ratchet-jobs/README.md) are live: the
 recipe loader, measurements, held values, the `ratchet` check part, refusals, `drover ratchet`, `drover bench`, the
-shared role prompt (`roles/ratchet.md`), the gap registry and daily `setup` job, and the built-in weekly `speed-app`
-and `speed-build` jobs with their prompts and recipes. The Setup UI screen (S3) and `shrink`, `bug-tests`, `invariants`,
-and the network leg come in S6–S9.
+shared role prompt (`roles/ratchet.md`), the gap registry and daily `setup` job, and the built-in weekly `speed-app`,
+`speed-build`, and `shrink` (absorbing `prune`) jobs with their prompts and recipes. The Setup UI screen (S3) and
+`bug-tests`, `invariants`, and the network leg come in S7–S9.
 
 ## Built-in and configured ratchet jobs
 
-`speed-app` and `speed-build` are built-in weekly (`604800s`) ratchet jobs with `playbook = "perf"`, enabled on every
-repo by default and overridable key by key under `[repo.<r>.job.<name>]` (`enabled = false` switches one off; setting
-a custom `cmd` on a built-in ratchet job name is refused):
+`speed-app`, `speed-build`, and `shrink` are built-in weekly (`604800s`) ratchet jobs enabled on every repo by default
+and overridable key by key under `[repo.<r>.job.<name>]` (`enabled = false` switches one off; setting a custom `cmd` on
+a built-in ratchet job name is refused). `shrink` absorbs the retired `prune` job (`[repo.<r>.job.prune]` is a config
+load error naming `shrink`):
 
-| Job | Role prompt | Recipe resolution |
-|---|---|---|
-| `speed-app` | `roles/speed-app.md` | Repo-owned `.drover/ratchet/speed-app.toml` only (skips quietly without one). Drover's own recipe measures `idle-pass-mem` and `status-ms` via `cargo run --release -q -p drover -- bench ...`. |
-| `speed-build` | `roles/speed-build.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in language recipes in `roles/ratchet/speed-build/{rust,ts,swift}.toml` (skips quietly when none apply). |
+| Job | Playbook | Role prompt | Recipe resolution |
+|---|---|---|---|
+| `speed-app` | `perf` | `roles/speed-app.md` | Repo-owned `.drover/ratchet/speed-app.toml` only (skips quietly without one). Drover's own recipe measures `idle-pass-mem` and `status-ms` via `cargo run --release -q -p drover -- bench ...`. |
+| `speed-build` | `perf` | `roles/speed-build.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in language recipes in `roles/ratchet/speed-build/{rust,ts,swift}.toml` (skips quietly when none apply). |
+| `shrink` | `refactor` | `roles/shrink.md` | Repo-owned `.drover/ratchet/<job>.toml` override, or built-in language src-line recipes in `roles/ratchet/shrink/{rust,ts,swift,python,go}.toml` (`guard = "run"`, skips quietly when none apply). |
 
 Any other configured job with `ratchet = true` runs the same weekly ratchet loop:
 
@@ -50,6 +52,11 @@ killed when it exits.
 (`Cargo.toml` rust, `package.json` ts, `Package.swift` swift, `pyproject.toml` python, `go.mod` go) plus the job's
 `any` recipe apply. With neither, the job skips.
 
+Built-in `shrink` recipes (`roles/ratchet/shrink/{rust,ts,swift,python,go}.toml`) count tracked non-test source lines
+using `git ls-files` pathspec filters (`runs = 1`, `noise_pct = 0`, `guard = "run"`, `better = "lower"`). Because
+`guard = "run"` (owner decision `q6844`), source-line counts gate only `shrink`'s own PRs (and PRs linked to a
+`shrink` idea); any slip from feature PRs is recorded and restored by the next weekly `shrink` run.
+
 ```toml
 [[metric]]
 name = "status-ms"           # [a-z0-9-], unique in the job
@@ -82,6 +89,7 @@ A refusal makes the check red, so it comes back as an ordinary fix round with th
 | `RATCHET_WORSE` | a metric is past its band in the wrong direction (any PR the part runs on) |
 | `RATCHET_FLAT` | a ratchet job's PR moved no metric past its band and names no idea, or names one that isn't a filed idea of this repo |
 | `RATCHET_AIM` | a ratchet job's PR has no valid `Whole goal:` line (below) |
+| `RATCHET_LANE` | `drover ratchet file` called from a non-ratchet or closed issue, or with a kind that job may not file (`removal` is `shrink`-only) |
 | `NO_BASELINE` | a `playbook = "perf"` job's PR has no ratchet row at its head |
 
 A PR naming `Idea: #N` may leave every metric flat; it is still never allowed worse. When a PR merges, each metric
@@ -107,13 +115,18 @@ followed by a fenced command and its fenced output.
 
 ```sh
 drover ratchet ls drover                                     # each ratchet job: its skip line or held values
-drover ratchet measure drover --job speed-app --metric status-ms   # a lane's own before/after; records nothing
-drover ratchet file drover 3320 --kind idea --share 40x --title "drive: projections in state.db" --body-file plan.md
+drover ratchet measure drover --job shrink                   # a lane's own before/after; records nothing
+drover ratchet file drover 3320 --kind idea --share 50% --title "collapse duplicate host codecs" --body-file plan.md
+drover ratchet file drover 3320 --kind removal --title "remove legacy phone view" --body-file why.md
 ```
 
-`file` works only from an issue a ratchet job filed. It files the idea with the repo's architect label, queues it,
-and records `ratchet-filed`. Ideas of 10x or more (half the code, or `all`) go ahead of every other queued idea, the
-rest after them; each group is ordered by share, biggest first. Other queue entries keep their places.
+`file` works only from an open issue a ratchet job filed (`RATCHET_LANE` otherwise):
+
+- `--kind idea --share <x>`: files the idea with the repo's architect label, queues it, and records `ratchet-filed`.
+  Ideas of 10x or more (half the code, or `all`) go ahead of every other queued idea, the rest after them; each
+  group is ordered by share, biggest first. Other queue entries keep their places.
+- `--kind removal` (`shrink` only): files an unqueued `proposal: <title>` issue and opens one owner ask
+  (`[queue it] [keep it]`). Answering `queue it` enqueues the proposal; answering `keep it` closes it on the host.
 
 ## Setup gaps and the daily `setup` job (S2)
 
@@ -140,7 +153,7 @@ drover setup ls --repo drover                                # read-only view fr
 drover ratchet setup --repo drover                           # same read-only view (or pass --scan / --items)
 ```
 
-## Not yet in S1–S2, S4–S5
+## Not yet landed
 
-The Setup UI screen (S3), the remaining ratchet jobs and built-in recipes (`shrink` S6, `bug-tests` S7,
-`invariants` S8), `--kind removal` and `--kind counterexample`, `RATCHET_LANE`, and the network leg (S9).
+The Setup UI screen (S3), the remaining ratchet jobs and built-in recipes (`bug-tests` S7, `invariants` S8),
+`--kind counterexample`, and the network leg (S9).
