@@ -99,8 +99,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(git_raw(dir, args)?.trim().to_string())
 }
 
-/// `git args` in `dir`: its stdout as is.
-fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
+/// `git args` in `dir`: its raw stdout bytes.
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -113,7 +113,12 @@ fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+/// `git args` in `dir`: its stdout as is.
+fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).into_owned())
 }
 
 /// The commit checked out in `dir`, or `unknown`.
@@ -136,15 +141,191 @@ pub(crate) fn drover_exe() -> String {
     std::env::current_exe().map_or_else(|_| "drover".into(), |p| p.display().to_string())
 }
 
-/// One commit's files, read through `git show` in a checkout.
+const MAX_GIT_SYMLINK_HOPS: usize = 8;
+
+enum GitTreeEntry {
+    File(String),
+    Symlink(String),
+    Tree,
+    Other,
+}
+
+fn parse_ls_tree_entry(raw: &[u8], expected_path: &str) -> Option<GitTreeEntry> {
+    let record = raw.split(|&b| b == 0).next().filter(|r| !r.is_empty())?;
+    let tab = record.iter().position(|&b| b == b'\t')?;
+    let header = std::str::from_utf8(record.get(..tab)?).ok()?;
+    let path = std::str::from_utf8(record.get(tab.saturating_add(1)..)?).ok()?;
+    if path != expected_path {
+        return None;
+    }
+    let mut parts = header.split_whitespace();
+    let mode = parts.next()?;
+    let kind = parts.next()?;
+    let oid = parts.next()?;
+    match (mode, kind) {
+        ("100644" | "100755", "blob") => Some(GitTreeEntry::File(oid.to_string())),
+        ("120000", "blob") => Some(GitTreeEntry::Symlink(oid.to_string())),
+        ("040000", "tree") => Some(GitTreeEntry::Tree),
+        _ => Some(GitTreeEntry::Other),
+    }
+}
+
+fn normalize_git_rel_path(base_dir: &[String], target: &str) -> Option<Vec<String>> {
+    if target.is_empty() || target.starts_with('/') {
+        return None;
+    }
+    let mut parts = base_dir.to_vec();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            normal => parts.push(normal.to_string()),
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn strict_rel_parts(path: &str) -> Result<Vec<&str>> {
+    let parts: Vec<&str> = Path::new(path)
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(seg) => seg
+                .to_str()
+                .ok_or_else(|| anyhow!("invalid relative config path `{path}`")),
+            _ => bail!("invalid relative config path `{path}`"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if parts.is_empty() {
+        bail!("invalid relative config path `{path}`");
+    }
+    Ok(parts)
+}
+
+/// One commit's files, read through git in a checkout.
 pub(crate) struct GitTree<'a> {
     pub dir: &'a Path,
     pub sha: &'a str,
 }
 
+impl GitTree<'_> {
+    fn ls_entry(&self, rel: &str) -> Result<Option<GitTreeEntry>> {
+        let raw = git_bytes(self.dir, &["--literal-pathspecs", "ls-tree", "-z", self.sha, "--", rel])?;
+        Ok(parse_ls_tree_entry(&raw, rel))
+    }
+
+    fn read_blob(&self, oid: &str) -> Result<Vec<u8>> {
+        git_bytes(self.dir, &["cat-file", "blob", oid])
+    }
+
+    fn expand_symlink(&self, dir_parts: &[String], oid: &str, rest: &[String]) -> Result<Option<Vec<String>>> {
+        let raw = self.read_blob(oid)?;
+        let Ok(target) = std::str::from_utf8(&raw) else {
+            return Ok(None);
+        };
+        let Some(mut resolved) = normalize_git_rel_path(dir_parts, target) else {
+            return Ok(None);
+        };
+        resolved.extend(rest.iter().cloned());
+        Ok(Some(resolved))
+    }
+
+    fn expand_symlink_parent(&self, parts: &[String]) -> Result<Option<Vec<String>>> {
+        for i in 1..parts.len() {
+            let prefix = parts.get(..i).unwrap_or(&[]).join("/");
+            match self.ls_entry(&prefix)? {
+                Some(GitTreeEntry::Symlink(oid)) => {
+                    let parent = parts.get(..i.saturating_sub(1)).unwrap_or(&[]);
+                    let rest = parts.get(i..).unwrap_or(&[]);
+                    return self.expand_symlink(parent, &oid, rest);
+                }
+                Some(GitTreeEntry::Tree) => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve `path` through intra-repo symlinks to a regular-file blob OID, or `Ok(None)` if absent/non-file.
+    fn resolve_blob(&self, path: &str) -> Result<Option<String>> {
+        let Some(mut parts) = normalize_git_rel_path(&[], path) else {
+            return Ok(None);
+        };
+        for _ in 0..=MAX_GIT_SYMLINK_HOPS {
+            let joined = parts.join("/");
+            match self.ls_entry(&joined)? {
+                Some(GitTreeEntry::File(oid)) => return Ok(Some(oid)),
+                Some(GitTreeEntry::Symlink(oid)) => {
+                    let parent = parts.get(..parts.len().saturating_sub(1)).unwrap_or(&[]);
+                    let Some(next) = self.expand_symlink(parent, &oid, &[])? else {
+                        return Ok(None);
+                    };
+                    parts = next;
+                }
+                Some(GitTreeEntry::Tree | GitTreeEntry::Other) => return Ok(None),
+                None => {
+                    let Some(expanded) = self.expand_symlink_parent(&parts)? else {
+                        return Ok(None);
+                    };
+                    parts = expanded;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_recipe_strict(&self, path: &str) -> Result<Option<String>> {
+        let parts = strict_rel_parts(path)?;
+        for i in 1..parts.len() {
+            let prefix = parts.get(..i).unwrap_or(&[]).join("/");
+            match self.ls_entry(&prefix)? {
+                None => return Ok(None),
+                Some(GitTreeEntry::Tree) => {}
+                Some(GitTreeEntry::Symlink(_)) => bail!("refusing to follow symlink at {prefix}"),
+                Some(_) => bail!("expected directory at {prefix}"),
+            }
+        }
+        let joined = parts.join("/");
+        let oid = match self.ls_entry(&joined)? {
+            None => return Ok(None),
+            Some(GitTreeEntry::File(oid)) => oid,
+            Some(_) => bail!("refusing to read non-regular file {joined}"),
+        };
+        let max = crate::setup_scan::MAX_CHECKOUT_CONFIG_BYTES;
+        let size = git(self.dir, &["cat-file", "-s", &oid])?
+            .parse::<usize>()
+            .with_context(|| format!("parsing blob size for {joined}"))?;
+        if size > max {
+            bail!("{joined} exceeds max size ({max} bytes)");
+        }
+        let bytes = self.read_blob(&oid)?;
+        if bytes.len() > max {
+            bail!("{joined} exceeds max size ({max} bytes)");
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .with_context(|| format!("invalid UTF-8 in {joined}"))
+    }
+}
+
 impl Tree for GitTree<'_> {
-    fn read(&self, path: &str) -> Option<String> {
-        git(self.dir, &["show", &format!("{}:{path}", self.sha)]).ok()
+    fn exists(&self, path: &str) -> bool {
+        self.resolve_blob(path).ok().flatten().is_some()
+    }
+
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        let Some(oid) = self.resolve_blob(path)? else {
+            return Ok(None);
+        };
+        let bytes = self.read_blob(&oid)?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .with_context(|| format!("invalid UTF-8 in {path}"))
+    }
+
+    fn read_recipe(&self, path: &str) -> Result<Option<String>> {
+        self.read_recipe_strict(path)
     }
 }
 

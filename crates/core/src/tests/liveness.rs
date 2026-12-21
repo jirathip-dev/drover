@@ -47,6 +47,8 @@ fn acct(name: &str, state: &str) -> AccountInfo {
         name: name.into(),
         state: state.into(),
         limited_until: None,
+        used_pct: None,
+        resets_at: None,
         max_used_pct: None,
         left_pct: None,
         windows: Vec::new(),

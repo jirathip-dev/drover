@@ -20,4 +20,5 @@ tokio.workspace = true
 tokio-stream.workspace = true
 
 [dev-dependencies]
+drover-core = { workspace = true, features = ["test-support"] }
 tower.workspace = true

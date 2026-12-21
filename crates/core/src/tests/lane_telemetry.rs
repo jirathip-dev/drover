@@ -51,6 +51,7 @@ fn queue_entry(repo: &str, issue: u64, position: i64, stage: IssueStage) -> Queu
         lane: None,
         pr_number: None,
         pr_url: None,
+        pr_draft: false,
         issue_url: None,
         title: None,
         head_sha: None,

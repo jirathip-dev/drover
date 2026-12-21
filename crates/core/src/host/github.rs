@@ -66,12 +66,23 @@ impl GithubHost {
     }
 
     fn map_pr(&self, p: GhPr) -> HostPr {
+        let expected_slug = slug_from_pr_url(&p.url);
+        let expected = expected_slug.as_deref().unwrap_or(&self.slug);
         let url = if p.url.is_empty() {
             format!("{}/pull/{}", self.web_base, p.number)
         } else {
             p.url
         };
         let mergeable = !matches!(p.mergeable.as_deref(), Some("CONFLICTING"));
+        let same_repo = p.is_cross_repository == Some(false)
+            && p.head_repository_owner
+                .as_ref()
+                .zip(p.head_repository.as_ref())
+                .is_some_and(|(owner, repo)| {
+                    let owner = owner.login.trim();
+                    let name = repo.name.trim();
+                    !owner.is_empty() && !name.is_empty() && format!("{owner}/{name}").eq_ignore_ascii_case(expected)
+                });
         HostPr {
             number: p.number,
             issue: None,
@@ -81,12 +92,18 @@ impl GithubHost {
             head_branch: p.head_ref_name,
             head_sha: p.head_ref_oid,
             base_branch: p.base_ref_name,
+            same_repo,
             mergeable,
             draft: p.is_draft,
             url,
+            author: p.author.map(|a| a.login).filter(|s| !s.is_empty()),
+            updated_at: super::parse_rfc3339(&p.updated_at).unwrap_or(0),
         }
     }
 }
+
+/// `--json` fields requested from `gh pr list` and `gh pr view`.
+const GH_PR_JSON_FIELDS: &str = "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,isCrossRepository,headRepository,headRepositoryOwner,url,author,updatedAt";
 
 /// `--limit` of a bounded `gh issue/pr list`: one page, for the per-tick callers.
 const GH_PAGE_LIMIT: &str = "100";
@@ -110,6 +127,13 @@ impl GithubHost {
         ])?;
         let items: Vec<GhIssue> = serde_json::from_str(&raw)?;
         Ok(items.into_iter().map(|i| self.map_issue(i)).collect())
+    }
+
+    fn pr_list(&self, state: &str, limit: &str) -> Result<Vec<HostPr>> {
+        let args = pr_list_args(&self.slug, state, limit);
+        let raw = Self::gh(&args)?;
+        let items: Vec<GhPr> = serde_json::from_str(&raw)?;
+        Ok(items.into_iter().map(|p| self.map_pr(p)).collect())
     }
 }
 
@@ -203,34 +227,16 @@ impl RepoHost for GithubHost {
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
-        let state = if open_only { "open" } else { "all" };
-        let raw = Self::gh(&[
-            "pr",
-            "list",
-            "-R",
-            &self.slug,
-            "--state",
-            state,
-            "--limit",
-            GH_PAGE_LIMIT,
-            "--json",
-            "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
-        ])?;
-        let items: Vec<GhPr> = serde_json::from_str(&raw)?;
-        Ok(items.into_iter().map(|p| self.map_pr(p)).collect())
+        self.pr_list(if open_only { "open" } else { "all" }, GH_PAGE_LIMIT)
+    }
+
+    fn list_open_prs(&self) -> Result<Vec<HostPr>> {
+        self.pr_list("open", GH_ALL_LIMIT)
     }
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
         let n = number.to_string();
-        let raw = Self::gh(&[
-            "pr",
-            "view",
-            &n,
-            "-R",
-            &self.slug,
-            "--json",
-            "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,url",
-        ])?;
+        let raw = Self::gh(&["pr", "view", &n, "-R", &self.slug, "--json", GH_PR_JSON_FIELDS])?;
         let item: GhPr = serde_json::from_str(&raw)?;
         Ok(self.map_pr(item))
     }
@@ -252,6 +258,12 @@ impl RepoHost for GithubHost {
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
         let args = pr_edit_args(&self.slug, pr_number, title, body);
         let _ = Self::gh(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(())
+    }
+
+    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
+        let n = pr_number.to_string();
+        let _ = Self::gh(&["pr", "ready", &n, "-R", &self.slug])?;
         Ok(())
     }
 
@@ -332,6 +344,18 @@ struct GhLabel {
 }
 
 #[derive(Deserialize)]
+struct GhAuthor {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct GhRepo {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhIssue {
     number: u64,
@@ -360,7 +384,17 @@ struct GhPr {
     #[serde(default)]
     is_draft: bool,
     #[serde(default)]
+    is_cross_repository: Option<bool>,
+    #[serde(default)]
+    head_repository: Option<GhRepo>,
+    #[serde(default)]
+    head_repository_owner: Option<GhAuthor>,
+    #[serde(default)]
     url: String,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    updated_at: String,
 }
 
 #[derive(Deserialize)]
@@ -414,10 +448,51 @@ fn pr_edit_args(slug: &str, number: u64, title: Option<&str>, body: Option<&str>
     args
 }
 
+/// `gh pr list` args for `slug`, `state` (`"open"` / `"all"`), and `--limit`.
+fn pr_list_args<'a>(slug: &'a str, state: &'a str, limit: &'a str) -> [&'a str; 10] {
+    [
+        "pr",
+        "list",
+        "-R",
+        slug,
+        "--state",
+        state,
+        "--limit",
+        limit,
+        "--json",
+        GH_PR_JSON_FIELDS,
+    ]
+}
+
+/// Extract canonical `owner/repo` from a GitHub pull request URL (`https://<host>/<owner>/<repo>/pull/<n>`).
+fn slug_from_pr_url(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let mut parts = rest.split('/').filter(|s| !s.is_empty());
+    let _host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let kind = parts.next()?;
+    (kind == "pull").then(|| format!("{owner}/{repo}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{add_labels_args, is_missing_label, pr_edit_args, GhIssue, GithubHost};
+    use super::{
+        add_labels_args, is_missing_label, pr_edit_args, pr_list_args, GhIssue, GhPr, GithubHost, GH_ALL_LIMIT,
+        GH_PAGE_LIMIT,
+    };
     use anyhow::Result;
+
+    #[test]
+    fn pr_list_args_uses_unbounded_open_state_for_discovery() {
+        let open_all = pr_list_args("o/r", "open", GH_ALL_LIMIT);
+        assert_eq!(
+            open_all.get(4..8),
+            Some(["--state", "open", "--limit", "1000000"].as_slice())
+        );
+        let bounded = pr_list_args("o/r", "all", GH_PAGE_LIMIT);
+        assert_eq!(bounded.get(4..8), Some(["--state", "all", "--limit", "100"].as_slice()));
+    }
 
     #[test]
     fn a_pr_edit_passes_the_body_and_an_optional_title() {
@@ -478,6 +553,45 @@ mod tests {
         let issues: Vec<_> = items.into_iter().map(|i| host.map_issue(i)).collect();
         let created: Vec<i64> = issues.iter().map(|i| i.created_at).collect();
         assert_eq!(created, vec![1_796_119_200]);
+        Ok(())
+    }
+
+    #[test]
+    fn gh_pr_json_verifies_same_repo_and_rejects_forks_or_missing_identity() -> Result<()> {
+        let host = GithubHost {
+            slug: "o/r".to_string(),
+            web_base: "https://github.com/o/r".to_string(),
+        };
+        let same_raw = r#"{"number":1,"title":"Same","body":"Fixes #1","state":"OPEN","headRefName":"feat/1",
+            "headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"staging",
+            "isCrossRepository":false,"headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}"#;
+        let fork_raw = r#"{"number":2,"title":"Fork","body":"Fixes #1","state":"OPEN","headRefName":"feat/1",
+            "headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","baseRefName":"staging",
+            "isCrossRepository":true,"headRepository":{"name":"r"},"headRepositoryOwner":{"login":"forker"}}"#;
+        let deleted_fork_raw = r#"{"number":3,"title":"Deleted","body":"Fixes #1","state":"OPEN","headRefName":"feat/1",
+            "headRefOid":"cccccccccccccccccccccccccccccccccccccccc","baseRefName":"staging",
+            "isCrossRepository":false,"headRepository":null,"headRepositoryOwner":null}"#;
+        let missing_raw = r#"{"number":4,"title":"Missing","body":"Fixes #1","state":"OPEN","headRefName":"feat/1",
+            "headRefOid":"dddddddddddddddddddddddddddddddddddddddd","baseRefName":"staging"}"#;
+        let renamed_raw = r#"{"number":5,"title":"Renamed","body":"Fixes #1","state":"OPEN","headRefName":"feat/1",
+            "headRefOid":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","baseRefName":"staging",
+            "url":"https://github.com/new-org/new-repo/pull/5",
+            "isCrossRepository":false,"headRepository":{"name":"new-repo"},"headRepositoryOwner":{"login":"new-org"}}"#;
+        let mismatched_head_raw = r#"{"number":6,"title":"Mismatch","body":"Fixes #1","state":"OPEN","headRefName":"feat/1",
+            "headRefOid":"ffffffffffffffffffffffffffffffffffffffff","baseRefName":"staging",
+            "url":"https://github.com/new-org/new-repo/pull/6",
+            "isCrossRepository":false,"headRepository":{"name":"new-repo"},"headRepositoryOwner":{"login":"forker"}}"#;
+
+        assert!(host.map_pr(serde_json::from_str::<GhPr>(same_raw)?).same_repo);
+        assert!(!host.map_pr(serde_json::from_str::<GhPr>(fork_raw)?).same_repo);
+        assert!(!host.map_pr(serde_json::from_str::<GhPr>(deleted_fork_raw)?).same_repo);
+        assert!(!host.map_pr(serde_json::from_str::<GhPr>(missing_raw)?).same_repo);
+        assert!(host.map_pr(serde_json::from_str::<GhPr>(renamed_raw)?).same_repo);
+        assert!(
+            !host
+                .map_pr(serde_json::from_str::<GhPr>(mismatched_head_raw)?)
+                .same_repo
+        );
         Ok(())
     }
 }

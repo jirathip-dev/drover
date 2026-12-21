@@ -34,6 +34,7 @@ fn app_state(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) ->
         events_tx,
         ui_dir,
         kicks: Arc::new(kick::Kicks::default()),
+        job_watch_poll: api::DEFAULT_JOB_WATCH_POLL,
     }
 }
 
@@ -802,12 +803,16 @@ mod tests {
             "/api/v1/queue",
             "/api/v1/asks",
             "/api/v1/stats",
+            "/api/v1/jobs",
         ] {
             let answered = tokio::time::timeout(Duration::from_secs(1), call(&app, "GET", uri, None)).await;
             let (code, body) = answered.map_err(|_| anyhow::anyhow!("{uri} hung behind the drive"))??;
             assert_eq!(code, StatusCode::OK, "{uri}: {body}");
             if uri == "/api/v1/queue" {
                 assert_eq!(body.as_array().map_or(0, Vec::len), 1, "{body}");
+            }
+            if uri == "/api/v1/jobs" {
+                assert!(body.as_array().is_some_and(|a| !a.is_empty()), "{body}");
             }
         }
 
@@ -970,32 +975,55 @@ mod tests {
         Ok(())
     }
 
-    fn account_row(name: &str, state: &str, window: Option<(&str, u32, u64)>) -> drover_core::model::AccountInfo {
-        let max_used_pct = window.map(|(_, pct, _)| pct);
-        let windows = window
-            .map(|(label, used_pct, resets_at)| drover_core::model::UsageWindow {
-                label: label.into(),
-                used_pct,
-                resets_at: Some(resets_at),
-            })
-            .into_iter()
-            .collect();
+    fn account_row(
+        name: &str,
+        state: &str,
+        raw_windows: &[(&str, u32, Option<u64>)],
+    ) -> drover_core::model::AccountInfo {
+        let windows = drover_core::model::normalize_windows(
+            raw_windows
+                .iter()
+                .map(|&(id, used_pct, resets_at)| drover_core::model::QuotaWindow::new(id, used_pct, resets_at))
+                .collect(),
+        );
+        let binding = drover_core::model::binding_window(&windows);
+        let used_pct = binding.map(|w| w.used_pct);
+        let resets_at = binding.and_then(|w| w.resets_at);
         drover_core::model::AccountInfo {
             name: name.into(),
             state: state.into(),
             limited_until: None,
-            max_used_pct,
-            left_pct: max_used_pct.map(|p| 100_u32.saturating_sub(p)),
+            used_pct,
+            resets_at,
+            max_used_pct: used_pct,
+            left_pct: used_pct.map(|p| 100_u32.saturating_sub(p)),
             windows,
             ending: false,
             runs: 0,
         }
     }
 
+    fn assert_dual_window_account(body: &Value, idx: usize, used_pct: u32, resets_at: u64, second_used_pct: u32) {
+        let base = format!("/accounts/{idx}/accounts/0");
+        assert_eq!(body.pointer(&format!("{base}/used_pct")), Some(&json!(used_pct)));
+        assert_eq!(body.pointer(&format!("{base}/max_used_pct")), Some(&json!(used_pct)));
+        assert_eq!(
+            body.pointer(&format!("{base}/left_pct")),
+            Some(&json!(100_u32.saturating_sub(used_pct)))
+        );
+        assert_eq!(body.pointer(&format!("{base}/resets_at")), Some(&json!(resets_at)));
+        assert_eq!(body.pointer(&format!("{base}/windows/0/id")), Some(&json!("5h")));
+        assert_eq!(body.pointer(&format!("{base}/windows/0/label")), Some(&json!("5h")));
+        assert_eq!(body.pointer(&format!("{base}/windows/1/id")), Some(&json!("7d")));
+        assert_eq!(
+            body.pointer(&format!("{base}/windows/1/used_pct")),
+            Some(&json!(second_used_pct))
+        );
+    }
+
     #[tokio::test]
     async fn status_endpoint_returns_all_signed_in_providers_with_windows() -> Result<()> {
-        let mut repos = std::collections::BTreeMap::new();
-        repos.insert(
+        let repos = std::collections::BTreeMap::from([(
             "demo".to_string(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
@@ -1003,20 +1031,30 @@ mod tests {
                 agent: "claude".into(),
                 ..RepoConfig::default()
             },
-        );
+        )]);
         let fake_host = FakeHost::new();
         let lanes = Arc::new(FakeLaneRunner::new());
         lanes.with_state(|s| {
-            s.accounts.insert(
-                "antigravity-acp".into(),
-                vec![account_row("work", "signed_in", Some(("quota", 5, 1_797_742_511)))],
+            let ag = account_row(
+                "work",
+                "signed_in",
+                &[("7d", 5, Some(1_798_200_000)), ("5h", 19, Some(1_797_742_511))],
             );
-            s.accounts.insert(
-                "codex".into(),
-                vec![account_row("guyjrt", "signed_in", Some(("7d", 0, 1_798_330_355)))],
+            let cl = account_row(
+                "guyjrt",
+                "signed_in",
+                &[("5h", 25, Some(1_797_740_000)), ("7d", 88, Some(1_798_174_800))],
             );
+            let cx = account_row(
+                "guyjrt",
+                "signed_in",
+                &[("5h", 10, Some(1_797_750_000)), ("7d", 42, Some(1_798_330_355))],
+            );
+            s.accounts.insert("antigravity-acp".into(), vec![ag]);
+            s.accounts.insert("claude".into(), vec![cl]);
+            s.accounts.insert("codex".into(), vec![cx]);
             s.accounts
-                .insert("gemini".into(), vec![account_row("default", "signed_out", None)]);
+                .insert("gemini".into(), vec![account_row("default", "signed_out", &[])]);
         })?;
         let svc = Arc::new(DroverService::with_components(
             Config {
@@ -1039,15 +1077,9 @@ mod tests {
             .filter_map(|p| p.get("provider").and_then(Value::as_str))
             .collect();
         assert_eq!(providers, vec!["antigravity-acp", "claude", "codex"]);
-        assert_eq!(body.pointer("/accounts/0/accounts/0/left_pct"), Some(&json!(95)));
-        assert_eq!(
-            body.pointer("/accounts/0/accounts/0/windows/0/label"),
-            Some(&json!("quota"))
-        );
-        assert_eq!(
-            body.pointer("/accounts/0/accounts/0/windows/0/resets_at"),
-            Some(&json!(1_797_742_511_u64))
-        );
+        assert_dual_window_account(&body, 0, 19, 1_797_742_511, 5);
+        assert_dual_window_account(&body, 1, 88, 1_798_174_800, 88);
+        assert_dual_window_account(&body, 2, 42, 1_798_330_355, 42);
         Ok(())
     }
 
@@ -1305,6 +1337,853 @@ mod tests {
         assert_eq!(body.get("done_hours"), Some(&json!(72)));
         assert_eq!(body.get("items").and_then(Value::as_array).map(Vec::len), Some(1));
         assert_eq!(body.get("recent_done").and_then(Value::as_array).map(Vec::len), Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_status_surfaces_external_prs_and_adopt_endpoints() -> Result<()> {
+        let (svc, host) = demo_service(Store::open_memory()?, Arc::new(FakeLaneRunner::new()));
+        let i1 = host.create_issue("Draft PR issue", "body", &[])?;
+        let i2 = host.create_issue("Adopt endpoint issue", "body", &[])?;
+        let pr_draft = host.create_pr("Outside draft", "Closes #1", "t3/draft-1", "staging")?;
+        host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr_draft.number) {
+                p.draft = true;
+                p.author = Some("t3-code".into());
+                p.updated_at = 1_700_000_200;
+            }
+        })?;
+        let pr_ready = host.create_pr("Outside ready", "Closes #2", "codex/ready-2", "staging")?;
+        let pr_wrong = host.create_pr("Wrong base", "Closes #2", "ext/main-2", "main")?;
+        let (app, _) = build_router(svc);
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.pointer("/repos/0/external_prs")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(3)
+        );
+        assert_eq!(body.pointer("/repos/0/external_prs/0/draft"), Some(&json!(true)));
+        assert_eq!(body.pointer("/repos/0/external_prs/0/issue"), Some(&json!(i1.number)));
+        assert_eq!(body.pointer("/repos/0/external_prs/0/author"), Some(&json!("t3-code")));
+
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/api/v1/queue",
+            Some(json!({"repo": "demo", "issue": i1.number, "spike": true, "from_pr": pr_draft.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/queue/adopt",
+            Some(json!({"repo": "demo", "issue": i2.number, "pr": pr_wrong.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.contains("BASE_MISMATCH")));
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/queue/adopt",
+            Some(json!({"repo": "demo", "issue": i2.number, "pr": pr_ready.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("pr_number"), Some(&json!(pr_ready.number)));
+        assert_eq!(body.get("pr_draft"), Some(&json!(false)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_pr_ready_endpoint_clears_draft_state() -> Result<()> {
+        let (svc, host) = demo_service(Store::open_memory()?, Arc::new(FakeLaneRunner::new()));
+        let i1 = host.create_issue("Draft PR issue", "body", &[])?;
+        let pr_draft = host.create_pr("Outside draft", "Closes #1", "t3/draft-1", "staging")?;
+        host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr_draft.number) {
+                p.draft = true;
+            }
+        })?;
+        let (app, _) = build_router(svc);
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/queue",
+            Some(json!({"repo": "demo", "issue": i1.number, "from_pr": pr_draft.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("pr_draft"), Some(&json!(true)));
+        assert_eq!(
+            body.get("waiting"),
+            Some(&json!(format!("PR #{} is draft", pr_draft.number)))
+        );
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/queue_items/0/pr_draft"), Some(&json!(true)));
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/repos/demo/pulls/{}/ready", pr_draft.number),
+            None,
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("ok"), Some(&json!(true)));
+        assert_eq!(body.get("draft"), Some(&json!(false)));
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/queue_items/0/pr_draft"), Some(&json!(false)));
+        assert_eq!(body.pointer("/queue_items/0/waiting"), Some(&Value::Null));
+        Ok(())
+    }
+
+    fn find_job_json<'a>(list: &'a Value, repo: &str, job: &str) -> Result<&'a Value> {
+        list.as_array()
+            .and_then(|arr| {
+                arr.iter().find(|entry| {
+                    entry.get("repo").and_then(Value::as_str) == Some(repo)
+                        && entry.get("job").and_then(Value::as_str) == Some(job)
+                })
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing job {repo}/{job} in {list}"))
+    }
+
+    fn jobs_test_config() -> Config {
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert(
+            "advisory".into(),
+            drover_core::config::ScheduledJobConfig {
+                prompt: Some("Audit advisory".into()),
+                interval_secs: Some(3600),
+                ..drover_core::config::ScheduledJobConfig::default()
+            },
+        );
+        custom.insert(
+            "audit".into(),
+            drover_core::config::ScheduledJobConfig {
+                prompt: Some("Run audit".into()),
+                interval_secs: Some(7200),
+                ..drover_core::config::ScheduledJobConfig::default()
+            },
+        );
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "demo".into(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "example/demo".into(),
+                local_nightly: true,
+                nightly_cmd: Some("true".into()),
+                job: custom,
+                ..RepoConfig::default()
+            },
+        );
+        repos.insert(
+            "other".into(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "example/other".into(),
+                ..RepoConfig::default()
+            },
+        );
+        Config {
+            repo: repos,
+            ..Config::default()
+        }
+    }
+
+    /// Parks the first `prepare_job` call until released so tests can observe an in-flight job deterministically.
+    struct GatedJobWorktree {
+        entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl WorktreeManager for GatedJobWorktree {
+        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
+            Ok(std::env::temp_dir())
+        }
+        fn run_checks(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<(bool, String)> {
+            Ok((true, "ok".into()))
+        }
+        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
+            let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
+            if let Some(tx) = entered {
+                tx.send(())?;
+                let rx = self.release.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+                rx.recv_timeout(Duration::from_secs(60))?;
+            }
+            Ok(std::env::temp_dir())
+        }
+    }
+
+    fn seed_jobs_endpoint_store() -> Result<Store> {
+        let store = Store::open_memory()?;
+        let events = [
+            (None, "job-nightly", json!({ "ok": true, "tail": "all green" })),
+            (
+                None,
+                "ratchet-seeded",
+                json!({ "job": "speed-app", "metric": "p99", "value": 200.0, "unit": "ms", "better": "lower" }),
+            ),
+            (
+                Some(42),
+                "ratchet-moved",
+                json!({ "job": "speed-app", "metric": "p99", "from": 200.0, "to": 140.0, "unit": "ms", "better": "lower" }),
+            ),
+            (
+                None,
+                "ratchet-seeded",
+                json!({ "job": "speed-app", "metric": "allocs", "value": 100.0, "unit": "count", "better": "lower" }),
+            ),
+            (
+                None,
+                "ratchet-slipped",
+                json!({ "job": "speed-app", "metric": "allocs", "held": 100.0, "seen": 130.0 }),
+            ),
+            (
+                Some(42),
+                "ratchet-run",
+                json!({ "job": "speed-app", "issue": 42, "playbook": "speed" }),
+            ),
+            (
+                Some(42),
+                "job-speed-app",
+                json!({ "kind": "ratchet", "status": "filed", "detail": "filed #42", "ratchet": true }),
+            ),
+            (None, "job-skipped", json!({ "job": "speed-build", "why": "no recipe" })),
+            (
+                None,
+                "job-speed-build",
+                json!({ "kind": "ratchet", "status": "skipped", "detail": "skip: no recipe", "ratchet": true }),
+            ),
+        ];
+        for (issue, kind, payload) in events {
+            store.append_event("demo", issue, kind, "drover", &payload)?;
+        }
+        drop(store.queue_add("demo", 42, Some("speed-app: cut p99"), None, "drover")?);
+        Ok(store)
+    }
+
+    fn jobs_endpoint_router() -> Result<Router> {
+        let lanes = Arc::new(FakeLaneRunner::new());
+        lanes.with_state(|s| {
+            s.lanes.insert(
+                "drv-demo-job-advisory".into(),
+                drover_core::model::LaneInfo {
+                    name: "drv-demo-job-advisory".into(),
+                    repo: Some("demo".into()),
+                    state: "working".into(),
+                    cwd: "/tmp/job-advisory".into(),
+                    ..drover_core::model::LaneInfo::default()
+                },
+            );
+        })?;
+        let host = FakeHost::new();
+        let svc = Arc::new(DroverService::with_components(
+            jobs_test_config(),
+            seed_jobs_endpoint_store()?,
+            lanes,
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        Ok(build_router(svc).0)
+    }
+
+    #[tokio::test]
+    async fn jobs_endpoint_lists_jobs_and_ratchet_metrics_with_repo_filter() -> Result<()> {
+        let app = jobs_endpoint_router()?;
+
+        let (code, all) = call(&app, "GET", "/api/v1/jobs", None).await?;
+        assert_eq!(code, StatusCode::OK, "{all}");
+        assert!(find_job_json(&all, "demo", "nightly").is_ok());
+        assert!(find_job_json(&all, "other", "rethink").is_ok());
+
+        let (code, filtered) = call(&app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{filtered}");
+        assert!(filtered
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(|j| j.get("repo") == Some(&json!("demo")))));
+
+        let nightly = find_job_json(&filtered, "demo", "nightly")?;
+        assert_eq!(nightly.get("status"), Some(&json!("ok")));
+        assert_eq!(nightly.get("due"), Some(&json!(false)));
+        assert_eq!(nightly.get("builtin"), Some(&json!(true)));
+        assert_eq!(nightly.get("ratchet"), Some(&json!(false)));
+        assert!(nightly.get("last_run_at").and_then(Value::as_i64).is_some());
+        assert!(nightly.get("next_run_at").and_then(Value::as_i64).is_some());
+
+        let advisory = find_job_json(&filtered, "demo", "advisory")?;
+        assert_eq!(advisory.get("status"), Some(&json!("running")));
+        assert_eq!(advisory.get("active_lane"), Some(&json!("drv-demo-job-advisory")));
+
+        let speed_build = find_job_json(&filtered, "demo", "speed-build")?;
+        assert_eq!(speed_build.get("status"), Some(&json!("skipped")));
+        assert_eq!(speed_build.get("skip_reason"), Some(&json!("no recipe")));
+
+        let speed_app = find_job_json(&filtered, "demo", "speed-app")?;
+        assert_eq!(speed_app.get("open_issue"), Some(&json!(42)));
+        assert_eq!(
+            speed_app.get("metrics"),
+            Some(&json!([
+                { "name": "p99", "value": 140.0, "prev_value": 200.0, "unit": "ms", "better": "lower", "slipped": false },
+                { "name": "allocs", "value": 100.0, "prev_value": null, "unit": "count", "better": "lower", "slipped": true }
+            ]))
+        );
+
+        let (code, _) = call(&app, "GET", "/api/v1/jobs?repo=missing", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    async fn assert_gated_nightly_run(
+        app: &Router,
+        svc: &DroverService,
+        events_rx: &mut tokio::sync::broadcast::Receiver<()>,
+        entered_rx: std::sync::mpsc::Receiver<()>,
+        release_tx: std::sync::mpsc::Sender<()>,
+    ) -> Result<()> {
+        let (code, body) = tokio::time::timeout(
+            Duration::from_millis(250),
+            call(app, "POST", "/api/v1/jobs/demo/nightly/run", None),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("POST /api/v1/jobs/demo/nightly/run blocked"))??;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(
+            body,
+            json!({ "ok": true, "repo": "demo", "job": "nightly", "started": true })
+        );
+        tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await??;
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5))).await??;
+
+        let (code, during) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{during}");
+        assert_eq!(
+            find_job_json(&during, "demo", "nightly")?.get("status"),
+            Some(&json!("running"))
+        );
+
+        let (code, conflict) = call(app, "POST", "/api/v1/jobs/demo/nightly/run", None).await?;
+        assert_eq!(code, StatusCode::CONFLICT, "{conflict}");
+
+        release_tx.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await??;
+
+        let (code, after) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{after}");
+        let nightly = find_job_json(&after, "demo", "nightly")?;
+        assert_eq!(nightly.get("status"), Some(&json!("ok")));
+        assert_eq!(nightly.get("due"), Some(&json!(false)));
+        assert!(nightly.get("last_run_at").and_then(Value::as_i64).is_some());
+        assert_eq!(
+            find_job_json(&after, "demo", "advisory")?.get("status"),
+            Some(&json!("never"))
+        );
+        assert_eq!(
+            find_job_json(&after, "demo", "audit")?.get("status"),
+            Some(&json!("never"))
+        );
+        let recorded: Vec<String> = svc
+            .recent_events(Some("demo"), 20)?
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(recorded, vec!["job-nightly"]);
+        Ok(())
+    }
+
+    /// Wraps `FakeLaneRunner` with deterministic spawn notifications and toggleable Shed failures for HTTP/SSE tests.
+    struct TestJobLanes {
+        inner: Arc<FakeLaneRunner>,
+        fail_list: std::sync::atomic::AtomicBool,
+        fail_spawn: std::sync::atomic::AtomicBool,
+        spawned_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    impl TestJobLanes {
+        fn new() -> (
+            Arc<Self>,
+            Arc<FakeLaneRunner>,
+            tokio::sync::mpsc::UnboundedReceiver<String>,
+        ) {
+            let inner = Arc::new(FakeLaneRunner::new());
+            let (spawned_tx, spawned_rx) = tokio::sync::mpsc::unbounded_channel();
+            let runner = Arc::new(Self {
+                inner: Arc::clone(&inner),
+                fail_list: std::sync::atomic::AtomicBool::new(false),
+                fail_spawn: std::sync::atomic::AtomicBool::new(false),
+                spawned_tx,
+            });
+            (runner, inner, spawned_rx)
+        }
+    }
+
+    impl drover_core::shed::LaneRunner for TestJobLanes {
+        fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<drover_core::model::LaneInfo>> {
+            if self.fail_list.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("shed socket unavailable"));
+            }
+            self.inner.list_lanes(repo)
+        }
+
+        fn spawn_lane(&self, spec: &drover_core::shed::SpawnSpec) -> Result<drover_core::model::LaneInfo> {
+            if self.fail_spawn.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("shed spawn failed"));
+            }
+            let lane = self.inner.spawn_lane(spec)?;
+            drop(self.spawned_tx.send(lane.name.clone()));
+            Ok(lane)
+        }
+
+        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
+            self.inner.read_lane(name, lines)
+        }
+
+        fn close_lane(&self, name: &str) -> Result<()> {
+            self.inner.close_lane(name)
+        }
+
+        fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+            self.inner.send_lane(name, text)
+        }
+    }
+
+    async fn spawn_advisory_and_assert_no_premature_sse(
+        app: &Router,
+        events_rx: &mut broadcast::Receiver<()>,
+        spawned_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Result<()> {
+        let (code, body) = call(
+            app,
+            "POST",
+            "/api/v1/jobs/demo/advisory/run",
+            Some(json!({ "actor": "dashboard" })),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await??;
+        let lane = tokio::time::timeout(Duration::from_secs(5), spawned_rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("spawn channel closed"))?;
+        assert_eq!(lane, "drv-demo-job-advisory");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events_rx.recv())
+                .await
+                .is_err(),
+            "agent job must not emit a premature completion SSE notification at spawn time"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn job_run_endpoint_returns_202_rejects_404_and_409_and_streams_sse() -> Result<()> {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(GatedJobWorktree {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let (lanes, fake_lanes, mut spawned_rx) = TestJobLanes::new();
+        let host = FakeHost::new();
+        let svc = Arc::new(DroverService::with_components(
+            jobs_test_config(),
+            Store::open_memory()?,
+            lanes,
+            gate,
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut events_rx = events_tx.subscribe();
+
+        let (code, _) = call(&app, "POST", "/api/v1/jobs/missing/nightly/run", None).await?;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let (code, _) = call(&app, "POST", "/api/v1/jobs/demo/missing/run", None).await?;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        assert_gated_nightly_run(&app, &svc, &mut events_rx, entered_rx, release_tx).await?;
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+
+        let spawned: Vec<String> = fake_lanes.with_state(|s| s.spawned.iter().map(|sp| sp.name.clone()).collect())?;
+        assert_eq!(spawned, vec!["drv-demo-job-advisory"]);
+        let (code, live) = call(&app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{live}");
+        let advisory = find_job_json(&live, "demo", "advisory")?;
+        assert_eq!(advisory.get("status"), Some(&json!("running")));
+        assert_eq!(advisory.get("active_lane"), Some(&json!("drv-demo-job-advisory")));
+
+        let (code, conflict) = call(&app, "POST", "/api/v1/jobs/demo/advisory/run", None).await?;
+        assert_eq!(code, StatusCode::CONFLICT, "{conflict}");
+        let (code, cap_conflict) = call(&app, "POST", "/api/v1/jobs/demo/audit/run", None).await?;
+        assert_eq!(code, StatusCode::CONFLICT, "{cap_conflict}");
+        Ok(())
+    }
+
+    async fn assert_agent_clean_and_failed_termination(
+        app: &Router,
+        kicks: &kick::Kicks,
+        fake_lanes: &FakeLaneRunner,
+        events_rx: &mut broadcast::Receiver<()>,
+        spawned_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Result<()> {
+        let lane_name = "drv-demo-job-advisory";
+        spawn_advisory_and_assert_no_premature_sse(app, events_rx, spawned_rx).await?;
+        fake_lanes.with_state(|s| {
+            if let Some(l) = s.lanes.get_mut(lane_name) {
+                l.state = "done".into();
+                l.exit = Some(0);
+            }
+            s.tails.insert(lane_name.into(), "clean run\n".into());
+        })?;
+        kicks.kick(Some("demo"));
+        tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await??;
+        let (code, body) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let adv = find_job_json(&body, "demo", "advisory")?;
+        assert_eq!(adv.get("status"), Some(&json!("ok")), "{adv}");
+        assert_eq!(adv.get("active_lane"), Some(&Value::Null), "{adv}");
+
+        spawn_advisory_and_assert_no_premature_sse(app, events_rx, spawned_rx).await?;
+        fake_lanes.with_state(|s| {
+            if let Some(l) = s.lanes.get_mut(lane_name) {
+                l.state = "exited".into();
+                l.exit = Some(1);
+            }
+            s.tails.insert(lane_name.into(), "audit failed\n".into());
+        })?;
+        kicks.kick(Some("demo"));
+        tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await??;
+        let (code, body) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let adv = find_job_json(&body, "demo", "advisory")?;
+        assert_eq!(adv.get("status"), Some(&json!("error")), "{adv}");
+        assert!(
+            adv.get("last_summary")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("exit 1") && s.contains("audit failed")),
+            "{adv}"
+        );
+        Ok(())
+    }
+
+    async fn assert_agent_stalled_and_spawn_error_termination(
+        app: &Router,
+        svc: &DroverService,
+        kicks: &kick::Kicks,
+        runner: &TestJobLanes,
+        events_rx: &mut broadcast::Receiver<()>,
+        spawned_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Result<()> {
+        let lane_name = "drv-demo-job-advisory";
+        spawn_advisory_and_assert_no_premature_sse(app, events_rx, spawned_rx).await?;
+        runner.inner.with_state(|s| {
+            s.tails.insert(lane_name.into(), String::new());
+        })?;
+        svc.backdate_lane_watch_for_test(lane_name, 400)?;
+        kicks.kick(Some("demo"));
+        tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await??;
+        let (code, body) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let adv = find_job_json(&body, "demo", "advisory")?;
+        assert_eq!(adv.get("status"), Some(&json!("error")), "{adv}");
+        assert!(
+            adv.get("last_summary")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("stalled")),
+            "{adv}"
+        );
+
+        runner.fail_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (code, body) = call(app, "POST", "/api/v1/jobs/demo/advisory/run", None).await?;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await??;
+        tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await??;
+        let (code, body) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let adv = find_job_json(&body, "demo", "advisory")?;
+        assert_eq!(adv.get("status"), Some(&json!("error")), "{adv}");
+        assert!(
+            adv.get("last_summary")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("shed spawn failed")),
+            "{adv}"
+        );
+        Ok(())
+    }
+
+    type JobLaneTestHarness = (
+        Arc<DroverService>,
+        Arc<TestJobLanes>,
+        Arc<FakeLaneRunner>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    );
+
+    fn job_lane_test_service(cfg: Config) -> Result<JobLaneTestHarness> {
+        let (runner, fake_lanes, spawned_rx) = TestJobLanes::new();
+        let host = FakeHost::new();
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            runner.clone(),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        Ok((svc, runner, fake_lanes, spawned_rx))
+    }
+
+    async fn await_advisory_status(
+        app: &Router,
+        events_rx: &mut broadcast::Receiver<()>,
+        wait: Duration,
+        expected_status: &str,
+        summary_needles: &[&str],
+    ) -> Result<Value> {
+        tokio::time::timeout(wait, events_rx.recv()).await??;
+        let (code, body) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let adv = find_job_json(&body, "demo", "advisory")?;
+        assert_eq!(adv.get("status"), Some(&json!(expected_status)), "{adv}");
+        for needle in summary_needles {
+            assert!(
+                adv.get("last_summary")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains(needle)),
+                "expected {needle:?} in {adv}"
+            );
+        }
+        Ok(adv.clone())
+    }
+
+    #[tokio::test]
+    async fn agent_job_notifies_sse_on_clean_failed_stalled_and_spawn_error_termination() -> Result<()> {
+        let (svc, runner, fake_lanes, mut spawned_rx) = job_lane_test_service(jobs_test_config())?;
+        let state = app_state(Arc::clone(&svc), None);
+        let kicks = Arc::clone(&state.kicks);
+        let mut events_rx = state.events_tx.subscribe();
+        let drive_task = tokio::spawn(kick::drive_loop(
+            Arc::clone(&svc),
+            Arc::clone(&kicks),
+            state.events_tx.clone(),
+            None,
+            Duration::from_millis(5),
+        ));
+        let app = router_with_state(state);
+
+        assert_agent_clean_and_failed_termination(&app, &kicks, &fake_lanes, &mut events_rx, &mut spawned_rx).await?;
+        assert_agent_stalled_and_spawn_error_termination(&app, &svc, &kicks, &runner, &mut events_rx, &mut spawned_rx)
+            .await?;
+        drive_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jobs_endpoints_surface_shed_list_failure_with_500() -> Result<()> {
+        let (svc, runner, _, mut spawned_rx) = job_lane_test_service(jobs_test_config())?;
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut events_rx = events_tx.subscribe();
+
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+        runner.fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let (code, body) = call(&app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let (code, body) = call(&app, "POST", "/api/v1/jobs/demo/advisory/run", None).await?;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let (code, body) = call(&app, "POST", "/api/v1/jobs/demo/audit/run", None).await?;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let (code, body) = call(&app, "GET", "/api/v1/jobs?repo=missing", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        Ok(())
+    }
+
+    async fn dispatch_and_assert_harvest_sse(
+        app: &Router,
+        events_rx: &mut broadcast::Receiver<()>,
+        spawned_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        job: &str,
+        label: &str,
+    ) -> Result<Value> {
+        let path = format!("/api/v1/jobs/demo/{job}/run");
+        let (code, body) = call(app, "POST", &path, None).await?;
+        assert_eq!(code, StatusCode::ACCEPTED, "{label}: {body}");
+        // SSE #1: POST accepted. SSE #2: harvested job completion despite the new agent spawning cleanly.
+        tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await??;
+        let lane = tokio::time::timeout(Duration::from_secs(5), spawned_rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("{label}: spawn channel closed"))?;
+        assert_eq!(lane, format!("drv-demo-job-{job}"));
+        tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("{label}: missing SSE completion update for harvested job"))??;
+        let (code, jobs) = call(app, "GET", "/api/v1/jobs?repo=demo", None).await?;
+        assert_eq!(code, StatusCode::OK, "{label}: {jobs}");
+        Ok(jobs)
+    }
+
+    #[tokio::test]
+    async fn manual_agent_dispatch_notifies_sse_when_it_harvests_other_job() -> Result<()> {
+        let mut cfg = jobs_test_config();
+        if let Some(rcfg) = cfg.repo.get_mut("demo") {
+            rcfg.max_job_lanes = 2;
+        }
+        let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(cfg)?;
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut events_rx = events_tx.subscribe();
+
+        // 1. Finished job harvested during manual dispatch of another agent job that spawns cleanly.
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+        fake_lanes.with_state(|s| {
+            if let Some(l) = s.lanes.get_mut("drv-demo-job-advisory") {
+                l.state = "done".into();
+                l.exit = Some(0);
+            }
+            s.tails
+                .insert("drv-demo-job-advisory".into(), "advisory complete\n".into());
+        })?;
+        let jobs = dispatch_and_assert_harvest_sse(&app, &mut events_rx, &mut spawned_rx, "audit", "finished").await?;
+        let adv = find_job_json(&jobs, "demo", "advisory")?;
+        assert_eq!(adv.get("status"), Some(&json!("ok")), "{adv}");
+        assert_eq!(adv.get("active_lane"), Some(&Value::Null), "{adv}");
+        assert_eq!(
+            find_job_json(&jobs, "demo", "audit")?.get("status"),
+            Some(&json!("running"))
+        );
+
+        // 2. Stalled job harvested during manual dispatch of another agent job that spawns cleanly.
+        fake_lanes.with_state(|s| {
+            s.tails.insert("drv-demo-job-audit".into(), String::new());
+        })?;
+        svc.backdate_lane_watch_for_test("drv-demo-job-audit", 400)?;
+        let jobs =
+            dispatch_and_assert_harvest_sse(&app, &mut events_rx, &mut spawned_rx, "advisory", "stalled").await?;
+        let audit = find_job_json(&jobs, "demo", "audit")?;
+        assert_eq!(audit.get("status"), Some(&json!("error")), "{audit}");
+        assert!(
+            audit
+                .get("last_summary")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("stalled")),
+            "{audit}"
+        );
+        assert_eq!(
+            find_job_json(&jobs, "demo", "advisory")?.get("status"),
+            Some(&json!("running"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agent_job_notifies_sse_without_drive_ticks_or_follower() -> Result<()> {
+        let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(jobs_test_config())?;
+        // No `drive_loop`, no `kicks.kick(...)`, and no Shed follower — matching `serve --drive-secs 0`.
+        let mut state = app_state(Arc::clone(&svc), None);
+        state.job_watch_poll = Duration::from_millis(20);
+        let mut events_rx = state.events_tx.subscribe();
+        let app = router_with_state(state);
+        let lane_name = "drv-demo-job-advisory";
+        let wait = Duration::from_secs(3);
+
+        // 1. Clean exit without any manual drive/kick.
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+        fake_lanes.with_state(|s| {
+            if let Some(l) = s.lanes.get_mut(lane_name) {
+                l.state = "done".into();
+                l.exit = Some(0);
+            }
+            s.tails.insert(lane_name.into(), "clean without drive\n".into());
+        })?;
+        let adv = await_advisory_status(&app, &mut events_rx, wait, "ok", &[]).await?;
+        assert_eq!(adv.get("active_lane"), Some(&Value::Null), "{adv}");
+
+        // 2. Non-zero exit without any manual drive/kick.
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+        fake_lanes.with_state(|s| {
+            if let Some(l) = s.lanes.get_mut(lane_name) {
+                l.state = "exited".into();
+                l.exit = Some(1);
+            }
+            s.tails.insert(lane_name.into(), "failed without drive\n".into());
+        })?;
+        await_advisory_status(&app, &mut events_rx, wait, "error", &["exit 1", "failed without drive"]).await?;
+
+        // 3. Stalled lane reaped automatically without any manual drive/kick.
+        fake_lanes.with_state(|s| {
+            s.tails.insert(lane_name.into(), String::new());
+        })?;
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+        svc.backdate_lane_watch_for_test(lane_name, 400)?;
+        await_advisory_status(&app, &mut events_rx, wait, "error", &["stalled"]).await?;
+
+        // 4. Unconfirmed disappearance (lane removed externally) still notifies SSE subscribers.
+        spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
+        fake_lanes.with_state(|s| {
+            s.lanes.remove(lane_name);
+        })?;
+        await_advisory_status(&app, &mut events_rx, wait, "error", &["ended without confirmation"]).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ops_jobs_run_notifies_sse_when_spawned_agent_finishes_without_drive_ticks() -> Result<()> {
+        let mut cfg = jobs_test_config();
+        if let Some(rcfg) = cfg.repo.get_mut("demo") {
+            for name in ["nightly", "rethink", "hotspots", "setup", "audit"] {
+                rcfg.job.insert(
+                    name.to_string(),
+                    drover_core::config::ScheduledJobConfig {
+                        enabled: false,
+                        ..drover_core::config::ScheduledJobConfig::default()
+                    },
+                );
+            }
+        }
+        let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(cfg)?;
+        // Uses production `build_router` (default `DEFAULT_JOB_WATCH_POLL`) with no drive loop or follower.
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut events_rx = events_tx.subscribe();
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ops/jobs-run",
+            Some(json!({ "repo": "demo", "force": true })),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await??;
+        let lane = tokio::time::timeout(Duration::from_secs(2), spawned_rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("spawn channel closed"))?;
+        assert_eq!(lane, "drv-demo-job-advisory");
+
+        fake_lanes.with_state(|s| {
+            if let Some(l) = s.lanes.get_mut(&lane) {
+                l.state = "done".into();
+                l.exit = Some(0);
+            }
+            s.tails.insert(lane.clone(), "ops run complete\n".into());
+        })?;
+        let adv = await_advisory_status(&app, &mut events_rx, Duration::from_secs(5), "ok", &[]).await?;
+        assert_eq!(adv.get("active_lane"), Some(&Value::Null), "{adv}");
         Ok(())
     }
 }

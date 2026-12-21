@@ -4,6 +4,10 @@
 //! speedups multiply). 10x is only the threshold for queuing an idea ahead of the rest.
 
 use anyhow::{bail, Result};
+use drover_laws::ratchet::{
+    reaches_goal as laws_reaches_goal, share_ahead as laws_share_ahead, share_fits as laws_share_fits, GoalKind,
+    ShareKind, WHOLE_PERCENT, WHOLE_TIMES,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -22,14 +26,15 @@ pub(crate) enum Goal {
     All,
 }
 
-/// The whole speed goal: 100x.
-pub(crate) const WHOLE_TIMES: f64 = 100.0;
-/// A speed idea at or past this is queued ahead of the rest (it is not the whole goal on its own).
-pub(crate) const AHEAD_TIMES: f64 = 10.0;
-/// The whole shrink goal: half the code.
-pub(crate) const WHOLE_PERCENT: f64 = 50.0;
-
 impl Goal {
+    fn kind(self) -> GoalKind {
+        match self {
+            Self::Times => GoalKind::Times,
+            Self::Percent => GoalKind::Percent,
+            Self::All => GoalKind::All,
+        }
+    }
+
     /// The goal of ratchet job `job`, or `None` for a job that is not one.
     pub(crate) fn of(job: &str) -> Option<Self> {
         match job {
@@ -63,6 +68,14 @@ pub(crate) enum Share {
 }
 
 impl Share {
+    fn kind(self) -> ShareKind {
+        match self {
+            Self::Times(x) => ShareKind::Times(x),
+            Self::Percent(p) => ShareKind::Percent(p),
+            Self::All => ShareKind::All,
+        }
+    }
+
     /// Parse `40x`, `1.5x`, `50%` or `all`.
     pub(crate) fn parse(s: &str) -> Result<Self> {
         let t = s.trim().to_ascii_lowercase();
@@ -89,10 +102,7 @@ impl Share {
 
     /// Whether this share is in `goal`'s unit.
     pub(crate) fn fits(self, goal: Goal) -> bool {
-        matches!(
-            (self, goal),
-            (Self::Times(_), Goal::Times) | (Self::Percent(_), Goal::Percent) | (Self::All, Goal::All)
-        )
+        laws_share_fits(self.kind(), goal.kind())
     }
 
     /// The fraction of the whole goal (1.0 reaches it): `ln x / ln 100`, `p / 50`, or 1.
@@ -106,11 +116,7 @@ impl Share {
 
     /// Whether an idea of this share is queued ahead of every other idea: 10x or more, half the code, or all.
     pub(crate) fn ahead(self) -> bool {
-        match self {
-            Self::Times(x) => x >= AHEAD_TIMES,
-            Self::Percent(p) => p >= WHOLE_PERCENT,
-            Self::All => true,
-        }
+        laws_share_ahead(self.kind())
     }
 }
 
@@ -127,23 +133,8 @@ impl fmt::Display for Share {
 /// Whether `shares` together reach `goal`'s whole goal: speedups multiply to 100x, shrink percentages add to 50%,
 /// and any `all` reaches all. A share in another unit counts for nothing.
 pub(crate) fn reaches_goal(goal: Goal, shares: &[Share]) -> bool {
-    match goal {
-        Goal::Times => {
-            let product: f64 = shares
-                .iter()
-                .map(|s| if let Share::Times(x) = s { *x } else { 1.0 })
-                .product();
-            product >= WHOLE_TIMES
-        }
-        Goal::Percent => {
-            let sum: f64 = shares
-                .iter()
-                .map(|s| if let Share::Percent(p) = s { *p } else { 0.0 })
-                .sum();
-            sum >= WHOLE_PERCENT
-        }
-        Goal::All => shares.iter().any(|s| matches!(s, Share::All)),
-    }
+    let kinds: Vec<ShareKind> = shares.iter().copied().map(Share::kind).collect();
+    laws_reaches_goal(goal.kind(), &kinds)
 }
 
 /// The queue order after placing ideas: the queue's idea entries (`share_of` returns their share) are re-sorted

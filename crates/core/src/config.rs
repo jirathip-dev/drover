@@ -524,6 +524,10 @@ pub struct RepoConfig {
     /// deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_secret: Option<String>,
+    /// Extra draft PR authors eligible for automatic adoption on first `impl` spawn (in addition to the repo slug
+    /// owner and configured `agent`). Unset uses the default known-agent list; `[]` disables extra draft authors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_adopt_draft_authors: Option<Vec<String>>,
 }
 
 impl Default for RepoConfig {
@@ -571,6 +575,7 @@ impl Default for RepoConfig {
             env: BTreeMap::new(),
             mcp: Vec::new(),
             hook_secret: None,
+            auto_adopt_draft_authors: None,
         }
     }
 }
@@ -735,24 +740,12 @@ impl Config {
         if self.mirror_upload_timeout_secs == 0 {
             return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
         }
+        let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {
                 m.validate(name)?;
             }
-            for (jname, jcfg) in &r.job {
-                if jname == "prune" || jcfg.kind.eq_ignore_ascii_case("prune") {
-                    return Err(anyhow!(
-                        "repo `{name}`: job `prune` was retired and absorbed into the built-in `shrink` ratchet job; \
-                         configure `[repo.{name}.job.shrink]` (or remove `[repo.{name}.job.{jname}]`) instead"
-                    ));
-                }
-                if crate::ratchet::job::is_builtin(jname) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
-                    let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
-                    return Err(anyhow!(
-                        "repo `{name}`: `[repo.{name}.job.{jname}]` cannot set `cmd` because `{jname}` is a built-in ratchet job; rename the custom job or move its measurement into `{ratchet_dir}/{jname}.toml`"
-                    ));
-                }
-            }
+            validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
         if let Some(r) = &self.ui_sync_repo {
             self.repo(r).with_context(|| "ui_sync_repo")?;
@@ -809,6 +802,72 @@ impl Config {
             .or(self.max_heavy)
             .unwrap_or_else(default_max_heavy)
     }
+}
+
+fn validate_repo_jobs<'a>(
+    name: &'a str,
+    r: &'a RepoConfig,
+    seen_job_lanes: &mut BTreeMap<String, (&'a str, &'a str)>,
+) -> Result<()> {
+    let mut seen_worktree_dirs: BTreeMap<String, &str> = BTreeMap::new();
+    for builtin in crate::ops::builtin_job_names() {
+        seen_worktree_dirs.insert(crate::worktree::job_worktree_dir(builtin).to_ascii_lowercase(), builtin);
+        let lane = crate::ops::job_lane_name(name, builtin);
+        if let Some((prev_repo, prev_job)) = seen_job_lanes.insert(lane.clone(), (name, builtin)) {
+            return Err(anyhow!(
+                "jobs `{prev_repo}/{prev_job}` and `{name}/{builtin}` collide on lane name `{lane}`; rename one of them"
+            ));
+        }
+    }
+    for (jname, jcfg) in &r.job {
+        if jname.trim().is_empty() {
+            return Err(anyhow!("repo `{name}`: job name cannot be empty"));
+        }
+        if jname == "prune" || jcfg.kind.eq_ignore_ascii_case("prune") {
+            return Err(anyhow!(
+                "repo `{name}`: job `prune` was retired and absorbed into the built-in `shrink` ratchet job; \
+                 configure `[repo.{name}.job.shrink]` (or remove `[repo.{name}.job.{jname}]`) instead"
+            ));
+        }
+        if jname == crate::ops::NIGHTLY_JOB_NAME {
+            return Err(anyhow!(
+                "repo `{name}`: `[repo.{name}.job.nightly]` conflicts with the built-in `nightly` job; \
+                 configure `local_nightly` / `nightly_cmd` on `[repo.{name}]` or rename the custom job"
+            ));
+        }
+        if crate::ops::is_reserved_event_job_name(jname) {
+            return Err(anyhow!(
+                "repo `{name}`: `[repo.{name}.job.{jname}]` is reserved because `job-{jname}` is an internal drover event; rename the custom job"
+            ));
+        }
+        if crate::ops::is_builtin_non_ratchet_job(jname) && jcfg.ratchet {
+            return Err(anyhow!(
+                "repo `{name}`: `[repo.{name}.job.{jname}]` cannot set `ratchet = true` because `{jname}` is a built-in non-ratchet job"
+            ));
+        }
+        if crate::ratchet::job::is_builtin(jname) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+            let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
+            return Err(anyhow!(
+                "repo `{name}`: `[repo.{name}.job.{jname}]` cannot set `cmd` because `{jname}` is a built-in ratchet job; rename the custom job or move its measurement into `{ratchet_dir}/{jname}.toml`"
+            ));
+        }
+        if !crate::ops::is_builtin_job(jname) {
+            let dir = crate::worktree::job_worktree_dir(jname);
+            let key = dir.to_ascii_lowercase();
+            if let Some(prev) = seen_worktree_dirs.insert(key, jname.as_str()) {
+                return Err(anyhow!(
+                    "repo `{name}`: jobs `{prev}` and `{jname}` collide on worktree directory `{dir}`; rename one of them"
+                ));
+            }
+            let lane = crate::ops::job_lane_name(name, jname);
+            if let Some((prev_repo, prev_job)) = seen_job_lanes.insert(lane.clone(), (name, jname.as_str())) {
+                return Err(anyhow!(
+                    "jobs `{prev_repo}/{prev_job}` and `{name}/{jname}` collide on lane name `{lane}`; rename one of them"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The variable check runs and lanes read the private-names list from.

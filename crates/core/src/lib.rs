@@ -53,11 +53,14 @@ pub fn version_line() -> String {
 mod tests {
     mod drive_concurrency;
     mod events_page;
+    mod external_prs;
     mod flow_transitions;
     mod har;
     mod heavy_slots;
     mod housekeep;
+    mod impl_retry_and_stats;
     mod job_lanes;
+    mod jobs_api;
     mod lane_telemetry;
     mod liveness;
     mod ops;
@@ -119,6 +122,7 @@ mod tests {
             lane: None,
             pr_number: None,
             pr_url: None,
+            pr_draft: false,
             issue_url: None,
             title: Some(format!("Issue {issue}")),
             head_sha: None,
@@ -172,8 +176,11 @@ mod tests {
             head_branch: "drover/issue-5".into(),
             head_sha: sha,
             base_branch: "main".into(),
+            same_repo: true,
             mergeable: true,
             draft: false,
+            author: None,
+            updated_at: 0,
             url: "https://example/50".into(),
         };
 
@@ -190,6 +197,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -411,6 +419,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -478,6 +487,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -782,8 +792,11 @@ mod tests {
             head_branch: branch.into(),
             head_sha: "b".repeat(40),
             base_branch: "staging".into(),
+            same_repo: true,
             mergeable: true,
             draft: false,
+            author: None,
+            updated_at: 0,
             url: format!("https://anvil.local/prs/{number}"),
         };
 
@@ -983,8 +996,11 @@ mod tests {
             head_branch: "drover/issue-7".into(),
             head_sha: sha.into(),
             base_branch: "staging".into(),
+            same_repo: true,
             mergeable: true,
             draft: false,
+            author: None,
+            updated_at: 0,
             url: "https://example/70".into(),
         }
     }
@@ -1009,6 +1025,7 @@ mod tests {
                 verify: verify_role,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),

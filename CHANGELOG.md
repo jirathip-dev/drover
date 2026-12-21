@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Inspect, request and prepare tested Anvil staging snapshots with `drover promote` (#171).
+
 - Drive recovers issue worktrees with missing or invalid Git metadata when no live lane uses them. The
   `worktree-repaired` event identifies the saved checkout for recovering local files (#154).
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the config
@@ -24,6 +26,11 @@ All notable changes to this project are documented here. The format follows
   also collect lanes that finish during the pause, leaving active turns alone (#153).
 - Check commands run with drover's own `PATH` first, even after a login profile reorders it (macOS `path_helper`
   put the system `python3` ahead of Homebrew's) (#50).
+- Pre-PR `impl` crash retries now track attempts separately from post-PR fix rounds, apply short exponential backoff
+  (`30s -> 1m -> 2m -> 5m`) on quick exits without a PR, reset on `"Retry impl lane"`, and reset `round` to `0` when
+  an open PR is first observed so pre-PR crash loops never exhaust post-PR fix rounds (#104).
+- `DashboardStats.rate_limited` now matches explicit rate-limit states and phrases instead of bare `"rate"` /
+  `"limit"` substrings, eliminating false positives on overlap-hold paths like `crates/` (#104).
 
 ### Changed
 

@@ -3,9 +3,39 @@ use crate::host::RepoHost;
 use crate::model::{CheckState, HostIssue, HostPr};
 use anyhow::{anyhow, bail, Context, Result};
 use drover_laws::merge::MayMerge;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[derive(Deserialize)]
+struct AnvilPr {
+    #[serde(default)]
+    repo: Option<String>,
+    number: u64,
+    #[serde(default)]
+    issue: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    base_branch: Option<String>,
+    #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    updated_at: Value,
+}
 
 /// `RepoHost` adapter for Anvil (standalone headless local git forge).
 pub struct AnvilHost {
@@ -89,26 +119,24 @@ impl AnvilHost {
     }
 
     fn parse_pr(&self, v: &Value) -> Result<HostPr> {
-        let number = v
-            .get("number")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("missing pr number"))?;
+        let p: AnvilPr = serde_json::from_value(v.clone()).context("parsing anvil PR JSON")?;
+        let author = p.author.or(p.actor).filter(|s| !s.trim().is_empty());
+        let same_repo = p.repo.as_deref().is_none_or(|r| r.eq_ignore_ascii_case(&self.repo));
         Ok(HostPr {
-            number,
-            issue: v.get("issue").and_then(Value::as_u64),
-            title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
-            body: v.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
-            state: v.get("state").and_then(Value::as_str).unwrap_or("open").to_string(),
-            head_branch: v.get("head_branch").and_then(Value::as_str).unwrap_or("").to_string(),
-            head_sha: v.get("head_sha").and_then(Value::as_str).unwrap_or("").to_string(),
-            base_branch: v
-                .get("base_branch")
-                .and_then(Value::as_str)
-                .unwrap_or("staging")
-                .to_string(),
+            number: p.number,
+            issue: p.issue,
+            title: p.title.unwrap_or_default(),
+            body: p.body.unwrap_or_default(),
+            state: p.state.unwrap_or_else(|| "open".to_string()),
+            head_branch: p.head_branch.unwrap_or_default(),
+            head_sha: p.head_sha.unwrap_or_default(),
+            base_branch: p.base_branch.unwrap_or_else(|| "staging".to_string()),
+            same_repo,
             mergeable: true,
-            draft: false,
-            url: format!("{}/pulls/{number}", self.web_base),
+            draft: p.draft.unwrap_or(false),
+            url: format!("{}/pulls/{}", self.web_base, p.number),
+            author,
+            updated_at: super::parse_timestamp(&p.updated_at),
         })
     }
 
@@ -231,6 +259,15 @@ impl RepoHost for AnvilHost {
             "PATCH",
             &format!("/repos/{}/prs/{pr_number}", self.repo),
             Some(&payload),
+        )?;
+        Ok(())
+    }
+
+    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/prs/{pr_number}", self.repo),
+            Some(&json!({ "draft": false, "actor": "drover" })),
         )?;
         Ok(())
     }
@@ -389,6 +426,42 @@ mod tests {
         let issue = host.parse_issue(&v)?;
         assert_eq!(issue.created_at, 1_797_674_400);
         assert_eq!(issue.labels, vec!["bug".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn anvil_pr_json_reads_draft_author_and_updated_at() -> Result<()> {
+        let host = host_at("http://anvil.local/api".into());
+        let draft_pr = host.parse_pr(&json!({
+            "repo": "demo", "number": 42, "issue": 12, "title": "WIP", "body": "Closes #12",
+            "state": "open", "head_branch": "t3/wip-12", "head_sha": "a".repeat(40),
+            "base_branch": "staging", "draft": true, "author": "t3-code",
+            "updated_at": 1_797_674_900_i64
+        }))?;
+        assert!(draft_pr.draft);
+        assert_eq!(draft_pr.issue, Some(12));
+        assert_eq!(draft_pr.author.as_deref(), Some("t3-code"));
+        assert_eq!(draft_pr.updated_at, 1_797_674_900);
+
+        // Older Anvil JSON without `draft` defaults cleanly to `false`.
+        let ready_pr = host.parse_pr(&json!({
+            "repo": "demo", "number": 43, "title": "Ready", "body": "",
+            "state": "open", "head_branch": "drover/issue-13", "head_sha": "b".repeat(40),
+            "base_branch": "staging", "actor": "claude", "updated_at": 1_797_675_000_i64
+        }))?;
+        assert!(!ready_pr.draft);
+        assert_eq!(ready_pr.author.as_deref(), Some("claude"));
+        assert_eq!(ready_pr.updated_at, 1_797_675_000);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_pr_ready_patches_draft_false_on_anvil() -> Result<()> {
+        let (base, served) = one_shot("200 OK", "{}")?;
+        host_at(base).mark_pr_ready(19)?;
+        let (line, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(line, "PATCH /api/v1/repos/demo/prs/19 HTTP/1.1");
+        assert_eq!(body, json!({ "draft": false, "actor": "drover" }));
         Ok(())
     }
 }

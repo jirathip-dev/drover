@@ -139,6 +139,7 @@ impl Case {
                 verify: self.verify,
                 behind: self.behind,
                 overlap: self.overlap.clone(),
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -867,6 +868,98 @@ fn tracked_antigravity_skill_path_remains_affected_by_dirty_check_and_update_bra
         ));
     };
     assert!(files.is_empty(), "{files:?}");
+
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn git_worktree_manager_prepare_job_branch_facts_and_run_checks() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    let (tmp, seed, work, cfg) = init_git_fixture("gwm-methods")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let head = push_change(&seed, "drover/issue-7", &base, "feat.txt", "feat\n")?;
+    push_change(&seed, "staging", &base, "upstream.txt", "ahead\n")?;
+
+    let wm = GitWorktreeManager { work_dir: work.clone() };
+    let wt = wm.prepare("demo", &cfg, 7, "drover/issue-7")?;
+    assert_eq!(wt, work.join("demo/issue-7"));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head);
+
+    let job_wt = wm.prepare_job("demo", &cfg, "audit")?;
+    assert_eq!(job_wt, work.join("demo/job-audit"));
+    assert!(job_wt.join("upstream.txt").exists());
+
+    let facts = wm.branch_facts("demo", &cfg, std::slice::from_ref(&head))?;
+    let f = facts
+        .get(&head)
+        .ok_or_else(|| anyhow!("missing branch facts for {head}"))?;
+    assert!(f.behind, "branch must be behind updated staging: {f:?}");
+    assert_eq!(f.files, vec!["feat.txt".to_string()]);
+
+    let env = BTreeMap::new();
+    let (ok, out) = wm.run_checks(&wt, "printf 'gwm-pass-token'", &env)?;
+    assert!(ok, "{out}");
+    assert!(out.contains("gwm-pass-token"), "{out}");
+    let (ok_fail, out_fail) = wm.run_checks(&wt, "printf 'gwm-fail-token' >&2; exit 1", &env)?;
+    assert!(!ok_fail, "{out_fail}");
+    assert!(out_fail.contains("gwm-fail-token"), "{out_fail}");
+
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    use crate::model::LaneInfo;
+    use crate::shed::FakeLaneRunner;
+
+    let (tmp, seed, work, cfg) = init_git_fixture("bug-154")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let head = push_change(&seed, "drover/issue-154", &base, "a.txt", "pushed\n")?;
+    let wm = GitWorktreeManager { work_dir: work.clone() };
+    let wt = wm.prepare("demo", &cfg, 154, "drover/issue-154")?;
+
+    // Corrupt `.git` with unsaved dirty work: bare `prepare` (no live lane check) MUST refuse.
+    std::fs::write(wt.join("a.txt"), "unsaved-local")?;
+    std::fs::remove_file(wt.join(".git"))?;
+    assert!(wm.prepare("demo", &cfg, 154, "drover/issue-154").is_err());
+
+    // Active lane on same issue or inside worktree MUST refuse repair.
+    let lanes = FakeLaneRunner::new();
+    lanes.with_state(|s| {
+        s.lanes.insert(
+            "drv-demo-154-impl".into(),
+            LaneInfo {
+                name: "drv-demo-154-impl".into(),
+                repo: Some("demo".into()),
+                issue: Some(154),
+                cwd: wt.display().to_string(),
+                state: "working".into(),
+                ..LaneInfo::default()
+            },
+        );
+    })?;
+    assert!(wm
+        .prepare_for_lane("demo", &cfg, 154, "drover/issue-154", &lanes)
+        .is_err());
+
+    // Once idle, every corruption shape recovers cleanly and preserves the dirty checkout.
+    lanes.with_state(|s| s.lanes.clear())?;
+    for broken in [None, Some("gitdir: ../missing\n"), Some("not-a-gitdir\n")] {
+        if let Some(content) = broken {
+            std::fs::write(wt.join(".git"), content)?;
+        }
+        let (repaired, saved) = wm.prepare_for_lane("demo", &cfg, 154, "drover/issue-154", &lanes)?;
+        assert_eq!(repaired, wt);
+        assert!(saved.is_some(), "expected saved recovery dir for {broken:?}");
+        assert_eq!(git(&repaired, &["rev-parse", "HEAD"])?, head);
+    }
+    assert_eq!(
+        std::fs::read_to_string(work.join("demo/recovered-154-1/checkout/a.txt"))?,
+        "unsaved-local"
+    );
 
     drop(std::fs::remove_dir_all(&tmp));
     Ok(())

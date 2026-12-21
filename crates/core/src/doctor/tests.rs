@@ -79,6 +79,7 @@ fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
         lane: None,
         pr_number: None,
         pr_url: None,
+        pr_draft: false,
         issue_url: None,
         title: None,
         head_sha: None,

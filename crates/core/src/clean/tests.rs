@@ -38,6 +38,7 @@ fn entry(issue: u64, stage: IssueStage, lane: Option<&str>) -> QueueEntry {
         lane: lane.map(Into::into),
         pr_number: None,
         pr_url: None,
+        pr_draft: false,
         issue_url: None,
         title: None,
         head_sha: None,
@@ -59,8 +60,11 @@ fn pr(number: u64, head: &str) -> HostPr {
         head_branch: head.into(),
         head_sha: "0".repeat(40),
         base_branch: "staging".into(),
+        same_repo: true,
         mergeable: true,
         draft: false,
+        author: None,
+        updated_at: 0,
         url: String::new(),
     }
 }

@@ -74,6 +74,7 @@ fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
                 None
             },
             pr_url: None,
+            pr_draft: false,
             issue_url: None,
             title: Some(format!("Bench issue {name}#{i}")),
             head_sha: None,

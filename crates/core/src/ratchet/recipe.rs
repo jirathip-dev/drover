@@ -282,16 +282,61 @@ pub(crate) const BUILTINS: &[Builtin] = &[
 
 /// Read access to one tree of a repo: a checkout on disk, or a commit read through git.
 pub(crate) trait Tree {
-    /// The text of `path` (relative to the repo root), or `None` when the tree has no such file.
-    fn read(&self, path: &str) -> Option<String>;
+    /// Whether `path` (relative to the repo root) exists as a regular file in the tree (following symlinks).
+    fn exists(&self, path: &str) -> bool {
+        self.read(path).ok().flatten().is_some()
+    }
+
+    /// The text of `path` (relative to the repo root), or `Ok(None)` when the tree has no such file.
+    ///
+    /// Used for repo files such as `package.json`; follows symlinks and does not impose the tight config size cap.
+    fn read(&self, path: &str) -> Result<Option<String>>;
+
+    /// The text of the repo's own recipe file (`.drover/ratchet/<job>.toml`), or `Ok(None)` when absent.
+    ///
+    /// Applies hardened config checks (refusing symlinks, non-regular files, and oversized files) and propagates
+    /// errors so rejected custom recipes never silently fall back to built-ins.
+    fn read_recipe(&self, path: &str) -> Result<Option<String>> {
+        self.read(path)
+    }
 }
 
 /// A checkout on disk.
 pub(crate) struct Dir<'a>(pub &'a Path);
 
+fn read_regular_following_symlinks(path: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    };
+    if !meta.file_type().is_file() {
+        bail!("refusing to read non-regular file {}", path.display());
+    }
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let fd_meta = file.metadata().with_context(|| format!("fstat {}", path.display()))?;
+    if !fd_meta.file_type().is_file() {
+        bail!("refusing to read non-regular file {}", path.display());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(text))
+}
+
 impl Tree for Dir<'_> {
-    fn read(&self, path: &str) -> Option<String> {
-        std::fs::read_to_string(self.0.join(path)).ok()
+    fn exists(&self, path: &str) -> bool {
+        self.0.join(path).is_file()
+    }
+
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        read_regular_following_symlinks(&self.0.join(path))
+    }
+
+    fn read_recipe(&self, path: &str) -> Result<Option<String>> {
+        crate::setup_scan::read_checkout_config(self.0, path)
     }
 }
 
@@ -304,7 +349,7 @@ pub(crate) fn repo_recipe_path(job: &str) -> String {
 pub(crate) fn detect(tree: &dyn Tree) -> Vec<Lang> {
     Lang::MARKERS
         .iter()
-        .filter(|(_, marker)| tree.read(marker).is_some())
+        .filter(|(_, marker)| tree.exists(marker))
         .map(|(lang, _)| *lang)
         .collect()
 }
@@ -405,9 +450,12 @@ fn pm_script_arg(measure: &str) -> Option<&str> {
 }
 
 /// Omit built-in TS `--pm-script <name>` metrics whose script is absent or npm's default placeholder in `package.json`.
-fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Vec<Metric> {
-    let pkg = tree.read("package.json");
-    metrics
+fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Result<Vec<Metric>> {
+    if !metrics.iter().any(|m| pm_script_arg(&m.measure).is_some()) {
+        return Ok(metrics);
+    }
+    let pkg = tree.read("package.json")?;
+    Ok(metrics
         .into_iter()
         .filter(|m| {
             let Some(script) = pm_script_arg(&m.measure) else {
@@ -416,7 +464,19 @@ fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Vec<Metric> {
             pkg.as_deref()
                 .is_some_and(|json| super::bench::package_has_script(json, script).unwrap_or(false))
         })
-        .collect()
+        .collect())
+}
+
+/// Look up `(unit, better)` for `metric` in drover's embedded built-in recipes for `job` (pure in-memory, no I/O).
+pub(crate) fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Better)> {
+    for b in BUILTINS.iter().filter(|b| b.job == job) {
+        if let Ok(parsed) = parse(b.text, b.job) {
+            if let Some(m) = parsed.metrics.into_iter().find(|m| m.name == metric) {
+                return Some((m.unit, m.better));
+            }
+        }
+    }
+    None
 }
 
 /// Resolve `job`'s recipe at `tree` with drover's [`BUILTINS`].
@@ -427,7 +487,7 @@ pub(crate) fn resolve(tree: &dyn Tree, job: &str) -> Result<Resolved> {
 /// [`resolve`] against an explicit built-in table.
 pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> Result<Resolved> {
     let own = repo_recipe_path(job);
-    if let Some(text) = tree.read(&own) {
+    if let Some(text) = tree.read_recipe(&own)? {
         let parsed = parse(&text, &own)?;
         if parsed.network.is_some() && job != "speed-app" {
             bail!("{own}: [network] is only allowed in speed-app recipes");
@@ -439,10 +499,7 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
         });
     }
     let langs = detect(tree);
-    let has_any_anchor = !langs.is_empty()
-        || tree
-            .read(crate::needs::path(crate::needs::Need::GatekeeperConfig))
-            .is_some();
+    let has_any_anchor = !langs.is_empty() || tree.exists(crate::needs::path(crate::needs::Need::GatekeeperConfig));
     let mut used = Vec::new();
     let mut metrics: Vec<Metric> = Vec::new();
     let mut network: Option<Network> = None;
@@ -454,7 +511,7 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
                 bail!("{origin}: [network] is only allowed in speed-app recipes");
             }
             if lang == Lang::Ts {
-                parsed.metrics = filter_ts_pm_scripts(tree, parsed.metrics);
+                parsed.metrics = filter_ts_pm_scripts(tree, parsed.metrics)?;
             }
             if !parsed.metrics.is_empty() || parsed.network.is_some() {
                 metrics.extend(parsed.metrics);
@@ -493,8 +550,8 @@ mod tests {
     struct Files(BTreeMap<&'static str, &'static str>);
 
     impl Tree for Files {
-        fn read(&self, path: &str) -> Option<String> {
-            self.0.get(path).map(|s| (*s).to_string())
+        fn read(&self, path: &str) -> Result<Option<String>> {
+            Ok(self.0.get(path).map(|s| (*s).to_string()))
         }
     }
 
@@ -983,6 +1040,262 @@ max_bytes = 2000000
         let parsed_plain = parse(plain_net, ".drover/ratchet/speed-app.toml")?;
         assert_eq!(parsed_plain.metrics.len(), 1);
         assert!(parsed_plain.network.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_symlink_recipes_fail(root: &Path, ratchet_dir: &Path, recipe_path: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let valid_custom =
+            "[[metric]]\nname = \"custom\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n";
+        let external = root.join("external-shrink.toml");
+        std::fs::write(&external, valid_custom)?;
+        std::fs::remove_file(recipe_path)?;
+        symlink(&external, recipe_path)?;
+        let link_err = resolve(&Dir(root), "shrink")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected symlinked custom recipe to fail"))?;
+        assert!(link_err.to_string().contains("non-regular"), "{link_err:#}");
+
+        std::fs::remove_file(recipe_path)?;
+        symlink("/dev/zero", recipe_path)?;
+        assert!(resolve(&Dir(root), "shrink").is_err());
+
+        let ext_dir = root.join("external-ratchet");
+        std::fs::create_dir_all(&ext_dir)?;
+        std::fs::write(ext_dir.join("shrink.toml"), valid_custom)?;
+        std::fs::remove_dir_all(ratchet_dir)?;
+        symlink(&ext_dir, ratchet_dir)?;
+        let dir_link_err = resolve(&Dir(root), "shrink")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected symlinked ratchet dir to fail"))?;
+        assert!(dir_link_err.to_string().contains("symlink"), "{dir_link_err:#}");
+        std::fs::remove_file(ratchet_dir)?;
+        std::fs::create_dir_all(ratchet_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dir_resolve_propagates_read_errors_instead_of_falling_back_to_builtins() -> Result<()> {
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+        let dir = CleanDir(std::env::temp_dir().join(format!("drv-ratchet-recipe-err-{}", std::process::id())));
+        drop(std::fs::remove_dir_all(&dir.0));
+        std::fs::create_dir_all(&dir.0)?;
+        let root = dir.0.as_path();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+
+        // Genuinely absent custom recipe falls back to built-in Rust `shrink` recipe.
+        let Resolved::Recipe { from, .. } = resolve(&Dir(root), "shrink")? else {
+            bail!("expected built-in fallback when custom recipe is absent");
+        };
+        assert!(matches!(from, Source::Builtin(ref langs) if langs.contains(&Lang::Rust)));
+
+        // Oversized custom recipe (> 256 KiB) must fail instead of falling back to built-ins.
+        let ratchet_dir = root.join(".drover/ratchet");
+        std::fs::create_dir_all(&ratchet_dir)?;
+        let recipe_path = ratchet_dir.join("shrink.toml");
+        let valid_custom =
+            "[[metric]]\nname = \"custom\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n";
+        std::fs::write(&recipe_path, format!("{valid_custom}# {}\n", "x".repeat(300 * 1024)))?;
+        let big_err = resolve(&Dir(root), "shrink")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected oversized custom recipe to fail"))?;
+        assert!(big_err.to_string().contains("exceeds max size"), "{big_err:#}");
+
+        #[cfg(unix)]
+        assert_symlink_recipes_fail(root, &ratchet_dir, &recipe_path)?;
+
+        // Valid regular custom recipe wins over built-ins.
+        std::fs::write(&recipe_path, valid_custom)?;
+        let Resolved::Recipe { from, metrics, .. } = resolve(&Dir(root), "shrink")? else {
+            bail!("expected repo recipe");
+        };
+        assert_eq!(from, Source::Repo);
+        assert_eq!(metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["custom"]);
+        Ok(())
+    }
+
+    struct TempGitRepo(std::path::PathBuf);
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    impl TempGitRepo {
+        fn new(label: &str) -> Result<Self> {
+            let path = std::env::temp_dir().join(format!("drv-ratchet-{label}-{}", std::process::id()));
+            drop(std::fs::remove_dir_all(&path));
+            std::fs::create_dir_all(&path)?;
+            let repo = Self(path);
+            repo.git(&["init", "-q"])?;
+            repo.git(&["config", "user.email", "test@example.com"])?;
+            repo.git(&["config", "user.name", "Test"])?;
+            Ok(repo)
+        }
+
+        fn git(&self, args: &[&str]) -> Result<String> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.0)
+                .output()
+                .with_context(|| format!("git {}", args.join(" ")))?;
+            if !out.status.success() {
+                bail!(
+                    "git {} failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+
+        fn commit_all(&self, msg: &str) -> Result<String> {
+            self.git(&["add", "-A"])?;
+            self.git(&["commit", "-q", "-m", msg])?;
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    #[test]
+    fn dir_and_git_tree_agree_on_large_package_json_and_oversized_recipe() -> Result<()> {
+        let repo = TempGitRepo::new("large-pkg-parity")?;
+        let root = repo.0.as_path();
+
+        // > 256 KiB package.json must still be detected and keep its `--pm-script` metrics in both readers.
+        let padding = "x".repeat(300 * 1024);
+        let big_pkg = format!(
+            r#"{{"name":"monorepo","scripts":{{"build":"vite build","test":"vitest run"}},"pad":"{padding}"}}"#
+        );
+        std::fs::write(root.join("package.json"), &big_pkg)?;
+        let sha = repo.commit_all("large package.json")?;
+
+        let dir_tree = Dir(root);
+        let git_tree = super::super::lab::GitTree { dir: root, sha: &sha };
+        assert_eq!(detect(&dir_tree), vec![Lang::Ts]);
+        assert_eq!(detect(&git_tree), vec![Lang::Ts]);
+
+        let dir_res = resolve(&dir_tree, "speed-build")?;
+        let git_res = resolve(&git_tree, "speed-build")?;
+        assert_eq!(dir_res, git_res);
+        let Resolved::Recipe { from, metrics, .. } = dir_res else {
+            bail!("expected ts speed-build recipe for large package.json");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Ts]));
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["build-ts-ms", "test-ts-ms"]
+        );
+
+        // Oversized repo-owned `.drover/ratchet/shrink.toml` (> 256 KiB) must fail in both Dir and GitTree.
+        let ratchet_dir = root.join(".drover/ratchet");
+        std::fs::create_dir_all(&ratchet_dir)?;
+        std::fs::write(
+            ratchet_dir.join("shrink.toml"),
+            format!(
+                "[[metric]]\nname = \"custom\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n# {padding}\n"
+            ),
+        )?;
+        let sha_big = repo.commit_all("oversized custom recipe")?;
+        let git_big = super::super::lab::GitTree {
+            dir: root,
+            sha: &sha_big,
+        };
+        assert!(resolve(&Dir(root), "shrink").is_err());
+        assert!(resolve(&git_big, "shrink").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_and_git_tree_agree_on_symlinked_markers() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let repo = TempGitRepo::new("symlink-marker-parity")?;
+        let root = repo.0.as_path();
+
+        // Monorepo layout: root Cargo.toml and package.json are relative symlinks into subpackages.
+        std::fs::create_dir_all(root.join("crates/app"))?;
+        std::fs::write(root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\n")?;
+        symlink("crates/app/Cargo.toml", root.join("Cargo.toml"))?;
+
+        std::fs::create_dir_all(root.join("apps/web"))?;
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )?;
+        symlink("apps/web/package.json", root.join("package.json"))?;
+
+        let sha = repo.commit_all("symlinked markers")?;
+        let dir_tree = Dir(root);
+        let git_tree = super::super::lab::GitTree { dir: root, sha: &sha };
+        assert_eq!(detect(&dir_tree), vec![Lang::Rust, Lang::Ts]);
+        assert_eq!(detect(&git_tree), vec![Lang::Rust, Lang::Ts]);
+
+        for job in ["shrink", "speed-build", "bug-tests", "invariants"] {
+            let dir_res = resolve(&dir_tree, job)?;
+            let git_res = resolve(&git_tree, job)?;
+            assert_eq!(dir_res, git_res, "Dir and GitTree disagreed on `{job}`");
+        }
+        let Resolved::Recipe { metrics, .. } = resolve(&dir_tree, "speed-build")? else {
+            bail!("expected speed-build recipe");
+        };
+        assert_eq!(
+            metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["build-rust-ms", "test-rust-ms", "build-ts-ms"]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_and_git_tree_agree_on_symlinked_gatekeeper_and_recipe() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let repo = TempGitRepo::new("symlink-gk-recipe-parity")?;
+        let root = repo.0.as_path();
+
+        // Symlinked `.gatekeeper/config.toml` alone anchors `invariants/any.toml` in both Dir and GitTree.
+        std::fs::create_dir_all(root.join("shared"))?;
+        std::fs::write(root.join("shared/gk.toml"), "packs = [\"core\"]\n")?;
+        std::fs::create_dir_all(root.join(".gatekeeper"))?;
+        symlink("../shared/gk.toml", root.join(".gatekeeper/config.toml"))?;
+
+        let sha_gk = repo.commit_all("symlinked gatekeeper config")?;
+        let git_gk = super::super::lab::GitTree {
+            dir: root,
+            sha: &sha_gk,
+        };
+        let dir_inv = resolve(&Dir(root), "invariants")?;
+        let git_inv = resolve(&git_gk, "invariants")?;
+        assert_eq!(dir_inv, git_inv);
+        let Resolved::Recipe { from, metrics, .. } = dir_inv else {
+            bail!("expected gatekeeper-anchored invariants recipe");
+        };
+        assert_eq!(from, Source::Builtin(vec![Lang::Any]));
+        assert_eq!(metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["laws"]);
+
+        // Symlinked `.drover/ratchet/shrink.toml` still fails in BOTH Dir and GitTree.
+        std::fs::write(
+            root.join("shared/shrink.toml"),
+            "[[metric]]\nname = \"custom\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n",
+        )?;
+        std::fs::create_dir_all(root.join(".drover/ratchet"))?;
+        symlink("../../shared/shrink.toml", root.join(".drover/ratchet/shrink.toml"))?;
+        let sha_bad = repo.commit_all("symlinked custom recipe")?;
+        let git_bad = super::super::lab::GitTree {
+            dir: root,
+            sha: &sha_bad,
+        };
+        assert!(resolve(&Dir(root), "shrink").is_err());
+        assert!(resolve(&git_bad, "shrink").is_err());
         Ok(())
     }
 }

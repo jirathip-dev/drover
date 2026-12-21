@@ -30,7 +30,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 |---|---|
 | `drover status` | Fleet status: in-flight counts, effective caps, live lanes, open asks and recent events |
 | `drover queue ls [--repo r] [--all]` | Queued and in-flight issues; `--all` adds merged and failed ones |
-| `drover queue add <repo> <issue>` | Queues an issue; refuses a PR number or an issue the host doesn't have |
+| `drover queue add <repo> <issue> [--from-pr pr]` | Queues an issue (refuses a PR number or an issue the host doesn't have); with `--from-pr`, adopts an existing open same-repo PR targeting the integration branch (refuses `BASE_MISMATCH`) |
 | `drover queue rm <repo> <issue>` | Takes an issue off the queue |
 | `drover queue reorder <repo> <issue>...` | Sets the repo's queue order, first issue first |
 | `drover queue blockers <repo> <issue> <blocker>...` | Sets the issues that must merge before this one starts |
@@ -39,6 +39,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover prs ls <repo> [--all]` | Pull requests on the host |
 | `drover prs diff <repo> <number>` | A pull request's unified diff |
 | `drover prs edit <repo> <number> [--title t] [--body b \| --body-file f]` | Replaces a pull request's body and/or title on the host. Before a check run, drive also pushes a lane-written body itself: a non-empty `pr-body.md` the lane writes in its worktree's `.drover/` directory, or a `target/gatekeeper/pr-body.md` with a `## For humans` part that differs from the live body. Each file is tried once: that `pr-body.md` file is removed once pushed, refused or found equal to the live body (a refused body is kept in `target/gatekeeper/pr-body.failed.md`), and drive's own copy in the gate file never counts, so a leftover file can't overwrite a later edit |
+| `drover prs ready <repo> <number>` | Marks a draft pull request ready for review on the host |
 | `drover lanes ls [--repo r]` | Live shed agent lanes |
 | `drover lanes tail <name> [--lines n]` | The last lines (default 120) of a lane's output |
 | `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
@@ -140,3 +141,25 @@ After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-a
 
 A build that is not published yet is reported as waiting, not as an error. The config for it is under
 [`[self_update]`](configuration.md#self-update-and-the-ui).
+
+### Tested snapshots
+
+`drover promote REPO` reads the local Anvil forge and GitHub Actions. It reports the latest fully
+green first-parent staging commit ahead of main, the count of newer commits waiting, and check
+states and run IDs for the requested SHA (default staging tip). A red tip leaves an older green
+candidate available. Review failed run IDs with mirror-watch. No queue drain is needed.
+
+Install the matching Anvil protection hook first. The trusted operator opts in by placing
+`promotion.json` inside the bare repo. This also enables the Anvil main guard. Example policy
+`{"github":"org/demo","ci":["ci.yml"],"nightly":["nightly.yml"]}` requires a scanned staging
+mirror and working gh authentication. Use an explicit empty nightly list for no-op suites.
+Only list workflows that actually run all required tests on success, including manual dispatch.
+
+- `drover promote REPO --request SHA` requires a full pending SHA. After green push CI it can create
+  a GitHub branch promotion/SHA for an already mirrored staging commit and dispatch missing nightly
+  workflows. It reuses pending runs and retries a first timeout or startup failure once. Recheck
+  status after dispatch. An uncertain write leaves a promotion-request-* marker in the bare repo.
+  Verify the run on GitHub before manually clearing a stale marker. Pins are retained for audit.
+- `drover promote REPO --prepare SHA` rechecks evidence and writes the local promotion/SHA branch
+  and a ten-minute promotion-ready.json receipt bound to main and policy. Open an Anvil PR from
+  that branch into main for owner approval. Preparation never merges, approves or deploys.

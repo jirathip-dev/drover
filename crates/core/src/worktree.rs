@@ -94,7 +94,10 @@ fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
         .output()?;
     if !output.status.success() {
         let msg = String::from_utf8_lossy(&output.stderr);
-        if msg.contains("not a git repository") || msg.contains("invalid gitfile format") {
+        if msg.contains("not a git repository")
+            || msg.contains("invalid gitfile format")
+            || msg.contains("gitfile does not point to a valid repository")
+        {
             return Ok(true);
         }
         anyhow::bail!("cannot verify worktree {}: {}", wt.display(), msg.trim());
@@ -378,6 +381,12 @@ const LANE_LOCAL_FILES: [&str; 3] = [
 pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     let status = git_with_auth(cfg, &["status", "--porcelain"], Some(cwd))?;
     Ok(!status.trim().is_empty())
+}
+
+/// Exact commit SHA currently checked out at `HEAD` in worktree `cwd`.
+pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
+    let sha = git_with_auth(cfg, &["rev-parse", "--verify", "HEAD"], Some(cwd))?;
+    Ok(sha.trim().to_string())
 }
 
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail

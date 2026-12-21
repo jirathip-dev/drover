@@ -452,6 +452,7 @@ fn spike_facts(entry: QueueEntry, pr_branch: &str) -> IssueFacts {
         verify: false,
         behind: false,
         overlap: None,
+        now: 0,
     }
 }
 

@@ -20,6 +20,7 @@ fn facts(entry: QueueEntry, pr: Option<HostPr>, checks: CheckState) -> IssueFact
         verify: false,
         behind: false,
         overlap: None,
+        now: 0,
     }
 }
 

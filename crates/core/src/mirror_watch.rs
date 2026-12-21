@@ -140,7 +140,7 @@ pub struct MirrorWatchReport {
 
 /// `owner/repo` for a GitHub remote URL (`https://`, `ssh://` or scp-style), else `None`.
 #[must_use]
-pub(crate) fn github_slug(url: &str) -> Option<String> {
+pub fn github_slug(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("git@github.com:")
         .or_else(|| {

@@ -499,3 +499,46 @@ fn scheduled_job_lanes_respect_repo_agent_job_override_and_active_account() -> R
     assert_eq!(deps.account.as_deref(), Some("alice"));
     Ok(())
 }
+
+#[test]
+fn bug_153_paused_repo_harvests_finished_lanes_without_spawning_or_merging() -> Result<()> {
+    for verdict in ["PASS", "FAIL"] {
+        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+        let issue = host.create_issue("Paused harvest", "AC", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        host.create_pr("Paused harvest", "Fixes #1", "drover/issue-1", "staging")?;
+        let check_reports = svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(check_reports.first().map(|r| r.repo.as_str()), Some("demo"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+
+        svc.set_repo_paused("demo", true, "test")?;
+        finish(&lanes, "drv-demo-1-review", &format!("VERDICT: {verdict}"))?;
+
+        // Transient read failure while paused must keep the lane intact instead of dropping the verdict.
+        lanes.with_state(|s| s.fail_read = true)?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(lanes.list_lanes(None)?.len(), 1);
+
+        // Once readable, the verdict is harvested and the lane closed, with zero merges or new spawns while paused.
+        lanes.with_state(|s| s.fail_read = false)?;
+        svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(lanes.list_lanes(None)?.len(), 0);
+        assert_eq!(lanes.with_state(|s| s.spawned.len())?, 1);
+        assert!(host.with_state(|h| h.merged_prs.is_empty())?);
+        let q = svc.queue_list(Some("demo"), false)?;
+        assert_eq!(q.first().and_then(|e| e.last_verdict.as_deref()), Some(verdict));
+        assert!(q.iter().all(|e| e.lane.is_none()));
+
+        // Resuming acts directly on the harvested verdict without re-running review.
+        svc.set_repo_paused("demo", false, "test")?;
+        let resumed = svc.drive_now(Some("demo"), "test")?;
+        if verdict == "PASS" {
+            assert!(acted(&resumed, "merged PR"), "{resumed:?}");
+            assert_eq!(lanes.with_state(|s| s.spawned.len())?, 1);
+        } else {
+            assert!(acted(&resumed, "spawned fix round 1"), "{resumed:?}");
+            assert_eq!(lanes.with_state(|s| s.spawned.len())?, 2);
+        }
+    }
+    Ok(())
+}

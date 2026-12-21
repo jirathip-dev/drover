@@ -105,7 +105,11 @@ pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobCo
         .iter()
         .map(|spec| (spec.name.to_string(), builtin_config(rcfg, spec)))
         .collect();
-    for (name, jcfg) in rcfg.job.iter().filter(|(n, j)| j.ratchet && !is_builtin(n)) {
+    for (name, jcfg) in rcfg
+        .job
+        .iter()
+        .filter(|(n, j)| j.ratchet && !crate::ops::is_builtin_job(n))
+    {
         jobs.insert(name.clone(), jcfg.clone());
     }
     jobs.into_iter().collect()
@@ -293,7 +297,7 @@ pub(crate) fn run_with(
     if let Some(open) = open_job_issue(svc, repo, job)? {
         return Ok(("skipped".into(), format!("its issue #{open} is open")));
     }
-    let cwd = svc.worktrees().prepare_job(repo, rcfg, job)?;
+    let cwd = svc.prepare_job_worktree(repo, rcfg, job)?;
     let (metrics, network) = match resolve(&Dir(&cwd), job)? {
         Resolved::Skip(why) => {
             svc.with_store(|s| store::record_skip(s, repo, job, &why, actor))?;
