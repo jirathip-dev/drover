@@ -16,8 +16,7 @@ use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConv
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::SpikeCtx;
 use crate::worktree::{
-    branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
-    UpdateOutcome,
+    branch_facts, ensure_job_worktree, prepare_issue, run_check_command, update_branch, BranchFacts, UpdateOutcome,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -36,6 +35,18 @@ pub struct DriveReport {
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
+
+    /// A drive must check for live users before recovering a broken checkout. Return any recovery path.
+    fn prepare_for_lane(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        issue: u64,
+        branch: &str,
+        _lanes: &dyn LaneRunner,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        self.prepare(repo_name, cfg, issue, branch).map(|cwd| (cwd, None))
+    }
     /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
 
@@ -75,6 +86,19 @@ pub trait WorktreeManager: Send + Sync {
         Ok(UpdateOutcome::UpToDate)
     }
 
+    /// Update a checkout that drive already prepared, with the original hook for custom managers.
+    fn update_prepared(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        issue: u64,
+        _cwd: &Path,
+        branch: &str,
+        head: &str,
+    ) -> Result<UpdateOutcome> {
+        self.update(repo_name, cfg, issue, branch, head)
+    }
+
     /// The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
     fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
         Ok(None)
@@ -97,8 +121,33 @@ pub struct GitWorktreeManager {
 
 impl WorktreeManager for GitWorktreeManager {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
-        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
+        // Callers without a LaneRunner may prepare a healthy checkout but cannot establish idleness.
+        let (paths, _) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |_| {
+            anyhow::bail!("worktree repair requires a live lane check")
+        })?;
         Ok(paths.worktree)
+    }
+
+    fn prepare_for_lane(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        issue: u64,
+        branch: &str,
+        lanes: &dyn LaneRunner,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt| {
+            // Re-list right before moving anything. An unavailable Shed is not evidence of idleness.
+            for lane in lanes.list_lanes(None)? {
+                let same_issue = lane.repo.as_deref() == Some(repo_name) && lane.issue == Some(issue);
+                let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), wt);
+                if (same_issue || inside) && !crate::shed::is_reapable_lane_state(&lane.state) {
+                    anyhow::bail!("worktree repair deferred while {} is active", lane.name);
+                }
+            }
+            Ok(())
+        })?;
+        Ok((paths.worktree, saved))
     }
 
     fn issue_worktree(&self, repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
@@ -140,8 +189,20 @@ impl WorktreeManager for GitWorktreeManager {
     }
 
     fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
-        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
-        update_branch(cfg, &paths.worktree, branch, head)
+        let cwd = self.prepare(repo_name, cfg, issue, branch)?;
+        update_branch(cfg, &cwd, branch, head)
+    }
+
+    fn update_prepared(
+        &self,
+        _repo_name: &str,
+        cfg: &RepoConfig,
+        _issue: u64,
+        cwd: &Path,
+        branch: &str,
+        head: &str,
+    ) -> Result<UpdateOutcome> {
+        update_branch(cfg, cwd, branch, head)
     }
 
     fn remote_head(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
@@ -307,6 +368,28 @@ pub(crate) struct SpawnRequest<'a> {
 }
 
 impl LaneCtx<'_> {
+    pub(crate) fn prepare(
+        &self,
+        worktrees: &dyn WorktreeManager,
+        issue: u64,
+        branch: &str,
+        actor: &str,
+    ) -> Result<PathBuf> {
+        let (cwd, saved) = worktrees.prepare_for_lane(self.repo_name, self.cfg, issue, branch, self.lanes)?;
+        if let Some(saved) = saved {
+            self.store.with(|s| {
+                s.append_event(
+                    self.repo_name,
+                    Some(issue),
+                    "worktree-repaired",
+                    actor,
+                    &json!({"branch": branch, "path": cwd, "saved": saved}),
+                )
+            })?;
+        }
+        Ok(cwd)
+    }
+
     /// Repo conventions, host tools for `role`, and fleet policy, as a prompt section.
     pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
         format!(
@@ -1066,7 +1149,10 @@ fn run_update(
     report: &mut DriveReport,
 ) -> Result<()> {
     let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
-    let (kind, note) = match worktrees.update(repo_name, ctx.cfg, entry.issue, branch, &head_sha) {
+    let update = ctx
+        .prepare(worktrees, entry.issue, branch, actor)
+        .and_then(|cwd| worktrees.update_prepared(repo_name, ctx.cfg, entry.issue, &cwd, branch, &head_sha));
+    let (kind, note) = match update {
         Ok(UpdateOutcome::Updated { head, files }) => {
             entry.workflow.update_conflict = None;
             entry.stage = IssueStage::Checking;
@@ -1594,7 +1680,7 @@ pub(crate) fn drive_repo_with_context(
             FlowAction::SpawnPreImpl { stage } => {
                 let role = stage.as_str();
                 let branch = format!("drover/issue-{}", entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
                     .as_ref()
@@ -1664,7 +1750,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnImpl => {
                 let branch = format!("drover/issue-{}", entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
                     .as_ref()
@@ -1716,7 +1802,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let conv_chk = RepoConventions::load(&cwd);
                 let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
                 let Some(base_check_cmd) = resolved_cmd.as_deref() else {
@@ -1887,7 +1973,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnReview { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let prompt = format!(
                     "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
@@ -1930,7 +2016,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnVerify { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let body = host.get_issue(entry.issue).map_or_default(|i| i.body);
                 let har_dir = crate::har::resolve_verify_har_dir(&cwd);
                 let har_note = format!(
@@ -1984,7 +2070,7 @@ pub(crate) fn drive_repo_with_context(
                 reason,
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
@@ -2117,7 +2203,7 @@ pub(crate) fn drive_repo_with_context(
                         continue;
                     }
                     let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                    let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                    let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                     let prompt = format!(
                         "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\n{}",
                         entry.issue,

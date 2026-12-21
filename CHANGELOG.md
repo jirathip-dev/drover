@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Drive recovers issue worktrees with missing or invalid Git metadata when no live lane uses them. The
+  `worktree-repaired` event identifies the saved checkout for recovering local files (#154).
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the config
   file and the MCP tools (#32).
 - `drover prs edit` and a host PR edit for Anvil, Forgejo and GitHub. Before a check run, drive pushes a PR body the
