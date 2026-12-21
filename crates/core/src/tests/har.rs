@@ -511,6 +511,70 @@ fn public_github_tracker_holds_security_findings_and_scrubs_private_names() -> R
     Ok(())
 }
 
+#[test]
+fn public_tracker_security_alert_dedupe_requires_exact_key_match() -> Result<()> {
+    let (svc, fake_host) = public_github_service()?;
+    let mk_unknown = |screen: &str, path: &str| {
+        (
+            har::HarFinding {
+                kind: har::Unsafe::UnknownHost,
+                screen: screen.into(),
+                host: "evil.example".into(),
+                path: path.into(),
+                entry: r#"{"request":{"method":"GET","url":"https://evil.example/x"}}"#.into(),
+            },
+            None,
+        )
+    };
+    let mk_secret = |screen: &str, param: &str| {
+        (
+            har::HarFinding {
+                kind: har::Unsafe::SecretInUrl { param: param.into() },
+                screen: screen.into(),
+                host: "app.example".into(),
+                path: "/auth".into(),
+                entry: r#"{"request":{"method":"GET","url":"https://app.example/auth"}}"#.into(),
+            },
+            None,
+        )
+    };
+
+    // File `/users/123` first, then prefix-overlapping `/users/12`, plus `token2` before `token`
+    // and a path containing `): ` before its prefix. None may suppress a distinct alert.
+    let first_batch = vec![
+        mk_unknown("home", "/users/123"),
+        mk_unknown("home", "/users/12"),
+        mk_unknown("home", "/users/12): extra"),
+        mk_secret("home", "token2"),
+        mk_secret("home", "token"),
+    ];
+    let first = har::file_findings(&svc, "pub", &first_batch, "test")?;
+    assert_eq!(first.len(), 5);
+    assert!(
+        first.iter().all(|f| f.held_public && !f.deduped && f.issue.is_none()),
+        "every distinct finding must open its own public-tracker ask: {first:?}"
+    );
+    assert_eq!(svc.list_asks(Some("pub"), true)?.len(), 5);
+    assert_eq!(fake_host.list_issues(true)?.len(), 0);
+
+    // Re-filing the exact same keys (including from a different screen) must dedupe all 5.
+    let repeat_batch = vec![
+        mk_unknown("profile", "/users/123"),
+        mk_unknown("profile", "/users/12"),
+        mk_unknown("profile", "/users/12): extra"),
+        mk_secret("profile", "token2"),
+        mk_secret("profile", "token"),
+    ];
+    let second = har::file_findings(&svc, "pub", &repeat_batch, "test")?;
+    assert!(
+        second.iter().all(|f| f.held_public && f.deduped && f.issue.is_none()),
+        "exact duplicate keys must dedupe cleanly: {second:?}"
+    );
+    assert_eq!(svc.list_asks(Some("pub"), true)?.len(), 5);
+    assert_eq!(fake_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
 fn git_in(dir: &Path, args: &[&str]) -> Result<()> {
     let out = Command::new("git")
         .args(args)
