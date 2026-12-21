@@ -526,7 +526,7 @@ pub(crate) fn find_overlap<S: BuildHasher>(
     let mine: BTreeSet<&String> = touched.get(&me.issue)?.iter().collect();
     let mut peers: Vec<&QueueEntry> = entries
         .iter()
-        .filter(|p| p.issue != me.issue && (p.position, p.issue) < (me.position, me.issue))
+        .filter(|p| (p.position, p.issue) < (me.position, me.issue))
         .filter(|p| !p.stage.is_terminal() && !matches!(p.stage, IssueStage::Parked | IssueStage::WaitingAsk))
         .filter(|p| !asked.contains(&p.issue) && !p.blocked_by.contains(&me.issue))
         .collect();

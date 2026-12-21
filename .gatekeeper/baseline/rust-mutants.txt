@@ -1,54 +1,11 @@
-crates/core/src/drive.rs: delete ! in drive_repo_with_context
-crates/core/src/drive.rs: delete ! in drive_repo_with_context #2
-crates/core/src/drive.rs: delete ! in drive_repo_with_context #3
-crates/core/src/drive.rs: delete ! in drive_repo_with_context #4
-crates/core/src/drive.rs: delete ! in drive_repo_with_context #5
-crates/core/src/drive.rs: delete ! in drive_repo_with_context #6
-crates/core/src/drive.rs: delete ! in drive_repo_with_context #7
-crates/core/src/drive.rs: delete ! in open_pr_facts
-crates/core/src/drive.rs: delete ! in open_pr_facts #2
-crates/core/src/drive.rs: delete field repo from struct DriveReport expression in drive_repo_with_context
-crates/core/src/drive.rs: replace != with == in drive_repo_with_context
 crates/core/src/drive.rs: replace && with || in drive_repo_with_context
 crates/core/src/drive.rs: replace && with || in drive_repo_with_context #2
-crates/core/src/drive.rs: replace && with || in drive_repo_with_context #3
-crates/core/src/drive.rs: replace && with || in drive_repo_with_context #4
-crates/core/src/drive.rs: replace && with || in drive_repo_with_context #5
-crates/core/src/drive.rs: replace && with || in drive_repo_with_context #6
-crates/core/src/drive.rs: replace && with || in drive_repo_with_context #7
-crates/core/src/drive.rs: replace && with || in open_pr_facts
-crates/core/src/drive.rs: replace += with *= in drive_repo_with_context
-crates/core/src/drive.rs: replace += with *= in drive_repo_with_context #2
-crates/core/src/drive.rs: replace += with *= in drive_repo_with_context #3
-crates/core/src/drive.rs: replace < with <= in drive_repo_with_context
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::branch_facts -> Result<HashMap<String, BranchFacts>> with Ok(HashMap::from_iter([("xyzzy".into(), Default::default())]))
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::branch_facts -> Result<HashMap<String, BranchFacts>> with Ok(HashMap::from_iter([(String::new(), Default::default())]))
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::branch_facts -> Result<HashMap<String, BranchFacts>> with Ok(HashMap::new())
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::prepare -> Result<PathBuf> with Ok(Default::default())
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::prepare_job -> Result<PathBuf> with Ok(Default::default())
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::run_checks -> Result<(bool, String)> with Ok((false, "xyzzy".into()))
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::run_checks -> Result<(bool, String)> with Ok((false, String::new()))
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::run_checks -> Result<(bool, String)> with Ok((true, "xyzzy".into()))
-crates/core/src/drive.rs: replace <impl WorktreeManager for GitWorktreeManager>::run_checks -> Result<(bool, String)> with Ok((true, String::new()))
 crates/core/src/drive.rs: replace == with != in drive_repo_with_context
 crates/core/src/drive.rs: replace == with != in drive_repo_with_context #2
 crates/core/src/drive.rs: replace == with != in drive_repo_with_context #3
 crates/core/src/drive.rs: replace == with != in drive_repo_with_context #4
 crates/core/src/drive.rs: replace == with != in drive_repo_with_context #5
-crates/core/src/drive.rs: replace == with != in drive_repo_with_context #6
-crates/core/src/drive.rs: replace == with != in drive_repo_with_context #7
-crates/core/src/drive.rs: replace == with != in harvest_pre_impl
-crates/core/src/drive.rs: replace == with != in open_pr_facts
-crates/core/src/drive.rs: replace > with < in drive_repo_with_context
-crates/core/src/drive.rs: replace > with == in drive_repo_with_context
-crates/core/src/drive.rs: replace > with >= in drive_repo_with_context
-crates/core/src/drive.rs: replace LaneCtx<'_>::conventions -> String with "xyzzy".into()
-crates/core/src/drive.rs: replace LaneCtx<'_>::conventions -> String with String::new()
-crates/core/src/drive.rs: replace WorktreeManager::branch_facts -> Result<HashMap<String, BranchFacts>> with Ok(HashMap::from_iter([("xyzzy".into(), Default::default())]))
-crates/core/src/drive.rs: replace WorktreeManager::branch_facts -> Result<HashMap<String, BranchFacts>> with Ok(HashMap::from_iter([(String::new(), Default::default())]))
-crates/core/src/drive.rs: replace match guard pr.state.eq_ignore_ascii_case("open") with true in drive_repo_with_context
 crates/core/src/drive.rs: replace || with && in drive_repo_with_context
 crates/core/src/drive.rs: replace || with && in drive_repo_with_context #2
 crates/core/src/drive.rs: replace || with && in drive_repo_with_context #3
 crates/core/src/drive.rs: replace || with && in drive_repo_with_context #4
-crates/core/src/flow.rs: replace < with <= in find_overlap

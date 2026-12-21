@@ -74,6 +74,8 @@ fn a_rebase_after_merge_failure_also_requires_fresh_evidence() -> Result<()> {
     svc.drive_now(Some("demo"), "test")?;
     finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned rebase fix lane"));
+    let updated = svc.queue_list(Some("demo"), false)?;
+    assert_eq!(updated.first().map(|e| e.round), Some(1));
     assert_fix_checks(&last_fix_prompt(&lanes)?);
     Ok(())
 }
@@ -171,4 +173,382 @@ fn findings_from_an_older_head_are_left_out() {
     let mut legacy = sample_entry(5, IssueStage::Fix);
     let _ = legacy.workflow.notes.insert("last_failure".into(), FINDINGS.into());
     assert!(findings_section(&legacy, "ccc").contains(FINDINGS));
+}
+
+struct FlakyWt {
+    fail_first: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::drive::WorktreeManager for FlakyWt {
+    fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<std::path::PathBuf> {
+        Ok(std::path::PathBuf::from(format!("/tmp/flaky-{issue}")))
+    }
+    fn run_checks(
+        &self,
+        _: &std::path::Path,
+        _: &str,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(bool, String)> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n < self.fail_first {
+            Ok((false, format!("flaky fail #{n}")))
+        } else {
+            Ok((true, "green on retry".into()))
+        }
+    }
+    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<std::path::PathBuf> {
+        Ok(std::path::PathBuf::from("/tmp/flaky-job"))
+    }
+}
+
+#[test]
+fn flaky_checks_retry_succeeds_on_retry_and_stops_when_budget_exhausted() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let wt_pass = Arc::new(FlakyWt {
+        fail_first: 1,
+        calls: AtomicUsize::new(0),
+    });
+    let cfg_retry = RepoConfig {
+        ci_flaky_retries: 1,
+        ..RepoConfig::default()
+    };
+    let (svc, host, _) = demo_service_with(cfg_retry, wt_pass.clone())?;
+    let issue = host.create_issue("Flaky pass", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    host.create_pr("Flaky pass", "Fixes #1", "drover/issue-1", "staging")?;
+    let reports = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(reports.first().map(|r| r.repo.as_str()), Some("demo"));
+    assert!(acted(&reports, "checks passed"), "{reports:?}");
+    assert_eq!(wt_pass.calls.load(Ordering::SeqCst), 2);
+    let e_pass = svc
+        .with_store(|s| s.queue_get("demo", issue.number))?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert!(e_pass.waiting.is_none(), "waiting={:?}", e_pass.waiting);
+
+    let wt_fail = Arc::new(FlakyWt {
+        fail_first: 5,
+        calls: AtomicUsize::new(0),
+    });
+    let cfg_no_retry = RepoConfig {
+        ci_flaky_retries: 0,
+        ..RepoConfig::default()
+    };
+    let (svc2, host2, _) = demo_service_with(cfg_no_retry, wt_fail.clone())?;
+    let issue2 = host2.create_issue("No retry", "AC", &[])?;
+    svc2.queue_add("demo", issue2.number, "test")?;
+    host2.create_pr("No retry", "Fixes #1", "drover/issue-1", "staging")?;
+    assert!(acted(&svc2.drive_now(Some("demo"), "test")?, "checks failed"));
+    assert_eq!(wt_fail.calls.load(Ordering::SeqCst), 1);
+    let e_fail = svc2
+        .with_store(|s| s.queue_get("demo", issue2.number))?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert_eq!(e_fail.waiting.as_deref(), Some("checks failed"));
+    Ok(())
+}
+
+fn ready_for_merge(
+    svc: &crate::service::DroverService,
+    host: &crate::host::fake::FakeHost,
+    title: &str,
+) -> Result<(u64, crate::model::HostPr)> {
+    let issue = host.create_issue(title, "AC", &[])?;
+    let pr = host.create_pr(
+        title,
+        &format!("Fixes #{}", issue.number),
+        &format!("drover/issue-{}", issue.number),
+        "staging",
+    )?;
+    let mut e = svc.queue_add("demo", issue.number, "test")?;
+    e.stage = IssueStage::Checking;
+    e.pr_number = Some(pr.number);
+    e.head_sha = Some(pr.head_sha.clone());
+    e.last_verdict = Some("PASS".into());
+    svc.with_store(|s| s.queue_upsert(&e))?;
+    host.post_commit_status(&pr.head_sha, "success", "drover/checks", "ok")?;
+    Ok((issue.number, pr))
+}
+
+#[test]
+fn merge_reports_ratchet_moved_and_law_refusal_dedup() -> Result<()> {
+    use crate::ratchet::recipe::Better;
+    use crate::ratchet::store::{record_law_change, record_row, RowAt};
+    use crate::ratchet::verdict::Row;
+
+    let (svc, host, _) = demo_service(RepoConfig::default())?;
+    let _ = ready_for_merge(&svc, &host, "Plain merge")?;
+    let r1 = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r1, "merged PR #") && !acted(&r1, "ratchet moved"), "{r1:?}");
+
+    let (n2, pr2) = ready_for_merge(&svc, &host, "Ratchet merge")?;
+    let row = RowAt {
+        row: Row {
+            job: "perf".into(),
+            metric: "idle-pass-mem".into(),
+            unit: "MB".into(),
+            better: Better::Lower,
+            base: 100.0,
+            head: 80.0,
+            band_pct: 3.0,
+            runs: 3,
+        },
+        head_sha: pr2.head_sha.clone(),
+        base_sha: "0".repeat(40),
+        host: "mac".into(),
+    };
+    svc.with_store(|s| record_row(s, "demo", n2, &row, "test"))?;
+    let r2 = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r2, "ratchet moved idle-pass-mem"), "{r2:?}");
+
+    let (n3, pr3) = ready_for_merge(&svc, &host, "Law refused")?;
+    svc.with_store(|s| record_law_change(s, "demo", n3, &pr3.head_sha, "abcdef123456", None, "test"))?;
+    let r3 = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r3, "REFUSED OWNER_APPROVE"), "{r3:?}");
+    let r4 = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&r4, "REFUSED OWNER_APPROVE"), "{r4:?}");
+    Ok(())
+}
+
+#[test]
+fn spawn_impl_prompt_adapts_to_provider_kind() -> Result<()> {
+    use crate::config::{Config, ProviderKind};
+    use crate::db::Store;
+    use crate::host::fake::FakeHost;
+    use crate::service::DroverService;
+    use std::collections::BTreeMap;
+
+    for (provider, expected, forbidden) in [
+        (ProviderKind::Anvil, "anvil prs create", "open a pull request targeting"),
+        (
+            ProviderKind::Github,
+            "open a pull request targeting",
+            "anvil prs create",
+        ),
+    ] {
+        let host = FakeHost::new();
+        let lanes = Arc::new(FakeLaneRunner::new());
+        let mut repos = BTreeMap::new();
+        repos.insert(
+            "demo".into(),
+            RepoConfig {
+                provider,
+                slug: "example/demo".into(),
+                ..RepoConfig::default()
+            },
+        );
+        let h = host.clone();
+        let svc = DroverService::with_components(
+            Config {
+                repo: repos,
+                ..Config::default()
+            },
+            Store::open_memory()?,
+            lanes.clone(),
+            Arc::new(DummyWorktree { checks_ok: true }),
+            Arc::new(move |_| Ok(Box::new(h.clone()))),
+        );
+        let issue = host.create_issue("Provider prompt", "AC", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
+        let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|l| l.prompt.clone()))?;
+        assert!(prompt.contains(expected) && !prompt.contains(forbidden), "{prompt}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rethink_pending_follow_through_blocks_child_and_merged_pr_frees_in_flight_slot() -> Result<()> {
+    let (svc, host, _) = demo_service(RepoConfig {
+        max_in_flight: 1,
+        ..RepoConfig::default()
+    })?;
+    let parent = host.create_issue("Parent rethink", "AC", &[])?;
+    let child = host.create_issue("Child task", "AC", &[])?;
+    let mut e1 = svc.queue_add("demo", parent.number, "test")?;
+    e1.stage = IssueStage::Merged;
+    e1.waiting = Some(crate::rethink::FOLLOW_THROUGH_PENDING.into());
+    svc.with_store(|s| s.queue_upsert(&e1))?;
+    let mut e2 = svc.queue_add("demo", child.number, "test")?;
+    e2.blocked_by = vec![parent.number];
+    svc.with_store(|s| s.queue_upsert(&e2))?;
+
+    let r1 = svc.drive_now(Some("demo"), "test")?;
+    assert!(
+        !acted(&r1, "spawned impl lane"),
+        "pending follow-through must block child: {r1:?}"
+    );
+
+    e1.waiting = None;
+    e1.pr_number = Some(10);
+    svc.with_store(|s| s.queue_upsert(&e1))?;
+    let r2 = svc.drive_now(Some("demo"), "test")?;
+    assert!(
+        acted(&r2, "spawned impl lane"),
+        "merged parent with PR must free slot and unblock child: {r2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_pr_clears_link_and_shed_outage_preserves_live_lane() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        max_in_flight: 4,
+        ..RepoConfig::default()
+    })?;
+    let i1 = host.create_issue("Closed PR", "AC", &[])?;
+    let pr = host.create_pr("Closed PR", "Fixes #1", "drover/issue-1", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.state = "closed".into();
+            p.issue = Some(i1.number);
+        }
+    })?;
+    let mut e1 = svc.queue_add("demo", i1.number, "test")?;
+    e1.pr_number = Some(pr.number);
+    svc.with_store(|s| s.queue_upsert(&e1))?;
+    let r1 = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r1, "spawned impl lane"), "{r1:?}");
+    let reloaded = svc
+        .with_store(|s| s.queue_get("demo", i1.number))?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert!(reloaded.pr_number.is_none());
+
+    let i2 = host.create_issue("Shed down", "AC", &[])?;
+    let mut e2 = svc.queue_add("demo", i2.number, "test")?;
+    e2.stage = IssueStage::Impl;
+    e2.lane = Some("drv-demo-2-impl".into());
+    svc.with_store(|s| s.queue_upsert(&e2))?;
+    lanes.with_state(|s| s.fail_list = true)?;
+    let before = lanes.with_state(|s| s.spawned.len())?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.with_state(|s| s.spawned.len())?, before);
+    let reloaded2 = svc
+        .with_store(|s| s.queue_get("demo", i2.number))?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert_eq!(reloaded2.waiting.as_deref(), Some("lane working (impl)"));
+    Ok(())
+}
+
+#[test]
+fn drive_skips_pr_checks_on_hold_wait_or_closed_pr_and_invalidates_verdict_on_head_move() -> Result<()> {
+    let (svc, host, _) = demo_service(RepoConfig::default())?;
+    let i1 = host.create_issue("Parked", "AC", &[])?;
+    let pr1 = host.create_pr("Parked", "Fixes #1", "drover/issue-1", "staging")?;
+    let mut e1 = svc.queue_add("demo", i1.number, "test")?;
+    e1.stage = IssueStage::Parked;
+    e1.pr_number = Some(pr1.number);
+    svc.with_store(|s| s.queue_upsert(&e1))?;
+
+    let i2 = host.create_issue("Asked", "AC", &[])?;
+    let pr2 = host.create_pr("Asked", "Fixes #2", "drover/issue-2", "staging")?;
+    let mut e2 = svc.queue_add("demo", i2.number, "test")?;
+    e2.pr_number = Some(pr2.number);
+    svc.with_store(|s| {
+        s.queue_upsert(&e2)?;
+        s.create_ask("demo", Some(i2.number), "confirm", "confirm?", &["yes".into()], "test")
+    })?;
+
+    let i3 = host.create_issue("MergedPR", "AC", &[])?;
+    let pr3 = host.create_pr("MergedPR", "Fixes #3", "drover/issue-3", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr3.number) {
+            p.state = "merged".into();
+        }
+    })?;
+    let mut e3 = svc.queue_add("demo", i3.number, "test")?;
+    e3.pr_number = Some(pr3.number);
+    svc.with_store(|s| s.queue_upsert(&e3))?;
+
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(host.with_state(|s| s.pr_checks_calls)?, 0);
+
+    let i4 = host.create_issue("HeadMoved", "AC", &[])?;
+    let pr4 = host.create_pr("HeadMoved", "Fixes #4", "drover/issue-4", "staging")?;
+    let mut e4 = svc.queue_add("demo", i4.number, "test")?;
+    e4.stage = IssueStage::Checking;
+    e4.pr_number = Some(pr4.number);
+    e4.head_sha = Some("oldsha".into());
+    e4.last_verdict = Some("PASS".into());
+    svc.with_store(|s| s.queue_upsert(&e4))?;
+    let _ = svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(host.with_state(|s| s.pr_checks_calls)?, 1);
+    let after = svc
+        .with_store(|s| s.queue_get("demo", i4.number))?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert!(after.last_verdict.is_none());
+    Ok(())
+}
+
+#[test]
+fn pre_impl_lookup_skips_parked_disabled_spike_pr_and_live_lane() -> Result<()> {
+    use crate::model::{LaneInfo, SpikeState};
+
+    let design_cfg = RepoConfig {
+        roles: vec!["design".into(), "impl".into(), "review".into()],
+        max_in_flight: 0,
+        ..RepoConfig::default()
+    };
+    let (svc, host, lanes) = demo_service(design_cfg)?;
+    let (i_park, i_spike, i_pr, i_live) = (
+        host.create_issue("P", "", &[])?.number,
+        host.create_issue("S", "", &[])?.number,
+        host.create_issue("R", "", &[])?.number,
+        host.create_issue("L", "", &[])?.number,
+    );
+    let pr = host.create_pr(
+        "R",
+        &format!("Fixes #{i_pr}"),
+        &format!("drover/issue-{i_pr}"),
+        "staging",
+    )?;
+    host.post_commit_status(&pr.head_sha, "pending", "drover/checks", "running")?;
+    lanes.with_state(|s| {
+        s.lanes.insert(
+            "drv-demo-live".into(),
+            LaneInfo {
+                name: "drv-demo-live".into(),
+                repo: Some("demo".into()),
+                role: Some("impl".into()),
+                state: "running".into(),
+                cwd: "/tmp/demo".into(),
+                ..LaneInfo::default()
+            },
+        );
+    })?;
+    let add_case = |n: u64, f: &dyn Fn(&mut crate::model::QueueEntry)| -> Result<()> {
+        let mut e = svc.queue_add("demo", n, "test")?;
+        f(&mut e);
+        svc.with_store(|s| s.queue_upsert(&e))?;
+        host.with_state(|s| s.fail_get_issue.insert(n))?;
+        Ok(())
+    };
+    add_case(i_park, &|e| e.stage = IssueStage::Parked)?;
+    add_case(i_spike, &|e| e.workflow.spike = Some(SpikeState::default()))?;
+    add_case(i_pr, &|e| e.pr_number = Some(pr.number))?;
+    add_case(i_live, &|e| {
+        e.stage = IssueStage::Impl;
+        e.lane = Some("drv-demo-live".into());
+    })?;
+    let reports = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&reports, "issue lookup failed"), "{reports:?}");
+
+    let i_active = host.create_issue("Active", "", &[])?.number;
+    svc.queue_add("demo", i_active, "test")?;
+    host.with_state(|s| s.fail_get_issue.insert(i_active))?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "issue lookup failed"));
+    Ok(())
+}
+
+#[test]
+fn pre_impl_lookup_skips_when_disabled() -> Result<()> {
+    let (svc_off, host_off, _) = demo_service(RepoConfig {
+        max_in_flight: 0,
+        ..RepoConfig::default()
+    })?;
+    let i_off = host_off.create_issue("Off", "", &[])?.number;
+    svc_off.queue_add("demo", i_off, "test")?;
+    host_off.with_state(|s| s.fail_get_issue.insert(i_off))?;
+    assert!(!acted(&svc_off.drive_now(Some("demo"), "test")?, "issue lookup failed"));
+    Ok(())
 }

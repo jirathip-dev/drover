@@ -40,6 +40,8 @@ pub struct FakeState {
     pub marked_ready: Vec<u64>,
     /// When set, `merge_pr` fails with this error, as a merge conflict would.
     pub fail_merge: Option<String>,
+    /// Number of `pr_checks` calls observed.
+    pub pr_checks_calls: usize,
     /// Optional cap on the number of most-recent PRs returned by `list_prs`, simulating a bounded host page.
     pub list_prs_limit: Option<usize>,
     /// Number of times `list_open_prs` was invoked on this fake host.
@@ -290,7 +292,10 @@ impl RepoHost for FakeHost {
     }
 
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
-        self.with_state(|s| s.checks.get(&pr.head_sha).copied().unwrap_or(CheckState::None))
+        self.with_state(|s| {
+            s.pr_checks_calls += 1;
+            s.checks.get(&pr.head_sha).copied().unwrap_or(CheckState::None)
+        })
     }
 
     fn post_commit_status(&self, sha: &str, state: &str, _context: &str, _description: &str) -> Result<()> {

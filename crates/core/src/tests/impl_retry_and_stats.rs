@@ -547,3 +547,65 @@ fn dashboard_stats_rate_limited_ignores_crates_overlap_and_counts_real_rate_limi
     assert_eq!(svc.stats()?.rate_limited, 2);
     Ok(())
 }
+
+#[test]
+fn bug_104_impl_retry_backoff_separation_and_rate_limit_boundaries() {
+    // Backoff invariants across the full (attempts, elapsed) domain.
+    for elapsed in [
+        None,
+        Some(0),
+        Some(1),
+        Some(IMPL_FAST_EXIT_SECS - 1),
+        Some(IMPL_FAST_EXIT_SECS),
+        Some(IMPL_FAST_EXIT_SECS + 120),
+    ] {
+        assert_eq!(impl_retry_backoff_secs(0, elapsed), None);
+        let mut prev = 0i64;
+        for attempts in 1..=10u32 {
+            let got = impl_retry_backoff_secs(attempts, elapsed);
+            if elapsed.is_some_and(|e| e >= IMPL_FAST_EXIT_SECS) {
+                assert_eq!(got, None, "attempts={attempts} elapsed={elapsed:?}");
+            } else {
+                assert!(got.is_some(), "attempts={attempts} elapsed={elapsed:?}");
+                if let Some(secs) = got {
+                    assert!(
+                        secs >= prev && (30..=300).contains(&secs),
+                        "attempts={attempts} secs={secs}"
+                    );
+                    if attempts >= 4 {
+                        assert_eq!(secs, 300);
+                    }
+                    prev = secs;
+                }
+            }
+        }
+    }
+
+    // False-positive class: file paths, extensions, merge conflicts, and ordinary words never match.
+    for non_rl in [
+        "held behind #1 (both PRs change crates/core/src/drive.rs)",
+        "held behind #2 (both PRs change crates/cli/src/main.rs)",
+        "held behind #3 (both PRs change rate-limit.md); review waits until it lands",
+        "merging origin/staging conflicts in src/rate-limit.rs",
+        "REFUSED: rate-limit check failed",
+        "editing docs/rate_limit.md or rate-limit.1",
+        "migrated database schema cleanly",
+        "separate impl attempts from fix rounds",
+        "checks failed in crates/server/src/lib.rs",
+    ] {
+        assert!(!is_rate_limit_waiting(non_rl), "false positive: {non_rl}");
+    }
+
+    // True-positive class: every word-bounded rate-limit phrase matches (including sentence punctuation).
+    for rl in [
+        "waiting: rate-limited on alice",
+        "Rate limit exceeded; retry later",
+        "provider is rate-limiting requests.",
+        "hit rate_limit...",
+        "account rate_limited (backoff)",
+        "temporary ratelimit on upstream",
+        "ratelimited",
+    ] {
+        assert!(is_rate_limit_waiting(rl), "missed rate limit: {rl}");
+    }
+}

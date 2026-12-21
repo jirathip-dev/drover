@@ -2027,3 +2027,58 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
     drop(std::fs::remove_dir_all(&work_dir));
     Ok(())
 }
+
+#[test]
+fn bug_162_source_tree_has_no_raw_secret_tokens_and_scrubs_all_synthetic_prefixes() -> Result<()> {
+    // 1. Structural repo invariant: no Rust source file may embed a raw 20+ char GitHub PAT token literal.
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let ghp_prefix = concat!("gh", "p_");
+    let mut stack = vec![crates_dir];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("target") {
+                    stack.push(path);
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let src = std::fs::read_to_string(&path)?;
+                let mut rest = src.as_str();
+                while let Some(pos) = rest.find(ghp_prefix) {
+                    let after = &rest[pos + ghp_prefix.len()..];
+                    let alnum = after.bytes().take_while(u8::is_ascii_alphanumeric).count();
+                    assert!(
+                        alnum < 20,
+                        "raw GitHub token literal in {} (construct synthetic tokens with concat!)",
+                        path.display()
+                    );
+                    rest = after;
+                }
+            }
+        }
+    }
+
+    // 2. Every synthetic token prefix class constructed at runtime must be scrubbed from HAR URLs and bodies.
+    let tokens = [
+        format!("{}{}", concat!("gh", "p_"), "1234567890abcdef1234"),
+        format!("{}{}", concat!("gh", "o_"), "1234567890abcdef1234"),
+        format!("{}{}", concat!("gh", "s_"), "1234567890abcdef1234"),
+        format!("{}{}", concat!("github_", "pat_"), "1234567890abcdef1234"),
+        format!("{}{}", concat!("sk", "-"), "1234567890abcdef1234"),
+        format!("{}{}", concat!("AKI", "A"), "1234567890ABCDEF"),
+        format!("{}{}", concat!("xox", "b-"), "1234567890abcdef1234"),
+    ];
+    for tok in &tokens {
+        let raw = har_doc(&[har_entry(
+            &format!("https://app.example/v1/{tok}/export?q={tok}"),
+            10.0,
+            64,
+            &[("X-Custom-Token", tok.as_str())],
+            &[],
+        )]);
+        let scrubbed = har::scrub_json("tok", &raw)?;
+        let json = scrubbed.to_json_pretty()?;
+        assert!(!json.contains(tok), "synthetic token leaked after scrub: {json}");
+    }
+    Ok(())
+}

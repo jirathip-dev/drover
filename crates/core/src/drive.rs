@@ -1566,6 +1566,23 @@ fn follow_through_pending(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
+fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr: bool) {
+    if !loaded_stage.is_in_flight() && !had_pr {
+        *in_flight += 1;
+    }
+}
+
+fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
+    if cfg.provider != ProviderKind::Anvil {
+        return Vec::new();
+    }
+    cfg.mirror
+        .iter()
+        .filter(|m| m.branch == cfg.integration || m.branch == "*")
+        .map(|m| (m.remote_url.as_str(), cfg.integration.as_str(), m.leak_check))
+        .collect()
+}
+
 /// [`BranchFacts`] per issue (paired with the `head_sha` they were computed for) for every queued issue with an
 /// open PR, when an update or overlap rule is on.
 fn open_pr_facts(
@@ -2656,9 +2673,7 @@ pub(crate) fn drive_repo_with_context(
                     },
                     |lane_name| Some((format!("spawn-{role}"), json!({"lane": lane_name, "branch": branch}))),
                 )? {
-                    if !loaded_stage.is_in_flight() && !had_pr {
-                        in_flight += 1;
-                    }
+                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
                         .push(format!("{repo_name}#{}: spawned {role} lane {lane_name}", entry.issue));
@@ -2726,9 +2741,7 @@ pub(crate) fn drive_repo_with_context(
                 )? {
                     sync_snapshot_entry(&mut snapshot_entries, entry);
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
-                    if !loaded_stage.is_in_flight() && !had_pr {
-                        in_flight += 1;
-                    }
+                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
                         .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
@@ -2809,7 +2822,7 @@ pub(crate) fn drive_repo_with_context(
                 }
                 let check_env = cfg.lane_env();
                 let (mut ok, mut tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
-                if !ok && cfg.ci_flaky_retries > 0 {
+                if !ok {
                     for _ in 0..cfg.ci_flaky_retries {
                         let (retry_ok, retry_tail) = worktrees.run_checks(&cwd, &effective_cmd, &check_env)?;
                         ok = retry_ok;
@@ -2841,20 +2854,18 @@ pub(crate) fn drive_repo_with_context(
                             actor,
                             &mut report,
                         );
-                        if !delivered.is_empty() {
-                            if let Some(base_sha) = outcome.network_base_sha.as_deref() {
-                                store.with(|s| {
-                                    crate::ratchet::store::record_network_findings_delivered(
-                                        s,
-                                        repo_name,
-                                        entry.issue,
-                                        &head_sha,
-                                        base_sha,
-                                        &delivered,
-                                        actor,
-                                    )
-                                })?;
-                            }
+                        if let Some(base_sha) = outcome.network_base_sha.as_deref() {
+                            store.with(|s| {
+                                crate::ratchet::store::record_network_findings_delivered(
+                                    s,
+                                    repo_name,
+                                    entry.issue,
+                                    &head_sha,
+                                    base_sha,
+                                    &delivered,
+                                    actor,
+                                )
+                            })?;
                         }
                     }
                     if outcome.ran {
@@ -2984,9 +2995,7 @@ pub(crate) fn drive_repo_with_context(
                         ))
                     },
                 )? {
-                    if !loaded_stage.is_in_flight() && !had_pr {
-                        in_flight += 1;
-                    }
+                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned review lane {lane_name} for PR #{pr_number}",
                         entry.issue
@@ -3052,9 +3061,7 @@ pub(crate) fn drive_repo_with_context(
                         ))
                     },
                 )? {
-                    if !loaded_stage.is_in_flight() && !had_pr {
-                        in_flight += 1;
-                    }
+                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned verify lane {lane_name} for PR #{pr_number}",
                         entry.issue
@@ -3126,9 +3133,7 @@ pub(crate) fn drive_repo_with_context(
                     },
                 )? {
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
-                    if !loaded_stage.is_in_flight() && !had_pr {
-                        in_flight += 1;
-                    }
+                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned fix round {next_round} ({reason})",
                         entry.issue
@@ -3278,9 +3283,7 @@ pub(crate) fn drive_repo_with_context(
                         |_| None,
                     )? {
                         hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
-                        if !loaded_stage.is_in_flight() && !had_pr {
-                            in_flight += 1;
-                        }
+                        record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                         report.actions.push(format!(
                             "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
                             entry.issue
@@ -3310,18 +3313,10 @@ pub(crate) fn drive_repo_with_context(
                     s.queue_save_drive_expected(entry, &expected_pr)?;
                     s.append_event(repo_name, Some(entry.issue), "merged", actor, &merged_data)
                 })?;
-                if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {
-                    if let Ok(ah) = AnvilHost::from_config(cfg) {
-                        for m in &cfg.mirror {
-                            if m.branch == cfg.integration || m.branch == "*" {
-                                let target_branch = if m.branch == "*" {
-                                    cfg.integration.as_str()
-                                } else {
-                                    m.branch.as_str()
-                                };
-                                drop(ah.trigger_mirror(&m.remote_url, target_branch, m.leak_check));
-                            }
-                        }
+                let targets = mirror_targets(cfg);
+                if let Ok(ah) = AnvilHost::from_config(cfg) {
+                    for (remote_url, target_branch, leak_check) in targets {
+                        drop(ah.trigger_mirror(remote_url, target_branch, leak_check));
                     }
                 }
                 report.actions.push(format!(
@@ -3345,8 +3340,8 @@ pub(crate) fn drive_repo_with_context(
                 close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
             }
             FlowAction::SpawnSpike => {
-                if spike_ctx.spawn(entry, loaded_stage, &done_issues, &mut report)? && !loaded_stage.is_in_flight() {
-                    in_flight += 1;
+                if spike_ctx.spawn(entry, loaded_stage, &done_issues, &mut report)? {
+                    record_new_in_flight(&mut in_flight, loaded_stage, false);
                 }
             }
             FlowAction::FinishSpike => {
