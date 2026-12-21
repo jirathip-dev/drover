@@ -141,3 +141,25 @@ After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-a
 
 A build that is not published yet is reported as waiting, not as an error. The config for it is under
 [`[self_update]`](configuration.md#self-update-and-the-ui).
+
+### Tested snapshots
+
+`drover promote REPO` reads the local Anvil forge and GitHub Actions. It reports the latest fully
+green first-parent staging commit ahead of main, the count of newer commits waiting, and check
+states and run IDs for the requested SHA (default staging tip). A red tip leaves an older green
+candidate available. Review failed run IDs with mirror-watch. No queue drain is needed.
+
+Install the matching Anvil protection hook first. The trusted operator opts in by placing
+`promotion.json` inside the bare repo. This also enables the Anvil main guard. Example policy
+`{"github":"org/demo","ci":["ci.yml"],"nightly":["nightly.yml"]}` requires a scanned staging
+mirror and working gh authentication. Use an explicit empty nightly list for no-op suites.
+Only list workflows that actually run all required tests on success, including manual dispatch.
+
+- `drover promote REPO --request SHA` requires a full pending SHA. After green push CI it can create
+  a GitHub branch promotion/SHA for an already mirrored staging commit and dispatch missing nightly
+  workflows. It reuses pending runs and retries a first timeout or startup failure once. Recheck
+  status after dispatch. An uncertain write leaves a promotion-request-* marker in the bare repo.
+  Verify the run on GitHub before manually clearing a stale marker. Pins are retained for audit.
+- `drover promote REPO --prepare SHA` rechecks evidence and writes the local promotion/SHA branch
+  and a ten-minute promotion-ready.json receipt bound to main and policy. Open an Anvil PR from
+  that branch into main for owner approval. Preparation never merges, approves or deploys.

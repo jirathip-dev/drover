@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Inspect, request and prepare tested Anvil staging snapshots with `drover promote` (#171).
+
 - Drive recovers issue worktrees with missing or invalid Git metadata when no live lane uses them. The
   `worktree-repaired` event identifies the saved checkout for recovering local files (#154).
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the config

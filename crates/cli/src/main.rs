@@ -4,6 +4,7 @@
     reason = "CLI binary prints user-facing output to stdout/stderr"
 )]
 
+mod promote;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
@@ -67,6 +68,8 @@ impl From<CliSignalSeverity> for drover_core::signal::SignalSeverity {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Inspect tested staging snapshots or explicitly request validation or prepare owner review.
+    Promote(promote::Args),
     /// Initialize config file if it does not exist
     Init,
     /// Attach or update a git repo hosted on Forgejo or GitHub
@@ -1103,6 +1106,7 @@ async fn main() -> Result<()> {
     let ui_dir_default = cfg.ui_dir.clone();
     // Neither opens the state DB: a self-update must not migrate it before the new build is checked.
     match cli.cmd {
+        Cmd::Promote(args) => return promote::run(&cfg, &args),
         Cmd::SelfUpdate {
             dry_run,
             channel,
@@ -1675,6 +1679,7 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Init
+        | Cmd::Promote(_)
         | Cmd::Attach { .. }
         | Cmd::Lessons { .. }
         | Cmd::Bench { .. }
