@@ -66,7 +66,7 @@ impl WorktreeManager for HeavyWorktree {
 
 /// Repos `app` and `big` (heavy) and `web` (not heavy), each on its own fake host with issue #1 queued.
 struct Fleet {
-    svc: DroverService,
+    svc: Arc<DroverService>,
     hosts: BTreeMap<String, FakeHost>,
     lanes: Arc<FakeLaneRunner>,
     worktrees: Arc<HeavyWorktree>,
@@ -138,7 +138,7 @@ impl Fleet {
             }),
         );
         let fleet = Self {
-            svc,
+            svc: Arc::new(svc),
             hosts,
             lanes,
             worktrees,
@@ -191,6 +191,21 @@ impl Fleet {
             .into_iter()
             .flat_map(|r| r.actions)
             .collect())
+    }
+    /// One resident-scheduler tick that waits for the check it handed to the worker.
+    fn daemon_tick(&self) -> Result<()> {
+        self.svc.drive_daemon(None, "tick")?;
+        self.svc.wait_check_worker();
+        Ok(())
+    }
+
+    fn checks_started(&self, repo: &str, issue: u64) -> Result<usize> {
+        Ok(self
+            .svc
+            .recent_events(Some(repo), 200)?
+            .iter()
+            .filter(|e| e.kind == "checks-started" && e.issue == Some(issue))
+            .count())
     }
 }
 
@@ -711,16 +726,28 @@ fn fast_path_skips_large_and_overlapping_prs_ahead_of_fresh_impl() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn overflow_check_fast_path_enforces_anti_starvation_when_building_slots_are_full() -> Result<()> {
+/// `big` with a large ready check ahead of three small fast-path ready checks, while `app`'s impl will take the
+/// only building slot so every `big` check needs the single overflow pass.
+fn overflow_check_fleet() -> Result<(Fleet, [u64; 4])> {
+    check_fleet(&["big", "web"])
+}
+
+/// The same `big` checks with `parked` repos' initial issues parked.
+fn check_fleet(parked: &[&str]) -> Result<(Fleet, [u64; 4])> {
     let fleet = fast_path_fleet()?;
-    park_initial_issues(&fleet, &["big", "web"])?;
+    park_initial_issues(&fleet, parked)?;
 
     let big_files = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
     let large_10 = seed_heavy_pr(&fleet, "big", PrSeed::ready(10, 2, &big_files))?;
     let small_50 = seed_heavy_pr(&fleet, "big", PrSeed::ready(50, 0, &["s50.rs"]))?;
     let small_60 = seed_heavy_pr(&fleet, "big", PrSeed::ready(60, 0, &["s60.rs"]))?;
     let small_70 = seed_heavy_pr(&fleet, "big", PrSeed::ready(70, 0, &["s70.rs"]))?;
+    Ok((fleet, [large_10, small_50, small_60, small_70]))
+}
+
+#[test]
+fn overflow_check_fast_path_enforces_anti_starvation_when_building_slots_are_full() -> Result<()> {
+    let (fleet, [large_10, small_50, small_60, small_70]) = overflow_check_fleet()?;
 
     let tick1 = fleet.drive()?;
     assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
@@ -740,6 +767,43 @@ fn overflow_check_fast_path_enforces_anti_starvation_when_building_slots_are_ful
     );
     assert_eq!(fleet.entry("big", large_10)?.workflow.heavy_bypasses, 0);
     Ok(())
+}
+
+/// Three daemon ticks over [`check_fleet`]'s `big` checks: two small checks jump the large one, each wait for the
+/// worker counts as a bypass, and the large check then runs ahead of the third small one.
+fn assert_daemon_bypass_limit(fleet: &Fleet, [large_10, small_50, small_60, small_70]: [u64; 4]) -> Result<()> {
+    fleet.daemon_tick()?;
+    assert_eq!(fleet.checks_started("big", small_50)?, 1);
+    assert_eq!(fleet.checks_started("big", large_10)?, 0);
+    assert_eq!(fleet.entry("big", large_10)?.workflow.heavy_bypasses, 1);
+
+    fleet.daemon_tick()?;
+    assert_eq!(fleet.checks_started("big", small_60)?, 1);
+    assert_eq!(fleet.entry("big", large_10)?.workflow.heavy_bypasses, 2);
+
+    fleet.daemon_tick()?;
+    assert_eq!(fleet.checks_started("big", large_10)?, 1);
+    assert_eq!(fleet.checks_started("big", small_70)?, 0);
+    assert_eq!(fleet.entry("big", large_10)?.workflow.heavy_bypasses, 0);
+    Ok(())
+}
+
+/// The resident scheduler's single worker is busy with the fast-path check when the bypassed check is reached,
+/// and that wait still counts toward the bypass limit, so the bypassed check runs after `fast_path_max_bypasses`.
+#[test]
+fn daemon_overflow_check_fast_path_enforces_anti_starvation_while_the_worker_is_busy() -> Result<()> {
+    let (fleet, checks) = overflow_check_fleet()?;
+    assert_daemon_bypass_limit(&fleet, checks)?;
+    assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
+    Ok(())
+}
+
+/// With the building slot free no check needs the overflow pass, yet the fast-path check still takes the
+/// resident scheduler's one worker ahead of the older check, so that wait counts toward the bypass limit too.
+#[test]
+fn daemon_fast_path_check_on_a_free_slot_counts_as_a_bypass() -> Result<()> {
+    let (fleet, checks) = check_fleet(&["app", "big", "web"])?;
+    assert_daemon_bypass_limit(&fleet, checks)
 }
 
 #[test]

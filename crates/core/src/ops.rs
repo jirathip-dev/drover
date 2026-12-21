@@ -492,12 +492,32 @@ pub(crate) fn maybe_emit_disk_warning(store: &Store, work_dir: &Path, usage: Dis
     true
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Eviction {
+    Budget,
+    Orphan(u64),
+    Har(u64),
+    Subagent,
+}
+
+impl Eviction {
+    pub(crate) fn remove(self, base: &Path, path: &Path) -> bool {
+        if matches!(self, Self::Har(_)) {
+            return crate::har::is_verified_issue_har_dir(path) && std::fs::remove_dir_all(path).is_ok();
+        }
+        remove_worktree_dir(base, path)
+    }
+}
+
+type Evict<'a> = dyn FnMut(&Path, &Path, Eviction) -> bool + 'a;
+
 fn prune_claude_worktrees(
     repo_name: &str,
     repo_path: &Path,
     base_clone: &Path,
     live_cwds: &[PathBuf],
     now: SystemTime,
+    evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) {
     for (name, wt_path) in claude_worktrees(base_clone) {
@@ -509,7 +529,7 @@ fn prune_claude_worktrees(
             rep.held.push(HeldWorktree { target, why });
             continue;
         }
-        if remove_worktree_dir(base_clone, &wt_path) {
+        if evict(base_clone, &wt_path, Eviction::Subagent) {
             rep.removed_worktrees.push(target);
         }
     }
@@ -526,6 +546,7 @@ fn prune_orphan_har_dir(
     har_path: &Path,
     active_keys: &HashSet<(String, u64)>,
     live_cwds: Option<&[PathBuf]>,
+    evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) -> bool {
     let Some(issue_num) = crate::har::issue_har_owner_number(name) else {
@@ -539,24 +560,30 @@ fn prune_orphan_har_dir(
         return true;
     }
     let issue_inactive = !active_keys.contains(&(repo_name.to_string(), issue_num));
-    if issue_inactive || !owner_path.exists() {
-        drop(std::fs::remove_dir_all(har_path));
-        if !har_path.exists() {
-            rep.removed_worktrees.push(format!("{repo_name}/{name}"));
-        }
+    if (issue_inactive || !owner_path.exists())
+        && evict(
+            &owner_path.with_file_name("repo.git"),
+            har_path,
+            Eviction::Har(issue_num),
+        )
+    {
+        rep.removed_worktrees.push(format!("{repo_name}/{name}"));
     }
     true
 }
 
 fn prune_repo_worktrees(
-    repo_name: &str,
     repo_path: &Path,
     active_keys: &HashSet<(String, u64)>,
     live_cwds: Option<&[PathBuf]>,
     now: SystemTime,
     idle_candidates: &mut Vec<(u64, PathBuf, PathBuf)>,
+    evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) {
+    let Some(repo_name) = repo_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
     let base_clone = repo_path.join("repo.git");
     if let Ok(wts) = std::fs::read_dir(repo_path) {
         for wt_entry in wts.flatten() {
@@ -573,12 +600,12 @@ fn prune_repo_worktrees(
             {
                 continue;
             }
-            if prune_orphan_har_dir(repo_name, &name, &wt_path, active_keys, live_cwds, rep) {
+            if prune_orphan_har_dir(repo_name, &name, &wt_path, active_keys, live_cwds, evict, rep) {
                 continue;
             }
             if let Some(issue_num) = name.strip_prefix("issue-").and_then(|s| s.parse::<u64>().ok()) {
                 if !active_keys.contains(&(repo_name.to_string(), issue_num)) {
-                    if remove_worktree_dir(&base_clone, &wt_path) {
+                    if evict(&base_clone, &wt_path, Eviction::Orphan(issue_num)) {
                         rep.removed_worktrees.push(format!("{repo_name}/{name}"));
                     }
                     continue;
@@ -593,7 +620,7 @@ fn prune_repo_worktrees(
     // Only prune subagent worktrees when shed could list live lanes; without a live-lane list we cannot distinguish
     // an active subagent's worktree from an orphan.
     if let Some(cwds) = live_cwds {
-        prune_claude_worktrees(repo_name, repo_path, &base_clone, cwds, now, rep);
+        prune_claude_worktrees(repo_name, repo_path, &base_clone, cwds, now, evict, rep);
     }
 }
 
@@ -603,7 +630,7 @@ fn housekeep_work_dir(
     live_cwds: Option<&[PathBuf]>,
     now: SystemTime,
     budget_bytes: u64,
-    evict: &mut dyn FnMut(&Path, &Path) -> bool,
+    evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) -> Result<()> {
     rep.bytes_before = dir_size_bytes(&cfg.work_dir);
@@ -624,12 +651,12 @@ fn housekeep_work_dir(
                 continue;
             }
             prune_repo_worktrees(
-                &repo_name,
                 &repo_path,
                 &active_keys,
                 live_cwds,
                 now,
                 &mut idle_candidates,
+                evict,
                 rep,
             );
         }
@@ -655,7 +682,7 @@ pub(crate) fn housekeep_with_access(
     store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
     budget_bytes_override: Option<u64>,
-    evict: &mut dyn FnMut(&Path, &Path) -> bool,
+    evict: &mut Evict<'_>,
     actor: &str,
 ) -> Result<HousekeepReport> {
     housekeep_at_with_access(
@@ -676,7 +703,7 @@ pub(crate) fn housekeep_at(
     actor: &str,
     now: SystemTime,
 ) -> Result<HousekeepReport> {
-    let mut evict = |base: &Path, wt: &Path| remove_worktree_dir(base, wt);
+    let mut evict = |base: &Path, wt: &Path, kind: Eviction| kind.remove(base, wt);
     housekeep_at_with_access(cfg, StoreAccess::Direct(store), live_cwds, None, &mut evict, actor, now)
 }
 
@@ -685,7 +712,7 @@ fn housekeep_at_with_access(
     store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
     budget_bytes_override: Option<u64>,
-    evict: &mut dyn FnMut(&Path, &Path) -> bool,
+    evict: &mut Evict<'_>,
     actor: &str,
     now: SystemTime,
 ) -> Result<HousekeepReport> {
@@ -744,7 +771,7 @@ fn trim_worktrees_to_budget(
     work_dir: &Path,
     budget_bytes: u64,
     idle_candidates: &mut [(u64, PathBuf, PathBuf)],
-    evict: &mut dyn FnMut(&Path, &Path) -> bool,
+    evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) {
     if budget_bytes == 0 || rep.bytes_after <= budget_bytes {
@@ -755,7 +782,7 @@ fn trim_worktrees_to_budget(
         if rep.bytes_after <= budget_bytes {
             break;
         }
-        if evict(base_clone, wt_path) {
+        if evict(base_clone, wt_path, Eviction::Budget) {
             rep.removed_worktrees.push(wt_path.display().to_string());
             rep.bytes_after = dir_size_bytes(work_dir);
         }

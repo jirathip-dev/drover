@@ -140,7 +140,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// the PR head its issue merged at: a squash merge leaves those commits off every remote branch once the PR
 /// branch is pruned, but the host took them as the PR head and landed them, so that exact HEAD is not held.
 pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<String> {
-    let Some(status) = git(wt, &["status", "--porcelain"]) else {
+    // Read-only: refreshing the index would bump the gitdir mtime that marks a subagent worktree as active.
+    let Some(status) = git(wt, &["--no-optional-locks", "status", "--porcelain"]) else {
         return Some("not a readable git worktree".into());
     };
     if !status.trim().is_empty() {
@@ -236,6 +237,7 @@ fn issue_worktrees(repo_dir: &Path) -> Vec<(u64, PathBuf)> {
 impl DroverService {
     /// `drover clean`: see the module docs. `apply` removes; otherwise it only reports.
     pub fn clean(&self, repo: Option<&str>, apply: bool, wip_days: u64, actor: &str) -> Result<CleanReport> {
+        let _guard = if apply { self.protect_ci_cleanup()? } else { None };
         let cfg_all = self.read_cfg()?;
         let targets = cfg_all.target_repos(repo)?;
         let lanes = self

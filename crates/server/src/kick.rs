@@ -76,16 +76,19 @@ pub(crate) async fn drive_loop(
         };
         let Some(target) = target else { continue };
         let svc = Arc::clone(&service);
-        drop(tokio::task::spawn_blocking(move || drive(&svc, &target, actor)).await);
+        drop(tokio::task::spawn_blocking(move || drive(&svc, &target, actor, fallback.is_some())).await);
         drop(events_tx.send(()));
     }
 }
 
 /// One drive tick of `target`. A repo that no longer exists is skipped.
-fn drive(svc: &DroverService, target: &Target, actor: &str) {
+fn drive(svc: &Arc<DroverService>, target: &Target, actor: &str, automatic: bool) {
+    // Webhook-only mode has no completion hook or fallback tick. Finish that request synchronously.
     match target {
-        Target::All => drop(svc.drive_now(None, actor)),
-        Target::Repos(repos) => drop(svc.drive_kicked(repos, actor)),
+        Target::All if !automatic => drop(svc.drive_now(None, actor)),
+        Target::Repos(repos) if !automatic => drop(svc.drive_kicked(repos, actor)),
+        Target::All => drop(svc.drive_daemon(None, actor)),
+        Target::Repos(repos) => drop(svc.drive_daemon(Some(repos), actor)),
     }
 }
 

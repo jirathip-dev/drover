@@ -377,9 +377,20 @@ const LANE_LOCAL_FILES: [&str; 3] = [
     "skills/system/run-workflow/",
 ];
 
-/// Whether worktree `cwd` has uncommitted tracked or non-excluded untracked changes.
+/// Whether worktree `cwd` has uncommitted tracked or non-excluded untracked changes. Files drover itself writes
+/// into the worktree (the lane PR body and the gatekeeper body files) never count, even without an ignore rule.
 pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
-    let status = git_with_auth(cfg, &["status", "--porcelain"], Some(cwd))?;
+    let lane_body = format!(":(top,exclude){}", crate::drive::LANE_PR_BODY);
+    let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
+    let args = [
+        "status",
+        "--porcelain",
+        "--",
+        ":/",
+        lane_body.as_str(),
+        gate_dir.as_str(),
+    ];
+    let status = git_with_auth(cfg, &args, Some(cwd))?;
     Ok(!status.trim().is_empty())
 }
 
