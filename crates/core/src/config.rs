@@ -227,6 +227,11 @@ pub struct Config {
     /// Old name of `max_heavy_in_flight`, used only when that is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_heavy: Option<usize>,
+    /// Heavy repo check runs allowed per drive tick even while `max_heavy_in_flight` building slots are full
+    /// (default: 1; `0` makes checks strictly share the building slots; ignored when `max_heavy_in_flight = 0`).
+    /// Read through [`Config::heavy_check_cap`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heavy_checks: Option<usize>,
     #[serde(default = "default_mirror_push_secs")]
     pub mirror_push_secs: u64,
     /// Seconds between GitHub mirror watch passes (Actions runs + release publishing); `0` disables.
@@ -453,6 +458,14 @@ pub struct RepoConfig {
     /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.
     #[serde(default)]
     pub heavy: bool,
+    /// Max changed files for a ready `round == 0` non-overlapping PR to qualify for fast-path priority in a `heavy`
+    /// repo (default: 8; `0` disables small-PR fast-path preference).
+    #[serde(default = "default_fast_path_max_files")]
+    pub fast_path_max_files: usize,
+    /// Max consecutive times fast-path PRs may jump ahead of a waiting higher-position item in a `heavy` repo before
+    /// strict position order takes over (default: 2; `0` disables fast-path jumping).
+    #[serde(default = "default_fast_path_max_bypasses")]
+    pub fast_path_max_bypasses: u32,
     /// Named serial locks (repos sharing a lock do not spawn conflicting lanes concurrently).
     #[serde(default)]
     pub serial: Vec<String>,
@@ -551,6 +564,8 @@ impl Default for RepoConfig {
             update_before_review: true,
             serialize_overlaps: true,
             heavy: false,
+            fast_path_max_files: default_fast_path_max_files(),
+            fast_path_max_bypasses: default_fast_path_max_bypasses(),
             serial: Vec::new(),
             roles: default_roles(),
             approve_pre_impl: true,
@@ -686,6 +701,7 @@ impl Default for Config {
             bind: default_bind(),
             max_heavy_in_flight: None,
             max_heavy: None,
+            max_heavy_checks: None,
             mirror_push_secs: default_mirror_push_secs(),
             mirror_watch_secs: default_mirror_watch_secs(),
             mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
@@ -801,6 +817,17 @@ impl Config {
         self.max_heavy_in_flight
             .or(self.max_heavy)
             .unwrap_or_else(default_max_heavy)
+    }
+
+    /// Overflow heavy check passes per drive tick when building slots are full: `0` when heavy builds are paused
+    /// (`heavy_cap() == 0`), else `max_heavy_checks` (default 1).
+    #[must_use]
+    pub(crate) fn heavy_check_cap(&self) -> usize {
+        if self.heavy_cap() == 0 {
+            0
+        } else {
+            self.max_heavy_checks.unwrap_or_else(default_max_heavy_checks)
+        }
     }
 }
 
@@ -963,6 +990,18 @@ fn default_max_job_lanes() -> usize {
 }
 
 fn default_max_heavy() -> usize {
+    2
+}
+
+fn default_max_heavy_checks() -> usize {
+    1
+}
+
+fn default_fast_path_max_files() -> usize {
+    8
+}
+
+fn default_fast_path_max_bypasses() -> u32 {
     2
 }
 

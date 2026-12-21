@@ -2981,6 +2981,10 @@ fn sync_drive_wait_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, re
             changed = true;
         }
     }
+    if fresh.heavy_bypasses != entry.heavy_bypasses {
+        fresh.heavy_bypasses = entry.heavy_bypasses;
+        changed = true;
+    }
     changed
 }
 

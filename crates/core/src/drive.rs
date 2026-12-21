@@ -4,7 +4,10 @@ use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
     stage_feedback_key, unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
 };
-use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
+use crate::heavy::{
+    action_needs_slot, classify_heavy_action, is_fast_path_small_pr, order_heavy_dispatch, DispatchCandidate,
+    DispatchClass, HeavyHolder, HeavySlots, HEAVY_WAIT,
+};
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
@@ -1583,8 +1586,14 @@ fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
         .collect()
 }
 
+fn needs_branch_facts(cfg: &RepoConfig) -> bool {
+    cfg.update_before_review
+        || cfg.serialize_overlaps
+        || (cfg.heavy && cfg.fast_path_max_bypasses > 0 && cfg.fast_path_max_files > 0)
+}
+
 /// [`BranchFacts`] per issue (paired with the `head_sha` they were computed for) for every queued issue with an
-/// open PR, when an update or overlap rule is on.
+/// open PR, when an update, overlap, or heavy fast-path rule is on.
 fn open_pr_facts(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -1592,7 +1601,7 @@ fn open_pr_facts(
     all_prs: &[HostPr],
     worktrees: &dyn WorktreeManager,
 ) -> HashMap<u64, (String, BranchFacts)> {
-    if !cfg.update_before_review && !cfg.serialize_overlaps {
+    if !needs_branch_facts(cfg) {
         return HashMap::new();
     }
     let heads: Vec<(u64, String)> = entries
@@ -1617,8 +1626,8 @@ fn open_pr_facts(
         .collect()
 }
 
-/// Ensure `pr_facts` and `pr_files` reflect `matched_pr`'s current `head_sha` when update/overlap rules are on,
-/// covering freshly auto-adopted PRs (e.g. body-only `Closes #N` matches) and PRs reloaded mid-tick.
+/// Ensure `pr_facts` and `pr_files` reflect `matched_pr`'s current `head_sha` when update/overlap/fast-path rules
+/// are on, covering freshly auto-adopted PRs (e.g. body-only `Closes #N` matches) and PRs reloaded mid-tick.
 #[allow(
     clippy::too_many_arguments,
     reason = "branch-facts refresh helper updates per-issue facts and touched-file maps"
@@ -1633,7 +1642,7 @@ fn ensure_entry_branch_facts(
     pr_facts: &mut HashMap<u64, (String, BranchFacts)>,
     pr_files: &mut HashMap<u64, Vec<String>>,
 ) {
-    if hold_wait || (!cfg.update_before_review && !cfg.serialize_overlaps) {
+    if hold_wait || !needs_branch_facts(cfg) {
         return;
     }
     let Some(pr) = matched_pr.filter(|p| p.state.eq_ignore_ascii_case("open")) else {
@@ -1683,6 +1692,7 @@ fn run_update(
         Ok(UpdateOutcome::Updated { head, files }) => {
             entry.workflow.update_conflict = None;
             entry.workflow.verify = None;
+            entry.workflow.heavy_bypasses = 0;
             entry.stage = IssueStage::Checking;
             entry.head_sha = Some(head.clone());
             entry.last_verdict = None;
@@ -1962,6 +1972,205 @@ fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str,
             lane: lane.to_string(),
             role: role.to_string(),
         });
+    }
+}
+
+/// Tracks fast-path PRs that consumed a scarce heavy resource in this tick so deferred higher-position items
+/// increment their anti-starvation counter only when actually bypassed.
+#[derive(Default)]
+struct HeavyTickTracker {
+    fast_checks: Vec<(i64, u64)>,
+    fast_builds: Vec<(i64, u64)>,
+}
+
+impl HeavyTickTracker {
+    fn record_fast_check(&mut self, entry: &QueueEntry) {
+        self.fast_checks.push((entry.position, entry.issue));
+    }
+
+    fn record_fast_build(&mut self, entry: &QueueEntry) {
+        self.fast_builds.push((entry.position, entry.issue));
+    }
+
+    fn bypassed_by_check(&self, entry: &QueueEntry) -> bool {
+        self.fast_checks
+            .iter()
+            .any(|&(pos, iss)| (pos, iss) > (entry.position, entry.issue))
+    }
+
+    fn bypassed_by_build(&self, entry: &QueueEntry) -> bool {
+        self.fast_builds
+            .iter()
+            .any(|&(pos, iss)| (pos, iss) > (entry.position, entry.issue))
+    }
+}
+
+struct HeavyPlanCtx<'a> {
+    cfg: &'a RepoConfig,
+    host: &'a dyn RepoHost,
+    snapshot_entries: &'a [QueueEntry],
+    prs: &'a [HostPr],
+    lane_by_name: &'a HashMap<String, LaneInfo>,
+    lanes_known: bool,
+    asked: &'a HashSet<u64>,
+    done_issues: &'a HashSet<u64>,
+    pr_facts: &'a HashMap<u64, (String, BranchFacts)>,
+    pr_files: &'a HashMap<u64, Vec<String>>,
+    verify_enabled: bool,
+    in_flight: usize,
+    effective_cap: usize,
+    now: i64,
+}
+
+fn planned_matched_pr(
+    entry: &QueueEntry,
+    cfg: &RepoConfig,
+    prs: &[HostPr],
+    snapshot_entries: &[QueueEntry],
+) -> Option<HostPr> {
+    if entry.workflow.spike.is_some() {
+        return None;
+    }
+    if let Some(n) = entry.pr_number {
+        return prs.iter().find(|p| p.number == n).cloned();
+    }
+    let first_impl_candidate = entry.stage == IssueStage::Queued
+        && entry.round == 0
+        && entry.workflow.impl_attempts == 0
+        && !entry.workflow.skip_auto_adopt;
+    if first_impl_candidate {
+        let expected_branch = default_impl_branch(entry);
+        let candidates = auto_adopt_candidates(entry, cfg, prs, snapshot_entries);
+        if candidates.len() == 1 && candidates.first().is_some_and(|c| c.head_branch == expected_branch) {
+            return candidates.first().copied().cloned();
+        }
+        if candidates.is_empty() {
+            return prs
+                .iter()
+                .find(|p| {
+                    is_pr_eligible_for_entry(entry, cfg, p, snapshot_entries)
+                        && p.head_branch == expected_branch
+                        && p.issue.is_none_or(|n| n == entry.issue)
+                })
+                .cloned();
+        }
+        return None;
+    }
+    match_eligible_pr_for_entry(entry, cfg, prs, snapshot_entries)
+}
+
+fn normalize_planned_entry(entry: &QueueEntry, matched_pr: Option<&HostPr>, lane_live: bool) -> QueueEntry {
+    let mut planned = entry.clone();
+    let Some(pr) = matched_pr.filter(|p| p.state.eq_ignore_ascii_case("open")) else {
+        return planned;
+    };
+    let pr_changed = planned.pr_number != Some(pr.number);
+    let head_changed = planned
+        .head_sha
+        .as_deref()
+        .is_some_and(|h| !h.eq_ignore_ascii_case(&pr.head_sha));
+    if planned.pr_number.is_none() {
+        planned.round = 0;
+    }
+    planned.pr_number = Some(pr.number);
+    if pr_changed || ((head_changed || planned.head_sha.is_none()) && !lane_live) {
+        planned.last_verdict = None;
+        planned.workflow.verify = None;
+    }
+    if pr_changed
+        || planned
+            .workflow
+            .update_conflict
+            .as_ref()
+            .is_some_and(|c| !c.head.eq_ignore_ascii_case(&pr.head_sha))
+    {
+        planned.workflow.update_conflict = None;
+    }
+    planned
+}
+
+fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) -> DispatchClass {
+    if entry.stage.is_terminal() {
+        return DispatchClass::NonHeavy;
+    }
+    let open_ask = plan.asked.contains(&entry.issue);
+    let hold_wait = entry.stage == IssueStage::Parked || open_ask;
+    let lane_live = entry
+        .lane
+        .as_ref()
+        .is_some_and(|name| !plan.lanes_known || plan.lane_by_name.get(name).is_some_and(LaneInfo::is_live));
+    if hold_wait || lane_live || !unresolved_blockers(entry, plan.done_issues).is_empty() {
+        return DispatchClass::NonHeavy;
+    }
+    let matched_pr = planned_matched_pr(entry, plan.cfg, plan.prs, plan.snapshot_entries);
+    let planned_entry = normalize_planned_entry(entry, matched_pr.as_ref(), lane_live);
+    let any_overlap = find_overlap(&planned_entry, plan.snapshot_entries, plan.pr_files, plan.asked);
+    let overlap = if plan.cfg.serialize_overlaps {
+        any_overlap.clone()
+    } else {
+        None
+    };
+    let checks = match &matched_pr {
+        Some(pr) if pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo => {
+            plan.host.pr_checks(pr).unwrap_or(CheckState::None)
+        }
+        _ => CheckState::None,
+    };
+    let dep_override = is_dependency_of_occupied(entry.issue, plan.snapshot_entries);
+    let can_start_new = !plan.cfg.paused && (plan.in_flight < plan.effective_cap || dep_override);
+    let facts = IssueFacts {
+        entry: planned_entry.clone(),
+        pr: matched_pr.clone(),
+        checks,
+        lane_live,
+        open_ask,
+        integration: plan.cfg.integration.clone(),
+        max_rounds: plan.cfg.max_rounds,
+        pre_impl: None,
+        verify: plan.verify_enabled,
+        behind: plan.cfg.update_before_review && plan.pr_facts.get(&entry.issue).is_some_and(|(_, f)| f.behind),
+        overlap,
+        now: plan.now,
+    };
+    let decided = decide(&facts, can_start_new, plan.done_issues);
+    let fast_path_pr = matched_pr
+        .as_ref()
+        .is_some_and(|p| p.state.eq_ignore_ascii_case("open") && !p.draft && p.same_repo)
+        && is_fast_path_small_pr(
+            planned_entry.round,
+            plan.pr_files.get(&entry.issue).map(Vec::len),
+            any_overlap.is_some(),
+            plan.cfg.fast_path_max_files,
+        );
+    classify_heavy_action(&decided, planned_entry.round, fast_path_pr)
+}
+
+/// Reorder `entries` for a `heavy = true` repo drive tick so ready checks run before building lanes and small,
+/// non-overlapping `round == 0` ready PRs are preferred with bounded anti-starvation.
+fn reorder_heavy_entries(entries: &mut Vec<QueueEntry>, plan: &HeavyPlanCtx<'_>) {
+    if entries.len() <= 1 {
+        return;
+    }
+    let candidates: Vec<DispatchCandidate> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| DispatchCandidate {
+            index,
+            position: entry.position,
+            issue: entry.issue,
+            class: classify_entry_for_heavy_plan(entry, plan),
+            heavy_bypasses: entry.workflow.heavy_bypasses,
+        })
+        .collect();
+    let order = order_heavy_dispatch(&candidates, plan.cfg.fast_path_max_bypasses);
+    let mut slots: Vec<Option<QueueEntry>> = entries.drain(..).map(Some).collect();
+    for idx in order {
+        if let Some(entry) = slots.get_mut(idx).and_then(Option::take) {
+            entries.push(entry);
+        }
+    }
+    for leftover in slots.into_iter().flatten() {
+        entries.push(leftover);
     }
 }
 
@@ -2344,6 +2553,26 @@ pub(crate) fn drive_repo_with_context(
     let mut snapshot_entries = entries.clone();
     let mut pr_facts = open_pr_facts(repo_name, cfg, &entries, &pr_snapshot.prs, worktrees);
     let mut pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
+    if heavy.is_some() {
+        let plan = HeavyPlanCtx {
+            cfg,
+            host,
+            snapshot_entries: &snapshot_entries,
+            prs: &pr_snapshot.prs,
+            lane_by_name: &lane_by_name,
+            lanes_known,
+            asked: &asked,
+            done_issues: &done_issues,
+            pr_facts: &pr_facts,
+            pr_files: &pr_files,
+            verify_enabled,
+            in_flight,
+            effective_cap,
+            now: Store::now_ts(),
+        };
+        reorder_heavy_entries(&mut entries, &plan);
+    }
+    let mut heavy_tracker = HeavyTickTracker::default();
 
     for entry in &mut entries {
         // Reload fresh entry and open-ask flag from one SQLite snapshot so a concurrent `answer_ask` can never
@@ -2355,6 +2584,7 @@ pub(crate) fn drive_repo_with_context(
         *entry = fresh;
         let loaded_stage = entry.stage;
         let loaded_pr_draft = entry.pr_draft;
+        let loaded_heavy_bypasses = entry.workflow.heavy_bypasses;
         let mut expected_pr = ExpectedPrState::from_entry(entry);
         let mut had_pr = entry.pr_number.is_some();
         if entry.stage.is_terminal() {
@@ -2547,17 +2777,38 @@ pub(crate) fn drive_repo_with_context(
         };
 
         // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
+        let fast_path_pr = heavy.is_some()
+            && matched_pr
+                .as_ref()
+                .is_some_and(|p| p.state.eq_ignore_ascii_case("open") && !p.draft && p.same_repo)
+            && is_fast_path_small_pr(
+                entry.round,
+                pr_files.get(&entry.issue).map(Vec::len),
+                facts.overlap.is_some() || find_overlap(entry, &snapshot_entries, &pr_files, &asked).is_some(),
+                cfg.fast_path_max_files,
+            );
         let decided = decide(&facts, can_start_new, &done_issues);
+        let gated_by_heavy_build = heavy
+            .as_deref()
+            .is_some_and(|slots| action_needs_slot(&decided) && !slots.free());
         let action = match heavy.as_deref() {
             Some(slots) => slots.gate(decided),
             None => decided,
         };
         match action {
             FlowAction::Wait { reason } => {
+                if gated_by_heavy_build {
+                    if heavy_tracker.bypassed_by_build(entry) {
+                        entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
+                    }
+                } else if reason != HEAVY_WAIT {
+                    entry.workflow.heavy_bypasses = 0;
+                }
                 if pr_just_opened
                     || entry.pr_number != expected_pr.pr_number
                     || entry.waiting.as_deref() != Some(reason.as_str())
                     || entry.pr_draft != loaded_pr_draft
+                    || entry.workflow.heavy_bypasses != loaded_heavy_bypasses
                 {
                     entry.waiting = Some(reason.clone());
                     entry.updated_at = Store::now_ts();
@@ -2599,6 +2850,7 @@ pub(crate) fn drive_repo_with_context(
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
+                entry.workflow.heavy_bypasses = 0;
                 entry.updated_at = Store::now_ts();
                 let saved = store.with(|s| {
                     if s.queue_save_drive_expected(entry, &expected_pr)? {
@@ -2678,6 +2930,7 @@ pub(crate) fn drive_repo_with_context(
                     |e| {
                         e.waiting = None;
                         e.title = Some(title);
+                        e.workflow.heavy_bypasses = 0;
                     },
                     |lane_name| Some((format!("spawn-{role}"), json!({"lane": lane_name, "branch": branch}))),
                 )? {
@@ -2741,6 +2994,7 @@ pub(crate) fn drive_repo_with_context(
                         e.title = Some(title);
                         e.workflow.impl_started_at = Some(Store::now_ts());
                         e.workflow.impl_retry_after = None;
+                        e.workflow.heavy_bypasses = 0;
                         if persist_impl_branch {
                             e.workflow.impl_branch = Some(branch.clone());
                         }
@@ -2783,6 +3037,7 @@ pub(crate) fn drive_repo_with_context(
                     drop(host.post_commit_status(&head_sha, "success", "drover/checks", "no check_cmd configured"));
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
+                    entry.workflow.heavy_bypasses = 0;
                     entry.updated_at = Store::now_ts();
                     if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
                         report.actions.push(format!(
@@ -2792,14 +3047,23 @@ pub(crate) fn drive_repo_with_context(
                     }
                     continue;
                 };
-                if heavy.as_deref().is_some_and(|slots| !slots.free()) {
-                    // A check command will build: in a heavy repo it needs a free slot, which it does not keep.
-                    if entry.waiting.as_deref() != Some(HEAVY_WAIT) {
+                if heavy.as_deref().is_some_and(|slots| !slots.can_run_check()) {
+                    // A check command will build: in a heavy repo it needs a free slot or an overflow check pass.
+                    if heavy_tracker.bypassed_by_check(entry) {
+                        entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
+                    }
+                    if entry.waiting.as_deref() != Some(HEAVY_WAIT)
+                        || entry.workflow.heavy_bypasses != loaded_heavy_bypasses
+                    {
                         entry.waiting = Some(HEAVY_WAIT.into());
                         entry.updated_at = Store::now_ts();
                         store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                     }
                     continue;
+                }
+                let consumed_overflow_check = heavy.as_deref_mut().is_some_and(HeavySlots::record_check_run);
+                if consumed_overflow_check && fast_path_pr {
+                    heavy_tracker.record_fast_check(entry);
                 }
                 let live_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
                 let mut body_warnings = Vec::new();
@@ -2906,6 +3170,7 @@ pub(crate) fn drive_repo_with_context(
                 }
                 entry.stage = IssueStage::Checking;
                 entry.head_sha = Some(head_sha.clone());
+                entry.workflow.heavy_bypasses = 0;
                 entry.waiting = if !ok {
                     Some("checks failed".into())
                 } else if law_waiting {
@@ -2995,6 +3260,7 @@ pub(crate) fn drive_repo_with_context(
                     |e| {
                         e.head_sha = Some(head_sha.clone());
                         e.waiting = None;
+                        e.workflow.heavy_bypasses = 0;
                     },
                     |lane_name| {
                         Some((
@@ -3061,6 +3327,7 @@ pub(crate) fn drive_repo_with_context(
                     |e| {
                         e.workflow.verify = None;
                         e.waiting = None;
+                        e.workflow.heavy_bypasses = 0;
                     },
                     |lane_name| {
                         Some((
@@ -3131,6 +3398,7 @@ pub(crate) fn drive_repo_with_context(
                         e.last_verdict = None;
                         e.workflow.verify = None;
                         e.workflow.update_conflict = None;
+                        e.workflow.heavy_bypasses = 0;
                         e.waiting = Some(reason.clone());
                     },
                     |lane_name| {
@@ -3141,6 +3409,9 @@ pub(crate) fn drive_repo_with_context(
                     },
                 )? {
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                    if fast_path_pr {
+                        heavy_tracker.record_fast_build(entry);
+                    }
                     record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned fix round {next_round} ({reason})",
@@ -3287,6 +3558,7 @@ pub(crate) fn drive_repo_with_context(
                             e.round += 1;
                             e.waiting = Some("merge conflict — rebasing".into());
                             e.last_verdict = None;
+                            e.workflow.heavy_bypasses = 0;
                         },
                         |_| None,
                     )? {
@@ -3309,6 +3581,7 @@ pub(crate) fn drive_repo_with_context(
                 entry.stage = IssueStage::Merged;
                 entry.waiting = None;
                 entry.lane = None;
+                entry.workflow.heavy_bypasses = 0;
                 entry.updated_at = Store::now_ts();
                 let mut merged_data = json!({
                     "pr": pr_number,

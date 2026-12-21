@@ -371,6 +371,10 @@ pub struct WorkflowState {
     /// Unix timestamp (seconds) when the current or last `impl` lane was spawned, used to detect quick exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_started_at: Option<i64>,
+    /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item
+    /// (anti-starvation counter, drover#144). Reset to 0 once this item advances.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub heavy_bypasses: u32,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {

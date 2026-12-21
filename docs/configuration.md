@@ -68,19 +68,28 @@ Repos with big builds (Rust, Xcode, Swift) can share a fleet-wide limit, so seve
 same time and run the host out of memory:
 
 ```toml
-max_heavy_in_flight = 1   # top level; default 2; 0 pauses heavy builds (old name `max_heavy` still works)
+max_heavy_in_flight = 1   # top level; default 2; 0 pauses heavy builds and checks (old name `max_heavy` still works)
+max_heavy_checks = 1      # top level; default 1; overflow heavy check runs per tick while building slots are full (0 = wait for a free slot)
 
 [repo.my-app]
 heavy = true
+fast_path_max_files = 8     # default 8; max changed files for a round-0 non-overlapping PR to get fast-path priority (0 disables)
+fast_path_max_bypasses = 2  # default 2; anti-starvation cap on fast-path PRs jumping ahead of a waiting higher-position item (0 = strict position order)
 ```
 
 Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A
-lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. A heavy repo's local
-check run needs a free slot but does not keep it, and a repo with no check command never waits for one. When no
-slot is free, the issue waits with `heavy build slot busy`, even when a dependency override would let it pass its
-repo's `max_in_flight`. Review, verify, design and architect lanes never take a slot. `GET /api/v1/status`
-reports `heavy: {active, max, holders}` (plus flat `heavy_in_flight` / `heavy_cap`), and each repo's `heavy` and
-`max_rounds`.
+lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. Within a heavy repo's
+drive tick, ready local check runs execute ahead of spawning new `impl`/`fix` lanes; checks use a free slot when
+available without keeping it, or up to `max_heavy_checks` overflow check passes per tick while all building slots are
+held (a repo with no check command never waits for a slot, and `max_heavy_in_flight = 0` pauses heavy checks too).
+When multiple items compete for a heavy check pass or building slot, small non-overlapping `round == 0` open PRs
+(`<= fast_path_max_files` touched files) are preferred ahead of high-round `fix` retries (`round >= 2`) and fresh
+`impl` spawns, while `fast_path_max_bypasses` caps how many times a waiting higher-position item can be bypassed so
+it always makes progress. Overlap holds (`serialize_overlaps = true`) and `blocked_by` dependencies remain strictly
+enforced. When no slot or overflow check pass is available, the issue waits with `heavy build slot busy`, even when a
+dependency override would let it pass its repo's `max_in_flight`. Review, verify, design and architect lanes never
+take a slot. `GET /api/v1/status` reports `heavy: {active, max, holders}` (plus flat `heavy_in_flight` /
+`heavy_cap`), and each repo's `heavy` and `max_rounds`.
 
 ## Stalled lanes and account rotation
 
