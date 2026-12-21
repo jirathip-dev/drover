@@ -12,7 +12,7 @@ use crate::model::{
     FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
-use crate::shed::{is_drover_lane_name, provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
@@ -75,6 +75,14 @@ impl RatchetWorker {
         }
         self.pending.push_back(req);
     }
+}
+
+#[derive(Default)]
+struct LaneTarget {
+    repo: Option<String>,
+    issue: Option<u64>,
+    role: Option<String>,
+    cwd: Option<PathBuf>,
 }
 
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
@@ -197,6 +205,10 @@ impl DroverService {
         f(&guard)
     }
 
+    pub(crate) fn store_access(&self) -> crate::db::StoreAccess<'_> {
+        crate::db::StoreAccess::Locked(&self.store)
+    }
+
     /// [`Self::with_store`] for read-only work: on the query-only connection when there is one, so a drive
     /// holding `store` through slow checks never stalls it.
     pub(crate) fn with_read_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
@@ -235,6 +247,9 @@ impl DroverService {
                 &serde_json::json!({ "paused": paused }),
             )
         })?;
+        if paused {
+            self.harvest_paused(Some(repo_name), actor);
+        }
         let snap = self.status()?;
         snap.repos
             .into_iter()
@@ -609,14 +624,15 @@ impl DroverService {
     }
 
     /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a
-    /// partial round nor respawns it until unparked), and emit a `lane-stopped` workflow event.
+    /// partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a
+    /// `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
                 "refusing to stop non-drover session `{name}`: lane name must start with `drv-`"
             ));
         }
-        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        let mut target = self.resolve_lane_target(name);
         // Detach and park before Shed emits Reply/Exited so a woken drive tick never harvests or respawns the lane.
         let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
         if let Err(err) = self.lanes.stop_lane(name) {
@@ -627,15 +643,16 @@ impl DroverService {
         }
         let parked = stopped.as_ref().is_some_and(|s| s.parked);
         if let Some(snap) = stopped {
-            repo = repo.or(Some(snap.repo));
-            issue = issue.or(Some(snap.issue));
+            target.repo = target.repo.or(Some(snap.repo));
+            target.issue = target.issue.or(Some(snap.issue));
         }
-        let repo_name = repo.unwrap_or_else(|| "drover".into());
+        self.cleanup_terminated_lane_hars(name, &target);
+        let repo_name = target.repo.unwrap_or_else(|| "drover".into());
         self.with_store(|s| {
             s.lane_watch_forget(name)?;
             s.append_event(
                 &repo_name,
-                issue,
+                target.issue,
                 "lane-stopped",
                 actor,
                 &serde_json::json!({"lane": name, "action": "stop", "parked": parked}),
@@ -644,47 +661,82 @@ impl DroverService {
         })
     }
 
-    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the
-    /// next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, remove any raw HAR captures left behind, clear its
+    /// queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed`
+    /// workflow event.
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
                 "refusing to kill non-drover session `{name}`: lane name must start with `drv-`"
             ));
         }
-        let (mut repo, mut issue) = self.resolve_lane_target(name);
+        let mut target = self.resolve_lane_target(name);
         self.lanes.kill_lane(name)?;
-        self.with_store(|s| {
+        if target.cwd.is_some() {
+            self.cleanup_terminated_lane_hars(name, &target);
+        }
+        let store_res = self.with_store(|s| {
             s.lane_watch_forget(name)?;
             if let Some((q_repo, q_issue)) = s.queue_clear_lane(name)? {
-                repo = repo.or(Some(q_repo));
-                issue = issue.or(Some(q_issue));
+                target.repo.get_or_insert(q_repo);
+                target.issue.get_or_insert(q_issue);
             }
-            let repo_name = repo.unwrap_or_else(|| "drover".into());
+            let repo_name = target.repo.as_deref().unwrap_or("drover");
             s.append_event(
-                &repo_name,
-                issue,
+                repo_name,
+                target.issue,
                 "lane-killed",
                 actor,
                 &serde_json::json!({"lane": name, "action": "kill"}),
             )?;
             Ok(())
-        })
+        });
+        if target.cwd.is_none() {
+            self.cleanup_terminated_lane_hars(name, &target);
+        }
+        store_res
     }
 
-    /// Best-effort lookup of `(repo, issue)` for a lane from Shed labels or active queue rows.
-    fn resolve_lane_target(&self, name: &str) -> (Option<String>, Option<u64>) {
+    /// Best-effort lookup of `(repo, issue, role, cwd)` for a lane from Shed labels or active queue rows.
+    fn resolve_lane_target(&self, name: &str) -> LaneTarget {
+        let mut target = LaneTarget::default();
         if let Ok(lanes) = self.lanes.list_lanes(None) {
             if let Some(lane) = lanes.into_iter().find(|l| l.name == name) {
-                if lane.repo.is_some() || lane.issue.is_some() {
-                    return (lane.repo, lane.issue);
+                target.repo = lane.repo;
+                target.issue = lane.issue;
+                target.role = lane.role;
+                if !lane.cwd.is_empty() {
+                    target.cwd = Some(PathBuf::from(lane.cwd));
                 }
             }
         }
-        if let Ok(Some((repo, issue))) = self.with_read_store(|s| s.queue_find_by_lane(name)) {
-            return (Some(repo), Some(issue));
+        if target.repo.is_none() || target.issue.is_none() {
+            if let Ok(Some((repo, issue))) = self.with_read_store(|s| s.queue_find_by_lane(name)) {
+                target.repo = target.repo.or(Some(repo));
+                target.issue = target.issue.or(Some(issue));
+            }
         }
-        (None, None)
+        target
+    }
+
+    /// Remove any raw HAR captures left by a manually stopped or killed lane so credentials never persist on disk.
+    fn cleanup_terminated_lane_hars(&self, name: &str, target: &LaneTarget) {
+        let is_verify = target.role.as_deref() == Some("verify") || name.ends_with("-verify");
+        let fallback_cwd = if target.cwd.is_none() {
+            target.repo.as_deref().zip(target.issue).and_then(|(r, n)| {
+                self.read_cfg()
+                    .ok()
+                    .map(|c| c.work_dir.join(r).join(format!("issue-{n}")))
+            })
+        } else {
+            None
+        };
+        let Some(cwd) = target.cwd.as_deref().or(fallback_cwd.as_deref()) else {
+            return;
+        };
+        if is_verify || crate::har::is_issue_worktree_dir(cwd) {
+            crate::har::clear_har_files(cwd);
+        }
     }
 
     pub fn create_ask(
@@ -962,6 +1014,73 @@ impl DroverService {
         self.host(repo)?.pr_diff(pr_number)
     }
 
+    /// Pausing and housekeeping must not race a drive reading the same verdict. A busy drive defers this
+    /// best-effort cleanup to the next tick. Only pass paused targets from the same config snapshot.
+    fn harvest_paused(&self, only: Option<&str>, actor: &str) {
+        let Ok(_guard) = self
+            .drive_lock
+            .as_deref()
+            .map(|p| acquire_drive_lock(p, std::time::Duration::ZERO))
+            .transpose()
+        else {
+            return;
+        };
+        let Ok(cfg) = self.read_cfg() else { return };
+        let Ok(listed) = self.lanes.list_lanes(only) else {
+            return;
+        };
+        for (name, rcfg) in &cfg.repo {
+            if !rcfg.paused || only.is_some_and(|r| r != name) || !listed.iter().any(|l| paused_candidate(l, name)) {
+                continue;
+            }
+            if let Err(e) = self.drive_one(&cfg, name, rcfg, None, actor) {
+                drop(self.append_event(
+                    name,
+                    None,
+                    "paused-harvest-failed",
+                    actor,
+                    &serde_json::json!({"error": e.to_string()}),
+                ));
+            }
+        }
+    }
+
+    fn drive_one(
+        &self,
+        cfg_all: &Config,
+        name: &str,
+        cfg: &RepoConfig,
+        heavy: Option<&mut HeavySlots>,
+        actor: &str,
+    ) -> Result<DriveReport> {
+        let host = self.host(name)?;
+        let mut opened = Vec::new();
+        // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
+        // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
+        let rep = drive_repo_with_context(
+            name,
+            cfg,
+            StoreAccess::Locked(&self.store),
+            host.as_ref(),
+            self.lanes.as_ref(),
+            self.worktrees.as_ref(),
+            actor,
+            &cfg_all.host_tools,
+            cfg_all.policy_file.as_deref(),
+            LaneAccounts {
+                default: cfg_all.default_account.as_deref(),
+                rotation: &cfg_all.accounts,
+            },
+            heavy,
+            &mut opened,
+        );
+        // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+        for ask in &opened {
+            self.push_notify(name, PushMessage::for_ask(ask));
+        }
+        rep
+    }
+
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
         let wait = std::time::Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
@@ -1013,7 +1132,7 @@ impl DroverService {
         let mut reports = Vec::new();
         for name in targets {
             let cfg = cfg_all.repo(&name)?;
-            if cfg.paused {
+            if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, &name)) {
                 continue;
             }
             let mut effective_cfg = cfg.clone();
@@ -1021,31 +1140,13 @@ impl DroverService {
             if serial_busy {
                 effective_cfg.max_in_flight = 0;
             }
-            let host = self.host(&name)?;
-            let mut opened = Vec::new();
-            // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
-            // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
-            let rep = drive_repo_with_context(
+            let rep = self.drive_one(
+                &cfg_all,
                 &name,
                 &effective_cfg,
-                StoreAccess::Locked(&self.store),
-                host.as_ref(),
-                self.lanes.as_ref(),
-                self.worktrees.as_ref(),
-                actor,
-                &cfg_all.host_tools,
-                cfg_all.policy_file.as_deref(),
-                LaneAccounts {
-                    default: cfg_all.default_account.as_deref(),
-                    rotation: &cfg_all.accounts,
-                },
                 cfg.heavy.then_some(&mut heavy_slots),
-                &mut opened,
+                actor,
             );
-            // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
-            for ask in &opened {
-                self.push_notify(&name, PushMessage::for_ask(ask));
-            }
             // One repo's failure is logged and skipped so the other repos still drive.
             let mut rep = match rep {
                 Ok(rep) => rep,
@@ -1060,6 +1161,9 @@ impl DroverService {
                     continue;
                 }
             };
+            if cfg.paused {
+                continue;
+            }
             // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
             if let Some((dir, synced)) = crate::ui_sync::check(&cfg_all, &name) {
                 match self.with_store(|s| crate::ui_sync::record(s, &name, actor, &dir, &synced)) {
@@ -1291,6 +1395,9 @@ impl DroverService {
         let mut rep =
             crate::ops::housekeep_with_access(&cfg_all, StoreAccess::Locked(&self.store), live_cwds.as_deref(), actor)?;
         rep.harvested_job_lanes = harvested;
+        if cfg_all.repo.values().any(|r| r.paused) {
+            self.harvest_paused(None, actor);
+        }
         Ok(rep)
     }
 

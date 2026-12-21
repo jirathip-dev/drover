@@ -159,6 +159,7 @@ pub(crate) struct Watch<'a> {
     pub repo_name: &'a str,
     pub cfg: &'a crate::config::RepoConfig,
     pub store: StoreAccess<'a>,
+    pub host: &'a dyn crate::host::RepoHost,
     pub lanes: &'a dyn LaneRunner,
     pub accounts: LaneAccounts<'a>,
     pub actor: &'a str,
@@ -170,9 +171,28 @@ impl Watch<'_> {
         u64::try_from(self.now).unwrap_or(0)
     }
 
-    /// Closes `lane_name` and clears it from `entry`, so this tick's decision respawns the stage.
-    fn release(&self, entry: &mut QueueEntry, lane_name: &str) -> Result<()> {
-        drop(self.lanes.close_lane(lane_name));
+    fn harvest_verify_if_needed(&self, entry: &QueueEntry, lane: &LaneInfo, report: &mut DriveReport) {
+        if (entry.stage == crate::model::IssueStage::Verify
+            || lane.role.as_deref() == Some("verify")
+            || lane.name.ends_with("-verify"))
+            && !lane.cwd.is_empty()
+        {
+            crate::drive::harvest_verify_hars(
+                self.repo_name,
+                self.cfg,
+                self.store,
+                self.host,
+                std::path::Path::new(&lane.cwd),
+                self.actor,
+                report,
+            );
+        }
+    }
+
+    /// Closes `lane` and clears it from `entry`, so this tick's decision respawns the stage.
+    fn release(&self, entry: &mut QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> Result<()> {
+        drop(self.lanes.close_lane(&lane.name));
+        self.harvest_verify_if_needed(entry, lane, report);
         entry.lane = None;
         entry.waiting = None;
         entry.updated_at = self.now;
@@ -216,7 +236,7 @@ impl Watch<'_> {
             s.set_active_account(&provider, &to)?;
             s.lane_watch_forget(&lane.name)
         })?;
-        self.release(entry, &lane.name)?;
+        self.release(entry, lane, report)?;
         self.store.with(|s| {
             s.append_event(
                 self.repo_name,
@@ -247,6 +267,7 @@ impl Watch<'_> {
     ) -> Result<()> {
         let (issue, repo) = (entry.issue, self.repo_name);
         drop(self.lanes.close_lane(&lane.name));
+        self.harvest_verify_if_needed(entry, lane, report);
         entry.lane = None;
         entry.updated_at = self.now;
         let prompt = format!(
@@ -312,7 +333,7 @@ impl Watch<'_> {
             }
             StallStep::Respawn => {
                 let respawns = self.store.with(|s| s.lane_watch_respawned(&lane.name, self.now))?;
-                self.release(entry, &lane.name)?;
+                self.release(entry, lane, report)?;
                 report.actions.push(format!(
                     "{repo}#{issue}: lane {} silent {silent_secs}s after a nudge, closed for respawn {respawns}/{}",
                     lane.name, self.cfg.max_rounds

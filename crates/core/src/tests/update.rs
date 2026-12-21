@@ -396,6 +396,9 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
             .map_or_default(|l| l.prompt.clone())
     })?;
     assert!(review_prompt.contains(&new_head), "review must target the updated head");
+    assert!(review_prompt.contains("pure-update"));
+    assert!(review_prompt.contains("drover/checks"));
+    assert!(review_prompt.contains("exact head"));
     finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "merged PR"));
     let merged = host.with_state(|s| s.merged_prs.clone())?;
@@ -536,6 +539,162 @@ fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)
         ..RepoConfig::default()
     };
     Ok((tmp, seed, work, cfg))
+}
+
+#[test]
+fn git_repair_recreates_a_missing_or_dangling_pointer_without_overwriting_dirty_work() -> Result<()> {
+    use crate::worktree::ensure_issue_worktree;
+    let (tmp, seed, work, cfg) = init_git_fixture("repair")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "base")?;
+    let branch = "issue-1";
+    let head = push_change(&seed, branch, &base, "a.txt", "pushed")?;
+    let prepare = || ensure_issue_worktree(&work, "demo", &cfg, 1, branch);
+    let wt = prepare()?.worktree;
+    std::fs::write(wt.join("a.txt"), "dirty")?;
+    prepare()?;
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt"))?, "dirty");
+    git(&wt, &["add", "a.txt"])?;
+    git(&wt, &["commit", "-qm", "unpublished edit"])?;
+    let local = git(&wt, &["rev-parse", "HEAD"])?;
+    std::fs::write(wt.join("a.txt"), "staged only")?;
+    git(&wt, &["add", "a.txt"])?;
+    std::fs::write(wt.join("a.txt"), "more edits")?;
+    let admin = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::write(admin.join("locked"), "keep")?;
+    std::fs::remove_file(wt.join(".git"))?;
+    assert!(prepare().is_err());
+    assert!(!work.join("demo/recovered-1-1").exists());
+    std::fs::remove_file(admin.join("locked"))?;
+    for broken in [None, Some("gitdir: ../missing\n"), Some("invalid\n")] {
+        if let Some(pointer) = broken {
+            std::fs::write(wt.join(".git"), pointer)?;
+        }
+        let paths = prepare()?;
+        assert_eq!(git(&paths.worktree, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(git(&paths.worktree, &["status", "--porcelain"])?, "");
+        assert_eq!(git(&paths.worktree, &["branch", "--show-current"])?, branch);
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt"))?, "pushed");
+    }
+    let repo = work.join("demo/repo.git");
+    assert_eq!(git(&repo, &["rev-parse", "refs/drover/recovered-1-1"])?, local);
+    assert_eq!(
+        git(&repo, &["show", "refs/drover/recovered-1-1-index:a.txt"])?,
+        "staged only"
+    );
+    let index = work.join("demo/recovered-1-1/index");
+    let staged = std::process::Command::new("git")
+        .current_dir(&repo)
+        .env("GIT_INDEX_FILE", index)
+        .args(["show", ":a.txt"])
+        .output()?;
+    assert_eq!(staged.stdout, b"staged only");
+    assert_eq!(
+        std::fs::read_to_string(work.join("demo/recovered-1-1/checkout/a.txt"))?,
+        "more edits"
+    );
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn git_repair_refuses_another_worktrees_index_or_an_unrelated_repo() -> Result<()> {
+    use crate::worktree::ensure_issue_worktree;
+    let (tmp, seed, work, cfg) = init_git_fixture("foreign")?;
+    push_change(&seed, "staging", "", "a.txt", "base")?;
+    let first = ensure_issue_worktree(&work, "demo", &cfg, 1, "issue-1")?.worktree;
+    let second = work.join("demo/issue-2");
+    std::fs::create_dir(&second)?;
+    std::fs::copy(first.join(".git"), second.join(".git"))?;
+    let prepare = || ensure_issue_worktree(&work, "demo", &cfg, 2, "issue-2");
+    assert!(prepare().is_err());
+    assert_eq!(git(&first, &["branch", "--show-current"])?, "issue-1");
+    std::fs::remove_file(second.join(".git"))?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(first.join(".git"), second.join(".git"))?;
+        assert!(prepare().is_err());
+        std::fs::remove_file(second.join(".git"))?;
+    }
+    git(&second, &["init", "-q"])?;
+    assert!(prepare().is_err());
+    assert!(second.join(".git").is_dir());
+    assert!(!work.join("demo/recovered-2-1").exists());
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn git_repair_requires_a_lane_check_even_for_direct_manager_calls() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    let (tmp, seed, work, cfg) = init_git_fixture("repair-manager")?;
+    let head = push_change(&seed, "staging", "", "a.txt", "base")?;
+    let manager = GitWorktreeManager { work_dir: work };
+    let wt = manager.prepare("demo", &cfg, 1, "issue-1")?;
+    std::fs::remove_file(wt.join(".git"))?;
+    std::fs::write(wt.join("a.txt"), "still in use")?;
+    assert!(manager.prepare("demo", &cfg, 1, "issue-1").is_err());
+    assert!(manager.update("demo", &cfg, 1, "issue-1", &head).is_err());
+    assert!(!wt.join(".git").exists());
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt"))?, "still in use");
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn git_repair_holds_live_work_then_recovers_and_updates_the_pushed_head_once() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    use crate::model::LaneInfo;
+    let (tmp, seed, work, cfg) = init_git_fixture("repair-drive")?;
+    let base = push_change(&seed, "staging", "", "base", "base")?;
+    let head = push_change(&seed, "issue-1", &base, "change", "pr")?;
+    let tip = push_change(&seed, "staging", &base, "base", "new base")?;
+    let wt = work.join("demo/issue-1");
+    let nested = wt.join("src");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(nested.join("untracked"), "keep")?;
+    let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
+    let issue = host.create_issue("Change", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    let pr = host.create_pr("Change", "Closes #1", "issue-1", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha.clone_from(&head);
+        }
+    })?;
+    let lane = LaneInfo {
+        name: "drv-demo-2-impl".into(),
+        repo: Some("demo".into()),
+        issue: Some(2),
+        state: "working".into(),
+        cwd: nested.to_string_lossy().into_owned(),
+        ..LaneInfo::default()
+    };
+    lanes.with_state(|s| s.lanes.insert(lane.name.clone(), lane))?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert!(!wt.join(".git").exists());
+    lanes.with_state(|s| {
+        s.lanes.clear();
+        s.fail_list = true;
+    })?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert!(!wt.join(".git").exists());
+    lanes.with_state(|s| s.fail_list = false)?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "pure-update"));
+    let events = svc.recent_events(Some("demo"), 50)?;
+    let mut repairs = events.iter().filter(|e| e.kind == "worktree-repaired");
+    let event = repairs.next().ok_or_else(|| anyhow!("no repair logged"))?;
+    assert_eq!(event.issue, Some(1));
+    assert!(repairs.next().is_none());
+    let saved = event
+        .data
+        .get("saved")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("no backup"))?;
+    assert_eq!(std::fs::read_to_string(Path::new(saved).join("src/untracked"))?, "keep");
+    git(&wt, &["merge-base", "--is-ancestor", &head, "HEAD"])?;
+    git(&wt, &["merge-base", "--is-ancestor", &tip, "HEAD"])?;
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
 }
 
 #[test]

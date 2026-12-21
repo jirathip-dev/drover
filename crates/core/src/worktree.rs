@@ -53,6 +53,7 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
     Ok(bare)
 }
 
+/// Prepare an issue checkout under exclusive access. Drive also checks Shed immediately before a repair.
 pub fn ensure_issue_worktree(
     work_dir: &Path,
     repo_name: &str,
@@ -60,6 +61,153 @@ pub fn ensure_issue_worktree(
     issue: u64,
     branch: &str,
 ) -> Result<WorktreePaths> {
+    prepare_issue(work_dir, repo_name, cfg, issue, branch, |_| Ok(())).map(|(paths, _)| paths)
+}
+
+/// Check the marker explicitly: otherwise git may happily answer for an enclosing repository.
+fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
+    let meta = match wt.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if !meta.is_dir() {
+        anyhow::bail!("expected a real worktree directory at {}", wt.display());
+    }
+    let marker = wt.join(".git");
+    if marker.is_symlink() {
+        anyhow::bail!("refusing a symlinked Git pointer at {}", wt.display());
+    }
+    if !marker.try_exists()? {
+        return Ok(true);
+    }
+    let output = Command::new("git")
+        .current_dir(wt)
+        .env("LC_ALL", "C")
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+            "--absolute-git-dir",
+        ])
+        .output()?;
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr);
+        if msg.contains("not a git repository") || msg.contains("invalid gitfile format") {
+            return Ok(true);
+        }
+        anyhow::bail!("cannot verify worktree {}: {}", wt.display(), msg.trim());
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    let mut lines = stdout.lines();
+    let root = wt.canonicalize()?;
+    let common = bare.canonicalize()?;
+    let (inside, git_common, toplevel, git_dir) = (lines.next(), lines.next(), lines.next(), lines.next());
+    let Some(admin) = git_dir
+        .map(Path::new)
+        .filter(|p| p.starts_with(common.join("worktrees")))
+    else {
+        anyhow::bail!("refusing unrelated checkout at {}", wt.display());
+    };
+    // A copied pointer can refer to a different issue's index in the same bare repository.
+    let registered = std::fs::read_to_string(admin.join("gitdir"))?;
+    if inside != Some("true")
+        || git_common.map(Path::new) != Some(&common)
+        || toplevel.map(Path::new) != Some(&root)
+        || Path::new(registered.trim_end()).canonicalize()? != marker.canonicalize()?
+    {
+        anyhow::bail!("refusing unrelated checkout at {}", wt.display());
+    }
+    Ok(false)
+}
+
+/// The checkout can be missing its pointer while the bare repo still has a private index.
+/// Match by the backlink, never by the worktree name (Git can suffix it to avoid a collision).
+fn registered_index(bare: &Path, wt: &Path) -> Result<Option<PathBuf>> {
+    let registrations = bare.join("worktrees");
+    if !registrations.try_exists()? {
+        return Ok(None);
+    }
+    let root = wt.canonicalize()?;
+    let mut found = None;
+    for item in std::fs::read_dir(registrations)? {
+        let entry = item?;
+        let admin = entry.path();
+        if !entry.file_type()?.is_dir() || !admin.join("gitdir").is_file() {
+            continue;
+        }
+        let backlink = admin.join(std::fs::read_to_string(admin.join("gitdir"))?.trim_end());
+        let owner = backlink.parent().and_then(|p| p.canonicalize().ok());
+        if !backlink.ends_with(".git") || owner.as_ref() != Some(&root) {
+            continue;
+        }
+        if admin.join("locked").try_exists()? || admin.join("index.lock").try_exists()? {
+            anyhow::bail!("worktree repair deferred while {} is locked", wt.display());
+        }
+        let index = admin.join("index");
+        if index.try_exists()? {
+            if found.is_some() || !index.symlink_metadata()?.is_file() {
+                anyhow::bail!("ambiguous worktree index for {}", wt.display());
+            }
+            found = Some(index);
+        }
+    }
+    Ok(found)
+}
+
+/// Keep the raw index even when it contains unmerged entries. Pin a writable tree against Git GC.
+fn save_index(cfg: &RepoConfig, bare: &Path, index: &Path, dir: &Path, name: &str) -> Result<()> {
+    let copy = dir.join("index");
+    std::fs::copy(index, &copy)?;
+    let tree = Command::new("git")
+        .current_dir(bare)
+        .env("GIT_INDEX_FILE", copy.canonicalize()?)
+        .arg("write-tree")
+        .output()?;
+    if tree.status.success() {
+        let backup = format!("refs/drover/{name}-index");
+        let sha = String::from_utf8(tree.stdout)?;
+        git_with_auth(cfg, &["update-ref", &backup, sha.trim(), ""], Some(bare))?;
+    }
+    Ok(())
+}
+
+/// Reserve a new sibling directory for each repair. Keep untracked and modified files out of the
+/// housekeeping namespace and pin the local branch tip before `worktree add -B` could reset it.
+fn save_checkout(cfg: &RepoConfig, wt: &Path, bare: &Path, issue: u64, branch: &str) -> Result<PathBuf> {
+    let index = registered_index(bare, wt)?;
+    for n in 1_u64.. {
+        let name = format!("recovered-{issue}-{n}");
+        let dir = wt.with_file_name(&name);
+        match std::fs::create_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        }
+        if let Some(index) = &index {
+            save_index(cfg, bare, index, &dir, &name)?;
+        }
+        let local = format!("refs/heads/{branch}");
+        if let Ok(sha) = git_with_auth(cfg, &["rev-parse", "--verify", &local], Some(bare)) {
+            let backup = format!("refs/drover/{name}");
+            git_with_auth(cfg, &["update-ref", &backup, sha.trim(), ""], Some(bare))?;
+        }
+        let saved = dir.join("checkout");
+        std::fs::rename(wt, &saved)?;
+        git_with_auth(cfg, &["worktree", "prune"], Some(bare))?;
+        return Ok(saved);
+    }
+    anyhow::bail!("no free recovery directory for {}", wt.display())
+}
+
+pub(crate) fn prepare_issue(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    issue: u64,
+    branch: &str,
+    before_repair: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(WorktreePaths, Option<PathBuf>)> {
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let wt = work_dir.join(repo_name).join(format!("issue-{issue}"));
     let remote_branch = if branch.starts_with("origin/") {
@@ -70,7 +218,12 @@ pub fn ensure_issue_worktree(
     let local_branch = branch.strip_prefix("origin/").unwrap_or(branch);
     let base_ref = format!("origin/{}", cfg.integration);
 
-    if wt.exists() {
+    let mut saved = None;
+    if broken_checkout(&wt, &bare)? {
+        before_repair(&wt)?;
+        saved = Some(save_checkout(cfg, &wt, &bare, issue, local_branch)?);
+    }
+    if wt.try_exists()? {
         // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
         let clean = is_dirty(cfg, &wt).is_ok_and(|dirty| !dirty);
         if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
@@ -95,11 +248,11 @@ pub fn ensure_issue_worktree(
             Some(&bare),
         );
         if add.is_err() {
-            git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, "HEAD"], Some(&bare))?;
+            git_with_auth(cfg, &["worktree", "add", "--detach", &wt_s, &start], Some(&bare))?;
         }
     }
     configure_lane_hygiene(&bare, &wt);
-    Ok(WorktreePaths { bare, worktree: wt })
+    Ok((WorktreePaths { bare, worktree: wt }, saved))
 }
 
 /// The commit remote branch `branch` of `repo_name` points at (`git ls-remote`), or `None` when it does not exist.

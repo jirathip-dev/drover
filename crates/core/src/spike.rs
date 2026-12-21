@@ -356,8 +356,10 @@ impl SpikeCtx<'_, '_> {
         let Some(spike) = entry.workflow.spike.clone() else {
             return Ok(false);
         };
-        let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
-        let cwd = self.worktrees.prepare(repo, cfg, entry.issue, &spike.branch)?;
+        let repo = self.lane.repo_name;
+        let cwd = self
+            .lane
+            .prepare(self.worktrees, entry.issue, &spike.branch, self.actor)?;
         let issue_obj = self.host.get_issue(entry.issue).ok();
         let title = issue_obj
             .as_ref()

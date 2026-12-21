@@ -3,8 +3,8 @@
 //! No `#[cfg(test)]` in this file: gatekeeper's test-sleeps gate reads everything after one as test code.
 
 use super::check::Lab;
-use super::measure::{self, Runner};
-use super::recipe::{self, Metric, Resolved, Tree};
+use super::measure::{self, NetworkAb, Runner};
+use super::recipe::{self, Metric, Network, Resolved, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -27,15 +27,18 @@ impl ShellRunner {
     }
 }
 
-impl Runner for ShellRunner {
-    fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String> {
-        if let Some(result) = try_run_builtin_scanner(cwd, cmd, self.fixed_bugs.as_ref()) {
-            return result;
+impl ShellRunner {
+    fn exec(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
+        if env.is_empty() {
+            if let Some(result) = try_run_builtin_scanner(cwd, cmd, self.fixed_bugs.as_ref()) {
+                return result;
+            }
         }
         let mut command = Command::new("sh");
         command
             .args(["-c", cmd])
             .current_dir(cwd)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -79,6 +82,16 @@ impl Runner for ShellRunner {
             bail!("measure `{cmd}` failed ({status})");
         }
         Ok(out)
+    }
+}
+
+impl Runner for ShellRunner {
+    fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String> {
+        self.exec(cwd, cmd, budget_secs, &[])
+    }
+
+    fn run_with_env(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
+        self.exec(cwd, cmd, budget_secs, env)
     }
 }
 
@@ -260,6 +273,25 @@ impl Lab for GitLab {
         let base = base_law_gates(&self.head, &sha);
         let head = super::invariants::scan_law_gates_dir(&self.head)?;
         Ok(super::invariants::diff_law_lists(&base, &head))
+    }
+
+    fn ab_network(&mut self, job: &str, net: &Network) -> Result<NetworkAb> {
+        let base = self.base_checkout()?;
+        let deadline = self.deadline;
+        let left_secs = move || deadline.saturating_duration_since(Instant::now()).as_secs();
+        let limits = measure::Limits {
+            max_secs: self.max_secs,
+            left_secs: &left_secs,
+        };
+        measure::interleaved_network(
+            &ShellRunner::default(),
+            &base,
+            &self.head,
+            job,
+            net,
+            &drover_exe(),
+            limits,
+        )
     }
 }
 

@@ -13,11 +13,10 @@ use crate::model::{
     FLEET_SCOPE, PARK_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
-use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::SpikeCtx;
 use crate::worktree::{
-    branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
-    UpdateOutcome,
+    branch_facts, ensure_job_worktree, prepare_issue, run_check_command, update_branch, BranchFacts, UpdateOutcome,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -36,6 +35,18 @@ pub struct DriveReport {
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
+
+    /// A drive must check for live users before recovering a broken checkout. Return any recovery path.
+    fn prepare_for_lane(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        issue: u64,
+        branch: &str,
+        _lanes: &dyn LaneRunner,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        self.prepare(repo_name, cfg, issue, branch).map(|cwd| (cwd, None))
+    }
     /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
 
@@ -75,9 +86,27 @@ pub trait WorktreeManager: Send + Sync {
         Ok(UpdateOutcome::UpToDate)
     }
 
+    /// Update a checkout that drive already prepared, with the original hook for custom managers.
+    fn update_prepared(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        issue: u64,
+        _cwd: &Path,
+        branch: &str,
+        head: &str,
+    ) -> Result<UpdateOutcome> {
+        self.update(repo_name, cfg, issue, branch, head)
+    }
+
     /// The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
     fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Existing local worktree path for `issue`, if known, without running git or network commands.
+    fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
+        None
     }
 
     /// Delete remote branch `branch`; a branch that is already gone is fine. Default: nothing to do.
@@ -92,8 +121,37 @@ pub struct GitWorktreeManager {
 
 impl WorktreeManager for GitWorktreeManager {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
-        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
+        // Callers without a LaneRunner may prepare a healthy checkout but cannot establish idleness.
+        let (paths, _) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |_| {
+            anyhow::bail!("worktree repair requires a live lane check")
+        })?;
         Ok(paths.worktree)
+    }
+
+    fn prepare_for_lane(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        issue: u64,
+        branch: &str,
+        lanes: &dyn LaneRunner,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt| {
+            // Re-list right before moving anything. An unavailable Shed is not evidence of idleness.
+            for lane in lanes.list_lanes(None)? {
+                let same_issue = lane.repo.as_deref() == Some(repo_name) && lane.issue == Some(issue);
+                let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), wt);
+                if (same_issue || inside) && !crate::shed::is_reapable_lane_state(&lane.state) {
+                    anyhow::bail!("worktree repair deferred while {} is active", lane.name);
+                }
+            }
+            Ok(())
+        })?;
+        Ok((paths.worktree, saved))
+    }
+
+    fn issue_worktree(&self, repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
+        Some(self.work_dir.join(repo_name).join(format!("issue-{issue}")))
     }
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -131,8 +189,20 @@ impl WorktreeManager for GitWorktreeManager {
     }
 
     fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
-        let paths = ensure_issue_worktree(&self.work_dir, repo_name, cfg, issue, branch)?;
-        update_branch(cfg, &paths.worktree, branch, head)
+        let cwd = self.prepare(repo_name, cfg, issue, branch)?;
+        update_branch(cfg, &cwd, branch, head)
+    }
+
+    fn update_prepared(
+        &self,
+        _repo_name: &str,
+        cfg: &RepoConfig,
+        _issue: u64,
+        cwd: &Path,
+        branch: &str,
+        head: &str,
+    ) -> Result<UpdateOutcome> {
+        update_branch(cfg, cwd, branch, head)
     }
 
     fn remote_head(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
@@ -298,6 +368,28 @@ pub(crate) struct SpawnRequest<'a> {
 }
 
 impl LaneCtx<'_> {
+    pub(crate) fn prepare(
+        &self,
+        worktrees: &dyn WorktreeManager,
+        issue: u64,
+        branch: &str,
+        actor: &str,
+    ) -> Result<PathBuf> {
+        let (cwd, saved) = worktrees.prepare_for_lane(self.repo_name, self.cfg, issue, branch, self.lanes)?;
+        if let Some(saved) = saved {
+            self.store.with(|s| {
+                s.append_event(
+                    self.repo_name,
+                    Some(issue),
+                    "worktree-repaired",
+                    actor,
+                    &json!({"branch": branch, "path": cwd, "saved": saved}),
+                )
+            })?;
+        }
+        Ok(cwd)
+    }
+
     /// Repo conventions, host tools for `role`, and fleet policy, as a prompt section.
     pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
         format!(
@@ -323,6 +415,14 @@ impl LaneCtx<'_> {
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
+        let mut env = cfg.lane_env();
+        if role == "verify" {
+            crate::har::clear_har_files(&cwd);
+            env.insert(
+                crate::har::HAR_DIR_ENV.to_string(),
+                crate::har::resolve_verify_har_dir(&cwd).display().to_string(),
+            );
+        }
         self.lanes.spawn_lane(&SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
@@ -334,7 +434,7 @@ impl LaneCtx<'_> {
             effort,
             account,
             prompt,
-            env: cfg.lane_env(),
+            env,
             mcp_servers,
         })?;
         Ok(name)
@@ -367,6 +467,7 @@ impl LaneCtx<'_> {
         else {
             return Ok(None);
         };
+        let cwd_for_cleanup = (req.role == "verify").then(|| req.cwd.clone());
         let lane_name = match self.spawn(entry.issue, req.role, req.cwd, req.prompt, req.reviewer) {
             Ok(name) => name,
             Err(err) => {
@@ -395,10 +496,16 @@ impl LaneCtx<'_> {
             Ok(true) => Ok(Some(lane_name)),
             Ok(false) => {
                 drop(self.lanes.close_lane(&lane_name));
+                if let Some(cwd) = cwd_for_cleanup {
+                    crate::har::clear_har_files(&cwd);
+                }
                 Ok(None)
             }
             Err(err) => {
                 drop(self.lanes.close_lane(&lane_name));
+                if let Some(cwd) = cwd_for_cleanup {
+                    crate::har::clear_har_files(&cwd);
+                }
                 Err(err)
             }
         }
@@ -438,6 +545,36 @@ fn pr_body_howto() -> String {
          file again to retry.",
         crate::needs::path(crate::needs::Need::PrBody),
         pr_body::FAILED_BODY,
+    )
+}
+
+/// Both ordinary fixes and merge-conflict repairs must leave evidence for the final push.
+fn fix_handoff(branch: &str, integration: &str) -> String {
+    let body = pr_body::LANE_BODY;
+    let check = crate::needs::gatekeeper_check_cmd();
+    format!(
+        "Commit and push to `{branch}`. Before finishing, check the exact pushed HEAD.\n\
+         Update the full PR body in `{body}` with the current SHA (`git rev-parse HEAD`) and test evidence. \
+         Preserve the issue link and human summary. Leave this file uncommitted for Drover to publish before checks.\n\
+         Run the repo's check command. For Gatekeeper use `GATEKEEPER_HEAD=$(git rev-parse HEAD) \
+         {check} --base origin/{integration} --pr-body {body}`. Fix failures locally, including \
+         core/duplication, rust/complexity, core/test-health and core/pr-body. After any new push, refresh \
+         the SHA and rerun checks until green. Report the final SHA and results, or the exact blocker."
+    )
+}
+
+fn review_guidance(round: u32, max_rounds: u32) -> String {
+    let scope = if round >= 5 {
+        "Convergence mode. Emit `VERDICT: FAIL` only for P0/P1 blockers (correctness bugs, security \
+         vulnerabilities, data loss, broken requirements or regressions). Otherwise emit `VERDICT: PASS` \
+         and list any minor, theoretical or style concerns as concise follow-up recommendations in the review comment."
+    } else {
+        "Perform a full review and report actionable defects."
+    };
+    format!(
+        "Review round {round}/{max_rounds}. Check correctness, invariants, security, tests, and edge cases. {scope}\n\
+         After a pure-update merge, a passing `drover/checks` on this exact head is authoritative for those \
+         checks. Do not fail solely because the PR body still cites the pre-merge SHA."
     )
 }
 
@@ -1012,7 +1149,10 @@ fn run_update(
     report: &mut DriveReport,
 ) -> Result<()> {
     let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
-    let (kind, note) = match worktrees.update(repo_name, ctx.cfg, entry.issue, branch, &head_sha) {
+    let update = ctx
+        .prepare(worktrees, entry.issue, branch, actor)
+        .and_then(|cwd| worktrees.update_prepared(repo_name, ctx.cfg, entry.issue, &cwd, branch, &head_sha));
+    let (kind, note) = match update {
         Ok(UpdateOutcome::Updated { head, files }) => {
             entry.workflow.update_conflict = None;
             entry.stage = IssueStage::Checking;
@@ -1101,6 +1241,47 @@ pub fn drive_repo(
     )
 }
 
+/// Keep only tracked, finished lanes for normal harvesting. Orphans have no queue row to consume their result.
+fn paused_entries(
+    repo: &str,
+    cfg: &RepoConfig,
+    lanes: &dyn LaneRunner,
+    listed: &[LaneInfo],
+    entries: &mut Vec<QueueEntry>,
+    store: StoreAccess<'_>,
+    actor: &str,
+) -> Result<()> {
+    let idle: HashMap<_, _> = listed
+        .iter()
+        .filter(|l| paused_candidate(l, repo))
+        .map(|l| (l.name.as_str(), l))
+        .collect();
+    let tracked: HashSet<_> = entries.iter().filter_map(|e| e.lane.as_deref()).collect();
+    for (&name, &lane) in &idle {
+        if lane.issue == Some(0) {
+            crate::ops::finish_job_lane(Some(cfg), lanes, store, lane, actor)?;
+        } else if !tracked.contains(name) && close_paused_lane(lanes, repo, lane)? {
+            store.with(|s| {
+                s.lane_watch_forget(name)?;
+                s.append_event(
+                    repo,
+                    lane.issue,
+                    "lane-ended",
+                    actor,
+                    &json!({"lane": name, "state": lane.state, "reason": "paused"}),
+                )
+            })?;
+        }
+    }
+    entries.retain(|e| {
+        e.lane
+            .as_deref()
+            .and_then(|name| idle.get(name))
+            .is_some_and(|lane| lane.issue == Some(e.issue))
+    });
+    Ok(())
+}
+
 /// Drive `repo_name`, acquiring `store` only around SQLite operations so slow checks, git, shed, and host HTTP calls
 /// never block concurrent API writes. Newly opened asks are appended to `opened_asks` so the caller can push them
 /// without diffing `list_asks` across concurrent writes.
@@ -1127,13 +1308,21 @@ pub(crate) fn drive_repo_with_context(
         ..DriveReport::default()
     };
 
-    if cfg.paused {
-        return Ok(report);
-    }
-
     let mut entries = store.with(|s| s.queue_list(Some(repo_name), true))?;
-    let all_prs = host.list_prs(false)?;
+    let mut all_prs = if cfg.paused { Vec::new() } else { host.list_prs(false)? };
     let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
+    if cfg.paused {
+        paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
+        if entries.is_empty() {
+            return Ok(report);
+        }
+        if entries
+            .iter()
+            .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
+        {
+            all_prs = host.list_prs(false)?;
+        }
+    }
 
     let ctx = LaneCtx {
         repo_name,
@@ -1167,7 +1356,12 @@ pub(crate) fn drive_repo_with_context(
             continue;
         };
         let Some(lane) = lane_by_name.get(&lane_name) else {
-            // Lane disappeared from shed — clear stale reference so flow can recover.
+            // Lane disappeared from shed — scrub/harvest any verify HARs before clearing stale reference so flow can recover.
+            if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
+                if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
+                    harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, &mut report);
+                }
+            }
             entry.lane = None;
             entry.updated_at = Store::now_ts();
             store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
@@ -1192,7 +1386,17 @@ pub(crate) fn drive_repo_with_context(
         };
         // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
         // opened ask and its `WaitingAsk` queue update.
-        drop(lanes.close_lane(&lane_name));
+        if cfg.paused {
+            // A transient read failure must not consume a verdict or stage note that is still available.
+            if read.is_err() && lane.state != "gone" && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix) {
+                continue;
+            }
+            if !close_paused_lane(lanes, repo_name, lane)? {
+                continue;
+            }
+        } else {
+            drop(lanes.close_lane(&lane_name));
+        }
         entry.lane = None;
         entry.updated_at = Store::now_ts();
         if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
@@ -1206,6 +1410,17 @@ pub(crate) fn drive_repo_with_context(
             spike_ctx.finish(entry, out, &why, &mut report)?;
             store.with(|s| s.lane_watch_forget(&lane_name))?;
         } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            if entry.stage == IssueStage::Verify || lane.role.as_deref() == Some("verify") {
+                harvest_verify_hars(
+                    repo_name,
+                    cfg,
+                    store,
+                    host,
+                    &PathBuf::from(&lane.cwd),
+                    actor,
+                    &mut report,
+                );
+            }
             let out = read.unwrap_or_default();
             harvest_verdict(
                 host,
@@ -1245,8 +1460,24 @@ pub(crate) fn drive_repo_with_context(
                 opened_asks,
             )?;
         } else {
+            if lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify") {
+                harvest_verify_hars(
+                    repo_name,
+                    cfg,
+                    store,
+                    host,
+                    &PathBuf::from(&lane.cwd),
+                    actor,
+                    &mut report,
+                );
+            }
             store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
         }
+    }
+
+    // Keep completed verdicts and stage notes, but never nudge, spawn, check or land while paused.
+    if cfg.paused {
+        return Ok(report);
     }
 
     // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
@@ -1254,6 +1485,7 @@ pub(crate) fn drive_repo_with_context(
         repo_name,
         cfg,
         store,
+        host,
         lanes,
         accounts,
         actor,
@@ -1448,7 +1680,7 @@ pub(crate) fn drive_repo_with_context(
             FlowAction::SpawnPreImpl { stage } => {
                 let role = stage.as_str();
                 let branch = format!("drover/issue-{}", entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
                     .as_ref()
@@ -1518,7 +1750,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnImpl => {
                 let branch = format!("drover/issue-{}", entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
                     .as_ref()
@@ -1570,7 +1802,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let conv_chk = RepoConventions::load(&cwd);
                 let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
                 let Some(base_check_cmd) = resolved_cmd.as_deref() else {
@@ -1646,6 +1878,32 @@ pub(crate) fn drive_repo_with_context(
                     let fixed_bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, repo_name))?;
                     let mut lab = worktrees.ratchet_lab(cfg, &cwd, fixed_bugs);
                     let outcome = crate::ratchet::check::run_with_access(store, &part, lab.as_deref_mut(), actor)?;
+                    if !outcome.network_findings.is_empty() {
+                        let delivered = file_har_findings_for_drive(
+                            repo_name,
+                            cfg,
+                            store,
+                            host,
+                            &outcome.network_findings,
+                            actor,
+                            &mut report,
+                        );
+                        if !delivered.is_empty() {
+                            if let Some(base_sha) = outcome.network_base_sha.as_deref() {
+                                store.with(|s| {
+                                    crate::ratchet::store::record_network_findings_delivered(
+                                        s,
+                                        repo_name,
+                                        entry.issue,
+                                        &head_sha,
+                                        base_sha,
+                                        &delivered,
+                                        actor,
+                                    )
+                                })?;
+                            }
+                        }
+                    }
                     if outcome.ran {
                         ok = outcome.ok();
                         // Green rows are already `ratchet-row` events: only a red part goes into the tail.
@@ -1715,10 +1973,11 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnReview { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let prompt = format!(
-                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
+                    review_guidance(entry.round, cfg.max_rounds),
                     ctx.conventions("rev", &cwd),
                     diff_excerpt(host, pr_number),
                 );
@@ -1757,10 +2016,16 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnVerify { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let body = host.get_issue(entry.issue).map_or_default(|i| i.body);
+                let har_dir = crate::har::resolve_verify_har_dir(&cwd);
+                let har_note = format!(
+                    "Network HAR captures saved to `${}` (`{}` as `<screen>.har`) are automatically scrubbed and analyzed when verify finishes.",
+                    crate::har::HAR_DIR_ENV,
+                    har_dir.display()
+                );
                 let prompt = format!(
-                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n\nIssue description:\n{body}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{har_note}\n\nIssue description:\n{body}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
                     ctx.conventions("verify", &cwd),
                     diff_excerpt(host, pr_number),
@@ -1805,14 +2070,14 @@ pub(crate) fn drive_repo_with_context(
                 reason,
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let failure_notes = findings_section(entry, &head_sha);
-                let pr_body_note = pr_body_howto();
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.\n{pr_body_note}",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
                     entry.issue,
                     owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),
+                    fix_handoff(&branch, &cfg.integration),
                 );
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
@@ -1938,12 +2203,13 @@ pub(crate) fn drive_repo_with_context(
                         continue;
                     }
                     let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                    let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
+                    let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                     let prompt = format!(
-                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\nPush the resolved branch to `{branch}`.",
+                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\n{}",
                         entry.issue,
                         cfg.integration,
                         ctx.conventions("fix", &cwd),
+                        fix_handoff(&branch, &cfg.integration),
                     );
                     let req = SpawnRequest {
                         expected_stage: loaded_stage,
@@ -2065,6 +2331,84 @@ pub(crate) fn drive_repo_with_context(
 
     report.in_flight = in_flight;
     Ok(report)
+}
+
+/// Scrub verify and explore HAR folders for `cwd`, run HAR safety/pathology analysis, and file deduped findings.
+/// Errors are logged to `report.actions` so one bad HAR or host failure never aborts a drive pass.
+pub(crate) fn harvest_verify_hars(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: StoreAccess<'_>,
+    host: &dyn RepoHost,
+    cwd: &Path,
+    actor: &str,
+    report: &mut DriveReport,
+) {
+    let dirs = crate::har::har_dirs_for_worktree(cwd);
+    let analysis_cfg = match crate::ratchet::recipe::resolve(&crate::ratchet::recipe::Dir(cwd), "speed-app") {
+        Ok(crate::ratchet::recipe::Resolved::Recipe { network: Some(net), .. }) => net.analysis_config(),
+        _ => crate::har::AnalysisConfig::default(),
+    };
+    let mut findings = Vec::new();
+    for dir in dirs {
+        if !crate::har::is_non_symlink_dir(&dir) {
+            continue;
+        }
+        match crate::har::scrub_dir_with_errors(&dir, true) {
+            Ok((scrubbed, errs)) => {
+                for err in errs {
+                    report
+                        .actions
+                        .push(format!("{repo_name}: HAR scrub in `{}` failed: {err:#}", dir.display()));
+                }
+                for finding in crate::har::findings(&scrubbed, &analysis_cfg) {
+                    findings.push((finding, None));
+                }
+            }
+            Err(err) => {
+                report
+                    .actions
+                    .push(format!("{repo_name}: HAR scrub in `{}` failed: {err:#}", dir.display()));
+            }
+        }
+    }
+    if !findings.is_empty() {
+        drop(file_har_findings_for_drive(
+            repo_name, cfg, store, host, &findings, actor, report,
+        ));
+    }
+}
+
+/// File deduped HAR findings, record human-readable action notes (and any errors) in `report`, and return
+/// the dedupe keys of findings that were successfully delivered (filed, deduped, or held locally).
+fn file_har_findings_for_drive(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: StoreAccess<'_>,
+    host: &dyn RepoHost,
+    findings: &[(crate::har::HarFinding, Option<String>)],
+    actor: &str,
+    report: &mut DriveReport,
+) -> Vec<String> {
+    let res = crate::har::file_findings_best_effort_detailed(repo_name, cfg, store, host, findings, actor);
+    for err in res.errors {
+        report.actions.push(format!("{repo_name}: {err}"));
+    }
+    for f in res.filed {
+        if f.held_public && !f.deduped {
+            report.actions.push(format!(
+                "{repo_name}: held public security HAR finding ({}) on `{}`",
+                f.kind, f.screen
+            ));
+        } else if let Some(issue) = f.issue {
+            if !f.deduped {
+                report
+                    .actions
+                    .push(format!("{repo_name}: filed HAR finding #{issue} ({})", f.kind));
+            }
+        }
+    }
+    res.delivered_keys
 }
 
 mod pr_body;

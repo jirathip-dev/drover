@@ -13,7 +13,7 @@ use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
-use crate::shed::{lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::shed::{close_paused_lane, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
@@ -376,6 +376,10 @@ pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
     }
+    let har_dir = crate::har::default_har_dir(wt);
+    if crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har_dir) {
+        drop(std::fs::remove_dir_all(&har_dir));
+    }
     prune_git_worktrees(base_clone);
     !wt.exists()
 }
@@ -516,6 +520,34 @@ fn prune_claude_worktrees(
     }
 }
 
+fn prune_orphan_har_dir(
+    repo_name: &str,
+    name: &str,
+    har_path: &Path,
+    active_keys: &HashSet<(String, u64)>,
+    live_cwds: Option<&[PathBuf]>,
+    rep: &mut HousekeepReport,
+) -> bool {
+    let Some(issue_num) = crate::har::issue_har_owner_number(name) else {
+        return false;
+    };
+    if !crate::har::is_verified_issue_har_dir(har_path) {
+        return false;
+    }
+    let owner_path = har_path.with_file_name(format!("issue-{issue_num}"));
+    if live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &owner_path)) {
+        return true;
+    }
+    let issue_inactive = !active_keys.contains(&(repo_name.to_string(), issue_num));
+    if issue_inactive || !owner_path.exists() {
+        drop(std::fs::remove_dir_all(har_path));
+        if !har_path.exists() {
+            rep.removed_worktrees.push(format!("{repo_name}/{name}"));
+        }
+    }
+    true
+}
+
 fn prune_repo_worktrees(
     repo_name: &str,
     repo_path: &Path,
@@ -539,6 +571,9 @@ fn prune_repo_worktrees(
                 || !(name.starts_with("issue-") || name.starts_with("job-"))
                 || live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &wt_path))
             {
+                continue;
+            }
+            if prune_orphan_har_dir(repo_name, &name, &wt_path, active_keys, live_cwds, rep) {
                 continue;
             }
             if let Some(issue_num) = name.strip_prefix("issue-").and_then(|s| s.parse::<u64>().ok()) {
@@ -907,11 +942,8 @@ fn is_job_lane(lane: &LaneInfo) -> bool {
 }
 
 /// Scrub and trim the end of a job lane's output for its `lane-ended` event.
-fn format_job_tail(cfg: &Config, repo: &str, raw_tail: &str) -> String {
-    let scrubbed = cfg
-        .repo
-        .get(repo)
-        .map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
+fn format_job_tail(cfg: Option<&RepoConfig>, raw_tail: &str) -> String {
+    let scrubbed = cfg.map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
     let trimmed = scrubbed.trim();
     let skip = trimmed.chars().count().saturating_sub(1200);
     trimmed.chars().skip(skip).collect()
@@ -948,7 +980,7 @@ fn reap_stalled_job_lane(
     if lanes.close_lane(&lane.name).is_err() {
         return Ok(false);
     }
-    let tail = format_job_tail(cfg, repo, &raw_tail);
+    let tail = format_job_tail(cfg.repo.get(repo), &raw_tail);
     store.with(|s| {
         s.lane_watch_forget(&lane.name)?;
         s.append_event(
@@ -964,6 +996,42 @@ fn reap_stalled_job_lane(
                 "reason": "stalled",
                 "silent_secs": silent_secs,
                 "empty_log": empty_log,
+                "tail": tail,
+            }),
+        )
+    })?;
+    Ok(true)
+}
+
+/// Keep the scrubbed job result even when pausing the repo closes the lane.
+pub(crate) fn finish_job_lane(
+    cfg: Option<&RepoConfig>,
+    lanes: &dyn LaneRunner,
+    store: StoreAccess<'_>,
+    lane: &LaneInfo,
+    actor: &str,
+) -> Result<bool> {
+    let repo = lane.repo.as_deref().unwrap_or("drover");
+    let raw = lanes.read_lane(&lane.name, 120).unwrap_or_default();
+    if cfg.is_some_and(|r| r.paused) {
+        if !close_paused_lane(lanes, repo, lane).unwrap_or(false) {
+            return Ok(false);
+        }
+    } else if lanes.close_lane(&lane.name).is_err() {
+        return Ok(false);
+    }
+    let tail = format_job_tail(cfg, &raw);
+    store.with(|s| {
+        s.append_event(
+            repo,
+            None,
+            "lane-ended",
+            actor,
+            &json!({
+                "lane": lane.name,
+                "job": lane.role,
+                "state": lane.state,
+                "exit": lane.exit,
                 "tail": tail,
             }),
         )
@@ -995,34 +1063,20 @@ pub(crate) fn harvest_job_lanes(
 
     let mut closed = Vec::new();
     for lane in listed.iter().filter(|l| is_job_lane(l)) {
+        let repo = lane.repo.as_deref().unwrap_or("drover");
+        let rcfg = cfg.repo.get(repo);
+        if rcfg.is_some_and(|r| r.paused) && !paused_candidate(lane, repo) {
+            continue;
+        }
         if lane.is_live() {
             if reap_stalled_job_lane(cfg, lanes, store, lane, now, actor)? {
                 closed.push(lane.name.clone());
             }
             continue;
         }
-        let raw_tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
-        if lanes.close_lane(&lane.name).is_err() {
-            continue;
+        if finish_job_lane(rcfg, lanes, store, lane, actor)? {
+            closed.push(lane.name.clone());
         }
-        let repo = lane.repo.as_deref().unwrap_or("drover");
-        let tail = format_job_tail(cfg, repo, &raw_tail);
-        store.with(|s| {
-            s.append_event(
-                repo,
-                None,
-                "lane-ended",
-                actor,
-                &json!({
-                    "lane": lane.name,
-                    "job": lane.role,
-                    "state": lane.state,
-                    "exit": lane.exit,
-                    "tail": tail,
-                }),
-            )
-        })?;
-        closed.push(lane.name.clone());
     }
     Ok(closed)
 }

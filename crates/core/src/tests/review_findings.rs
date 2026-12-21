@@ -24,6 +24,60 @@ fn last_fix_prompt(lanes: &FakeLaneRunner) -> Result<String> {
 }
 
 #[test]
+fn review_converges_only_from_round_five() -> Result<()> {
+    for round in [0, 4, 5, 12] {
+        let (svc, host, lanes) = demo_service(RepoConfig {
+            max_rounds: 12,
+            ..RepoConfig::default()
+        })?;
+        let issue = host.create_issue("Parse rows", "AC", &[])?;
+        let mut entry = svc.queue_add("demo", issue.number, "test")?;
+        entry.round = round;
+        svc.with_store(|s| s.queue_upsert(&entry))?;
+        let pr = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+        assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+        let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|l| l.prompt.clone()))?;
+        assert!(prompt.contains(&format!("round {round}/12")), "{prompt}");
+        assert!(prompt.contains(&pr.head_sha));
+        assert!(prompt.contains("correctness, invariants, security, tests, and edge cases"));
+        assert_eq!(prompt.contains("P0/P1"), round >= 5);
+        assert_eq!(prompt.contains("follow-up recommendations"), round >= 5);
+    }
+    Ok(())
+}
+
+fn assert_fix_checks(prompt: &str) {
+    for required in [
+        "exact pushed HEAD",
+        "./.gatekeeper/run check",
+        "--pr-body .drover/pr-body.md",
+        "git rev-parse HEAD",
+        "core/pr-body",
+        "core/duplication",
+        "rust/complexity",
+        "core/test-health",
+    ] {
+        assert!(prompt.contains(required), "missing {required} in {prompt}");
+    }
+}
+
+#[test]
+fn a_rebase_after_merge_failure_also_requires_fresh_evidence() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Parse rows", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
+    host.with_state(|s| s.fail_merge = Some("merge conflict".into()))?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned rebase fix lane"));
+    assert_fix_checks(&last_fix_prompt(&lanes)?);
+    Ok(())
+}
+
+#[test]
 fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
     let issue = host.create_issue("Parse rows", "AC: rows parse", &[])?;
@@ -73,6 +127,7 @@ fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result
     let prompt = last_fix_prompt(&lanes)?;
     assert!(prompt.contains("## Findings to fix"), "{prompt}");
     assert!(prompt.contains(FINDINGS), "{prompt}");
+    assert_fix_checks(&prompt);
     Ok(())
 }
 

@@ -38,6 +38,17 @@ A hold stops only the final merge: impl, check, review and fix lanes keep workin
 `landing paused …` (shown by `waiting`). Without a repo the hold is fleet-wide and wins over repo holds. Resuming
 kicks a drive; the merge is then re-earned at the PR's current head, as always.
 
+## Recovering a damaged issue checkout
+
+If an issue directory has lost its Git pointer, drive first checks Shed for active users. It defers repair
+when Shed is unavailable or a lane still uses the checkout. Otherwise it moves the old files to
+`recovered-<issue>-<n>/checkout` alongside the worktree, prunes stale Git registrations and recreates the
+checkout. The `worktree-repaired` event records the original path and the saved location. An existing local
+branch tip is preserved in the bare repository under `refs/drover/recovered-<issue>-<n>`. A matching Git
+index is saved alongside `checkout`. When Git can write a tree from it, the `-index` ref next to the
+saved branch tip preserves staged content. For an unmerged index inspect the saved copy promptly with
+`GIT_INDEX_FILE` set to its absolute path. Housekeeping leaves the recovery directory alone.
+
 ## `drover clean [--repo r] [--yes] [--wip-days 14]`
 
 A dry run unless `--yes`. Refuses to run when shed can't list lanes. Prunes:

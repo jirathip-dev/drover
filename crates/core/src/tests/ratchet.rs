@@ -85,6 +85,7 @@ impl WorktreeManager for RatchetWorktree {
             changed,
             measured: vec![],
             broken: vec![],
+            network_ab: None,
             law_change: self.law_change.clone(),
         }))
     }
@@ -1495,6 +1496,7 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
         );
         let parsed = recipe::parse(&toml_text, "test.toml")?;
         let m = parsed
+            .metrics
             .first()
             .ok_or_else(|| anyhow!("missing parsed metric for {measure_toml}"))?;
         let cmd = measure::command(m, &bin_str);

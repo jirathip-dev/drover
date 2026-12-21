@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Drive recovers issue worktrees with missing or invalid Git metadata when no live lane uses them. The
+  `worktree-repaired` event identifies the saved checkout for recovering local files (#154).
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the config
   file and the MCP tools (#32).
 - `drover prs edit` and a host PR edit for Anvil, Forgejo and GitHub. Before a check run, drive pushes a PR body the
@@ -18,11 +20,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Pausing a repo now closes finished Shed lanes and keeps completed review results. Drive and housekeeping
+  also collect lanes that finish during the pause, leaving active turns alone (#153).
 - Check commands run with drover's own `PATH` first, even after a login profile reorders it (macOS `path_helper`
   put the system `python3` ahead of Homebrew's) (#50).
 
 ### Changed
 
+- Fix lanes now check the pushed commit and refresh PR evidence. Starting at round five, reviewers reserve
+  blocking verdicts for P0/P1 defects and suggest smaller follow-ups in their review (#155).
 - drover is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#32).
 - **Upgrade note (reserved built-in job names)**: `speed-app` and `speed-build` are now built-in weekly ratchet jobs
   enabled on every repo by default (#98). Any existing `[repo.<r>.job.speed-app]` or `[repo.<r>.job.speed-build]`

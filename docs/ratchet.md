@@ -1,11 +1,11 @@
 # Ratchet jobs
 
 A ratchet job is a weekly job with a number drover measures and that may only improve: speed, src lines, bugs
-covered, invariants checked. Slices S1, S2, and S4–S8 of [the ADR](architecture/ratchet-jobs/README.md) are live: the
+covered, invariants checked. Slices S1, S2, and S4–S9 of [the ADR](architecture/ratchet-jobs/README.md) are live: the
 recipe loader, measurements, held values, the `ratchet` check part, refusals, law-list approval, `drover ratchet`,
-`drover bench`, the shared role prompt (`roles/ratchet.md`), the gap registry and daily `setup` job, and all five
+`drover bench`, the shared role prompt (`roles/ratchet.md`), the gap registry and daily `setup` job, all five
 built-in weekly ratchet jobs (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`) with their prompts and
-recipes. The Setup UI screen (S3) and the network leg (S9) remain.
+recipes, and the `speed-app` HAR network leg. Only the Setup UI screen (S3) remains.
 
 ## Built-in and configured ratchet jobs
 
@@ -170,6 +170,50 @@ drover setup ls --repo drover                                # read-only view fr
 drover ratchet setup --repo drover                           # same read-only view (or pass --scan / --items)
 ```
 
+## `speed-app` network leg (S9)
+
+The `speed-app` recipe (`.drover/ratchet/<job>.toml` with `<job>` = `speed-app`) may add a `[network]` table (with or
+without `[[metric]]` entries) to capture browser HAR traces into `$DROVER_HAR_DIR/<screen>.har`:
+
+```toml
+[network]
+capture = "./scripts/capture-hars.sh"   # writes <screen>.har into $DROVER_HAR_DIR
+runs = 3                                # interleaved A/B runs on PRs; default 3
+budget_secs = 300
+noise_pct = 0
+slow_ms = 500                           # requests > slow_ms count toward net-slow
+allow_hosts = ["app.example", "cdn.example"]
+unbounded_bytes = 2097152               # response bytes threshold for unbounded-response findings (default 2 MiB)
+n_plus_one_threshold = 5                # normalized calls to the same route template per screen
+max_requests = 40                       # optional hard budgets (fail PR check when exceeded)
+max_bytes = 2000000
+max_dupes = 2
+max_slow = 0
+max_waterfall_ms = 3000
+```
+
+Every raw `.har` is deleted immediately upon read and scrubbed through `har::Scrubbed` before any counting, reporting,
+or issue filing (`Authorization`, API-key/token headers, cookie values, secret query params, URL userinfo, and secret
+body fields are redacted to `<redacted>`).
+
+From scrubbed traces, drover derives deterministic `lower`-is-better ratchet metrics (`net-requests`, `net-bytes`,
+`net-dupes`, `net-slow`, plus `:<screen>` per screen), per-screen waterfall durations, slowest endpoints, duplicate
+groups, N+1 patterns, and hard budget checks.
+
+Verify lanes receive `$DROVER_HAR_DIR` automatically (`<worktree>-har`, or a relative path declared in the repo's
+verify recipe or its `## Explore` section). When verify finishes, drover scrubs any captured HARs in place and
+analyzes them.
+
+Unsafe or pathological requests (`secret-in-url`, `loose-cookie`, `wildcard-cors-with-credentials`, `mixed-content`,
+`unknown-host`, `n-plus-one`, `unbounded-response`) are filed as deduplicated `--repro` bugs queued at the front of
+the repo's queue (carrying `Proof: run` and the redacted HAR entry). On public GitHub trackers, security findings are
+held locally (`PUBLIC_FINDING`): nothing is posted to GitHub, drover logs `har-finding { held: "public" }`, and opens
+a deduplicated local `security-finding` owner ask.
+
+```sh
+drover ratchet har drover --dir /path/to/hars --slow-ms 500 --allow-host app.example --file
+```
+
 ## Not yet landed
 
-The Setup UI screen (S3) and the network leg (S9).
+The Setup UI screen (S3).

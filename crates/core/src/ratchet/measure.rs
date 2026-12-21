@@ -1,13 +1,21 @@
 //! Interleaved runs, medians and the noise band (ADR §2). Processes go through a [`Runner`].
 
-use super::recipe::Metric;
+use super::recipe::{Better, Metric, Network};
 use super::verdict::Row;
-use anyhow::{anyhow, bail, Result};
-use std::path::Path;
+use crate::har::{self, Scrubbed, HAR_DIR_ENV};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The process door: run `cmd` under `sh` in `cwd` within `budget_secs`; its stdout.
 pub(crate) trait Runner {
     fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String>;
+
+    fn run_with_env(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
+        let _ = env;
+        self.run(cwd, cmd, budget_secs)
+    }
 }
 
 /// The last non-empty stdout line as one finite number (`_` and `,` digit separators allowed).
@@ -69,6 +77,11 @@ pub(crate) fn budget(m: &Metric, max_secs: u64) -> u64 {
     m.budget_secs.map_or(max_secs, |b| b.min(max_secs))
 }
 
+/// The per-capture budget of `net`: its own `budget_secs`, capped by `max_secs`.
+pub(crate) fn network_budget(net: &Network, max_secs: u64) -> u64 {
+    net.budget_secs.map_or(max_secs, |b| b.min(max_secs))
+}
+
 /// Quote `s` for POSIX `sh -c` when it is empty or contains spaces or shell metacharacters.
 pub(crate) fn shell_quote(s: &str) -> String {
     let plain = !s.is_empty()
@@ -98,11 +111,11 @@ fn escape_double_quoted(s: &str) -> String {
     out
 }
 
-/// `m.measure` with `{drover}` replaced safely for its POSIX shell quote context:
+/// Replace `{drover}` in `template` safely for its POSIX shell quote context:
 /// unquoted occurrences are shell-quoted, while occurrences inside `'...'` or `"..."` are escaped for that quote
 /// context so recipes using `"{drover}"`, `'{drover}'`, or double-quoted strings keep working on paths with spaces
 /// or shell metacharacters.
-pub(crate) fn command(m: &Metric, drover: &str) -> String {
+pub(crate) fn substitute_drover(template: &str, drover: &str) -> String {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         None,
@@ -110,8 +123,8 @@ pub(crate) fn command(m: &Metric, drover: &str) -> String {
         Double,
     }
     const PLACEHOLDER: &str = "{drover}";
-    let mut out = String::with_capacity(m.measure.len());
-    let mut rest = m.measure.as_str();
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
     let mut quote = Quote::None;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix(PLACEHOLDER) {
@@ -143,6 +156,11 @@ pub(crate) fn command(m: &Metric, drover: &str) -> String {
         }
     }
     out
+}
+
+/// `m.measure` with `{drover}` replaced safely for its POSIX shell quote context.
+pub(crate) fn command(m: &Metric, drover: &str) -> String {
+    substitute_drover(&m.measure, drover)
 }
 
 /// Run `m` `runs` times in `cwd`; the values.
@@ -205,6 +223,292 @@ pub(crate) fn row(job: &str, m: &Metric, base: &[f64], head: &[f64]) -> Row {
         band_pct: band_pct(m.noise_pct, base),
         runs: m.runs,
     }
+}
+
+/// One network metric's sampled values across runs.
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkSeries {
+    pub metric: String,
+    pub unit: String,
+    pub values: Vec<f64>,
+}
+
+/// Result of sampling `[network]` in one checkout (weekly run or `drover ratchet measure`).
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkSample {
+    pub series: Vec<NetworkSeries>,
+    /// Every run's scrubbed HAR archives (in capture order) so budgets use cross-run medians and no run's findings are lost.
+    pub runs: Vec<Vec<Scrubbed>>,
+}
+
+/// Result of interleaved A/B `[network]` capture in a PR's `ratchet` check part.
+#[derive(Debug, Clone)]
+pub struct NetworkAb {
+    pub rows: Vec<Row>,
+    /// Every base run's scrubbed HAR archives (in capture order) so unsafe requests at base still produce findings.
+    pub base_runs: Vec<Vec<Scrubbed>>,
+    /// Every head run's scrubbed HAR archives (in capture order) so budgets use cross-run medians and no run's findings are lost.
+    pub head_runs: Vec<Vec<Scrubbed>>,
+}
+
+static HAR_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Temp directory for `$DROVER_HAR_DIR` that removes itself on drop so raw HAR artifacts never linger.
+struct TempHarDir(PathBuf);
+
+impl TempHarDir {
+    fn create(tag: &str) -> Result<Self> {
+        let seq = HAR_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("drover-har-{tag}-{}-{seq}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating temp HAR dir {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHarDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+/// Run `net.capture` once in `cwd`, scrubbing and deleting all raw HAR files immediately.
+fn capture_once(runner: &dyn Runner, cwd: &Path, cmd: &str, budget_secs: u64, tag: &str) -> Result<Vec<Scrubbed>> {
+    let tmp = TempHarDir::create(tag)?;
+    let dir_str = tmp.path().display().to_string();
+    runner
+        .run_with_env(cwd, cmd, budget_secs, &[(HAR_DIR_ENV, &dir_str)])
+        .with_context(|| format!("network capture `{cmd}`"))?;
+    let hars = har::scrub_dir(tmp.path(), false)?;
+    if hars.is_empty() {
+        bail!("network capture `{cmd}` wrote no `.har` files into ${HAR_DIR_ENV}");
+    }
+    for har in &hars {
+        if har.entries().is_empty() {
+            bail!(
+                "network capture `{cmd}` recorded 0 requests for screen `{}`",
+                har.screen()
+            );
+        }
+    }
+    Ok(hars)
+}
+
+/// Sorted screen names captured in one run, rejecting duplicate sanitized screen names within a run.
+fn run_screens(hars: &[Scrubbed], context: &str) -> Result<Vec<String>> {
+    let mut screens: Vec<String> = hars.iter().map(|h| h.screen().to_string()).collect();
+    screens.sort();
+    for pair in screens.windows(2) {
+        if let [a, b] = pair {
+            if a == b {
+                bail!("{context}: duplicate sanitized screen name `{a}` in one capture");
+            }
+        }
+    }
+    Ok(screens)
+}
+
+/// Verify that `actual` captured the exact same set of screens as `expected`.
+fn check_screen_coverage(
+    expected: &[String],
+    actual: &[String],
+    expected_label: &str,
+    actual_label: &str,
+) -> Result<()> {
+    if expected == actual {
+        return Ok(());
+    }
+    let missing: Vec<&str> = expected
+        .iter()
+        .filter(|s| !actual.contains(s))
+        .map(String::as_str)
+        .collect();
+    let extra: Vec<&str> = actual
+        .iter()
+        .filter(|s| !expected.contains(s))
+        .map(String::as_str)
+        .collect();
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("missing: {}", missing.join(", ")));
+    }
+    if !extra.is_empty() {
+        parts.push(format!("unexpected: {}", extra.join(", ")));
+    }
+    bail!(
+        "network capture screen mismatch between {expected_label} ([{}]) and {actual_label} ([{}]): {}",
+        expected.join(", "),
+        actual.join(", "),
+        parts.join("; ")
+    );
+}
+
+/// Run `[network]` capture `net.runs` times in `cwd`, returning every network metric's series plus every run's
+/// scrubbed HAR archives.
+pub(crate) fn sample_network(
+    runner: &dyn Runner,
+    cwd: &Path,
+    net: &Network,
+    drover: &str,
+    max_secs: u64,
+) -> Result<NetworkSample> {
+    if net.runs == 0 {
+        bail!("network capture requires at least 1 run");
+    }
+    let cmd = substitute_drover(&net.capture, drover);
+    let secs = network_budget(net, max_secs);
+    let want = usize::try_from(net.runs).unwrap_or(0);
+    let mut expected_screens: Option<Vec<String>> = None;
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut by_metric: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut all_runs = Vec::with_capacity(want);
+
+    for i in 0..net.runs {
+        let hars = capture_once(runner, cwd, &cmd, secs, &format!("sample-{i}"))?;
+        let run_label = format!("run {}", i + 1);
+        let screens = run_screens(&hars, &format!("network capture {run_label}"))?;
+        if let Some(expected) = &expected_screens {
+            check_screen_coverage(expected, &screens, "run 1", &run_label)?;
+        } else {
+            expected_screens = Some(screens);
+        }
+        let nums = har::numbers(&hars, net.slow_ms);
+        for n in nums {
+            if !by_metric.contains_key(&n.metric) {
+                order.push((n.metric.clone(), n.unit.clone()));
+            }
+            by_metric.entry(n.metric).or_default().push(n.value);
+        }
+        all_runs.push(hars);
+    }
+
+    let mut series = Vec::with_capacity(order.len());
+    for (metric, unit) in order {
+        let values = by_metric.remove(&metric).unwrap_or_default();
+        if values.len() != want {
+            bail!(
+                "network metric `{metric}` sample count mismatch: expected {want} runs, got {}",
+                values.len()
+            );
+        }
+        series.push(NetworkSeries { metric, unit, values });
+    }
+    Ok(NetworkSample { series, runs: all_runs })
+}
+
+fn record_ab_numbers(
+    hars: &[Scrubbed],
+    slow_ms: u64,
+    order: &mut Vec<(String, String)>,
+    target: &mut BTreeMap<String, Vec<f64>>,
+    other: &BTreeMap<String, Vec<f64>>,
+) {
+    for n in har::numbers(hars, slow_ms) {
+        if !target.contains_key(&n.metric) && !other.contains_key(&n.metric) {
+            order.push((n.metric.clone(), n.unit.clone()));
+        }
+        target.entry(n.metric).or_default().push(n.value);
+    }
+}
+
+fn build_network_ab_rows(
+    job: &str,
+    net: &Network,
+    want: usize,
+    order: Vec<(String, String)>,
+    base_vals: &BTreeMap<String, Vec<f64>>,
+    head_vals: &BTreeMap<String, Vec<f64>>,
+) -> Result<Vec<Row>> {
+    let mut rows = Vec::with_capacity(order.len());
+    for (metric, unit) in order {
+        let (Some(b), Some(h)) = (base_vals.get(&metric), head_vals.get(&metric)) else {
+            bail!("network metric `{metric}` missing from base or head capture");
+        };
+        if b.len() != want || h.len() != want {
+            bail!(
+                "network metric `{metric}` sample count mismatch: expected {want} runs, got base={} head={}",
+                b.len(),
+                h.len()
+            );
+        }
+        rows.push(Row {
+            job: job.to_string(),
+            metric,
+            unit,
+            better: Better::Lower,
+            base: median(b),
+            head: median(h),
+            band_pct: band_pct(net.noise_pct, b),
+            runs: net.runs,
+        });
+    }
+    Ok(rows)
+}
+
+/// Run `[network]` capture `net.runs` times interleaved (base, head, base, head…) for the `ratchet` check part.
+pub(crate) fn interleaved_network(
+    runner: &dyn Runner,
+    base: &Path,
+    head: &Path,
+    job: &str,
+    net: &Network,
+    drover: &str,
+    limits: Limits<'_>,
+) -> Result<NetworkAb> {
+    if net.runs == 0 {
+        bail!("network capture requires at least 1 run");
+    }
+    let cmd = substitute_drover(&net.capture, drover);
+    let secs = network_budget(net, limits.max_secs);
+    let want = usize::try_from(net.runs).unwrap_or(0);
+    let mut expected_screens: Option<Vec<String>> = None;
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut base_vals: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut head_vals: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut base_runs = Vec::with_capacity(want);
+    let mut head_runs = Vec::with_capacity(want);
+
+    let run_side = |dir: &Path, at: &str, idx: u32| -> Result<Vec<Scrubbed>> {
+        let left = (limits.left_secs)();
+        if left == 0 {
+            bail!(
+                "network capture at {at}: the ratchet part ran out of time (`ratchet_check_max_minutes` caps all its runs)"
+            );
+        }
+        capture_once(runner, dir, &cmd, secs.min(left), &format!("ab-{at}-{idx}"))
+    };
+
+    for i in 0..net.runs {
+        let b_hars = run_side(base, "base", i)?;
+        let b_label = format!("base run {}", i + 1);
+        let b_screens = run_screens(&b_hars, &b_label)?;
+        if let Some(expected) = &expected_screens {
+            check_screen_coverage(expected, &b_screens, "base run 1", &b_label)?;
+        } else {
+            expected_screens = Some(b_screens.clone());
+        }
+        record_ab_numbers(&b_hars, net.slow_ms, &mut order, &mut base_vals, &head_vals);
+        base_runs.push(b_hars);
+
+        let h_hars = run_side(head, "head", i)?;
+        let h_label = format!("head run {}", i + 1);
+        let h_screens = run_screens(&h_hars, &h_label)?;
+        let expected = expected_screens.as_deref().unwrap_or(&b_screens);
+        check_screen_coverage(expected, &h_screens, "base", &h_label)?;
+        record_ab_numbers(&h_hars, net.slow_ms, &mut order, &mut head_vals, &base_vals);
+        head_runs.push(h_hars);
+    }
+
+    let rows = build_network_ab_rows(job, net, want, order, &base_vals, &head_vals)?;
+    Ok(NetworkAb {
+        rows,
+        base_runs,
+        head_runs,
+    })
 }
 
 #[cfg(test)]
@@ -341,6 +645,134 @@ mod tests {
         assert_eq!(
             command(&m, "/tmp/my dir/drover"),
             "echo \"bin=/tmp/my dir/drover\" && sh -c \"exec \\\"/tmp/my dir/drover\\\" bench\""
+        );
+    }
+
+    const DEFAULT_HAR: &str = r#"{"log":{"version":"1.2","entries":[{"startedDateTime":"2026-12-20T10:00:00.000Z","time":10.0,"request":{"method":"GET","url":"https://app.example/"},"response":{"status":200,"content":{"size":100},"_transferSize":100}}]}}"#;
+
+    struct HarRunner {
+        plan: RefCell<std::collections::VecDeque<Vec<(&'static str, &'static str)>>>,
+    }
+
+    impl HarRunner {
+        fn screens<const N: usize>(runs: [Vec<&'static str>; N]) -> Self {
+            Self {
+                plan: RefCell::new(
+                    runs.into_iter()
+                        .map(|screens| screens.into_iter().map(|name| (name, DEFAULT_HAR)).collect())
+                        .collect(),
+                ),
+            }
+        }
+
+        fn raw<const N: usize>(payloads: [(&'static str, &'static str); N]) -> Self {
+            Self {
+                plan: RefCell::new(payloads.into_iter().map(|entry| vec![entry]).collect()),
+            }
+        }
+    }
+
+    impl Runner for HarRunner {
+        fn run(&self, _cwd: &Path, _cmd: &str, _budget_secs: u64) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn run_with_env(&self, _cwd: &Path, _cmd: &str, _budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
+            let har_dir = env
+                .iter()
+                .find_map(|(k, v)| (*k == HAR_DIR_ENV).then_some(*v))
+                .ok_or_else(|| anyhow!("missing {HAR_DIR_ENV}"))?;
+            let screens = self
+                .plan
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| anyhow!("unexpected capture call"))?;
+            for (name, body) in screens {
+                std::fs::write(Path::new(har_dir).join(format!("{name}.har")), body)?;
+            }
+            Ok(String::new())
+        }
+    }
+
+    fn test_network(runs: u32) -> Network {
+        Network {
+            capture: "./cap.sh".into(),
+            runs,
+            noise_pct: 5.0,
+            budget_secs: Some(60),
+            slow_ms: 800,
+            allow_hosts: vec![],
+            unbounded_bytes: 2 * 1024 * 1024,
+            n_plus_one_threshold: 5,
+            max_requests: None,
+            max_bytes: None,
+            max_dupes: None,
+            max_slow: None,
+            max_waterfall_ms: None,
+        }
+    }
+
+    #[test]
+    fn interleaved_network_rejects_missing_or_extra_screens_across_checkouts() {
+        let missing_head = HarRunner::screens([vec!["home", "checkout"], vec!["home"]]);
+        let err = interleaved_network(
+            &missing_head,
+            Path::new("/x/base"),
+            Path::new("/x/head"),
+            "speed-app",
+            &test_network(1),
+            "drover",
+            limits(60, &|| 600),
+        );
+        assert!(
+            err.is_err_and(|e| e.to_string().contains("screen mismatch") && e.to_string().contains("checkout")),
+            "head dropping a screen must fail instead of looking like an improvement"
+        );
+
+        let extra_head = HarRunner::screens([vec!["home"], vec!["home", "extra"]]);
+        let err = interleaved_network(
+            &extra_head,
+            Path::new("/x/base"),
+            Path::new("/x/head"),
+            "speed-app",
+            &test_network(1),
+            "drover",
+            limits(60, &|| 600),
+        );
+        assert!(err.is_err_and(|e| e.to_string().contains("unexpected: extra")));
+    }
+
+    #[test]
+    fn sample_network_rejects_screen_drift_and_duplicate_sanitized_screens() {
+        let drift = HarRunner::screens([vec!["home", "checkout"], vec!["home"]]);
+        let err = sample_network(&drift, Path::new("/x/head"), &test_network(2), "drover", 60);
+        assert!(err.is_err_and(|e| e.to_string().contains("screen mismatch") && e.to_string().contains("checkout")));
+
+        let dup_names = HarRunner::screens([vec!["home_page", "home-page"]]);
+        let err = sample_network(&dup_names, Path::new("/x/head"), &test_network(1), "drover", 60);
+        assert!(err.is_err_and(|e| e.to_string().contains("duplicate sanitized screen name `home-page`")));
+    }
+
+    #[test]
+    fn network_capture_rejects_malformed_empty_log_and_zero_entry_hars() {
+        const VALID: &str = r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://app.example/"},"response":{"status":200}}]}}"#;
+        let malformed = HarRunner::raw([("home", r#"{"log":{}}"#)]);
+        let err = sample_network(&malformed, Path::new("/x/head"), &test_network(1), "drover", 60);
+        assert!(err.is_err_and(|e| e.to_string().contains("parsing HAR for `home` failed")));
+
+        let empty_head = HarRunner::raw([("home", VALID), ("home", r#"{"log":{"entries":[]}}"#)]);
+        let err = interleaved_network(
+            &empty_head,
+            Path::new("/x/base"),
+            Path::new("/x/head"),
+            "speed-app",
+            &test_network(1),
+            "drover",
+            limits(60, &|| 600),
+        );
+        assert!(
+            err.is_err_and(|e| e.to_string().contains("recorded 0 requests for screen `home`")),
+            "0-request head capture must fail instead of looking like an improvement"
         );
     }
 }

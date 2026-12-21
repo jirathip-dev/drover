@@ -6,12 +6,13 @@
 //! queued at the end with the job's prompt behind the shared ratchet head.
 
 use super::lab::{drover_exe, head_sha, host_name, ShellRunner};
-use super::measure::{band_pct, median, sample, Runner};
+use super::measure::{band_pct, median, sample, sample_network, Runner};
 use super::prompt::HEAD;
-use super::recipe::{resolve, Dir, Resolved};
+use super::recipe::{resolve, Better, Dir, Resolved};
 use super::share::Goal;
 use super::store::{self, Measured, Step};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
+use crate::har::{self, BudgetBreach, HarFinding};
 use crate::host::civil_date;
 use crate::service::DroverService;
 use anyhow::{anyhow, Result};
@@ -142,7 +143,14 @@ fn ratchet_block(rows: &[(Measured, Step, Option<store::Held>)]) -> String {
 }
 
 /// The issue body of one weekly run.
-fn body(job: &str, goal: Goal, prompt: Option<&str>, block: &str, slipped_prs: &[u64]) -> String {
+fn body(
+    job: &str,
+    goal: Goal,
+    prompt: Option<&str>,
+    block: &str,
+    slipped_prs: &[u64],
+    breaches: &[BudgetBreach],
+) -> String {
     let mut out = format!("{HEAD}\n{block}\n");
     if !slipped_prs.is_empty() {
         let prs = slipped_prs
@@ -151,6 +159,13 @@ fn body(job: &str, goal: Goal, prompt: Option<&str>, block: &str, slipped_prs: &
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!("PRs merged since the held value: {prs}.\n\n"));
+    }
+    if !breaches.is_empty() {
+        out.push_str("## Network budgets exceeded\n\n");
+        for b in breaches {
+            out.push_str(&format!("- {}\n", b.detail));
+        }
+        out.push('\n');
     }
     out.push_str(&format!("## This job: {job}\n\nWhole goal: {}.\n\n", goal.whole()));
     if let Some(p) = prompt {
@@ -181,6 +196,79 @@ pub(crate) fn run(
     )
 }
 
+struct RunSample {
+    measured: Vec<Measured>,
+    breaches: Vec<BudgetBreach>,
+    net_findings: Vec<(HarFinding, Option<String>)>,
+}
+
+fn collect_measurements(
+    runner: &dyn Runner,
+    cwd: &Path,
+    metrics: &[super::recipe::Metric],
+    network: Option<&super::recipe::Network>,
+    max_secs: u64,
+) -> Result<RunSample> {
+    let drover = drover_exe();
+    let mut measured = Vec::new();
+    for m in metrics {
+        let values = sample(runner, cwd, m, &drover, max_secs)?;
+        measured.push(Measured {
+            metric: m.name.clone(),
+            unit: m.unit.clone(),
+            better: m.better,
+            value: median(&values),
+            band_pct: band_pct(m.noise_pct, &values),
+        });
+    }
+    let mut breaches = Vec::new();
+    let mut net_findings = Vec::new();
+    if let Some(net) = network {
+        let sample_net = sample_network(runner, cwd, net, &drover, max_secs)?;
+        for s in &sample_net.series {
+            measured.push(Measured {
+                metric: s.metric.clone(),
+                unit: s.unit.clone(),
+                better: Better::Lower,
+                value: median(&s.values),
+                band_pct: band_pct(net.noise_pct, &s.values),
+            });
+        }
+        let (budget_breaches, findings) = har::analyze_runs(&sample_net.runs, &net.analysis_config());
+        breaches = budget_breaches;
+        net_findings = findings.into_iter().map(|f| (f, Some(net.capture.clone()))).collect();
+    }
+    Ok(RunSample {
+        measured,
+        breaches,
+        net_findings,
+    })
+}
+
+fn open_job_issue(svc: &DroverService, repo: &str, job: &str) -> Result<Option<u64>> {
+    svc.with_store_ro(|s| -> Result<Option<u64>> {
+        let Some(n) = store::last_job_issue(s, repo, job)? else {
+            return Ok(None);
+        };
+        Ok(s.queue_get(repo, n)?.filter(|e| !e.stage.is_terminal()).map(|_| n))
+    })?
+}
+
+fn slipped_prs_for(
+    svc: &DroverService,
+    repo: &str,
+    rows: &[(Measured, Step, Option<store::Held>)],
+) -> Result<Vec<u64>> {
+    svc.with_store_ro(|s| -> Result<Vec<u64>> {
+        let since = rows
+            .iter()
+            .filter(|(_, step, _)| *step == Step::Slip)
+            .filter_map(|(_, _, h)| h.as_ref().map(|h| h.at))
+            .min();
+        since.map_or(Ok(Vec::new()), |ts| store::merged_prs_since(s, repo, ts))
+    })?
+}
+
 pub(crate) fn run_with(
     svc: &DroverService,
     repo: &str,
@@ -202,53 +290,40 @@ pub(crate) fn run_with(
             super::share::RATCHET_JOBS.join(", ")
         )
     })?;
-    if let Some(open) = svc.with_store_ro(|s| -> Result<Option<u64>> {
-        let Some(n) = store::last_job_issue(s, repo, job)? else {
-            return Ok(None);
-        };
-        Ok(s.queue_get(repo, n)?.filter(|e| !e.stage.is_terminal()).map(|_| n))
-    })?? {
+    if let Some(open) = open_job_issue(svc, repo, job)? {
         return Ok(("skipped".into(), format!("its issue #{open} is open")));
     }
     let cwd = svc.worktrees().prepare_job(repo, rcfg, job)?;
-    let metrics = match resolve(&Dir(&cwd), job)? {
+    let (metrics, network) = match resolve(&Dir(&cwd), job)? {
         Resolved::Skip(why) => {
             svc.with_store(|s| store::record_skip(s, repo, job, &why, actor))?;
             return Ok(("skipped".into(), format!("skip: {why}")));
         }
-        Resolved::Recipe { metrics, .. } => metrics,
+        Resolved::Recipe { metrics, network, .. } => (metrics, network),
     };
     let max_secs = rcfg.ratchet_measure_max_minutes.saturating_mul(60);
-    let drover = drover_exe();
-    let mut measured = Vec::new();
-    for m in &metrics {
-        let values = sample(runner, &cwd, m, &drover, max_secs)?;
-        measured.push(Measured {
-            metric: m.name.clone(),
-            unit: m.unit.clone(),
-            better: m.better,
-            value: median(&values),
-            band_pct: band_pct(m.noise_pct, &values),
-        });
-    }
+    let sampled = collect_measurements(runner, &cwd, &metrics, network.as_deref(), max_secs)?;
     let sha = head_sha(&cwd);
-    let rows = svc.with_store(|s| store::record_run(s, repo, job, &sha, &host_name(), &measured, actor))?;
-    let slipped_prs = svc.with_store_ro(|s| -> Result<Vec<u64>> {
-        let since = rows
-            .iter()
-            .filter(|(_, step, _)| *step == Step::Slip)
-            .filter_map(|(_, _, h)| h.as_ref().map(|h| h.at))
-            .min();
-        since.map_or(Ok(Vec::new()), |ts| store::merged_prs_since(s, repo, ts))
-    })??;
+    let rows = svc.with_store(|s| store::record_run(s, repo, job, &sha, &host_name(), &sampled.measured, actor))?;
+    let slipped_prs = slipped_prs_for(svc, repo, &rows)?;
     let title = format!("{job}: {repo} week of {}", monday(crate::db::Store::now_ts()));
-    let text = body(job, goal, jcfg.prompt.as_deref(), &ratchet_block(&rows), &slipped_prs);
+    let text = body(
+        job,
+        goal,
+        jcfg.prompt.as_deref(),
+        &ratchet_block(&rows),
+        &slipped_prs,
+        &sampled.breaches,
+    );
     let mut labels = vec!["ratchet".to_string()];
     labels.extend(jcfg.playbook.map(playbook_label));
     let issue = svc.create_issue(repo, &title, &text, &labels, true, actor)?;
     svc.with_store(|s| {
         store::record_job_issue(s, repo, job, issue.number, jcfg.playbook.map(Playbook::as_str), actor)
     })?;
+    if !sampled.net_findings.is_empty() {
+        drop(har::file_findings(svc, repo, &sampled.net_findings, actor)?);
+    }
     Ok(("filed".into(), format!("#{} {title}", issue.number)))
 }
 
@@ -343,29 +418,51 @@ fn measure_with_runner(
     metric: Option<&str>,
     max_minutes: u64,
 ) -> Result<Vec<MeasureLine>> {
-    let metrics = match resolve(&Dir(dir), job)? {
+    let (metrics, network) = match resolve(&Dir(dir), job)? {
         Resolved::Skip(why) => return Err(anyhow!("{job}: {why}")),
-        Resolved::Recipe { metrics, .. } => metrics,
+        Resolved::Recipe { metrics, network, .. } => (metrics, network),
     };
     let picked: Vec<_> = metrics.iter().filter(|m| metric.is_none_or(|n| m.name == n)).collect();
-    if picked.is_empty() {
+    let want_network = network.is_some() && metric.is_none_or(|n| n.starts_with("net-"));
+    if picked.is_empty() && !want_network {
         return Err(anyhow!("{job} has no metric `{}`", metric.unwrap_or_default()));
     }
     let drover = drover_exe();
-    picked
-        .into_iter()
-        .map(|m| {
-            let values = sample(runner, dir, m, &drover, max_minutes.saturating_mul(60))?;
-            Ok(MeasureLine {
-                job: job.to_string(),
-                metric: m.name.clone(),
-                unit: m.unit.clone(),
-                median: median(&values),
-                band_pct: band_pct(m.noise_pct, &values),
-                values,
-            })
-        })
-        .collect()
+    let max_secs = max_minutes.saturating_mul(60);
+    let mut lines = Vec::new();
+    for m in picked {
+        let values = sample(runner, dir, m, &drover, max_secs)?;
+        lines.push(MeasureLine {
+            job: job.to_string(),
+            metric: m.name.clone(),
+            unit: m.unit.clone(),
+            median: median(&values),
+            band_pct: band_pct(m.noise_pct, &values),
+            values,
+        });
+    }
+    if want_network {
+        if let Some(net) = &network {
+            let sampled = sample_network(runner, dir, net, &drover, max_secs)?;
+            for s in sampled.series {
+                if metric.is_some_and(|n| s.metric != n) {
+                    continue;
+                }
+                lines.push(MeasureLine {
+                    job: job.to_string(),
+                    metric: s.metric,
+                    unit: s.unit,
+                    median: median(&s.values),
+                    band_pct: band_pct(net.noise_pct, &s.values),
+                    values: s.values,
+                });
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Err(anyhow!("{job} has no metric `{}`", metric.unwrap_or_default()));
+    }
+    Ok(lines)
 }
 
 /// Measure `job`'s metrics (or just `metric`) in checkout `dir` without a repo store. Records nothing.
