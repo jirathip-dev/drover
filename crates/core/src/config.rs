@@ -452,7 +452,7 @@ pub struct RepoConfig {
     /// Before a review lane, merge `origin/<integration>` into a PR branch that is behind it (default: on).
     #[serde(default = "default_true")]
     pub update_before_review: bool,
-    /// Hold a PR's review while an earlier-queued open PR touches the same files (default: on).
+    /// Hold review for shared files unless Git proves the earlier and later heads merge cleanly (default: on).
     #[serde(default = "default_true")]
     pub serialize_overlaps: bool,
     /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.

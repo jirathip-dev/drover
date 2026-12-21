@@ -66,6 +66,11 @@ pub trait WorktreeManager: Send + Sync {
         Ok(HashMap::new())
     }
 
+    /// Return true only when these exact commits are known to merge cleanly without touching a checkout.
+    fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
+        false
+    }
+
     /// The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
     /// Default: none, so the part applies its rules to no measured rows.
     fn ratchet_lab(
@@ -187,6 +192,10 @@ impl WorktreeManager for GitWorktreeManager {
         heads: &[String],
     ) -> Result<HashMap<String, BranchFacts>> {
         branch_facts(&self.work_dir, repo_name, cfg, heads)
+    }
+
+    fn heads_merge_cleanly(&self, repo_name: &str, earlier: &str, later: &str) -> bool {
+        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, earlier, later)
     }
 
     fn ratchet_lab(
@@ -2959,7 +2968,7 @@ pub(crate) fn drive_repo_with_context(
             _ => CheckState::None,
         };
 
-        let facts = IssueFacts {
+        let mut facts = IssueFacts {
             entry: entry.clone(),
             pr: matched_pr.clone(),
             checks,
@@ -2970,13 +2979,28 @@ pub(crate) fn drive_repo_with_context(
             pre_impl,
             verify: verify_enabled,
             behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|(_, f)| f.behind),
-            overlap: if cfg.serialize_overlaps {
-                find_overlap(entry, &snapshot_entries, &pr_files, &asked)
-            } else {
-                None
-            },
+            overlap: None,
             now: Store::now_ts(),
         };
+
+        // Only probe when a green PR would otherwise advance to review or its preparatory update.
+        // Keep heavy priority based on files, and let the same decision rules report the actual blocker.
+        if cfg.serialize_overlaps
+            && checks == CheckState::Pass
+            && matches!(
+                decide(&facts, can_start_new, &done_issues),
+                FlowAction::SpawnReview { .. } | FlowAction::Update { .. }
+            )
+        {
+            facts.overlap = crate::flow::find_overlap_unless(entry, &snapshot_entries, &pr_files, &asked, |peer| {
+                let Some((earlier, _)) = pr_facts.get(&peer.issue) else {
+                    return false;
+                };
+                matched_pr
+                    .as_ref()
+                    .is_some_and(|pr| worktrees.heads_merge_cleanly(repo_name, earlier, &pr.head_sha))
+            });
+        }
 
         // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
         let fast_path_pr = heavy.is_some()
@@ -3367,6 +3391,8 @@ pub(crate) fn drive_repo_with_context(
                     (pr_number, head_sha),
                     &mut report,
                 )?;
+                // Keep this tick's shared-file prediction, but never clear a hold using an old head.
+                pr_facts.remove(&entry.issue);
             }
             FlowAction::SpawnReview { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry);
