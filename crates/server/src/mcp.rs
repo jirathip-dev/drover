@@ -72,13 +72,13 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     raw.strip_prefix("Bearer ").map(str::trim)
 }
 
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
 async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<RpcRequest>) -> Response {
     let Some(token) = extract_bearer(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing Bearer agent key" })),
-        )
-            .into_response();
+        return json_err(StatusCode::UNAUTHORIZED, "missing Bearer agent key");
     };
     let svc = Arc::clone(&st.service);
     let token = token.to_string();
@@ -88,20 +88,8 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
         .and_then(|r| r);
     let key_name = match verified {
         Ok(Some(name)) => name,
-        Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "invalid or revoked agent key" })),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
-        }
+        Ok(None) => return json_err(StatusCode::UNAUTHORIZED, "invalid or revoked agent key"),
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
     let svc = Arc::clone(&st.service);
@@ -186,10 +174,7 @@ pub fn handle_request(svc: &Arc<DroverService>, actor: &str, req: &RpcRequest) -
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
-                    "name": "drover",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
+                "serverInfo": { "name": "drover", "version": env!("CARGO_PKG_VERSION") }
             }),
         ),
         "ping" => RpcResponse::ok(id, json!({})),
@@ -197,454 +182,308 @@ pub fn handle_request(svc: &Arc<DroverService>, actor: &str, req: &RpcRequest) -
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_tool(svc, actor, name, &args) {
-                Ok(val) => {
-                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                    RpcResponse::ok(
-                        id,
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        }),
-                    )
-                }
-                Err(err) => RpcResponse::ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("error: {err}") }],
-                        "isError": true
-                    }),
+            let (text, is_error) = match call_tool(svc, actor, name, &args) {
+                Ok(val) => (
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                    false,
                 ),
-            }
+                Err(err) => (format!("error: {err}"), true),
+            };
+            RpcResponse::ok(
+                id,
+                json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
+            )
         }
         other => RpcResponse::err(id, -32601, format!("method not found: {other}")),
     };
     Some(resp)
 }
 
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing required string parameter `{key}`"))
+struct Args<'a>(&'a Value);
+
+impl<'a> Args<'a> {
+    fn req_str(&self, key: &str) -> Result<&'a str> {
+        self.opt_str(key)
+            .ok_or_else(|| anyhow::anyhow!("missing required string parameter `{key}`"))
+    }
+    fn req_u64(&self, key: &str) -> Result<u64> {
+        self.opt_u64(key)
+            .ok_or_else(|| anyhow::anyhow!("missing required integer parameter `{key}`"))
+    }
+    fn req_bool(&self, key: &str) -> Result<bool> {
+        self.0
+            .get(key)
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("missing boolean `{key}`"))
+    }
+    fn opt_str(&self, key: &str) -> Option<&'a str> {
+        self.0.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+    fn opt_u64(&self, key: &str) -> Option<u64> {
+        self.0.get(key).and_then(Value::as_u64)
+    }
+    fn opt_bool(&self, key: &str, default: bool) -> bool {
+        self.0.get(key).and_then(Value::as_bool).unwrap_or(default)
+    }
+    fn opt_usize(&self, key: &str, default: usize) -> usize {
+        self.opt_u64(key)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(default)
+    }
+    fn opt_u64s(&self, key: &str) -> Vec<u64> {
+        self.0
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or_default(|arr| arr.iter().filter_map(Value::as_u64).collect())
+    }
+    fn opt_strs(&self, key: &str) -> Vec<String> {
+        self.0
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or_default(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+    }
 }
 
-fn req_u64(args: &Value, key: &str) -> Result<u64> {
-    args.get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow::anyhow!("missing required integer parameter `{key}`"))
+fn to_val<T: Serialize>(v: T) -> Result<Value> {
+    Ok(serde_json::to_value(v)?)
 }
 
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
-fn opt_u64_vec(args: &Value, key: &str) -> Vec<u64> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map_or_default(|arr| arr.iter().filter_map(Value::as_u64).collect())
-}
-
-fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map_or_default(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
-}
-
-fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, args: &Value) -> Result<Value> {
+fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, raw: &Value) -> Result<Value> {
+    let a = Args(raw);
     match name {
-        "drover_status" => Ok(serde_json::to_value(svc.status()?)?),
-        "drover_queue_list" => {
-            let repo = opt_str(args, "repo");
-            let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-            Ok(serde_json::to_value(svc.queue_list(repo, all)?)?)
-        }
+        "drover_status" => to_val(svc.status()?),
+        "drover_queue_list" => to_val(svc.queue_list(a.opt_str("repo"), a.opt_bool("all", false))?),
         "drover_queue_add" => {
-            let repo = req_str(args, "repo")?;
-            let issue = req_u64(args, "issue")?;
-            let spike = args.get("spike").and_then(Value::as_bool).unwrap_or(false);
-            let from_pr = args.get("from_pr").and_then(Value::as_u64);
+            let (repo, issue) = (a.req_str("repo")?, a.req_u64("issue")?);
+            let (spike, from_pr) = (a.opt_bool("spike", false), a.opt_u64("from_pr"));
             if spike && from_pr.is_some() {
                 anyhow::bail!("`spike` and `from_pr` cannot be combined");
             }
-            if spike {
-                let timebox = args.get("spike_timebox_secs").and_then(Value::as_u64);
-                return Ok(serde_json::to_value(svc.queue_add_spike(repo, issue, timebox, actor)?)?);
-            }
-            if let Some(pr_number) = from_pr {
-                return Ok(serde_json::to_value(
-                    svc.queue_add_from_pr(repo, issue, pr_number, actor)?,
-                )?);
-            }
-            Ok(serde_json::to_value(svc.queue_add(repo, issue, actor)?)?)
+            let item = if spike {
+                svc.queue_add_spike(repo, issue, a.opt_u64("spike_timebox_secs"), actor)?
+            } else if let Some(pr) = from_pr {
+                svc.queue_add_from_pr(repo, issue, pr, actor)?
+            } else {
+                svc.queue_add(repo, issue, actor)?
+            };
+            to_val(item)
         }
         "drover_queue_remove" => {
-            let repo = req_str(args, "repo")?;
-            let issue = req_u64(args, "issue")?;
-            Ok(json!({ "removed": svc.queue_remove(repo, issue, actor)? }))
+            Ok(json!({ "removed": svc.queue_remove(a.req_str("repo")?, a.req_u64("issue")?, actor)? }))
         }
         "drover_queue_reorder" => {
-            let repo = req_str(args, "repo")?;
-            let order = opt_u64_vec(args, "order");
-            svc.queue_reorder(repo, &order, actor)?;
+            svc.queue_reorder(a.req_str("repo")?, &a.opt_u64s("order"), actor)?;
             Ok(json!({ "ok": true }))
         }
         "drover_queue_set_blockers" => {
-            let repo = req_str(args, "repo")?;
-            let issue = req_u64(args, "issue")?;
-            let blockers = opt_u64_vec(args, "blockers");
-            svc.queue_set_blockers(repo, issue, &blockers, actor)?;
+            svc.queue_set_blockers(a.req_str("repo")?, a.req_u64("issue")?, &a.opt_u64s("blockers"), actor)?;
             Ok(json!({ "ok": true }))
         }
-        "drover_lanes_list" => {
-            let repo = opt_str(args, "repo");
-            Ok(serde_json::to_value(svc.list_lanes(repo)?)?)
-        }
+        "drover_lanes_list" => to_val(svc.list_lanes(a.opt_str("repo"))?),
         "drover_lane_read" => {
-            let lane = req_str(args, "name")?;
-            let lines = args
-                .get("lines")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(120);
-            Ok(json!({ "name": lane, "tail": svc.read_lane_tail(lane, lines)? }))
+            let lane = a.req_str("name")?;
+            Ok(json!({ "name": lane, "tail": svc.read_lane_tail(lane, a.opt_usize("lines", 120))? }))
         }
-        "drover_asks_list" => {
-            let repo = opt_str(args, "repo");
-            let open = args.get("open").and_then(Value::as_bool).unwrap_or(true);
-            Ok(serde_json::to_value(svc.list_asks(repo, open)?)?)
-        }
-        "drover_ask_create" => {
-            let repo = req_str(args, "repo")?;
-            let issue = args.get("issue").and_then(Value::as_u64);
-            let kind = opt_str(args, "kind").unwrap_or("owner");
-            let question = req_str(args, "question")?;
-            let options = opt_str_vec(args, "options");
-            Ok(serde_json::to_value(
-                svc.create_ask(repo, issue, kind, question, &options, actor)?,
-            )?)
-        }
-        "drover_ask_answer" => {
-            let id = req_str(args, "id")?;
-            let choice = req_str(args, "choice")?;
-            Ok(serde_json::to_value(svc.answer_ask(id, choice, actor)?)?)
-        }
-        "drover_events" => {
-            let repo = opt_str(args, "repo");
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .map_or(40, |n| n.min(500));
-            Ok(serde_json::to_value(svc.recent_events(repo, limit)?)?)
-        }
-        "drover_issues_list" => {
-            let repo = req_str(args, "repo")?;
-            let open = args.get("open").and_then(Value::as_bool).unwrap_or(true);
-            Ok(serde_json::to_value(svc.list_issues(repo, open)?)?)
-        }
-        "drover_issue_create" => {
-            let repo = req_str(args, "repo")?;
-            let title = req_str(args, "title")?;
-            let body = opt_str(args, "body").unwrap_or("");
-            let labels = opt_str_vec(args, "labels");
-            let enqueue = args.get("enqueue").and_then(Value::as_bool).unwrap_or(false);
-            Ok(serde_json::to_value(
-                svc.create_issue(repo, title, body, &labels, enqueue, actor)?,
-            )?)
-        }
-        "drover_prs_list" => {
-            let repo = req_str(args, "repo")?;
-            let open = args.get("open").and_then(Value::as_bool).unwrap_or(true);
-            Ok(serde_json::to_value(svc.list_prs(repo, open)?)?)
-        }
-        "drover_pr_diff" => {
-            let repo = req_str(args, "repo")?;
-            let pr = req_u64(args, "pr")?;
-            Ok(json!({ "diff": svc.pr_diff(repo, pr)? }))
-        }
-        "drover_repo_pause" => {
-            let repo = req_str(args, "repo")?;
-            let paused = args
-                .get("paused")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| anyhow::anyhow!("missing boolean `paused`"))?;
-            Ok(serde_json::to_value(svc.set_repo_paused(repo, paused, actor)?)?)
-        }
-        "drover_mirror_sync" => {
-            let repo = opt_str(args, "repo");
-            Ok(serde_json::to_value(svc.sync_mirrors(repo, actor)?)?)
-        }
-        "drover_mirror_watch" => {
-            let repo = opt_str(args, "repo");
-            Ok(serde_json::to_value(svc.watch_mirrors(repo, actor)?)?)
-        }
-        "drover_housekeep" => Ok(serde_json::to_value(svc.housekeep(actor)?)?),
+        "drover_asks_list" => to_val(svc.list_asks(a.opt_str("repo"), a.opt_bool("open", true))?),
+        "drover_ask_create" => to_val(svc.create_ask(
+            a.req_str("repo")?,
+            a.opt_u64("issue"),
+            a.opt_str("kind").unwrap_or("owner"),
+            a.req_str("question")?,
+            &a.opt_strs("options"),
+            actor,
+        )?),
+        "drover_ask_answer" => to_val(svc.answer_ask(a.req_str("id")?, a.req_str("choice")?, actor)?),
+        "drover_events" => to_val(svc.recent_events(a.opt_str("repo"), a.opt_usize("limit", 40).min(500))?),
+        "drover_issues_list" => to_val(svc.list_issues(a.req_str("repo")?, a.opt_bool("open", true))?),
+        "drover_issue_create" => to_val(svc.create_issue(
+            a.req_str("repo")?,
+            a.req_str("title")?,
+            a.opt_str("body").unwrap_or(""),
+            &a.opt_strs("labels"),
+            a.opt_bool("enqueue", false),
+            actor,
+        )?),
+        "drover_prs_list" => to_val(svc.list_prs(a.req_str("repo")?, a.opt_bool("open", true))?),
+        "drover_pr_diff" => Ok(json!({ "diff": svc.pr_diff(a.req_str("repo")?, a.req_u64("pr")?)? })),
+        "drover_repo_pause" => to_val(svc.set_repo_paused(a.req_str("repo")?, a.req_bool("paused")?, actor)?),
+        "drover_mirror_sync" => to_val(svc.sync_mirrors(a.opt_str("repo"), actor)?),
+        "drover_mirror_watch" => to_val(svc.watch_mirrors(a.opt_str("repo"), actor)?),
+        "drover_housekeep" => to_val(svc.housekeep(actor)?),
         "drover_jobs_run" => {
-            let repo = opt_str(args, "repo");
-            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            Ok(serde_json::to_value(svc.run_due_jobs_nonblocking(force, repo, actor)?)?)
+            to_val(svc.run_due_jobs_nonblocking(a.opt_bool("force", false), a.opt_str("repo"), actor)?)
         }
-        "drover_drive" => {
-            let repo = opt_str(args, "repo");
-            Ok(serde_json::to_value(svc.drive_now(repo, actor)?)?)
-        }
+        "drover_drive" => to_val(svc.drive_now(a.opt_str("repo"), actor)?),
         other => anyhow::bail!("unknown tool `{other}`"),
     }
 }
 
-fn tool_def(name: &str, description: &str, schema: &Value) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": schema
-    })
+#[derive(Clone, Copy)]
+enum ParamTy {
+    Str,
+    Int,
+    Bool,
+    IntArr,
+    StrArr,
 }
+
+impl ParamTy {
+    fn schema(self, desc: &str) -> Value {
+        let mut obj = match self {
+            Self::Str => json!({"type": "string"}),
+            Self::Int => json!({"type": "integer"}),
+            Self::Bool => json!({"type": "boolean"}),
+            Self::IntArr => json!({"type": "array", "items": {"type": "integer"}}),
+            Self::StrArr => json!({"type": "array", "items": {"type": "string"}}),
+        };
+        if !desc.is_empty() {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("description".into(), Value::String(desc.into()));
+            }
+        }
+        obj
+    }
+}
+
+struct Param(&'static str, ParamTy, bool, &'static str);
+
+const fn req(name: &'static str, ty: ParamTy) -> Param {
+    Param(name, ty, true, "")
+}
+const fn opt(name: &'static str, ty: ParamTy) -> Param {
+    Param(name, ty, false, "")
+}
+const fn opt_d(name: &'static str, ty: ParamTy, desc: &'static str) -> Param {
+    Param(name, ty, false, desc)
+}
+
+struct ToolSpec(&'static str, &'static str, &'static [Param]);
+
+impl ToolSpec {
+    fn to_json(&self) -> Value {
+        let mut props = serde_json::Map::new();
+        let mut required = Vec::new();
+        for p in self.2 {
+            props.insert(p.0.into(), p.1.schema(p.3));
+            if p.2 {
+                required.push(Value::String(p.0.into()));
+            }
+        }
+        let mut schema = serde_json::Map::new();
+        schema.insert("type".into(), Value::String("object".into()));
+        if !required.is_empty() {
+            schema.insert("required".into(), Value::Array(required));
+        }
+        schema.insert("properties".into(), Value::Object(props));
+        json!({ "name": self.0, "description": self.1, "inputSchema": Value::Object(schema) })
+    }
+}
+
+const TOOL_SPECS: &[ToolSpec] = {
+    use ParamTy::{Bool, Int, IntArr, Str, StrArr};
+    &[
+        ToolSpec(
+            "drover_status",
+            "Get fleet status across all attached repos: in-flight counts, effective caps, active lanes, open asks (including fleet-wide asks), and recent events.",
+            &[],
+        ),
+        ToolSpec(
+            "drover_queue_list",
+            "List queued and in-flight issues across all repos or a specific repo.",
+            &[opt("repo", Str), opt_d("all", Bool, "Include merged/failed terminal entries")],
+        ),
+        ToolSpec(
+            "drover_queue_add",
+            "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover. With `from_pr`, adopt an existing open same-repo PR targeting integration. With `spike`, run it as a time-boxed spike: one lane on `wip/spike-<slug>` with no gates, review or PR, ending in a findings note and a promote-or-drop ask.",
+            &[
+                req("repo", Str),
+                req("issue", Int),
+                opt_d("from_pr", Int, "Adopt an existing open PR targeting the repo's integration branch"),
+                opt_d("spike", Bool, "Run the issue as a spike (its body states the question)"),
+                opt_d("spike_timebox_secs", Int, "Spike time box in seconds (default: the repo's spike_timebox_secs, 2h)"),
+            ],
+        ),
+        ToolSpec("drover_queue_remove", "Remove an issue from the Drover queue.", &[req("repo", Str), req("issue", Int)]),
+        ToolSpec("drover_queue_reorder", "Set queue priority order for a repo.", &[req("repo", Str), req("order", IntArr)]),
+        ToolSpec(
+            "drover_queue_set_blockers",
+            "Set dependency blocker issue numbers for a queued issue.",
+            &[req("repo", Str), req("issue", Int), req("blockers", IntArr)],
+        ),
+        ToolSpec("drover_lanes_list", "List active shed agent lanes.", &[opt("repo", Str)]),
+        ToolSpec(
+            "drover_lane_read",
+            "Read recent terminal output from an active or exited lane.",
+            &[req("name", Str), opt("lines", Int)],
+        ),
+        ToolSpec(
+            "drover_asks_list",
+            "List open (or all) owner asks across all repos, including repo-level/fleet asks.",
+            &[opt("repo", Str), opt("open", Bool)],
+        ),
+        ToolSpec(
+            "drover_ask_create",
+            "Create an owner ask (issue-scoped or repo-wide/fleet when issue is omitted).",
+            &[req("repo", Str), opt("issue", Int), opt("kind", Str), req("question", Str), opt("options", StrArr)],
+        ),
+        ToolSpec("drover_ask_answer", "Answer an open ask by ID.", &[req("id", Str), req("choice", Str)]),
+        ToolSpec("drover_events", "Read recent workflow events.", &[opt("repo", Str), opt("limit", Int)]),
+        ToolSpec(
+            "drover_issues_list",
+            "List issues directly from the attached Forgejo or GitHub host.",
+            &[req("repo", Str), opt("open", Bool)],
+        ),
+        ToolSpec(
+            "drover_issue_create",
+            "Create a new issue on the attached Forgejo or GitHub host, optionally enqueueing it.",
+            &[req("repo", Str), req("title", Str), opt("body", Str), opt("labels", StrArr), opt("enqueue", Bool)],
+        ),
+        ToolSpec(
+            "drover_prs_list",
+            "List pull requests from the attached Forgejo or GitHub host.",
+            &[req("repo", Str), opt("open", Bool)],
+        ),
+        ToolSpec(
+            "drover_pr_diff",
+            "Fetch unified diff for a pull request from the host.",
+            &[req("repo", Str), req("pr", Int)],
+        ),
+        ToolSpec(
+            "drover_repo_pause",
+            "Pause or resume autonomous workflow scheduling for an attached repository.",
+            &[req("repo", Str), req("paused", Bool)],
+        ),
+        ToolSpec(
+            "drover_mirror_sync",
+            "Push configured external git mirrors (GitHub, GitLab, Azure) with leak checking.",
+            &[opt("repo", Str)],
+        ),
+        ToolSpec(
+            "drover_mirror_watch",
+            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, and publish GitHub Releases where `publish_releases = true`.",
+            &[opt("repo", Str)],
+        ),
+        ToolSpec(
+            "drover_housekeep",
+            "Prune completed/idle issue worktrees and enforce worktree_budget_gb.",
+            &[],
+        ),
+        ToolSpec(
+            "drover_jobs_run",
+            "Run due scheduled jobs (local_nightly, rethink, hotspots, shrink, triage, deps, advisory, security) across active repos.",
+            &[opt("repo", Str), opt("force", Bool)],
+        ),
+        ToolSpec(
+            "drover_drive",
+            "Run one immediate workflow drive tick (sync checks, harvest reviews, spawn lanes, merge verified PRs).",
+            &[opt("repo", Str)],
+        ),
+    ]
+};
 
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
-        tool_def(
-            "drover_status",
-            "Get fleet status across all attached repos: in-flight counts, effective caps, active lanes, open asks (including fleet-wide asks), and recent events.",
-            &json!({"type": "object", "properties": {}}),
-        ),
-        tool_def(
-            "drover_queue_list",
-            "List queued and in-flight issues across all repos or a specific repo.",
-            &json!({
-                "type": "object",
-                "properties": {
-                    "repo": {"type": "string"},
-                    "all": {"type": "boolean", "description": "Include merged/failed terminal entries"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_queue_add",
-            "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover. With `from_pr`, adopt an existing open same-repo PR targeting integration. With `spike`, run it as a time-boxed spike: one lane on `wip/spike-<slug>` with no gates, review or PR, ending in a findings note and a promote-or-drop ask.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "issue"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "issue": {"type": "integer"},
-                    "from_pr": {"type": "integer", "description": "Adopt an existing open PR targeting the repo's integration branch"},
-                    "spike": {"type": "boolean", "description": "Run the issue as a spike (its body states the question)"},
-                    "spike_timebox_secs": {"type": "integer", "description": "Spike time box in seconds (default: the repo's spike_timebox_secs, 2h)"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_queue_remove",
-            "Remove an issue from the Drover queue.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "issue"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "issue": {"type": "integer"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_queue_reorder",
-            "Set queue priority order for a repo.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "order"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "order": {"type": "array", "items": {"type": "integer"}}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_queue_set_blockers",
-            "Set dependency blocker issue numbers for a queued issue.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "issue", "blockers"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "issue": {"type": "integer"},
-                    "blockers": {"type": "array", "items": {"type": "integer"}}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_lanes_list",
-            "List active shed agent lanes.",
-            &json!({
-                "type": "object",
-                "properties": {"repo": {"type": "string"}}
-            }),
-        ),
-        tool_def(
-            "drover_lane_read",
-            "Read recent terminal output from an active or exited lane.",
-            &json!({
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "name": {"type": "string"},
-                    "lines": {"type": "integer"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_asks_list",
-            "List open (or all) owner asks across all repos, including repo-level/fleet asks.",
-            &json!({
-                "type": "object",
-                "properties": {
-                    "repo": {"type": "string"},
-                    "open": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_ask_create",
-            "Create an owner ask (issue-scoped or repo-wide/fleet when issue is omitted).",
-            &json!({
-                "type": "object",
-                "required": ["repo", "question"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "issue": {"type": "integer"},
-                    "kind": {"type": "string"},
-                    "question": {"type": "string"},
-                    "options": {"type": "array", "items": {"type": "string"}}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_ask_answer",
-            "Answer an open ask by ID.",
-            &json!({
-                "type": "object",
-                "required": ["id", "choice"],
-                "properties": {
-                    "id": {"type": "string"},
-                    "choice": {"type": "string"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_events",
-            "Read recent workflow events.",
-            &json!({
-                "type": "object",
-                "properties": {
-                    "repo": {"type": "string"},
-                    "limit": {"type": "integer"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_issues_list",
-            "List issues directly from the attached Forgejo or GitHub host.",
-            &json!({
-                "type": "object",
-                "required": ["repo"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "open": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_issue_create",
-            "Create a new issue on the attached Forgejo or GitHub host, optionally enqueueing it.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "title"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "title": {"type": "string"},
-                    "body": {"type": "string"},
-                    "labels": {"type": "array", "items": {"type": "string"}},
-                    "enqueue": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_prs_list",
-            "List pull requests from the attached Forgejo or GitHub host.",
-            &json!({
-                "type": "object",
-                "required": ["repo"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "open": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_pr_diff",
-            "Fetch unified diff for a pull request from the host.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "pr"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "pr": {"type": "integer"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_repo_pause",
-            "Pause or resume autonomous workflow scheduling for an attached repository.",
-            &json!({
-                "type": "object",
-                "required": ["repo", "paused"],
-                "properties": {
-                    "repo": {"type": "string"},
-                    "paused": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_mirror_sync",
-            "Push configured external git mirrors (GitHub, GitLab, Azure) with leak checking.",
-            &json!({
-                "type": "object",
-                "properties": {"repo": {"type": "string"}}
-            }),
-        ),
-        tool_def(
-            "drover_mirror_watch",
-            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, and publish GitHub Releases where `publish_releases = true`.",
-            &json!({
-                "type": "object",
-                "properties": {"repo": {"type": "string"}}
-            }),
-        ),
-        tool_def(
-            "drover_housekeep",
-            "Prune completed/idle issue worktrees and enforce worktree_budget_gb.",
-            &json!({"type": "object", "properties": {}}),
-        ),
-        tool_def(
-            "drover_jobs_run",
-            "Run due scheduled jobs (local_nightly, rethink, hotspots, shrink, triage, deps, advisory, security) across active repos.",
-            &json!({
-                "type": "object",
-                "properties": {
-                    "repo": {"type": "string"},
-                    "force": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_def(
-            "drover_drive",
-            "Run one immediate workflow drive tick (sync checks, harvest reviews, spawn lanes, merge verified PRs).",
-            &json!({
-                "type": "object",
-                "properties": {"repo": {"type": "string"}}
-            }),
-        ),
-    ]
+    TOOL_SPECS.iter().map(ToolSpec::to_json).collect()
 }
 
 #[cfg(test)]

@@ -5,4 +5,3 @@ crates/core/src/flow.rs: fn decide: over 60 lines
 crates/core/src/service.rs: fn drive_now: over 60 lines
 crates/server/src/lib.rs: fn serve: over 60 lines
 crates/server/src/mcp.rs: fn call_tool: over 60 lines
-crates/server/src/mcp.rs: fn tool_definitions: over 60 lines

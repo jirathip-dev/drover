@@ -10,7 +10,6 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
 use drover_core::triage::{CloseWhy, TriageReport};
 use drover_core::DroverService;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -744,6 +743,28 @@ fn parse_ratchet_lang(raw: Option<&str>) -> Result<Option<drover_core::ratchet::
     Ok(Some(lang))
 }
 
+fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
+}
+
+fn emit<T: serde::Serialize>(json: bool, val: &T, human: impl FnOnce(&T)) -> Result<()> {
+    if json {
+        print_json(val)
+    } else {
+        human(val);
+        Ok(())
+    }
+}
+
+fn load_config(path: &std::path::Path) -> Result<Config> {
+    if path.exists() {
+        Config::load(path)
+    } else {
+        Ok(Config::default())
+    }
+}
+
 fn run_ratchet_bugs(
     root: &std::path::Path,
     lang: Option<&str>,
@@ -753,31 +774,19 @@ fn run_ratchet_bugs(
 ) -> Result<()> {
     if mutants {
         let rep = drover_core::ratchet::bugs::count_mutant_survivors(root)?;
-        if json {
-            print_json(&rep)?;
-        } else {
-            println!("{}", rep.survivors);
-        }
-        return Ok(());
+        return emit(json, &rep, |r| println!("{}", r.survivors));
     }
     let lang = parse_ratchet_lang(lang)?;
     let env_bugs = fixed_bugs
         .is_none()
         .then(drover_core::ratchet::bugs::fixed_bugs_from_env)
         .flatten();
-    let effective = fixed_bugs.or(env_bugs.as_ref());
-    let rep = drover_core::ratchet::bugs::scan_bugs(root, lang, effective)?;
-    if json {
-        print_json(&rep)?;
-    } else {
-        println!("{}", rep.count);
-    }
-    Ok(())
+    let rep = drover_core::ratchet::bugs::scan_bugs(root, lang, fixed_bugs.or(env_bugs.as_ref()))?;
+    emit(json, &rep, |r| println!("{}", r.count))
 }
 
 fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>, json: bool) -> Result<()> {
-    let lang = parse_ratchet_lang(lang)?;
-    let rep = drover_core::ratchet::invariants::scan_invariants(root, lang)?;
+    let rep = drover_core::ratchet::invariants::scan_invariants(root, parse_ratchet_lang(lang)?)?;
     let count = match kind.trim().to_ascii_lowercase().as_str() {
         "laws" => rep.laws_count,
         "kani" => rep.kani_count,
@@ -785,17 +794,7 @@ fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>
         "all" => rep.total,
         other => anyhow::bail!("unknown --kind `{other}`; expected laws, kani, proptest, or all"),
     };
-    if json {
-        print_json(&rep)?;
-    } else {
-        println!("{count}");
-    }
-    Ok(())
-}
-
-fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(val)?);
-    Ok(())
+    emit(json, &rep, |_| println!("{count}"))
 }
 
 /// `3h`, `2d`: a short age for `drover waiting`.
@@ -808,19 +807,17 @@ fn age(secs: i64) -> String {
 }
 
 fn print_triage(rep: &TriageReport, json: bool) -> Result<()> {
-    if json {
-        return print_json(rep);
-    }
-    if rep.changed.is_empty() && rep.left.is_empty() {
-        println!("{} {}: nothing to do", rep.repo, rep.verb);
-    }
-    for c in &rep.changed {
-        println!("{} {}", rep.repo, c);
-    }
-    for l in &rep.left {
-        println!("{} left {}", rep.repo, l);
-    }
-    Ok(())
+    emit(json, rep, |r| {
+        if r.changed.is_empty() && r.left.is_empty() {
+            println!("{} {}: nothing to do", r.repo, r.verb);
+        }
+        for c in &r.changed {
+            println!("{} {}", r.repo, c);
+        }
+        for l in &r.left {
+            println!("{} left {}", r.repo, l);
+        }
+    })
 }
 
 fn print_lessons(rep: &drover_core::lessons::LessonReport) {
@@ -879,32 +876,26 @@ fn this_exe() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
 }
 
-fn print_timer(rows: &[drover_core::timer::JobRow], json: bool) -> Result<()> {
-    if json {
-        return print_json(&rows);
-    }
-    for r in rows {
-        let mark = if r.ok() { "✓" } else { "✗" };
-        let pid = r.pid.map_or_else(String::new, |p| format!(" pid={p}"));
-        let refused = r
-            .refused
-            .as_deref()
-            .map_or_else(String::new, |w| format!(" refused={w}"));
-        println!(
-            "{mark} {:<18} files={:<8} loaded={}{pid}{refused} {}",
-            r.label, r.files, r.loaded, r.note
-        );
-    }
-    Ok(())
-}
-
 fn timer(sub: &TimerCmd, cfg: &Config, cfg_path: &std::path::Path, json: bool) -> Result<()> {
     let exe = this_exe()?;
     let rows = match sub {
         TimerCmd::Install { force } => drover_core::timer::install(cfg, cfg_path, &exe, *force)?,
         TimerCmd::Status => drover_core::timer::status(cfg, cfg_path, &exe)?,
     };
-    print_timer(&rows, json)?;
+    emit(json, &rows, |rs| {
+        for r in rs {
+            let mark = if r.ok() { "✓" } else { "✗" };
+            let pid = r.pid.map_or_else(String::new, |p| format!(" pid={p}"));
+            let refused = r
+                .refused
+                .as_deref()
+                .map_or_else(String::new, |w| format!(" refused={w}"));
+            println!(
+                "{mark} {:<18} files={:<8} loaded={}{pid}{refused} {}",
+                r.label, r.files, r.loaded, r.note
+            );
+        }
+    })?;
     if !rows.iter().all(drover_core::timer::JobRow::ok) {
         std::process::exit(1);
     }
@@ -918,13 +909,11 @@ fn self_update(
     json: bool,
 ) -> Result<()> {
     let rep = drover_core::self_update::run(cfg, cfg_path, opts);
-    if json {
-        print_json(&rep)?;
-    } else {
-        for l in &rep.lines {
+    emit(json, &rep, |r| {
+        for l in &r.lines {
             println!("{l}");
         }
-    }
+    })?;
     if !rep.ok {
         std::process::exit(1);
     }
@@ -946,14 +935,11 @@ fn run_bench(sub: &BenchCmd, json: bool) -> Result<()> {
             peak_mb: _,
             passes,
             inner: false,
-        } => {
-            let exe = this_exe()?;
-            (
-                "idle-pass-mem",
-                "MiB",
-                drover_core::ratchet::bench::idle_pass_peak_mb(*passes, Some(&exe))?,
-            )
-        }
+        } => (
+            "idle-pass-mem",
+            "MiB",
+            drover_core::ratchet::bench::idle_pass_peak_mb(*passes, Some(&this_exe()?))?,
+        ),
         BenchCmd::Wall {
             prep,
             clean_rust_workspace,
@@ -972,14 +958,17 @@ fn run_bench(sub: &BenchCmd, json: bool) -> Result<()> {
             ("wall-ms", "ms", drover_core::ratchet::bench::wall_ms(&cwd, &spec)?)
         }
     };
-    if json {
-        print_json(&serde_json::json!({ "metric": metric, "unit": unit, "value": value }))?;
-    } else if value.abs() < 10.0 {
-        println!("{value:.4}");
-    } else {
-        println!("{value:.2}");
-    }
-    Ok(())
+    emit(
+        json,
+        &serde_json::json!({ "metric": metric, "unit": unit, "value": value }),
+        |_| {
+            if value.abs() < 10.0 {
+                println!("{value:.4}");
+            } else {
+                println!("{value:.2}");
+            }
+        },
+    )
 }
 
 #[tokio::main]
@@ -988,14 +977,14 @@ async fn main() -> Result<()> {
     let version: &'static str = drover_core::version_line().leak();
     let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches())?;
     let cfg_path = cli.config.unwrap_or_else(Config::default_path);
+    let json = cli.json;
 
     match cli.cmd {
         Cmd::Init => {
             if cfg_path.exists() {
                 println!("Config already exists at {}", cfg_path.display());
             } else {
-                let cfg = Config::default();
-                cfg.save(&cfg_path)?;
+                Config::default().save(&cfg_path)?;
                 println!("Initialized {}", cfg_path.display());
             }
             return Ok(());
@@ -1016,11 +1005,7 @@ async fn main() -> Result<()> {
             agent,
             model,
         } => {
-            let mut cfg = if cfg_path.exists() {
-                Config::load(&cfg_path)?
-            } else {
-                Config::default()
-            };
+            let mut cfg = load_config(&cfg_path)?;
             cfg.repo.insert(
                 name.clone(),
                 RepoConfig {
@@ -1033,27 +1018,10 @@ async fn main() -> Result<()> {
                     integration,
                     check_cmd,
                     max_in_flight,
-                    max_rounds: 3,
-                    auto_recovery: true,
                     paused,
-                    update_before_review: true,
-                    serialize_overlaps: true,
                     heavy,
-                    serial: Vec::new(),
-                    roles: vec!["impl".into(), "rev".into()],
-                    role_labels: BTreeMap::new(),
-                    host_tools_skip: Vec::new(),
-                    mirror: Vec::new(),
-                    local_nightly: false,
-                    nightly_cmd: None,
-                    ci_flaky_retries: 1,
-                    job: BTreeMap::new(),
-                    max_job_lanes: 1,
                     agent,
                     model,
-                    review_agent: None,
-                    review_model: None,
-                    account: None,
                     ..RepoConfig::default()
                 },
             );
@@ -1065,11 +1033,7 @@ async fn main() -> Result<()> {
             sub: LessonsCmd::Check { root, run },
         } => {
             let rep = drover_core::lessons::check_repo(&root, run)?;
-            if cli.json {
-                print_json(&rep)?;
-            } else {
-                print_lessons(&rep);
-            }
+            emit(json, &rep, print_lessons)?;
             if !rep.ok {
                 std::process::exit(1);
             }
@@ -1083,27 +1047,16 @@ async fn main() -> Result<()> {
                     lang,
                     mutants,
                 },
-        } => {
-            return run_ratchet_bugs(&root, lang.as_deref(), mutants, None, cli.json);
-        }
+        } => return run_ratchet_bugs(&root, lang.as_deref(), mutants, None, json),
         Cmd::Ratchet {
             sub: RatchetCmd::Invariants { root, kind, lang },
-        } => {
-            return run_ratchet_invariants(&root, &kind, lang.as_deref(), cli.json);
-        }
-        Cmd::Bench { ref sub } => {
-            return run_bench(sub, cli.json);
-        }
+        } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), json),
+        Cmd::Bench { ref sub } => return run_bench(sub, json),
         _ => {}
     }
 
-    let cfg = if cfg_path.exists() {
-        Config::load(&cfg_path)?
-    } else {
-        Config::default()
-    };
-    let bind_default = cfg.bind.clone();
-    let ui_dir_default = cfg.ui_dir.clone();
+    let cfg = load_config(&cfg_path)?;
+    let (bind_default, ui_dir_default) = (cfg.bind.clone(), cfg.ui_dir.clone());
     // Neither opens the state DB: a self-update must not migrate it before the new build is checked.
     match cli.cmd {
         Cmd::Promote(args) => return promote::run(&cfg, &args),
@@ -1113,74 +1066,61 @@ async fn main() -> Result<()> {
             exe,
             no_restart,
         } => {
-            let exe = match exe {
-                Some(e) => e.canonicalize()?,
-                None => this_exe()?,
-            };
+            let exe = exe.map_or_else(this_exe, |e| Ok(e.canonicalize()?))?;
             let opts = drover_core::self_update::UpdateOpts {
                 exe,
                 dry_run,
                 channel,
                 restart: !no_restart,
             };
-            return self_update(&cfg, &cfg_path, &opts, cli.json);
+            return self_update(&cfg, &cfg_path, &opts, json);
         }
-        Cmd::Timer { sub } => return timer(&sub, &cfg, &cfg_path, cli.json),
+        Cmd::Timer { sub } => return timer(&sub, &cfg, &cfg_path, json),
         _ => {}
     }
     let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
 
     match cli.cmd {
-        Cmd::Status => {
-            let snap = svc.status()?;
-            if cli.json {
-                print_json(&snap)?;
-            } else {
-                for r in &snap.repos {
-                    let ext = if r.external_prs.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" external_prs={}", r.external_prs.len())
-                    };
-                    println!(
-                        "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{ext}",
-                        r.name,
-                        r.provider,
-                        r.slug,
-                        r.in_flight,
-                        r.effective_cap,
-                        if r.recovery_active { "(rec)" } else { "" },
-                        r.queued,
-                        r.open_asks
-                    );
-                }
+        Cmd::Status => emit(json, &svc.status()?, |snap| {
+            for r in &snap.repos {
+                let ext = if r.external_prs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" external_prs={}", r.external_prs.len())
+                };
                 println!(
-                    "lanes={} open_asks={} recent_events={}",
-                    snap.active_lanes.len(),
-                    snap.open_asks.len(),
-                    snap.recent_events.len()
+                    "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{ext}",
+                    r.name,
+                    r.provider,
+                    r.slug,
+                    r.in_flight,
+                    r.effective_cap,
+                    if r.recovery_active { "(rec)" } else { "" },
+                    r.queued,
+                    r.open_asks
                 );
             }
-        }
+            println!(
+                "lanes={} open_asks={} recent_events={}",
+                snap.active_lanes.len(),
+                snap.open_asks.len(),
+                snap.recent_events.len()
+            );
+        })?,
         Cmd::Queue { sub } => match sub {
-            QueueCmd::Ls { repo, all } => {
-                let items = svc.queue_list(repo.as_deref(), all)?;
-                if cli.json {
-                    print_json(&items)?;
-                } else {
-                    for it in items {
-                        println!(
-                            "{} #{} [{}] pr={:?} blockers={:?} {}",
-                            it.repo,
-                            it.issue,
-                            it.stage.as_str(),
-                            it.pr_number,
-                            it.blocked_by,
-                            it.title.unwrap_or_default()
-                        );
-                    }
+            QueueCmd::Ls { repo, all } => emit(json, &svc.queue_list(repo.as_deref(), all)?, |items| {
+                for it in items {
+                    println!(
+                        "{} #{} [{}] pr={:?} blockers={:?} {}",
+                        it.repo,
+                        it.issue,
+                        it.stage.as_str(),
+                        it.pr_number,
+                        it.blocked_by,
+                        it.title.as_deref().unwrap_or_default()
+                    );
                 }
-            }
+            })?,
             QueueCmd::Add {
                 repo,
                 issue,
@@ -1197,10 +1137,7 @@ async fn main() -> Result<()> {
                 };
                 print_json(&item)?;
             }
-            QueueCmd::Rm { repo, issue } => {
-                let removed = svc.queue_remove(&repo, issue, "cli")?;
-                println!("removed={removed}");
-            }
+            QueueCmd::Rm { repo, issue } => println!("removed={}", svc.queue_remove(&repo, issue, "cli")?),
             QueueCmd::Reorder { repo, issues } => {
                 svc.queue_reorder(&repo, &issues, "cli")?;
                 println!("reordered `{repo}`");
@@ -1211,45 +1148,29 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Issues { sub } => match sub {
-            IssuesCmd::Ls { repo, all } => {
-                let issues = svc.list_issues(&repo, !all)?;
-                if cli.json {
-                    print_json(&issues)?;
-                } else {
-                    for i in issues {
-                        println!("#{} [{}] {} ({})", i.number, i.state, i.title, i.url);
-                    }
+            IssuesCmd::Ls { repo, all } => emit(json, &svc.list_issues(&repo, !all)?, |issues| {
+                for i in issues {
+                    println!("#{} [{}] {} ({})", i.number, i.state, i.title, i.url);
                 }
-            }
+            })?,
             IssuesCmd::New {
                 repo,
                 title,
                 body,
                 labels,
                 enqueue,
-            } => {
-                let issue = svc.create_issue(&repo, &title, &body, &labels, enqueue, "cli")?;
-                print_json(&issue)?;
-            }
+            } => print_json(&svc.create_issue(&repo, &title, &body, &labels, enqueue, "cli")?)?,
         },
         Cmd::Prs { sub } => match sub {
-            PrsCmd::Ls { repo, all } => {
-                let prs = svc.list_prs(&repo, !all)?;
-                if cli.json {
-                    print_json(&prs)?;
-                } else {
-                    for p in prs {
-                        println!(
-                            "PR #{} [{}] {} -> {} {} ({})",
-                            p.number, p.state, p.head_branch, p.base_branch, p.title, p.url
-                        );
-                    }
+            PrsCmd::Ls { repo, all } => emit(json, &svc.list_prs(&repo, !all)?, |prs| {
+                for p in prs {
+                    println!(
+                        "PR #{} [{}] {} -> {} {} ({})",
+                        p.number, p.state, p.head_branch, p.base_branch, p.title, p.url
+                    );
                 }
-            }
-            PrsCmd::Diff { repo, number } => {
-                let diff = svc.pr_diff(&repo, number)?;
-                println!("{diff}");
-            }
+            })?,
+            PrsCmd::Diff { repo, number } => println!("{}", svc.pr_diff(&repo, number)?),
             PrsCmd::Edit {
                 repo,
                 number,
@@ -1268,65 +1189,46 @@ async fn main() -> Result<()> {
                 for warning in warnings {
                     eprintln!("warning: {warning}");
                 }
-                match (&pr, cli.json) {
-                    (_, true) => print_json(&pr)?,
-                    (Some(pr), false) => println!("PR #{} updated ({})", pr.number, pr.url),
-                    (None, false) => println!("PR #{number} updated"),
-                }
+                emit(json, &pr, |pr| match pr {
+                    Some(pr) => println!("PR #{} updated ({})", pr.number, pr.url),
+                    None => println!("PR #{number} updated"),
+                })?;
             }
             PrsCmd::Ready { repo, number } => {
                 svc.mark_pr_ready(&repo, number, "cli")?;
-                if cli.json {
-                    print_json(&serde_json::json!({ "ok": true, "repo": repo, "pr": number, "draft": false }))?;
-                } else {
-                    println!("PR #{number} marked ready for review");
-                }
+                emit(
+                    json,
+                    &serde_json::json!({ "ok": true, "repo": repo, "pr": number, "draft": false }),
+                    |_| println!("PR #{number} marked ready for review"),
+                )?;
             }
         },
         Cmd::Lanes { sub } => match sub {
-            LanesCmd::Ls { repo } => {
-                let lanes = svc.list_lanes(repo.as_deref())?;
-                if cli.json {
-                    print_json(&lanes)?;
-                } else {
-                    for l in lanes {
-                        println!(
-                            "{} state={} repo={:?} issue={:?} role={:?}",
-                            l.name, l.state, l.repo, l.issue, l.role
-                        );
-                    }
+            LanesCmd::Ls { repo } => emit(json, &svc.list_lanes(repo.as_deref())?, |lanes| {
+                for l in lanes {
+                    println!(
+                        "{} state={} repo={:?} issue={:?} role={:?}",
+                        l.name, l.state, l.repo, l.issue, l.role
+                    );
                 }
-            }
-            LanesCmd::Tail { name, lines } => {
-                println!("{}", svc.read_lane_tail(&name, lines)?);
-            }
+            })?,
+            LanesCmd::Tail { name, lines } => println!("{}", svc.read_lane_tail(&name, lines)?),
         },
         Cmd::Asks { sub } => match sub {
-            AsksCmd::Ls { repo, all } => {
-                let asks = svc.list_asks(repo.as_deref(), !all)?;
-                if cli.json {
-                    print_json(&asks)?;
-                } else {
-                    for a in asks {
-                        let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
-                        println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
-                    }
+            AsksCmd::Ls { repo, all } => emit(json, &svc.list_asks(repo.as_deref(), !all)?, |asks| {
+                for a in asks {
+                    let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
+                    println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
                 }
-            }
+            })?,
             AsksCmd::New {
                 repo,
                 question,
                 issue,
                 kind,
                 options,
-            } => {
-                let ask = svc.create_ask(&repo, issue, &kind, &question, &options, "cli")?;
-                print_json(&ask)?;
-            }
-            AsksCmd::Answer { id, choice } => {
-                let ask = svc.answer_ask(&id, &choice, "cli")?;
-                print_json(&ask)?;
-            }
+            } => print_json(&svc.create_ask(&repo, issue, &kind, &question, &options, "cli")?)?,
+            AsksCmd::Answer { id, choice } => print_json(&svc.answer_ask(&id, &choice, "cli")?)?,
         },
         Cmd::Signal {
             repo,
@@ -1349,103 +1251,75 @@ async fn main() -> Result<()> {
                 },
                 "cli",
             )?;
-            if cli.json {
-                print_json(&rep)?;
-            } else {
-                println!("{}", rep.reference);
+            emit(json, &rep, |r| println!("{}", r.reference))?;
+        }
+        Cmd::Events { repo, limit } => emit(json, &svc.recent_events(repo.as_deref(), limit)?, |evs| {
+            for e in evs {
+                println!("{} {} {} {:?} {}", e.seq, e.repo, e.kind, e.issue, e.data);
             }
-        }
-        Cmd::Events { repo, limit } => {
-            let evs = svc.recent_events(repo.as_deref(), limit)?;
-            if cli.json {
-                print_json(&evs)?;
-            } else {
-                for e in evs {
-                    println!("{} {} {} {:?} {}", e.seq, e.repo, e.kind, e.issue, e.data);
-                }
-            }
-        }
-        Cmd::MirrorSync { repo } => {
-            let res = svc.sync_mirrors(repo.as_deref(), "cli")?;
-            print_json(&res)?;
-        }
-        Cmd::MirrorWatch { repo } => {
-            let res = svc.watch_mirrors(repo.as_deref(), "cli")?;
-            print_json(&res)?;
-        }
-        Cmd::Housekeep => {
-            let res = svc.housekeep("cli")?;
-            print_json(&res)?;
-        }
+        })?,
+        Cmd::MirrorSync { repo } => print_json(&svc.sync_mirrors(repo.as_deref(), "cli")?)?,
+        Cmd::MirrorWatch { repo } => print_json(&svc.watch_mirrors(repo.as_deref(), "cli")?)?,
+        Cmd::Housekeep => print_json(&svc.housekeep("cli")?)?,
         Cmd::Doctor => {
             let rep = svc.doctor()?;
-            if cli.json {
-                print_json(&rep)?;
-            } else {
-                for c in &rep.checks {
+            emit(json, &rep, |r| {
+                for c in &r.checks {
                     let fix = c.fix.as_deref().map_or_else(String::new, |f| format!(" → {f}"));
                     println!("{} {} — {}{fix}", c.status.mark(), c.name, c.detail);
                 }
-            }
+            })?;
             if !rep.ok() {
                 std::process::exit(1);
             }
         }
-        Cmd::Waiting { repo } => {
-            let rows = svc.waiting(repo.as_deref())?;
-            if cli.json {
-                print_json(&rows)?;
-            } else if rows.is_empty() {
+        Cmd::Waiting { repo } => emit(json, &svc.waiting(repo.as_deref())?, |rows| {
+            if rows.is_empty() {
                 println!("nothing queued or in flight");
-            } else {
-                for r in rows {
-                    let next = r.next.as_deref().map_or_else(String::new, |n| format!(" → {n}"));
-                    println!(
-                        "{} #{} {}: {} ({}, {}){next}",
-                        r.repo,
-                        r.issue,
-                        r.who,
-                        r.why,
-                        r.stage.as_str(),
-                        age(r.age_secs)
-                    );
-                }
+                return;
             }
-        }
+            for r in rows {
+                let next = r.next.as_deref().map_or_else(String::new, |n| format!(" → {n}"));
+                println!(
+                    "{} #{} {}: {} ({}, {}){next}",
+                    r.repo,
+                    r.issue,
+                    r.who,
+                    r.why,
+                    r.stage.as_str(),
+                    age(r.age_secs)
+                );
+            }
+        })?,
         Cmd::Amend {
             repo,
             issue,
             text,
             replace,
-        } => {
-            let rep = svc.amend(&repo, issue, &text, replace, "cli")?;
-            if cli.json {
-                print_json(&rep)?;
-            } else {
-                let lane = match (&rep.lane_notified, &rep.lane_error) {
-                    (Some(l), _) => format!("; sent to lane {l}"),
-                    (None, Some(e)) => format!("; sending to its lane failed: {e}"),
-                    (None, None) => String::new(),
-                };
-                println!("{repo} #{issue}: amended{lane}");
-            }
-        }
+        } => emit(json, &svc.amend(&repo, issue, &text, replace, "cli")?, |rep| {
+            let lane = match (&rep.lane_notified, &rep.lane_error) {
+                (Some(l), _) => format!("; sent to lane {l}"),
+                (None, Some(e)) => format!("; sending to its lane failed: {e}"),
+                (None, None) => String::new(),
+            };
+            println!("{repo} #{issue}: amended{lane}");
+        })?,
         Cmd::Land { sub } => {
             let holds = match sub {
                 LandCmd::Pause { repo, reason } => svc.land_set_paused(repo.as_deref(), true, &reason, "cli")?,
                 LandCmd::Resume { repo } => svc.land_set_paused(repo.as_deref(), false, "", "cli")?,
                 LandCmd::Status => svc.land_holds()?,
             };
-            if cli.json {
-                print_json(&holds)?;
-            } else if holds.is_empty() {
-                println!("landing: on everywhere");
-            } else {
-                for h in holds {
+            emit(json, &holds, |hs| {
+                if hs.is_empty() {
+                    println!("landing: on everywhere");
+                    return;
+                }
+                for h in hs {
                     let scope = if h.scope == drover_core::model::FLEET_SCOPE {
-                        "fleet-wide".to_string()
+                        "fleet-wide"
                     } else {
-                        h.scope.clone()
+                        &h.scope
                     };
                     let why = if h.reason.is_empty() {
                         String::new()
@@ -1454,15 +1328,10 @@ async fn main() -> Result<()> {
                     };
                     println!("landing paused {scope} by {}{why}", h.actor);
                 }
-            }
+            })?;
         }
         Cmd::Clean { repo, yes, wip_days } => {
-            let rep = svc.clean(repo.as_deref(), yes, wip_days, "cli")?;
-            if cli.json {
-                print_json(&rep)?;
-            } else {
-                print_clean(&rep);
-            }
+            emit(json, &svc.clean(repo.as_deref(), yes, wip_days, "cli")?, print_clean)?;
         }
         Cmd::Triage { sub } => {
             let rep = match sub {
@@ -1482,101 +1351,68 @@ async fn main() -> Result<()> {
                 TriageCmd::Promote { repo, line } => svc.triage_promote(&repo, &line, "cli")?,
                 TriageCmd::Gather { repo } => svc.triage_gather(&repo, "cli")?,
             };
-            print_triage(&rep, cli.json)?;
+            print_triage(&rep, json)?;
         }
-
         Cmd::Ratchet { sub } => match sub {
-            RatchetCmd::Ls { repo } => {
-                let lines = drover_core::ratchet::job::ls(&svc, &repo)?;
-                if cli.json {
-                    print_json(&lines)?;
-                } else {
-                    print_ratchet_ls(&lines);
-                }
-            }
+            RatchetCmd::Ls { repo } => emit(json, &drover_core::ratchet::job::ls(&svc, &repo)?, |ls| {
+                print_ratchet_ls(ls);
+            })?,
             RatchetCmd::Measure { repo, job, metric, dir } => {
-                let dir = match dir {
-                    Some(d) => d,
-                    None => std::env::current_dir()?,
-                };
+                let dir = dir.map_or_else(std::env::current_dir, Ok)?;
                 let lines = drover_core::ratchet::job::measure_for_repo(&svc, &repo, &dir, &job, metric.as_deref())?;
-                if cli.json {
-                    print_json(&lines)?;
-                } else {
-                    for l in &lines {
+                emit(json, &lines, |ls| {
+                    for l in ls {
                         println!(
                             "{} {}: {} {} (band {:.1}%, runs {:?})",
                             l.job, l.metric, l.median, l.unit, l.band_pct, l.values
                         );
                     }
-                }
+                })?;
             }
             RatchetCmd::File {
                 repo,
                 from,
-                kind: CliFileKind::Idea,
+                kind,
                 share,
                 title,
                 body_file,
             } => {
-                let Some(share) = share else {
-                    anyhow::bail!("--share is required for --kind idea (e.g. `40x`, `50%`, or `all`)");
-                };
                 let body = std::fs::read_to_string(&body_file)?;
-                let filed = drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
-                if cli.json {
-                    print_json(&filed)?;
-                } else {
-                    let place = if filed.ahead {
-                        "ahead of the other ideas"
-                    } else {
-                        "after the whole-goal ideas"
-                    };
-                    println!(
-                        "filed #{} ({} idea, {}): queued {place}",
-                        filed.issue, filed.job, filed.share
-                    );
-                }
-            }
-            RatchetCmd::File {
-                repo,
-                from,
-                kind: CliFileKind::Removal,
-                share,
-                title,
-                body_file,
-            } => {
-                if share.is_some() {
-                    anyhow::bail!("--share only applies to --kind idea");
-                }
-                let body = std::fs::read_to_string(&body_file)?;
-                let filed = drover_core::ratchet::file::file_removal(&svc, &repo, from, &title, &body, "cli")?;
-                if cli.json {
-                    print_json(&filed)?;
-                } else {
-                    println!(
-                        "filed #{} ({}, unqueued; owner ask {})",
-                        filed.issue, filed.title, filed.ask_id
-                    );
-                }
-            }
-            RatchetCmd::File {
-                repo,
-                from,
-                kind: CliFileKind::Counterexample,
-                share,
-                title,
-                body_file,
-            } => {
-                if share.is_some() {
-                    anyhow::bail!("--share is only used with --kind idea");
-                }
-                let body = std::fs::read_to_string(&body_file)?;
-                let filed = drover_core::ratchet::file::file_counterexample(&svc, &repo, from, &title, &body, "cli")?;
-                if cli.json {
-                    print_json(&filed)?;
-                } else {
-                    println!("filed #{} ({} counterexample): queued at front", filed.issue, filed.job);
+                match kind {
+                    CliFileKind::Idea => {
+                        let Some(share) = share else {
+                            anyhow::bail!("--share is required for --kind idea (e.g. `40x`, `50%`, or `all`)");
+                        };
+                        let filed =
+                            drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
+                        emit(json, &filed, |f| {
+                            let place = if f.ahead {
+                                "ahead of the other ideas"
+                            } else {
+                                "after the whole-goal ideas"
+                            };
+                            println!("filed #{} ({} idea, {}): queued {place}", f.issue, f.job, f.share);
+                        })?;
+                    }
+                    CliFileKind::Removal | CliFileKind::Counterexample => {
+                        if share.is_some() {
+                            anyhow::bail!("--share only applies to --kind idea");
+                        }
+                        if matches!(kind, CliFileKind::Removal) {
+                            let filed =
+                                drover_core::ratchet::file::file_removal(&svc, &repo, from, &title, &body, "cli")?;
+                            emit(json, &filed, |f| {
+                                println!("filed #{} ({}, unqueued; owner ask {})", f.issue, f.title, f.ask_id);
+                            })?;
+                        } else {
+                            let filed = drover_core::ratchet::file::file_counterexample(
+                                &svc, &repo, from, &title, &body, "cli",
+                            )?;
+                            emit(json, &filed, |f| {
+                                println!("filed #{} ({} counterexample): queued at front", f.issue, f.job);
+                            })?;
+                        }
+                    }
                 }
             }
             RatchetCmd::Bugs {
@@ -1586,11 +1422,11 @@ async fn main() -> Result<()> {
                 mutants,
             } => {
                 let fixed = drover_core::ratchet::bugs::fixed_bug_issues(&svc, &repo)?;
-                run_ratchet_bugs(&root, lang.as_deref(), mutants, Some(&fixed), cli.json)?;
+                run_ratchet_bugs(&root, lang.as_deref(), mutants, Some(&fixed), json)?;
             }
             RatchetCmd::Bugs { repo: None, .. } | RatchetCmd::Invariants { .. } => {}
             RatchetCmd::Setup { repo, scan, items, dir } => {
-                handle_ratchet_setup(&svc, repo.as_deref(), scan, items, dir.as_deref(), cli.json)?;
+                handle_ratchet_setup(&svc, repo.as_deref(), scan, items, dir.as_deref(), json)?;
             }
             RatchetCmd::Har {
                 repo,
@@ -1599,26 +1435,23 @@ async fn main() -> Result<()> {
                 allow_host,
                 file,
                 delete_after,
-            } => {
-                handle_ratchet_har(
-                    &svc,
-                    &HarCliOpts {
-                        repo,
-                        dir,
-                        slow_ms,
-                        allow_host,
-                        file,
-                        delete_after,
-                    },
-                    cli.json,
-                )?;
-            }
+            } => handle_ratchet_har(
+                &svc,
+                &HarCliOpts {
+                    repo,
+                    dir,
+                    slow_ms,
+                    allow_host,
+                    file,
+                    delete_after,
+                },
+                json,
+            )?,
         },
-        Cmd::Setup { sub } => handle_setup_cmd(&svc, sub, cli.json)?,
+        Cmd::Setup { sub } => handle_setup_cmd(&svc, sub, json)?,
         Cmd::Jobs { sub } => match sub {
             JobsCmd::Ls { repo } => {
-                let res = drover_core::ops::list_jobs(&svc.config_snapshot()?, repo.as_deref())?;
-                print_json(&res)?;
+                print_json(&drover_core::ops::list_jobs(&svc.config_snapshot()?, repo.as_deref())?)?;
             }
             JobsCmd::Run { repo, force } => {
                 let mut res = svc.run_due_non_ratchet_jobs(force, repo.as_deref(), "cli")?;
@@ -1632,21 +1465,14 @@ async fn main() -> Result<()> {
                 print_json(&res)?;
             }
         },
-        Cmd::Backup { sub } => match sub {
-            BackupCmd::Install => {
-                let cfg_snap = svc.config_snapshot()?;
-                let path = drover_core::ops::write_litestream_config(&cfg_snap)?;
-                println!("{}", path.display());
+        Cmd::Backup { sub } => {
+            let cfg_snap = svc.config_snapshot()?;
+            match sub {
+                BackupCmd::Install => println!("{}", drover_core::ops::write_litestream_config(&cfg_snap)?.display()),
+                BackupCmd::Stream => drover_core::ops::run_backup_stream(&cfg_snap)?,
             }
-            BackupCmd::Stream => {
-                let cfg_snap = svc.config_snapshot()?;
-                drover_core::ops::run_backup_stream(&cfg_snap)?;
-            }
-        },
-        Cmd::Drive { repo } => {
-            let reps = svc.drive_now(repo.as_deref(), "cli")?;
-            print_json(&reps)?;
         }
+        Cmd::Drive { repo } => print_json(&svc.drive_now(repo.as_deref(), "cli")?)?,
         Cmd::Serve {
             bind,
             drive_secs,
@@ -1655,28 +1481,15 @@ async fn main() -> Result<()> {
             let addr = bind.unwrap_or(bind_default);
             drover_server::serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default)).await?;
         }
-        Cmd::Mcp => {
-            drover_server::mcp::serve_stdio(&svc)?;
-        }
+        Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
         Cmd::Key { sub } => match sub {
-            KeyCmd::Create { name } => {
-                let token = svc.create_agent_key(&name)?;
-                println!("{token}");
-            }
-            KeyCmd::Ls => {
-                let keys = svc.list_agent_keys()?;
-                if cli.json {
-                    print_json(&keys)?;
-                } else {
-                    for k in keys {
-                        println!("{:<20} created={} revoked={:?}", k.name, k.created_at, k.revoked_at);
-                    }
+            KeyCmd::Create { name } => println!("{}", svc.create_agent_key(&name)?),
+            KeyCmd::Ls => emit(json, &svc.list_agent_keys()?, |keys| {
+                for k in keys {
+                    println!("{:<20} created={} revoked={:?}", k.name, k.created_at, k.revoked_at);
                 }
-            }
-            KeyCmd::Revoke { name } => {
-                let ok = svc.revoke_agent_key(&name)?;
-                println!("revoked={ok}");
-            }
+            })?,
+            KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
         },
         Cmd::Init
         | Cmd::Promote(_)
@@ -1694,14 +1507,14 @@ fn handle_setup_cmd(svc: &DroverService, sub: SetupCmd, json: bool) -> Result<()
     match sub {
         SetupCmd::Scan { repo, items, dir } => {
             let scan = svc.setup_scan(&repo, dir.as_deref(), "cli")?;
-            print_setup_scan(&scan, items, json)?;
+            if items {
+                print_setup_items(&[scan])
+            } else {
+                emit(json, &scan, |s| print_setup_gaps(&s.repo, &s.gaps))
+            }
         }
-        SetupCmd::Ls { repo } => {
-            let snap = svc.setup_snapshot(repo.as_deref())?;
-            print_setup_snapshot(&snap, json)?;
-        }
+        SetupCmd::Ls { repo } => print_setup_snapshot(&svc.setup_snapshot(repo.as_deref())?, json),
     }
-    Ok(())
 }
 
 fn handle_ratchet_setup(
@@ -1713,84 +1526,62 @@ fn handle_ratchet_setup(
     json: bool,
 ) -> Result<()> {
     if !scan && !items {
-        let snap = svc.setup_snapshot(repo)?;
-        return print_setup_snapshot(&snap, json);
+        return print_setup_snapshot(&svc.setup_snapshot(repo)?, json);
     }
     let targets: Vec<String> = match repo {
         Some(r) => vec![r.to_string()],
         None => svc.config_snapshot()?.repo.keys().cloned().collect(),
     };
-    let mut scans = Vec::new();
-    for name in targets {
-        scans.push(svc.setup_scan(&name, dir, "cli")?);
-    }
+    let scans: Vec<_> = targets
+        .into_iter()
+        .map(|name| svc.setup_scan(&name, dir, "cli"))
+        .collect::<Result<_>>()?;
     if items {
-        for s in &scans {
-            for item in &s.items {
-                println!("{}", serde_json::to_string(item)?);
-            }
+        return print_setup_items(&scans);
+    }
+    emit(json, &scans, |all| {
+        for s in all {
+            print_setup_gaps(&s.repo, &s.gaps);
         }
-        return Ok(());
-    }
-    if json {
-        return print_json(&scans);
-    }
-    for s in &scans {
-        print_setup_scan(s, false, false)?;
+    })
+}
+
+fn print_setup_items(scans: &[drover_core::setup_scan::ScanResult]) -> Result<()> {
+    for item in scans.iter().flat_map(|s| &s.items) {
+        println!("{}", serde_json::to_string(item)?);
     }
     Ok(())
 }
 
-fn print_setup_scan(scan: &drover_core::setup_scan::ScanResult, items: bool, json: bool) -> Result<()> {
-    if items {
-        for item in &scan.items {
-            println!("{}", serde_json::to_string(item)?);
-        }
-        return Ok(());
+fn print_setup_gaps(repo: &str, gaps: &[drover_core::setup_scan::Gap]) {
+    if gaps.is_empty() {
+        println!("{repo}: no setup gaps");
+        return;
     }
-    if json {
-        return print_json(scan);
+    println!("{repo}: {} gap(s)", gaps.len());
+    for g in gaps {
+        let tag = if g.required { "required" } else { "optional" };
+        let scope = match &g.scope {
+            drover_core::setup_scan::Scope::Repo => "repo".to_string(),
+            drover_core::setup_scan::Scope::Tool { tool, fleet } => match fleet {
+                Some(f) => format!("tool:{tool}->{f}"),
+                None => format!("tool:{tool}"),
+            },
+        };
+        println!("  [{tag}] ({scope}) {}: {} — {}", g.id, g.gap, g.fix);
     }
-    if scan.gaps.is_empty() {
-        println!("{}: no setup gaps", scan.repo);
-        return Ok(());
-    }
-    println!("{}: {} gap(s)", scan.repo, scan.gaps.len());
-    for g in &scan.gaps {
-        print_gap_line(g);
-    }
-    Ok(())
 }
 
 fn print_setup_snapshot(snap: &drover_core::setup_scan::SetupSnapshot, json: bool) -> Result<()> {
-    if json {
-        return print_json(snap);
-    }
-    for r in &snap.repos {
-        match r.scanned_at {
-            None => println!("{}: not scanned yet (run `drover setup scan {}`)", r.repo, r.repo),
-            Some(_) if r.gaps.is_empty() => println!("{}: no setup gaps", r.repo),
-            Some(_) => {
-                println!("{}: {} gap(s)", r.repo, r.gaps.len());
-                for g in &r.gaps {
-                    print_gap_line(g);
-                }
+    emit(json, snap, |s| {
+        for r in &s.repos {
+            if r.scanned_at.is_none() {
+                println!("{}: not scanned yet (run `drover setup scan {}`)", r.repo, r.repo);
+            } else {
+                print_setup_gaps(&r.repo, &r.gaps);
             }
         }
-    }
-    Ok(())
-}
-
-fn print_gap_line(g: &drover_core::setup_scan::Gap) {
-    let tag = if g.required { "required" } else { "optional" };
-    let scope = match &g.scope {
-        drover_core::setup_scan::Scope::Repo => "repo".to_string(),
-        drover_core::setup_scan::Scope::Tool { tool, fleet } => match fleet {
-            Some(f) => format!("tool:{tool}->{f}"),
-            None => format!("tool:{tool}"),
-        },
-    };
-    println!("  [{tag}] ({scope}) {}: {} — {}", g.id, g.gap, g.fix);
+    })
 }
 
 struct HarCliOpts {
@@ -1802,18 +1593,13 @@ struct HarCliOpts {
     delete_after: bool,
 }
 
-fn validate_har_dir(dir: &std::path::Path) -> Result<()> {
-    let meta = std::fs::metadata(dir).with_context(|| format!("invalid --dir `{}`", dir.display()))?;
-    if !meta.is_dir() {
-        anyhow::bail!("--dir `{}` is not a directory", dir.display());
-    }
-    Ok(())
-}
-
 fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Result<()> {
     let cfg_snap = svc.config_snapshot()?;
     let _ = cfg_snap.repo(&opts.repo)?;
-    validate_har_dir(&opts.dir)?;
+    let meta = std::fs::metadata(&opts.dir).with_context(|| format!("invalid --dir `{}`", opts.dir.display()))?;
+    if !meta.is_dir() {
+        anyhow::bail!("--dir `{}` is not a directory", opts.dir.display());
+    }
     let scrubbed = drover_core::har::scrub_dir(&opts.dir, !opts.delete_after)?;
     let mut cfg = drover_core::har::AnalysisConfig::default();
     if let Some(ms) = opts.slow_ms {
@@ -1829,14 +1615,9 @@ fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Res
     } else {
         Vec::new()
     };
-    if json {
-        return print_json(&serde_json::json!({
-            "report": report,
-            "filed": filed,
-        }));
-    }
-    print_har_report(&report, cfg.slow_ms, &filed);
-    Ok(())
+    emit(json, &serde_json::json!({ "report": report, "filed": filed }), |_| {
+        print_har_report(&report, cfg.slow_ms, &filed);
+    })
 }
 
 fn print_har_report(report: &drover_core::har::HarReport, slow_ms: u64, filed: &[drover_core::har::FiledFinding]) {
