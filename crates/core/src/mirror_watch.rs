@@ -850,14 +850,13 @@ pub fn watch_mirrors(
     repo: Option<&str>,
     actor: &str,
 ) -> Result<Vec<MirrorWatchReport>> {
-    let cfg_all = svc.config_snapshot()?;
-    let targets = cfg_all.target_repos(repo)?;
+    let (cfg_all, schedule) = svc.scheduling_snapshot()?;
+    let targets = schedule.mirror_watch.targets(&cfg_all, repo, |rcfg| {
+        !rcfg.mirror.is_empty() && (!rcfg.paused || repo.is_some())
+    })?;
     let mut reports = Vec::new();
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
-        if rcfg.mirror.is_empty() || (rcfg.paused && repo.is_none()) {
-            continue;
-        }
         let events = svc.with_store_ro(|s| s.events_of_kinds(&name, &STATE_KINDS))??;
         let mut pass = Pass {
             svc,

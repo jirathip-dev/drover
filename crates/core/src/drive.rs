@@ -24,7 +24,7 @@ use crate::worktree::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2145,12 +2145,15 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
     classify_heavy_action(&decided, planned_entry.round, fast_path_pr)
 }
 
-/// Reorder `entries` for a `heavy = true` repo drive tick so ready checks run before building lanes and small,
-/// non-overlapping `round == 0` ready PRs are preferred with bounded anti-starvation.
-fn reorder_heavy_entries(entries: &mut Vec<QueueEntry>, plan: &HeavyPlanCtx<'_>) {
-    if entries.len() <= 1 {
-        return;
-    }
+/// Use the existing fast-path and anti-starvation order within each pool. When
+/// overflow is enabled, start ready lanes across the fleet before a synchronous
+/// check ties up the drive lock. Keep only issue IDs across turn boundaries.
+fn plan_heavy_entries(
+    entries: &[QueueEntry],
+    plan: &HeavyPlanCtx<'_>,
+    slots: &HeavySlots,
+    checks: &mut VecDeque<u64>,
+) -> VecDeque<u64> {
     let candidates: Vec<DispatchCandidate> = entries
         .iter()
         .enumerate()
@@ -2163,15 +2166,15 @@ fn reorder_heavy_entries(entries: &mut Vec<QueueEntry>, plan: &HeavyPlanCtx<'_>)
         })
         .collect();
     let order = order_heavy_dispatch(&candidates, plan.cfg.fast_path_max_bypasses);
-    let mut slots: Vec<Option<QueueEntry>> = entries.drain(..).map(Some).collect();
-    for idx in order {
-        if let Some(entry) = slots.get_mut(idx).and_then(Option::take) {
-            entries.push(entry);
+    let mut remaining = VecDeque::new();
+    for candidate in order.into_iter().filter_map(|idx| candidates.get(idx)) {
+        if slots.allows_overflow() && matches!(candidate.class, DispatchClass::FastCheck | DispatchClass::NormalCheck) {
+            checks.push_back(candidate.issue);
+        } else {
+            remaining.push_back(candidate.issue);
         }
     }
-    for leftover in slots.into_iter().flatten() {
-        entries.push(leftover);
-    }
+    remaining
 }
 
 enum PreMerge {
@@ -2202,10 +2205,12 @@ pub fn drive_repo(
         &[],
         None,
         LaneAccounts::default(),
+        &mut DriveTurn::default(),
         None,
         &mut opened_asks,
         None,
-    )
+    )?
+    .ok_or_else(|| anyhow::anyhow!("single-repo drive yielded without a fleet budget"))
 }
 
 fn record_open_prs_snapshot(out: Option<&mut Option<Vec<HostPr>>>, prs: Vec<HostPr>) {
@@ -2259,9 +2264,73 @@ fn paused_entries(
     Ok(())
 }
 
+/// One repo's place in the fleet round robin. A successful spawn is recorded even
+/// if a later entry fails, so the next repo still sees any serial lock it took.
+#[derive(Default)]
+pub(crate) struct DriveTurn {
+    pub(crate) serial_busy: bool,
+    pub(crate) spawned: bool,
+    pub(crate) waiting: crate::schedule::Waiting,
+    deferred_checks: VecDeque<u64>,
+    pending: Option<PendingDrive>,
+}
+
+impl DriveTurn {
+    pub(crate) fn ready_for_checks(&self) -> bool {
+        !self.deferred_checks.is_empty() && self.pending.as_ref().is_some_and(|p| p.remaining.is_empty())
+    }
+
+    fn record_spawn(&mut self, in_flight: &mut usize, loaded_stage: IssueStage, had_pr: bool) {
+        self.spawned = true;
+        record_new_in_flight(in_flight, loaded_stage, had_pr);
+    }
+
+    fn serial_gate(&mut self, action: FlowAction) -> FlowAction {
+        if self.serial_busy
+            && matches!(
+                action,
+                FlowAction::SpawnPreImpl { .. }
+                    | FlowAction::SpawnImpl
+                    | FlowAction::SpawnReview { .. }
+                    | FlowAction::SpawnVerify { .. }
+                    | FlowAction::SpawnFix { .. }
+                    | FlowAction::SpawnSpike
+            )
+        {
+            self.waiting.serial = true;
+            FlowAction::Wait {
+                reason: SERIAL_WAIT.into(),
+            }
+        } else {
+            action
+        }
+    }
+}
+
+const SERIAL_WAIT: &str = "serial lock busy";
+
+/// Everything that must survive a turn boundary. Harvest, host lookups and local
+/// priority planning happen once per tick. Each remaining issue is reloaded just
+/// before its decision, as it is on a single-repo drive.
+struct PendingDrive {
+    remaining: VecDeque<u64>,
+    prs: Vec<HostPr>,
+    failed_lookups: HashMap<u64, String>,
+    lane_by_name: HashMap<String, LaneInfo>,
+    lanes_known: bool,
+    done_issues: HashSet<u64>,
+    asked: HashSet<u64>,
+    snapshot_entries: Vec<QueueEntry>,
+    pr_facts: HashMap<u64, (String, BranchFacts)>,
+    pr_files: HashMap<u64, Vec<String>>,
+    heavy_tracker: HeavyTickTracker,
+    report: DriveReport,
+}
+
 /// Drive `repo_name`, acquiring `store` only around SQLite operations so slow checks, git, shed, and host HTTP calls
 /// never block concurrent API writes. Newly opened asks are appended to `opened_asks` so the caller can push them
-/// without diffing `list_asks` across concurrent writes.
+/// without diffing `list_asks` across concurrent writes. A `None` report means this repo
+/// yielded for a peer or the check pass. Resume with the same `turn` and fleet budget.
 #[allow(
     clippy::too_many_arguments,
     reason = "orchestration core threads store access, host, lanes, worktrees, and context"
@@ -2277,56 +2346,11 @@ pub(crate) fn drive_repo_with_context(
     host_tools: &[HostToolConfig],
     policy_file: Option<&Path>,
     accounts: LaneAccounts<'_>,
+    turn: &mut DriveTurn,
     mut heavy: Option<&mut HeavySlots>,
     opened_asks: &mut Vec<AskRecord>,
     open_prs_out: Option<&mut Option<Vec<HostPr>>>,
-) -> Result<DriveReport> {
-    let mut report = DriveReport {
-        repo: repo_name.to_string(),
-        ..DriveReport::default()
-    };
-
-    let mut entries =
-        store.with(|s| s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?;
-    if !cfg.paused && entries.is_empty() {
-        let initial_prs = host.list_open_prs()?;
-        store.with(Store::lane_watch_prune)?;
-        record_open_prs_snapshot(open_prs_out, initial_prs);
-        report.effective_cap = cfg.max_in_flight;
-        return Ok(report);
-    }
-    let initial_prs = if cfg.paused { Vec::new() } else { host.list_open_prs()? };
-    let (live_lanes, lanes_known) = match lanes.list_lanes(Some(repo_name)) {
-        Ok(listed) => (listed, true),
-        Err(err) => {
-            report.actions.push(format!(
-                "{repo_name}: lane listing failed, keeping tracked lanes until shed responds: {err:#}"
-            ));
-            (Vec::new(), false)
-        }
-    };
-    let mut pr_snapshot = PrSnapshot {
-        host,
-        cfg,
-        prs: initial_prs,
-        failed_lookups: HashMap::new(),
-        refreshed_after_lanes: false,
-    };
-    if cfg.paused {
-        paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
-        if entries.is_empty() {
-            return Ok(report);
-        }
-        if entries
-            .iter()
-            .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
-        {
-            pr_snapshot.prs = host.list_open_prs()?;
-            pr_snapshot.failed_lookups.clear();
-            pr_snapshot.refreshed_after_lanes = true;
-        }
-    }
-
+) -> Result<Option<DriveReport>> {
     let ctx = LaneCtx {
         repo_name,
         cfg,
@@ -2348,240 +2372,357 @@ pub(crate) fn drive_repo_with_context(
         actor,
     };
 
-    let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
-    for l in &live_lanes {
-        lane_by_name.insert(l.name.clone(), l.clone());
-    }
-
-    let harvest_entries = entries.clone();
-    // Harvest finished lanes (review, impl, fix) before making new decisions.
-    for entry in &mut entries {
-        let Some(lane_name) = entry.lane.clone() else {
-            continue;
+    let state = if let Some(mut pending) = turn.pending.take() {
+        if pending.remaining.is_empty() {
+            pending.remaining = std::mem::take(&mut turn.deferred_checks);
+        }
+        pending
+    } else {
+        let mut report = DriveReport {
+            repo: repo_name.to_string(),
+            ..DriveReport::default()
         };
-        let Some(lane) = lane_by_name.get(&lane_name) else {
-            // Only clear/account for a missing lane when Shed actually answered; a listing failure leaves tracked
-            // lanes untouched so an outage never counts as disappearance or triggers a duplicate respawn.
-            if lanes_known {
-                harvest_missing_lane(
-                    repo_name,
-                    cfg,
-                    store,
+
+        let mut entries =
+            store.with(|s| s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?;
+        if !cfg.paused && entries.is_empty() {
+            let initial_prs = host.list_open_prs()?;
+            store.with(Store::lane_watch_prune)?;
+            record_open_prs_snapshot(open_prs_out, initial_prs);
+            report.effective_cap = cfg.max_in_flight;
+            return Ok(Some(report));
+        }
+        let initial_prs = if cfg.paused { Vec::new() } else { host.list_open_prs()? };
+        let (live_lanes, lanes_known) = match lanes.list_lanes(Some(repo_name)) {
+            Ok(listed) => (listed, true),
+            Err(err) => {
+                report.actions.push(format!(
+                    "{repo_name}: lane listing failed, keeping tracked lanes until shed responds: {err:#}"
+                ));
+                (Vec::new(), false)
+            }
+        };
+        let mut pr_snapshot = PrSnapshot {
+            host,
+            cfg,
+            prs: initial_prs,
+            failed_lookups: HashMap::new(),
+            refreshed_after_lanes: false,
+        };
+        if cfg.paused {
+            paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
+            if entries.is_empty() {
+                return Ok(Some(report));
+            }
+            if entries
+                .iter()
+                .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
+            {
+                pr_snapshot.prs = host.list_open_prs()?;
+                pr_snapshot.failed_lookups.clear();
+                pr_snapshot.refreshed_after_lanes = true;
+            }
+        }
+
+        let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
+        for l in &live_lanes {
+            lane_by_name.insert(l.name.clone(), l.clone());
+        }
+
+        let harvest_entries = entries.clone();
+        // Harvest finished lanes (review, impl, fix) before making new decisions.
+        for entry in &mut entries {
+            let Some(lane_name) = entry.lane.clone() else {
+                continue;
+            };
+            let Some(lane) = lane_by_name.get(&lane_name) else {
+                // Only clear/account for a missing lane when Shed actually answered; a listing failure leaves tracked
+                // lanes untouched so an outage never counts as disappearance or triggers a duplicate respawn.
+                if lanes_known {
+                    harvest_missing_lane(
+                        repo_name,
+                        cfg,
+                        store,
+                        host,
+                        worktrees,
+                        actor,
+                        entry,
+                        &lane_name,
+                        &mut pr_snapshot,
+                        &harvest_entries,
+                        &mut report,
+                        opened_asks,
+                    )?;
+                }
+                continue;
+            };
+            if lane.is_live() {
+                continue;
+            }
+            let tail_lines = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
+                400
+            } else if entry.stage == IssueStage::Spike {
+                crate::spike::FINDINGS_TAIL_LINES
+            } else {
+                120
+            };
+            // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
+            let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
+            let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
+                design_images(&PathBuf::from(&lane.cwd))
+            } else {
+                Vec::new()
+            };
+            // Refresh PRs before closing a finished `impl` lane so a host outage leaves the Shed lane and its terminal
+            // timestamp intact for the next tick.
+            if entry.stage == IssueStage::Impl {
+                pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
+            }
+            // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
+            // opened ask and its `WaitingAsk` queue update.
+            if cfg.paused {
+                // A transient read failure must not consume a verdict or stage note that is still available.
+                if read.is_err() && lane.state != "gone" && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix) {
+                    continue;
+                }
+                if !close_paused_lane(lanes, repo_name, lane)? {
+                    continue;
+                }
+            } else {
+                drop(lanes.close_lane(&lane_name));
+            }
+            entry.lane = None;
+            entry.updated_at = Store::now_ts();
+            if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
+                let (out, why) = match &read {
+                    Ok(out) => (
+                        Some(out.as_str()),
+                        "the spike lane ended without a findings note".to_string(),
+                    ),
+                    Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
+                };
+                spike_ctx.finish(entry, out, &why, &mut report)?;
+                store.with(|s| s.lane_watch_forget(&lane_name))?;
+            } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+                if entry.stage == IssueStage::Verify || lane.role.as_deref() == Some("verify") {
+                    harvest_verify_hars(
+                        repo_name,
+                        cfg,
+                        store,
+                        host,
+                        &PathBuf::from(&lane.cwd),
+                        actor,
+                        &mut report,
+                    );
+                }
+                let out = read.unwrap_or_default();
+                harvest_verdict(
                     host,
-                    worktrees,
+                    store,
+                    repo_name,
                     actor,
                     entry,
                     &lane_name,
-                    &mut pr_snapshot,
-                    &harvest_entries,
+                    &out,
+                    cfg.max_rounds,
                     &mut report,
                     opened_asks,
                 )?;
+            } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
+                harvest_pre_impl(
+                    host,
+                    store,
+                    actor,
+                    entry,
+                    &lane_name,
+                    read,
+                    cfg.max_rounds,
+                    cfg.approve_pre_impl,
+                    &images,
+                    &mut report,
+                    opened_asks,
+                )?;
+            } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
+                harvest_impl_or_fix(
+                    store,
+                    repo_name,
+                    actor,
+                    entry,
+                    &lane_name,
+                    impl_terminal_ts(lane),
+                    &mut pr_snapshot,
+                    &harvest_entries,
+                    cfg.max_rounds,
+                    &mut report,
+                    opened_asks,
+                )?;
+            } else {
+                if lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify") {
+                    harvest_verify_hars(
+                        repo_name,
+                        cfg,
+                        store,
+                        host,
+                        &PathBuf::from(&lane.cwd),
+                        actor,
+                        &mut report,
+                    );
+                }
+                store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
             }
-            continue;
-        };
-        if lane.is_live() {
-            continue;
         }
-        let tail_lines = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            400
-        } else if entry.stage == IssueStage::Spike {
-            crate::spike::FINDINGS_TAIL_LINES
-        } else {
-            120
-        };
-        // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
-        let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
-        let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            design_images(&PathBuf::from(&lane.cwd))
-        } else {
-            Vec::new()
-        };
-        // Refresh PRs before closing a finished `impl` lane so a host outage leaves the Shed lane and its terminal
-        // timestamp intact for the next tick.
-        if entry.stage == IssueStage::Impl {
-            pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
-        }
-        // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
-        // opened ask and its `WaitingAsk` queue update.
+
+        // Keep completed verdicts and stage notes, but never nudge, spawn, check or land while paused.
         if cfg.paused {
-            // A transient read failure must not consume a verdict or stage note that is still available.
-            if read.is_err() && lane.state != "gone" && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix) {
-                continue;
-            }
-            if !close_paused_lane(lanes, repo_name, lane)? {
-                continue;
-            }
-        } else {
-            drop(lanes.close_lane(&lane_name));
+            return Ok(Some(report));
         }
-        entry.lane = None;
-        entry.updated_at = Store::now_ts();
-        if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
-            let (out, why) = match &read {
-                Ok(out) => (
-                    Some(out.as_str()),
-                    "the spike lane ended without a findings note".to_string(),
-                ),
-                Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
-            };
-            spike_ctx.finish(entry, out, &why, &mut report)?;
-            store.with(|s| s.lane_watch_forget(&lane_name))?;
-        } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
-            if entry.stage == IssueStage::Verify || lane.role.as_deref() == Some("verify") {
-                harvest_verify_hars(
-                    repo_name,
-                    cfg,
-                    store,
-                    host,
-                    &PathBuf::from(&lane.cwd),
-                    actor,
-                    &mut report,
-                );
-            }
-            let out = read.unwrap_or_default();
-            harvest_verdict(
-                host,
-                store,
-                repo_name,
-                actor,
-                entry,
-                &lane_name,
-                &out,
-                cfg.max_rounds,
-                &mut report,
-                opened_asks,
-            )?;
-        } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-            harvest_pre_impl(
-                host,
-                store,
-                actor,
-                entry,
-                &lane_name,
-                read,
-                cfg.max_rounds,
-                cfg.approve_pre_impl,
-                &images,
-                &mut report,
-                opened_asks,
-            )?;
-        } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
-            harvest_impl_or_fix(
-                store,
-                repo_name,
-                actor,
-                entry,
-                &lane_name,
-                impl_terminal_ts(lane),
-                &mut pr_snapshot,
-                &harvest_entries,
-                cfg.max_rounds,
-                &mut report,
-                opened_asks,
-            )?;
-        } else {
-            if lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify") {
-                harvest_verify_hars(
-                    repo_name,
-                    cfg,
-                    store,
-                    host,
-                    &PathBuf::from(&lane.cwd),
-                    actor,
-                    &mut report,
-                );
-            }
-            store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
-        }
-    }
 
-    // Keep completed verdicts and stage notes, but never nudge, spawn, check or land while paused.
-    if cfg.paused {
-        return Ok(report);
-    }
-
-    // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
-    let watch = Watch {
-        repo_name,
-        cfg,
-        store,
-        host,
-        lanes,
-        accounts,
-        actor,
-        now: Store::now_ts(),
-    };
-    watch_lanes(&watch, &mut entries, &lane_by_name, &mut report, opened_asks)?;
-    spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
-    // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
-    let open_asks = store.with(|s| s.list_asks(Some(repo_name), true))?;
-
-    // Retry rethink follow-through that failed on an earlier tick.
-    for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
-        if let Some(pr_number) = entry.pr_number {
-            close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
-        }
-    }
-
-    // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
-    let done_issues: HashSet<u64> = if entries.iter().any(|e| !e.blocked_by.is_empty()) {
-        store.with(|s| s.queue_done_issue_numbers(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?
-    } else {
-        HashSet::new()
-    };
-
-    let (effective_cap, recovery_active) =
-        effective_in_flight_cap(cfg.max_in_flight, cfg.auto_recovery, cfg.paused, &entries);
-    report.effective_cap = effective_cap;
-    report.recovery_active = recovery_active;
-
-    let mut in_flight = entries
-        .iter()
-        .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
-        .count();
-
-    let mut asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
-    // Hydrate any tracked PRs that aren't in the open-PR list (e.g. merged/closed) before computing branch facts.
-    for entry in &entries {
-        if !entry.stage.is_terminal() && entry.stage != IssueStage::Parked && !asked.contains(&entry.issue) {
-            if let Some(n) = entry.pr_number {
-                drop(pr_snapshot.lookup_tracked_pr(n));
-            }
-        }
-    }
-    let mut snapshot_entries = entries.clone();
-    let mut pr_facts = open_pr_facts(repo_name, cfg, &entries, &pr_snapshot.prs, worktrees);
-    let mut pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
-    if heavy.is_some() {
-        let plan = HeavyPlanCtx {
+        // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
+        let watch = Watch {
+            repo_name,
             cfg,
+            store,
             host,
-            snapshot_entries: &snapshot_entries,
-            prs: &pr_snapshot.prs,
-            lane_by_name: &lane_by_name,
-            lanes_known,
-            asked: &asked,
-            done_issues: &done_issues,
-            pr_facts: &pr_facts,
-            pr_files: &pr_files,
-            verify_enabled,
-            in_flight,
-            effective_cap,
+            lanes,
+            accounts,
+            actor,
             now: Store::now_ts(),
         };
-        reorder_heavy_entries(&mut entries, &plan);
-    }
-    let mut heavy_tracker = HeavyTickTracker::default();
+        watch_lanes(&watch, &mut entries, &lane_by_name, &mut report, opened_asks)?;
+        spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
+        // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
+        let open_asks = store.with(|s| s.list_asks(Some(repo_name), true))?;
 
-    for entry in &mut entries {
+        // Retry rethink follow-through that failed on an earlier tick.
+        for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
+            if let Some(pr_number) = entry.pr_number {
+                close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
+            }
+        }
+
+        // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
+        let done_issues: HashSet<u64> = if entries.iter().any(|e| !e.blocked_by.is_empty()) {
+            store.with(|s| s.queue_done_issue_numbers(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?
+        } else {
+            HashSet::new()
+        };
+
+        let (effective_cap, recovery_active) =
+            effective_in_flight_cap(cfg.max_in_flight, cfg.auto_recovery, cfg.paused, &entries);
+        report.effective_cap = effective_cap;
+        report.recovery_active = recovery_active;
+
+        let in_flight = entries
+            .iter()
+            .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
+            .count();
+
+        let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
+        // Hydrate any tracked PRs that aren't in the open-PR list (e.g. merged/closed) before computing branch facts.
+        for entry in &entries {
+            if !entry.stage.is_terminal() && entry.stage != IssueStage::Parked && !asked.contains(&entry.issue) {
+                if let Some(n) = entry.pr_number {
+                    drop(pr_snapshot.lookup_tracked_pr(n));
+                }
+            }
+        }
+        let snapshot_entries = entries.clone();
+        let pr_facts = open_pr_facts(repo_name, cfg, &entries, &pr_snapshot.prs, worktrees);
+        let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
+        let remaining = if let Some(slots) = heavy.as_deref() {
+            let plan = HeavyPlanCtx {
+                cfg,
+                host,
+                snapshot_entries: &snapshot_entries,
+                prs: &pr_snapshot.prs,
+                lane_by_name: &lane_by_name,
+                lanes_known,
+                asked: &asked,
+                done_issues: &done_issues,
+                pr_facts: &pr_facts,
+                pr_files: &pr_files,
+                verify_enabled,
+                in_flight,
+                effective_cap,
+                now: Store::now_ts(),
+            };
+            plan_heavy_entries(&entries, &plan, slots, &mut turn.deferred_checks)
+        } else {
+            entries.into_iter().map(|entry| entry.issue).collect()
+        };
+        report.in_flight = in_flight;
+        PendingDrive {
+            remaining,
+            prs: pr_snapshot.prs,
+            failed_lookups: pr_snapshot.failed_lookups,
+            lane_by_name,
+            lanes_known,
+            done_issues,
+            asked,
+            snapshot_entries,
+            pr_facts,
+            pr_files,
+            heavy_tracker: HeavyTickTracker::default(),
+            report,
+        }
+    };
+    let PendingDrive {
+        mut remaining,
+        prs,
+        failed_lookups,
+        lane_by_name,
+        lanes_known,
+        done_issues,
+        mut asked,
+        mut snapshot_entries,
+        mut pr_facts,
+        mut pr_files,
+        mut heavy_tracker,
+        mut report,
+    } = state;
+    let mut pr_snapshot = PrSnapshot {
+        host,
+        cfg,
+        prs,
+        failed_lookups,
+        refreshed_after_lanes: true,
+    };
+    let effective_cap = report.effective_cap;
+    let mut in_flight = report.in_flight;
+    let before = heavy.as_deref().map(HeavySlots::grants);
+    let mut yield_after_check = false;
+    while !remaining.is_empty() || !turn.deferred_checks.is_empty() {
+        if remaining.is_empty()
+            || heavy
+                .as_deref()
+                .is_some_and(|slots| slots.can_run_check() && (yield_after_check || Some(slots.grants()) != before))
+        {
+            report.in_flight = in_flight;
+            turn.pending = Some(PendingDrive {
+                remaining,
+                prs: pr_snapshot.prs,
+                failed_lookups: pr_snapshot.failed_lookups,
+                lane_by_name,
+                lanes_known,
+                done_issues,
+                asked,
+                snapshot_entries,
+                pr_facts,
+                pr_files,
+                heavy_tracker,
+                report,
+            });
+            return Ok(None);
+        }
+        let Some(issue) = remaining.pop_front() else { break };
         // Reload fresh entry and open-ask flag from one SQLite snapshot so a concurrent `answer_ask` can never
         // split the two reads (stale `entry` with `open_ask = false`), and concurrent edits or rethink
         // follow-through on earlier entries are never clobbered.
-        let Some((fresh, open_ask)) = store.with(|s| s.queue_get_with_open_ask(repo_name, entry.issue))? else {
+        let Some((mut fresh, open_ask)) = store.with(|s| s.queue_get_with_open_ask(repo_name, issue))? else {
             continue;
         };
-        *entry = fresh;
+        let entry = &mut fresh;
+        turn.serial_busy |= turn.spawned && !cfg.serial.is_empty();
         let loaded_stage = entry.stage;
         let loaded_pr_draft = entry.pr_draft;
         let loaded_heavy_bypasses = entry.workflow.heavy_bypasses;
@@ -2667,7 +2808,7 @@ pub(crate) fn drive_repo_with_context(
                 &mut expected_pr,
                 &pr_snapshot.prs,
                 &mut snapshot_entries,
-                ready_for_impl,
+                ready_for_impl && !turn.serial_busy,
                 &mut in_flight,
                 &mut had_pr,
                 actor,
@@ -2795,7 +2936,8 @@ pub(crate) fn drive_repo_with_context(
             Some(slots) => slots.gate(decided),
             None => decided,
         };
-        match action {
+        turn.waiting.heavy |= gated_by_heavy_build;
+        match turn.serial_gate(action) {
             FlowAction::Wait { reason } => {
                 if gated_by_heavy_build {
                     if heavy_tracker.bypassed_by_build(entry) {
@@ -2934,7 +3076,7 @@ pub(crate) fn drive_repo_with_context(
                     },
                     |lane_name| Some((format!("spawn-{role}"), json!({"lane": lane_name, "branch": branch}))),
                 )? {
-                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
+                    turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
                         .push(format!("{repo_name}#{}: spawned {role} lane {lane_name}", entry.issue));
@@ -3003,7 +3145,7 @@ pub(crate) fn drive_repo_with_context(
                 )? {
                     sync_snapshot_entry(&mut snapshot_entries, entry);
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
-                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
+                    turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
                         .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
@@ -3048,6 +3190,7 @@ pub(crate) fn drive_repo_with_context(
                     continue;
                 };
                 if heavy.as_deref().is_some_and(|slots| !slots.can_run_check()) {
+                    turn.waiting.heavy = true;
                     // A check command will build: in a heavy repo it needs a free slot or an overflow check pass.
                     if heavy_tracker.bypassed_by_check(entry) {
                         entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
@@ -3061,6 +3204,7 @@ pub(crate) fn drive_repo_with_context(
                     }
                     continue;
                 }
+                yield_after_check = heavy.as_deref().is_some_and(HeavySlots::allows_overflow);
                 let consumed_overflow_check = heavy.as_deref_mut().is_some_and(HeavySlots::record_check_run);
                 if consumed_overflow_check && fast_path_pr {
                     heavy_tracker.record_fast_check(entry);
@@ -3269,7 +3413,7 @@ pub(crate) fn drive_repo_with_context(
                         ))
                     },
                 )? {
-                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
+                    turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned review lane {lane_name} for PR #{pr_number}",
                         entry.issue
@@ -3336,7 +3480,7 @@ pub(crate) fn drive_repo_with_context(
                         ))
                     },
                 )? {
-                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
+                    turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned verify lane {lane_name} for PR #{pr_number}",
                         entry.issue
@@ -3412,7 +3556,7 @@ pub(crate) fn drive_repo_with_context(
                     if fast_path_pr {
                         heavy_tracker.record_fast_build(entry);
                     }
-                    record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
+                    turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned fix round {next_round} ({reason})",
                         entry.issue
@@ -3486,7 +3630,8 @@ pub(crate) fn drive_repo_with_context(
                 if let Err(err) = host.merge_pr(pr_number, &grant) {
                     // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
                     // logs nothing until the issue moves on.
-                    let already_waiting = entry.waiting.as_deref() == Some(HEAVY_WAIT);
+                    let wait = if turn.serial_busy { SERIAL_WAIT } else { HEAVY_WAIT };
+                    let already_waiting = entry.waiting.as_deref() == Some(wait);
                     let msg = format!("{err:#}");
                     if !already_waiting {
                         store.with(|s| {
@@ -3499,14 +3644,16 @@ pub(crate) fn drive_repo_with_context(
                             )
                         })?;
                     }
-                    if heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                    if turn.serial_busy || heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                        turn.waiting.serial |= turn.serial_busy;
+                        turn.waiting.heavy |= !turn.serial_busy;
                         // The merge is retried next tick; the rebase lane waits for a slot like any fix lane.
                         if !already_waiting {
-                            entry.waiting = Some(HEAVY_WAIT.into());
+                            entry.waiting = Some(wait.into());
                             entry.updated_at = Store::now_ts();
                             if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
                                 report.actions.push(format!(
-                                    "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits for a heavy build slot",
+                                    "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits ({wait})",
                                     entry.issue
                                 ));
                             }
@@ -3563,7 +3710,7 @@ pub(crate) fn drive_repo_with_context(
                         |_| None,
                     )? {
                         hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
-                        record_new_in_flight(&mut in_flight, loaded_stage, had_pr);
+                        turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                         report.actions.push(format!(
                             "{repo_name}#{}: merge PR #{pr_number} failed; spawned rebase fix lane {lane_name}",
                             entry.issue
@@ -3622,7 +3769,7 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::SpawnSpike => {
                 if spike_ctx.spawn(entry, loaded_stage, &done_issues, &mut report)? {
-                    record_new_in_flight(&mut in_flight, loaded_stage, false);
+                    turn.record_spawn(&mut in_flight, loaded_stage, false);
                 }
             }
             FlowAction::FinishSpike => {
@@ -3654,7 +3801,7 @@ pub(crate) fn drive_repo_with_context(
 
     record_open_prs_snapshot(open_prs_out, pr_snapshot.prs);
     report.in_flight = in_flight;
-    Ok(report)
+    Ok(Some(report))
 }
 
 /// Scrub verify and explore HAR folders for `cwd`, run HAR safety/pathology analysis, and file deduped findings.

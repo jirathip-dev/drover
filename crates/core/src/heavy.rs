@@ -87,6 +87,17 @@ impl HeavySlots {
         }
     }
 
+    /// Successful building-lane and overflow-check allocations in the current tick.
+    pub(crate) fn grants(&self) -> (usize, usize) {
+        (self.active, self.checks_used)
+    }
+
+    /// With an overflow budget a ready check is guaranteed a turn even if
+    /// builders take every slot. Otherwise keep checks ahead of that repo's builds.
+    pub(crate) fn allows_overflow(&self) -> bool {
+        self.max > 0 && self.check_max > 0
+    }
+
     /// Whether a building lane (`impl`/`fix`) slot is free.
     #[must_use]
     pub(crate) fn free(&self) -> bool {
@@ -207,9 +218,9 @@ pub(crate) fn classify_heavy_action(action: &FlowAction, round: u32, fast_path_p
 
 /// Order entry indices for a `heavy = true` repo drive tick:
 ///
-/// 1. `RunChecks` first (short-lived, releases slots immediately so ready PRs advance into 0-slot `review`/`merge`
-///    before long-running building lanes occupy slots), preferring `FastCheck` ahead of `NormalCheck` unless a
-///    higher-position `NormalCheck` has reached `max_bypasses` (anti-starvation).
+/// 1. The `RunChecks` pool, preferring `FastCheck` ahead of `NormalCheck` unless a higher-position `NormalCheck`
+///    has reached `max_bypasses`. The drive keeps this pool first without overflow, or schedules it in a separate
+///    fleet pass when overflow guarantees a check can run after all building slots are taken.
 /// 2. `NonHeavy` draining/control actions in `(position, issue)` order.
 /// 3. Heavy building lanes (`SpawnFix` / `SpawnImpl`), preferring `FastBuild` ahead of `DeferrableBuild` (`round >= 2`
 ///    fix or fresh `impl`) unless a higher-position `NormalBuild` or anti-starvation-protected `DeferrableBuild` sits

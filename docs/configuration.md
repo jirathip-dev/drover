@@ -77,11 +77,21 @@ fast_path_max_files = 8     # default 8; max changed files for a round-0 non-ove
 fast_path_max_bypasses = 2  # default 2; anti-starvation cap on fast-path PRs jumping ahead of a waiting higher-position item (0 = strict position order)
 ```
 
+The service gives each ready heavy repo one building slot per pass before returning for another. Repos that
+cannot start work reserve nothing. When a slot opens, the least recently served repo goes first. Overflow check
+passes have their own turn order. Repos sharing a `serial` lock can start a lane only when that lock is free.
+A lane event also wakes peers waiting for the released resource. A manual `drive --repo` stays scoped.
+
+The service rotates the first repo independently for regular jobs, ratchet jobs, mirror sync and mirror watch.
+These turns and the recent drive order live in memory and reset on restart. Listing repos or jobs consumes no turn.
+
 Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A
-lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. Within a heavy repo's
-drive tick, ready local check runs execute ahead of spawning new `impl`/`fix` lanes; checks use a free slot when
-available without keeping it, or up to `max_heavy_checks` overflow check passes per tick while all building slots are
-held (a repo with no check command never waits for a slot, and `max_heavy_in_flight = 0` pauses heavy checks too).
+lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. With overflow checks
+enabled, the fleet starts ready lanes before running synchronous heavy checks. Repos then take turns running one
+check at a time. A check uses a free slot without keeping it. When slots are full, the fleet shares up to
+`max_heavy_checks` overflow passes per tick. With overflow disabled, each heavy repo keeps its checks ahead of
+its builds. A repo with no check command never waits for a check slot. Setting `max_heavy_in_flight = 0` also
+pauses heavy checks.
 When multiple items compete for a heavy check pass or building slot, small non-overlapping `round == 0` open PRs
 (`<= fast_path_max_files` touched files) are preferred ahead of high-round `fix` retries (`round >= 2`) and fresh
 `impl` spawns, while `fast_path_max_bypasses` caps how many times a waiting higher-position item can be bypassed so

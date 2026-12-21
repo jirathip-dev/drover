@@ -1,7 +1,7 @@
 use crate::amend::{self, AmendReport};
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
-use crate::drive::{drive_repo_with_context, DriveReport, GitWorktreeManager, WorktreeManager};
+use crate::drive::{drive_repo_with_context, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
 use crate::host::{build_host, civil_date, RepoHost};
@@ -12,6 +12,7 @@ use crate::model::{
     StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
+use crate::schedule::{DriveBudget, Schedule};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
@@ -59,6 +60,8 @@ enum OpenPrsCacheLookup {
 
 struct ConfigState {
     config: Arc<Config>,
+    /// Shared by scheduling snapshots, including across pause/resume config updates.
+    schedule: Arc<Schedule>,
     configured_providers: Arc<[String]>,
     gen: u64,
 }
@@ -68,6 +71,7 @@ impl ConfigState {
         let configured_providers = configured_providers_of(&config);
         Self {
             config: Arc::new(config),
+            schedule: Arc::default(),
             configured_providers,
             gen: 0,
         }
@@ -405,6 +409,13 @@ impl DroverService {
         self.config
             .read()
             .map(|g| Arc::clone(&g.config))
+            .map_err(|_| anyhow!("config lock poisoned"))
+    }
+
+    pub(crate) fn scheduling_snapshot(&self) -> Result<(Arc<Config>, Arc<Schedule>)> {
+        self.config
+            .read()
+            .map(|g| (Arc::clone(&g.config), Arc::clone(&g.schedule)))
             .map_err(|_| anyhow!("config lock poisoned"))
     }
 
@@ -1434,7 +1445,7 @@ impl DroverService {
             if !rcfg.paused || only.is_some_and(|r| r != name) || !listed.iter().any(|l| paused_candidate(l, name)) {
                 continue;
             }
-            if let Err(e) = self.drive_one(&cfg, name, rcfg, None, actor) {
+            if let Err(e) = self.drive_one(&cfg, name, rcfg, &mut DriveTurn::default(), None, actor) {
                 drop(self.append_event(
                     name,
                     None,
@@ -1451,9 +1462,10 @@ impl DroverService {
         cfg_all: &Config,
         name: &str,
         cfg: &RepoConfig,
+        turn: &mut DriveTurn,
         heavy: Option<&mut HeavySlots>,
         actor: &str,
-    ) -> Result<DriveReport> {
+    ) -> Result<Option<DriveReport>> {
         let host = self.host(name)?;
         let mut opened = Vec::new();
         let mut open_prs_snapshot = None;
@@ -1473,6 +1485,7 @@ impl DroverService {
                 default: cfg_all.default_account.as_deref(),
                 rotation: &cfg_all.accounts,
             },
+            turn,
             heavy,
             &mut opened,
             Some(&mut open_prs_snapshot),
@@ -1490,6 +1503,21 @@ impl DroverService {
     }
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
+        self.drive_selected(repo, None, actor)
+    }
+
+    /// Drive a debounced batch under one fleet lock and slot budget. Repos removed
+    /// since the kick was queued are skipped. Explicit single-repo drives stay strict.
+    pub fn drive_kicked(&self, names: &BTreeSet<String>, actor: &str) -> Result<Vec<DriveReport>> {
+        self.drive_selected(None, Some(names), actor)
+    }
+
+    fn drive_selected(
+        &self,
+        repo: Option<&str>,
+        kicked: Option<&BTreeSet<String>>,
+        actor: &str,
+    ) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
         let _drive_guard = self
             .drive_lock
@@ -1499,74 +1527,40 @@ impl DroverService {
                 acquire_drive_lock(p, wait)
             })
             .transpose()?;
-        let cfg_all = self.read_cfg()?;
-        let targets: Vec<&str> = match repo {
-            Some(r) => {
-                let _ = cfg_all.repo(r)?;
-                vec![r]
-            }
-            None => cfg_all.repo.keys().map(String::as_str).collect(),
-        };
-        let listed_lanes = {
-            let lane_guard = self.lock_job_lanes();
-            let mut listed = self.lanes.list_lanes(None).ok();
-            if let Some(all) = &mut listed {
-                // Job lanes belong to no queue entry, so no repo drive below would ever close them.
-                match self.harvest_listed_job_lanes_locked(&lane_guard, all, actor) {
-                    Ok(closed) if !closed.is_empty() => {
-                        let closed_set: HashSet<String> = closed.into_iter().collect();
-                        all.retain(|l| !closed_set.contains(&l.name));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        drop(self.append_event(
-                            "drover",
-                            None,
-                            "job-harvest-failed",
-                            actor,
-                            &serde_json::json!({ "error": format!("{err:#}") }),
-                        ));
-                    }
-                }
-            }
-            listed
-        };
-        let live_lanes: &[LaneInfo] = listed_lanes.as_deref().unwrap_or(&[]);
-        let mut heavy_slots = HeavySlots::from_lanes(&cfg_all, live_lanes);
-        let mut held_serial: HashSet<String> = HashSet::new();
-        for lane in live_lanes.iter().filter(|l| l.is_live()) {
-            if let Some(rname) = lane.repo.as_deref() {
-                if let Some(rcfg) = cfg_all.repo.get(rname) {
-                    for lk in &rcfg.serial {
-                        held_serial.insert(lk.clone());
-                    }
-                }
-            }
+        let (cfg_all, schedule) = self.scheduling_snapshot()?;
+        if let Some(name) = repo {
+            cfg_all.repo(name)?;
         }
-        let mut reports = Vec::with_capacity(targets.len());
-        for name in targets {
+        let listed_lanes = self.drive_lanes(actor);
+        let live_lanes = listed_lanes.as_deref().unwrap_or_default();
+        let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
+        let order = match repo {
+            Some(name) => vec![name],
+            None => schedule.drive_order(&cfg_all, kicked, &budget),
+        };
+        let mut turns: VecDeque<_> = order.into_iter().map(|name| (name, DriveTurn::default())).collect();
+        let mut reports = Vec::with_capacity(turns.len());
+        let mut checks = VecDeque::new();
+        while !turns.is_empty() || !checks.is_empty() {
+            if turns.is_empty() {
+                turns = std::mem::take(&mut checks);
+                schedule.order_checks(&mut turns);
+            }
+            let Some((name, mut turn)) = turns.pop_front() else {
+                break;
+            };
             let cfg = cfg_all.repo(name)?;
             if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, name)) {
                 continue;
             }
-            let serial_busy = cfg.serial.iter().any(|lk| held_serial.contains(lk));
-            let effective_cfg = if serial_busy {
-                let mut adjusted = cfg.clone();
-                adjusted.max_in_flight = 0;
-                std::borrow::Cow::Owned(adjusted)
-            } else {
-                std::borrow::Cow::Borrowed(cfg)
-            };
-            let rep = self.drive_one(
-                &cfg_all,
-                name,
-                effective_cfg.as_ref(),
-                cfg.heavy.then_some(&mut heavy_slots),
-                actor,
-            );
-            // One repo's failure is logged and skipped so the other repos still drive.
-            let mut rep = match rep {
-                Ok(rep) => rep,
+            let rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule);
+            match rep {
+                Ok(None) if turn.ready_for_checks() => checks.push_back((name, turn)),
+                Ok(None) => turns.push_back((name, turn)),
+                Ok(Some(rep)) if !cfg.paused => {
+                    reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
+                }
+                Ok(_) => {}
                 Err(err) => {
                     drop(self.append_event(
                         name,
@@ -1575,46 +1569,105 @@ impl DroverService {
                         actor,
                         &serde_json::json!({ "error": format!("{err:#}") }),
                     ));
-                    continue;
-                }
-            };
-            if cfg.paused {
-                continue;
-            }
-            // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
-            if let Some((dir, synced)) = crate::ui_sync::check(&cfg_all, name) {
-                match self.with_store(|s| crate::ui_sync::record(s, name, actor, &dir, &synced)) {
-                    Ok(line) => rep.actions.extend(line),
-                    Err(e) => rep.actions.push(format!("{name}: ui_dir sync not logged: {e:#}")),
                 }
             }
-            let spawned = rep.actions.iter().any(|a| a.contains("spawned "));
-            if spawned {
-                for lk in &cfg.serial {
-                    held_serial.insert(lk.clone());
-                }
-            }
-            for act in &rep.actions {
-                if act.contains("merged PR #") {
-                    webhook::dispatch(
-                        &cfg_all.webhook,
-                        "pr.merged",
-                        name,
-                        &serde_json::json!({ "summary": act }),
-                    );
-                } else if act.contains("escalated ask") {
-                    webhook::dispatch(
-                        &cfg_all.webhook,
-                        "ask.opened",
-                        name,
-                        &serde_json::json!({ "summary": act }),
-                    );
-                }
-            }
-            self.push_escalation_alerts(name, &rep, listed_lanes.as_deref());
-            reports.push(rep);
         }
         Ok(reports)
+    }
+
+    /// Account for each real grant before considering another repo, even if a
+    /// later entry in this turn failed. No scheduling lock spans external I/O.
+    fn drive_turn(
+        &self,
+        cfg_all: &Config,
+        name: &str,
+        actor: &str,
+        turn: &mut DriveTurn,
+        budget: &mut DriveBudget,
+        schedule: &Schedule,
+    ) -> Result<Option<DriveReport>> {
+        let cfg = cfg_all.repo(name)?;
+        let DriveBudget {
+            heavy: heavy_slots,
+            held_serial,
+        } = budget;
+        turn.serial_busy = cfg.serial.iter().any(|lk| held_serial.contains(lk));
+        let (builds, checks) = heavy_slots.grants();
+        turn.spawned = false;
+        let rep = self.drive_one(cfg_all, name, cfg, turn, cfg.heavy.then_some(heavy_slots), actor);
+        let claimed_serial = turn.spawned && !cfg.serial.is_empty();
+        if claimed_serial {
+            held_serial.extend(cfg.serial.iter().cloned());
+        }
+        let (new_builds, new_checks) = heavy_slots.grants();
+        schedule.record(
+            name,
+            claimed_serial || new_builds > builds,
+            new_checks > checks,
+            turn.waiting,
+        );
+        rep
+    }
+
+    fn drive_lanes(&self, actor: &str) -> Option<Vec<LaneInfo>> {
+        let lane_guard = self.lock_job_lanes();
+        let mut listed = self.lanes.list_lanes(None).ok();
+        if let Some(all) = &mut listed {
+            // Job lanes belong to no queue entry, so no repo drive below would ever close them.
+            match self.harvest_listed_job_lanes_locked(&lane_guard, all, actor) {
+                Ok(closed) if !closed.is_empty() => {
+                    let closed_set: HashSet<String> = closed.into_iter().collect();
+                    all.retain(|l| !closed_set.contains(&l.name));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    drop(self.append_event(
+                        "drover",
+                        None,
+                        "job-harvest-failed",
+                        actor,
+                        &serde_json::json!({ "error": format!("{err:#}") }),
+                    ));
+                }
+            }
+        }
+        listed
+    }
+
+    fn finish_drive(
+        &self,
+        cfg_all: &Config,
+        name: &str,
+        actor: &str,
+        listed_lanes: Option<&[LaneInfo]>,
+        mut rep: DriveReport,
+    ) -> DriveReport {
+        // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
+        if let Some((dir, synced)) = crate::ui_sync::check(cfg_all, name) {
+            match self.with_store(|s| crate::ui_sync::record(s, name, actor, &dir, &synced)) {
+                Ok(line) => rep.actions.extend(line),
+                Err(e) => rep.actions.push(format!("{name}: ui_dir sync not logged: {e:#}")),
+            }
+        }
+        for act in &rep.actions {
+            if act.contains("merged PR #") {
+                webhook::dispatch(
+                    &cfg_all.webhook,
+                    "pr.merged",
+                    name,
+                    &serde_json::json!({ "summary": act }),
+                );
+            } else if act.contains("escalated ask") {
+                webhook::dispatch(
+                    &cfg_all.webhook,
+                    "ask.opened",
+                    name,
+                    &serde_json::json!({ "summary": act }),
+                );
+            }
+        }
+        self.push_escalation_alerts(name, &rep, listed_lanes);
+        rep
     }
 
     /// Pushes `repo` entering rate-limit or recovery mode, once per entry. `lanes` is `None` when shed couldn't be
