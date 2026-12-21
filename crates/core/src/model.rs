@@ -1,6 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// Ask option that parks the issue, offered by drover's stuck-lane and conflict asks.
 pub(crate) const PARK_OPTION: &str = "Park issue";
@@ -369,6 +371,10 @@ pub struct WorkflowState {
     /// Unix timestamp (seconds) when the current or last `impl` lane was spawned, used to detect quick exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_started_at: Option<i64>,
+    /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item
+    /// (anti-starvation counter, drover#144). Reset to 0 once this item advances.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub heavy_bypasses: u32,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -564,6 +570,86 @@ pub struct RecentDoneItem {
     pub merged_at: i64,
 }
 
+/// Immutable, O(1)-cloneable slice backed by [`Arc<[T]>`], serialized and deserialized identically to `Vec<T>`.
+///
+/// Cloning increments one atomic reference count with zero heap allocations, allowing materialized read
+/// projections such as [`StatusSnapshot`] to be served without deep-cloning every element.
+#[derive(Debug)]
+pub struct SharedSlice<T>(Arc<[T]>);
+
+impl<T> Clone for SharedSlice<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for SharedSlice<T> {
+    fn default() -> Self {
+        Self(Arc::from([]))
+    }
+}
+
+impl<T> Deref for SharedSlice<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> AsRef<[T]> for SharedSlice<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedSlice<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl<T: Eq> Eq for SharedSlice<T> {}
+
+impl<T> From<Vec<T>> for SharedSlice<T> {
+    fn from(v: Vec<T>) -> Self {
+        Self(Arc::from(v))
+    }
+}
+
+impl<T> From<Arc<[T]>> for SharedSlice<T> {
+    fn from(arc: Arc<[T]>) -> Self {
+        Self(arc)
+    }
+}
+
+impl<T> FromIterator<T> for SharedSlice<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self(Arc::from(iter.into_iter().collect::<Vec<T>>()))
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedSlice<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T: Serialize> Serialize for SharedSlice<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for SharedSlice<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Vec::<T>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub now: i64,
@@ -576,16 +662,16 @@ pub struct StatusSnapshot {
     /// `heavy.max`, flat for simple clients.
     #[serde(default)]
     pub heavy_cap: usize,
-    pub repos: Vec<RepoStatus>,
+    pub repos: SharedSlice<RepoStatus>,
     /// Active (non-terminal) tracked queue entries across repos, including live `pr_draft` status.
     #[serde(default)]
-    pub queue_items: Vec<QueueEntry>,
+    pub queue_items: SharedSlice<QueueEntry>,
     pub active_lanes: Vec<LaneInfo>,
-    pub open_asks: Vec<AskRecord>,
-    pub recent_events: Vec<EventRecord>,
+    pub open_asks: SharedSlice<AskRecord>,
+    pub recent_events: SharedSlice<EventRecord>,
     /// Issues merged within the requested window (`done_hours`, default 24h), newest first.
     #[serde(default)]
-    pub recent_done: Vec<RecentDoneItem>,
+    pub recent_done: SharedSlice<RecentDoneItem>,
     /// Per provider: the account new lanes start on and each account's quota (#23).
     #[serde(default)]
     pub accounts: Vec<AccountSummary>,

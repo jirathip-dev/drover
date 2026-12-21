@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,6 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
+
+/// Schema version recorded in SQLite `PRAGMA user_version` once additive column migrations have been applied.
+const SCHEMA_VERSION: i64 = 1;
 
 /// Every table and index of the state store (idempotent).
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
@@ -32,6 +35,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
     );
     CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
     CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
+    CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events (kind, ts DESC, seq DESC);
 
     CREATE TABLE IF NOT EXISTS queue_items (
         repo TEXT NOT NULL,
@@ -55,6 +59,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         PRIMARY KEY (repo, issue)
     );
     CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
+    CREATE INDEX IF NOT EXISTS idx_queue_active_order
+        ON queue_items (repo, position ASC, issue ASC)
+        WHERE stage NOT IN ('merged', 'closed');
 
     CREATE TABLE IF NOT EXISTS asks (
         id TEXT PRIMARY KEY,
@@ -140,6 +147,7 @@ pub(crate) struct JobHistory {
 
 pub struct Store {
     conn: Connection,
+    is_memory: bool,
 }
 
 /// Short-lived access to a [`Store`]: either directly (unit tests passing `&Store`) or by locking a shared
@@ -244,17 +252,33 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening sqlite db {}", path.display()))?;
-        Self::init(conn)
+        Self::init(conn, false)
     }
 
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, true)
     }
 
     /// On-disk database path for this store, or `None` for an in-memory store.
     pub(crate) fn path(&self) -> Option<PathBuf> {
         self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
+    /// Monotonic database state token for read-projection invalidation.
+    ///
+    /// Combines `Connection::total_changes()` (catches every write on this connection in O(1)) with
+    /// `PRAGMA data_version` on file-backed databases (catches writes from any other connection or process).
+    pub(crate) fn state_version(&self) -> Result<(u64, i64)> {
+        let local = self.conn.total_changes();
+        if self.is_memory {
+            return Ok((local, 0));
+        }
+        let external: i64 = self
+            .conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        Ok((local, external))
     }
 
     /// A second, query-only connection to this store's database file, so reads never queue behind a writer
@@ -266,22 +290,35 @@ impl Store {
         let conn = Connection::open(&path).with_context(|| format!("opening sqlite reader {}", path.display()))?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "query_only", true)?;
-        Ok(Some(Self { conn }))
+        conn.pragma_update(None, "cache_size", -512)?;
+        Ok(Some(Self { conn, is_memory: false }))
     }
 
-    fn init(conn: Connection) -> Result<Self> {
-        // Set busy_timeout first so WAL mode and schema DDL wait instead of returning SQLITE_BUSY when
-        // another connection is writing concurrently.
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+    fn init(conn: Connection, is_memory: bool) -> Result<Self> {
+        if is_memory {
+            conn.pragma_update(None, "page_size", 1024)?;
+            conn.pragma_update(None, "cache_size", -128)?;
+        } else {
+            // Set busy_timeout first so WAL mode and schema DDL wait instead of returning SQLITE_BUSY when
+            // another connection is writing concurrently.
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "cache_size", -512)?;
+        }
         conn.execute_batch(SCHEMA)?;
-        add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
-        add_column_if_missing(&conn, "queue_items", "pr_draft", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
-        add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
-        Ok(Self { conn })
+        if !is_memory {
+            let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if user_ver < SCHEMA_VERSION {
+                add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
+                add_column_if_missing(&conn, "queue_items", "pr_draft", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
+                add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+        }
+        Ok(Self { conn, is_memory })
     }
 
     #[must_use]
@@ -478,28 +515,38 @@ impl Store {
         }
         let window_secs = i64::try_from(done_hours).unwrap_or(i64::MAX).saturating_mul(3600);
         let cutoff = now.saturating_sub(window_secs);
-        let mut args: Vec<rusqlite::types::Value> = vec![cutoff.into()];
-        let repo_clause = if let Some(r) = repo {
-            args.push(r.to_string().into());
-            " AND e.repo = ?2"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "SELECT e.repo, e.issue, e.ts, e.data, q.title, q.pr_number, q.head_sha
-             FROM events e
-             LEFT JOIN queue_items q ON q.repo = e.repo AND q.issue = e.issue
-             WHERE e.kind = 'merged' AND e.issue IS NOT NULL AND e.ts >= ?1{repo_clause}
-             ORDER BY e.ts DESC, e.seq DESC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), read_recent_done_raw)?;
         let mut seen: HashSet<(String, u64)> = HashSet::new();
         let mut out = Vec::new();
-        for row in rows {
-            if let Some(item) = build_recent_done_item(row?) {
-                if seen.insert((item.repo.clone(), item.issue)) {
-                    out.push(item);
+        if let Some(r) = repo {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT e.repo, e.issue, e.ts, e.data, q.title, q.pr_number, q.head_sha
+                 FROM events e
+                 LEFT JOIN queue_items q ON q.repo = e.repo AND q.issue = e.issue
+                 WHERE e.kind = 'merged' AND e.issue IS NOT NULL AND e.ts >= ?1 AND e.repo = ?2
+                 ORDER BY e.ts DESC, e.seq DESC",
+            )?;
+            let rows = stmt.query_map(params![cutoff, r], read_recent_done_raw)?;
+            for row in rows {
+                if let Some(item) = build_recent_done_item(row?) {
+                    if seen.insert((item.repo.clone(), item.issue)) {
+                        out.push(item);
+                    }
+                }
+            }
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT e.repo, e.issue, e.ts, e.data, q.title, q.pr_number, q.head_sha
+                 FROM events e
+                 LEFT JOIN queue_items q ON q.repo = e.repo AND q.issue = e.issue
+                 WHERE e.kind = 'merged' AND e.issue IS NOT NULL AND e.ts >= ?1
+                 ORDER BY e.ts DESC, e.seq DESC",
+            )?;
+            let rows = stmt.query_map(params![cutoff], read_recent_done_raw)?;
+            for row in rows {
+                if let Some(item) = build_recent_done_item(row?) {
+                    if seen.insert((item.repo.clone(), item.issue)) {
+                        out.push(item);
+                    }
                 }
             }
         }
@@ -579,6 +626,27 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<EventRecord>> {
         let lim = i64::try_from(limit.min(MAX_EVENTS_PAGE)).unwrap_or(100);
+        if before_seq.is_none() && kinds.is_empty() {
+            let mut out = Vec::with_capacity(limit.min(MAX_EVENTS_PAGE));
+            if let Some(r) = repo {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT seq, ts, repo, issue, kind, actor, data FROM events WHERE repo = ?1 ORDER BY seq DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![r, lim], parse_event_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT seq, ts, repo, issue, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![lim], parse_event_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            return Ok(out);
+        }
         let mut clauses: Vec<&str> = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         // Clauses are added only when set so SQLite can use the (repo, seq) index.
@@ -1059,7 +1127,7 @@ impl Store {
 
     pub fn queue_get(&self, repo: &str, issue: u64) -> Result<Option<QueueEntry>> {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
                     issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
              FROM queue_items WHERE repo = ?1 AND issue = ?2",
@@ -1071,32 +1139,93 @@ impl Store {
 
     pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
         let mut out = Vec::new();
-        let filter = if include_terminal {
-            ""
-        } else {
-            " AND stage NOT IN ('merged', 'closed')"
-        };
-        if let Some(r) = repo {
-            let sql = format!(
-                "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
-                 FROM queue_items WHERE repo = ?1{filter} ORDER BY position ASC, issue ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![r], parse_queue_row)?;
-            for row in rows {
-                out.push(row?);
+        match (repo, include_terminal) {
+            (Some(r), true) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                     FROM queue_items WHERE repo = ?1 ORDER BY position ASC, issue ASC",
+                )?;
+                let rows = stmt.query_map(params![r], parse_queue_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
-        } else {
-            let sql = format!(
-                "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                        issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
-                 FROM queue_items WHERE 1=1{filter} ORDER BY repo ASC, position ASC, issue ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([], parse_queue_row)?;
-            for row in rows {
-                out.push(row?);
+            (Some(r), false) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                     FROM queue_items WHERE repo = ?1 AND stage NOT IN ('merged', 'closed')
+                     ORDER BY position ASC, issue ASC",
+                )?;
+                let rows = stmt.query_map(params![r], parse_queue_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, true) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                     FROM queue_items ORDER BY repo ASC, position ASC, issue ASC",
+                )?;
+                let rows = stmt.query_map([], parse_queue_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, false) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                     FROM queue_items WHERE stage NOT IN ('merged', 'closed')
+                     ORDER BY repo ASC, position ASC, issue ASC",
+                )?;
+                let rows = stmt.query_map([], parse_queue_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Queue entries of `repo` that can require drive action: all non-terminal entries, any entry still holding a
+    /// lane, and any merged entry with rethink follow-through still pending.
+    pub(crate) fn queue_list_drive_candidates(
+        &self,
+        repo: &str,
+        follow_through_waiting: &str,
+    ) -> Result<Vec<QueueEntry>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
+                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+             FROM queue_items
+             WHERE repo = ?1
+               AND (stage NOT IN ('merged', 'closed') OR lane IS NOT NULL OR (stage = 'merged' AND waiting = ?2))
+             ORDER BY position ASC, issue ASC",
+        )?;
+        let rows = stmt.query_map(params![repo, follow_through_waiting], parse_queue_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Issue numbers in terminal stages (`merged`/`closed`) for `repo`, excluding merged entries with pending rethink
+    /// follow-through. Resolves `blocked_by` without hydrating full `QueueEntry` rows.
+    pub(crate) fn queue_done_issue_numbers(&self, repo: &str, follow_through_waiting: &str) -> Result<HashSet<u64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT issue FROM queue_items
+             WHERE repo = ?1 AND stage IN ('merged', 'closed')
+               AND (stage != 'merged' OR waiting IS NULL OR waiting != ?2)",
+        )?;
+        let rows = stmt.query_map(params![repo, follow_through_waiting], |r| r.get::<_, i64>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            if let Ok(n) = u64::try_from(row?) {
+                out.insert(n);
             }
         }
         Ok(out)
@@ -2110,26 +2239,46 @@ impl Store {
     /// CLI, `/api/v1/asks`, MCP, and UI (fixes v1's `#3406` hidden thread-ask bug by design).
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
         let mut out = Vec::new();
-        let status_sql = if open_only { " AND status = 'open'" } else { "" };
-        if let Some(r) = repo {
-            let sql = format!(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
-                 FROM asks WHERE repo = ?1{status_sql} ORDER BY created_at ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![r], parse_ask_row)?;
-            for row in rows {
-                out.push(row?);
+        match (repo, open_only) {
+            (Some(r), true) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                     FROM asks WHERE repo = ?1 AND status = 'open' ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map(params![r], parse_ask_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
-        } else {
-            let sql = format!(
-                "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
-                 FROM asks WHERE 1=1{status_sql} ORDER BY created_at ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([], parse_ask_row)?;
-            for row in rows {
-                out.push(row?);
+            (Some(r), false) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                     FROM asks WHERE repo = ?1 ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map(params![r], parse_ask_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, true) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                     FROM asks WHERE status = 'open' ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map([], parse_ask_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, false) => {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
+                     FROM asks ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map([], parse_ask_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
         }
         Ok(out)
@@ -2483,22 +2632,23 @@ impl Store {
         rate_limited: Option<bool>,
         recovery: bool,
     ) -> Result<((bool, bool), (bool, bool))> {
-        let before: (bool, bool) = self
+        let existing: Option<(bool, bool)> = self
             .conn
-            .query_row(
-                "SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1",
-                params![repo],
-                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
-            )
-            .optional()?
-            .unwrap_or_default();
+            .prepare_cached("SELECT rate_limited, recovery FROM push_escalations WHERE repo = ?1")?
+            .query_row(params![repo], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))
+            .optional()?;
+        let before = existing.unwrap_or_default();
         let now = (rate_limited.unwrap_or(before.0), recovery);
-        self.conn.execute(
-            "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
+        if (existing.is_some() && before == now) || (existing.is_none() && now == (false, false)) {
+            return Ok((before, now));
+        }
+        self.conn
+            .prepare_cached(
+                "INSERT INTO push_escalations (repo, rate_limited, recovery, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(repo) DO UPDATE SET
                 rate_limited = excluded.rate_limited, recovery = excluded.recovery, updated_at = excluded.updated_at",
-            params![repo, now.0, now.1, Self::now_ts()],
-        )?;
+            )?
+            .execute(params![repo, now.0, now.1, Self::now_ts()])?;
         Ok((before, now))
     }
 
@@ -2605,10 +2755,11 @@ impl Store {
     /// (harvest, park, merge, a CLI verb), so a later lane under the same name starts with no nudge and no
     /// respawns. Scheduled job lane watches (`is_job = 1`) are pruned separately by [`Self::lane_watch_prune_jobs`].
     pub(crate) fn lane_watch_prune(&self) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM lane_watch WHERE is_job = 0 AND lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
-            [],
-        )?;
+        self.conn
+            .prepare_cached(
+                "DELETE FROM lane_watch WHERE is_job = 0 AND lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
+            )?
+            .execute([])?;
         Ok(())
     }
 
@@ -2616,13 +2767,16 @@ impl Store {
     /// starts with a fresh silence clock.
     pub(crate) fn lane_watch_prune_jobs(&self, live_job_lanes: &[&str]) -> Result<()> {
         if live_job_lanes.is_empty() {
-            self.conn.execute("DELETE FROM lane_watch WHERE is_job = 1", [])?;
+            self.conn
+                .prepare_cached("DELETE FROM lane_watch WHERE is_job = 1")?
+                .execute([])?;
         } else {
             let names_json = serde_json::to_string(live_job_lanes)?;
-            self.conn.execute(
-                "DELETE FROM lane_watch WHERE is_job = 1 AND lane NOT IN (SELECT value FROM json_each(?1))",
-                params![names_json],
-            )?;
+            self.conn
+                .prepare_cached(
+                    "DELETE FROM lane_watch WHERE is_job = 1 AND lane NOT IN (SELECT value FROM json_each(?1))",
+                )?
+                .execute(params![names_json])?;
         }
         Ok(())
     }
@@ -2630,13 +2784,24 @@ impl Store {
     /// The account the last rotation picked for `provider`, if any.
     pub(crate) fn active_account(&self, provider: &str) -> Result<Option<String>> {
         self.conn
-            .query_row(
-                "SELECT account FROM active_accounts WHERE provider = ?1",
-                params![provider],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT account FROM active_accounts WHERE provider = ?1")?
+            .query_row(params![provider], |r| r.get(0))
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Every provider's active account in one query (used by the materialized status projection).
+    pub(crate) fn all_active_accounts(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT provider, account FROM active_accounts")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (provider, account) = row?;
+            out.insert(provider, account);
+        }
+        Ok(out)
     }
 
     /// Makes `account` the one new `provider` lanes start on.
@@ -2816,6 +2981,10 @@ fn sync_drive_wait_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, re
             changed = true;
         }
     }
+    if fresh.heavy_bypasses != entry.heavy_bypasses {
+        fresh.heavy_bypasses = entry.heavy_bypasses;
+        changed = true;
+    }
     changed
 }
 
@@ -2902,10 +3071,16 @@ fn generate_token(name: &str, now: i64) -> String {
     format!("drv_{hex}")
 }
 
+fn row_str<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
+    r.get_ref(idx)?
+        .as_str()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e)))
+}
+
 fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     let issue_opt: Option<i64> = r.get(3)?;
-    let data_raw: String = r.get(6)?;
-    let data = serde_json::from_str(&data_raw).unwrap_or(Value::Null);
+    let data_raw = row_str(r, 6)?;
+    let data = serde_json::from_str(data_raw).unwrap_or(Value::Null);
     Ok(EventRecord {
         seq: r.get(0)?,
         ts: r.get(1)?,
@@ -2932,20 +3107,24 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
 
 fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let issue_i64: i64 = r.get(1)?;
-    let stage_s: String = r.get(3)?;
+    let stage_s = row_str(r, 3)?;
     let round_i64: i64 = r.get(4)?;
-    let blocked_raw: String = r.get(5)?;
+    let blocked_raw = row_str(r, 5)?;
     let pr_opt: Option<i64> = r.get(7)?;
     let pr_draft_i64: i64 = r.get(9)?;
-    let failed_raw: String = r.get(13)?;
-    let workflow_raw: String = r.get(17)?;
+    let failed_raw = row_str(r, 13)?;
+    let workflow_raw = row_str(r, 17)?;
     Ok(QueueEntry {
         repo: r.get(0)?,
         issue: u64::try_from(issue_i64).unwrap_or(0),
         position: r.get(2)?,
-        stage: IssueStage::parse(&stage_s),
+        stage: IssueStage::parse(stage_s),
         round: u32::try_from(round_i64).unwrap_or(0),
-        blocked_by: json_column(5, &blocked_raw)?,
+        blocked_by: if blocked_raw == "[]" {
+            Vec::new()
+        } else {
+            json_column(5, blocked_raw)?
+        },
         lane: r.get(6)?,
         pr_number: pr_opt.and_then(|n| u64::try_from(n).ok()),
         pr_url: r.get(8)?,
@@ -2953,11 +3132,19 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         issue_url: r.get(10)?,
         title: r.get(11)?,
         head_sha: r.get(12)?,
-        failed_heads: json_column(13, &failed_raw)?,
+        failed_heads: if failed_raw == "[]" {
+            Vec::new()
+        } else {
+            json_column(13, failed_raw)?
+        },
         last_verdict: r.get(14)?,
         waiting: r.get(15)?,
         updated_at: r.get(16)?,
-        workflow: json_column(17, &workflow_raw)?,
+        workflow: if workflow_raw == "{}" {
+            WorkflowState::default()
+        } else {
+            json_column(17, workflow_raw)?
+        },
     })
 }
 
@@ -2970,20 +3157,29 @@ fn json_column<T: serde::de::DeserializeOwned>(idx: usize, raw: &str) -> rusqlit
 
 fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
     let issue_opt: Option<i64> = r.get(2)?;
-    let opts_raw: String = r.get(5)?;
+    let opts_raw = row_str(r, 5)?;
+    let images_raw = row_str(r, 11)?;
     Ok(AskRecord {
         id: r.get(0)?,
         repo: r.get(1)?,
         issue: issue_opt.and_then(|n| u64::try_from(n).ok()),
         kind: r.get(3)?,
         question: r.get(4)?,
-        options: serde_json::from_str(&opts_raw).unwrap_or_default(),
+        options: if opts_raw == "[]" {
+            Vec::new()
+        } else {
+            serde_json::from_str(opts_raw).unwrap_or_default()
+        },
         status: r.get(6)?,
         answer: r.get(7)?,
         answered_by: r.get(8)?,
         created_at: r.get(9)?,
         answered_at: r.get(10)?,
-        images: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+        images: if images_raw == "[]" {
+            Vec::new()
+        } else {
+            serde_json::from_str(images_raw).unwrap_or_default()
+        },
     })
 }
 

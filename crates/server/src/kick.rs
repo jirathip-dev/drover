@@ -1,6 +1,6 @@
 //! Event-driven drive kicks: Shed lane events, Anvil webhooks and answered asks ask for a drive tick now; the
-//! daemon gathers them for a short debounce and runs one tick for the repos they name. The periodic tick stays as
-//! a safety net for anything no event reported.
+//! daemon gathers them for a short debounce. A tick covers the named repos and any peers waiting for a shared
+//! resource that has become available. The periodic tick covers anything no event reported.
 
 use drover_core::DroverService;
 use std::collections::BTreeSet;
@@ -85,11 +85,7 @@ pub(crate) async fn drive_loop(
 fn drive(svc: &DroverService, target: &Target, actor: &str) {
     match target {
         Target::All => drop(svc.drive_now(None, actor)),
-        Target::Repos(repos) => {
-            for r in repos {
-                drop(svc.drive_now(Some(r), actor));
-            }
-        }
+        Target::Repos(repos) => drop(svc.drive_kicked(repos, actor)),
     }
 }
 

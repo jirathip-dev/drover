@@ -21,6 +21,7 @@ pub mod ratchet;
 pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
+mod schedule;
 pub mod self_update;
 pub mod service;
 pub(crate) mod setup_runner;
@@ -74,6 +75,7 @@ mod tests {
     mod stage_approval;
     mod stage_rounds;
     mod status_accounts;
+    mod status_projection;
     mod update;
 
     use crate::config::{Config, ProviderKind, RepoConfig};

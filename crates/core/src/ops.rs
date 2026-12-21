@@ -127,14 +127,13 @@ fn last_mirrored_sha(svc: &DroverService, repo: &str, remote_url: &str, branch: 
 
 /// Push configured mirrors for one or all attached Anvil repos (with leak check).
 pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
-    let cfg_all = svc.config_snapshot()?;
-    let targets = cfg_all.target_repos(repo)?;
+    let (cfg_all, schedule) = svc.scheduling_snapshot()?;
+    let targets = schedule.mirror_sync.targets(&cfg_all, repo, |rcfg| {
+        !rcfg.mirror.is_empty() && rcfg.provider == ProviderKind::Anvil
+    })?;
     let mut results = Vec::new();
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
-        if rcfg.mirror.is_empty() || rcfg.provider != ProviderKind::Anvil {
-            continue;
-        }
         let ah = AnvilHost::from_config(rcfg)?;
         for m in &rcfg.mirror {
             for br in resolve_mirror_branches(rcfg, &m.branch) {
@@ -1902,6 +1901,7 @@ fn run_cmd_job(
 }
 
 /// List `(repo, job)` pairs for every enabled ratchet job currently due on unpaused repos.
+/// This preflight is read-only. Only the runner holding the ratchet lock advances the cursor.
 pub(crate) fn list_due_ratchet_jobs(
     svc: &DroverService,
     force: bool,
@@ -1943,14 +1943,13 @@ pub(crate) fn run_due_ratchet_jobs(
     repo: Option<&str>,
     actor: &str,
 ) -> Result<Vec<JobRunReport>> {
-    let cfg_all = svc.config_snapshot()?;
-    let targets = cfg_all.target_repos(repo)?;
+    let (cfg_all, schedule) = svc.scheduling_snapshot()?;
+    let targets = schedule
+        .ratchets
+        .targets(&cfg_all, repo, |rcfg| !rcfg.paused || force)?;
     let mut reports = Vec::new();
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
-        if rcfg.paused && !force {
-            continue;
-        }
         for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
             if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
                 let Some(_running) = svc.try_reserve_running_job(&name, &jname) else {
@@ -1979,8 +1978,8 @@ pub(crate) fn run_due_non_ratchet_jobs(
     repo: Option<&str>,
     actor: &str,
 ) -> Result<Vec<JobRunReport>> {
-    let cfg_all = svc.config_snapshot()?;
-    let targets = cfg_all.target_repos(repo)?;
+    let (cfg_all, schedule) = svc.scheduling_snapshot()?;
+    let targets = schedule.jobs.targets(&cfg_all, repo, |rcfg| !rcfg.paused || force)?;
 
     // Always harvest finished/stalled job lanes on every tick even when no agent job is due.
     drop(svc.harvest_job_lanes_now(actor));
@@ -1988,9 +1987,6 @@ pub(crate) fn run_due_non_ratchet_jobs(
     let mut reports = Vec::new();
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
-        if rcfg.paused && !force {
-            continue;
-        }
         let noop_harvest = |_: &[String]| {};
         let ctx = JobRunCtx {
             svc,

@@ -73,94 +73,44 @@ pub async fn serve(
     ));
 
     if drive_interval_secs > 0 {
-        let mirror_secs = service.config_snapshot().map_or(3600, |c| c.mirror_push_secs);
-        if mirror_secs > 0 {
-            let svc = Arc::clone(&service);
-            let tx = events_tx.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(mirror_secs));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                interval.tick().await; // skip immediate boot burst
-                loop {
-                    interval.tick().await;
-                    let s = Arc::clone(&svc);
-                    drop(tokio::task::spawn_blocking(move || s.sync_mirrors(None, "daemon")).await);
-                    drop(tx.send(()));
-                }
-            });
+        if cfg.mirror_push_secs > 0 {
+            spawn_periodic(
+                &service,
+                &events_tx,
+                Duration::from_secs(cfg.mirror_push_secs),
+                None,
+                |s| {
+                    drop(s.sync_mirrors(None, "daemon"));
+                },
+            );
         }
-
-        let watch_secs = service.config_snapshot().map_or_else(
-            |_| drover_core::config::Config::default().mirror_watch_secs,
-            |c| c.mirror_watch_secs,
-        );
-        if watch_secs > 0 {
-            let svc = Arc::clone(&service);
-            let tx = events_tx.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(watch_secs));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                interval.tick().await; // skip immediate boot burst
-                loop {
-                    interval.tick().await;
-                    let s = Arc::clone(&svc);
-                    match tokio::task::spawn_blocking(move || s.watch_mirrors(None, "daemon")).await {
-                        Ok(Ok(reports)) => {
-                            for r in reports.iter().filter(|r| r.status == "error") {
-                                eprintln!(
-                                    "mirror watch {} {} {} {}: {}",
-                                    r.repo, r.mirror, r.kind, r.target, r.detail
-                                );
-                            }
+        if cfg.mirror_watch_secs > 0 {
+            spawn_periodic(
+                &service,
+                &events_tx,
+                Duration::from_secs(cfg.mirror_watch_secs),
+                Some("mirror watch"),
+                |s| match s.watch_mirrors(None, "daemon") {
+                    Ok(reports) => {
+                        for r in reports.iter().filter(|r| r.status == "error") {
+                            eprintln!(
+                                "mirror watch {} {} {} {}: {}",
+                                r.repo, r.mirror, r.kind, r.target, r.detail
+                            );
                         }
-                        Ok(Err(e)) => eprintln!("mirror watch pass failed: {e:#}"),
-                        Err(e) => eprintln!("mirror watch pass panicked: {e}"),
                     }
-                    drop(tx.send(()));
-                }
-            });
+                    Err(e) => eprintln!("mirror watch pass failed: {e:#}"),
+                },
+            );
         }
-
-        let svc_hk = Arc::clone(&service);
-        let tx_hk = events_tx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3600));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let s = Arc::clone(&svc_hk);
-                drop(tokio::task::spawn_blocking(move || s.housekeep("daemon")).await);
-                drop(tx_hk.send(()));
-            }
+        spawn_periodic(&service, &events_tx, Duration::from_secs(3600), None, |s| {
+            drop(s.housekeep("daemon"));
         });
-
-        let svc_jobs = Arc::clone(&service);
-        let tx_jobs = events_tx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_mins(15));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let s = Arc::clone(&svc_jobs);
-                drop(tokio::task::spawn_blocking(move || s.run_due_non_ratchet_jobs(false, None, "daemon")).await);
-                drop(tx_jobs.send(()));
-            }
+        spawn_periodic(&service, &events_tx, Duration::from_mins(15), None, |s| {
+            drop(s.run_due_non_ratchet_jobs(false, None, "daemon"));
         });
-
-        let svc_ratchet = Arc::clone(&service);
-        let tx_ratchet = events_tx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_mins(15));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let s = Arc::clone(&svc_ratchet);
-                drop(tokio::task::spawn_blocking(move || s.run_due_ratchet_jobs_if_idle(false, None, "daemon")).await);
-                drop(tx_ratchet.send(()));
-            }
+        spawn_periodic(&service, &events_tx, Duration::from_mins(15), None, |s| {
+            drop(s.run_due_ratchet_jobs_if_idle(false, None, "daemon"));
         });
     }
 
@@ -175,6 +125,31 @@ pub async fn serve(
 
 async fn shutdown_signal() {
     drop(tokio::signal::ctrl_c().await);
+}
+
+fn spawn_periodic(
+    service: &Arc<DroverService>,
+    events_tx: &broadcast::Sender<()>,
+    period: Duration,
+    panic_label: Option<&'static str>,
+    work: fn(&Arc<DroverService>),
+) {
+    let (svc, tx) = (Arc::clone(service), events_tx.clone());
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await; // skip immediate boot burst
+        loop {
+            interval.tick().await;
+            let s = Arc::clone(&svc);
+            if let Err(e) = tokio::task::spawn_blocking(move || work(&s)).await {
+                if let Some(label) = panic_label {
+                    eprintln!("{label} pass panicked: {e}");
+                }
+            }
+            drop(tx.send(()));
+        }
+    });
 }
 
 #[cfg(test)]
