@@ -2,7 +2,7 @@ use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::{
     AgentKeyInfo, AskRecord, EventRecord, IssueStage, LandHold, QueueEntry, RecentDoneItem, SpikeDecision, SpikeState,
     WorkflowState, APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_ANSWERS, PARK_OPTION, REQUEST_REVISIONS_OPTION,
-    ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
+    RETRY_IMPL_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -1178,14 +1178,18 @@ impl Store {
     /// Persist `FlowAction::Wait`'s waiting reason (and matched PR metadata) without touching `stage`, `round`,
     /// `lane`, `workflow`, `position`, or `blocked_by`, and aborting if the row was concurrently deleted, changed
     /// stage (e.g. `answer_ask` or park/unpark), or had its open ask answered.
+    ///
+    /// When `reset_for_new_pr` is true and the row's `pr_number` is changing (an open PR was just observed), also
+    /// reset `round = 0` and clear pre-PR impl retry state inside `fresh.workflow` while preserving concurrent notes.
     pub(crate) fn queue_save_drive_wait(
         &self,
         entry: &QueueEntry,
         expected_stage: IssueStage,
         require_open_ask: bool,
+        reset_for_new_pr: bool,
     ) -> Result<bool> {
         self.in_immediate_tx(|s| {
-            let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
+            let Some(mut fresh) = s.queue_get(&entry.repo, entry.issue)? else {
                 return Ok(false);
             };
             if fresh.stage != expected_stage {
@@ -1194,26 +1198,46 @@ impl Store {
             if require_open_ask && !s.has_open_ask(&entry.repo, entry.issue)? {
                 return Ok(false);
             }
-            let updated = s.conn.execute(
-                "UPDATE queue_items SET
-                    pr_number = ?3,
-                    pr_url = ?4,
-                    head_sha = ?5,
-                    last_verdict = ?6,
-                    waiting = ?7,
-                    updated_at = ?8
-                 WHERE repo = ?1 AND issue = ?2",
-                params![
-                    entry.repo,
-                    i64::try_from(entry.issue).unwrap_or(0),
-                    entry.pr_number.map(|n| i64::try_from(n).unwrap_or(0)),
-                    entry.pr_url,
-                    entry.head_sha,
-                    entry.last_verdict,
-                    entry.waiting,
-                    entry.updated_at,
-                ],
-            )?;
+            let pr_num = entry.pr_number.map(|n| i64::try_from(n).unwrap_or(0));
+            let issue_i64 = i64::try_from(entry.issue).unwrap_or(0);
+            let updated = if reset_for_new_pr && fresh.pr_number != entry.pr_number {
+                fresh.workflow.clear_impl_retry();
+                let workflow_json = serde_json::to_string(&fresh.workflow)?;
+                s.conn.execute(
+                    "UPDATE queue_items SET
+                        round = 0, pr_number = ?3, pr_url = ?4, head_sha = ?5,
+                        last_verdict = ?6, waiting = ?7, updated_at = ?8, workflow = ?9
+                     WHERE repo = ?1 AND issue = ?2",
+                    params![
+                        entry.repo,
+                        issue_i64,
+                        pr_num,
+                        entry.pr_url,
+                        entry.head_sha,
+                        entry.last_verdict,
+                        entry.waiting,
+                        entry.updated_at,
+                        workflow_json,
+                    ],
+                )?
+            } else {
+                s.conn.execute(
+                    "UPDATE queue_items SET
+                        pr_number = ?3, pr_url = ?4, head_sha = ?5,
+                        last_verdict = ?6, waiting = ?7, updated_at = ?8
+                     WHERE repo = ?1 AND issue = ?2",
+                    params![
+                        entry.repo,
+                        issue_i64,
+                        pr_num,
+                        entry.pr_url,
+                        entry.head_sha,
+                        entry.last_verdict,
+                        entry.waiting,
+                        entry.updated_at,
+                    ],
+                )?
+            };
             Ok(updated > 0)
         })
     }
@@ -1454,7 +1478,7 @@ impl Store {
     /// an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
     pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
         self.in_immediate_tx(|s| {
-            let entry = s
+            let mut entry = s
                 .queue_get(repo, issue)?
                 .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
             let (from, to) = if parked {
@@ -1474,10 +1498,20 @@ impl Store {
             }
             let waiting = parked.then(|| format!("parked by {actor}"));
             let issue_i64 = i64::try_from(issue).unwrap_or(0);
-            s.conn.execute(
-                "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3 WHERE repo = ?4 AND issue = ?5",
-                params![to.as_str(), waiting, Self::now_ts(), repo, issue_i64],
-            )?;
+            if !parked && entry.pr_number.is_none() {
+                entry.workflow.clear_impl_retry();
+                let workflow_json = serde_json::to_string(&entry.workflow)?;
+                s.conn.execute(
+                    "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3, workflow = ?4
+                     WHERE repo = ?5 AND issue = ?6",
+                    params![to.as_str(), waiting, Self::now_ts(), workflow_json, repo, issue_i64],
+                )?;
+            } else {
+                s.conn.execute(
+                    "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3 WHERE repo = ?4 AND issue = ?5",
+                    params![to.as_str(), waiting, Self::now_ts(), repo, issue_i64],
+                )?;
+            }
             let kind = if parked { "parked" } else { "unparked" };
             s.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
             Ok(true)
@@ -1812,6 +1846,9 @@ impl Store {
         } else {
             if is_round_grant_answer(resolved, &ask.options) && self.is_drive_owned(&ask.id)? {
                 entry.round = entry.round.saturating_sub(1);
+            }
+            if is_retry_impl_answer(resolved) && self.is_drive_owned(&ask.id)? {
+                entry.workflow.clear_impl_retry();
             }
             if let Some(stage) =
                 PreImplStage::from_role(&ask.kind).filter(|_| ask.options.iter().any(|o| o == APPROVE_STAGE_OPTION))
@@ -2241,6 +2278,11 @@ pub(crate) fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
     options
         .iter()
         .any(|o| o.trim().eq_ignore_ascii_case(a) && offers_round(o))
+}
+
+/// An ask answer that explicitly retries a pre-PR `impl` lane (trimmed, case-insensitive).
+fn is_retry_impl_answer(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case(RETRY_IMPL_OPTION)
 }
 
 fn hash_token(token: &str) -> String {

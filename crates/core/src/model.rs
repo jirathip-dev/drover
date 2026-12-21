@@ -22,6 +22,8 @@ pub(crate) const APPROVE_STAGE_OPTION: &str = "Approve and continue";
 pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 /// Lowercase phrases that mark an ask option as granting an extra fix round, whatever the rest of its wording.
 pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
+/// Ask option that retries a pre-PR `impl` lane after attempts end without opening a PR.
+pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -235,6 +237,28 @@ pub struct WorkflowState {
     /// branch, never a PR, review or merge (drover#2, `docs/architecture/spike-lane.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spike: Option<SpikeState>,
+    /// Pre-PR `impl` lane attempts that ended without opening a PR (separate from post-PR fix/review `round`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub impl_attempts: u32,
+    /// Unix timestamp (seconds) before which a quickly exited pre-PR `impl` lane waits before respawning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_retry_after: Option<i64>,
+    /// Unix timestamp (seconds) when the current or last `impl` lane was spawned, used to detect quick exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_started_at: Option<i64>,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+impl WorkflowState {
+    /// Reset pre-PR `impl` retry counters and backoff once an open PR is observed or the owner retries impl.
+    pub(crate) fn clear_impl_retry(&mut self) {
+        self.impl_attempts = 0;
+        self.impl_retry_after = None;
+        self.impl_started_at = None;
+    }
 }
 
 /// Ask option that promotes a finished spike: its proposed issues are filed fresh.

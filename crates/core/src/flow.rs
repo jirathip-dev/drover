@@ -26,6 +26,8 @@ pub struct IssueFacts {
     pub behind: bool,
     /// An earlier-queued open PR touches the same files and `serialize_overlaps` is on.
     pub overlap: Option<Overlap>,
+    /// Current unix timestamp (seconds) used to evaluate pre-PR impl retry backoff deterministically.
+    pub now: i64,
 }
 
 /// An earlier-queued open PR that changes some of the same files as this one.
@@ -468,11 +470,14 @@ fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     })
 }
 
+/// Prefix of the `waiting` text when a PR's review is held behind an overlapping earlier PR.
+pub(crate) const OVERLAP_WAIT_PREFIX: &str = "held behind #";
+
 /// Human-readable wait reason when a PR's review is held behind an overlapping earlier PR.
 #[must_use]
 pub(crate) fn overlap_wait_reason(overlap: &Overlap) -> String {
     format!(
-        "held behind #{} (both PRs change {}); review waits until it lands",
+        "{OVERLAP_WAIT_PREFIX}{} (both PRs change {}); review waits until it lands",
         overlap.issue,
         overlap.files.join(", ")
     )
@@ -565,10 +570,18 @@ fn start_work(facts: &IssueFacts, can_start_new: bool) -> FlowAction {
             reason: "in-flight cap reached".into(),
         };
     }
-    match facts.pre_impl {
-        Some(stage) => FlowAction::SpawnPreImpl { stage },
-        None => FlowAction::SpawnImpl,
+    if let Some(stage) = facts.pre_impl {
+        return FlowAction::SpawnPreImpl { stage };
     }
+    if let Some(retry_after) = facts.entry.workflow.impl_retry_after {
+        if facts.now < retry_after {
+            let secs = retry_after.saturating_sub(facts.now);
+            return FlowAction::Wait {
+                reason: format!("impl retry backoff ({secs}s remaining)"),
+            };
+        }
+    }
+    FlowAction::SpawnImpl
 }
 
 fn parse_verdict(at: Option<&str>, verdict: Option<&str>, stage: u8) -> Option<Verdict> {

@@ -31,10 +31,11 @@ fn review_converges_only_from_round_five() -> Result<()> {
             ..RepoConfig::default()
         })?;
         let issue = host.create_issue("Parse rows", "AC", &[])?;
+        let pr = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
         let mut entry = svc.queue_add("demo", issue.number, "test")?;
+        entry.pr_number = Some(pr.number);
         entry.round = round;
         svc.with_store(|s| s.queue_upsert(&entry))?;
-        let pr = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
         let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|l| l.prompt.clone()))?;

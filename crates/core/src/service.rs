@@ -976,14 +976,7 @@ impl DroverService {
             let approval = asks.iter().filter(|a| a.kind == "approval").count();
             let owner = asks.iter().filter(|a| a.kind == "owner" || a.kind == "fleet").count();
             let entries = store.queue_list(None, false)?;
-            let rate_limited = entries
-                .iter()
-                .filter(|e| {
-                    e.waiting
-                        .as_deref()
-                        .is_some_and(|w| w.to_lowercase().contains("rate") || w.to_lowercase().contains("limit"))
-                })
-                .count();
+            let rate_limited = count_rate_limited(&entries, &active_lanes);
             let in_progress = entries.iter().filter(|e| e.stage.is_in_flight()).count();
             let queued = entries.iter().filter(|e| e.stage == IssueStage::Queued).count();
             let in_flight = entries
@@ -2797,6 +2790,95 @@ fn acquire_job_lanes_lock(root: &Path) -> Result<std::fs::File> {
     file.lock()
         .map_err(|e| anyhow!("lock job lanes {}: {e}", path.display()))?;
     Ok(file)
+}
+
+/// Exact phrases (word-bounded, excluding path segments) that identify a rate-limit wait state.
+const RATE_LIMIT_PHRASES: [&str; 10] = [
+    "rate-limited",
+    "rate-limiting",
+    "rate-limit",
+    "rate limited",
+    "rate limiting",
+    "rate limit",
+    "rate_limited",
+    "rate_limit",
+    "ratelimited",
+    "ratelimit",
+];
+
+fn is_non_rate_limit_wait(lower: &str) -> bool {
+    lower.starts_with(crate::flow::OVERLAP_WAIT_PREFIX)
+        || (lower.starts_with("merging ") && lower.contains(" conflicts in "))
+        || lower.starts_with("refused:")
+}
+
+fn is_identifier_or_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'_' | b'-')
+}
+
+fn is_before_phrase_boundary(b: u8) -> bool {
+    !is_identifier_or_path_byte(b) && b != b'.'
+}
+
+fn is_after_phrase_boundary(bytes: &[u8], end: usize) -> bool {
+    match bytes.get(end).copied() {
+        None => true,
+        // Allow sentence-ending periods (e.g. "rate-limited." or "rate-limit..."), but reject extensions/identifiers
+        // such as "rate-limit.md" or "rate-limit.1".
+        Some(b'.') => bytes
+            .get(end + 1)
+            .copied()
+            .is_none_or(|next| !is_identifier_or_path_byte(next)),
+        Some(b) => !is_identifier_or_path_byte(b),
+    }
+}
+
+fn contains_bounded_phrase(haystack: &str, phrase: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(phrase)) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || bytes
+                .get(idx.saturating_sub(1))
+                .copied()
+                .is_some_and(is_before_phrase_boundary);
+        let end = idx + phrase.len();
+        let after_ok = is_after_phrase_boundary(bytes, end);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Whether a queue entry's `waiting` text explicitly describes a rate-limit wait, avoiding false positives on
+/// overlap/conflict file lists (e.g. `crates/`, `rate-limit.md`) or bare `"limit"`.
+#[must_use]
+pub(crate) fn is_rate_limit_waiting(waiting: &str) -> bool {
+    let lower = waiting.trim().to_ascii_lowercase();
+    if is_non_rate_limit_wait(&lower) {
+        return false;
+    }
+    RATE_LIMIT_PHRASES
+        .iter()
+        .any(|phrase| contains_bounded_phrase(&lower, phrase))
+}
+
+fn count_rate_limited(entries: &[QueueEntry], active_lanes: &[LaneInfo]) -> usize {
+    let rate_limited_lanes: HashSet<&str> = active_lanes
+        .iter()
+        .filter(|l| l.state == "rate-limited")
+        .map(|l| l.name.as_str())
+        .collect();
+    entries
+        .iter()
+        .filter(|e| {
+            e.lane.as_deref().is_some_and(|n| rate_limited_lanes.contains(n))
+                || e.waiting.as_deref().is_some_and(is_rate_limit_waiting)
+        })
+        .count()
 }
 
 fn active_in_flight_cap(cfg: &Config) -> usize {

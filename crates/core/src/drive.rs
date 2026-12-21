@@ -10,7 +10,7 @@ use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
     AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict,
-    FLEET_SCOPE, PARK_OPTION,
+    FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
@@ -967,11 +967,120 @@ fn open_stage_approval(
     Ok(())
 }
 
-/// Record a finished `impl` or `fix` lane, escalating atomically with the queue update once `max_rounds` impl
-/// attempts end without opening a PR.
+/// An `impl` lane exiting in fewer than this many seconds without opening a PR is treated as a quick crash and
+/// backed off before respawning so transient infra failures do not burn all attempts immediately.
+pub(crate) const IMPL_FAST_EXIT_SECS: i64 = 120;
+
+/// Exponential backoff delays (seconds) for quick pre-PR `impl` exits: 30s -> 1m -> 2m -> 5m (capped).
+pub(crate) const IMPL_RETRY_BACKOFF_SECS: [i64; 4] = [30, 60, 120, 300];
+
+/// Backoff delay (seconds) for `attempts` quick pre-PR `impl` exits, or `None` when the lane ran at least
+/// [`IMPL_FAST_EXIT_SECS`] (not a quick crash).
+#[must_use]
+pub(crate) fn impl_retry_backoff_secs(attempts: u32, elapsed_secs: Option<i64>) -> Option<i64> {
+    if attempts == 0 || elapsed_secs.is_some_and(|e| e >= IMPL_FAST_EXIT_SECS) {
+        return None;
+    }
+    let last = IMPL_RETRY_BACKOFF_SECS.len().saturating_sub(1);
+    let idx = usize::try_from(attempts.saturating_sub(1)).unwrap_or(last).min(last);
+    IMPL_RETRY_BACKOFF_SECS.get(idx).copied()
+}
+
+/// Reliable terminal-state timestamp (unix seconds) for a finished lane, or `None` when the exit time is unknown or
+/// unreliable (for example a lost process reaped after a Shed restart without an exit status, or an `asleep` session
+/// whose `since` records hibernation rather than turn completion).
+#[must_use]
+fn impl_terminal_ts(lane: &LaneInfo) -> Option<i64> {
+    match lane.state.as_str() {
+        "done" => lane.since,
+        "exited" | "gone" if lane.exit.is_some() => lane.since,
+        _ => None,
+    }
+}
+
+/// Host PR snapshot for a single drive tick, refreshed once after Shed's lane listing before any pre-PR `impl`
+/// failure or escalation is recorded against potentially stale PR data.
+struct PrSnapshot<'a> {
+    host: &'a dyn RepoHost,
+    prs: Vec<HostPr>,
+    refreshed_after_lanes: bool,
+}
+
+impl PrSnapshot<'_> {
+    fn has_open_pr(&self, entry: &QueueEntry) -> bool {
+        entry
+            .pr_number
+            .and_then(|n| {
+                self.prs
+                    .iter()
+                    .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
+            })
+            .is_some()
+            || match_pr_for_issue(entry.issue, &self.prs).is_some()
+    }
+
+    /// Check whether `entry` has an open PR, refreshing from the host once after `list_lanes` before treating an
+    /// `impl` lane as having ended without opening a PR.
+    fn has_open_pr_for_impl_harvest(&mut self, entry: &QueueEntry) -> Result<bool> {
+        if self.has_open_pr(entry) {
+            return Ok(true);
+        }
+        if entry.stage == IssueStage::Impl && !self.refreshed_after_lanes {
+            self.prs = self.host.list_prs(false)?;
+            self.refreshed_after_lanes = true;
+            return Ok(self.has_open_pr(entry));
+        }
+        Ok(false)
+    }
+}
+
+/// Update pre-PR `impl` retry counters and backoff when an `impl` lane finishes without opening a PR.
+/// Uses `ended_at` (a reliable terminal-state timestamp) rather than harvest time so delayed harvests never bypass
+/// quick-crash backoff; unknown exit times (`None`) are handled conservatively with backoff.
+/// Returns `(escalation_prompt, backoff_secs)`.
+fn record_impl_no_pr(
+    repo_name: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    ended_at: Option<i64>,
+    max_rounds: u32,
+    report: &mut DriveReport,
+) -> (Option<String>, Option<i64>) {
+    entry.workflow.impl_attempts = entry.workflow.impl_attempts.saturating_add(1);
+    let attempts = entry.workflow.impl_attempts;
+    let elapsed = entry
+        .workflow
+        .impl_started_at
+        .zip(ended_at)
+        .map(|(started, ended)| ended.min(entry.updated_at).saturating_sub(started));
+    entry.workflow.impl_started_at = None;
+    if attempts >= max_rounds {
+        entry.workflow.impl_retry_after = None;
+        let prompt = format!(
+            "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {attempts} attempt(s) — how should we proceed?",
+            entry.issue
+        );
+        return (Some(prompt), None);
+    }
+    let backoff = impl_retry_backoff_secs(attempts, elapsed);
+    if let Some(delay) = backoff {
+        entry.workflow.impl_retry_after = Some(entry.updated_at.saturating_add(delay));
+        entry.waiting = Some(format!("impl retry backoff ({delay}s remaining)"));
+        report.actions.push(format!(
+            "{repo_name}#{}: impl lane {lane_name} ended without opening a PR (attempt {attempts}/{max_rounds}); backing off {delay}s",
+            entry.issue
+        ));
+    } else {
+        entry.workflow.impl_retry_after = None;
+    }
+    (None, backoff)
+}
+
+/// Record a finished `impl` or `fix` lane, escalating atomically with the queue update once `max_rounds` pre-PR
+/// impl attempts end without opening a PR.
 #[allow(
     clippy::too_many_arguments,
-    reason = "harvest helper updates store, entry, and newly opened asks"
+    reason = "harvest helper updates store, entry, PR snapshot, report, and newly opened asks"
 )]
 fn harvest_impl_or_fix(
     store: StoreAccess<'_>,
@@ -979,45 +1088,42 @@ fn harvest_impl_or_fix(
     actor: &str,
     entry: &mut QueueEntry,
     lane_name: &str,
-    all_prs: &[HostPr],
+    ended_at: Option<i64>,
+    pr_snapshot: &mut PrSnapshot<'_>,
     max_rounds: u32,
+    report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
-    let has_open_pr = entry
-        .pr_number
-        .and_then(|n| {
-            all_prs
-                .iter()
-                .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
-        })
-        .is_some()
-        || match_pr_for_issue(entry.issue, all_prs).is_some();
-    let mut prompt = String::new();
-    let options = ["Retry impl lane".to_string(), PARK_OPTION.to_string()];
-    let escalate = if entry.stage == IssueStage::Impl && !has_open_pr {
-        entry.round += 1;
-        if entry.round >= max_rounds {
-            prompt = format!(
-                "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {} attempt(s) — how should we proceed?",
-                entry.issue, entry.round
-            );
-            true
-        } else {
-            false
-        }
+    let has_open_pr = pr_snapshot.has_open_pr_for_impl_harvest(entry)?;
+    let options = [RETRY_IMPL_OPTION.to_string(), PARK_OPTION.to_string()];
+    let (prompt, backoff_secs) = if entry.stage == IssueStage::Impl && !has_open_pr {
+        record_impl_no_pr(repo_name, entry, lane_name, ended_at, max_rounds, report)
     } else {
-        false
+        if entry.stage == IssueStage::Impl && has_open_pr {
+            entry.workflow.clear_impl_retry();
+        }
+        (None, None)
     };
-    let pending = escalate.then_some(PendingDriveAsk::Standard {
+    let pending = prompt.as_deref().map(|question| PendingDriveAsk::Standard {
         kind: "owner",
-        question: &prompt,
+        question,
         options: &options,
         waiting: Some("waiting on owner ask"),
     });
-    let event_stage = if escalate { IssueStage::WaitingAsk } else { entry.stage };
+    let event_stage = if pending.is_some() {
+        IssueStage::WaitingAsk
+    } else {
+        entry.stage
+    };
     let ev = (
         "lane-ended",
-        json!({"lane": lane_name, "stage": event_stage.as_str(), "has_open_pr": has_open_pr}),
+        json!({
+            "lane": lane_name,
+            "stage": event_stage.as_str(),
+            "has_open_pr": has_open_pr,
+            "impl_attempts": entry.workflow.impl_attempts,
+            "backoff_secs": backoff_secs,
+        }),
     );
     if let Some((ask, created)) =
         store.with(|s| s.queue_save_drive_with_ask(entry, pending, Some(lane_name), &[ev], actor))?
@@ -1025,6 +1131,53 @@ fn harvest_impl_or_fix(
         if created {
             opened_asks.push(ask);
         }
+    }
+    Ok(())
+}
+
+/// Handle a tracked lane confirmed missing from Shed: scrub verify HARs if needed, clear the stale lane reference,
+/// and route `impl`/`fix` lanes through [`harvest_impl_or_fix`] so missing impl lanes obey retry limits and backoff.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "missing-lane harvest helper threads context, store, host, worktrees, entry, PRs, and report"
+)]
+fn harvest_missing_lane(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: StoreAccess<'_>,
+    host: &dyn RepoHost,
+    worktrees: &dyn WorktreeManager,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    pr_snapshot: &mut PrSnapshot<'_>,
+    report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<()> {
+    // Lane disappeared from shed — scrub/harvest any verify HARs before clearing stale reference so flow can recover.
+    if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
+        if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
+            harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report);
+        }
+    }
+    entry.lane = None;
+    entry.updated_at = Store::now_ts();
+    if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
+        // Exit time is unknown for a vanished lane, so pass `None` to apply crash backoff conservatively.
+        harvest_impl_or_fix(
+            store,
+            repo_name,
+            actor,
+            entry,
+            lane_name,
+            None,
+            pr_snapshot,
+            cfg.max_rounds,
+            report,
+            opened_asks,
+        )?;
+    } else {
+        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[], actor))?;
     }
     Ok(())
 }
@@ -1309,8 +1462,21 @@ pub(crate) fn drive_repo_with_context(
     };
 
     let mut entries = store.with(|s| s.queue_list(Some(repo_name), true))?;
-    let mut all_prs = if cfg.paused { Vec::new() } else { host.list_prs(false)? };
-    let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
+    let initial_prs = if cfg.paused { Vec::new() } else { host.list_prs(false)? };
+    let (live_lanes, lanes_known) = match lanes.list_lanes(Some(repo_name)) {
+        Ok(listed) => (listed, true),
+        Err(err) => {
+            report.actions.push(format!(
+                "{repo_name}: lane listing failed, keeping tracked lanes until shed responds: {err:#}"
+            ));
+            (Vec::new(), false)
+        }
+    };
+    let mut pr_snapshot = PrSnapshot {
+        host,
+        prs: initial_prs,
+        refreshed_after_lanes: false,
+    };
     if cfg.paused {
         paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
         if entries.is_empty() {
@@ -1320,7 +1486,8 @@ pub(crate) fn drive_repo_with_context(
             .iter()
             .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
         {
-            all_prs = host.list_prs(false)?;
+            pr_snapshot.prs = host.list_prs(false)?;
+            pr_snapshot.refreshed_after_lanes = true;
         }
     }
 
@@ -1356,15 +1523,23 @@ pub(crate) fn drive_repo_with_context(
             continue;
         };
         let Some(lane) = lane_by_name.get(&lane_name) else {
-            // Lane disappeared from shed — scrub/harvest any verify HARs before clearing stale reference so flow can recover.
-            if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
-                if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
-                    harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, &mut report);
-                }
+            // Only clear/account for a missing lane when Shed actually answered; a listing failure leaves tracked
+            // lanes untouched so an outage never counts as disappearance or triggers a duplicate respawn.
+            if lanes_known {
+                harvest_missing_lane(
+                    repo_name,
+                    cfg,
+                    store,
+                    host,
+                    worktrees,
+                    actor,
+                    entry,
+                    &lane_name,
+                    &mut pr_snapshot,
+                    &mut report,
+                    opened_asks,
+                )?;
             }
-            entry.lane = None;
-            entry.updated_at = Store::now_ts();
-            store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
             continue;
         };
         if lane.is_live() {
@@ -1384,6 +1559,11 @@ pub(crate) fn drive_repo_with_context(
         } else {
             Vec::new()
         };
+        // Refresh PRs before closing a finished `impl` lane so a host outage leaves the Shed lane and its terminal
+        // timestamp intact for the next tick.
+        if entry.stage == IssueStage::Impl {
+            pr_snapshot.has_open_pr_for_impl_harvest(entry)?;
+        }
         // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
         // opened ask and its `WaitingAsk` queue update.
         if cfg.paused {
@@ -1455,8 +1635,10 @@ pub(crate) fn drive_repo_with_context(
                 actor,
                 entry,
                 &lane_name,
-                &all_prs,
+                impl_terminal_ts(lane),
+                &mut pr_snapshot,
                 cfg.max_rounds,
+                &mut report,
                 opened_asks,
             )?;
         } else {
@@ -1520,6 +1702,7 @@ pub(crate) fn drive_repo_with_context(
         .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
         .count();
 
+    let all_prs = pr_snapshot.prs;
     let snapshot_entries = entries.clone();
     let pr_facts = open_pr_facts(repo_name, cfg, &entries, &all_prs, worktrees);
     let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, f)| (*i, f.files.clone())).collect();
@@ -1560,7 +1743,13 @@ pub(crate) fn drive_repo_with_context(
             }
         }
 
+        let mut pr_just_opened = false;
         if let Some(pr) = &matched_pr {
+            if entry.pr_number.is_none() && pr.state.eq_ignore_ascii_case("open") {
+                pr_just_opened = true;
+                entry.round = 0;
+                entry.workflow.clear_impl_retry();
+            }
             entry.pr_number = Some(pr.number);
             entry.pr_url = Some(pr.url.clone());
             if entry.head_sha.as_deref() != Some(pr.head_sha.as_str()) && entry.stage != IssueStage::Review {
@@ -1582,8 +1771,7 @@ pub(crate) fn drive_repo_with_context(
         let lane_live = entry
             .lane
             .as_ref()
-            .and_then(|name| lane_by_name.get(name))
-            .is_some_and(LaneInfo::is_live);
+            .is_some_and(|name| !lanes_known || lane_by_name.get(name).is_some_and(LaneInfo::is_live));
 
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
@@ -1620,6 +1808,7 @@ pub(crate) fn drive_repo_with_context(
             } else {
                 None
             },
+            now: Store::now_ts(),
         };
 
         // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
@@ -1630,13 +1819,13 @@ pub(crate) fn drive_repo_with_context(
         };
         match action {
             FlowAction::Wait { reason } => {
-                if entry.waiting.as_deref() != Some(reason.as_str()) {
+                if pr_just_opened || entry.waiting.as_deref() != Some(reason.as_str()) {
                     entry.waiting = Some(reason.clone());
                     entry.updated_at = Store::now_ts();
                     let overlap = facts.overlap.as_ref().filter(|o| reason == overlap_wait_reason(o));
                     let require_open_ask = open_ask && reason == "waiting on owner ask";
                     store.with(|s| {
-                        let saved = s.queue_save_drive_wait(entry, loaded_stage, require_open_ask)?;
+                        let saved = s.queue_save_drive_wait(entry, loaded_stage, require_open_ask, pr_just_opened)?;
                         if saved {
                             if let Some(overlap) = overlap {
                                 s.append_event(
@@ -1788,6 +1977,8 @@ pub(crate) fn drive_repo_with_context(
                     |e| {
                         e.waiting = None;
                         e.title = Some(title);
+                        e.workflow.impl_started_at = Some(Store::now_ts());
+                        e.workflow.impl_retry_after = None;
                     },
                     |lane_name| Some(("spawn-impl".into(), json!({"lane": lane_name, "branch": branch}))),
                 )? {

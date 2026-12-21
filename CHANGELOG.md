@@ -24,6 +24,11 @@ All notable changes to this project are documented here. The format follows
   also collect lanes that finish during the pause, leaving active turns alone (#153).
 - Check commands run with drover's own `PATH` first, even after a login profile reorders it (macOS `path_helper`
   put the system `python3` ahead of Homebrew's) (#50).
+- Pre-PR `impl` crash retries now track attempts separately from post-PR fix rounds, apply short exponential backoff
+  (`30s -> 1m -> 2m -> 5m`) on quick exits without a PR, reset on `"Retry impl lane"`, and reset `round` to `0` when
+  an open PR is first observed so pre-PR crash loops never exhaust post-PR fix rounds (#104).
+- `DashboardStats.rate_limited` now matches explicit rate-limit states and phrases instead of bare `"rate"` /
+  `"limit"` substrings, eliminating false positives on overlap-hold paths like `crates/` (#104).
 
 ### Changed
 

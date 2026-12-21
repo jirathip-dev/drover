@@ -139,6 +139,7 @@ impl Case {
                 verify: self.verify,
                 behind: self.behind,
                 overlap: self.overlap.clone(),
+                now: 0,
             },
             true,
             &HashSet::new(),

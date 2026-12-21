@@ -594,7 +594,7 @@ fn assert_stale_wait_and_unpark_guards(svc: &DroverService, issue: u64) -> Resul
     let mut stale_wait_update = stale_waiting;
     stale_wait_update.waiting = Some("waiting on owner ask".into());
     svc.with_store_ro(|s| {
-        assert!(!s.queue_save_drive_wait(&stale_wait_update, IssueStage::WaitingAsk, true)?);
+        assert!(!s.queue_save_drive_wait(&stale_wait_update, IssueStage::WaitingAsk, true, false)?);
         assert!(!s.queue_save_drive(&stale_wait_update)?);
         Ok::<(), anyhow::Error>(())
     })??;
@@ -612,7 +612,7 @@ fn assert_stale_wait_and_unpark_guards(svc: &DroverService, issue: u64) -> Resul
         .ok_or_else(|| anyhow::anyhow!("missing issue"))?;
     assert!(svc.queue_set_parked("demo", issue, false, "owner")?);
     svc.with_store_ro(|s| {
-        assert!(!s.queue_save_drive_wait(&stale_parked, IssueStage::Parked, false)?);
+        assert!(!s.queue_save_drive_wait(&stale_parked, IssueStage::Parked, false, false)?);
         assert!(!s.queue_save_drive(&stale_parked)?);
         Ok::<(), anyhow::Error>(())
     })?

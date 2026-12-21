@@ -57,6 +57,7 @@ mod tests {
     mod har;
     mod heavy_slots;
     mod housekeep;
+    mod impl_retry_and_stats;
     mod job_lanes;
     mod jobs_api;
     mod lane_telemetry;
@@ -191,6 +192,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -412,6 +414,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -479,6 +482,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),
@@ -1010,6 +1014,7 @@ mod tests {
                 verify: verify_role,
                 behind: false,
                 overlap: None,
+                now: 0,
             },
             true,
             &HashSet::new(),

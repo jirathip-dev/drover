@@ -123,35 +123,8 @@ impl ShedRunner {
     }
 
     pub(crate) fn map_terminal(t: TerminalInfo) -> LaneInfo {
-        let flow_state = serde_json::to_value(t.flow.state)
-            .ok()
-            .and_then(|v| v.as_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| if t.live() { "running".into() } else { "exited".into() });
-        let is_active_reported = t.reported.as_ref().is_some_and(|r| {
-            let bg_child_fallback =
-                r.state == "running" && r.note.as_deref().is_some_and(|n| n.starts_with("running: "));
-            !bg_child_fallback
-                && matches!(
-                    r.state.as_str(),
-                    "working" | "running" | "blocked" | "waiting-approval" | "rate-limited"
-                )
-        });
-        let turn_done = t.session.as_ref().and_then(|s| s.turn_ended).is_some() && !is_active_reported;
-        let state = if !t.live() || is_reapable_lane_state(&flow_state) {
-            flow_state
-        } else if turn_done {
-            "done".into()
-        } else if let Some(rep) = t.reported.as_ref() {
-            if rep.state.is_empty() {
-                flow_state
-            } else {
-                rep.state.clone()
-            }
-        } else {
-            flow_state
-        };
+        let (state, since) = terminal_state_and_since(&t);
         let (model, effort, tok_s) = acp_session_telemetry(t.session.as_ref());
-        let since = (t.flow.since > 0).then(|| i64::try_from(t.flow.since).ok()).flatten();
         let rss_bytes = t.resources.map(|r| r.rss_mb.saturating_mul(1024 * 1024));
         let cpu_pct = t.resources.map(|r| r.cpu_pct);
         let branch = t.labels.get("branch").filter(|s| !s.is_empty()).cloned();
@@ -246,6 +219,75 @@ impl ShedRunner {
 #[must_use]
 pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
+}
+
+/// Resolve a Shed terminal's mapped state and `since` timestamp (unix seconds).
+fn terminal_state_and_since(t: &TerminalInfo) -> (String, Option<i64>) {
+    let flow_state = serde_json::to_value(t.flow.state)
+        .ok()
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| if t.live() { "running".into() } else { "exited".into() });
+    let is_active_reported = t.reported.as_ref().is_some_and(|r| {
+        let bg_child_fallback = r.state == "running" && r.note.as_deref().is_some_and(|n| n.starts_with("running: "));
+        !bg_child_fallback
+            && matches!(
+                r.state.as_str(),
+                "working" | "running" | "blocked" | "waiting-approval" | "rate-limited"
+            )
+    });
+    let turn_ended = t
+        .session
+        .as_ref()
+        .and_then(|s| s.turn_ended)
+        .filter(|&ts| ts > 0)
+        .and_then(|ts| i64::try_from(ts).ok());
+    let turn_done = t.session.as_ref().and_then(|s| s.turn_ended).is_some() && !is_active_reported;
+    let flow_terminal = !t.live() || is_reapable_lane_state(&flow_state);
+    let state = if flow_terminal {
+        flow_state
+    } else if turn_done {
+        "done".into()
+    } else if let Some(rep) = t.reported.as_ref() {
+        if rep.state.is_empty() {
+            flow_state
+        } else {
+            rep.state.clone()
+        }
+    } else {
+        flow_state
+    };
+    let flow_since = (t.flow.since > 0).then(|| i64::try_from(t.flow.since).ok()).flatten();
+    let since = terminal_since(&state, flow_terminal, turn_done, flow_since, turn_ended);
+    (state, since)
+}
+
+/// Timestamp (`since`, unix seconds) for a mapped Shed terminal:
+/// - When `turn_done` turns a still-`running` flow into `"done"`, use `turn_ended` rather than the `running` start.
+/// - For terminal flow states (`done`, `exited`, `gone`), prefer the earlier of `turn_ended` and `flow.since` so an
+///   idle delay between turn completion and process exit does not stretch apparent runtime.
+/// - Otherwise preserve `flow.since`.
+fn terminal_since(
+    state: &str,
+    flow_terminal: bool,
+    turn_done: bool,
+    flow_since: Option<i64>,
+    turn_ended: Option<i64>,
+) -> Option<i64> {
+    if flow_terminal {
+        if matches!(state, "done" | "exited" | "gone") {
+            match (turn_ended, flow_since) {
+                (Some(te), Some(fs)) => Some(te.min(fs)),
+                (Some(te), None) => Some(te),
+                (None, fs) => fs,
+            }
+        } else {
+            flow_since
+        }
+    } else if turn_done {
+        turn_ended
+    } else {
+        flow_since
+    }
 }
 
 /// Shed's listing is owner-filtered. Never infer ownership from the name or idleness from an unknown state.
@@ -592,9 +634,12 @@ pub struct FakeLaneState {
     pub accounts: BTreeMap<String, Vec<AccountInfo>>,
 }
 
+type NextListHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
 #[derive(Clone, Default)]
 pub struct FakeLaneRunner {
     pub state: Arc<Mutex<FakeLaneState>>,
+    on_next_list: Arc<Mutex<Option<NextListHook>>>,
 }
 
 impl FakeLaneRunner {
@@ -613,6 +658,7 @@ impl FakeLaneRunner {
             if let Some(l) = s.lanes.get_mut(name) {
                 l.state = "exited".into();
                 l.exit = Some(exit);
+                l.since = Some(crate::db::Store::now_ts());
             }
             s.tails.insert(name.to_string(), output.to_string());
         })
@@ -621,6 +667,14 @@ impl FakeLaneRunner {
 
 impl LaneRunner for FakeLaneRunner {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
+        if let Some(hook) = self
+            .on_next_list
+            .lock()
+            .map_err(|_| anyhow!("fake lane hook lock poisoned"))?
+            .take()
+        {
+            hook()?;
+        }
         if self.with_state(|s| s.fail_list)? {
             return Err(anyhow!("fake lane listing failed"));
         }
@@ -678,6 +732,7 @@ impl LaneRunner for FakeLaneRunner {
         self.with_state(|s| {
             if let Some(lane) = s.lanes.get_mut(name) {
                 lane.state = "done".into();
+                lane.since = Some(crate::db::Store::now_ts());
                 s.stopped.push(name.to_string());
                 Ok(())
             } else {
@@ -750,6 +805,18 @@ pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
 #[must_use]
 pub fn shed_socket_exists(path: &Path) -> bool {
     path.exists()
+}
+
+#[cfg(test)]
+impl FakeLaneRunner {
+    pub(crate) fn on_next_list(&self, hook: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+        let mut guard = self
+            .on_next_list
+            .lock()
+            .map_err(|_| anyhow!("fake lane hook lock poisoned"))?;
+        *guard = Some(Box::new(hook));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1363,6 +1430,64 @@ mod tests {
             let parsed: Value = serde_json::from_str(json_line)?;
             assert_eq!(parsed.get("prompt").and_then(Value::as_str), Some(expected));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn map_terminal_uses_turn_ended_for_running_turn_done_and_terminal_states() -> Result<()> {
+        let server = Server::start()?;
+        let name = "drv-drover-104-impl";
+        seed_terminal(&server, name, drover_labels())?;
+
+        // Still `Life::Running` with `turn_ended` set: `since` must be `turn_ended`, not the `Running` start time.
+        let session: AcpSession = serde_json::from_value(json!({ "id": "s1", "turn_ended": 1_700_000_005 }))?;
+        let term = server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow = Flow {
+                state: Life::Running,
+                since: 1_700_000_000,
+                row: String::new(),
+                stuck: None,
+            };
+            t.reported = None;
+            t.pid = Some(1);
+            t.session = Some(session);
+            Ok::<_, anyhow::Error>(t.clone())
+        })?;
+        let lane = ShedRunner::map_terminal(term);
+        assert_eq!(lane.state, "done");
+        assert_eq!(lane.since, Some(1_700_000_005));
+
+        // `turn_ended == 0` under `Life::Running` must map `since` to `None`, never the `Running` start time.
+        let zero_session: AcpSession = serde_json::from_value(json!({ "id": "s2", "turn_ended": 0 }))?;
+        let zero_term = server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow.since = 1_700_000_000;
+            t.session = Some(zero_session);
+            Ok::<_, anyhow::Error>(t.clone())
+        })?;
+        let zero_lane = ShedRunner::map_terminal(zero_term);
+        assert_eq!(zero_lane.state, "done");
+        assert_eq!(zero_lane.since, None);
+
+        // Terminal `Exited` with earlier `turn_ended` prefers `turn_ended` over the later process exit time.
+        let exited_session: AcpSession = serde_json::from_value(json!({ "id": "s3", "turn_ended": 1_700_000_005 }))?;
+        let exited_term = server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.flow = Flow {
+                state: Life::Exited,
+                since: 1_700_000_500,
+                row: String::new(),
+                stuck: None,
+            };
+            t.exit = Some(0);
+            t.pid = None;
+            t.session = Some(exited_session);
+            Ok::<_, anyhow::Error>(t.clone())
+        })?;
+        let exited_lane = ShedRunner::map_terminal(exited_term);
+        assert_eq!(exited_lane.state, "exited");
+        assert_eq!(exited_lane.since, Some(1_700_000_005));
         Ok(())
     }
 }
