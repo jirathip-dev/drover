@@ -2014,6 +2014,7 @@ fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str,
 struct HeavyTickTracker {
     fast_checks: Vec<(i64, u64)>,
     fast_builds: Vec<(i64, u64)>,
+    repairs_since_impl: u32,
 }
 
 impl HeavyTickTracker {
@@ -2035,6 +2036,16 @@ impl HeavyTickTracker {
         self.fast_builds
             .iter()
             .any(|&(pos, iss)| (pos, iss) > (entry.position, entry.issue))
+    }
+
+    /// Only an actual repair grant counts. Credit just the first eligible implementation
+    /// that missed a slot, so one grant cannot turn the whole backlog into priority work.
+    fn missed_builds(&mut self, entry: &QueueEntry, share_with_repairs: bool) -> u32 {
+        if share_with_repairs {
+            std::mem::take(&mut self.repairs_since_impl)
+        } else {
+            u32::from(self.bypassed_by_build(entry))
+        }
     }
 }
 
@@ -2175,7 +2186,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
             any_overlap.is_some(),
             plan.cfg.fast_path_max_files,
         );
-    classify_heavy_action(&decided, planned_entry.round, fast_path_pr)
+    classify_heavy_action(&decided, planned_entry.round, fast_path_pr, plan.cfg.prefer_open_prs())
 }
 
 /// Use the existing fast-path and anti-starvation order within each pool. When
@@ -3017,6 +3028,7 @@ pub(crate) fn drive_repo_with_context(
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
+        let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let gated_by_heavy_build = heavy
             .as_deref()
             .is_some_and(|slots| action_needs_slot(&decided) && !slots.free());
@@ -3028,9 +3040,10 @@ pub(crate) fn drive_repo_with_context(
         match turn.serial_gate(action) {
             FlowAction::Wait { reason } => {
                 if gated_by_heavy_build {
-                    if heavy_tracker.bypassed_by_build(entry) {
-                        entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
-                    }
+                    entry.workflow.heavy_bypasses = entry
+                        .workflow
+                        .heavy_bypasses
+                        .saturating_add(heavy_tracker.missed_builds(entry, share_with_repairs));
                 } else if reason != HEAVY_WAIT {
                     entry.workflow.heavy_bypasses = 0;
                 }
@@ -3233,6 +3246,7 @@ pub(crate) fn drive_repo_with_context(
                 )? {
                     sync_snapshot_entry(&mut snapshot_entries, entry);
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
+                    heavy_tracker.repairs_since_impl = 0;
                     turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
@@ -3588,6 +3602,7 @@ pub(crate) fn drive_repo_with_context(
                     },
                 )? {
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                    heavy_tracker.repairs_since_impl = heavy_tracker.repairs_since_impl.saturating_add(1);
                     if fast_path_pr {
                         heavy_tracker.record_fast_build(entry);
                     }

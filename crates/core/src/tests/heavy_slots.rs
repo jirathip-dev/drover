@@ -1,5 +1,7 @@
 //! Cross-repo heavy build slots shared by `heavy = true` repos (#24).
 
+mod backlog;
+
 use super::{finish, sample_entry};
 
 use crate::config::{Config, ProviderKind, RepoConfig};
