@@ -1,24 +1,48 @@
+#[cfg(any(not(kani), test))]
 use core::fmt;
+#[cfg(any(not(kani), test))]
 use core::str::FromStr;
 
 /// A commit id, parsed once from 40 hex digits in either case.
+#[cfg(any(not(kani), test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(all(kani, feature = "deep"), derive(kani::Arbitrary))]
 pub struct Sha {
     hi: u128,
     lo: u32,
 }
 
-#[cfg(all(kani, not(feature = "deep")))]
+/// Under Kani proof builds (`not(test)`), `grant` only compares `Sha` for equality (`==`). By the
+/// small-model property of equality logic, a domain at least as large as the number of `Sha`
+/// values in the harness (6 in fast mode, 13 in deep mode) is complete and sound while avoiding
+/// 256-bit struct bloat. Test builds (`--tests`) keep the production layout with `FromStr` and
+/// `Display` so unit tests compile under Kani too.
+#[cfg(all(kani, not(test)))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sha(u8);
+
+#[cfg(kani)]
 impl kani::Arbitrary for Sha {
     fn any() -> Self {
-        Sha {
-            hi: 0,
-            lo: kani::any_where(|lo: &u32| *lo < 8),
+        #[cfg(not(feature = "deep"))]
+        const LIMIT: u8 = 8;
+        #[cfg(feature = "deep")]
+        const LIMIT: u8 = 16;
+        let id = kani::any_where(|id: &u8| *id < LIMIT);
+        #[cfg(all(kani, not(test)))]
+        {
+            Sha(id)
+        }
+        #[cfg(all(kani, test))]
+        {
+            Sha {
+                hi: 0,
+                lo: u32::from(id),
+            }
         }
     }
 }
 
+#[cfg(any(not(kani), test))]
 impl FromStr for Sha {
     type Err = ();
 
@@ -34,6 +58,7 @@ impl FromStr for Sha {
     }
 }
 
+#[cfg(any(not(kani), test))]
 impl fmt::Display for Sha {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{:032x}{:08x}", self.hi, self.lo)
@@ -143,16 +168,32 @@ fn reviewed(head: Sha, updates: &[Sha], verdicts: &[Verdict], stages: u8) -> Res
             at_head = Some(v.pass);
         }
     }
-    let updates = if at_head.is_some() {
-        updates.get(..0).unwrap_or(updates)
-    } else {
-        updates
-    };
-    let mut latest = at_head.map(|pass| (0, pass));
+    if let Some(pass) = at_head {
+        return reviewed_at_head(head, verdicts, stages, pass);
+    }
+    reviewed_carried(updates, verdicts, stages)
+}
+
+fn reviewed_at_head(head: Sha, verdicts: &[Verdict], stages: u8, last_pass: bool) -> Result<(), Refused> {
+    if !last_pass {
+        return Err(Refused::VerdictFail { stage: None });
+    }
+    for stage in 0..stages {
+        match latest_at(verdicts, head, stage) {
+            None => return Err(Refused::StaleVerdict { stage: Some(stage) }),
+            Some(false) => return Err(Refused::VerdictFail { stage: Some(stage) }),
+            Some(true) => {}
+        }
+    }
+    Ok(())
+}
+
+fn reviewed_carried(updates: &[Sha], verdicts: &[Verdict], stages: u8) -> Result<(), Refused> {
+    let mut latest = None;
     let mut first_bad = None;
     for stage in 0..stages {
-        let near = nearest(head, updates, verdicts, stage);
-        if let (None, Some((i, pass))) = (at_head, near) {
+        let near = nearest_update(updates, verdicts, stage);
+        if let Some((i, pass)) = near {
             if latest.is_none_or(|(best, _)| i >= best) {
                 latest = Some((i, pass));
             }
@@ -182,10 +223,7 @@ fn latest_at(verdicts: &[Verdict], at: Sha, stage: u8) -> Option<bool> {
     pass
 }
 
-fn nearest(head: Sha, updates: &[Sha], verdicts: &[Verdict], stage: u8) -> Option<(usize, bool)> {
-    if let Some(pass) = latest_at(verdicts, head, stage) {
-        return Some((0, pass));
-    }
+fn nearest_update(updates: &[Sha], verdicts: &[Verdict], stage: u8) -> Option<(usize, bool)> {
     let mut i = 0;
     for at in updates {
         i += 1;

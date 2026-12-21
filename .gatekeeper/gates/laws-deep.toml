@@ -3,5 +3,5 @@ fix = "a law fails only at the deep bounds: rerun with -Z concrete-playback --co
 budget_secs = 1800
 when = "nightly"
 setup = ["rust"]
-run = "{tool:kani} kani -p drover-laws --features deep -Z unstable-options --cbmc-args --unwindset memcmp.0:17"
-paths = ["crates/laws/**"]
+run = "ci/laws-deep.sh {tool:kani}"
+paths = ["crates/laws/**", "ci/laws-deep.sh"]
