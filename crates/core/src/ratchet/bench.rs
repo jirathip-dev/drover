@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn rss_parsers_read_linux_vmhwm_and_macos_time_l_output() -> Result<()> {
+    fn rss_parsers_read_linux_vmhwm_and_macos_time_l_output() {
         let proc_status = "Name:\tdrover\nVmPeak:\t123456 kB\nVmHWM:\t  18432 kB\n";
         assert_eq!(parse_vm_hwm_kib(proc_status), Some(18_432.0));
         assert_eq!(parse_vm_hwm_kib("Name:\tdrover\n"), None);
@@ -712,12 +712,13 @@ mod tests {
         let time_l = "        0.02 real         0.01 user         0.00 sys\n             19922944  maximum resident set size\n                   0  average shared memory size\n";
         assert_eq!(parse_time_l_max_rss_bytes(time_l), Some(19_922_944.0));
         assert_eq!(parse_time_l_max_rss_bytes("no metrics here\n"), None);
+    }
 
-        #[cfg(target_os = "macos")]
-        {
-            let mib = measure_child_peak_rss_mib(Path::new("/usr/bin/true"), &[])?;
-            assert!(mib.is_finite() && mib > 0.0, "macos time -l peak rss={mib}");
-        }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_time_l_measures_child_peak_rss() -> Result<()> {
+        let mib = measure_child_peak_rss_mib(Path::new("/usr/bin/true"), &[])?;
+        assert!(mib.is_finite() && mib > 0.0, "macos time -l peak rss={mib}");
         Ok(())
     }
 
