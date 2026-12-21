@@ -352,20 +352,7 @@ impl Store {
     /// A run that errored (`"status": "error"` or an `"error"` key) is not a completed run: it is skipped, so the
     /// job is retried instead of waiting out its interval. A run that completed with findings still counts.
     pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
-        let mut rows = stmt.query(params![repo, kind])?;
-        while let Some(row) = rows.next()? {
-            let ts: i64 = row.get(0)?;
-            let data: String = row.get(1)?;
-            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-            let errored = v.get("status").and_then(Value::as_str) == Some("error") || v.get("error").is_some();
-            if !errored {
-                return Ok(Some(ts));
-            }
-        }
-        Ok(None)
+        Ok(self.job_history(repo, kind)?.last_completed_ts)
     }
 
     /// Summary of a job's recent event history for scheduling/backoff decisions (ignoring `deferred` runs).
@@ -381,6 +368,9 @@ impl Store {
             let ts: i64 = row.get(0)?;
             let data: String = row.get(1)?;
             let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            if crate::ops::is_ratchet_job_skipped_event(kind, &v) {
+                continue;
+            }
             if v.get("status").and_then(Value::as_str) == Some("deferred") {
                 continue;
             }
@@ -2368,7 +2358,7 @@ fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
 
 // Test-only helpers live at the end of the file: gatekeeper's test-sleeps gate treats every line after a file's
 // first `#[cfg(test)]` as test code.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Store {
     /// Moves `lane`'s last change and its nudge or (re)spawn `secs` into the past.
     pub(crate) fn lane_watch_backdate(&self, lane: &str, secs: i64) -> Result<()> {
@@ -2378,7 +2368,10 @@ impl Store {
         )?;
         Ok(())
     }
+}
 
+#[cfg(test)]
+impl Store {
     /// Moves only `lane`'s last change `secs` into the past.
     pub(crate) fn lane_watch_backdate_silence(&self, lane: &str, secs: i64) -> Result<()> {
         self.conn.execute(

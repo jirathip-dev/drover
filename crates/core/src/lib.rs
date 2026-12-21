@@ -58,6 +58,7 @@ mod tests {
     mod heavy_slots;
     mod housekeep;
     mod job_lanes;
+    mod jobs_api;
     mod lane_telemetry;
     mod liveness;
     mod ops;

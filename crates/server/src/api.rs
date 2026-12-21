@@ -16,6 +16,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
+pub(crate) const DEFAULT_JOB_WATCH_POLL: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<DroverService>,
@@ -23,10 +25,12 @@ pub struct AppState {
     pub ui_dir: Option<PathBuf>,
     /// Drive kicks the daemon's drive loop acts on.
     pub(crate) kicks: Arc<crate::kick::Kicks>,
+    /// Poll cadence for watching spawned agent job lanes so SSE completion updates fire even when `--drive-secs 0`.
+    pub(crate) job_watch_poll: Duration,
 }
 
 impl AppState {
-    pub fn notify(&self) {
+    pub(crate) fn notify(&self) {
         drop(self.events_tx.send(()));
     }
 }
@@ -68,6 +72,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/status", get(status))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/setup", get(setup_snapshot))
+        .route("/api/v1/jobs", get(jobs_list))
+        .route("/api/v1/jobs/{repo}/{job}/run", post(job_run))
         .route("/api/v1/issues", get(all_issues_list))
         .route("/api/v1/queue", get(queue_list).post(queue_add))
         .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
@@ -762,17 +768,185 @@ async fn ops_housekeep(State(st): State<AppState>) -> Result<Json<Value>, ApiErr
     Ok(Json(v))
 }
 
+struct JobLaneWatchTarget {
+    repo: String,
+    job: String,
+    lane_name: String,
+    spawn_seq: Option<i64>,
+    actor: String,
+}
+
+fn spawn_job_lane_watcher(
+    handle: &tokio::runtime::Handle,
+    svc: std::sync::Weak<DroverService>,
+    tx: broadcast::Sender<()>,
+    target: JobLaneWatchTarget,
+    poll_interval: Duration,
+) {
+    let period = poll_interval.max(Duration::from_millis(1));
+    drop(handle.spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(svc_strong) = svc.upgrade() else {
+                break;
+            };
+            let r = target.repo.clone();
+            let j = target.job.clone();
+            let l = target.lane_name.clone();
+            let a = target.actor.clone();
+            let spawn_seq = target.spawn_seq;
+            let outcome =
+                tokio::task::spawn_blocking(move || svc_strong.poll_spawned_job_lane(&r, &j, &l, spawn_seq, &a)).await;
+            match outcome {
+                Ok(Ok(poll)) => {
+                    if poll.notify {
+                        drop(tx.send(()));
+                    }
+                    if poll.done {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }));
+}
+
 async fn ops_jobs_run(State(st): State<AppState>, body: Option<Json<OpsRepoBody>>) -> Result<Json<Value>, ApiError> {
     let (repo, force) = match body {
         Some(Json(b)) => (b.repo, b.force.unwrap_or(false)),
         None => (None, false),
     };
     let svc = Arc::clone(&st.service);
-    let res = tokio::task::spawn_blocking(move || svc.run_due_jobs_nonblocking(force, repo.as_deref(), "http"))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)?;
+    let (res, spawned_targets) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let before_seq = svc.latest_event_seq(repo.as_deref()).unwrap_or(0);
+        let reports = svc.run_due_jobs_nonblocking(force, repo.as_deref(), "http")?;
+        let mut targets = Vec::new();
+        for rep in &reports {
+            if rep.status == "spawned" {
+                let spawn_seq = svc
+                    .find_job_spawn_seq(&rep.repo, &rep.job, &rep.detail, before_seq)
+                    .ok()
+                    .flatten();
+                targets.push(JobLaneWatchTarget {
+                    repo: rep.repo.clone(),
+                    job: rep.job.clone(),
+                    lane_name: rep.detail.clone(),
+                    spawn_seq,
+                    actor: "http".into(),
+                });
+            }
+        }
+        Ok((reports, targets))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
     st.notify();
+    let handle = tokio::runtime::Handle::current();
+    for target in spawned_targets {
+        spawn_job_lane_watcher(
+            &handle,
+            Arc::downgrade(&st.service),
+            st.events_tx.clone(),
+            target,
+            st.job_watch_poll,
+        );
+    }
     let v = serde_json::to_value(res).map_err(ApiError::internal)?;
     Ok(Json(v))
+}
+
+async fn jobs_list(State(st): State<AppState>, Query(q): Query<RepoFilter>) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let repo = q.repo;
+    let jobs = tokio::task::spawn_blocking(move || svc.list_jobs_status(repo.as_deref()))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|err| match err {
+            drover_core::service::JobsListError::UnknownRepo(_) => ApiError::bad_request(err.to_string()),
+            drover_core::service::JobsListError::Internal(msg) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        })?;
+    let v = serde_json::to_value(jobs).map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize, Default)]
+struct JobRunBody {
+    force: Option<bool>,
+    actor: Option<String>,
+}
+
+fn map_job_start_error(err: drover_core::service::JobStartError) -> ApiError {
+    match err {
+        drover_core::service::JobStartError::UnknownRepo(_)
+        | drover_core::service::JobStartError::UnknownJob { .. } => ApiError(StatusCode::NOT_FOUND, err.to_string()),
+        drover_core::service::JobStartError::AlreadyRunning { .. }
+        | drover_core::service::JobStartError::LaneCapReached { .. } => ApiError(StatusCode::CONFLICT, err.to_string()),
+        drover_core::service::JobStartError::Internal(msg) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+fn run_job_permit_background(
+    st: &AppState,
+    permit: drover_core::service::SingleJobPermit,
+    repo: String,
+    job: String,
+    actor: String,
+) {
+    let tx = st.events_tx.clone();
+    let svc_bg = Arc::clone(&st.service);
+    let handle = tokio::runtime::Handle::current();
+    let poll_interval = st.job_watch_poll;
+    drop(tokio::task::spawn_blocking(move || {
+        // Spawned agent lanes run asynchronously until Shed exits or stall reaping harvests them. Watch the spawned
+        // lane so completion SSE updates still fire even when automatic drive ticks and the Shed follower are disabled
+        // (`serve --drive-secs 0`). Any other job lanes harvested during dispatch still notify immediately.
+        let before_seq = svc_bg.latest_event_seq(Some(&repo)).unwrap_or(0);
+        let tx_harvest = tx.clone();
+        match permit.run_notifying(|_| drop(tx_harvest.send(()))) {
+            Ok(rep) if rep.status == "spawned" => {
+                let spawn_seq = svc_bg
+                    .find_job_spawn_seq(&repo, &job, &rep.detail, before_seq)
+                    .ok()
+                    .flatten();
+                let target = JobLaneWatchTarget {
+                    repo,
+                    job,
+                    lane_name: rep.detail,
+                    spawn_seq,
+                    actor,
+                };
+                spawn_job_lane_watcher(&handle, Arc::downgrade(&svc_bg), tx, target, poll_interval);
+            }
+            _ => drop(tx.send(())),
+        }
+    }));
+}
+
+async fn job_run(
+    State(st): State<AppState>,
+    Path((repo, job)): Path<(String, String)>,
+    body: Option<Json<JobRunBody>>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (force, actor) = match body {
+        Some(Json(b)) => (b.force.unwrap_or(true), b.actor.unwrap_or_else(|| "http".into())),
+        None => (true, "http".into()),
+    };
+    let svc = Arc::clone(&st.service);
+    let (r, j, begin_actor) = (repo.clone(), job.clone(), actor.clone());
+    let permit = tokio::task::spawn_blocking(move || svc.begin_single_job(&r, &j, force, &begin_actor))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(map_job_start_error)?;
+    st.notify();
+    run_job_permit_background(&st, permit, repo.clone(), job.clone(), actor);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "repo": repo, "job": job, "started": true })),
+    ))
 }

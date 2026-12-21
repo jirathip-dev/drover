@@ -36,7 +36,6 @@ crates/core/src/worktree.rs: pub fn ensure_issue_worktree: no other crate names 
 crates/core/src/worktree.rs: pub fn run_check_command: no other crate names it
 crates/laws/src/merge.rs: pub fn is_main: no other crate names it
 crates/server/src/api.rs: pub fn bad_request: no other crate names it
-crates/server/src/api.rs: pub fn notify: no other crate names it
 crates/server/src/api.rs: pub fn router: no other crate names it
 crates/server/src/lib.rs: pub fn build_router: only tests name it
 crates/server/src/lib.rs: pub fn build_router_with_ui: no other crate names it

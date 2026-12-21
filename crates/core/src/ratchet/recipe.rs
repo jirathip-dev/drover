@@ -419,6 +419,18 @@ fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Vec<Metric> {
         .collect()
 }
 
+/// Look up `(unit, better)` for `metric` in drover's embedded built-in recipes for `job` (pure in-memory, no I/O).
+pub(crate) fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Better)> {
+    for b in BUILTINS.iter().filter(|b| b.job == job) {
+        if let Ok(parsed) = parse(b.text, b.job) {
+            if let Some(m) = parsed.metrics.into_iter().find(|m| m.name == metric) {
+                return Some((m.unit, m.better));
+            }
+        }
+    }
+    None
+}
+
 /// Resolve `job`'s recipe at `tree` with drover's [`BUILTINS`].
 pub(crate) fn resolve(tree: &dyn Tree, job: &str) -> Result<Resolved> {
     resolve_with(tree, job, BUILTINS)

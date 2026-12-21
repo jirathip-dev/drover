@@ -6,12 +6,29 @@ on the next tick; ratchet jobs wait their full interval after an error so a fail
 minutes (`--force` still retries). `drover jobs ls` lists them; `drover jobs run [--force]` runs the due ones, and
 `drover serve` does so on its own. Paused repos skip jobs unless `--force` is given.
 
+## HTTP API
+
+- `GET /api/v1/jobs` (optional `?repo=<name>`) returns every built-in, configured, and ratchet job across repos from
+  the read-only SQLite connection (never blocked behind `drive()`): schedule (`interval_secs`, `last_run_at`,
+  `next_run_at`, `due`), current `status` (`running` | `ok` | `error` | `skipped` | `never`), `last_summary`,
+  `skip_reason`, live `active_lane` (`drv-<repo>-job-<name>`), `open_issue` (if a ratchet job has an open issue in the
+  queue), and ratchet `metrics` (`{ name, value, prev_value, unit, better, slipped }`). Fails with `500` if Shed
+  cannot list lanes rather than falling back to an empty list, and reports unconfirmed agent spawns as `error`.
+- `POST /api/v1/jobs/{repo}/{job}/run` (optional JSON body `{ "force": true, "actor": "http" }`) validates the repo
+  and job (`404`), rejects a job whose lane or in-process run is already active or an agent job when `max_job_lanes` is
+  full (`409`), surfaces Shed lane-listing failures (`500`), runs only that `(repo, job)` on a background task, returns
+  `202 Accepted` immediately with `{ "ok": true, "repo", "job", "started": true }`, and notifies `/api/v1/stream` on
+  start and actual completion (when an in-process job finishes, a spawn fails, or a spawned agent lane is harvested on
+  exit, failure, or stall).
+
 ## Where jobs run
 
 Each job runs in its own worktree, `<work_dir>/<repo>/job-<name>`, detached at `origin/<integration>`. A clean
-job worktree moves to the latest integration head on each run, and jobs never share a checkout. `drover
-housekeep` keeps job worktrees between runs and removes them only to stay under `worktree_budget_gb`. It never
-removes a worktree that a live lane is using.
+job worktree moves to the latest integration head on each run, and jobs never share a checkout — config validation
+rejects job names that collide after worktree sanitization (for example `lint.fast` and `lint_fast`) as well as
+internal event names (`skipped`, `ratchet`, `harvest-failed`). `drover housekeep` keeps job worktrees between runs
+and removes them only to stay under `worktree_budget_gb`. It never removes a worktree that a live lane or active
+in-process job is using, and synchronizes worktree preparation against in-flight evictions.
 
 ## Agent job lanes
 

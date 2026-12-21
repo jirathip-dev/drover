@@ -151,8 +151,8 @@ pub(crate) fn record_run(
                     None,
                     SEEDED,
                     actor,
-                    &json!({"job": job, "metric": m.metric, "value": m.value, "unit": m.unit, "sha": sha,
-                            "host": host, "why": why}),
+                    &json!({"job": job, "metric": m.metric, "value": m.value, "unit": m.unit, "better": m.better,
+                            "sha": sha, "host": host, "why": why}),
                 )?;
             }
             (Step::Slip, Some(h)) => {
@@ -717,8 +717,8 @@ pub(crate) fn on_merge(
                     Some(issue),
                     MOVED,
                     actor,
-                    &json!({"job": r.job, "metric": r.metric, "from": h.value, "to": r.head, "sha": head_sha,
-                            "host": at.host, "pr": pr}),
+                    &json!({"job": r.job, "metric": r.metric, "from": h.value, "to": r.head, "unit": r.unit,
+                            "better": r.better, "sha": head_sha, "host": at.host, "pr": pr}),
                 )?;
             }
             before => {
@@ -728,8 +728,8 @@ pub(crate) fn on_merge(
                     Some(issue),
                     SEEDED,
                     actor,
-                    &json!({"job": r.job, "metric": r.metric, "value": r.head, "unit": r.unit, "sha": head_sha,
-                            "host": at.host, "why": why}),
+                    &json!({"job": r.job, "metric": r.metric, "value": r.head, "unit": r.unit, "better": r.better,
+                            "sha": head_sha, "host": at.host, "why": why}),
                 )?;
             }
         }

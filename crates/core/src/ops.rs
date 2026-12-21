@@ -7,10 +7,11 @@ use crate::clean::worktree_hold;
 use crate::config::{
     expand_tilde, home_dir, Config, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
 };
-use crate::db::{Store, StoreAccess};
+use crate::db::{JobHistory, Store, StoreAccess};
 use crate::host::anvil::AnvilHost;
 use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
-use crate::model::LaneInfo;
+use crate::model::{EventRecord, LaneInfo};
+use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 use crate::shed::{close_paused_lane, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
@@ -18,8 +19,8 @@ use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -603,6 +604,7 @@ fn housekeep_work_dir(
     live_cwds: Option<&[PathBuf]>,
     now: SystemTime,
     budget_bytes: u64,
+    evict: &mut dyn FnMut(&Path, &Path) -> bool,
     rep: &mut HousekeepReport,
 ) -> Result<()> {
     rep.bytes_before = dir_size_bytes(&cfg.work_dir);
@@ -619,6 +621,9 @@ fn housekeep_work_dir(
             let Some(repo_name) = rdir.file_name().into_string().ok() else {
                 continue;
             };
+            if repo_name.starts_with('.') {
+                continue;
+            }
             prune_repo_worktrees(
                 &repo_name,
                 &repo_path,
@@ -632,7 +637,7 @@ fn housekeep_work_dir(
     }
 
     rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-    trim_worktrees_to_budget(&cfg.work_dir, budget_bytes, &mut idle_candidates, rep);
+    trim_worktrees_to_budget(&cfg.work_dir, budget_bytes, &mut idle_candidates, evict, rep);
     Ok(())
 }
 
@@ -640,8 +645,8 @@ fn housekeep_work_dir(
 /// (holding any with uncommitted or unpushed work in `held`), stale Xcode `DerivedData`, enforce
 /// `worktree_budget_gb`, and emit a `disk-warning` event if `work_dir`'s filesystem exceeds 85% capacity.
 ///
-/// `live_cwds` are the working directories of live lanes: they are never removed. Scheduled job worktrees
-/// (`job-<name>`) are reused run to run, so only the budget removes them.
+/// `live_cwds` are the working directories of live lanes and active in-process jobs: they are never removed.
+/// Scheduled job worktrees (`job-<name>`) are reused run to run, so only the budget removes them.
 pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
     housekeep_at(cfg, store, Some(live_cwds), actor, SystemTime::now())
 }
@@ -650,9 +655,19 @@ pub(crate) fn housekeep_with_access(
     cfg: &Config,
     store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
+    budget_bytes_override: Option<u64>,
+    evict: &mut dyn FnMut(&Path, &Path) -> bool,
     actor: &str,
 ) -> Result<HousekeepReport> {
-    housekeep_at_with_access(cfg, store, live_cwds, actor, SystemTime::now())
+    housekeep_at_with_access(
+        cfg,
+        store,
+        live_cwds,
+        budget_bytes_override,
+        evict,
+        actor,
+        SystemTime::now(),
+    )
 }
 
 pub(crate) fn housekeep_at(
@@ -662,17 +677,21 @@ pub(crate) fn housekeep_at(
     actor: &str,
     now: SystemTime,
 ) -> Result<HousekeepReport> {
-    housekeep_at_with_access(cfg, StoreAccess::Direct(store), live_cwds, actor, now)
+    let mut evict = |base: &Path, wt: &Path| remove_worktree_dir(base, wt);
+    housekeep_at_with_access(cfg, StoreAccess::Direct(store), live_cwds, None, &mut evict, actor, now)
 }
 
 fn housekeep_at_with_access(
     cfg: &Config,
     store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
+    budget_bytes_override: Option<u64>,
+    evict: &mut dyn FnMut(&Path, &Path) -> bool,
     actor: &str,
     now: SystemTime,
 ) -> Result<HousekeepReport> {
-    let budget_bytes = cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024);
+    let budget_bytes =
+        budget_bytes_override.unwrap_or_else(|| cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024));
     let mut rep = HousekeepReport {
         removed_worktrees: Vec::new(),
         bytes_before: 0,
@@ -685,7 +704,7 @@ fn housekeep_at_with_access(
     };
 
     if cfg.work_dir.exists() {
-        housekeep_work_dir(cfg, store, live_cwds, now, budget_bytes, &mut rep)?;
+        housekeep_work_dir(cfg, store, live_cwds, now, budget_bytes, evict, &mut rep)?;
     }
 
     if cfg.derived_data_max_age_hours > 0 {
@@ -726,6 +745,7 @@ fn trim_worktrees_to_budget(
     work_dir: &Path,
     budget_bytes: u64,
     idle_candidates: &mut [(u64, PathBuf, PathBuf)],
+    evict: &mut dyn FnMut(&Path, &Path) -> bool,
     rep: &mut HousekeepReport,
 ) {
     if budget_bytes == 0 || rep.bytes_after <= budget_bytes {
@@ -736,7 +756,7 @@ fn trim_worktrees_to_budget(
         if rep.bytes_after <= budget_bytes {
             break;
         }
-        if remove_worktree_dir(base_clone, wt_path) {
+        if evict(base_clone, wt_path) {
             rep.removed_worktrees.push(wt_path.display().to_string());
             rep.bytes_after = dir_size_bytes(work_dir);
         }
@@ -768,8 +788,8 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
         let rcfg = cfg.repo(name)?;
         out.push(JobInfo {
             repo: name.clone(),
-            job: "nightly".into(),
-            kind: "nightly".into(),
+            job: NIGHTLY_JOB_NAME.into(),
+            kind: NIGHTLY_JOB_NAME.into(),
             interval_secs: 86_400,
             enabled: rcfg.local_nightly,
             builtin: true,
@@ -817,16 +837,791 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
     Ok(out)
 }
 
-/// Whether `[repo.<r>.job.<name>]` overrides a built-in job rather than configuring an agent or command job.
-fn is_builtin_job(name: &str) -> bool {
-    name == rethink::JOB_NAME
-        || name == hotspots::JOB_NAME
-        || name == setup_scan::JOB_NAME
-        || crate::ratchet::job::is_builtin(name)
+/// Reserved built-in name for the repo-level `local_nightly` check job.
+pub(crate) const NIGHTLY_JOB_NAME: &str = "nightly";
+
+/// Job names reserved because `job-<name>` is an internal drover event kind rather than a per-job run log.
+pub(crate) const RESERVED_EVENT_JOB_NAMES: &[&str] = &["skipped", "ratchet", "harvest-failed"];
+
+/// Whether `name` is reserved for an internal `job-<name>` drover event kind.
+#[must_use]
+pub(crate) fn is_reserved_event_job_name(name: &str) -> bool {
+    RESERVED_EVENT_JOB_NAMES.contains(&name)
+}
+
+/// Whether `name` is one of the built-in non-ratchet jobs (`nightly`, `rethink`, `hotspots`, `setup`).
+pub(crate) fn is_builtin_non_ratchet_job(name: &str) -> bool {
+    name == NIGHTLY_JOB_NAME || name == rethink::JOB_NAME || name == hotspots::JOB_NAME || name == setup_scan::JOB_NAME
+}
+
+/// Whether `name` is any reserved built-in job name (non-ratchet or ratchet).
+pub(crate) fn is_builtin_job(name: &str) -> bool {
+    is_builtin_non_ratchet_job(name) || crate::ratchet::job::is_builtin(name)
+}
+
+/// All built-in job names present on every repo (non-ratchet and ratchet).
+pub(crate) fn builtin_job_names() -> Vec<&'static str> {
+    let mut names = vec![
+        NIGHTLY_JOB_NAME,
+        rethink::JOB_NAME,
+        hotspots::JOB_NAME,
+        setup_scan::JOB_NAME,
+    ];
+    names.extend(crate::ratchet::job::BUILTIN_JOBS.iter().map(|b| b.name));
+    names
+}
+
+/// Whether an event is a ratchet quiet-skip record (`job-skipped` with `{"job": ..., "why": ...}`) rather than
+/// a completed run event of a job named `skipped`.
+#[must_use]
+pub(crate) fn is_ratchet_job_skipped_event(kind: &str, data: &Value) -> bool {
+    kind == crate::ratchet::store::JOB_SKIPPED
+        && data.get("status").is_none()
+        && data.get("ok").is_none()
+        && data.get("error").is_none()
+        && data.get("job").and_then(Value::as_str).is_some()
+}
+
+/// One held ratchet metric reported in [`JobStatus::metrics`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RatchetMetricStatus {
+    pub name: String,
+    pub value: f64,
+    pub prev_value: Option<f64>,
+    pub unit: String,
+    pub better: Better,
+    pub slipped: bool,
+}
+
+/// Read-only status of one scheduled or ratchet job returned by `GET /api/v1/jobs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub repo: String,
+    pub job: String,
+    pub kind: String,
+    pub builtin: bool,
+    pub ratchet: bool,
+    pub enabled: bool,
+    pub repo_paused: bool,
+    pub interval_secs: u64,
+    pub last_run_at: Option<i64>,
+    pub next_run_at: i64,
+    pub due: bool,
+    /// One of `"running"`, `"ok"`, `"error"`, `"skipped"`, or `"never"`.
+    pub status: String,
+    pub last_summary: Option<String>,
+    pub skip_reason: Option<String>,
+    pub active_lane: Option<String>,
+    pub open_issue: Option<u64>,
+    pub metrics: Vec<RatchetMetricStatus>,
+}
+
+/// Concrete dispatch target for a single named `(repo, job)`.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedJob {
+    Nightly,
+    Rethink(ScheduledJobConfig),
+    Hotspots(ScheduledJobConfig),
+    Setup(ScheduledJobConfig),
+    Ratchet(ScheduledJobConfig),
+    Custom(ScheduledJobConfig),
+}
+
+impl ResolvedJob {
+    pub(crate) fn is_ratchet(&self) -> bool {
+        matches!(self, Self::Ratchet(_))
+    }
+
+    pub(crate) fn is_agent_job(&self) -> bool {
+        matches!(self, Self::Custom(jcfg) if jcfg.cmd.is_none())
+    }
+}
+
+/// Resolve one named job on `rcfg` (matching [`list_jobs`] 1-to-1).
+pub(crate) fn resolve_job(rcfg: &RepoConfig, job: &str) -> Option<ResolvedJob> {
+    if job == NIGHTLY_JOB_NAME {
+        return Some(ResolvedJob::Nightly);
+    }
+    if job == rethink::JOB_NAME {
+        return Some(ResolvedJob::Rethink(rethink::job_config(rcfg)));
+    }
+    if job == hotspots::JOB_NAME {
+        return Some(ResolvedJob::Hotspots(hotspots::job_config(rcfg)));
+    }
+    if job == setup_scan::JOB_NAME {
+        return Some(ResolvedJob::Setup(setup_scan::job_config(rcfg)));
+    }
+    if let Some(spec) = crate::ratchet::job::BUILTIN_JOBS.iter().find(|b| b.name == job) {
+        return Some(ResolvedJob::Ratchet(crate::ratchet::job::builtin_config(rcfg, spec)));
+    }
+    let jcfg = rcfg.job.get(job)?;
+    if jcfg.ratchet {
+        Some(ResolvedJob::Ratchet(jcfg.clone()))
+    } else {
+        Some(ResolvedJob::Custom(jcfg.clone()))
+    }
+}
+
+/// Shed lane name for scheduled job `(repo, job)`.
+#[must_use]
+pub(crate) fn job_lane_name(repo: &str, job: &str) -> String {
+    format!("drv-{repo}-job-{job}")
+}
+
+pub(crate) fn lane_matches_job(lane: &LaneInfo, expected: &str, repo: &str, job: &str) -> bool {
+    if lane.issue.is_some_and(|n| n != 0) {
+        return false;
+    }
+    if lane.repo.as_deref().is_some_and(|r| r != repo) {
+        return false;
+    }
+    if is_job_lane(lane) && lane.role.as_deref().is_some_and(|r| r != job) {
+        return false;
+    }
+    lane.name == expected
+        || (is_job_lane(lane) && lane.repo.as_deref() == Some(repo) && lane.role.as_deref() == Some(job))
+}
+
+fn matching_job_lane<'a>(lanes: &'a [LaneInfo], repo: &str, job: &str) -> Option<&'a LaneInfo> {
+    let expected = job_lane_name(repo, job);
+    lanes
+        .iter()
+        .find(|l| l.is_live() && lane_matches_job(l, &expected, repo, job))
+        .or_else(|| lanes.iter().find(|l| lane_matches_job(l, &expected, repo, job)))
+}
+
+/// Name of the currently live Shed job lane for `(repo, job)` (or one sharing its sanitized job worktree
+/// directory in an unvalidated in-memory config), if any.
+pub(crate) fn matching_live_job_lane(lanes: &[LaneInfo], repo: &str, job: &str) -> Option<String> {
+    if let Some(exact) = matching_job_lane(lanes, repo, job)
+        .filter(|l| l.is_live())
+        .map(|l| l.name.clone())
+    {
+        return Some(exact);
+    }
+    let dir = crate::worktree::job_worktree_dir(job);
+    lanes
+        .iter()
+        .find(|l| {
+            l.is_live()
+                && is_job_lane(l)
+                && l.repo.as_deref() == Some(repo)
+                && (l
+                    .role
+                    .as_deref()
+                    .is_some_and(|r| crate::worktree::job_worktree_dir(r).eq_ignore_ascii_case(&dir))
+                    || Path::new(&l.cwd)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&dir)))
+        })
+        .map(|l| l.name.clone())
+}
+
+/// Pure schedule calculation: returns `(schedule_due, next_run_at)` for a job at `now`.
+///
+/// When the job is due (never completed, past `interval_secs`, and past ratchet error backoff), `next_run_at` is `now`.
+/// When both a completion deadline and a ratchet error backoff deadline are in the future, returns the later deadline.
+pub(crate) fn next_job_run(ratchet: bool, interval_secs: u64, hist: &JobHistory, now: i64) -> (bool, i64) {
+    let interval = i64::try_from(interval_secs).unwrap_or(86_400);
+    let mut next_at: Option<i64> = None;
+    if let Some(ok_ts) = hist.last_completed_ts {
+        let deadline = ok_ts.saturating_add(interval);
+        if now < deadline {
+            next_at = Some(deadline);
+        }
+    }
+    if ratchet {
+        if let Some(err_ts) = hist.last_error_ts {
+            let shift = hist.consecutive_errors.saturating_sub(1).min(5);
+            let backoff = RATCHET_ERROR_BACKOFF_SECS
+                .saturating_mul(1_i64 << shift)
+                .min(RATCHET_ERROR_BACKOFF_MAX_SECS)
+                .min(interval);
+            let deadline = err_ts.saturating_add(backoff);
+            if now < deadline {
+                next_at = Some(next_at.map_or(deadline, |cur| cur.max(deadline)));
+            }
+        }
+    }
+    match next_at {
+        Some(ts) => (false, ts),
+        None => (true, now),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LatestJobRun {
+    status: &'static str,
+    summary: Option<String>,
+    skip_reason: Option<String>,
+    /// True when the latest `job-<name>` event is a `spawned` agent lane with no correlated `lane-ended` yet.
+    awaiting_lane_end: bool,
+}
+
+fn is_failed_lane_state(state: &str) -> bool {
+    matches!(state, "failed" | "error" | "killed" | "gone")
+}
+
+pub(crate) fn job_name_for_lane_ended(repo: &str, ev: &EventRecord) -> Option<String> {
+    if ev.issue.is_some_and(|n| n != 0) {
+        return None;
+    }
+    let prefix = format!("drv-{repo}-job-");
+    if let Some(jname) = non_empty_str(&ev.data, "lane")
+        .as_deref()
+        .and_then(|l| l.strip_prefix(&prefix))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(jname.to_string());
+    }
+    non_empty_str(&ev.data, "job").map(|j| j.strip_prefix(&prefix).map_or(j.clone(), str::to_string))
+}
+
+fn latest_lane_ended_after<'a>(
+    spawn_ev: &EventRecord,
+    spawn_lane: Option<&str>,
+    ended_events: &[&'a EventRecord],
+) -> Option<&'a EventRecord> {
+    ended_events
+        .iter()
+        .copied()
+        .filter(|end| {
+            (end.ts, end.seq) > (spawn_ev.ts, spawn_ev.seq)
+                && match (spawn_lane, non_empty_str(&end.data, "lane")) {
+                    (Some(expected), Some(actual)) => actual == expected,
+                    _ => true,
+                }
+        })
+        .max_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.seq.cmp(&b.seq)))
+}
+
+fn classify_lane_ended(data: &Value, fallback_summary: Option<String>) -> LatestJobRun {
+    let reason = non_empty_str(data, "reason");
+    let exit = data.get("exit").and_then(Value::as_i64);
+    let state = non_empty_str(data, "state");
+    let tail = non_empty_str(data, "tail");
+
+    if reason.as_deref() == Some("stalled") {
+        let silent_secs = data.get("silent_secs").and_then(Value::as_i64);
+        let empty_log = data.get("empty_log").and_then(Value::as_bool);
+        let prefix = match (silent_secs, empty_log) {
+            (Some(s), Some(true)) => format!("stalled after {s}s (empty log)"),
+            (Some(s), _) => format!("stalled after {s}s"),
+            (None, _) => "stalled".to_string(),
+        };
+        let summary = match tail {
+            Some(t) => Some(format!("{prefix}: {t}")),
+            None => Some(prefix),
+        };
+        return LatestJobRun {
+            status: "error",
+            summary,
+            skip_reason: None,
+            awaiting_lane_end: false,
+        };
+    }
+
+    if let Some(code) = exit.filter(|c| *c != 0) {
+        let summary = match tail {
+            Some(t) => Some(format!("exit {code}: {t}")),
+            None => Some(format!("exited with code {code}")),
+        };
+        return LatestJobRun {
+            status: "error",
+            summary,
+            skip_reason: None,
+            awaiting_lane_end: false,
+        };
+    }
+
+    if reason.is_some() || state.as_deref().is_some_and(is_failed_lane_state) {
+        let summary = tail
+            .or(reason)
+            .or_else(|| state.map(|s| format!("lane ended ({s})")))
+            .or(fallback_summary);
+        return LatestJobRun {
+            status: "error",
+            summary,
+            skip_reason: None,
+            awaiting_lane_end: false,
+        };
+    }
+
+    LatestJobRun {
+        status: "ok",
+        summary: tail.or(fallback_summary),
+        skip_reason: None,
+        awaiting_lane_end: false,
+    }
+}
+
+fn classify_finished_lane(lane: &LaneInfo, fallback_summary: Option<String>) -> LatestJobRun {
+    if let Some(code) = lane.exit.filter(|c| *c != 0) {
+        return LatestJobRun {
+            status: "error",
+            summary: Some(format!("exited with code {code}")),
+            skip_reason: None,
+            awaiting_lane_end: false,
+        };
+    }
+    if is_failed_lane_state(&lane.state) {
+        return LatestJobRun {
+            status: "error",
+            summary: Some(format!("lane ended ({})", lane.state)),
+            skip_reason: None,
+            awaiting_lane_end: false,
+        };
+    }
+    LatestJobRun {
+        status: "ok",
+        summary: fallback_summary,
+        skip_reason: None,
+        awaiting_lane_end: false,
+    }
+}
+
+fn summarize_job_events(events: &[&EventRecord], ended_events: &[&EventRecord]) -> (JobHistory, Option<LatestJobRun>) {
+    let mut ordered: Vec<&EventRecord> = events.to_vec();
+    ordered.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.seq.cmp(&a.seq)));
+
+    let mut latest: Option<LatestJobRun> = None;
+    let mut last_error_ts = None;
+    let mut consecutive_errors = 0u32;
+    let mut last_completed_ts = None;
+    let mut history_done = false;
+
+    for ev in ordered {
+        let raw_status = ev.data.get("status").and_then(Value::as_str);
+        if raw_status == Some("deferred") {
+            continue;
+        }
+        if latest.is_none() {
+            if raw_status == Some("spawned") {
+                let spawn_lane = non_empty_str(&ev.data, "detail");
+                latest = Some(match latest_lane_ended_after(ev, spawn_lane.as_deref(), ended_events) {
+                    Some(ended) => classify_lane_ended(&ended.data, spawn_lane),
+                    None => LatestJobRun {
+                        status: "error",
+                        summary: spawn_lane,
+                        skip_reason: None,
+                        awaiting_lane_end: true,
+                    },
+                });
+            } else {
+                latest = Some(classify_job_event(&ev.data, raw_status));
+            }
+        }
+        if !history_done {
+            let errored = raw_status == Some("error") || ev.data.get("error").is_some();
+            if errored {
+                if last_error_ts.is_none() {
+                    last_error_ts = Some(ev.ts);
+                }
+                consecutive_errors = consecutive_errors.saturating_add(1);
+            } else {
+                last_completed_ts = Some(ev.ts);
+                history_done = true;
+            }
+        }
+        if latest.is_some() && history_done {
+            break;
+        }
+    }
+
+    (
+        JobHistory {
+            last_completed_ts,
+            last_error_ts,
+            consecutive_errors,
+        },
+        latest,
+    )
+}
+
+fn classify_job_event(data: &Value, raw_status: Option<&str>) -> LatestJobRun {
+    let has_error_key = data.get("error").is_some();
+    let ok_flag = data.get("ok").and_then(Value::as_bool);
+    let detail = data
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let error_msg = data
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tail = data
+        .get("tail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let summary = detail
+        .map(String::from)
+        .or_else(|| error_msg.map(String::from))
+        .or_else(|| match ok_flag {
+            Some(true) => Some("nightly checks green".to_string()),
+            Some(false) | None => tail.map(String::from),
+        });
+
+    if raw_status == Some("error") || raw_status == Some("fail") || has_error_key || ok_flag == Some(false) {
+        return LatestJobRun {
+            status: "error",
+            summary,
+            skip_reason: None,
+            awaiting_lane_end: false,
+        };
+    }
+    if raw_status == Some("skipped") {
+        let reason = detail.map(|d| {
+            d.strip_prefix("skip: ")
+                .or_else(|| d.strip_prefix("skipped: "))
+                .unwrap_or(d)
+                .to_string()
+        });
+        return LatestJobRun {
+            status: "skipped",
+            summary,
+            skip_reason: reason,
+            awaiting_lane_end: false,
+        };
+    }
+    if let Some(why) = detail.and_then(|d| d.strip_prefix("skipped: ")) {
+        return LatestJobRun {
+            status: "skipped",
+            summary,
+            skip_reason: Some(why.to_string()),
+            awaiting_lane_end: false,
+        };
+    }
+    LatestJobRun {
+        status: "ok",
+        summary,
+        skip_reason: None,
+        awaiting_lane_end: false,
+    }
+}
+
+#[derive(Debug, Default)]
+struct HeldMetricAcc {
+    value: f64,
+    prev_value: Option<f64>,
+    unit: Option<String>,
+    better: Option<Better>,
+    slipped: bool,
+}
+
+#[derive(Debug, Default)]
+struct RatchetJobState {
+    metric_order: Vec<String>,
+    metrics: HashMap<String, HeldMetricAcc>,
+    last_issue: Option<u64>,
+    skip_reason: Option<String>,
+}
+
+fn non_empty_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn parse_better(v: &Value, key: &str) -> Option<Better> {
+    match v.get(key).and_then(Value::as_str) {
+        Some("lower") => Some(Better::Lower),
+        Some("higher") => Some(Better::Higher),
+        _ => None,
+    }
+}
+
+fn apply_ratchet_event(state: &mut RatchetJobState, ev: &EventRecord) {
+    use crate::ratchet::store as rs;
+
+    match ev.kind.as_str() {
+        rs::SEEDED => {
+            let (Some(metric), Some(value)) = (
+                non_empty_str(&ev.data, "metric"),
+                ev.data.get("value").and_then(Value::as_f64),
+            ) else {
+                return;
+            };
+            record_held_metric(state, metric, value, None, &ev.data, false);
+        }
+        rs::MOVED => {
+            let (Some(metric), Some(value)) = (
+                non_empty_str(&ev.data, "metric"),
+                ev.data.get("to").and_then(Value::as_f64),
+            ) else {
+                return;
+            };
+            let from = ev.data.get("from").and_then(Value::as_f64);
+            record_held_metric(state, metric, value, from, &ev.data, true);
+        }
+        rs::SLIPPED => {
+            if let Some(acc) = non_empty_str(&ev.data, "metric").and_then(|m| state.metrics.get_mut(&m)) {
+                acc.slipped = true;
+            }
+        }
+        rs::RUN => {
+            state.last_issue = ev.issue;
+            state.skip_reason = None;
+        }
+        rs::JOB_SKIPPED => {
+            state.skip_reason = non_empty_str(&ev.data, "why");
+        }
+        _ => {}
+    }
+}
+
+fn record_held_metric(
+    state: &mut RatchetJobState,
+    metric: String,
+    value: f64,
+    from: Option<f64>,
+    data: &Value,
+    is_move: bool,
+) {
+    let existed = state.metrics.contains_key(&metric);
+    if !existed {
+        state.metric_order.push(metric.clone());
+    }
+    let unit = non_empty_str(data, "unit");
+    let better = parse_better(data, "better");
+    let acc = state.metrics.entry(metric).or_default();
+    acc.prev_value = if is_move {
+        from.or(existed.then_some(acc.value))
+    } else {
+        None
+    };
+    acc.value = value;
+    if unit.is_some() {
+        acc.unit = unit;
+    }
+    if better.is_some() {
+        acc.better = better;
+    }
+    acc.slipped = false;
+}
+
+fn hydrate_ratchet_row_meta(store: &Store, repo: &str, by_job: &mut HashMap<String, RatchetJobState>) -> Result<()> {
+    let needs_row_meta = by_job
+        .values()
+        .any(|st| st.metrics.values().any(|m| m.better.is_none() || m.unit.is_none()));
+    if !needs_row_meta {
+        return Ok(());
+    }
+    for ev in store.events_of_kinds(repo, &[crate::ratchet::store::ROW])? {
+        let (Some(job), Some(metric)) = (non_empty_str(&ev.data, "job"), non_empty_str(&ev.data, "metric")) else {
+            continue;
+        };
+        if let Some(acc) = by_job.get_mut(&job).and_then(|st| st.metrics.get_mut(&metric)) {
+            if acc.unit.is_none() {
+                acc.unit = non_empty_str(&ev.data, "unit");
+            }
+            if acc.better.is_none() {
+                acc.better = parse_better(&ev.data, "better");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_ratchet_repo_state(store: &Store, repo: &str) -> Result<HashMap<String, RatchetJobState>> {
+    use crate::ratchet::store as rs;
+
+    let events = store.events_of_kinds(repo, &[rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RUN, rs::JOB_SKIPPED])?;
+    let mut by_job: HashMap<String, RatchetJobState> = HashMap::new();
+    for ev in &events {
+        let Some(job) = non_empty_str(&ev.data, "job") else {
+            continue;
+        };
+        apply_ratchet_event(by_job.entry(job).or_default(), ev);
+    }
+    hydrate_ratchet_row_meta(store, repo, &mut by_job)?;
+    Ok(by_job)
+}
+
+fn finalize_ratchet_metrics(job: &str, state: &RatchetJobState) -> Vec<RatchetMetricStatus> {
+    state
+        .metric_order
+        .iter()
+        .filter_map(|name| {
+            let acc = state.metrics.get(name)?;
+            let builtin = if acc.unit.is_none() || acc.better.is_none() {
+                crate::ratchet::recipe::builtin_metric_meta(job, name)
+            } else {
+                None
+            };
+            let unit = acc
+                .unit
+                .clone()
+                .or_else(|| builtin.as_ref().map(|(u, _)| u.clone()))
+                .unwrap_or_default();
+            let better = acc.better.or_else(|| builtin.map(|(_, b)| b)).unwrap_or(Better::Lower);
+            Some(RatchetMetricStatus {
+                name: name.clone(),
+                value: acc.value,
+                prev_value: acc.prev_value,
+                unit,
+                better,
+                slipped: acc.slipped,
+            })
+        })
+        .collect()
+}
+
+struct JobStatusCtx<'a> {
+    paused: bool,
+    lanes: &'a [LaneInfo],
+    running_jobs: &'a HashSet<(String, String)>,
+    active_queue: &'a HashSet<(String, u64)>,
+    now: i64,
+}
+
+fn build_job_status(
+    info: JobInfo,
+    evs: &[&EventRecord],
+    ended_evs: &[&EventRecord],
+    rstate: Option<&RatchetJobState>,
+    ctx: &JobStatusCtx<'_>,
+) -> JobStatus {
+    let (hist, latest) = summarize_job_events(evs, ended_evs);
+    let lane = matching_job_lane(ctx.lanes, &info.repo, &info.job);
+    let active_lane = lane.filter(|l| l.is_live()).map(|l| l.name.clone());
+    let is_running = active_lane.is_some() || ctx.running_jobs.contains(&(info.repo.clone(), info.job.clone()));
+    let latest = match latest {
+        Some(l) if !is_running && l.awaiting_lane_end => match lane {
+            Some(finished) => Some(classify_finished_lane(finished, l.summary)),
+            None => Some(LatestJobRun {
+                status: "error",
+                summary: Some(match l.summary {
+                    Some(name) => format!("lane {name} ended without confirmation"),
+                    None => "job lane ended without confirmation".into(),
+                }),
+                skip_reason: None,
+                awaiting_lane_end: false,
+            }),
+        },
+        other => other,
+    };
+    let (schedule_due, next_run_at) = next_job_run(info.ratchet, info.interval_secs, &hist, ctx.now);
+    let due = info.enabled && !ctx.paused && !is_running && schedule_due;
+
+    let open_issue = rstate
+        .and_then(|st| st.last_issue)
+        .filter(|n| ctx.active_queue.contains(&(info.repo.clone(), *n)));
+    let metrics = rstate.map_or_default(|st| finalize_ratchet_metrics(&info.job, st));
+
+    let last_summary = latest.as_ref().and_then(|l| l.summary.clone());
+    let skip_reason = latest.as_ref().and_then(|l| l.skip_reason.clone()).or_else(|| {
+        let allow_ratchet_skip = latest.as_ref().is_none_or(|l| l.status == "skipped");
+        allow_ratchet_skip
+            .then(|| rstate.and_then(|st| st.skip_reason.clone()))
+            .flatten()
+    });
+    let status = if is_running {
+        "running"
+    } else if let Some(l) = &latest {
+        l.status
+    } else if skip_reason.is_some() {
+        "skipped"
+    } else {
+        "never"
+    };
+
+    JobStatus {
+        repo: info.repo,
+        job: info.job,
+        kind: info.kind,
+        builtin: info.builtin,
+        ratchet: info.ratchet,
+        enabled: info.enabled,
+        repo_paused: ctx.paused,
+        interval_secs: info.interval_secs,
+        last_run_at: hist.last_completed_ts,
+        next_run_at,
+        due,
+        status: status.to_string(),
+        last_summary,
+        skip_reason,
+        active_lane,
+        open_issue,
+        metrics,
+    }
+}
+
+/// Build the full read-only [`JobStatus`] list for one or all repos at timestamp `now`.
+pub(crate) fn jobs_status_at(
+    store: &Store,
+    cfg: &Config,
+    repo: Option<&str>,
+    lanes: &[LaneInfo],
+    running_jobs: &HashSet<(String, String)>,
+    now: i64,
+) -> Result<Vec<JobStatus>> {
+    let listed = list_jobs(cfg, repo)?;
+    let active_queue: HashSet<(String, u64)> = store
+        .queue_list(repo, false)?
+        .into_iter()
+        .map(|e| (e.repo, e.issue))
+        .collect();
+
+    let mut repo_order: Vec<String> = Vec::new();
+    let mut jobs_by_repo: HashMap<String, Vec<JobInfo>> = HashMap::new();
+    for info in listed {
+        if !jobs_by_repo.contains_key(&info.repo) {
+            repo_order.push(info.repo.clone());
+        }
+        jobs_by_repo.entry(info.repo.clone()).or_default().push(info);
+    }
+
+    let mut out = Vec::new();
+    for rname in repo_order {
+        let rcfg = cfg.repo(&rname)?;
+        let repo_jobs = jobs_by_repo.remove(&rname).unwrap_or_default();
+        let kind_strings: Vec<String> = repo_jobs.iter().map(|j| format!("job-{}", j.job)).collect();
+        let mut kind_refs: Vec<&str> = kind_strings.iter().map(String::as_str).collect();
+        kind_refs.push("lane-ended");
+        let job_events = store.events_of_kinds(&rname, &kind_refs)?;
+        let mut events_by_kind: HashMap<&str, Vec<&EventRecord>> = HashMap::new();
+        let mut ended_by_job: HashMap<String, Vec<&EventRecord>> = HashMap::new();
+        for ev in &job_events {
+            if ev.kind == "lane-ended" {
+                if let Some(jname) = job_name_for_lane_ended(&rname, ev) {
+                    ended_by_job.entry(jname).or_default().push(ev);
+                }
+            } else if !is_ratchet_job_skipped_event(&ev.kind, &ev.data) {
+                events_by_kind.entry(ev.kind.as_str()).or_default().push(ev);
+            }
+        }
+        let ratchet_state = if repo_jobs.iter().any(|j| j.ratchet) {
+            collect_ratchet_repo_state(store, &rname)?
+        } else {
+            HashMap::new()
+        };
+        let ctx = JobStatusCtx {
+            paused: rcfg.paused,
+            lanes,
+            running_jobs,
+            active_queue: &active_queue,
+            now,
+        };
+        for info in repo_jobs {
+            let ev_kind = format!("job-{}", info.job);
+            let evs = events_by_kind.get(ev_kind.as_str()).map_or(&[][..], Vec::as_slice);
+            let ended_evs = ended_by_job.get(&info.job).map_or(&[][..], Vec::as_slice);
+            let rstate = info.ratchet.then(|| ratchet_state.get(&info.job)).flatten();
+            out.push(build_job_status(info, evs, ended_evs, rstate, &ctx));
+        }
+    }
+    Ok(out)
 }
 
 /// Run one ratchet job (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`, or configured
-/// `ratchet = true`) and record its `job-<name>` event.
+/// `ratchet = true`) and record its `job-<name>` event. Callers must hold the `(repo, jname)` running-job reservation.
 fn run_ratchet_job(
     svc: &DroverService,
     repo: &str,
@@ -916,28 +1711,14 @@ pub(crate) fn ratchet_job_is_due_at(
         return true;
     }
     let kind = format!("job-{job_name}");
-    let interval = i64::try_from(interval_secs).unwrap_or(86_400);
     let Ok(hist) = store.job_history(repo, &kind) else {
         return true;
     };
-    if let Some(ok_ts) = hist.last_completed_ts {
-        if now.saturating_sub(ok_ts) < interval {
-            return false;
-        }
-    }
-    if let Some(err_ts) = hist.last_error_ts {
-        let shift = hist.consecutive_errors.saturating_sub(1).min(5);
-        let backoff = RATCHET_ERROR_BACKOFF_SECS
-            .saturating_mul(1_i64 << shift)
-            .min(RATCHET_ERROR_BACKOFF_MAX_SECS)
-            .min(interval);
-        return now.saturating_sub(err_ts) >= backoff;
-    }
-    true
+    next_job_run(true, interval_secs, &hist, now).0
 }
 
 /// Whether `lane` is a scheduled job lane: drover spawns those with issue `0`.
-fn is_job_lane(lane: &LaneInfo) -> bool {
+pub(crate) fn is_job_lane(lane: &LaneInfo) -> bool {
     lane.issue == Some(0)
 }
 
@@ -1091,8 +1872,7 @@ fn run_cmd_job(
     close_gone: bool,
     actor: &str,
 ) -> (String, String) {
-    let worktrees = svc.worktrees();
-    let cwd = match worktrees.prepare_job(name, rcfg, jname) {
+    let cwd = match svc.prepare_job_worktree(name, rcfg, jname) {
         Ok(dir) => dir,
         Err(e) => return ("error".into(), e.to_string()),
     };
@@ -1144,6 +1924,15 @@ pub(crate) fn list_due_ratchet_jobs(
     Ok(due)
 }
 
+fn deferred_already_running(repo: &str, job: &str) -> JobRunReport {
+    JobRunReport {
+        repo: repo.to_string(),
+        job: job.to_string(),
+        status: "deferred".into(),
+        detail: format!("job `{repo}/{job}` is already running"),
+    }
+}
+
 /// Run all due built-in and configured ratchet jobs on unpaused repos.
 ///
 /// Kept separate from [`run_due_non_ratchet_jobs`] so long build/test benchmarks never delay `nightly`, `setup`,
@@ -1164,6 +1953,13 @@ pub(crate) fn run_due_ratchet_jobs(
         }
         for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
             if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
+                let Some(_running) = svc.try_reserve_running_job(&name, &jname) else {
+                    reports.push(deferred_already_running(&name, &jname));
+                    continue;
+                };
+                if !force && !svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), false))? {
+                    continue;
+                }
                 reports.push(run_ratchet_job(svc, &name, rcfg, &jname, &jcfg, actor));
             }
         }
@@ -1185,23 +1981,9 @@ pub(crate) fn run_due_non_ratchet_jobs(
 ) -> Result<Vec<JobRunReport>> {
     let cfg_all = svc.config_snapshot()?;
     let targets = cfg_all.target_repos(repo)?;
-    let worktrees = svc.worktrees();
 
-    // `None` when shed can't list lanes: then no agent job spawns, as drover can't tell how many already run.
-    let listed = svc.list_lanes(None).ok();
-    let harvested: HashSet<String> = match &listed {
-        Some(all) => svc
-            .harvest_listed_job_lanes(all, actor)
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        None => HashSet::new(),
-    };
-    let live_job_lanes: Option<Vec<LaneInfo>> = listed.map(|all| {
-        all.into_iter()
-            .filter(|l| is_job_lane(l) && l.is_live() && !harvested.contains(&l.name))
-            .collect()
-    });
+    // Always harvest finished/stalled job lanes on every tick even when no agent job is due.
+    drop(svc.harvest_job_lanes_now(actor));
 
     let mut reports = Vec::new();
     for name in targets {
@@ -1209,32 +1991,248 @@ pub(crate) fn run_due_non_ratchet_jobs(
         if rcfg.paused && !force {
             continue;
         }
-        let repo_job_lanes: Option<Vec<String>> = live_job_lanes.as_ref().map(|all| {
-            all.iter()
-                .filter(|l| l.repo.as_deref() == Some(name.as_str()))
-                .map(|l| l.name.clone())
-                .collect()
-        });
+        let noop_harvest = |_: &[String]| {};
         let ctx = JobRunCtx {
             svc,
             cfg_all: &cfg_all,
-            worktrees,
             name: &name,
             rcfg,
             actor,
+            on_harvest: &noop_harvest,
         };
-        run_repo_non_ratchet_jobs(&ctx, repo_job_lanes, force, &mut reports)?;
+        run_repo_non_ratchet_jobs(&ctx, force, &mut reports)?;
     }
     Ok(reports)
+}
+
+/// Run only the named single ratchet job `(repo, job)` (caller must hold the ratchet locks and reservation).
+pub(crate) fn run_single_ratchet_job(
+    svc: &DroverService,
+    repo: &str,
+    job: &str,
+    force: bool,
+    actor: &str,
+) -> Result<JobRunReport> {
+    let cfg_all = svc.config_snapshot()?;
+    let rcfg = cfg_all.repo(repo)?;
+    let Some(ResolvedJob::Ratchet(jcfg)) = resolve_job(rcfg, job) else {
+        return Err(anyhow!("unknown ratchet job `{job}` on repo `{repo}`"));
+    };
+    if !force
+        && (rcfg.paused
+            || !jcfg.enabled
+            || !svc.with_store_ro(|s| ratchet_job_is_due(s, repo, job, jcfg.interval(), false))?)
+    {
+        return Ok(JobRunReport {
+            repo: repo.to_string(),
+            job: job.to_string(),
+            status: "skipped".into(),
+            detail: "not due".into(),
+        });
+    }
+    Ok(run_ratchet_job(svc, repo, rcfg, job, &jcfg, actor))
+}
+
+/// Run only the named single non-ratchet job `(repo, job)` (caller must hold the `(repo, job)` reservation).
+pub(crate) fn run_single_non_ratchet_job(
+    svc: &DroverService,
+    repo: &str,
+    job: &str,
+    force: bool,
+    actor: &str,
+    on_harvest: &dyn Fn(&[String]),
+) -> Result<JobRunReport> {
+    let cfg_all = svc.config_snapshot()?;
+    let rcfg = cfg_all.repo(repo)?;
+    let Some(resolved) = resolve_job(rcfg, job) else {
+        return Err(anyhow!("unknown job `{job}` on repo `{repo}`"));
+    };
+    let ctx = JobRunCtx {
+        svc,
+        cfg_all: &cfg_all,
+        name: repo,
+        rcfg,
+        actor,
+        on_harvest,
+    };
+    let skipped = || JobRunReport {
+        repo: repo.to_string(),
+        job: job.to_string(),
+        status: "skipped".into(),
+        detail: "not due".into(),
+    };
+    match resolved {
+        ResolvedJob::Nightly => {
+            if !force && (rcfg.paused || !rcfg.local_nightly || !ctx.is_due(NIGHTLY_JOB_NAME, 86_400, false)?) {
+                return Ok(skipped());
+            }
+            Ok(run_local_nightly_job(&ctx))
+        }
+        ResolvedJob::Rethink(jcfg) => {
+            if !force && (rcfg.paused || !jcfg.enabled || !ctx.is_due(rethink::JOB_NAME, jcfg.interval(), false)?) {
+                return Ok(skipped());
+            }
+            let out = svc.run_rethink(repo, actor).map(|r| (r.errors.is_empty(), r.summary()));
+            Ok(builtin_report(svc, repo, rethink::JOB_NAME, actor, out))
+        }
+        ResolvedJob::Hotspots(jcfg) => {
+            if !force && (rcfg.paused || !jcfg.enabled || !ctx.is_due(hotspots::JOB_NAME, jcfg.interval(), false)?) {
+                return Ok(skipped());
+            }
+            let out = svc.run_hotspots(repo).map(|r| (r.errors.is_empty(), r.summary()));
+            Ok(builtin_report(svc, repo, hotspots::JOB_NAME, actor, out))
+        }
+        ResolvedJob::Setup(jcfg) => {
+            if !force && (rcfg.paused || !jcfg.enabled || !ctx.is_due(setup_scan::JOB_NAME, jcfg.interval(), false)?) {
+                return Ok(skipped());
+            }
+            let out = svc
+                .run_setup(repo, jcfg.close_gone(), actor)
+                .map(|r| (r.errors.is_empty(), r.summary()));
+            Ok(builtin_report(svc, repo, setup_scan::JOB_NAME, actor, out))
+        }
+        ResolvedJob::Custom(jcfg) => {
+            if !force && (rcfg.paused || !jcfg.enabled || !ctx.is_due(job, jcfg.interval(), false)?) {
+                return Ok(skipped());
+            }
+            Ok(run_custom_job(&ctx, job, &jcfg, true))
+        }
+        ResolvedJob::Ratchet(_) => Err(anyhow!("job `{job}` on repo `{repo}` is a ratchet job")),
+    }
+}
+
+fn record_custom_job_report(
+    ctx: &JobRunCtx<'_>,
+    jname: &str,
+    jcfg: &ScheduledJobConfig,
+    status: String,
+    detail: String,
+) -> JobRunReport {
+    drop(ctx.svc.append_event(
+        ctx.name,
+        None,
+        &format!("job-{jname}"),
+        ctx.actor,
+        &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
+    ));
+    JobRunReport {
+        repo: ctx.name.to_string(),
+        job: jname.to_string(),
+        status,
+        detail,
+    }
+}
+
+fn wait_or_error_report(
+    ctx: &JobRunCtx<'_>,
+    jname: &str,
+    jcfg: &ScheduledJobConfig,
+    record_wait_as_error: bool,
+    wait: String,
+) -> JobRunReport {
+    if record_wait_as_error {
+        return record_custom_job_report(ctx, jname, jcfg, "error".into(), wait);
+    }
+    JobRunReport {
+        repo: ctx.name.to_string(),
+        job: jname.to_string(),
+        status: "deferred".into(),
+        detail: wait,
+    }
+}
+
+fn live_repo_job_lanes(
+    ctx: &JobRunCtx<'_>,
+    lane_guard: &crate::service::JobLaneLockGuard<'_>,
+) -> (Option<Vec<String>>, Vec<String>) {
+    let Ok(listed) = ctx.svc.list_raw_lanes(None) else {
+        return (None, Vec::new());
+    };
+    let harvested = ctx
+        .svc
+        .harvest_listed_job_lanes_locked(lane_guard, &listed, ctx.actor)
+        .unwrap_or_default();
+    let harvested_set: HashSet<&str> = harvested.iter().map(String::as_str).collect();
+    let live = listed
+        .iter()
+        .filter(|l| {
+            is_job_lane(l)
+                && l.is_live()
+                && !harvested_set.contains(l.name.as_str())
+                && l.repo.as_deref() == Some(ctx.name)
+        })
+        .map(|l| l.name.clone())
+        .collect();
+    (Some(live), harvested)
+}
+
+fn run_custom_job(
+    ctx: &JobRunCtx<'_>,
+    jname: &str,
+    jcfg: &ScheduledJobConfig,
+    record_wait_as_error: bool,
+) -> JobRunReport {
+    if let Some(cmd) = &jcfg.cmd {
+        let (status, detail) = run_cmd_job(ctx.svc, ctx.name, ctx.rcfg, jname, cmd, jcfg.close_gone(), ctx.actor);
+        return record_custom_job_report(ctx, jname, jcfg, status, detail);
+    }
+
+    // Claim the agent slot under `job_lane_lock` first, then drop the lock before worktree preparation (which may
+    // run slow `git fetch` I/O) so unrelated repos' drives and harvests never stall behind one repo's fetch.
+    let (pre_claim, harvested) = {
+        let lane_guard = ctx.svc.lock_job_lanes();
+        let (repo_job_lanes, harvested) = live_repo_job_lanes(ctx, &lane_guard);
+        let claim = ctx
+            .svc
+            .claim_agent_job_slot(ctx.name, jname, repo_job_lanes.as_deref(), ctx.rcfg.max_job_lanes);
+        (claim, harvested)
+    };
+    if !harvested.is_empty() {
+        (ctx.on_harvest)(&harvested);
+    }
+    if let Err(wait) = pre_claim {
+        return wait_or_error_report(ctx, jname, jcfg, record_wait_as_error, wait);
+    }
+
+    let prepared = match prepare_custom_agent_job(ctx, jname, jcfg) {
+        Ok(prep) => prep,
+        Err(err) => return record_custom_job_report(ctx, jname, jcfg, "error".into(), format!("{err:#}")),
+    };
+
+    // Reacquire `job_lane_lock` and revalidate immediately before spawning so any external lane spawned during
+    // worktree preparation (or Shed failure) is observed atomically with `spawn_job_lane`.
+    let lane_name = job_lane_name(ctx.name, jname);
+    let (outcome, harvested) = {
+        let lane_guard = ctx.svc.lock_job_lanes();
+        let (repo_job_lanes, harvested) = live_repo_job_lanes(ctx, &lane_guard);
+        let outcome = ctx
+            .svc
+            .claim_agent_job_slot(ctx.name, jname, repo_job_lanes.as_deref(), ctx.rcfg.max_job_lanes)
+            .map(|()| {
+                let (status, detail) = spawn_prepared_agent_job(ctx, jname, &lane_name, prepared);
+                // Bump before recording the `spawned` event so concurrent `list_jobs_status` / `begin_single_job`
+                // cannot observe the SQLite event with a pre-spawn Shed snapshot and a released reservation.
+                ctx.svc.bump_job_lane_gen();
+                record_custom_job_report(ctx, jname, jcfg, status, detail)
+            });
+        (outcome, harvested)
+    };
+    if !harvested.is_empty() {
+        (ctx.on_harvest)(&harvested);
+    }
+    match outcome {
+        Ok(report) => report,
+        Err(wait) => wait_or_error_report(ctx, jname, jcfg, record_wait_as_error, wait),
+    }
 }
 
 struct JobRunCtx<'a> {
     svc: &'a DroverService,
     cfg_all: &'a crate::config::Config,
-    worktrees: &'a dyn crate::drive::WorktreeManager,
     name: &'a str,
     rcfg: &'a RepoConfig,
     actor: &'a str,
+    on_harvest: &'a dyn Fn(&[String]),
 }
 
 impl JobRunCtx<'_> {
@@ -1243,47 +2241,65 @@ impl JobRunCtx<'_> {
             .with_store_ro(|s| job_is_due(s, self.name, job, interval, force))
     }
 
-    fn record_builtin(&self, job: &str, outcome: Result<(bool, String)>, reports: &mut Vec<JobRunReport>) {
-        reports.push(builtin_report(self.svc, self.name, job, self.actor, outcome));
+    fn run_reserved(
+        &self,
+        job: &str,
+        interval: u64,
+        force: bool,
+        reports: &mut Vec<JobRunReport>,
+        run: impl FnOnce() -> JobRunReport,
+    ) -> Result<()> {
+        let Some(_running) = self.svc.try_reserve_running_job(self.name, job) else {
+            reports.push(deferred_already_running(self.name, job));
+            return Ok(());
+        };
+        if !force && !self.is_due(job, interval, false)? {
+            return Ok(());
+        }
+        reports.push(run());
+        Ok(())
     }
 }
 
-fn run_repo_non_ratchet_jobs(
-    ctx: &JobRunCtx<'_>,
-    mut repo_job_lanes: Option<Vec<String>>,
-    force: bool,
-    reports: &mut Vec<JobRunReport>,
-) -> Result<()> {
-    if ctx.rcfg.local_nightly && ctx.is_due("nightly", 86_400, force)? {
-        reports.push(run_local_nightly_job(ctx));
+fn run_repo_non_ratchet_jobs(ctx: &JobRunCtx<'_>, force: bool, reports: &mut Vec<JobRunReport>) -> Result<()> {
+    if ctx.rcfg.local_nightly && ctx.is_due(NIGHTLY_JOB_NAME, 86_400, force)? {
+        ctx.run_reserved(NIGHTLY_JOB_NAME, 86_400, force, reports, || run_local_nightly_job(ctx))?;
     }
     let rethink_job = crate::rethink::job_config(ctx.rcfg);
     if rethink_job.enabled && ctx.is_due(rethink::JOB_NAME, rethink_job.interval(), force)? {
-        let out = ctx
-            .svc
-            .run_rethink(ctx.name, ctx.actor)
-            .map(|r| (r.errors.is_empty(), r.summary()));
-        ctx.record_builtin(rethink::JOB_NAME, out, reports);
+        ctx.run_reserved(rethink::JOB_NAME, rethink_job.interval(), force, reports, || {
+            let out = ctx
+                .svc
+                .run_rethink(ctx.name, ctx.actor)
+                .map(|r| (r.errors.is_empty(), r.summary()));
+            builtin_report(ctx.svc, ctx.name, rethink::JOB_NAME, ctx.actor, out)
+        })?;
     }
     let hotspots_job = hotspots::job_config(ctx.rcfg);
     if hotspots_job.enabled && ctx.is_due(hotspots::JOB_NAME, hotspots_job.interval(), force)? {
-        let out = ctx
-            .svc
-            .run_hotspots(ctx.name)
-            .map(|r| (r.errors.is_empty(), r.summary()));
-        ctx.record_builtin(hotspots::JOB_NAME, out, reports);
+        ctx.run_reserved(hotspots::JOB_NAME, hotspots_job.interval(), force, reports, || {
+            let out = ctx
+                .svc
+                .run_hotspots(ctx.name)
+                .map(|r| (r.errors.is_empty(), r.summary()));
+            builtin_report(ctx.svc, ctx.name, hotspots::JOB_NAME, ctx.actor, out)
+        })?;
     }
     let setup_job = setup_scan::job_config(ctx.rcfg);
     if setup_job.enabled && ctx.is_due(setup_scan::JOB_NAME, setup_job.interval(), force)? {
-        let out = ctx
-            .svc
-            .run_setup(ctx.name, setup_job.close_gone(), ctx.actor)
-            .map(|r| (r.errors.is_empty(), r.summary()));
-        ctx.record_builtin(setup_scan::JOB_NAME, out, reports);
+        ctx.run_reserved(setup_scan::JOB_NAME, setup_job.interval(), force, reports, || {
+            let out = ctx
+                .svc
+                .run_setup(ctx.name, setup_job.close_gone(), ctx.actor)
+                .map(|r| (r.errors.is_empty(), r.summary()));
+            builtin_report(ctx.svc, ctx.name, setup_scan::JOB_NAME, ctx.actor, out)
+        })?;
     }
     for (jname, jcfg) in &ctx.rcfg.job {
         if jcfg.enabled && !is_builtin_job(jname) && !jcfg.ratchet && ctx.is_due(jname, jcfg.interval(), force)? {
-            reports.push(run_custom_non_ratchet_job(ctx, jname, jcfg, &mut repo_job_lanes));
+            ctx.run_reserved(jname, jcfg.interval(), force, reports, || {
+                run_custom_job(ctx, jname, jcfg, false)
+            })?;
         }
     }
     Ok(())
@@ -1291,7 +2307,7 @@ fn run_repo_non_ratchet_jobs(
 
 fn run_local_nightly_job(ctx: &JobRunCtx<'_>) -> JobRunReport {
     let res = (|| -> Result<(bool, String)> {
-        let cwd = ctx.worktrees.prepare_job(ctx.name, ctx.rcfg, "nightly")?;
+        let cwd = ctx.svc.prepare_job_worktree(ctx.name, ctx.rcfg, NIGHTLY_JOB_NAME)?;
         let conv = RepoConventions::load(&cwd);
         let cmd = ctx
             .rcfg
@@ -1340,54 +2356,22 @@ fn run_local_nightly_job(ctx: &JobRunCtx<'_>) -> JobRunReport {
     drop(ctx.svc.append_event(ctx.name, None, "job-nightly", ctx.actor, &payload));
     JobRunReport {
         repo: ctx.name.to_string(),
-        job: "nightly".into(),
+        job: NIGHTLY_JOB_NAME.into(),
         status: status.into(),
         detail,
     }
 }
 
-fn run_custom_non_ratchet_job(
-    ctx: &JobRunCtx<'_>,
-    jname: &str,
-    jcfg: &ScheduledJobConfig,
-    repo_job_lanes: &mut Option<Vec<String>>,
-) -> JobRunReport {
-    let (status, detail) = if let Some(cmd) = &jcfg.cmd {
-        run_cmd_job(ctx.svc, ctx.name, ctx.rcfg, jname, cmd, jcfg.close_gone(), ctx.actor)
-    } else {
-        let lane_name = format!("drv-{}-job-{jname}", ctx.name);
-        if let Some(wait) = job_lane_wait(repo_job_lanes.as_deref(), &lane_name, ctx.rcfg.max_job_lanes) {
-            return JobRunReport {
-                repo: ctx.name.to_string(),
-                job: jname.to_string(),
-                status: "deferred".into(),
-                detail: wait,
-            };
-        }
-        spawn_custom_agent_job(ctx, jname, jcfg, &lane_name, repo_job_lanes)
-    };
-    drop(ctx.svc.append_event(
-        ctx.name,
-        None,
-        &format!("job-{jname}"),
-        ctx.actor,
-        &json!({ "kind": jcfg.kind, "status": status, "detail": detail }),
-    ));
-    JobRunReport {
-        repo: ctx.name.to_string(),
-        job: jname.to_string(),
-        status,
-        detail,
-    }
+struct PreparedAgentJob {
+    cwd: PathBuf,
+    agent: String,
+    model: Option<String>,
+    effort: Option<String>,
+    prompt: String,
+    mcp_servers: Vec<Value>,
 }
 
-fn spawn_custom_agent_job(
-    ctx: &JobRunCtx<'_>,
-    jname: &str,
-    jcfg: &ScheduledJobConfig,
-    lane_name: &str,
-    repo_job_lanes: &mut Option<Vec<String>>,
-) -> (String, String) {
+fn prepare_custom_agent_job(ctx: &JobRunCtx<'_>, jname: &str, jcfg: &ScheduledJobConfig) -> Result<PreparedAgentJob> {
     let prompt = jcfg.prompt.clone().unwrap_or_else(|| {
         format!(
             "Run scheduled `{}` job (`{}`) for repository `{}` on `{}`. File clear, actionable Anvil issues for real findings and exit cleanly.",
@@ -1395,30 +2379,47 @@ fn spawn_custom_agent_job(
         )
     });
     let (agent, model, effort) = resolve_job_agent(ctx.rcfg, jcfg);
+    let cwd = ctx.svc.prepare_job_worktree(ctx.name, ctx.rcfg, jname)?;
+    let mcp_servers = lane_mcp_servers(&cwd, &ctx.rcfg.mcp)?;
+    Ok(PreparedAgentJob {
+        cwd,
+        agent,
+        model,
+        effort,
+        prompt,
+        mcp_servers,
+    })
+}
+
+fn spawn_prepared_agent_job(
+    ctx: &JobRunCtx<'_>,
+    jname: &str,
+    lane_name: &str,
+    prepared: PreparedAgentJob,
+) -> (String, String) {
     let accounts = LaneAccounts {
         default: ctx.cfg_all.default_account.as_deref(),
         rotation: &ctx.cfg_all.accounts,
     };
-    let spawn_res = ctx.worktrees.prepare_job(ctx.name, ctx.rcfg, jname).and_then(|cwd| {
-        let mcp_servers = lane_mcp_servers(&cwd, &ctx.rcfg.mcp)?;
-        let account = ctx
-            .svc
-            .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &agent, ctx.rcfg.account.as_deref()))?;
-        ctx.svc.spawn_job_lane(&SpawnSpec {
-            name: lane_name.to_string(),
-            repo: ctx.name.to_string(),
-            issue: 0,
-            role: jname.to_string(),
-            cwd,
-            agent,
-            model,
-            effort,
-            account,
-            prompt,
-            env: ctx.rcfg.lane_env(),
-            mcp_servers,
-        })
-    });
+    let spawn_res = ctx
+        .svc
+        .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &prepared.agent, ctx.rcfg.account.as_deref()))
+        .and_then(|account| {
+            ctx.svc.spawn_job_lane(&SpawnSpec {
+                name: lane_name.to_string(),
+                repo: ctx.name.to_string(),
+                issue: 0,
+                role: jname.to_string(),
+                cwd: prepared.cwd,
+                agent: prepared.agent,
+                model: prepared.model,
+                effort: prepared.effort,
+                account,
+                prompt: prepared.prompt,
+                env: ctx.rcfg.lane_env(),
+                mcp_servers: prepared.mcp_servers,
+            })
+        });
     match spawn_res {
         Ok(lane) => {
             let now = Store::now_ts();
@@ -1428,9 +2429,6 @@ fn spawn_custom_agent_job(
                 let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
                 Ok(())
             }));
-            if let Some(running) = repo_job_lanes.as_mut() {
-                running.push(lane.name.clone());
-            }
             ("spawned".into(), lane.name)
         }
         Err(e) => ("error".into(), format!("{e:#}")),
@@ -1454,7 +2452,7 @@ fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, O
 /// Why agent job lane `lane_name` must wait, or `None` when it may spawn now. `running` lists the repo's live job
 /// lanes (`None`: unknown, as when shed can't list them). A job whose previous lane is still live always waits:
 /// spawning it again would replace that lane mid-run.
-fn job_lane_wait(running: Option<&[String]>, lane_name: &str, max_job_lanes: usize) -> Option<String> {
+pub(crate) fn job_lane_wait(running: Option<&[String]>, lane_name: &str, max_job_lanes: usize) -> Option<String> {
     let Some(running) = running else {
         return Some("shed lane listing failed; not spawning job lanes blind".into());
     };

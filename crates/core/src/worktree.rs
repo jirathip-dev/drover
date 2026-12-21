@@ -94,7 +94,10 @@ fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
         .output()?;
     if !output.status.success() {
         let msg = String::from_utf8_lossy(&output.stderr);
-        if msg.contains("not a git repository") || msg.contains("invalid gitfile format") {
+        if msg.contains("not a git repository")
+            || msg.contains("invalid gitfile format")
+            || msg.contains("gitfile does not point to a valid repository")
+        {
             return Ok(true);
         }
         anyhow::bail!("cannot verify worktree {}: {}", wt.display(), msg.trim());
