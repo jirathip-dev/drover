@@ -971,8 +971,7 @@ fn run_bench(sub: &BenchCmd, json: bool) -> Result<()> {
     )
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // `drover <version> (<sha>)`: `self-update` reads the commit back from a downloaded binary.
     let version: &'static str = drover_core::version_line().leak();
     let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches())?;
@@ -1479,7 +1478,11 @@ async fn main() -> Result<()> {
             ui_dir,
         } => {
             let addr = bind.unwrap_or(bind_default);
-            drover_server::serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default)).await?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("starting tokio runtime for `drover serve`")?;
+            rt.block_on(drover_server::serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default)))?;
         }
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
         Cmd::Key { sub } => match sub {

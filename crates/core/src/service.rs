@@ -8,8 +8,8 @@ use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::model::{
     AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, ExternalPrInfo, FleetIssue,
-    HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, StatusSnapshot,
-    DEFAULT_DONE_HOURS, FLEET_SCOPE,
+    HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
+    StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
@@ -31,7 +31,84 @@ const OPEN_PRS_CACHE_TTL: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct OpenPrsCache {
     gen: u64,
-    entries: HashMap<String, (Instant, Vec<HostPr>)>,
+    entries: HashMap<String, (Instant, Arc<[HostPr]>)>,
+}
+
+enum OpenPrsFetch {
+    /// Every active (non-paused) repo's open PRs are fresh in `cached_open_prs` at generation `gen`.
+    CachedHit { gen: u64 },
+    /// Missing repos were fetched and stored into `cached_open_prs` at generation `gen`.
+    CachedFresh {
+        gen: u64,
+        map: HashMap<String, Arc<[HostPr]>>,
+    },
+    /// At least one repo was fetched uncached (e.g. TTL=0, concurrent invalidation, or partial host error).
+    Uncached(HashMap<String, Arc<[HostPr]>>),
+}
+
+enum OpenPrsCacheLookup {
+    Hit {
+        gen: u64,
+    },
+    Miss {
+        start_gen: u64,
+        cached: HashMap<String, Arc<[HostPr]>>,
+        missing_names: Vec<String>,
+    },
+}
+
+struct ConfigState {
+    config: Arc<Config>,
+    configured_providers: Arc<[String]>,
+    gen: u64,
+}
+
+impl ConfigState {
+    fn new(config: Config) -> Self {
+        let configured_providers = configured_providers_of(&config);
+        Self {
+            config: Arc::new(config),
+            configured_providers,
+            gen: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusProjectionKey {
+    store_version: (u64, i64),
+    config_gen: u64,
+    open_prs_gen: u64,
+    done_hours: u64,
+}
+
+/// Materialized CQRS read projection for [`DroverService::status_with_done_hours`], shared across polls via `Arc`.
+struct StatusProjection {
+    key: StatusProjectionKey,
+    built_at_now: i64,
+    /// Inclusive upper bound on `now` while `recent_done` remains exact (`None` when `recent_done` is empty).
+    recent_done_valid_until: Option<i64>,
+    repos: SharedSlice<RepoStatus>,
+    queue_items: SharedSlice<QueueEntry>,
+    open_asks: SharedSlice<AskRecord>,
+    recent_events: SharedSlice<EventRecord>,
+    recent_done: SharedSlice<RecentDoneItem>,
+    active_accounts: BTreeMap<String, String>,
+}
+
+fn configured_providers_of(cfg: &Config) -> Arc<[String]> {
+    let set: BTreeSet<String> = cfg
+        .repo
+        .values()
+        .flat_map(|r| {
+            std::iter::once(&r.agent)
+                .chain(r.review_agent.as_ref())
+                .chain(r.job.values().filter_map(|j| j.agent.as_ref()))
+        })
+        .filter(|a| !a.trim().is_empty())
+        .map(|a| provider_of(a))
+        .collect();
+    Arc::from(set.into_iter().collect::<Vec<_>>())
 }
 
 /// A bare file name: not empty, no path separator, NUL, or leading dot (so never `.` or `..`).
@@ -151,7 +228,7 @@ struct LaneTarget {
 
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
 pub struct DroverService {
-    config: RwLock<Config>,
+    config: RwLock<ConfigState>,
     config_path: Option<PathBuf>,
     store: Arc<Mutex<Store>>,
     /// Query-only connection for read-only endpoints so they never contend with `store` writes.
@@ -164,6 +241,8 @@ pub struct DroverService {
     /// Per-repo open PR snapshot cache shared between drive ticks and `status` polls.
     cached_open_prs: Mutex<OpenPrsCache>,
     open_prs_cache_ttl: Duration,
+    /// Materialized CQRS read projection for `status_with_done_hours`, invalidated by store/config/PR generations.
+    status_projection: Mutex<Option<Arc<StatusProjection>>>,
     /// In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
     /// takes the write lock once initialized.
     cached_vapid_key: RwLock<Option<String>>,
@@ -215,7 +294,7 @@ impl DroverService {
         });
         let host_factory: HostFactory = Arc::new(build_host);
         Ok(Self {
-            config: RwLock::new(config),
+            config: RwLock::new(ConfigState::new(config)),
             config_path,
             store: Arc::new(Mutex::new(store)),
             read_store,
@@ -225,6 +304,7 @@ impl DroverService {
             cached_hosts: Mutex::new(HashMap::new()),
             cached_open_prs: Mutex::new(OpenPrsCache::default()),
             open_prs_cache_ttl: OPEN_PRS_CACHE_TTL,
+            status_projection: Mutex::new(None),
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
@@ -258,7 +338,7 @@ impl DroverService {
             Some(job_locks_dir(&config.work_dir))
         };
         Self {
-            config: RwLock::new(config),
+            config: RwLock::new(ConfigState::new(config)),
             config_path: None,
             store: Arc::new(Mutex::new(store)),
             read_store,
@@ -268,6 +348,7 @@ impl DroverService {
             cached_hosts: Mutex::new(HashMap::new()),
             cached_open_prs: Mutex::new(OpenPrsCache::default()),
             open_prs_cache_ttl: OPEN_PRS_CACHE_TTL,
+            status_projection: Mutex::new(None),
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
@@ -320,24 +401,35 @@ impl DroverService {
         f(&guard)
     }
 
-    pub(crate) fn read_cfg(&self) -> Result<Config> {
+    pub(crate) fn read_cfg(&self) -> Result<Arc<Config>> {
         self.config
             .read()
-            .map(|g| g.clone())
+            .map(|g| Arc::clone(&g.config))
+            .map_err(|_| anyhow!("config lock poisoned"))
+    }
+
+    fn read_cfg_with_gen(&self) -> Result<(Arc<Config>, Arc<[String]>, u64)> {
+        self.config
+            .read()
+            .map(|g| (Arc::clone(&g.config), Arc::clone(&g.configured_providers), g.gen))
             .map_err(|_| anyhow!("config lock poisoned"))
     }
 
     pub fn set_repo_paused(&self, repo_name: &str, paused: bool, actor: &str) -> Result<RepoStatus> {
         {
             let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-            let rcfg = guard
+            let mut next = (*guard.config).clone();
+            let rcfg = next
                 .repo
                 .get_mut(repo_name)
                 .ok_or_else(|| anyhow!("unknown repo `{repo_name}`"))?;
             rcfg.paused = paused;
             if let Some(path) = &self.config_path {
-                guard.save(path)?;
+                next.save(path)?;
             }
+            guard.configured_providers = configured_providers_of(&next);
+            guard.config = Arc::new(next);
+            guard.gen = guard.gen.wrapping_add(1);
         }
         self.with_store(|s| {
             s.append_event(
@@ -354,8 +446,9 @@ impl DroverService {
         }
         let snap = self.status()?;
         snap.repos
-            .into_iter()
+            .iter()
             .find(|r| r.name == repo_name)
+            .cloned()
             .ok_or_else(|| anyhow!("repo `{repo_name}` missing after update"))
     }
 
@@ -387,30 +480,21 @@ impl DroverService {
 
     /// Every configured provider and every Shed provider with at least one signed-in account, read outside the store
     /// lock; a configured provider Shed can't list shows none.
-    fn list_accounts(&self) -> Result<Vec<(String, Vec<AccountInfo>)>> {
-        let cfg_all = self.read_cfg()?;
-        let configured: BTreeSet<String> = cfg_all
-            .repo
-            .values()
-            .flat_map(|r| {
-                std::iter::once(&r.agent)
-                    .chain(r.review_agent.as_ref())
-                    .chain(r.job.values().filter_map(|j| j.agent.as_ref()))
-            })
-            .filter(|a| !a.trim().is_empty())
-            .map(|a| provider_of(a))
-            .collect();
+    fn list_accounts_with_providers(&self, configured: &[String]) -> Vec<(String, Vec<AccountInfo>)> {
         let all = self.lanes.all_accounts().unwrap_or_default();
+        if all.is_empty() {
+            return configured.iter().map(|p| (p.clone(), Vec::new())).collect();
+        }
         let mut result: BTreeMap<String, Vec<AccountInfo>> = BTreeMap::new();
         for (provider, accounts) in all {
-            if configured.contains(&provider) || accounts.iter().any(AccountInfo::is_signed_in) {
+            if configured.binary_search(&provider).is_ok() || accounts.iter().any(AccountInfo::is_signed_in) {
                 result.insert(provider, accounts);
             }
         }
         for provider in configured {
-            result.entry(provider).or_default();
+            result.entry(provider.clone()).or_default();
         }
-        Ok(result.into_iter().collect())
+        result.into_iter().collect()
     }
 
     pub fn status(&self) -> Result<StatusSnapshot> {
@@ -420,7 +504,7 @@ impl DroverService {
     fn store_open_prs_cache(&self, repo: &str, prs: Vec<HostPr>) {
         let mut guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
         guard.gen = guard.gen.wrapping_add(1);
-        guard.entries.insert(repo.to_string(), (Instant::now(), prs));
+        guard.entries.insert(repo.to_string(), (Instant::now(), Arc::from(prs)));
     }
 
     fn invalidate_open_prs_cache(&self, repo: &str) {
@@ -429,83 +513,182 @@ impl DroverService {
         guard.entries.remove(repo);
     }
 
-    fn fetch_active_open_prs(&self, cfg_all: &Config) -> HashMap<String, Vec<HostPr>> {
+    fn snapshot_cached_open_prs(&self, cfg_all: &Config) -> (u64, HashMap<String, Arc<[HostPr]>>) {
+        let guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut map = HashMap::new();
+        for (name, rcfg) in &cfg_all.repo {
+            if rcfg.paused {
+                continue;
+            }
+            if let Some((_, prs)) = guard.entries.get(name) {
+                map.insert(name.clone(), Arc::clone(prs));
+            }
+        }
+        (guard.gen, map)
+    }
+
+    fn lookup_open_prs_cache(&self, cfg_all: &Config, cache_enabled: bool) -> OpenPrsCacheLookup {
         let now = Instant::now();
-        let mut out = HashMap::new();
+        let guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
         let mut missing_names = Vec::new();
-        let start_gen = {
-            let guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        for (name, rcfg) in &cfg_all.repo {
+            if rcfg.paused {
+                continue;
+            }
+            if cache_enabled
+                && guard
+                    .entries
+                    .get(name)
+                    .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) < self.open_prs_cache_ttl)
+            {
+                continue;
+            }
+            missing_names.push(name.clone());
+        }
+        if cache_enabled && missing_names.is_empty() {
+            return OpenPrsCacheLookup::Hit { gen: guard.gen };
+        }
+        let mut cached = HashMap::new();
+        if cache_enabled {
             for (name, rcfg) in &cfg_all.repo {
                 if rcfg.paused {
                     continue;
                 }
                 if let Some((ts, prs)) = guard.entries.get(name) {
                     if now.saturating_duration_since(*ts) < self.open_prs_cache_ttl {
-                        out.insert(name.clone(), prs.clone());
-                        continue;
+                        cached.insert(name.clone(), Arc::clone(prs));
                     }
                 }
-                missing_names.push(name.clone());
             }
-            guard.gen
+        }
+        OpenPrsCacheLookup::Miss {
+            start_gen: guard.gen,
+            cached,
+            missing_names,
+        }
+    }
+
+    fn store_fetched_open_prs(
+        &self,
+        cache_enabled: bool,
+        start_gen: u64,
+        mut out: HashMap<String, Arc<[HostPr]>>,
+        fetched: Vec<(String, Option<Vec<HostPr>>)>,
+        mut all_fetched_ok: bool,
+    ) -> OpenPrsFetch {
+        let fetched_at = Instant::now();
+        let mut guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache_writable = cache_enabled && guard.gen == start_gen;
+        let mut inserted_any = false;
+        for (name, prs_opt) in fetched {
+            if let Some(prs) = prs_opt {
+                let arc_prs: Arc<[HostPr]> = Arc::from(prs);
+                if cache_writable {
+                    guard.entries.insert(name.clone(), (fetched_at, Arc::clone(&arc_prs)));
+                    inserted_any = true;
+                }
+                out.insert(name, arc_prs);
+            } else {
+                all_fetched_ok = false;
+            }
+        }
+        if cache_writable && inserted_any {
+            guard.gen = guard.gen.wrapping_add(1);
+        }
+        if cache_writable && all_fetched_ok {
+            OpenPrsFetch::CachedFresh {
+                gen: guard.gen,
+                map: out,
+            }
+        } else {
+            OpenPrsFetch::Uncached(out)
+        }
+    }
+
+    fn fetch_active_open_prs(&self, cfg_all: &Config) -> OpenPrsFetch {
+        let cache_enabled = !self.open_prs_cache_ttl.is_zero();
+        let (start_gen, cached, missing_names) = match self.lookup_open_prs_cache(cfg_all, cache_enabled) {
+            OpenPrsCacheLookup::Hit { gen } => return OpenPrsFetch::CachedHit { gen },
+            OpenPrsCacheLookup::Miss {
+                start_gen,
+                cached,
+                missing_names,
+            } => (start_gen, cached, missing_names),
         };
+        let expected_missing = missing_names.len();
         let missing: Vec<(String, Arc<dyn RepoHost>)> = missing_names
             .into_iter()
             .filter_map(|name| self.host(&name).ok().map(|h| (name, h)))
             .collect();
         if missing.is_empty() {
-            return out;
+            return OpenPrsFetch::Uncached(cached);
         }
+        let hosts_ok = missing.len() == expected_missing;
         let fetched = fetch_hosts_open_prs(missing);
-        let fetched_at = Instant::now();
-        let mut guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
-        let cache_writable = guard.gen == start_gen;
-        for (name, prs_opt) in fetched {
-            if let Some(prs) = prs_opt {
-                if cache_writable {
-                    guard.entries.insert(name.clone(), (fetched_at, prs.clone()));
-                }
-                out.insert(name, prs);
+        let all_fetched_ok = hosts_ok && fetched.len() == expected_missing;
+        self.store_fetched_open_prs(cache_enabled, start_gen, cached, fetched, all_fetched_ok)
+    }
+
+    fn cached_status_projection(&self, key: StatusProjectionKey, now: i64) -> Option<Arc<StatusProjection>> {
+        let proj = self
+            .status_projection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let valid = proj.key == key
+            && now >= proj.built_at_now
+            && proj.recent_done_valid_until.is_none_or(|until| now <= until);
+        valid.then_some(proj)
+    }
+
+    fn resolve_open_prs_fetch(
+        &self,
+        cfg_all: &Config,
+        open_prs_fetch: OpenPrsFetch,
+    ) -> (Option<u64>, HashMap<String, Arc<[HostPr]>>) {
+        match open_prs_fetch {
+            OpenPrsFetch::CachedHit { gen } => {
+                let (snap_gen, map) = self.snapshot_cached_open_prs(cfg_all);
+                ((snap_gen == gen).then_some(gen), map)
             }
+            OpenPrsFetch::CachedFresh { gen, map } => (Some(gen), map),
+            OpenPrsFetch::Uncached(map) => (None, map),
         }
-        out
     }
 
     /// Full daemon status snapshot, with `recent_done` populated for the past `done_hours` hours.
     pub fn status_with_done_hours(&self, done_hours: u64) -> Result<StatusSnapshot> {
-        let mut active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
-        let listed_accounts = self.list_accounts()?;
-        let cfg_all = self.read_cfg()?;
-        let open_prs_by_repo = self.fetch_active_open_prs(&cfg_all);
+        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let (cfg_all, configured_providers, config_gen) = self.read_cfg_with_gen()?;
+        let listed_accounts = self.list_accounts_with_providers(&configured_providers);
+        let open_prs_fetch = self.fetch_active_open_prs(&cfg_all);
         self.with_read_store(|store| {
-            enrich_lanes(store, &mut active_lanes, None)?;
-            let all_asks = store.list_asks(None, true)?;
-            let recent_events = store.recent_events(None, 30)?;
-            let recent_done = store.recent_done(None, done_hours)?;
-            let mut all_queue = store.queue_list(None, false)?;
-            let repos = cfg_all
-                .repo
-                .iter()
-                .map(|(name, rcfg)| {
-                    let repo_open_prs = open_prs_by_repo.get(name).map_or(&[][..], Vec::as_slice);
-                    build_repo_status(name, rcfg, &mut all_queue, repo_open_prs, &all_asks)
-                })
-                .collect();
-            let heavy = HeavySlots::from_lanes(&cfg_all, &active_lanes);
-            let accounts = account_summaries(store, &cfg_all, listed_accounts)?;
-            Ok(StatusSnapshot {
-                now: Store::now_ts(),
-                heavy_in_flight: heavy.active,
-                heavy_cap: heavy.max,
-                heavy,
-                repos,
-                queue_items: all_queue,
-                active_lanes,
-                open_asks: all_asks,
-                recent_events,
-                recent_done,
-                accounts,
-            })
+            let store_version = store.state_version()?;
+            let now = Store::now_ts();
+            if let OpenPrsFetch::CachedHit { gen } = &open_prs_fetch {
+                let expected = StatusProjectionKey {
+                    store_version,
+                    config_gen,
+                    open_prs_gen: *gen,
+                    done_hours,
+                };
+                if let Some(proj) = self.cached_status_projection(expected, now) {
+                    return snapshot_from_projection(store, &cfg_all, &proj, active_lanes, listed_accounts, now);
+                }
+            }
+            let (cacheable_open_prs_gen, open_prs_by_repo) = self.resolve_open_prs_fetch(&cfg_all, open_prs_fetch);
+            let key = StatusProjectionKey {
+                store_version,
+                config_gen,
+                open_prs_gen: cacheable_open_prs_gen.unwrap_or(0),
+                done_hours,
+            };
+            let proj = build_status_projection(store, &cfg_all, &open_prs_by_repo, key, now)?;
+            let snap = snapshot_from_projection(store, &cfg_all, &proj, active_lanes, listed_accounts, now)?;
+            if cacheable_open_prs_gen.is_some() && store.state_version()? == store_version {
+                *self.status_projection.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(proj));
+            }
+            Ok(snap)
         })
     }
 
@@ -1308,19 +1491,21 @@ impl DroverService {
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
-        let wait = std::time::Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
         let _drive_guard = self
             .drive_lock
             .as_deref()
-            .map(|p| acquire_drive_lock(p, wait))
+            .map(|p| {
+                let wait = std::time::Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
+                acquire_drive_lock(p, wait)
+            })
             .transpose()?;
         let cfg_all = self.read_cfg()?;
-        let targets: Vec<String> = match repo {
+        let targets: Vec<&str> = match repo {
             Some(r) => {
                 let _ = cfg_all.repo(r)?;
-                vec![r.to_string()]
+                vec![r]
             }
-            None => cfg_all.repo.keys().cloned().collect(),
+            None => cfg_all.repo.keys().map(String::as_str).collect(),
         };
         let listed_lanes = {
             let lane_guard = self.lock_job_lanes();
@@ -1346,8 +1531,8 @@ impl DroverService {
             }
             listed
         };
-        let live_lanes = listed_lanes.clone().unwrap_or_default();
-        let mut heavy_slots = HeavySlots::from_lanes(&cfg_all, &live_lanes);
+        let live_lanes: &[LaneInfo] = listed_lanes.as_deref().unwrap_or(&[]);
+        let mut heavy_slots = HeavySlots::from_lanes(&cfg_all, live_lanes);
         let mut held_serial: HashSet<String> = HashSet::new();
         for lane in live_lanes.iter().filter(|l| l.is_live()) {
             if let Some(rname) = lane.repo.as_deref() {
@@ -1358,21 +1543,24 @@ impl DroverService {
                 }
             }
         }
-        let mut reports = Vec::new();
+        let mut reports = Vec::with_capacity(targets.len());
         for name in targets {
-            let cfg = cfg_all.repo(&name)?;
-            if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, &name)) {
+            let cfg = cfg_all.repo(name)?;
+            if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, name)) {
                 continue;
             }
-            let mut effective_cfg = cfg.clone();
-            let serial_busy = effective_cfg.serial.iter().any(|lk| held_serial.contains(lk));
-            if serial_busy {
-                effective_cfg.max_in_flight = 0;
-            }
+            let serial_busy = cfg.serial.iter().any(|lk| held_serial.contains(lk));
+            let effective_cfg = if serial_busy {
+                let mut adjusted = cfg.clone();
+                adjusted.max_in_flight = 0;
+                std::borrow::Cow::Owned(adjusted)
+            } else {
+                std::borrow::Cow::Borrowed(cfg)
+            };
             let rep = self.drive_one(
                 &cfg_all,
-                &name,
-                &effective_cfg,
+                name,
+                effective_cfg.as_ref(),
                 cfg.heavy.then_some(&mut heavy_slots),
                 actor,
             );
@@ -1381,7 +1569,7 @@ impl DroverService {
                 Ok(rep) => rep,
                 Err(err) => {
                     drop(self.append_event(
-                        &name,
+                        name,
                         None,
                         "drive-error",
                         actor,
@@ -1394,8 +1582,8 @@ impl DroverService {
                 continue;
             }
             // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
-            if let Some((dir, synced)) = crate::ui_sync::check(&cfg_all, &name) {
-                match self.with_store(|s| crate::ui_sync::record(s, &name, actor, &dir, &synced)) {
+            if let Some((dir, synced)) = crate::ui_sync::check(&cfg_all, name) {
+                match self.with_store(|s| crate::ui_sync::record(s, name, actor, &dir, &synced)) {
                     Ok(line) => rep.actions.extend(line),
                     Err(e) => rep.actions.push(format!("{name}: ui_dir sync not logged: {e:#}")),
                 }
@@ -1411,19 +1599,19 @@ impl DroverService {
                     webhook::dispatch(
                         &cfg_all.webhook,
                         "pr.merged",
-                        &name,
+                        name,
                         &serde_json::json!({ "summary": act }),
                     );
                 } else if act.contains("escalated ask") {
                     webhook::dispatch(
                         &cfg_all.webhook,
                         "ask.opened",
-                        &name,
+                        name,
                         &serde_json::json!({ "summary": act }),
                     );
                 }
             }
-            self.push_escalation_alerts(&name, &rep, listed_lanes.as_deref());
+            self.push_escalation_alerts(name, &rep, listed_lanes.as_deref());
             reports.push(rep);
         }
         Ok(reports)
@@ -1560,7 +1748,7 @@ impl DroverService {
     }
 
     pub fn config_snapshot(&self) -> Result<Config> {
-        self.read_cfg()
+        Ok((*self.read_cfg()?).clone())
     }
 
     pub fn with_store_ro<R>(&self, f: impl FnOnce(&Store) -> R) -> Result<R> {
@@ -3037,20 +3225,21 @@ fn active_in_flight_cap(cfg: &Config) -> usize {
 
 /// `/api/v1/status`'s `accounts`: per provider, the account new lanes start on (the last rotation's pick, else
 /// `default_account`), the rotation order and what Shed lists.
-fn account_summaries(
-    store: &Store,
+fn account_summaries_from_map(
+    active_accounts: &BTreeMap<String, String>,
     cfg: &Config,
     listed: Vec<(String, Vec<AccountInfo>)>,
-) -> Result<Vec<AccountSummary>> {
+) -> Vec<AccountSummary> {
     listed
         .into_iter()
-        .map(|(provider, accounts)| {
-            Ok(AccountSummary {
-                active: store.active_account(&provider)?.or_else(|| cfg.default_account.clone()),
-                rotation: rotation_order(&cfg.accounts, &accounts),
-                provider,
-                accounts,
-            })
+        .map(|(provider, accounts)| AccountSummary {
+            active: active_accounts
+                .get(&provider)
+                .cloned()
+                .or_else(|| cfg.default_account.clone()),
+            rotation: rotation_order(&cfg.accounts, &accounts),
+            provider,
+            accounts,
         })
         .collect()
 }
@@ -3061,6 +3250,13 @@ fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>
         return Ok(());
     }
     let queue = store.queue_list(repo_filter, false)?;
+    enrich_lanes_with_queue(store, lanes, &queue)
+}
+
+fn enrich_lanes_with_queue(store: &Store, lanes: &mut [LaneInfo], queue: &[QueueEntry]) -> Result<()> {
+    if lanes.is_empty() {
+        return Ok(());
+    }
     for lane in lanes.iter_mut() {
         let matched = queue
             .iter()
@@ -3114,26 +3310,102 @@ fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>
     Ok(())
 }
 
+fn build_status_projection(
+    store: &Store,
+    cfg_all: &Config,
+    open_prs_by_repo: &HashMap<String, Arc<[HostPr]>>,
+    key: StatusProjectionKey,
+    now: i64,
+) -> Result<StatusProjection> {
+    let all_asks = store.list_asks(None, true)?;
+    let recent_events = store.recent_events(None, 30)?;
+    let recent_done = store.recent_done_at(None, key.done_hours, now)?;
+    let mut all_queue = store.queue_list(None, false)?;
+    let repos = build_repo_statuses(cfg_all, &mut all_queue, open_prs_by_repo, &all_asks);
+    let active_accounts = store.all_active_accounts()?;
+    let window_secs = i64::try_from(key.done_hours).unwrap_or(i64::MAX).saturating_mul(3600);
+    let recent_done_valid_until = recent_done
+        .iter()
+        .map(|i| i.merged_at)
+        .min()
+        .map(|m| m.saturating_add(window_secs));
+    Ok(StatusProjection {
+        key,
+        built_at_now: now,
+        recent_done_valid_until,
+        repos: SharedSlice::from(repos),
+        queue_items: SharedSlice::from(all_queue),
+        open_asks: SharedSlice::from(all_asks),
+        recent_events: SharedSlice::from(recent_events),
+        recent_done: SharedSlice::from(recent_done),
+        active_accounts,
+    })
+}
+
+fn snapshot_from_projection(
+    store: &Store,
+    cfg_all: &Config,
+    proj: &StatusProjection,
+    mut active_lanes: Vec<LaneInfo>,
+    listed_accounts: Vec<(String, Vec<AccountInfo>)>,
+    now: i64,
+) -> Result<StatusSnapshot> {
+    if !active_lanes.is_empty() {
+        enrich_lanes_with_queue(store, &mut active_lanes, &proj.queue_items)?;
+    }
+    let heavy = HeavySlots::from_lanes(cfg_all, &active_lanes);
+    let accounts = account_summaries_from_map(&proj.active_accounts, cfg_all, listed_accounts);
+    Ok(StatusSnapshot {
+        now,
+        heavy_in_flight: heavy.active,
+        heavy_cap: heavy.max,
+        heavy,
+        repos: proj.repos.clone(),
+        queue_items: proj.queue_items.clone(),
+        active_lanes,
+        open_asks: proj.open_asks.clone(),
+        recent_events: proj.recent_events.clone(),
+        recent_done: proj.recent_done.clone(),
+        accounts,
+    })
+}
+
+fn build_repo_statuses(
+    cfg_all: &Config,
+    all_queue: &mut [QueueEntry],
+    open_prs_by_repo: &HashMap<String, Arc<[HostPr]>>,
+    all_asks: &[AskRecord],
+) -> Vec<RepoStatus> {
+    let mut rest = all_queue;
+    let mut repos = Vec::with_capacity(cfg_all.repo.len());
+    for (name, rcfg) in &cfg_all.repo {
+        // `all_queue` is ordered by `repo ASC`, matching `BTreeMap` iteration order.
+        let skip = rest.iter().take_while(|e| e.repo.as_str() < name.as_str()).count();
+        let (_, after_skip) = rest.split_at_mut(skip);
+        let len = after_skip.iter().take_while(|e| e.repo == *name).count();
+        let (repo_entries, tail) = after_skip.split_at_mut(len);
+        rest = tail;
+        let repo_open_prs = open_prs_by_repo.get(name).map_or(&[][..], Arc::as_ref);
+        repos.push(build_repo_status(name, rcfg, repo_entries, repo_open_prs, all_asks));
+    }
+    repos
+}
+
 fn build_repo_status(
     name: &str,
     rcfg: &RepoConfig,
-    all_queue: &mut [QueueEntry],
+    repo_entries: &mut [QueueEntry],
     repo_open_prs: &[HostPr],
     all_asks: &[AskRecord],
 ) -> RepoStatus {
-    let (repo_entries, tracked_prs, tracked_branches) = refresh_repo_queue_entries(name, all_queue, repo_open_prs);
+    let external_prs = refresh_repo_queue_entries(repo_entries, repo_open_prs, rcfg.paused);
     let (effective_cap, recovery_active) =
-        effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, &repo_entries);
+        effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, repo_entries);
     let in_flight = repo_entries
         .iter()
         .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
         .count();
     let open_asks = all_asks.iter().filter(|a| a.repo == name).count();
-    let external_prs = if rcfg.paused {
-        Vec::new()
-    } else {
-        collect_external_prs(repo_open_prs, &tracked_prs, &tracked_branches)
-    };
     RepoStatus {
         name: name.to_string(),
         provider: rcfg.provider.as_str().to_string(),
@@ -3155,10 +3427,13 @@ fn build_repo_status(
 }
 
 fn refresh_repo_queue_entries(
-    repo: &str,
-    all_queue: &mut [QueueEntry],
+    repo_entries: &mut [QueueEntry],
     repo_open_prs: &[HostPr],
-) -> (Vec<QueueEntry>, HashSet<u64>, HashSet<String>) {
+    paused: bool,
+) -> Vec<ExternalPrInfo> {
+    if repo_open_prs.is_empty() {
+        return Vec::new();
+    }
     let open_by_num: HashMap<u64, &HostPr> = repo_open_prs
         .iter()
         .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
@@ -3166,10 +3441,11 @@ fn refresh_repo_queue_entries(
         .collect();
     let mut tracked_prs = HashSet::new();
     let mut tracked_branches = HashSet::new();
-    let mut repo_entries = Vec::new();
-    for entry in all_queue.iter_mut().filter(|e| e.repo == repo) {
+    for entry in repo_entries {
         if let Some(pr_num) = entry.pr_number {
-            tracked_prs.insert(pr_num);
+            if !paused {
+                tracked_prs.insert(pr_num);
+            }
             if let Some(live_pr) = open_by_num.get(&pr_num) {
                 entry.pr_draft = live_pr.draft;
                 let draft_msg = format!("PR #{pr_num} is draft");
@@ -3180,14 +3456,19 @@ fn refresh_repo_queue_entries(
                 }
             }
         }
-        if let Some(branch) = &entry.workflow.pr_head_branch {
-            tracked_branches.insert(branch.clone());
-        } else if entry.workflow.spike.is_none() && (entry.pr_number.is_some() || entry.stage.is_in_flight()) {
-            tracked_branches.insert(crate::drive::default_impl_branch(entry));
+        if !paused {
+            if let Some(branch) = &entry.workflow.pr_head_branch {
+                tracked_branches.insert(branch.clone());
+            } else if entry.workflow.spike.is_none() && (entry.pr_number.is_some() || entry.stage.is_in_flight()) {
+                tracked_branches.insert(crate::drive::default_impl_branch(entry));
+            }
         }
-        repo_entries.push(entry.clone());
     }
-    (repo_entries, tracked_prs, tracked_branches)
+    if paused {
+        Vec::new()
+    } else {
+        collect_external_prs(repo_open_prs, &tracked_prs, &tracked_branches)
+    }
 }
 
 /// Validate a live host PR before adopting it for `issue` of `repo` (shared by `--from-pr` and `pr-adopt` asks).
@@ -3300,7 +3581,9 @@ impl DroverService {
 
     pub(crate) fn replace_config(&self, cfg: Config) -> Result<()> {
         let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-        *guard = cfg;
+        guard.configured_providers = configured_providers_of(&cfg);
+        guard.config = Arc::new(cfg);
+        guard.gen = guard.gen.wrapping_add(1);
         let mut cache = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
         cache.gen = cache.gen.wrapping_add(1);
         cache.entries.clear();

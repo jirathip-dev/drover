@@ -2077,7 +2077,15 @@ pub(crate) fn drive_repo_with_context(
         ..DriveReport::default()
     };
 
-    let mut entries = store.with(|s| s.queue_list(Some(repo_name), true))?;
+    let mut entries =
+        store.with(|s| s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?;
+    if !cfg.paused && entries.is_empty() {
+        let initial_prs = host.list_open_prs()?;
+        store.with(Store::lane_watch_prune)?;
+        record_open_prs_snapshot(open_prs_out, initial_prs);
+        report.effective_cap = cfg.max_in_flight;
+        return Ok(report);
+    }
     let initial_prs = if cfg.paused { Vec::new() } else { host.list_open_prs()? };
     let (live_lanes, lanes_known) = match lanes.list_lanes(Some(repo_name)) {
         Ok(listed) => (listed, true),
@@ -2308,11 +2316,11 @@ pub(crate) fn drive_repo_with_context(
     }
 
     // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
-    let done_issues: HashSet<u64> = entries
-        .iter()
-        .filter(|e| e.stage.is_terminal() && !follow_through_pending(e))
-        .map(|e| e.issue)
-        .collect();
+    let done_issues: HashSet<u64> = if entries.iter().any(|e| !e.blocked_by.is_empty()) {
+        store.with(|s| s.queue_done_issue_numbers(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?
+    } else {
+        HashSet::new()
+    };
 
     let (effective_cap, recovery_active) =
         effective_in_flight_cap(cfg.max_in_flight, cfg.auto_recovery, cfg.paused, &entries);
