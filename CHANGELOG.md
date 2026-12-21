@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Audit Gatekeeper law and Kani execution against current declarations in the CLI and weekly invariants job (#207).
 - Inspect, request and prepare tested Anvil staging snapshots with `drover promote` (#171).
 
 - Drive recovers issue worktrees with missing or invalid Git metadata when no live lane uses them. The

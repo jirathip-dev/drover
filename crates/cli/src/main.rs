@@ -449,6 +449,9 @@ enum RatchetCmd {
         /// Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)
         #[arg(long)]
         lang: Option<String>,
+        /// Audit law and Kani execution in a Gatekeeper report relative to the checkout
+        #[arg(long, value_name = "REPORT", num_args = 0..=1, default_missing_value = drover_core::ratchet::evidence::DEFAULT_REPORT)]
+        evidence: Option<PathBuf>,
     },
     /// Show stored setup gaps (or run a live scan with `--scan` / `--items`)
     Setup {
@@ -785,8 +788,27 @@ fn run_ratchet_bugs(
     emit(json, &rep, |r| println!("{}", r.count))
 }
 
-fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>, json: bool) -> Result<()> {
-    let rep = drover_core::ratchet::invariants::scan_invariants(root, parse_ratchet_lang(lang)?)?;
+fn run_ratchet_invariants(
+    root: &std::path::Path,
+    kind: &str,
+    lang: Option<&str>,
+    evidence: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    use drover_core::ratchet::{evidence, invariants};
+    #[derive(serde::Serialize)]
+    struct Audited {
+        #[serde(flatten)]
+        inventory: invariants::InvariantReport,
+        evidence: evidence::Audit,
+    }
+    let lang = parse_ratchet_lang(lang)?;
+    let (rep, audit) = if let Some(path) = evidence {
+        let (inventory, audit) = evidence::scan(root, lang, path)?;
+        (inventory, Some(audit))
+    } else {
+        (invariants::scan_invariants(root, lang)?, None)
+    };
     let count = match kind.trim().to_ascii_lowercase().as_str() {
         "laws" => rep.laws_count,
         "kani" => rep.kani_count,
@@ -794,7 +816,40 @@ fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>
         "all" => rep.total,
         other => anyhow::bail!("unknown --kind `{other}`; expected laws, kani, proptest, or all"),
     };
-    emit(json, &rep, |_| println!("{count}"))
+    let Some(evidence) = audit else {
+        return emit(json, &rep, |_| println!("{count}"));
+    };
+    emit(
+        json,
+        &Audited {
+            inventory: rep,
+            evidence,
+        },
+        |r| {
+            println!("{}", r.evidence.summary());
+            if let Some(head) = &r.evidence.report_head {
+                println!("Report commit {head}");
+            }
+            for gate in &r.evidence.gates {
+                let scope = if gate.proof.nightly { "nightly" } else { "regular" };
+                println!(
+                    "  {} {} ({scope}) reported {:?}",
+                    gate.id, gate.shard, gate.proof.status
+                );
+            }
+            for name in &r.evidence.ambiguous_names {
+                println!("  ambiguous {name}");
+            }
+            for name in r
+                .evidence
+                .unobserved_laws
+                .iter()
+                .chain(&r.evidence.unverified_harnesses)
+            {
+                println!("  no current evidence for {name}");
+            }
+        },
+    )
 }
 
 /// `3h`, `2d`: a short age for `drover waiting`.
@@ -1048,8 +1103,14 @@ fn main() -> Result<()> {
                 },
         } => return run_ratchet_bugs(&root, lang.as_deref(), mutants, None, json),
         Cmd::Ratchet {
-            sub: RatchetCmd::Invariants { root, kind, lang },
-        } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), json),
+            sub:
+                RatchetCmd::Invariants {
+                    root,
+                    kind,
+                    lang,
+                    evidence,
+                },
+        } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), evidence.as_deref(), json),
         Cmd::Bench { ref sub } => return run_bench(sub, json),
         _ => {}
     }

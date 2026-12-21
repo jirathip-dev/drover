@@ -311,11 +311,15 @@ pub(crate) fn run_with(
     let rows = svc.with_store(|s| store::record_run(s, repo, job, &sha, &host_name(), &sampled.measured, actor))?;
     let slipped_prs = slipped_prs_for(svc, repo, &rows)?;
     let title = format!("{job}: {repo} week of {}", monday(crate::db::Store::now_ts()));
+    let mut block = ratchet_block(&rows);
+    if job == INVARIANTS {
+        block.push_str(&super::evidence::weekly(&cwd, rcfg.local_nightly, &sha));
+    }
     let text = body(
         job,
         goal,
         jcfg.prompt.as_deref(),
-        &ratchet_block(&rows),
+        &block,
         &slipped_prs,
         &sampled.breaches,
     );

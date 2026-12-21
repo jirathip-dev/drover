@@ -1010,6 +1010,56 @@ fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() ->
 /// Built-in `shrink` runs weekly on a default repo without explicit config, seeds language src-line counts, and files
 /// a `playbook:refactor` issue with `roles/shrink.md`.
 #[test]
+fn weekly_invariants_reports_execution_separately_from_held_counts() -> Result<()> {
+    let wt = Arc::new(RatchetWorktree::new("proof-evidence", &[])?);
+    let (svc, host, _lanes) = demo_service_with(
+        RepoConfig {
+            local_nightly: true,
+            ..RepoConfig::default()
+        },
+        wt.clone(),
+    )?;
+    let dir = wt.root.join("job-invariants");
+    init_git_repo(
+        &dir,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            (
+                "src/lib.rs",
+                "#[kani::proof]\nfn first() {}\n#[kani::proof]\nfn second() {}\n",
+            ),
+        ],
+    )?;
+    let head = crate::ratchet::lab::head_sha(&dir);
+    let report = serde_json::json!({"proofs":{"schema":1,"head":head},"jobs":[{"shard":"1/1","gates":[{
+        "id":"local/deep", "outcome":{"passed":{"slow":false}},
+        "proof":{"law":false, "kani":true, "nightly":true, "status":"verified", "harnesses":["deep::first"]}
+    }]}]});
+    let nightly = wt.root.join("job-nightly/target/gatekeeper");
+    std::fs::create_dir_all(&nightly)?;
+    std::fs::write(nightly.join("report.json"), report.to_string())?;
+    let reports = svc.run_due_jobs(true, Some("demo"), "test")?;
+    assert!(
+        reports.iter().any(|r| r.job == "invariants" && r.status == "filed"),
+        "{reports:?}"
+    );
+    let issue = host
+        .list_issues(false)?
+        .into_iter()
+        .find(|i| i.title.starts_with("invariants:"))
+        .ok_or_else(|| anyhow!("no invariants issue"))?;
+    assert!(issue.body.contains("verified 1/2 Kani harnesses"));
+    assert!(issue.body.contains("## Execution evidence"));
+    assert!(issue.body.contains("--evidence"));
+    assert_eq!(
+        svc.with_store_ro(|s| store::held(s, "demo", "invariants", "kani-proofs"))??
+            .map(|h| h.value),
+        Some(2.0)
+    );
+    Ok(())
+}
+
+#[test]
 fn builtin_shrink_runs_weekly_and_seeds_held_counts() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("shrink-builtin", &[])?);
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
