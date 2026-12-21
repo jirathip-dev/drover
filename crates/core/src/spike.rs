@@ -16,7 +16,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 /// Prefix of every spike branch; [`crate::flow::decide`] refuses to merge a PR whose head starts with it.
-pub(crate) const SPIKE_BRANCH_PREFIX: &str = "wip/spike-";
+pub(crate) use drover_laws::flow_guard::SPIKE_BRANCH_PREFIX;
 /// The lane role (and lane-name suffix) of a spike lane.
 pub(crate) const SPIKE_ROLE: &str = "spike";
 /// The heading that opens a findings note.

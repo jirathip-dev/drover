@@ -1,0 +1,15 @@
+about = "Kani formal proofs for drover-laws invariants (liveness, heavy slots, flow guards, ratchet verdict/goals, issue completeness)"
+fix = "Kani found a counterexample in drover-laws: fix the decision kernel under crates/laws/src/, not the proof"
+budget_secs = 120
+setup = ["rust"]
+run = "{tool:kani} kani -p drover-laws --harness invariants_proofs::"
+paths = [
+  "crates/laws/Cargo.toml",
+  "crates/laws/src/lib.rs",
+  "crates/laws/src/issue.rs",
+  "crates/laws/src/liveness.rs",
+  "crates/laws/src/heavy.rs",
+  "crates/laws/src/flow_guard.rs",
+  "crates/laws/src/ratchet.rs",
+  "crates/laws/src/invariants_proofs/**",
+]

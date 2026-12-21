@@ -2,7 +2,7 @@ use crate::model::{
     CheckState, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, ONE_MORE_ROUND_OPTION,
     PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
 };
-use crate::spike::SPIKE_BRANCH_PREFIX;
+use drover_laws::flow_guard::{is_spike_branch, recovery_cap, round_outcome, start_work_gate, RoundOutcome, StartGate};
 use drover_laws::issue::{admits, Class, Phase};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -167,19 +167,13 @@ pub fn effective_in_flight_cap(
     paused: bool,
     entries: &[QueueEntry],
 ) -> (usize, bool) {
-    if !auto_recovery || paused {
-        return (configured_cap, false);
-    }
     let occupied: Vec<&QueueEntry> = entries
         .iter()
         .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
         .collect();
     let repeated_failures = occupied.iter().filter(|e| is_repeated_failure(e)).count();
-    if repeated_failures >= 2 {
-        (configured_cap.min(occupied.len()), true)
-    } else {
-        (configured_cap, false)
-    }
+    let res = recovery_cap(configured_cap, auto_recovery, paused, occupied.len(), repeated_failures);
+    (res.cap, res.active)
 }
 
 #[must_use]
@@ -281,7 +275,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
     }
 
     // A spike's prototype branch is reference only, never merged, whoever opened the PR.
-    if pr.head_branch.starts_with(SPIKE_BRANCH_PREFIX) {
+    if is_spike_branch(pr.head_branch.as_bytes()) {
         return FlowAction::Wait {
             reason: format!(
                 "refused: PR #{} comes from spike branch `{}`, which is never merged",
@@ -338,21 +332,20 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             };
         }
         CheckState::Fail => {
-            let next_round = e.round + 1;
-            if next_round > facts.max_rounds {
-                return FlowAction::EscalateAsk {
+            return match round_outcome(e.round, facts.max_rounds) {
+                RoundOutcome::Escalate => FlowAction::EscalateAsk {
                     question: format!(
                         "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
                     options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
-                };
-            }
-            return FlowAction::SpawnFix {
-                pr_number: pr.number,
-                head_sha: pr.head_sha.clone(),
-                next_round,
-                reason: "checks failed".into(),
+                },
+                RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
+                    pr_number: pr.number,
+                    head_sha: pr.head_sha.clone(),
+                    next_round,
+                    reason: "checks failed".into(),
+                },
             };
         }
         CheckState::Pass => {}
@@ -401,22 +394,20 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             } else {
                 "review"
             };
-            let next_round = e.round + 1;
-            if next_round > facts.max_rounds {
-                FlowAction::EscalateAsk {
+            match round_outcome(e.round, facts.max_rounds) {
+                RoundOutcome::Escalate => FlowAction::EscalateAsk {
                     question: format!(
                         "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
                         e.repo, e.issue, pr.number, e.round
                     ),
                     options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
-                }
-            } else {
-                FlowAction::SpawnFix {
+                },
+                RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
                     pr_number: pr.number,
                     head_sha: pr.head_sha.clone(),
                     next_round,
                     reason: format!("{stage_name} failed"),
-                }
+                },
             }
         }
         Err(Refused::CiNotGreen | Refused::NotOurRevert | Refused::RevertNotGreen) => FlowAction::Wait {
@@ -428,22 +419,20 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
 /// A fix round for `reason`, or an owner ask once `max_rounds` is spent. `problem` completes the ask's question.
 fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
     let e = &facts.entry;
-    let next_round = e.round + 1;
-    if next_round > facts.max_rounds {
-        FlowAction::EscalateAsk {
+    match round_outcome(e.round, facts.max_rounds) {
+        RoundOutcome::Escalate => FlowAction::EscalateAsk {
             question: format!(
                 "{}#{} (PR #{}) {problem} after {} rounds",
                 e.repo, e.issue, pr.number, e.round
             ),
             options: vec![REBASE_ROUND_OPTION.into(), PARK_OPTION.into()],
-        }
-    } else {
-        FlowAction::SpawnFix {
+        },
+        RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
             pr_number: pr.number,
             head_sha: pr.head_sha.clone(),
             next_round,
             reason,
-        }
+        },
     }
 }
 
@@ -574,23 +563,24 @@ fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> 
 
 /// Start (or restart) work on an issue without an open PR: pending pre-impl stage first, then impl.
 fn start_work(facts: &IssueFacts, can_start_new: bool) -> FlowAction {
-    if !can_start_new && !facts.entry.stage.is_in_flight() {
-        return FlowAction::Wait {
+    match start_work_gate(
+        can_start_new,
+        facts.entry.stage.is_in_flight(),
+        facts.pre_impl.is_some(),
+        facts.now,
+        facts.entry.workflow.impl_retry_after,
+    ) {
+        StartGate::InFlightCap => FlowAction::Wait {
             reason: "in-flight cap reached".into(),
-        };
+        },
+        StartGate::RetryBackoff { remaining_secs } => FlowAction::Wait {
+            reason: format!("impl retry backoff ({remaining_secs}s remaining)"),
+        },
+        StartGate::Allow => match facts.pre_impl {
+            Some(stage) => FlowAction::SpawnPreImpl { stage },
+            None => FlowAction::SpawnImpl,
+        },
     }
-    if let Some(stage) = facts.pre_impl {
-        return FlowAction::SpawnPreImpl { stage };
-    }
-    if let Some(retry_after) = facts.entry.workflow.impl_retry_after {
-        if facts.now < retry_after {
-            let secs = retry_after.saturating_sub(facts.now);
-            return FlowAction::Wait {
-                reason: format!("impl retry backoff ({secs}s remaining)"),
-            };
-        }
-    }
-    FlowAction::SpawnImpl
 }
 
 fn parse_verdict(at: Option<&str>, verdict: Option<&str>, stage: u8) -> Option<Verdict> {

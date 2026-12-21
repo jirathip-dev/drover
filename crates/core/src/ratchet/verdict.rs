@@ -28,18 +28,14 @@ pub(crate) enum Verdict {
 
 /// `head` against `base` with a band of `band_pct` percent of `|base|`, for a metric improving `better`.
 pub(crate) fn compare(base: f64, head: f64, band_pct: f64, better: Better) -> Verdict {
-    let tol = base.abs() * band_pct.max(0.0) / 100.0;
-    let up = head - base;
-    let (worse, improved) = match better {
-        Better::Lower => (up > tol, up < -tol),
-        Better::Higher => (up < -tol, up > tol),
+    let dir = match better {
+        Better::Lower => drover_laws::ratchet::Better::Lower,
+        Better::Higher => drover_laws::ratchet::Better::Higher,
     };
-    if worse || head.is_nan() || base.is_nan() {
-        Verdict::Worse
-    } else if improved {
-        Verdict::Better
-    } else {
-        Verdict::Flat
+    match drover_laws::ratchet::compare_metric(base, head, band_pct, dir) {
+        drover_laws::ratchet::MetricVerdict::Better => Verdict::Better,
+        drover_laws::ratchet::MetricVerdict::Flat => Verdict::Flat,
+        drover_laws::ratchet::MetricVerdict::Worse => Verdict::Worse,
     }
 }
 
@@ -156,15 +152,25 @@ impl fmt::Display for Refusal {
 /// The refusals for one PR's rows. `job_pr`: a ratchet job's own PR, which must move a metric unless it is
 /// linked to an idea (`link`: `Ok(true)` a good `Idea: #N` link, `Ok(false)` none, `Err` a bad one).
 pub(crate) fn judge(rows: &[Row], job: Option<&str>, link: &Result<bool, BadLink>) -> Vec<Refusal> {
-    let mut out: Vec<Refusal> = rows
+    let worse_rows: Vec<Refusal> = rows
         .iter()
         .filter(|r| verdict(r) == Verdict::Worse)
         .cloned()
         .map(Refusal::Worse)
         .collect();
-    if let Some(job) = job {
-        let any_better = rows.iter().any(|r| verdict(r) == Verdict::Better);
-        if !any_better && link != &Ok(true) {
+    let any_better = rows.iter().any(|r| verdict(r) == Verdict::Better);
+    let outcome = drover_laws::ratchet::judge_summary(drover_laws::ratchet::JudgeInput {
+        has_worse: !worse_rows.is_empty(),
+        any_better,
+        is_job_pr: job.is_some(),
+        valid_idea_link: link == &Ok(true),
+    });
+    if outcome.accepted() {
+        return Vec::new();
+    }
+    let mut out = if outcome.refuse_worse { worse_rows } else { Vec::new() };
+    if outcome.refuse_flat {
+        if let Some(job) = job {
             out.push(Refusal::Flat {
                 job: job.to_string(),
                 rows: rows.iter().filter(|r| r.job == job).cloned().collect(),

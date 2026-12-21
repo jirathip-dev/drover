@@ -9,29 +9,11 @@
 use crate::config::Config;
 use crate::flow::FlowAction;
 use crate::model::LaneInfo;
+use drover_laws::heavy::{lane_holds_slot, HeavyCap, SlotAction, SlotDecision};
 use serde::{Deserialize, Serialize};
 
 /// The `waiting` reason of an issue whose next build step waits for a free heavy slot.
 pub(crate) const HEAVY_WAIT: &str = "heavy build slot busy";
-
-/// Lane roles that build, and so hold a heavy slot while they are live.
-const SLOT_ROLES: [&str; 2] = ["impl", "fix"];
-
-/// Whether a lane with `role` holds a heavy slot while live.
-#[must_use]
-pub(crate) fn role_holds_slot(role: &str) -> bool {
-    SLOT_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role))
-}
-
-/// Lane states in which a lane is actually building. Live lanes stuck on the owner or a quota (`blocked`,
-/// `waiting-approval`, `rate-limited`) build nothing, so they do not hold a slot.
-const BUILDING_STATES: [&str; 3] = ["starting", "running", "working"];
-
-/// Whether a lane in `state` is building, and so holds a slot when its role builds.
-#[must_use]
-fn state_holds_slot(state: &str) -> bool {
-    BUILDING_STATES.contains(&state)
-}
 
 /// Whether `action` spawns a building lane, and so needs a free heavy slot in a heavy repo. Check runs are gated
 /// where drover runs them, once it knows a check command will actually run.
@@ -61,17 +43,23 @@ pub struct HeavySlots {
 }
 
 impl HeavySlots {
+    fn cap(&self) -> HeavyCap {
+        HeavyCap {
+            active: self.active,
+            max: self.max,
+        }
+    }
+
     /// The slots held by the building impl/fix lanes of `cfg`'s heavy repos in `lanes`.
     #[must_use]
     pub(crate) fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
         let holders = lanes
             .iter()
-            .filter(|l| state_holds_slot(&l.state))
             .filter_map(|l| {
                 let repo = l.repo.as_deref()?;
                 let role = l.role.as_deref()?;
                 let heavy = cfg.repo.get(repo).is_some_and(|r| r.heavy);
-                (heavy && role_holds_slot(role)).then(|| HeavyHolder {
+                lane_holds_slot(heavy, role.as_bytes(), l.state.as_bytes()).then(|| HeavyHolder {
                     repo: repo.to_string(),
                     issue: l.issue,
                     lane: l.name.clone(),
@@ -89,24 +77,33 @@ impl HeavySlots {
     /// Whether a slot is free.
     #[must_use]
     pub(crate) fn free(&self) -> bool {
-        self.active < self.max
+        self.cap().free()
     }
 
     /// Record a lane that now holds a slot.
     pub(crate) fn take(&mut self, holder: HeavyHolder) {
+        let next = HeavyCap {
+            active: self.holders.len(),
+            max: self.max,
+        }
+        .with_taken();
         self.holders.push(holder);
-        self.active = self.holders.len();
+        self.active = next.active;
     }
 
     /// `action`, or a wait on [`HEAVY_WAIT`] when it builds and no slot is free.
     #[must_use]
     pub(crate) fn gate(&self, action: FlowAction) -> FlowAction {
-        if action_needs_slot(&action) && !self.free() {
-            FlowAction::Wait {
-                reason: HEAVY_WAIT.into(),
-            }
+        let slot_action = if action_needs_slot(&action) {
+            SlotAction::Builds
         } else {
-            action
+            SlotAction::NonBuilding
+        };
+        match self.cap().gate(slot_action) {
+            SlotDecision::Defer => FlowAction::Wait {
+                reason: HEAVY_WAIT.into(),
+            },
+            SlotDecision::Allow => action,
         }
     }
 }

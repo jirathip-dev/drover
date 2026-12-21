@@ -50,62 +50,28 @@ impl LaneAccounts<'_> {
 }
 
 /// What a lane's watch calls for this tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StallStep {
-    Fine,
-    Nudge,
-    Respawn,
-    Escalate,
-}
-
-/// Early startup silence timeout (seconds) for a scheduled job lane (`issue == 0`) that has produced no output yet.
-pub(crate) const JOB_EMPTY_LOG_TIMEOUT_SECS: u64 = 300;
-
-/// Silence timeout in seconds for a live scheduled job lane (`issue == 0`), or `0` when stall watching is off.
-///
-/// A job lane with an empty log uses the shorter startup timeout (`JOB_EMPTY_LOG_TIMEOUT_SECS`, capped by
-/// `stall_timeout_secs` when that is smaller); once it has output, unchanged output is reaped after
-/// `stall_timeout_secs`.
-#[must_use]
-pub(crate) fn job_stall_timeout_secs(stall_timeout_secs: u64, empty_log: bool) -> u64 {
-    if stall_timeout_secs == 0 {
-        0
-    } else if empty_log {
-        stall_timeout_secs.min(JOB_EMPTY_LOG_TIMEOUT_SECS)
-    } else {
-        stall_timeout_secs
-    }
-}
+pub(crate) use drover_laws::liveness::StallStep;
 
 /// Whether a live scheduled job lane has been silent long enough to reap, returning its silence duration in seconds.
 #[must_use]
 pub(crate) fn job_lane_stalled(watch: &LaneWatch, now: i64, stall_timeout_secs: u64, empty_log: bool) -> Option<i64> {
-    let timeout_secs = job_stall_timeout_secs(stall_timeout_secs, empty_log);
-    if timeout_secs == 0 {
-        return None;
-    }
-    let timeout = i64::try_from(timeout_secs).unwrap_or(i64::MAX);
-    let silent_secs = now.saturating_sub(watch.changed_at);
-    (silent_secs >= timeout).then_some(silent_secs)
+    drover_laws::liveness::job_lane_stalled(watch.changed_at, now, stall_timeout_secs, empty_log)
 }
 
 /// The step for a lane last changed at `watch.changed_at`, at `now`: nothing until `timeout_secs` of silence, then a
 /// nudge, then (silent a timeout after the nudge) a respawn while fewer than `max_rounds` were spent, then an
 /// owner ask. A `timeout_secs` of `0` turns the watch off.
 pub(crate) fn stall_step(watch: &LaneWatch, now: i64, timeout_secs: u64, max_rounds: u32) -> StallStep {
-    if timeout_secs == 0 {
-        return StallStep::Fine;
-    }
-    let timeout = i64::try_from(timeout_secs).unwrap_or(i64::MAX);
-    if now.saturating_sub(watch.changed_at) < timeout {
-        StallStep::Fine
-    } else if !watch.nudged {
-        StallStep::Nudge
-    } else if watch.respawns < max_rounds {
-        StallStep::Respawn
-    } else {
-        StallStep::Escalate
-    }
+    drover_laws::liveness::stall_step(
+        drover_laws::liveness::StallWatch {
+            changed_at: watch.changed_at,
+            nudged: watch.nudged,
+            respawns: watch.respawns,
+        },
+        now,
+        timeout_secs,
+        max_rounds,
+    )
 }
 
 /// A lane's progress fingerprint: its reported state and the tail of its output.
@@ -141,17 +107,13 @@ pub(crate) fn next_account(
     listed: &[AccountInfo],
     now: u64,
 ) -> Option<String> {
-    let start = current
-        .and_then(|c| order.iter().position(|n| n == c))
-        .map_or(0, |i| i.saturating_add(1));
-    order
+    let current_idx = current.and_then(|c| order.iter().position(|n| n == c));
+    let eligible: Vec<bool> = order
         .iter()
-        .cycle()
-        .skip(start)
-        .take(order.len())
-        .filter(|n| current != Some(n.as_str()))
-        .find(|n| listed.iter().any(|a| &a.name == *n && a.has_headroom(now)))
-        .cloned()
+        .map(|n| current != Some(n.as_str()) && listed.iter().any(|a| &a.name == n && a.has_headroom(now)))
+        .collect();
+    let pick = drover_laws::liveness::next_account_index(&eligible, current_idx)?;
+    order.get(pick).cloned()
 }
 
 /// What [`watch_lanes`] works with.
@@ -429,17 +391,14 @@ mod tests {
 
     #[test]
     fn job_lane_stall_uses_empty_log_startup_timeout_and_stall_timeout_secs() {
-        assert_eq!(job_stall_timeout_secs(1200, true), JOB_EMPTY_LOG_TIMEOUT_SECS);
-        assert_eq!(job_stall_timeout_secs(1200, false), 1200);
-        assert_eq!(job_stall_timeout_secs(120, true), 120);
-        assert_eq!(job_stall_timeout_secs(0, true), 0);
-        assert_eq!(job_stall_timeout_secs(0, false), 0);
-
         assert_eq!(job_lane_stalled(&watch(0, false, 0), 299, 1200, true), None);
         assert_eq!(job_lane_stalled(&watch(0, false, 0), 300, 1200, true), Some(300));
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 119, 120, true), None);
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 120, 120, true), Some(120));
         assert_eq!(job_lane_stalled(&watch(0, false, 0), 1199, 1200, false), None);
         assert_eq!(job_lane_stalled(&watch(0, false, 0), 1200, 1200, false), Some(1200));
         assert_eq!(job_lane_stalled(&watch(0, false, 0), 99_999, 0, true), None);
+        assert_eq!(job_lane_stalled(&watch(0, false, 0), 99_999, 0, false), None);
     }
 
     #[test]
