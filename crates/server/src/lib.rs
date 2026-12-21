@@ -975,32 +975,55 @@ mod tests {
         Ok(())
     }
 
-    fn account_row(name: &str, state: &str, window: Option<(&str, u32, u64)>) -> drover_core::model::AccountInfo {
-        let max_used_pct = window.map(|(_, pct, _)| pct);
-        let windows = window
-            .map(|(label, used_pct, resets_at)| drover_core::model::UsageWindow {
-                label: label.into(),
-                used_pct,
-                resets_at: Some(resets_at),
-            })
-            .into_iter()
-            .collect();
+    fn account_row(
+        name: &str,
+        state: &str,
+        raw_windows: &[(&str, u32, Option<u64>)],
+    ) -> drover_core::model::AccountInfo {
+        let windows = drover_core::model::normalize_windows(
+            raw_windows
+                .iter()
+                .map(|&(id, used_pct, resets_at)| drover_core::model::QuotaWindow::new(id, used_pct, resets_at))
+                .collect(),
+        );
+        let binding = drover_core::model::binding_window(&windows);
+        let used_pct = binding.map(|w| w.used_pct);
+        let resets_at = binding.and_then(|w| w.resets_at);
         drover_core::model::AccountInfo {
             name: name.into(),
             state: state.into(),
             limited_until: None,
-            max_used_pct,
-            left_pct: max_used_pct.map(|p| 100_u32.saturating_sub(p)),
+            used_pct,
+            resets_at,
+            max_used_pct: used_pct,
+            left_pct: used_pct.map(|p| 100_u32.saturating_sub(p)),
             windows,
             ending: false,
             runs: 0,
         }
     }
 
+    fn assert_dual_window_account(body: &Value, idx: usize, used_pct: u32, resets_at: u64, second_used_pct: u32) {
+        let base = format!("/accounts/{idx}/accounts/0");
+        assert_eq!(body.pointer(&format!("{base}/used_pct")), Some(&json!(used_pct)));
+        assert_eq!(body.pointer(&format!("{base}/max_used_pct")), Some(&json!(used_pct)));
+        assert_eq!(
+            body.pointer(&format!("{base}/left_pct")),
+            Some(&json!(100_u32.saturating_sub(used_pct)))
+        );
+        assert_eq!(body.pointer(&format!("{base}/resets_at")), Some(&json!(resets_at)));
+        assert_eq!(body.pointer(&format!("{base}/windows/0/id")), Some(&json!("5h")));
+        assert_eq!(body.pointer(&format!("{base}/windows/0/label")), Some(&json!("5h")));
+        assert_eq!(body.pointer(&format!("{base}/windows/1/id")), Some(&json!("7d")));
+        assert_eq!(
+            body.pointer(&format!("{base}/windows/1/used_pct")),
+            Some(&json!(second_used_pct))
+        );
+    }
+
     #[tokio::test]
     async fn status_endpoint_returns_all_signed_in_providers_with_windows() -> Result<()> {
-        let mut repos = std::collections::BTreeMap::new();
-        repos.insert(
+        let repos = std::collections::BTreeMap::from([(
             "demo".to_string(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
@@ -1008,20 +1031,30 @@ mod tests {
                 agent: "claude".into(),
                 ..RepoConfig::default()
             },
-        );
+        )]);
         let fake_host = FakeHost::new();
         let lanes = Arc::new(FakeLaneRunner::new());
         lanes.with_state(|s| {
-            s.accounts.insert(
-                "antigravity-acp".into(),
-                vec![account_row("work", "signed_in", Some(("quota", 5, 1_797_742_511)))],
+            let ag = account_row(
+                "work",
+                "signed_in",
+                &[("7d", 5, Some(1_798_200_000)), ("5h", 19, Some(1_797_742_511))],
             );
-            s.accounts.insert(
-                "codex".into(),
-                vec![account_row("guyjrt", "signed_in", Some(("7d", 0, 1_798_330_355)))],
+            let cl = account_row(
+                "guyjrt",
+                "signed_in",
+                &[("5h", 25, Some(1_797_740_000)), ("7d", 88, Some(1_798_174_800))],
             );
+            let cx = account_row(
+                "guyjrt",
+                "signed_in",
+                &[("5h", 10, Some(1_797_750_000)), ("7d", 42, Some(1_798_330_355))],
+            );
+            s.accounts.insert("antigravity-acp".into(), vec![ag]);
+            s.accounts.insert("claude".into(), vec![cl]);
+            s.accounts.insert("codex".into(), vec![cx]);
             s.accounts
-                .insert("gemini".into(), vec![account_row("default", "signed_out", None)]);
+                .insert("gemini".into(), vec![account_row("default", "signed_out", &[])]);
         })?;
         let svc = Arc::new(DroverService::with_components(
             Config {
@@ -1044,15 +1077,9 @@ mod tests {
             .filter_map(|p| p.get("provider").and_then(Value::as_str))
             .collect();
         assert_eq!(providers, vec!["antigravity-acp", "claude", "codex"]);
-        assert_eq!(body.pointer("/accounts/0/accounts/0/left_pct"), Some(&json!(95)));
-        assert_eq!(
-            body.pointer("/accounts/0/accounts/0/windows/0/label"),
-            Some(&json!("quota"))
-        );
-        assert_eq!(
-            body.pointer("/accounts/0/accounts/0/windows/0/resets_at"),
-            Some(&json!(1_797_742_511_u64))
-        );
+        assert_dual_window_account(&body, 0, 19, 1_797_742_511, 5);
+        assert_dual_window_account(&body, 1, 88, 1_798_174_800, 88);
+        assert_dual_window_account(&body, 2, 42, 1_798_330_355, 42);
         Ok(())
     }
 

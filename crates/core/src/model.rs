@@ -444,16 +444,129 @@ pub struct StatusSnapshot {
     pub accounts: Vec<AccountSummary>,
 }
 
-/// One Shed usage window for an account (e.g. `7d`, `5h`, `30d`, `quota`).
+#[derive(Deserialize)]
+struct RawQuotaWindow {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    used_pct: u32,
+    #[serde(default)]
+    resets_at: Option<u64>,
+}
+
+fn normalize_window_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "quota".into();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "5h" => "5h".into(),
+        "7d" => "7d".into(),
+        "30d" => "30d".into(),
+        "quota" => "quota".into(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn window_rank(id: &str) -> (u8, &str) {
+    let rank = match id {
+        "5h" => 0,
+        "7d" => 1,
+        _ if id.starts_with("7d-") => 2,
+        "30d" => 3,
+        _ => 4,
+    };
+    (rank, id)
+}
+
+/// One Shed quota usage window for an account (e.g. `5h`, `7d`, `30d`, `quota`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageWindow {
-    /// Shed's window label (e.g. `7d`, `5h`, `30d`, `quota`).
+#[serde(from = "RawQuotaWindow")]
+pub struct QuotaWindow {
+    /// Canonical Shed window identifier (e.g. `5h`, `7d`, `30d`, `quota`).
+    pub id: String,
+    /// Backwards-compatible mirror of `id` for clients reading `windows[].label`.
     pub label: String,
     /// Percentage used in this window (`0..=100`).
     pub used_pct: u32,
     /// When this window resets, unix seconds; omitted when Shed doesn't report a reset time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<u64>,
+}
+
+/// Backwards-compatible alias for [`QuotaWindow`].
+pub type UsageWindow = QuotaWindow;
+
+impl QuotaWindow {
+    /// Builds a normalized quota window (`id` and `label` aligned, `used_pct` clamped to `0..=100`).
+    #[must_use]
+    pub fn new(id: impl Into<String>, used_pct: u32, resets_at: Option<u64>) -> Self {
+        let id = normalize_window_id(&id.into());
+        Self {
+            label: id.clone(),
+            id,
+            used_pct: used_pct.min(100),
+            resets_at,
+        }
+    }
+}
+
+impl From<RawQuotaWindow> for QuotaWindow {
+    fn from(raw: RawQuotaWindow) -> Self {
+        let id_raw = raw
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| raw.label.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_default();
+        let id = normalize_window_id(&id_raw);
+        let label = raw
+            .label
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(|| id.clone(), |s| normalize_window_id(&s));
+        Self {
+            id,
+            label,
+            used_pct: raw.used_pct.min(100),
+            resets_at: raw.resets_at,
+        }
+    }
+}
+
+/// Normalizes a provider's quota windows: trims/canonicalizes ids, deduplicates by id (keeping the tighter
+/// reading), and sorts into canonical order (`5h`, `7d`, `7d-*`, `30d`, then others).
+#[must_use]
+pub fn normalize_windows(windows: Vec<QuotaWindow>) -> Vec<QuotaWindow> {
+    let mut merged: Vec<QuotaWindow> = Vec::with_capacity(windows.len());
+    for w in windows {
+        let normalized = QuotaWindow::new(w.id, w.used_pct, w.resets_at);
+        if let Some(existing) = merged.iter_mut().find(|e| e.id == normalized.id) {
+            if (normalized.used_pct, normalized.resets_at) > (existing.used_pct, existing.resets_at) {
+                *existing = normalized;
+            }
+        } else {
+            merged.push(normalized);
+        }
+    }
+    merged.sort_by(|a, b| window_rank(&a.id).cmp(&window_rank(&b.id)));
+    merged
+}
+
+/// Picks the tightest (binding) quota window: highest `used_pct`, breaking ties by latest `resets_at`
+/// (a longer-lived window at the same saturation blocks longer), then first in normalized order.
+#[must_use]
+pub fn binding_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
+    let mut best: Option<&QuotaWindow> = None;
+    for w in windows {
+        let replace = match best {
+            None => true,
+            Some(cur) => (w.used_pct, w.resets_at) > (cur.used_pct, cur.resets_at),
+        };
+        if replace {
+            best = Some(w);
+        }
+    }
+    best
 }
 
 /// One Shed account and what Shed last read of its quota.
@@ -465,15 +578,21 @@ pub struct AccountInfo {
     /// While at its limit: when the limit ends, unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limited_until: Option<u64>,
+    /// The tightest (binding) usage window's percentage used (`0..=100`), when Shed has a reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<u32>,
+    /// When the tightest (binding) usage window resets, unix seconds; omitted when Shed doesn't report one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
     /// The fullest usage window's percentage used (`0..=100`), when Shed has a reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_used_pct: Option<u32>,
     /// Remaining headroom (`100 - max_used_pct`, saturating at `0`), when Shed has a reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_pct: Option<u32>,
-    /// Per-window usage and reset metadata reported by Shed (e.g. `7d`, `5h`, `30d`, `quota`).
+    /// Per-window usage and reset metadata reported by Shed (e.g. `5h`, `7d`, `30d`, `quota`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub windows: Vec<UsageWindow>,
+    pub windows: Vec<QuotaWindow>,
     /// Its end date is today or past, so Shed's `auto` skips it too.
     #[serde(default)]
     pub ending: bool,
@@ -489,13 +608,23 @@ impl AccountInfo {
         self.state != "signed_out" && self.state != "unknown"
     }
 
+    /// Tightest usage percentage across top-level fields and all reported windows.
+    #[must_use]
+    pub(crate) fn effective_used_pct(&self) -> Option<u32> {
+        self.max_used_pct
+            .into_iter()
+            .chain(self.used_pct)
+            .chain(self.windows.iter().map(|w| w.used_pct))
+            .max()
+    }
+
     /// Signed in, not at a limit that is still running at `now`, and not at 100% of any usage window.
     #[must_use]
     pub(crate) fn has_headroom(&self, now: u64) -> bool {
         self.state == "signed_in"
             && !self.ending
             && self.limited_until.is_none_or(|t| t <= now)
-            && self.max_used_pct.is_none_or(|p| p < 100)
+            && self.effective_used_pct().is_none_or(|p| p < 100)
     }
 }
 

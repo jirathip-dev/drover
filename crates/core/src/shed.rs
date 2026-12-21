@@ -1,4 +1,4 @@
-use crate::model::{AccountInfo, LaneInfo, UsageWindow};
+use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
@@ -81,23 +81,24 @@ fn map_account(a: shed_client::proto::Account) -> AccountInfo {
         .and_then(|f| serde_json::to_value(f.state).ok())
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "unknown".into());
-    let windows: Vec<UsageWindow> = a.usage.map_or_default(|u| {
+    let raw_windows: Vec<QuotaWindow> = a.usage.map_or_default(|u| {
         u.windows
             .into_iter()
-            .map(|w| UsageWindow {
-                label: w.id,
-                used_pct: w.used_pct,
-                resets_at: w.resets_at,
-            })
+            .map(|w| QuotaWindow::new(w.id, w.used_pct, w.resets_at))
             .collect()
     });
-    let max_used_pct = windows.iter().map(|w| w.used_pct).max();
+    let windows = normalize_windows(raw_windows);
+    let binding = binding_window(&windows);
+    let used_pct = binding.map(|w| w.used_pct);
+    let resets_at = binding.and_then(|w| w.resets_at);
     AccountInfo {
         name: a.name,
         state,
         limited_until: a.limited_until,
-        max_used_pct,
-        left_pct: max_used_pct.map(|p| 100_u32.saturating_sub(p)),
+        used_pct,
+        resets_at,
+        max_used_pct: used_pct,
+        left_pct: used_pct.map(|p| 100_u32.saturating_sub(p)),
         windows,
         ending: a
             .ends

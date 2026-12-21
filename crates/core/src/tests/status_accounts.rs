@@ -6,7 +6,7 @@ use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{AccountInfo, AccountSummary, UsageWindow};
+use crate::model::{binding_window, normalize_windows, AccountInfo, AccountSummary, QuotaWindow, UsageWindow};
 use crate::service::DroverService;
 use crate::shed::{provider_of, FakeLaneRunner, ShedRunner};
 use anyhow::{anyhow, Result};
@@ -134,40 +134,52 @@ fn status_returns_all_signed_in_shed_providers_and_normalizes_antigravity_acp() 
 
     let ag_work = find_account(ag, "work")?;
     assert_eq!(
-        (ag_work.max_used_pct, ag_work.left_pct, ag_work.runs),
-        (Some(5), Some(95), 10)
+        (
+            ag_work.used_pct,
+            ag_work.resets_at,
+            ag_work.max_used_pct,
+            ag_work.left_pct,
+            ag_work.runs
+        ),
+        (Some(5), Some(1_797_742_511), Some(5), Some(95), 10)
     );
-    assert_eq!(
-        ag_work.windows,
-        vec![UsageWindow {
-            label: "quota".into(),
-            used_pct: 5,
-            resets_at: Some(1_797_742_511),
-        }]
-    );
+    assert_eq!(ag_work.windows, vec![QuotaWindow::new("quota", 5, Some(1_797_742_511))]);
 
     let claude = find_provider(&status.accounts, "claude")?;
     let guy = find_account(claude, "guyjrt")?;
     assert_eq!(
-        (guy.max_used_pct, guy.left_pct, guy.windows.len()),
-        (Some(88), Some(12), 2)
+        (
+            guy.used_pct,
+            guy.resets_at,
+            guy.max_used_pct,
+            guy.left_pct,
+            guy.windows.len()
+        ),
+        (Some(88), Some(1_798_174_800), Some(88), Some(12), 2)
     );
     let work = find_account(claude, "work")?;
     assert_eq!(
-        (work.max_used_pct, work.left_pct, work.limited_until),
-        (Some(100), Some(0), Some(1_797_818_400))
+        (
+            work.used_pct,
+            work.resets_at,
+            work.max_used_pct,
+            work.left_pct,
+            work.limited_until
+        ),
+        (Some(100), Some(1_797_818_400), Some(100), Some(0), Some(1_797_818_400))
     );
 
     let codex_guy = find_account(find_provider(&status.accounts, "codex")?, "guyjrt")?;
-    assert_eq!((codex_guy.max_used_pct, codex_guy.left_pct), (Some(0), Some(100)));
     assert_eq!(
-        codex_guy.windows,
-        vec![UsageWindow {
-            label: "7d".into(),
-            used_pct: 0,
-            resets_at: Some(1_798_330_355),
-        }]
+        (
+            codex_guy.used_pct,
+            codex_guy.resets_at,
+            codex_guy.max_used_pct,
+            codex_guy.left_pct
+        ),
+        (Some(0), Some(1_798_330_355), Some(0), Some(100))
     );
+    assert_eq!(codex_guy.windows, vec![QuotaWindow::new("7d", 0, Some(1_798_330_355))]);
     Ok(())
 }
 
@@ -182,24 +194,196 @@ fn status_serializes_window_and_reset_metadata_and_omits_absent_fields() -> Resu
         .and_then(Value::as_object)
         .ok_or_else(|| anyhow!("missing ag default json"))?;
     assert!(!ag_default.contains_key("windows"));
+    assert!(!ag_default.contains_key("used_pct"));
+    assert!(!ag_default.contains_key("resets_at"));
     assert!(!ag_default.contains_key("max_used_pct"));
     assert!(!ag_default.contains_key("left_pct"));
+
+    let syn = v
+        .pointer("/accounts/0/accounts/2")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow!("missing work-syn json"))?;
+    assert_eq!(syn.get("used_pct").and_then(Value::as_u64), Some(83));
+    assert!(!syn.contains_key("resets_at"));
 
     let syn_win = v
         .pointer("/accounts/0/accounts/2/windows/0")
         .and_then(Value::as_object)
         .ok_or_else(|| anyhow!("missing work-syn window json"))?;
+    assert_eq!(syn_win.get("id").and_then(Value::as_str), Some("quota"));
     assert_eq!(syn_win.get("label").and_then(Value::as_str), Some("quota"));
     assert_eq!(syn_win.get("used_pct").and_then(Value::as_u64), Some(83));
     assert!(!syn_win.contains_key("resets_at"));
+
+    let claude_guy = v
+        .pointer("/accounts/1/accounts/1")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow!("missing claude guyjrt json"))?;
+    assert_eq!(claude_guy.get("used_pct").and_then(Value::as_u64), Some(88));
+    assert_eq!(claude_guy.get("resets_at").and_then(Value::as_u64), Some(1_798_174_800));
 
     let claude_7d = v
         .pointer("/accounts/1/accounts/1/windows/1")
         .and_then(Value::as_object)
         .ok_or_else(|| anyhow!("missing claude 7d window json"))?;
+    assert_eq!(claude_7d.get("id").and_then(Value::as_str), Some("7d"));
     assert_eq!(claude_7d.get("label").and_then(Value::as_str), Some("7d"));
     assert_eq!(claude_7d.get("used_pct").and_then(Value::as_u64), Some(88));
     assert_eq!(claude_7d.get("resets_at").and_then(Value::as_u64), Some(1_798_174_800));
+    Ok(())
+}
+
+fn dual_window_shed_server() -> Result<Server> {
+    let server = Server::start()?;
+    server.answer(Method::Ls, json!([]));
+    // antigravity-acp: Shed emits 7d before 5h; 5h is tighter (72% vs 18%) -> normalized to [5h, 7d], binding = 5h.
+    let ag_dual = json!([
+        {"id": "7d", "used_pct": 18, "resets_at": 1_798_200_000_u64},
+        {"id": "5h", "used_pct": 72, "resets_at": 1_797_770_000_u64}
+    ]);
+    // claude: 5h, 7d, plus model-family 7d-sonnet; 7d is tighter (91% vs 30% & 45%) -> [5h, 7d, 7d-sonnet], binding = 7d.
+    let claude_multi = json!([
+        {"id": "7d-sonnet", "used_pct": 45, "resets_at": 1_798_174_800_u64},
+        {"id": "5h", "used_pct": 30, "resets_at": 1_797_760_000_u64},
+        {"id": "7d", "used_pct": 91, "resets_at": 1_798_174_800_u64}
+    ]);
+    // codex: 5h and 7d tied at 64% -> normalized to [5h, 7d], binding breaks tie to later resets_at (7d).
+    let codex_tied = json!([
+        {"id": "5h", "used_pct": 64, "resets_at": 1_797_765_000_u64},
+        {"id": "7d", "used_pct": 64, "resets_at": 1_798_330_355_u64}
+    ]);
+    server.answer(
+        Method::AccountLs,
+        json!([
+            shed_row("antigravity-acp", "work", "signed_in", 4, &ag_dual, None),
+            shed_row("claude", "guyjrt", "signed_in", 2, &claude_multi, None),
+            shed_row("codex", "guyjrt", "signed_in", 1, &codex_tied, None),
+        ]),
+    );
+    Ok(server)
+}
+
+fn assert_binding(acct: &AccountInfo, used_pct: u32, resets_at: u64, expected_windows: &[QuotaWindow]) {
+    assert_eq!(
+        (acct.used_pct, acct.resets_at, acct.max_used_pct, acct.left_pct),
+        (
+            Some(used_pct),
+            Some(resets_at),
+            Some(used_pct),
+            Some(100_u32.saturating_sub(used_pct))
+        )
+    );
+    assert_eq!(acct.windows, expected_windows);
+}
+
+#[test]
+fn status_passes_through_dual_windows_and_picks_binding_window_for_all_three_providers() -> Result<()> {
+    let server = dual_window_shed_server()?;
+    let svc = service_with_shed("antigravity-acp", server.socket())?;
+    let status = svc.status()?;
+
+    assert_binding(
+        find_account(find_provider(&status.accounts, "antigravity-acp")?, "work")?,
+        72,
+        1_797_770_000,
+        &[
+            QuotaWindow::new("5h", 72, Some(1_797_770_000)),
+            QuotaWindow::new("7d", 18, Some(1_798_200_000)),
+        ],
+    );
+    assert_binding(
+        find_account(find_provider(&status.accounts, "claude")?, "guyjrt")?,
+        91,
+        1_798_174_800,
+        &[
+            QuotaWindow::new("5h", 30, Some(1_797_760_000)),
+            QuotaWindow::new("7d", 91, Some(1_798_174_800)),
+            QuotaWindow::new("7d-sonnet", 45, Some(1_798_174_800)),
+        ],
+    );
+    assert_binding(
+        find_account(find_provider(&status.accounts, "codex")?, "guyjrt")?,
+        64,
+        1_798_330_355,
+        &[
+            QuotaWindow::new("5h", 64, Some(1_797_765_000)),
+            QuotaWindow::new("7d", 64, Some(1_798_330_355)),
+        ],
+    );
+    Ok(())
+}
+
+#[test]
+fn status_dual_windows_wire_json_exposes_binding_fields_and_window_ids() -> Result<()> {
+    let server = dual_window_shed_server()?;
+    let svc = service_with_shed("antigravity-acp", server.socket())?;
+    let v = serde_json::to_value(svc.status()?)?;
+
+    assert_eq!(v.pointer("/accounts/0/accounts/0/used_pct"), Some(&json!(72)));
+    assert_eq!(
+        v.pointer("/accounts/0/accounts/0/resets_at"),
+        Some(&json!(1_797_770_000_u64))
+    );
+    assert_eq!(v.pointer("/accounts/0/accounts/0/windows/0/id"), Some(&json!("5h")));
+    assert_eq!(v.pointer("/accounts/0/accounts/0/windows/1/id"), Some(&json!("7d")));
+    assert_eq!(v.pointer("/accounts/1/accounts/0/used_pct"), Some(&json!(91)));
+    assert_eq!(
+        v.pointer("/accounts/1/accounts/0/windows/2/id"),
+        Some(&json!("7d-sonnet"))
+    );
+    assert_eq!(v.pointer("/accounts/2/accounts/0/used_pct"), Some(&json!(64)));
+    assert_eq!(
+        v.pointer("/accounts/2/accounts/0/resets_at"),
+        Some(&json!(1_798_330_355_u64))
+    );
+    Ok(())
+}
+
+#[test]
+fn normalize_windows_and_binding_window_handle_edge_cases() {
+    let normalized = normalize_windows(vec![
+        QuotaWindow::new(" 7D ", 40, Some(200)),
+        QuotaWindow::new("5H", 120, Some(100)),
+        QuotaWindow::new("5h", 80, Some(90)),
+        QuotaWindow::new("   ", 15, None),
+        QuotaWindow::new("30D", 10, Some(500)),
+    ]);
+    assert_eq!(
+        normalized,
+        vec![
+            QuotaWindow::new("5h", 100, Some(100)),
+            QuotaWindow::new("7d", 40, Some(200)),
+            QuotaWindow::new("30d", 10, Some(500)),
+            QuotaWindow::new("quota", 15, None),
+        ]
+    );
+    assert_eq!(binding_window(&normalized), normalized.first());
+    assert_eq!(binding_window(&[]), None);
+
+    // Equal used_pct: prefers Some(resets_at) over None, and later resets_at over earlier.
+    let some_vs_none = vec![QuotaWindow::new("5h", 50, None), QuotaWindow::new("7d", 50, Some(900))];
+    assert_eq!(binding_window(&some_vs_none).map(|w| w.id.as_str()), Some("7d"));
+
+    // Binding window without resets_at keeps None (does not steal another window's reset time).
+    let no_reset_binding = vec![QuotaWindow::new("5h", 95, None), QuotaWindow::new("7d", 20, Some(900))];
+    let picked = binding_window(&no_reset_binding);
+    assert_eq!(picked.map(|w| (w.id.as_str(), w.resets_at)), Some(("5h", None)));
+}
+
+#[test]
+fn quota_window_deserializes_from_either_id_or_label() -> Result<()> {
+    let from_id: QuotaWindow = serde_json::from_value(json!({
+        "id": "5h",
+        "used_pct": 33,
+        "resets_at": 1_797_740_000_u64
+    }))?;
+    assert_eq!(from_id, QuotaWindow::new("5h", 33, Some(1_797_740_000)));
+
+    let from_label: QuotaWindow = serde_json::from_value(json!({
+        "label": "7d",
+        "used_pct": 88
+    }))?;
+    assert_eq!(from_label, QuotaWindow::new("7d", 88, None));
     Ok(())
 }
 
@@ -233,6 +417,8 @@ fn account_info_deserializes_legacy_json_without_left_pct_or_windows() -> Result
     });
     let info: AccountInfo = serde_json::from_value(legacy)?;
     assert_eq!(info.name, "work");
+    assert_eq!(info.used_pct, None);
+    assert_eq!(info.resets_at, None);
     assert_eq!(info.max_used_pct, Some(42));
     assert_eq!(info.left_pct, None);
     assert_eq!(info.windows, Vec::<UsageWindow>::new());
@@ -244,13 +430,11 @@ fn ag_account(name: &str, state: &str, used_pct: u32, resets_at: u64) -> Account
         name: name.into(),
         state: state.into(),
         limited_until: (state == "at_limit").then_some(resets_at),
+        used_pct: Some(used_pct),
+        resets_at: Some(resets_at),
         max_used_pct: Some(used_pct),
         left_pct: Some(100_u32.saturating_sub(used_pct)),
-        windows: vec![UsageWindow {
-            label: "quota".into(),
-            used_pct,
-            resets_at: Some(resets_at),
-        }],
+        windows: vec![QuotaWindow::new("quota", used_pct, Some(resets_at))],
         ending: false,
         runs: 0,
     }

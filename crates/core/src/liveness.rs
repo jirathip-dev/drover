@@ -395,6 +395,8 @@ mod tests {
             name: name.into(),
             state: state.into(),
             limited_until: None,
+            used_pct: used,
+            resets_at: None,
             max_used_pct: used,
             left_pct: used.map(|p| 100_u32.saturating_sub(p)),
             windows: Vec::new(),
@@ -461,6 +463,18 @@ mod tests {
         let mut ending = acct("a", "signed_in", None);
         ending.ending = true;
         assert!(!ending.has_headroom(10));
+        let mut full_5h = acct("a", "signed_in", None);
+        full_5h.windows = vec![
+            crate::model::QuotaWindow::new("5h", 100, Some(100)),
+            crate::model::QuotaWindow::new("7d", 20, Some(1000)),
+        ];
+        assert!(!full_5h.has_headroom(10));
+        let mut open_both = acct("a", "signed_in", None);
+        open_both.windows = vec![
+            crate::model::QuotaWindow::new("5h", 80, Some(100)),
+            crate::model::QuotaWindow::new("7d", 20, Some(1000)),
+        ];
+        assert!(open_both.has_headroom(10));
     }
 
     #[test]
