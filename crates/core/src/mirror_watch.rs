@@ -826,9 +826,9 @@ pub(crate) fn lock_path(cfg: &Config) -> PathBuf {
     cfg.state_db.with_extension("mirror-watch.lock")
 }
 
-/// Block until no other watch pass holds `path`; the lock is released when the returned file is dropped.
+/// Block until no other watch pass holds `path`; the lock is released when the returned guard is dropped.
 /// Held for the whole pass so a second pass reads the first one's state and never files the same bug twice.
-pub(crate) fn pass_lock(path: &Path) -> Result<File> {
+pub(crate) fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -839,7 +839,7 @@ pub(crate) fn pass_lock(path: &Path) -> Result<File> {
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     f.lock().with_context(|| format!("locking {}", path.display()))?;
-    Ok(f)
+    Ok(crate::lockfile::LockGuard::new(f))
 }
 
 /// One watch pass over every GitHub mirror of one or all repos: CI watches, then release publishing.

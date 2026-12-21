@@ -1,5 +1,7 @@
 //! Cross-repo heavy build slots shared by `heavy = true` repos (#24).
 
+mod backlog;
+
 use super::{finish, sample_entry};
 
 use crate::config::{Config, ProviderKind, RepoConfig};
@@ -631,22 +633,25 @@ fn small_non_overlapping_ready_prs_advance_ahead_of_multi_round_fix_and_respect_
             .any(|a| a.starts_with(&format!("app#{big_fix}: spawned fix round 3"))),
         "{tick1:?}"
     );
-    assert_eq!(
-        fleet.entry("app", overlapping)?.waiting.as_deref(),
-        Some(format!("held behind #{big_fix} (both PRs change src/a.rs); review waits until it lands").as_str())
-    );
+    // The file overlap gives this PR no fast-path credit. Its CI still needs an available check pass.
+    assert_eq!(fleet.entry("app", overlapping)?.waiting.as_deref(), Some(HEAVY_WAIT));
     assert_eq!(
         fleet.entry("app", blocked)?.waiting.as_deref(),
         Some(format!("blocked by #{big_fix}").as_str())
     );
 
-    fleet.drive()?;
+    let tick2 = fleet.drive()?;
+    assert!(checks_passed_for(&tick2, "app", overlapping), "{tick2:?}");
     assert!(fleet
         .lane_names("app")?
         .contains(&format!("drv-app-{small_ready}-review")));
     finish(&fleet.lanes, &format!("drv-app-{small_ready}-review"), "VERDICT: PASS")?;
     fleet.drive()?;
     assert_eq!(fleet.entry("app", small_ready)?.stage, IssueStage::Merged);
+    assert_eq!(
+        fleet.entry("app", overlapping)?.waiting.as_deref(),
+        Some(format!("held behind #{big_fix} (both PRs change src/a.rs); review waits until it lands").as_str())
+    );
     assert_eq!(fleet.entry("app", big_fix)?.stage, IssueStage::Fix);
     Ok(())
 }

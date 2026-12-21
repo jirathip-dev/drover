@@ -66,6 +66,11 @@ pub trait WorktreeManager: Send + Sync {
         Ok(HashMap::new())
     }
 
+    /// Return true only when these exact commits are known to merge cleanly without touching a checkout.
+    fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
+        false
+    }
+
     /// The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
     /// Default: none, so the part applies its rules to no measured rows.
     fn ratchet_lab(
@@ -187,6 +192,10 @@ impl WorktreeManager for GitWorktreeManager {
         heads: &[String],
     ) -> Result<HashMap<String, BranchFacts>> {
         branch_facts(&self.work_dir, repo_name, cfg, heads)
+    }
+
+    fn heads_merge_cleanly(&self, repo_name: &str, earlier: &str, later: &str) -> bool {
+        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, earlier, later)
     }
 
     fn ratchet_lab(
@@ -2005,6 +2014,7 @@ fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str,
 struct HeavyTickTracker {
     fast_checks: Vec<(i64, u64)>,
     fast_builds: Vec<(i64, u64)>,
+    repairs_since_impl: u32,
 }
 
 impl HeavyTickTracker {
@@ -2026,6 +2036,16 @@ impl HeavyTickTracker {
         self.fast_builds
             .iter()
             .any(|&(pos, iss)| (pos, iss) > (entry.position, entry.issue))
+    }
+
+    /// Only an actual repair grant counts. Credit just the first eligible implementation
+    /// that missed a slot, so one grant cannot turn the whole backlog into priority work.
+    fn missed_builds(&mut self, entry: &QueueEntry, share_with_repairs: bool) -> u32 {
+        if share_with_repairs {
+            std::mem::take(&mut self.repairs_since_impl)
+        } else {
+            u32::from(self.bypassed_by_build(entry))
+        }
     }
 }
 
@@ -2166,7 +2186,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
             any_overlap.is_some(),
             plan.cfg.fast_path_max_files,
         );
-    classify_heavy_action(&decided, planned_entry.round, fast_path_pr)
+    classify_heavy_action(&decided, planned_entry.round, fast_path_pr, plan.cfg.prefer_open_prs())
 }
 
 /// Use the existing fast-path and anti-starvation order within each pool. When
@@ -2959,7 +2979,7 @@ pub(crate) fn drive_repo_with_context(
             _ => CheckState::None,
         };
 
-        let facts = IssueFacts {
+        let mut facts = IssueFacts {
             entry: entry.clone(),
             pr: matched_pr.clone(),
             checks,
@@ -2970,13 +2990,28 @@ pub(crate) fn drive_repo_with_context(
             pre_impl,
             verify: verify_enabled,
             behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|(_, f)| f.behind),
-            overlap: if cfg.serialize_overlaps {
-                find_overlap(entry, &snapshot_entries, &pr_files, &asked)
-            } else {
-                None
-            },
+            overlap: None,
             now: Store::now_ts(),
         };
+
+        // Only probe when a green PR would otherwise advance to review or its preparatory update.
+        // Keep heavy priority based on files, and let the same decision rules report the actual blocker.
+        if cfg.serialize_overlaps
+            && checks == CheckState::Pass
+            && matches!(
+                decide(&facts, can_start_new, &done_issues),
+                FlowAction::SpawnReview { .. } | FlowAction::Update { .. }
+            )
+        {
+            facts.overlap = crate::flow::find_overlap_unless(entry, &snapshot_entries, &pr_files, &asked, |peer| {
+                let Some((earlier, _)) = pr_facts.get(&peer.issue) else {
+                    return false;
+                };
+                matched_pr
+                    .as_ref()
+                    .is_some_and(|pr| worktrees.heads_merge_cleanly(repo_name, earlier, &pr.head_sha))
+            });
+        }
 
         // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
         let fast_path_pr = heavy.is_some()
@@ -2993,6 +3028,7 @@ pub(crate) fn drive_repo_with_context(
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
+        let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let gated_by_heavy_build = heavy
             .as_deref()
             .is_some_and(|slots| action_needs_slot(&decided) && !slots.free());
@@ -3004,9 +3040,10 @@ pub(crate) fn drive_repo_with_context(
         match turn.serial_gate(action) {
             FlowAction::Wait { reason } => {
                 if gated_by_heavy_build {
-                    if heavy_tracker.bypassed_by_build(entry) {
-                        entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
-                    }
+                    entry.workflow.heavy_bypasses = entry
+                        .workflow
+                        .heavy_bypasses
+                        .saturating_add(heavy_tracker.missed_builds(entry, share_with_repairs));
                 } else if reason != HEAVY_WAIT {
                     entry.workflow.heavy_bypasses = 0;
                 }
@@ -3209,6 +3246,7 @@ pub(crate) fn drive_repo_with_context(
                 )? {
                     sync_snapshot_entry(&mut snapshot_entries, entry);
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
+                    heavy_tracker.repairs_since_impl = 0;
                     turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
@@ -3367,6 +3405,8 @@ pub(crate) fn drive_repo_with_context(
                     (pr_number, head_sha),
                     &mut report,
                 )?;
+                // Keep this tick's shared-file prediction, but never clear a hold using an old head.
+                pr_facts.remove(&entry.issue);
             }
             FlowAction::SpawnReview { pr_number, head_sha } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry);
@@ -3562,6 +3602,7 @@ pub(crate) fn drive_repo_with_context(
                     },
                 )? {
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                    heavy_tracker.repairs_since_impl = heavy_tracker.repairs_since_impl.saturating_add(1);
                     if fast_path_pr {
                         heavy_tracker.record_fast_build(entry);
                     }

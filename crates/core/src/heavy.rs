@@ -156,6 +156,11 @@ impl HeavySlots {
 /// Dispatch priority category for one entry in a `heavy = true` repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchClass {
+    /// These four classes are split out only when `finish_prs_first` is enabled.
+    Landing,
+    Review,
+    Update,
+    NewBuild,
     /// Non-heavy draining/control action (`Merge`, `SpawnReview`, `SpawnVerify`, `Update`, `Wait`, etc.).
     NonHeavy,
     /// `RunChecks` for a small, non-overlapping, `round == 0` ready PR.
@@ -193,8 +198,17 @@ pub(crate) fn is_fast_path_small_pr(
 
 /// Classify `action` into a heavy-repo [`DispatchClass`].
 #[must_use]
-pub(crate) fn classify_heavy_action(action: &FlowAction, round: u32, fast_path_pr: bool) -> DispatchClass {
+pub(crate) fn classify_heavy_action(
+    action: &FlowAction,
+    round: u32,
+    fast_path_pr: bool,
+    prefer_prs: bool,
+) -> DispatchClass {
     match action {
+        FlowAction::Merge { .. } | FlowAction::MarkMerged if prefer_prs => DispatchClass::Landing,
+        FlowAction::SpawnReview { .. } | FlowAction::SpawnVerify { .. } if prefer_prs => DispatchClass::Review,
+        FlowAction::Update { .. } if prefer_prs => DispatchClass::Update,
+        FlowAction::SpawnImpl if prefer_prs => DispatchClass::NewBuild,
         FlowAction::RunChecks { .. } => {
             if fast_path_pr {
                 DispatchClass::FastCheck
@@ -216,7 +230,27 @@ pub(crate) fn classify_heavy_action(action: &FlowAction, round: u32, fast_path_p
     }
 }
 
-/// Order entry indices for a `heavy = true` repo drive tick:
+/// Insert one eligible implementation after each bounded group of repairs. If the oldest
+/// implementation already yielded to a repair on a previous tick, its wait carries over.
+/// Exhaust either group and the other gets all spare turns.
+fn interleave_builds(
+    out: &mut Vec<usize>,
+    repairs: Vec<usize>,
+    fresh: impl Iterator<Item = DispatchCandidate>,
+    limit: u32,
+) {
+    let mut repairs = repairs.into_iter();
+    for candidate in fresh {
+        let ahead = limit.saturating_sub(candidate.heavy_bypasses);
+        out.extend(repairs.by_ref().take(usize::try_from(ahead).unwrap_or(usize::MAX)));
+        out.push(candidate.index);
+    }
+    out.extend(repairs);
+}
+
+/// Order entry indices for a `heavy = true` repo drive tick. Opted-in repos first finish
+/// ready merges and send reviews, and leave slow branch updates until after lane admission.
+/// The usual pools keep their internal fast-path and starvation barriers.
 ///
 /// 1. The `RunChecks` pool, preferring `FastCheck` ahead of `NormalCheck` unless a higher-position `NormalCheck`
 ///    has reached `max_bypasses`. The drive keeps this pool first without overflow, or schedules it in a separate
@@ -227,17 +261,15 @@ pub(crate) fn classify_heavy_action(action: &FlowAction, round: u32, fast_path_p
 ///    ahead of it.
 #[must_use]
 pub(crate) fn order_heavy_dispatch(candidates: &[DispatchCandidate], max_bypasses: u32) -> Vec<usize> {
-    let mut checks: Vec<DispatchCandidate> = candidates
+    let mut ordered = candidates.to_vec();
+    ordered.sort_by_key(|c| (c.position, c.issue));
+    let group = |class| ordered.iter().copied().filter(move |c| c.class == class);
+    let checks: Vec<DispatchCandidate> = ordered
         .iter()
         .copied()
         .filter(|c| matches!(c.class, DispatchClass::FastCheck | DispatchClass::NormalCheck))
         .collect();
-    let mut non_heavy: Vec<DispatchCandidate> = candidates
-        .iter()
-        .copied()
-        .filter(|c| c.class == DispatchClass::NonHeavy)
-        .collect();
-    let mut builds: Vec<DispatchCandidate> = candidates
+    let builds: Vec<DispatchCandidate> = ordered
         .iter()
         .copied()
         .filter(|c| {
@@ -248,19 +280,17 @@ pub(crate) fn order_heavy_dispatch(candidates: &[DispatchCandidate], max_bypasse
         })
         .collect();
 
-    checks.sort_by_key(|c| (c.position, c.issue));
-    non_heavy.sort_by_key(|c| (c.position, c.issue));
-    builds.sort_by_key(|c| (c.position, c.issue));
-
     let mut out = Vec::with_capacity(candidates.len());
+    out.extend(group(DispatchClass::Landing).map(|c| c.index));
+    out.extend(group(DispatchClass::Review).map(|c| c.index));
     out.extend(order_pool_with_barriers(
         &checks,
         max_bypasses,
         |c| c.class == DispatchClass::FastCheck,
         |c| c.class == DispatchClass::NormalCheck && c.heavy_bypasses >= max_bypasses,
     ));
-    out.extend(non_heavy.iter().map(|c| c.index));
-    out.extend(order_pool_with_barriers(
+    out.extend(group(DispatchClass::NonHeavy).map(|c| c.index));
+    let repairs = order_pool_with_barriers(
         &builds,
         max_bypasses,
         |c| c.class == DispatchClass::FastBuild,
@@ -268,7 +298,9 @@ pub(crate) fn order_heavy_dispatch(candidates: &[DispatchCandidate], max_bypasse
             c.class == DispatchClass::NormalBuild
                 || (c.class == DispatchClass::DeferrableBuild && c.heavy_bypasses >= max_bypasses)
         },
-    ));
+    );
+    interleave_builds(&mut out, repairs, group(DispatchClass::NewBuild), max_bypasses);
+    out.extend(group(DispatchClass::Update).map(|c| c.index));
     out
 }
 

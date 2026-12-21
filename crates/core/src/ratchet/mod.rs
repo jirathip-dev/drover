@@ -3,6 +3,7 @@
 //!
 //! - [`bench`]: built-in benchmarks (`status-ms`, `idle-pass-mem`) and wall-clock timing for `speed-app` / `speed-build`.
 //! - [`bugs`]: deterministic bug-test and mutant-survivor scanner (`drover ratchet bugs`).
+//! - [`evidence`] reconciles law and Kani declarations with a Gatekeeper execution report.
 //! - [`invariants`]: `[law]` gate, Kani proof, and property-test scanner plus law-list owner approval (`drover ratchet invariants`).
 //! - [`recipe`]: how a job finds its recipe in a repo (built-in `speed-build`, `shrink`, `bug-tests`, and `invariants`
 //!   language recipes); no recipe is a quiet skip.
@@ -20,6 +21,7 @@
 pub mod bench;
 pub mod bugs;
 pub mod check;
+pub mod evidence;
 pub mod file;
 pub mod invariants;
 pub mod job;

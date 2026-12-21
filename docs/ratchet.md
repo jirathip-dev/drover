@@ -217,3 +217,32 @@ drover ratchet har drover --dir /path/to/hars --slow-ms 500 --allow-host app.exa
 ## Not yet landed
 
 The Setup UI screen (S3).
+
+## Execution evidence
+
+`drover ratchet invariants` and the weekly metrics count declarations. Add `--evidence` to check
+what ran. By default the command reads `target/gatekeeper/report.json` under `--root`. A supplied
+report path is relative to that root or absolute. `--json` keeps the inventory and adds `evidence`.
+The audit is advisory. It cannot approve laws, change held metrics or grant a merge.
+
+Use the repo's focused PR gate for routine feedback. For a checkout with local Kani gates, these commands
+exercise the regular and nightly sets separately. Read or save the report before another check replaces it.
+
+```sh
+./.gatekeeper/run check --pack local --all --no-cache
+drover ratchet invariants --evidence
+./.gatekeeper/run check --pack local --all --nightly --no-cache
+drover ratchet invariants --evidence --json
+```
+
+`--all` prevents path filtering from skipping the entire set. `--nightly` selects only nightly gates.
+A deep run can verify the same harnesses without executing the regular law gates. The weekly issue reads
+the last report from the local nightly job's checkout when enabled, otherwise the invariants checkout.
+The audit never starts a build. A repo without a retained current report will show a gap.
+
+A schema-1 report must name the same clean Git commit as the inventory. A missing, legacy, unreadable,
+unbound, stale or malformed report gives no credit. Cached, skipped, disabled, failed, empty and incomplete
+runs give no credit either. The audit requires all shards and an unambiguous match between a law and its
+`local/<name>` gate. Kani emits qualified names while the scanner records function names. Only a unique
+function name with one matching qualified name is counted. Property tests remain inventory-only. The
+report is local diagnostic data and makes no claim about the trustworthiness of the gate command.

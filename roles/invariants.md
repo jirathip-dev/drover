@@ -10,6 +10,9 @@ built-in recipes).
    held value and restore every dropped `[law]` gate, Kani proof, or property test first.
 2. **Measure before editing.** Run `drover ratchet measure <repo> --job invariants` and
    `drover ratchet invariants --root .` to see every existing `[law]` gate, Kani proof, and property test.
+   Read the execution evidence separately. Run `drover ratchet invariants --evidence` immediately after
+   a focused Gatekeeper proof check. Prioritize declared harnesses that never ran or have ambiguous names.
+   Preserve fast and deep reports separately. A successful command can still have selected zero harnesses.
 3. **Start from the system's laws and statecharts.** Identify unverified safety boundaries, state-machine transitions,
    idempotency, monotonicity, and data-integrity invariants across the codebase. Express core laws as `#[kani::proof]`
    harnesses backed by `.gatekeeper/gates/*.toml` `[law]` gates, and express broader algebraic and statechart

@@ -95,7 +95,7 @@ impl Runner for ShellRunner {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(git_raw(dir, args)?.trim().to_string())
 }
 

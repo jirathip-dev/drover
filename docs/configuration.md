@@ -62,6 +62,19 @@ each by file name. Approving runs the next stage (or impl). Requesting revisions
 feedback, reruns the stage with that feedback in its prompt. Repos without pre-impl stages never pause for
 approval.
 
+## Overlapping pull requests
+
+With `serialize_overlaps = true` (the default), each eligible PR can run its own CI before waiting for
+another PR's review. A branch behind integration still updates first when `update_before_review` is enabled.
+A failed check can go straight to repair.
+
+Before a green PR starts review, Drover tries a local `git merge-tree --write-tree --quiet` for each earlier
+eligible PR sharing a changed file, in queue order. A clean result lets it check the next peer. The first
+conflict or inconclusive probe holds review. The probe uses the two exact heads in the bare cache and makes
+no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.
+Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
+waives dependencies or changes heavy scheduling priority, which still uses the changed files.
+
 ## Heavy build slots
 
 Repos with big builds (Rust, Xcode, Swift) can share a fleet-wide limit, so several of them never build at the
@@ -75,6 +88,7 @@ max_heavy_checks = 1      # top level; default 1; overflow heavy check runs per 
 heavy = true
 fast_path_max_files = 8     # default 8; max changed files for a round-0 non-overlapping PR to get fast-path priority (0 disables)
 fast_path_max_bypasses = 2  # default 2; anti-starvation cap on fast-path PRs jumping ahead of a waiting higher-position item (0 = strict position order)
+finish_prs_first = false    # opt in per heavy repo to prioritize landing and reviewing open PRs
 ```
 
 The service gives each ready heavy repo one building slot per pass before returning for another. Repos that
@@ -100,6 +114,23 @@ enforced. When no slot or overflow check pass is available, the issue waits with
 dependency override would let it pass its repo's `max_in_flight`. Review, verify, design and architect lanes never
 take a slot. `GET /api/v1/status` reports `heavy: {active, max, holders}` (plus flat `heavy_in_flight` /
 `heavy_cap`), and each repo's `heavy` and `max_rounds`.
+
+### Finishing a PR backlog
+
+For a trial, set `finish_prs_first = true` on one heavy repo with a positive
+`fast_path_max_bypasses` and reload the fleet configuration. Ready merges go first, then independent
+reviews and verification. Drover can dispatch work before it prepares slow staging updates. A change in
+order never grants permission to merge or weakens a dependency, overlap hold, or check.
+
+When fixes compete with eligible new builds, Drover schedules up to `fast_path_max_bypasses` repairs
+before giving an implementation a turn. At the default of two and one free slot, two successive repair
+starts give the first waiting implementation priority for the next opportunity. Ticks with zero repair
+starts earn no credit. Uncontested work can use all available slots.
+
+The normal in-flight cap and recovery policy still apply. Tracked PRs count toward the cap, so a large
+import may temporarily leave no eligible new starts. Check `drover waiting` for the reason. To revert,
+set `finish_prs_first = false` and reload the configuration. Setting the bypass limit to zero also
+disables this ordering. Queue positions are preserved throughout.
 
 ## Stalled lanes and account rotation
 

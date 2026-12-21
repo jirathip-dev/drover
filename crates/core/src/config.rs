@@ -452,7 +452,7 @@ pub struct RepoConfig {
     /// Before a review lane, merge `origin/<integration>` into a PR branch that is behind it (default: on).
     #[serde(default = "default_true")]
     pub update_before_review: bool,
-    /// Hold a PR's review while an earlier-queued open PR touches the same files (default: on).
+    /// Hold review for shared files unless Git proves the earlier and later heads merge cleanly (default: on).
     #[serde(default = "default_true")]
     pub serialize_overlaps: bool,
     /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.
@@ -466,6 +466,9 @@ pub struct RepoConfig {
     /// strict position order takes over (default: 2; `0` disables fast-path jumping).
     #[serde(default = "default_fast_path_max_bypasses")]
     pub fast_path_max_bypasses: u32,
+    /// Prioritize ready PRs and share build opportunities with eligible new work in heavy repos.
+    #[serde(default)]
+    pub finish_prs_first: bool,
     /// Named serial locks (repos sharing a lock do not spawn conflicting lanes concurrently).
     #[serde(default)]
     pub serial: Vec<String>,
@@ -566,6 +569,7 @@ impl Default for RepoConfig {
             heavy: false,
             fast_path_max_files: default_fast_path_max_files(),
             fast_path_max_bypasses: default_fast_path_max_bypasses(),
+            finish_prs_first: false,
             serial: Vec::new(),
             roles: default_roles(),
             approve_pre_impl: true,
@@ -596,6 +600,10 @@ impl Default for RepoConfig {
 }
 
 impl RepoConfig {
+    pub(crate) fn prefer_open_prs(&self) -> bool {
+        self.heavy && self.finish_prs_first && self.fast_path_max_bypasses > 0
+    }
+
     #[must_use]
     pub fn web_base(&self) -> String {
         if let Some(u) = &self.web_url {

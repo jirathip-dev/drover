@@ -200,6 +200,46 @@ fn stale_base_schedules_update_before_checks_and_review_lanes() {
 }
 
 #[test]
+fn overlap_waits_for_a_green_check_and_preserves_updates_and_repairs() {
+    let mut case = Case {
+        checks: CheckState::None,
+        overlap: Some(Overlap {
+            issue: 2,
+            files: strings(&["src/a.rs"]),
+        }),
+        ..Case::new('a')
+    };
+    assert!(matches!(case.decide(), FlowAction::RunChecks { .. }));
+    case.behind = true;
+    assert!(matches!(case.decide(), FlowAction::Update { .. }));
+    case.checks = CheckState::Fail;
+    assert!(matches!(case.decide(), FlowAction::SpawnFix { .. }));
+    case.checks = CheckState::Pending;
+    assert!(matches!(case.decide(), FlowAction::Wait { reason } if reason.contains("checks pending")));
+}
+
+#[test]
+fn overlap_skips_clean_and_unavailable_peers_before_the_first_real_conflict() {
+    let me = with_pr(8, IssueStage::Checking);
+    let mut entries: Vec<_> = (1..=9).rev().map(|n| with_pr(n, IssueStage::Review)).collect();
+    for p in &mut entries {
+        if p.issue == 2 {
+            p.blocked_by.push(me.issue);
+        }
+    }
+    let mut files: HashMap<_, _> = (1..=9).map(|i| (i, strings(&["shared"]))).collect();
+    files.insert(3, strings(&["other"]));
+    let asked = HashSet::from([1]);
+    let mut probed = Vec::new();
+    let hold = crate::flow::find_overlap_unless(&me, &entries, &files, &asked, |p| {
+        probed.push(p.issue);
+        p.issue == 4
+    });
+    assert_eq!(probed, [4, 5]);
+    assert_eq!(hold.map(|o| o.issue), Some(5));
+}
+
+#[test]
 fn overlap_holds_review_ahead_of_update() -> Result<()> {
     let held = Case {
         behind: true,
@@ -272,6 +312,8 @@ struct ScriptedWorktree {
     facts: Mutex<HashMap<String, BranchFacts>>,
     outcome: Mutex<Option<UpdateOutcome>>,
     updated: Mutex<Vec<(String, String)>>,
+    compatible: Mutex<HashSet<(String, String)>>,
+    probes: Mutex<Vec<(String, String)>>,
 }
 
 impl ScriptedWorktree {
@@ -317,6 +359,15 @@ impl WorktreeManager for ScriptedWorktree {
             .iter()
             .filter_map(|h| facts.get(h).map(|f| (h.clone(), f.clone())))
             .collect())
+    }
+
+    fn heads_merge_cleanly(&self, _repo_name: &str, earlier: &str, later: &str) -> bool {
+        let pair = (earlier.to_owned(), later.to_owned());
+        self.probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pair.clone());
+        self.compatible.lock().is_ok_and(|known| known.contains(&pair))
     }
 
     fn update(
@@ -433,10 +484,12 @@ fn drive_turns_update_conflict_into_fix_round_naming_files() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
-    let wt = Arc::new(ScriptedWorktree::default());
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+fn seed_shared_file(
+    svc: &super::DroverService,
+    host: &super::FakeHost,
+    lanes: &super::FakeLaneRunner,
+    wt: &ScriptedWorktree,
+) -> Result<(crate::model::HostPr, crate::model::HostPr)> {
     for title in ["First", "Second"] {
         let issue = host.create_issue(title, "AC", &[])?;
         svc.queue_add("demo", issue.number, "test")?;
@@ -444,12 +497,18 @@ fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
     svc.drive_now(Some("demo"), "test")?;
     let first = host.create_pr("First", "Fixes #1", "drover/issue-1", "staging")?;
     let second = host.create_pr("Second", "Fixes #2", "drover/issue-2", "staging")?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
-    finish(&lanes, "drv-demo-2-impl", "done")?;
-    // Both touch src/lib.rs; neither is behind.
-    wt.set_behind(&first.head_sha, false)?;
-    wt.set_behind(&second.head_sha, false)?;
+    for (n, pr) in [(1, &first), (2, &second)] {
+        finish(lanes, &format!("drv-demo-{n}-impl"), "done")?;
+        wt.set_behind(&pr.head_sha, false)?;
+    }
+    Ok((first, second))
+}
 
+#[test]
+fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
+    let wt = Arc::new(ScriptedWorktree::default());
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    seed_shared_file(&svc, &host, &lanes, &wt)?;
     svc.drive_now(Some("demo"), "test")?;
     let reports = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&reports, "spawned review lane drv-demo-1-review"));
@@ -482,6 +541,74 @@ fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
             update_rounds: 0,
         })
     );
+    Ok(())
+}
+
+#[test]
+fn a_peer_updated_this_tick_cannot_clear_a_hold_using_its_old_head() -> Result<()> {
+    let wt = Arc::new(ScriptedWorktree::default());
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    let (first, second) = seed_shared_file(&svc, &host, &lanes, &wt)?;
+    wt.set_behind(&first.head_sha, true)?;
+    for pr in [&first, &second] {
+        host.post_commit_status(&pr.head_sha, "success", "drover/checks", "passed")?;
+    }
+    let updated = sha('f');
+    wt.set_outcome(UpdateOutcome::Updated {
+        head: updated.clone(),
+        files: Vec::new(),
+    })?;
+    wt.compatible
+        .lock()
+        .map_err(|_| anyhow!("poisoned"))?
+        .insert((first.head_sha, second.head_sha.clone()));
+    let tick = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&tick, "pure-update"));
+    assert!(!acted(&tick, "drv-demo-2-review"));
+    assert!(wt.probes.lock().map_err(|_| anyhow!("poisoned"))?.is_empty());
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&first.number) {
+            p.head_sha.clone_from(&updated);
+        }
+    })?;
+    wt.set_behind(&updated, false)?;
+    let tick = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&tick, "drv-demo-2-review"));
+    assert_eq!(
+        *wt.probes.lock().map_err(|_| anyhow!("poisoned"))?,
+        [(updated, second.head_sha)]
+    );
+    Ok(())
+}
+
+#[test]
+fn compatible_heads_can_review_independently_and_disabled_policy_never_probes() -> Result<()> {
+    for enabled in [true, false] {
+        let wt = Arc::new(ScriptedWorktree::default());
+        let cfg = RepoConfig {
+            serialize_overlaps: enabled,
+            ..RepoConfig::default()
+        };
+        let (svc, host, lanes) = demo_service_with(cfg, wt.clone())?;
+        let (first, second) = seed_shared_file(&svc, &host, &lanes, &wt)?;
+        let pair = (first.head_sha, second.head_sha);
+        if enabled {
+            wt.compatible
+                .lock()
+                .map_err(|_| anyhow!("poisoned"))?
+                .insert(pair.clone());
+        }
+        let checks = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&checks, "demo#1: PR #3 checks passed"));
+        assert!(acted(&checks, "demo#2: PR #4 checks passed"));
+        assert!(wt.probes.lock().map_err(|_| anyhow!("poisoned"))?.is_empty());
+        let reviews = svc.drive_now(Some("demo"), "test")?;
+        for n in [1, 2] {
+            assert!(acted(&reviews, &format!("spawned review lane drv-demo-{n}-review")));
+        }
+        let expected = if enabled { vec![pair] } else { vec![] };
+        assert_eq!(*wt.probes.lock().map_err(|_| anyhow!("poisoned"))?, expected);
+    }
     Ok(())
 }
 
@@ -695,6 +822,36 @@ fn git_repair_holds_live_work_then_recovers_and_updates_the_pushed_head_once() -
     git(&wt, &["merge-base", "--is-ancestor", &head, "HEAD"])?;
     git(&wt, &["merge-base", "--is-ancestor", &tip, "HEAD"])?;
     std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn bare_overlap_probe_checks_each_exact_head_without_touching_a_checkout_or_refs() -> Result<()> {
+    let (tmp, seed, work, cfg) = init_git_fixture("overlap")?;
+    let contents = "one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
+    push_change(&seed, "staging", "", "shared", contents)?;
+    let earlier = push_change(&seed, "first", "staging", "shared", &contents.replace("one", "first"))?;
+    let later = push_change(&seed, "second", "staging", "shared", &contents.replace("ten", "second"))?;
+    let moved = push_change(&seed, "second", "", "shared", &contents.replace("one", "collision"))?;
+    let wt = crate::drive::GitWorktreeManager { work_dir: work.clone() };
+    assert!(!wt.heads_merge_cleanly("demo", &earlier, &later));
+    let bare = crate::worktree::ensure_bare(&work, "demo", &cfg)?;
+    let refs = git(&bare, &["show-ref"])?;
+    let head = git(&seed, &["rev-parse", "HEAD"])?;
+    std::fs::write(seed.join("shared"), "staged edit")?;
+    git(&seed, &["add", "shared"])?;
+    std::fs::write(seed.join("shared"), "unstaged edit")?;
+    let index = git(&seed, &["write-tree"])?;
+    assert!(wt.heads_merge_cleanly("demo", &earlier, &later));
+    for unknown_or_conflict in [&moved[..], &sha('f'), "second", "HEAD", "--help"] {
+        assert!(!wt.heads_merge_cleanly("demo", &earlier, unknown_or_conflict));
+    }
+    assert_eq!(git(&bare, &["show-ref"])?, refs);
+    assert!(!bare.join("index").exists());
+    assert_eq!(git(&seed, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(&seed, &["write-tree"])?, index);
+    assert_eq!(std::fs::read_to_string(seed.join("shared"))?, "unstaged edit");
+    drop(std::fs::remove_dir_all(tmp));
     Ok(())
 }
 

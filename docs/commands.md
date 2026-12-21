@@ -90,6 +90,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover ratchet file <repo> <from> --kind counterexample --title t --body-file f` | Files a `bug`/`repro` issue at the front of the queue with no owner card (`bug-tests` and `invariants` only) |
 | `drover ratchet bugs [--root dir] [--lang l] [--repo r] [--mutants]` | Counts bug-linked tests/seeds (`bug_<n>_*`, `bug-<n>.toml`) — filtered to merged bug/`repro` issues when `--repo` is given — or surviving mutants in `.gatekeeper/baseline/rust-mutants.txt` |
 | `drover ratchet invariants [--root dir] [--kind laws\|kani\|proptest\|all] [--lang l]` | Counts `[law]` gates in `.gatekeeper/gates/*.toml`, Kani proof harnesses, or property tests |
+| `drover ratchet invariants [--root dir] --evidence [REPORT]` | [Audit law and Kani execution](ratchet.md#execution-evidence) against a clean checkout. Use `--json` for the inventory and evidence together. |
 | `drover ratchet setup [--repo r] [--scan] [--items] [--dir d]` | Shows stored setup gaps from the last `setup-scanned` event, or runs a live scan (`--scan` / `--items`) |
 | `drover ratchet har <repo> --dir d [--slow-ms n] [--allow-host h]... [--file] [--delete-after]` | Scrubs raw HAR files in `d`, computes network metrics/waterfalls/budgets, and optionally files deduped `--repro` bugs (holding security findings locally on public GitHub trackers) |
 | `drover setup scan <repo> [--items] [--dir d]` | Scans a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned` |

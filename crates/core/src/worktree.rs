@@ -479,6 +479,28 @@ pub enum UpdateOutcome {
     Conflict { files: Vec<String> },
 }
 
+/// Probe only the bare cache populated by [`branch_facts`]. Do not fetch, check out a branch or use
+/// a lane's index. A missing commit, conflict or unsupported Git leaves the review hold in place.
+pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &str, later: &str) -> bool {
+    if [earlier, later]
+        .iter()
+        .any(|head| head.parse::<drover_laws::merge::Sha>().is_err())
+    {
+        return false;
+    }
+    Command::new("git")
+        .current_dir(work_dir.join(repo_name).join("repo.git"))
+        .env("GIT_DIR", ".")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["merge-tree", "--write-tree", "--quiet", earlier, later])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Refresh `origin/*` once, then read [`BranchFacts`] for each head SHA. Heads git cannot resolve are left out.
 pub(crate) fn branch_facts(
     work_dir: &Path,

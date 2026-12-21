@@ -457,7 +457,8 @@ fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     if !needs_review {
         return None;
     }
-    if let Some(o) = &facts.overlap {
+    // A shared file can delay review, but the current branch still needs its own CI result.
+    if let Some(o) = facts.overlap.as_ref().filter(|_| facts.checks == CheckState::Pass) {
         return Some(FlowAction::Wait {
             reason: overlap_wait_reason(o),
         });
@@ -512,6 +513,17 @@ pub(crate) fn find_overlap<S: BuildHasher>(
     touched: &HashMap<u64, Vec<String>, S>,
     asked: &HashSet<u64, S>,
 ) -> Option<Overlap> {
+    find_overlap_unless(me, entries, touched, asked, |_| false)
+}
+
+/// Keep looking past compatible peers. The heavy planner uses file overlap alone, without running Git.
+pub(crate) fn find_overlap_unless<S: BuildHasher>(
+    me: &QueueEntry,
+    entries: &[QueueEntry],
+    touched: &HashMap<u64, Vec<String>, S>,
+    asked: &HashSet<u64, S>,
+    mut compatible: impl FnMut(&QueueEntry) -> bool,
+) -> Option<Overlap> {
     let mine: BTreeSet<&String> = touched.get(&me.issue)?.iter().collect();
     let mut peers: Vec<&QueueEntry> = entries
         .iter()
@@ -529,7 +541,7 @@ pub(crate) fn find_overlap<S: BuildHasher>(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        (!files.is_empty()).then_some(Overlap { issue: p.issue, files })
+        (!files.is_empty() && !compatible(p)).then_some(Overlap { issue: p.issue, files })
     })
 }
 

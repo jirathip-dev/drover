@@ -449,6 +449,9 @@ enum RatchetCmd {
         /// Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)
         #[arg(long)]
         lang: Option<String>,
+        /// Audit law and Kani execution in a Gatekeeper report relative to the checkout
+        #[arg(long, value_name = "REPORT", num_args = 0..=1, default_missing_value = drover_core::ratchet::evidence::DEFAULT_REPORT)]
+        evidence: Option<PathBuf>,
     },
     /// Show stored setup gaps (or run a live scan with `--scan` / `--items`)
     Setup {
@@ -785,8 +788,27 @@ fn run_ratchet_bugs(
     emit(json, &rep, |r| println!("{}", r.count))
 }
 
-fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>, json: bool) -> Result<()> {
-    let rep = drover_core::ratchet::invariants::scan_invariants(root, parse_ratchet_lang(lang)?)?;
+fn run_ratchet_invariants(
+    root: &std::path::Path,
+    kind: &str,
+    lang: Option<&str>,
+    evidence: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    use drover_core::ratchet::{evidence, invariants};
+    #[derive(serde::Serialize)]
+    struct Audited {
+        #[serde(flatten)]
+        inventory: invariants::InvariantReport,
+        evidence: evidence::Audit,
+    }
+    let lang = parse_ratchet_lang(lang)?;
+    let (rep, audit) = if let Some(path) = evidence {
+        let (inventory, audit) = evidence::scan(root, lang, path)?;
+        (inventory, Some(audit))
+    } else {
+        (invariants::scan_invariants(root, lang)?, None)
+    };
     let count = match kind.trim().to_ascii_lowercase().as_str() {
         "laws" => rep.laws_count,
         "kani" => rep.kani_count,
@@ -794,7 +816,40 @@ fn run_ratchet_invariants(root: &std::path::Path, kind: &str, lang: Option<&str>
         "all" => rep.total,
         other => anyhow::bail!("unknown --kind `{other}`; expected laws, kani, proptest, or all"),
     };
-    emit(json, &rep, |_| println!("{count}"))
+    let Some(evidence) = audit else {
+        return emit(json, &rep, |_| println!("{count}"));
+    };
+    emit(
+        json,
+        &Audited {
+            inventory: rep,
+            evidence,
+        },
+        |r| {
+            println!("{}", r.evidence.summary());
+            if let Some(head) = &r.evidence.report_head {
+                println!("Report commit {head}");
+            }
+            for gate in &r.evidence.gates {
+                let scope = if gate.proof.nightly { "nightly" } else { "regular" };
+                println!(
+                    "  {} {} ({scope}) reported {:?}",
+                    gate.id, gate.shard, gate.proof.status
+                );
+            }
+            for name in &r.evidence.ambiguous_names {
+                println!("  ambiguous {name}");
+            }
+            for name in r
+                .evidence
+                .unobserved_laws
+                .iter()
+                .chain(&r.evidence.unverified_harnesses)
+            {
+                println!("  no current evidence for {name}");
+            }
+        },
+    )
 }
 
 /// `3h`, `2d`: a short age for `drover waiting`.
@@ -1048,8 +1103,14 @@ fn main() -> Result<()> {
                 },
         } => return run_ratchet_bugs(&root, lang.as_deref(), mutants, None, json),
         Cmd::Ratchet {
-            sub: RatchetCmd::Invariants { root, kind, lang },
-        } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), json),
+            sub:
+                RatchetCmd::Invariants {
+                    root,
+                    kind,
+                    lang,
+                    evidence,
+                },
+        } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), evidence.as_deref(), json),
         Cmd::Bench { ref sub } => return run_bench(sub, json),
         _ => {}
     }
@@ -1596,7 +1657,19 @@ struct HarCliOpts {
     delete_after: bool,
 }
 
-fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Result<()> {
+struct HarCliOutput {
+    report: drover_core::har::HarReport,
+    filed: Vec<drover_core::har::FiledFinding>,
+    slow_ms: u64,
+}
+
+impl HarCliOutput {
+    fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({ "report": &self.report, "filed": &self.filed })
+    }
+}
+
+fn run_ratchet_har(svc: &DroverService, opts: &HarCliOpts) -> Result<HarCliOutput> {
     let cfg_snap = svc.config_snapshot()?;
     let _ = cfg_snap.repo(&opts.repo)?;
     let meta = std::fs::metadata(&opts.dir).with_context(|| format!("invalid --dir `{}`", opts.dir.display()))?;
@@ -1618,8 +1691,17 @@ fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Res
     } else {
         Vec::new()
     };
-    emit(json, &serde_json::json!({ "report": report, "filed": filed }), |_| {
-        print_har_report(&report, cfg.slow_ms, &filed);
+    Ok(HarCliOutput {
+        report,
+        filed,
+        slow_ms: cfg.slow_ms,
+    })
+}
+
+fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Result<()> {
+    let out = run_ratchet_har(svc, opts)?;
+    emit(json, &out.to_json_value(), |_| {
+        print_har_report(&out.report, out.slow_ms, &out.filed);
     })
 }
 
@@ -1892,6 +1974,79 @@ mod tests {
                 !rendered.contains("CanarySensitive42"),
                 "error leaked secret: {rendered}"
             );
+        }
+        Ok(())
+    }
+
+    const RAW_HAR_JSON_KEYS_AND_TUPLES: &str = r#"{
+        "log": {
+            "entries": [{
+                "request": {
+                    "method": "POST",
+                    "url": "https://app.example/batch?token=urlCanaryTok1",
+                    "headers": [],
+                    "queryString": [{"name": "token", "value": "urlCanaryTok1"}],
+                    "cookies": [],
+                    "postData": {
+                        "mimeType": "application/json",
+                        "text": "{\"https://app.example/cb?token=keyCanaryTok2&page=1\":{\"status\":200},\"https://keyCanaryUser:keyCanaryPass@app.example/items\":{\"keep\":\"benign-json-val\"},\"headers\":[[\"Authorization\",\"Bearer tupleCanaryBearer3\"],[\"X-Api-Key\",\"tupleCanaryApiKey4\"],[\"Cookie\",\"sid=tupleCanaryCookie5\"],[\"password\",\"tupleCanaryPass6\"],[\"X-Request-Id\",\"req-keep-42\"]]}"
+                    }
+                },
+                "response": {
+                    "status": 200,
+                    "headers": [],
+                    "cookies": [],
+                    "content": {
+                        "size": 64,
+                        "mimeType": "application/json",
+                        "text": "{\"https://respCanaryUser:respCanaryPass@app.example/me?api_key=respKeyCanary7\":\"ok\",\"pairs\":[[\"Authorization\",\"respTupleCanary8\"]]}"
+                    }
+                }
+            }]
+        }
+    }"#;
+
+    #[test]
+    fn ratchet_har_scrubs_json_object_keys_and_credential_tuples_in_retained_har_and_cli_json() -> anyhow::Result<()> {
+        let fx = setup_har_fixture("json-keys-tuples")?;
+        std::fs::write(&fx.har_file, RAW_HAR_JSON_KEYS_AND_TUPLES)?;
+
+        let out = super::run_ratchet_har(&fx.svc, &har_opts("demo", fx.har_dir.clone(), Vec::new(), false))?;
+        assert!(
+            !out.report.findings.is_empty(),
+            "expected finding so CLI JSON output embeds redacted HAR entry"
+        );
+        let retained = std::fs::read_to_string(&fx.har_file)?;
+        let cli_json = serde_json::to_string_pretty(&out.to_json_value())?;
+
+        for (label, text) in [("retained HAR", &retained), ("CLI JSON output", &cli_json)] {
+            for secret in [
+                "urlCanaryTok1",
+                "keyCanaryTok2",
+                "keyCanaryUser:keyCanaryPass",
+                "tupleCanaryBearer3",
+                "tupleCanaryApiKey4",
+                "tupleCanaryCookie5",
+                "tupleCanaryPass6",
+                "respCanaryUser:respCanaryPass",
+                "respKeyCanary7",
+                "respTupleCanary8",
+            ] {
+                assert!(!text.contains(secret), "{label} leaked `{secret}`:\n{text}");
+            }
+            assert!(
+                text.contains("https://app.example/cb?token=<redacted>&page=1"),
+                "{label} missing scrubbed query URL key:\n{text}"
+            );
+            assert!(
+                text.contains("https://<redacted>@app.example/items"),
+                "{label} missing scrubbed userinfo URL key:\n{text}"
+            );
+            assert!(
+                text.contains("benign-json-val"),
+                "{label} dropped benign value:\n{text}"
+            );
+            assert!(text.contains("req-keep-42"), "{label} dropped benign tuple:\n{text}");
         }
         Ok(())
     }

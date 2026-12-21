@@ -377,6 +377,40 @@ fn filed_record(finding: &HarFinding, issue: Option<u64>, deduped: bool, held_pu
     }
 }
 
+fn is_known_summary_prefix(s: &str) -> bool {
+    [
+        "secret/token passed in URL ",
+        "credentials passed in URL userinfo",
+        "cookie `",
+        "response sets `Access-Control-Allow-Origin: *`",
+        "insecure `http://`",
+        "request contacted a host",
+        "N+1 call pattern: ",
+        "unbounded response payload: ",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+}
+
+fn extract_public_finding_dedupe_key(question: &str) -> Option<&str> {
+    let rest = question.strip_prefix("PUBLIC_FINDING held off public tracker for `")?;
+    let (_, after_repo) = rest.split_once("` (")?;
+    let before_screen = after_repo
+        .rsplit_once(" on screen `")
+        .map_or(after_repo, |(before, _)| before);
+    for (idx, _) in before_screen.rmatch_indices("): ") {
+        let after = before_screen.get(idx + 3..).unwrap_or_default();
+        if is_known_summary_prefix(after) {
+            return before_screen.get(..idx);
+        }
+    }
+    before_screen.split_once("): ").map(|(key, _)| key)
+}
+
+fn public_finding_ask_matches(question: &str, dedupe_key: &str) -> bool {
+    extract_public_finding_dedupe_key(question) == Some(dedupe_key)
+}
+
 fn hold_public_finding(
     repo: &str,
     rcfg: &RepoConfig,
@@ -396,7 +430,7 @@ fn hold_public_finding(
         let already_open = s
             .list_asks(Some(repo), true)?
             .iter()
-            .any(|a| a.kind == PUBLIC_FINDING_ASK_KIND && a.question.contains(&dedupe_key));
+            .any(|a| a.kind == PUBLIC_FINDING_ASK_KIND && public_finding_ask_matches(&a.question, &dedupe_key));
         if !already_open {
             drop(s.create_ask(
                 repo,

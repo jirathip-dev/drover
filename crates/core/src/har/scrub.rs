@@ -1194,7 +1194,20 @@ fn scrub_json_string(s: &str, depth: usize) -> String {
     if looks_like_markup(trimmed) {
         return REDACTED.to_string();
     }
-    if trimmed.contains("://") || trimmed.starts_with('/') {
+    if is_url_like(trimmed) {
+        return scrub_url_string(s, None);
+    }
+    if trimmed.contains("://") {
+        return if trimmed.chars().any(char::is_whitespace) || trimmed.starts_with('<') {
+            scrub_free_text(s)
+        } else {
+            scrub_url_string(s, None)
+        };
+    }
+    if !trimmed.chars().any(char::is_whitespace)
+        && trimmed.contains('/')
+        && (trimmed.contains('?') || trimmed.contains('#'))
+    {
         return scrub_url_string(s, None);
     }
     if contains_encoded_structured_secret(trimmed, depth) {
@@ -1288,17 +1301,32 @@ fn scrub_json_value_depth(val: &mut Value, depth: usize) {
             let has_secret_label = map
                 .iter()
                 .any(|(k, v)| is_kv_descriptor_key(k) && v.as_str().is_some_and(is_secret_pair_label));
-            for (k, v) in map.iter_mut() {
-                if is_secret_param_name(k) || (has_secret_label && is_kv_value_key(k)) {
+            let entries = std::mem::take(map);
+            for (k, mut v) in entries {
+                let scrubbed_k = scrub_json_string(&k, depth);
+                if is_secret_param_name(&k)
+                    || is_secret_param_name(&scrubbed_k)
+                    || (has_secret_label && is_kv_value_key(&k))
+                {
                     if !v.is_null() {
-                        *v = Value::String(REDACTED.to_string());
+                        v = Value::String(REDACTED.to_string());
                     }
                 } else {
-                    scrub_json_value_depth(v, depth);
+                    scrub_json_value_depth(&mut v, depth);
                 }
+                map.insert(scrubbed_k, v);
             }
         }
         Value::Array(items) => {
+            if let [first, second] = items.as_mut_slice() {
+                if first.as_str().is_some_and(is_secret_pair_label) {
+                    scrub_json_value_depth(first, depth);
+                    if !second.is_null() {
+                        *second = Value::String(REDACTED.to_string());
+                    }
+                    return;
+                }
+            }
             for item in items {
                 scrub_json_value_depth(item, depth);
             }
@@ -1323,7 +1351,7 @@ fn scrub_free_text_token(tok: &str) -> String {
     if is_secret_value(clean) {
         return REDACTED.to_string();
     }
-    if is_url_like(clean) {
+    if is_url_like(clean) || (clean.contains('/') && (clean.contains('?') || clean.contains('#'))) {
         let scrubbed = scrub_url_string(clean, None);
         return tok.replacen(clean, &scrubbed, 1);
     }
@@ -1432,6 +1460,7 @@ fn is_secret_header_name(lower: &str) -> bool {
 }
 
 const SECRET_PARAM_CONTAINS: &[&str] = &[
+    "authorization",
     "password",
     "passwd",
     "passphrase",
@@ -1463,9 +1492,7 @@ const SECRET_PARAM_CONTAINS: &[&str] = &[
 
 const SECRET_PARAM_EXACT: &[&str] = &[
     "auth",
-    "authorization",
     "code",
-    "authorizationcode",
     "oauthcode",
     "ssocode",
     "logincode",
@@ -1631,6 +1658,11 @@ fn json_value_is_unredacted(v: &Value, cookie_header: Option<&str>) -> bool {
     true
 }
 
+fn cookie_header_kind(label: &str) -> Option<String> {
+    let lower = label.trim().to_ascii_lowercase();
+    (lower == "cookie" || lower == "set-cookie").then_some(lower)
+}
+
 fn object_secret_pair_info(map: &serde_json::Map<String, Value>) -> (bool, Option<String>) {
     let secret_label = map.iter().find_map(|(k, v)| {
         is_kv_descriptor_key(k)
@@ -1638,10 +1670,7 @@ fn object_secret_pair_info(map: &serde_json::Map<String, Value>) -> (bool, Optio
             .flatten()
             .filter(|s| is_secret_pair_label(s))
     });
-    let cookie_header = secret_label.and_then(|s| {
-        let lower = s.trim().to_ascii_lowercase();
-        (lower == "cookie" || lower == "set-cookie").then_some(lower)
-    });
+    let cookie_header = secret_label.and_then(cookie_header_kind);
     (secret_label.is_some(), cookie_header)
 }
 
@@ -1650,6 +1679,9 @@ fn detect_json_value_pair_leak(val: &Value) -> Option<&'static str> {
         Value::Object(map) => {
             let (has_secret_label, cookie_header) = object_secret_pair_info(map);
             for (k, v) in map {
+                if let Some(kind) = detect_url_secret_leak(k).or_else(|| detect_secret_pattern(k)) {
+                    return Some(kind);
+                }
                 if is_secret_param_name(k) && json_value_is_unredacted(v, None) {
                     return Some("json-secret-field");
                 }
@@ -1666,7 +1698,27 @@ fn detect_json_value_pair_leak(val: &Value) -> Option<&'static str> {
             }
             None
         }
-        Value::Array(items) => items.iter().find_map(detect_json_value_pair_leak),
+        Value::Array(items) => {
+            if let [first, second] = items.as_slice() {
+                if let Some(label) = first.as_str().filter(|s| is_secret_pair_label(s)) {
+                    if let Some(kind) = detect_url_secret_leak(label).or_else(|| detect_secret_pattern(label)) {
+                        return Some(kind);
+                    }
+                    let cookie_header = cookie_header_kind(label);
+                    if json_value_is_unredacted(second, cookie_header.as_deref()) {
+                        return Some(if cookie_header.is_some() {
+                            "cookie-header"
+                        } else if is_secret_header_name(&label.trim().to_ascii_lowercase()) {
+                            "secret-header"
+                        } else {
+                            "json-secret-field"
+                        });
+                    }
+                }
+            }
+            items.iter().find_map(detect_json_value_pair_leak)
+        }
+        Value::String(s) => detect_url_secret_leak(s).or_else(|| detect_secret_pattern(s)),
         _ => None,
     }
 }
@@ -1679,6 +1731,9 @@ fn json_value_has_secret(val: &Value, depth: usize) -> bool {
         Value::Object(map) => {
             let (has_secret_label, cookie_header) = object_secret_pair_info(map);
             map.iter().any(|(k, v)| {
+                if is_secret_query_value_depth(k, depth + 1) {
+                    return true;
+                }
                 if is_secret_param_name(k) {
                     json_value_is_unredacted(v, None)
                 } else if has_secret_label && is_kv_value_key(k) {
@@ -1688,7 +1743,19 @@ fn json_value_has_secret(val: &Value, depth: usize) -> bool {
                 }
             })
         }
-        Value::Array(items) => items.iter().any(|item| json_value_has_secret(item, depth)),
+        Value::Array(items) => {
+            if let [first, second] = items.as_slice() {
+                if let Some(label) = first.as_str().filter(|s| is_secret_pair_label(s)) {
+                    let cookie_header = cookie_header_kind(label);
+                    if is_secret_query_value_depth(label, depth + 1)
+                        || json_value_is_unredacted(second, cookie_header.as_deref())
+                    {
+                        return true;
+                    }
+                }
+            }
+            items.iter().any(|item| json_value_has_secret(item, depth))
+        }
         Value::String(s) => is_secret_query_value_depth(s, depth + 1),
         _ => false,
     }
@@ -2454,7 +2521,7 @@ fn detect_multipart_secret_leak(text: &str) -> Option<&'static str> {
 }
 
 fn detect_segment_secret_leak(seg: &str) -> Option<&'static str> {
-    let trimmed = seg.trim().trim_matches(['[', ']']);
+    let trimmed = seg.trim().trim_matches(['[', ']', '\\']);
     if trimmed.is_empty() || trimmed == REDACTED {
         return None;
     }
@@ -2462,14 +2529,14 @@ fn detect_segment_secret_leak(seg: &str) -> Option<&'static str> {
         return Some(kind);
     }
     for word in trimmed.split_whitespace() {
-        let word = word.trim_matches(['[', ']']);
+        let word = word.trim_matches(['[', ']', '\\']);
         if let Some(kind) = detect_word_secret_leak(word) {
             return Some(kind);
         }
     }
     if trimmed.contains(['[', ']']) {
         for sub in trimmed.split(['[', ']']) {
-            let sub = sub.trim();
+            let sub = sub.trim().trim_matches('\\');
             if sub.is_empty() || sub == REDACTED {
                 continue;
             }
@@ -2485,7 +2552,7 @@ fn detect_segment_secret_leak(seg: &str) -> Option<&'static str> {
 #[must_use]
 pub(crate) fn contains_secret_leak(text: &str) -> Option<&'static str> {
     const SEPS: [char; 9] = ['"', '\'', ',', ';', '(', ')', '{', '}', '`'];
-    const OUTER: [char; 10] = ['"', '\'', ',', '(', ')', '[', ']', '{', '}', '`'];
+    const OUTER: [char; 11] = ['"', '\'', ',', '(', ')', '[', ']', '{', '}', '`', '\\'];
     if let Some(kind) = detect_multipart_secret_leak(text)
         .or_else(|| detect_har_json_and_cookie_leak(text))
         .or_else(|| detect_markup_secret_leak(text))
@@ -2494,9 +2561,11 @@ pub(crate) fn contains_secret_leak(text: &str) -> Option<&'static str> {
     }
     for line in text.lines() {
         for raw_word in line.split_whitespace() {
-            let trimmed = raw_word.trim_matches(OUTER);
-            if let Some(kind) = detect_url_secret_leak(trimmed) {
-                return Some(kind);
+            for part in raw_word.split('"') {
+                let trimmed = part.trim_matches(OUTER);
+                if let Some(kind) = detect_url_secret_leak(trimmed) {
+                    return Some(kind);
+                }
             }
         }
         for seg in line.split(SEPS) {
@@ -3754,6 +3823,116 @@ mod tests {
         );
         assert_eq!(
             contains_secret_leak(r#"[{"name":"password","value":"<redacted>"},{"name":"username","value":"alice"}]"#),
+            None
+        );
+    }
+
+    const JSON_KEYS_AND_TUPLES_HAR: &str = r#"{
+        "log": {
+            "version": "1.2",
+            "entries": [{
+                "request": {
+                    "method": "POST",
+                    "url": "https://app.example/batch",
+                    "postData": {
+                        "mimeType": "application/json",
+                        "text": "{\"urls\":{\"https://app.example/cb?token=keyUrlTok111&page=1\":{\"status\":200},\"https://keyUser:keyPass@app.example/items\":{\"ok\":true},\"/reset/$TEST_TOKEN?api_key=keyRelApi222\":{\"ok\":true},\"https://app.example/frag#access_token=keyFrag333\":1,\"https://app.example/clean?page=2\":{\"keep\":\"benign-url-val\"}},\"headers\":[[\"Authorization\",\"rawTupleAuth444\"],[\"X-Api-Key\",\"rawTupleApiKey555\"],[\"Proxy-Authorization\",\"Basic dXNlcjpwYXNz\"],[\"Cookie\",\"sid=rawTupleCookie666\"],[\"Set-Cookie\",\"sid=rawTupleSetCookie777; Path=/\"],[\"password\",\"rawTuplePass888\"],[\"account[sid]\",\"rawTupleNestedSid999\"],[\"token\",null],[\"Location\",\"https://app.example/next?token=tupleLocTok000&page=3\"],[\"X-Request-Id\",\"req-tuple-keep-42\"],[\"Access-Control-Allow-Origin\",\"*\"]]}"
+                    }
+                },
+                "response": {
+                    "status": 200,
+                    "content": {
+                        "size": 64,
+                        "mimeType": "application/json",
+                        "text": "{\"GET https://respUser:respPass@app.example/me?token=respKeyTok123\":\"ok\",\"pairs\":[[\"Authorization\",\"Bearer respTupleBearer456\"],[\"$TEST_TOKEN\",\"respTupleSecretLabel789\"]]}"
+                    }
+                }
+            }]
+        }
+    }"#;
+
+    #[test]
+    fn scrubs_json_object_key_urls_and_two_element_credential_tuples_in_retained_har() -> Result<()> {
+        let raw = JSON_KEYS_AND_TUPLES_HAR.replace("$TEST_TOKEN", TEST_TOKEN);
+        let dir = std::env::temp_dir().join(format!("drover-har-json-key-tuple-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("batch.har");
+        std::fs::write(&path, &raw)?;
+
+        let _scrubbed = scrub_file(&path, true)?;
+        let saved = std::fs::read_to_string(&path)?;
+        drop(std::fs::remove_dir_all(&dir));
+
+        for secret in [
+            "keyUrlTok111",
+            "keyUser:keyPass",
+            TEST_TOKEN,
+            "keyRelApi222",
+            "keyFrag333",
+            "rawTupleAuth444",
+            "rawTupleApiKey555",
+            "dXNlcjpwYXNz",
+            "rawTupleCookie666",
+            "rawTupleSetCookie777",
+            "rawTuplePass888",
+            "rawTupleNestedSid999",
+            "tupleLocTok000",
+            "respUser:respPass",
+            "respKeyTok123",
+            "respTupleBearer456",
+            "respTupleSecretLabel789",
+        ] {
+            assert!(!saved.contains(secret), "retained HAR leaked `{secret}`:\n{saved}");
+        }
+        assert!(
+            saved.contains("https://app.example/cb?token=<redacted>&page=1"),
+            "{saved}"
+        );
+        assert!(saved.contains("https://<redacted>@app.example/items"), "{saved}");
+        assert!(saved.contains("benign-url-val"), "benign key value lost:\n{saved}");
+        assert!(saved.contains("req-tuple-keep-42"), "benign tuple lost:\n{saved}");
+        assert!(saved.contains("Access-Control-Allow-Origin"), "{saved}");
+        assert!(
+            saved.contains("page=3"),
+            "benign query param in tuple URL lost:\n{saved}"
+        );
+        assert_eq!(contains_secret_leak(&saved), None);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_json_object_key_url_and_two_element_tuple_leaks() {
+        assert_eq!(
+            contains_secret_leak(r#"{"headers":[["Authorization","rawTupleAuth444"]]}"#),
+            Some("secret-header")
+        );
+        assert_eq!(
+            contains_secret_leak(r#"{"pairs":[["password","rawTuplePass888"]]}"#),
+            Some("secret-header")
+        );
+        assert_eq!(
+            contains_secret_leak(r#"{"pairs":[["code","rawTupleCode888"]]}"#),
+            Some("json-secret-field")
+        );
+        assert_eq!(
+            contains_secret_leak(r#"{"headers":[["Cookie","sid=rawTupleCookie666"]]}"#),
+            Some("cookie-header")
+        );
+        assert_eq!(
+            contains_secret_leak("```json\n{\"headers\":[[\"Authorization\",\"rawTupleAuth444\"]]}\n```"),
+            Some("secret-header")
+        );
+        assert_eq!(
+            contains_secret_leak(
+                r#"{"response":{"content":{"text":"{\"https://keyUser:keyPass@app.example/items\":\"ok\"}"}}}"#
+            ),
+            Some("url-userinfo")
+        );
+        assert_eq!(
+            contains_secret_leak(
+                r#"{"headers":[["Authorization","<redacted>"],["Cookie","<redacted>"],["X-Request-Id","req-42"]]}"#
+            ),
             None
         );
     }
