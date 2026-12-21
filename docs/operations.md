@@ -25,6 +25,26 @@ unmerged blocker (naming an unqueued one), a live review or work lane, a land ho
 failing, then for issues not started yet the recovery-cut cap, the full in-flight cap, or "next in the queue".
 It refuses to answer when shed can't list lanes, since it then can't tell a live lane from a gone one.
 
+## Local checks during a daemon drive
+
+The daemon reserves one local check worker across the fleet. Long commands, their configured retries
+and PR ratchet measurements run outside the drive lock. Other passes can collect lanes, start work and
+land eligible PRs. A heavy check keeps its existing build or overflow allowance. This adds no build slots.
+Manual drives still run their own checks inline when the worker is free.
+
+During a run, the issue shows `checks running`. Other local checks can show `waiting for local check worker`.
+The daemon and other Drover processes share an advisory lock next to the state database. They leave the
+reserved checkout alone. Housekeeping scans disk usage and recounts after each eviction without holding
+the drive lock. Before removing a checkout it checks live lanes and the current CI reservation again.
+A busy drive defers the removal. The worker's checkout and measurement base stay protected, and
+`clean --yes` asks you to retry after the run. An unlocked file left by a stopped daemon is harmless. Do not remove the lock file.
+
+Before posting a status the worker reacquires the drive lock and checks the current PR, branch, commit,
+body, checkout and queue state. A changed input produces `checks-stale` and a fresh pass. A command
+failure still goes through the normal fix and review process. On `checks-error`, inspect the event for
+an infrastructure error. The reservation is released and the next periodic pass can retry. Graceful
+shutdown drains the current worker. After a hard stop, check for surviving build processes before restarting.
+
 ## `drover amend <repo> <issue> "<line>" [--replace]`
 
 Only for a queued or in-flight issue. The line is added (or with `--replace`, set) as

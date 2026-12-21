@@ -18,6 +18,8 @@ pub(crate) const LANE_BODY: &str = crate::needs::path(crate::needs::Need::PrBody
 /// The file `./.gatekeeper/run check --pr-body` reads. Drive writes the live body here before each gatekeeper run,
 /// so a body that differs from what drive last left here (see [`GATE_SEEN`]) was written by the lane since.
 pub(crate) const GATE_BODY: &str = "target/gatekeeper/pr-body.md";
+/// The directory drive keeps every gatekeeper body file in; nothing in it is the lane's work.
+pub(crate) const GATE_DIR: &str = "target/gatekeeper/";
 /// Drive's copy of the body it last wrote to [`GATE_BODY`] or pushed (or tried) from it, stamped with
 /// [`GATE_BODY`]'s modification time at that point (see [`stamp_seen`]).
 pub(crate) const GATE_SEEN: &str = "target/gatekeeper/pr-body.seen.md";

@@ -1433,6 +1433,30 @@ impl Store {
         })
     }
 
+    /// Replace wait reason `from` with `to` on a lane-less checking entry that still holds `expected_pr`.
+    /// Every other field keeps its live value. Returns whether the row was updated.
+    pub(crate) fn queue_replace_check_wait(
+        &self,
+        repo: &str,
+        issue: u64,
+        expected_pr: &ExpectedPrState,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let Some(fresh) = s.queue_get(repo, issue)? else {
+                return Ok(false);
+            };
+            if fresh.stage != IssueStage::Checking || fresh.lane.is_some() || fresh.waiting.as_deref() != Some(from) {
+                return Ok(false);
+            }
+            let mut entry = fresh.clone();
+            entry.waiting = Some(to.to_string());
+            entry.updated_at = Self::now_ts();
+            s.queue_save_drive_in_tx(&fresh, &entry, expected_pr, false)
+        })
+    }
+
     fn drive_save_allowed(
         &self,
         fresh: &QueueEntry,

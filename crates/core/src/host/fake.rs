@@ -38,6 +38,8 @@ pub struct FakeState {
     pub ignore_mark_ready: BTreeSet<u64>,
     /// PR numbers marked ready for review via `mark_pr_ready`, in order.
     pub marked_ready: Vec<u64>,
+    /// When set, `post_commit_status` fails, as a host outage would.
+    pub fail_commit_status: bool,
     /// When set, `merge_pr` fails with this error, as a merge conflict would.
     pub fail_merge: Option<String>,
     /// Number of `pr_checks` calls observed.
@@ -306,8 +308,12 @@ impl RepoHost for FakeHost {
             _ => CheckState::None,
         };
         self.with_state(|s| {
+            if s.fail_commit_status {
+                return Err(anyhow!("commit status rejected"));
+            }
             s.checks.insert(sha.to_string(), cs);
-        })
+            Ok(())
+        })?
     }
 
     fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {

@@ -359,6 +359,80 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
     Ok(())
 }
 
+/// A service over `work` whose only live lane runs in `lane_cwd`.
+fn service_with_live_lane(work: PathBuf, lane_cwd: &Path) -> Result<DroverService> {
+    let host = FakeHost::new();
+    let lanes = Arc::new(FakeLaneRunner::new());
+    lanes.with_state(|s| {
+        s.lanes.insert(
+            "drv-demo-10-impl".into(),
+            crate::model::LaneInfo {
+                name: "drv-demo-10-impl".into(),
+                repo: Some("demo".into()),
+                issue: Some(10),
+                state: "running".into(),
+                cwd: lane_cwd.to_string_lossy().into_owned(),
+                ..crate::model::LaneInfo::default()
+            },
+        )
+    })?;
+    let repo = RepoConfig {
+        provider: ProviderKind::Forgejo,
+        slug: "example/demo".into(),
+        ..RepoConfig::default()
+    };
+    let store = Store::open_memory()?;
+    store.queue_add("demo", 10, Some("Active"), None, "test")?;
+    Ok(DroverService::with_components(
+        Config {
+            repo: BTreeMap::from([("demo".to_string(), repo)]),
+            work_dir: work,
+            derived_data_max_age_hours: 0,
+            ..Config::default()
+        },
+        store,
+        lanes,
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    ))
+}
+
+/// The service rechecks ownership at eviction with the same activity-grace policy as the scan, so a live lane
+/// elsewhere in the repository does not keep a stale subagent worktree forever.
+#[test]
+fn service_housekeep_prunes_stale_claude_worktree_while_parent_lane_is_live() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("drover-hk-svc-parent-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    let work = tmp.join("work");
+    let bare = work.join("demo/repo.git");
+    let issue_wt = work.join("demo/issue-10");
+    std::fs::create_dir_all(&issue_wt)?;
+    init_bare_with_commit(&tmp, &bare)?;
+    let fresh = add_claude_worktree(&bare, "agent-fresh")?;
+    let stale = add_claude_worktree(&bare, "agent-stale")?;
+    // Long before any real clock: stale whenever the test runs. `fresh` keeps its creation time.
+    set_tree_mtime(&stale, fake_now())?;
+    set_tree_mtime(&bare.join("worktrees/agent-stale"), fake_now())?;
+
+    let rep = service_with_live_lane(work, &issue_wt)?.housekeep("test")?;
+    assert_eq!(
+        rep.removed_worktrees,
+        vec!["demo/repo.git/.claude/worktrees/agent-stale".to_string()]
+    );
+    assert!(
+        !stale.exists(),
+        "stale subagent worktree pruned while a parent lane is live"
+    );
+    assert!(
+        fresh.exists(),
+        "recent subagent worktree kept while a parent lane is live"
+    );
+    assert!(issue_wt.exists(), "live lane checkout kept");
+
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
 fn write_deep_file_with_mtimes(
     root: &Path,
     rel_file: &str,

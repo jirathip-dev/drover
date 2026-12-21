@@ -22,32 +22,89 @@ use std::time::Duration;
 
 /// Parks `run_checks` on a channel barrier so tests can deterministically interleave concurrent writes without sleeps.
 struct GatedChecks {
+    calls: AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
+    error: std::sync::atomic::AtomicBool,
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<mpsc::Receiver<()>>,
+    /// Checks for these issues' checkouts always fail with an infrastructure error.
+    error_issues: Mutex<Vec<u64>>,
+    /// A real Git checkout returned by `prepare`, whose head, branch and cleanliness are read with Git.
+    git: Mutex<Option<PathBuf>>,
 }
 
 impl GatedChecks {
     fn inert() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_release(mpsc::channel().1))
+    }
+
+    fn with_release(release: mpsc::Receiver<()>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            fail: std::sync::atomic::AtomicBool::new(false),
+            error: std::sync::atomic::AtomicBool::new(false),
             entered: Mutex::new(None),
-            release: Mutex::new(mpsc::channel().1),
-        })
+            release: Mutex::new(release),
+            error_issues: Mutex::default(),
+            git: Mutex::new(None),
+        }
+    }
+
+    /// From now on only these issues' checks hit a runner error.
+    fn break_only(&self, issues: &[u64]) -> Result<()> {
+        *self.error_issues.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = issues.to_vec();
+        Ok(())
+    }
+
+    fn git(&self) -> Result<Option<crate::drive::GitWorktreeManager>> {
+        let git = self.git.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        Ok(git
+            .as_ref()
+            .map(|dir| crate::drive::GitWorktreeManager { work_dir: dir.clone() }))
     }
 }
 
 impl WorktreeManager for GatedChecks {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from("/tmp/noop"))
+    fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<PathBuf> {
+        if let Some(git) = self.git()? {
+            return Ok(git.work_dir);
+        }
+        Ok(PathBuf::from(format!("/tmp/noop-{issue}")))
     }
 
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
+    fn checked_out_head(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
+        self.git()?.map_or(Ok(None), |git| git.checked_out_head(cfg, cwd))
+    }
+
+    fn checked_out_branch(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
+        self.git()?.map_or(Ok(None), |git| git.checked_out_branch(cfg, cwd))
+    }
+
+    fn is_dirty(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<bool>> {
+        self.git()?.map_or(Ok(None), |git| git.is_dirty(cfg, cwd))
+    }
+
+    fn run_checks(&self, cwd: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let broken = self
+            .error_issues
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone();
+        anyhow::ensure!(
+            !broken
+                .iter()
+                .any(|issue| cwd == Path::new(&format!("/tmp/noop-{issue}"))),
+            "check runner unavailable"
+        );
         let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
         if let Some(tx) = entered {
             tx.send(())?;
             let rx = self.release.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
             rx.recv_timeout(Duration::from_secs(30))?;
         }
-        Ok((true, "ok".into()))
+        anyhow::ensure!(!self.error.load(Ordering::SeqCst), "check command unavailable");
+        Ok((!self.fail.load(Ordering::SeqCst), "check output".into()))
     }
 
     fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
@@ -80,12 +137,10 @@ impl GatedHarness {
     fn new(tag: &str, mut cfg: Config, push: Option<Arc<dyn PushTransport>>) -> Result<Self> {
         let dir = temp_dir(tag)?;
         let db = dir.join("state.db");
-        cfg.repo.insert("demo".into(), test_repo_cfg());
+        cfg.work_dir = dir.join("work");
+        cfg.repo.entry("demo".into()).or_insert_with(test_repo_cfg);
         let (release_tx, release_rx) = mpsc::channel();
-        let gate = Arc::new(GatedChecks {
-            entered: Mutex::new(None),
-            release: Mutex::new(release_rx),
-        });
+        let gate = Arc::new(GatedChecks::with_release(release_rx));
         let host = FakeHost::new();
         let lanes = Arc::new(FakeLaneRunner::new());
         let host_for_svc = host.clone();
@@ -131,10 +186,527 @@ impl GatedHarness {
         Ok(handle)
     }
 
+    fn start_worker(&self) -> Result<mpsc::Receiver<()>> {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        self.svc.set_kick_hook(Arc::new(move |_, reason| {
+            if reason == "local check finished" {
+                let _sent = done_tx.send(());
+            }
+        }));
+        *self.gate.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some(entered_tx);
+        self.svc.drive_daemon(None, "daemon")?;
+        entered_rx.recv_timeout(Duration::from_secs(10))?;
+        Ok(done_rx)
+    }
+
+    fn finish_worker(&self, done: &mpsc::Receiver<()>) -> Result<()> {
+        self.release_tx.send(())?;
+        done.recv_timeout(Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    /// Like [`Self::ready_issue_one_for_checks`] for two issues, in queue order.
+    fn ready_two_issues_for_checks(&self) -> Result<[u64; 2]> {
+        let first = self.host.create_issue("First", "Body 1", &[])?.number;
+        let second = self.host.create_issue("Second", "Body 2", &[])?.number;
+        self.svc.queue_add("demo", first, "test")?;
+        self.svc.queue_add("demo", second, "test")?;
+        self.svc.drive_now(Some("demo"), "test")?;
+        for issue in [first, second] {
+            self.host.create_pr(
+                "PR",
+                &format!("Fixes #{issue}"),
+                &format!("drover/issue-{issue}"),
+                "staging",
+            )?;
+            finish(&self.lanes, &format!("drv-demo-{issue}-impl"), "done")?;
+        }
+        Ok([first, second])
+    }
+
+    /// Run one daemon drive and wait until any check it dispatched has released the worker.
+    fn daemon_tick(&self) -> Result<()> {
+        self.svc.drive_daemon(None, "tick")?;
+        self.svc.wait_check_worker();
+        Ok(())
+    }
+
+    /// Like [`Self::daemon_tick`] for a kick that names only `repo`.
+    fn kick_tick(&self, repo: &str) -> Result<()> {
+        self.svc.drive_daemon(Some(&[repo.to_string()].into()), "kick")?;
+        self.svc.wait_check_worker();
+        Ok(())
+    }
+
+    /// Queue a new issue in `repo` and take it through impl and PR creation, ready for `RunChecks`.
+    fn ready_in(&self, repo: &str) -> Result<u64> {
+        let issue = self.host.create_issue("Other", "body", &[])?.number;
+        self.svc.queue_add(repo, issue, "test")?;
+        self.svc.drive_now(Some(repo), "test")?;
+        self.host.create_pr(
+            "PR",
+            &format!("Fixes #{issue}"),
+            &format!("drover/issue-{issue}"),
+            "staging",
+        )?;
+        finish(&self.lanes, &format!("drv-{repo}-{issue}-impl"), "done")?;
+        Ok(issue)
+    }
+
+    fn started(&self, issue: u64) -> Result<usize> {
+        self.started_in("demo", issue)
+    }
+
+    fn started_in(&self, repo: &str, issue: u64) -> Result<usize> {
+        Ok(self
+            .svc
+            .recent_events(Some(repo), 200)?
+            .iter()
+            .filter(|e| e.kind == "checks-started" && e.issue == Some(issue))
+            .count())
+    }
+
+    fn waiting(&self, issue: u64) -> Result<String> {
+        Ok(self
+            .svc
+            .queue_list(Some("demo"), false)?
+            .into_iter()
+            .find(|q| q.issue == issue)
+            .and_then(|q| q.waiting)
+            .unwrap_or_default())
+    }
+
+    fn edit_pr(&self, edit: impl FnOnce(&mut crate::model::HostPr)) -> Result<()> {
+        self.host.with_state(|s| s.prs.values_mut().next().map(edit))?;
+        Ok(())
+    }
+
     fn release(&self, handle: JoinHandle<Result<Vec<DriveReport>>>) -> Result<Vec<DriveReport>> {
         self.release_tx.send(())?;
         handle.join().map_err(|_| anyhow::anyhow!("drive panicked"))?
     }
+}
+
+#[test]
+fn housekeep_allows_dispatch_after_scan_and_rechecks_ci_ownership() -> Result<()> {
+    let h = GatedHarness::new("housekeep-ci", Config::default(), None)?;
+    h.ready_issue_one_for_checks()?;
+    let cfg = h.svc.read_cfg()?;
+    let root = cfg.work_dir.join("demo");
+    let checkout = root.join("issue-1");
+    let base = root.join("issue-1-ratchet-base");
+    for dir in [&checkout, &base] {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("payload"), b"keep")?;
+    }
+    let host = h.host.clone();
+    let peer = DroverService::with_components(
+        (*cfg).clone(),
+        Store::open(&h.db)?,
+        h.lanes.clone(),
+        h.gate.clone(),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    );
+    let (entered, scanned) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let housekeeping = std::thread::spawn(move || {
+        let mut first = true;
+        peer.housekeep_with_budget_for_test(
+            "test",
+            1,
+            &mut |_| {
+                if std::mem::take(&mut first) {
+                    assert!(entered.send(()).is_ok());
+                    assert!(paused.recv_timeout(Duration::from_secs(10)).is_ok());
+                }
+            },
+            &mut |_| {},
+        )
+    });
+    scanned.recv_timeout(Duration::from_secs(10))?;
+    let done = h.start_worker()?;
+    resume.send(())?;
+    let report = housekeeping
+        .join()
+        .map_err(|_| anyhow::anyhow!("housekeeping panicked"))??;
+    h.finish_worker(&done)?;
+    assert!(report.removed_worktrees.is_empty(), "{report:?}");
+    assert!(checkout.exists() && base.exists());
+    Ok(())
+}
+
+#[test]
+fn daemon_check_releases_dispatcher_and_protects_the_same_checkout_across_services() -> Result<()> {
+    let h = GatedHarness::new("daemon-ci", Config::default(), None)?;
+    let first = h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    let other = h.host.create_issue("Independent", "new work", &[])?.number;
+    h.svc.queue_add("demo", other, "test")?;
+    h.svc.drive_daemon(None, "kick")?;
+    let work = h.svc.queue_list(Some("demo"), false)?;
+    assert!(work.iter().any(|q| q.issue == other && q.lane.is_some()));
+    assert!(work
+        .iter()
+        .any(|q| q.issue == first && q.waiting.as_deref() == Some("checks running")));
+    let host = h.host.clone();
+    let peer = DroverService::with_components(
+        (*h.svc.read_cfg()?).clone(),
+        Store::open(&h.db)?,
+        h.lanes.clone(),
+        h.gate.clone(),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    );
+    assert!(peer.clean(None, true, 14, "test").is_err());
+    peer.drive_now(None, "cli")?;
+    assert_eq!(h.gate.calls.load(Ordering::SeqCst), 1);
+    assert!(h.host.with_state(|s| s.checks.is_empty())?);
+    h.finish_worker(&done)?;
+    assert_eq!(h.host.with_state(|s| s.checks.len())?, 1);
+    h.svc.drive_daemon(None, "kick")?;
+    assert!(h.lanes.with_state(|s| s.spawned.iter().any(|l| l.role == "review"))?);
+    Ok(())
+}
+
+#[test]
+fn daemon_check_discards_stale_pr_and_releases_worker_for_the_new_head() -> Result<()> {
+    let h = GatedHarness::new("stale-ci", Config::default(), None)?;
+    h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    let new_head = "a".repeat(40);
+    h.host.with_state(|s| {
+        if let Some(pr) = s.prs.values_mut().next() {
+            pr.head_sha.clone_from(&new_head);
+        }
+    })?;
+    h.finish_worker(&done)?;
+    assert!(h.host.with_state(|s| s.checks.is_empty())?);
+    assert!(h
+        .svc
+        .recent_events(Some("demo"), 10)?
+        .iter()
+        .any(|e| e.kind == "checks-stale"));
+    h.gate.fail.store(true, Ordering::SeqCst);
+    let next = h.start_worker()?;
+    h.finish_worker(&next)?;
+    assert_eq!(
+        h.host.with_state(|s| s.checks.get(&new_head).copied())?,
+        Some(crate::model::CheckState::Fail)
+    );
+    h.svc.drive_daemon(None, "kick")?;
+    assert!(h.lanes.with_state(|s| s
+        .spawned
+        .iter()
+        .any(|l| l.role == "fix" && l.prompt.contains("check output")))?);
+    Ok(())
+}
+
+#[test]
+fn daemon_check_is_not_dispatched_for_a_retargeted_pr() -> Result<()> {
+    let h = GatedHarness::new("retarget-ci", Config::default(), None)?;
+    let issue = h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    h.edit_pr(|pr| pr.base_branch = "main".into())?;
+    h.finish_worker(&done)?;
+    assert!(h
+        .svc
+        .recent_events(Some("demo"), 10)?
+        .iter()
+        .any(|e| e.kind == "checks-stale"));
+    for _ in 0..3 {
+        h.daemon_tick()?;
+    }
+    assert_eq!(h.gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(h.started(issue)?, 1);
+    assert!(h.waiting(issue)?.contains("targets `main`, not `staging`"));
+    Ok(())
+}
+
+fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A real Git worktree for `issue`'s check, checked out detached (as `prepare_issue` falls back to when
+/// `worktree add -B` fails) or on the PR branch, with the PR head pointed at it: `(worktree, head)`.
+fn real_check_worktree(h: &GatedHarness, issue: u64, detach: bool) -> Result<(PathBuf, String)> {
+    let repo = h.dir.join("repo");
+    std::fs::create_dir_all(&repo)?;
+    sh_git(&repo, &["init", "-b", "staging"])?;
+    std::fs::write(repo.join("README.md"), "hello\n")?;
+    sh_git(&repo, &["add", "."])?;
+    sh_git(&repo, &["commit", "-m", "init"])?;
+    let branch = format!("drover/issue-{issue}");
+    sh_git(&repo, &["branch", &branch])?;
+    let wt = h.dir.join("wt");
+    let wt_arg = wt.to_string_lossy().into_owned();
+    if detach {
+        sh_git(&repo, &["worktree", "add", "--detach", &wt_arg, "staging"])?;
+    } else {
+        sh_git(&repo, &["worktree", "add", &wt_arg, &branch])?;
+    }
+    let head = sh_git(&wt, &["rev-parse", "HEAD"])?;
+    h.edit_pr(|pr| pr.head_sha.clone_from(&head))?;
+    *h.gate.git.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some(wt.clone());
+    Ok((wt, head))
+}
+
+#[test]
+fn daemon_check_refuses_a_detached_checkout_before_dispatch() -> Result<()> {
+    let h = GatedHarness::new("detached-ci", Config::default(), None)?;
+    let issue = h.ready_issue_one_for_checks()?;
+    let (wt, head) = real_check_worktree(&h, issue, true)?;
+    for _ in 0..3 {
+        h.daemon_tick()?;
+    }
+    assert_eq!(h.gate.calls.load(Ordering::SeqCst), 0);
+    assert!(h.waiting(issue)?.contains("worktree is detached"));
+    // Once the PR branch is checked out, the same head is admitted and its result is published.
+    sh_git(&wt, &["checkout", &format!("drover/issue-{issue}")])?;
+    h.daemon_tick()?;
+    assert_eq!(h.gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.host.with_state(|s| s.checks.get(&head).copied())?,
+        Some(crate::model::CheckState::Pass)
+    );
+    Ok(())
+}
+
+/// The gatekeeper PR body files drive writes into the worktree before a run are drover's own, so a checkout
+/// without an ignore rule for them stays clean and the passing result is published.
+#[test]
+fn daemon_gatekeeper_check_publishes_despite_drovers_own_body_files() -> Result<()> {
+    let mut cfg = Config::default();
+    let mut repo_cfg = test_repo_cfg();
+    repo_cfg.check_cmd = Some("gatekeeper check".into());
+    cfg.repo.insert("demo".into(), repo_cfg);
+    let h = GatedHarness::new("gate-body-ci", cfg, None)?;
+    let issue = h.ready_issue_one_for_checks()?;
+    let (wt, head) = real_check_worktree(&h, issue, false)?;
+    h.daemon_tick()?;
+    assert!(wt.join(crate::drive::GATE_PR_BODY_DIR).join("pr-body.md").is_file());
+    assert_eq!(h.gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.host.with_state(|s| s.checks.get(&head).copied())?,
+        Some(crate::model::CheckState::Pass)
+    );
+    // An untracked file of the lane's own still makes the checkout dirty.
+    std::fs::write(wt.join("stray.txt"), "x")?;
+    assert_eq!(h.gate.is_dirty(&test_repo_cfg(), &wt)?, Some(true));
+    Ok(())
+}
+
+#[test]
+fn daemon_check_error_lets_other_ready_checks_run_before_retrying() -> Result<()> {
+    let h = GatedHarness::new("error-turn-ci", Config::default(), None)?;
+    let [first, second] = h.ready_two_issues_for_checks()?;
+    h.gate.break_only(&[first])?;
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (1, 0));
+    assert!(h.waiting(first)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (1, 1));
+    assert!(h.waiting(first)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (2, 1));
+    Ok(())
+}
+
+/// A host that rejects the status post must not leave the check ready to run again ahead of the others.
+#[test]
+fn daemon_check_status_post_failure_lets_other_ready_checks_run() -> Result<()> {
+    let h = GatedHarness::new("status-fail-ci", Config::default(), None)?;
+    let [first, second] = h.ready_two_issues_for_checks()?;
+    h.host.with_state(|s| s.fail_commit_status = true)?;
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (1, 0));
+    assert!(h.waiting(first)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (1, 1));
+    assert!(h.waiting(second)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    h.host.with_state(|s| s.fail_commit_status = false)?;
+    h.daemon_tick()?;
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (2, 2));
+    assert_eq!(h.host.with_state(|s| s.checks.len())?, 2);
+    Ok(())
+}
+
+/// Errored checks take turns: a permanently broken one cannot keep a recovered one from its retry.
+#[test]
+fn daemon_check_errors_rotate_so_a_recovered_check_is_retried() -> Result<()> {
+    let h = GatedHarness::new("error-rotate-ci", Config::default(), None)?;
+    let [first, second] = h.ready_two_issues_for_checks()?;
+    h.gate.error.store(true, Ordering::SeqCst);
+    h.daemon_tick()?;
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (1, 1));
+    assert!(h.waiting(second)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    h.gate.error.store(false, Ordering::SeqCst);
+    h.gate.break_only(&[first])?;
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (2, 1));
+    h.daemon_tick()?;
+    assert_eq!((h.started(first)?, h.started(second)?), (2, 2));
+    assert!(!h.waiting(second)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    assert!(h.waiting(first)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    Ok(())
+}
+
+/// Kicks that name one repository at a time keep each repository's retry turn, so a check that has recovered
+/// is retried even when the other repository's errored check runs between every pair of `demo` retries.
+#[test]
+fn daemon_check_retries_rotate_per_repo_across_alternating_kicks() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.repo.insert("other".into(), test_repo_cfg());
+    let h = GatedHarness::new("error-rotate-repos-ci", cfg, None)?;
+    let [first, second] = h.ready_two_issues_for_checks()?;
+    let third = h.ready_in("other")?;
+    h.gate.error.store(true, Ordering::SeqCst);
+    h.kick_tick("demo")?;
+    h.kick_tick("demo")?;
+    assert_eq!((h.started(first)?, h.started(second)?), (1, 1));
+    // Consecutive `demo` kicks with no other repository in between: the first retry goes to the head of the queue.
+    h.gate.error.store(false, Ordering::SeqCst);
+    h.gate.break_only(&[first, third])?;
+    h.kick_tick("demo")?;
+    assert_eq!((h.started(first)?, h.started(second)?), (2, 1));
+    // Fresh and retried checks in `other` run between `demo` retries without resetting its turn.
+    for round in 1..=4 {
+        h.kick_tick("other")?;
+        assert_eq!(h.started_in("other", third)?, round);
+        h.kick_tick("demo")?;
+    }
+    assert_eq!(h.started(second)?, 2, "the recovered check got its retry");
+    assert!(!h.waiting(second)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    assert_eq!(h.started(first)?, 5);
+    assert!(h.waiting(first)?.starts_with(crate::drive::checks::ERROR_WAIT));
+    assert!(h.svc.queue_list(Some("other"), false)?.iter().any(|q| q.issue == third
+        && q.waiting
+            .as_deref()
+            .is_some_and(|w| w.starts_with(crate::drive::checks::ERROR_WAIT))));
+    Ok(())
+}
+
+#[test]
+fn daemon_check_reserves_a_build_slot_until_completion() -> Result<()> {
+    let mut cfg = Config {
+        max_heavy_in_flight: Some(1),
+        max_heavy_checks: Some(0),
+        ..Config::default()
+    };
+    cfg.repo.insert(
+        "demo".into(),
+        RepoConfig {
+            heavy: true,
+            ..test_repo_cfg()
+        },
+    );
+    let h = GatedHarness::new("heavy-ci", cfg, None)?;
+    h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    let other = h.host.create_issue("Second", "body", &[])?.number;
+    h.svc.queue_add("demo", other, "test")?;
+    h.svc.drive_daemon(None, "kick")?;
+    assert_eq!(h.svc.status()?.heavy.active, 1);
+    assert!(h
+        .svc
+        .queue_list(Some("demo"), false)?
+        .iter()
+        .any(|q| q.issue == other && q.lane.is_none()));
+    h.finish_worker(&done)?;
+    h.svc.drive_daemon(None, "kick")?;
+    assert!(h
+        .svc
+        .queue_list(Some("demo"), false)?
+        .iter()
+        .any(|q| q.issue == other && q.lane.is_some()));
+    Ok(())
+}
+
+#[test]
+fn daemon_check_shutdown_drains_an_error_and_restart_ignores_unlocked_metadata() -> Result<()> {
+    let h = GatedHarness::new("drain-ci", Config::default(), None)?;
+    h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    h.gate.error.store(true, Ordering::SeqCst);
+    h.release_tx.send(())?;
+    h.svc.drain_check_worker();
+    assert!(done.try_recv().is_err());
+    assert!(h.host.with_state(|s| s.checks.is_empty())?);
+    assert!(h
+        .svc
+        .recent_events(Some("demo"), 10)?
+        .iter()
+        .any(|e| e.kind == "checks-error"));
+    let host = h.host.clone();
+    let restart = DroverService::with_components(
+        (*h.svc.read_cfg()?).clone(),
+        Store::open(&h.db)?,
+        h.lanes.clone(),
+        h.gate.clone(),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    );
+    h.gate.error.store(false, Ordering::SeqCst);
+    restart.drive_now(None, "cli")?;
+    assert_eq!(h.gate.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(h.host.with_state(|s| s.checks.len())?, 1);
+    Ok(())
+}
+
+#[test]
+fn daemon_check_does_not_publish_if_the_body_changes_at_the_same_head() -> Result<()> {
+    let h = GatedHarness::new("body-ci", Config::default(), None)?;
+    h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    h.host.with_state(|s| {
+        for pr in s.prs.values_mut() {
+            pr.body.push_str("\nNew evidence");
+        }
+    })?;
+    h.finish_worker(&done)?;
+    assert!(h.host.with_state(|s| s.checks.is_empty())?);
+    Ok(())
+}
+
+#[test]
+fn daemon_check_does_not_advance_past_a_new_owner_ask() -> Result<()> {
+    let h = GatedHarness::new("ask-ci", Config::default(), None)?;
+    let n = h.ready_issue_one_for_checks()?;
+    let done = h.start_worker()?;
+    h.svc.create_ask(
+        "demo",
+        Some(n),
+        "owner",
+        "Pending decision",
+        &["Continue".into()],
+        "owner",
+    )?;
+    h.finish_worker(&done)?;
+    assert!(h.host.with_state(|s| s.checks.is_empty())?);
+    assert!(h
+        .svc
+        .recent_events(Some("demo"), 10)?
+        .iter()
+        .any(|e| e.kind == "checks-stale"));
+    Ok(())
 }
 
 impl Drop for GatedHarness {

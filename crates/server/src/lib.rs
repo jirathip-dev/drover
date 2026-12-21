@@ -118,12 +118,24 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("drover listening on http://{addr}");
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(service))
         .await?;
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(service: Arc<DroverService>) {
+    wait_for_shutdown().await;
+    drop(tokio::task::spawn_blocking(move || service.drain_check_worker()).await);
+}
+
+async fn wait_for_shutdown() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = term.recv() => return,
+            _ = tokio::signal::ctrl_c() => return,
+        }
+    }
     drop(tokio::signal::ctrl_c().await);
 }
 

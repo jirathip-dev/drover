@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+mod ci;
+
 /// Short TTL for cached per-repo open PR lists read by `status`, avoiding repeated slow host calls (such as `gh`
 /// on GitHub) across UI/API polls while still picking up external PR changes quickly. Drive ticks refresh the cache
 /// directly and PR mutations invalidate it immediately.
@@ -255,6 +257,7 @@ pub struct DroverService {
     push_inline: bool,
     /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
     drive_lock: Option<PathBuf>,
+    ci: ci::Slot,
     kick_hook: RwLock<Option<KickHook>>,
     /// Serializes ratchet measurement runs within one service instance so concurrent ticks or API calls never distort
     /// timings (also covers in-memory test stores that have no lock file).
@@ -313,6 +316,7 @@ impl DroverService {
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock: Some(drive_lock_path(&config_state_db)),
+            ci: ci::Slot::new(Some(&config_state_db)),
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
             ratchet_lock: Some(ratchet_lock_path(&config_state_db)),
@@ -336,6 +340,7 @@ impl DroverService {
         // A reader that fails to open only costs the split: reads fall back to `store`.
         let read_store = store.reader().ok().flatten().map(Mutex::new);
         let ratchet_lock = store.path().map(|p| ratchet_lock_path(&p));
+        let ci = ci::Slot::new(store.path().as_deref());
         let job_locks_root = if config.work_dir == Config::default().work_dir {
             store.path().map(|p| p.with_extension("job-locks"))
         } else {
@@ -357,6 +362,7 @@ impl DroverService {
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock: None,
+            ci,
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
             ratchet_lock,
@@ -673,7 +679,7 @@ impl DroverService {
         let (cfg_all, configured_providers, config_gen) = self.read_cfg_with_gen()?;
         let listed_accounts = self.list_accounts_with_providers(&configured_providers);
         let open_prs_fetch = self.fetch_active_open_prs(&cfg_all);
-        self.with_read_store(|store| {
+        let mut snapshot = self.with_read_store(|store| {
             let store_version = store.state_version()?;
             let now = Store::now_ts();
             if let OpenPrsFetch::CachedHit { gen } = &open_prs_fetch {
@@ -700,7 +706,12 @@ impl DroverService {
                 *self.status_projection.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(proj));
             }
             Ok(snap)
-        })
+        })?;
+        if let Ok(Some(active)) = self.ci.current() {
+            active.account(&mut snapshot.heavy);
+            snapshot.heavy_in_flight = snapshot.heavy.active;
+        }
+        Ok(snapshot)
     }
 
     pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
@@ -1429,12 +1440,7 @@ impl DroverService {
     /// Pausing and housekeeping must not race a drive reading the same verdict. A busy drive defers this
     /// best-effort cleanup to the next tick. Only pass paused targets from the same config snapshot.
     fn harvest_paused(&self, only: Option<&str>, actor: &str) {
-        let Ok(_guard) = self
-            .drive_lock
-            .as_deref()
-            .map(|p| acquire_drive_lock(p, std::time::Duration::ZERO))
-            .transpose()
-        else {
+        let Ok(_guard) = self.maintenance_guard() else {
             return;
         };
         let Ok(cfg) = self.read_cfg() else { return };
@@ -1503,13 +1509,18 @@ impl DroverService {
     }
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
-        self.drive_selected(repo, None, actor)
+        self.drive_selected(repo, None, actor, None)
     }
 
     /// Drive a debounced batch under one fleet lock and slot budget. Repos removed
     /// since the kick was queued are skipped. Explicit single-repo drives stay strict.
     pub fn drive_kicked(&self, names: &BTreeSet<String>, actor: &str) -> Result<Vec<DriveReport>> {
-        self.drive_selected(None, Some(names), actor)
+        self.drive_selected(None, Some(names), actor, None)
+    }
+
+    /// The resident scheduler can hand local checks to its worker and keep handling kicks.
+    pub fn drive_daemon(self: &Arc<Self>, names: Option<&BTreeSet<String>>, actor: &str) -> Result<Vec<DriveReport>> {
+        self.drive_selected(None, names, actor, Some(self))
     }
 
     fn drive_selected(
@@ -1517,16 +1528,10 @@ impl DroverService {
         repo: Option<&str>,
         kicked: Option<&BTreeSet<String>>,
         actor: &str,
+        daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
-        let _drive_guard = self
-            .drive_lock
-            .as_deref()
-            .map(|p| {
-                let wait = std::time::Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
-                acquire_drive_lock(p, wait)
-            })
-            .transpose()?;
+        let _drive_guard = self.drive_guard()?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
             cfg_all.repo(name)?;
@@ -1534,6 +1539,10 @@ impl DroverService {
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
         let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
+        let mut active = self.ci.current()?;
+        if let Some(claim) = &active {
+            claim.account(&mut budget.heavy);
+        }
         let order = match repo {
             Some(name) => vec![name],
             None => schedule.drive_order(&cfg_all, kicked, &budget),
@@ -1553,7 +1562,16 @@ impl DroverService {
             if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, name)) {
                 continue;
             }
-            let rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule);
+            turn.background = daemon.is_some();
+            turn.checking.clone_from(&active);
+            turn.retry_cursor = self.ci.retry_cursor(name);
+            let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule);
+            if let (Some(svc), Some(check)) = (daemon, turn.request.take()) {
+                match svc.launch_check(check, cfg, actor, &mut budget.heavy) {
+                    Ok(claim) => active = Some(claim),
+                    Err(err) => rep = Err(err),
+                }
+            }
             match rep {
                 Ok(None) if turn.ready_for_checks() => checks.push_back((name, turn)),
                 Ok(None) => turns.push_back((name, turn)),
@@ -1603,7 +1621,7 @@ impl DroverService {
         schedule.record(
             name,
             claimed_serial || new_builds > builds,
-            new_checks > checks,
+            new_checks > checks || turn.request.is_some(),
             turn.waiting,
         );
         rep
@@ -1852,6 +1870,22 @@ impl DroverService {
         self.housekeep_with_budget_and_hook(actor, None, &mut |_| {}, &mut |_| {})
     }
 
+    fn housekeeping_inventory(&self, actor: &str) -> Result<(u64, Option<Vec<PathBuf>>, Vec<String>)> {
+        let lane_guard = self.lock_job_lanes();
+        let gen_at_list = self.job_lane_gen.load(Ordering::Acquire);
+        let Some(listed) = self.lanes.list_lanes(None).ok() else {
+            return Ok((gen_at_list, None, Vec::new()));
+        };
+        let harvested = self.harvest_listed_job_lanes_locked(&lane_guard, &listed, actor)?;
+        let harvested_set: HashSet<&str> = harvested.iter().map(String::as_str).collect();
+        let cwds = listed
+            .iter()
+            .filter(|l| l.is_live() && !l.cwd.is_empty() && !harvested_set.contains(l.name.as_str()))
+            .map(|l| PathBuf::from(&l.cwd))
+            .collect();
+        Ok((gen_at_list, Some(cwds), harvested))
+    }
+
     fn housekeep_with_budget_and_hook(
         &self,
         actor: &str,
@@ -1860,34 +1894,19 @@ impl DroverService {
         on_during_evict: &mut dyn FnMut(&Path),
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
-        let (mut known_gen, listed, harvested) = {
-            let lane_guard = self.lock_job_lanes();
-            let gen_at_list = self.job_lane_gen.load(Ordering::Acquire);
-            let listed = self.lanes.list_lanes(None).ok();
-            let harvested = match &listed {
-                Some(all) => self.harvest_listed_job_lanes_locked(&lane_guard, all, actor)?,
-                None => Vec::new(),
-            };
-            (gen_at_list, listed, harvested)
-        };
-        let harvested_set: HashSet<&str> = harvested.iter().map(String::as_str).collect();
-        let mut live_shed_cwds: Option<Vec<PathBuf>> = listed.map(|all| {
-            all.iter()
-                .filter(|l| l.is_live() && !l.cwd.is_empty() && !harvested_set.contains(l.name.as_str()))
-                .map(|l| PathBuf::from(&l.cwd))
-                .collect()
-        });
+        let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
+        // This snapshot is only a scan optimization. Recheck ownership at each mutation.
         let initial_live_cwds: Option<Vec<PathBuf>> = live_shed_cwds.as_ref().map(|shed_cwds| {
             let mut cwds = shed_cwds.clone();
             let state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
             cwds.extend(state.protected_worktree_paths(&cfg_all.work_dir));
             cwds
         });
-        let mut evict = |base_clone: &Path, wt_path: &Path| -> bool {
-            let Some((repo_name, dir_name)) = job_worktree_repo_and_dir(&cfg_all.work_dir, wt_path) else {
-                return crate::ops::remove_worktree_dir(base_clone, wt_path);
-            };
+        let mut evict = |base_clone: &Path, wt_path: &Path, kind: crate::ops::Eviction| -> bool {
             on_before_evict_claim(wt_path);
+            let Some((repo_name, dir_name)) = job_worktree_repo_and_dir(&cfg_all.work_dir, wt_path) else {
+                return self.evict_checkout(base_clone, wt_path, kind).unwrap_or(false);
+            };
             let Some(shed_cwds) = live_shed_cwds.as_mut() else {
                 return false;
             };
@@ -1912,6 +1931,62 @@ impl DroverService {
             self.harvest_paused(None, actor);
         }
         Ok(rep)
+    }
+
+    /// A busy drive or an unreadable reservation defers this candidate. Never hold the
+    /// dispatcher across the inventory walk, budget recounts or job-specific evictions.
+    fn evict_checkout(&self, base: &Path, path: &Path, kind: crate::ops::Eviction) -> Result<bool> {
+        use crate::ops::Eviction;
+        let Some(root) = base.parent() else { return Ok(false) };
+        let Some(repo) = root.file_name().and_then(|n| n.to_str()) else {
+            return Ok(false);
+        };
+        let _guard = self.maintenance_guard()?;
+        let owner = match kind {
+            Eviction::Har(issue) => root.join(format!("issue-{issue}")),
+            _ => path.to_path_buf(),
+        };
+        let claim = self.ci.current()?.filter(|claim| claim.repo == repo);
+        let checkout = claim.as_ref().map(|c| root.join(format!("issue-{}", c.issue)));
+        if let Some(c) = &claim {
+            if checkout.as_ref() == Some(&owner) || owner == root.join(format!("issue-{}-ratchet-base", c.issue)) {
+                return Ok(false);
+            }
+        }
+        let orphan = matches!(kind, Eviction::Orphan(_) | Eviction::Har(_));
+        if let Eviction::Orphan(issue) | Eviction::Har(issue) = kind {
+            if self
+                .with_read_store(|s| s.queue_get(repo, issue))?
+                .is_some_and(|q| !q.stage.is_terminal())
+                && (matches!(kind, Eviction::Orphan(_)) || owner.exists())
+            {
+                return Ok(false);
+            }
+        }
+        let mut live: Vec<PathBuf> = match self.lanes.list_lanes(None) {
+            Ok(lanes) => lanes
+                .iter()
+                .filter(|l| l.is_live() && !l.cwd.is_empty())
+                .map(|l| PathBuf::from(&l.cwd))
+                .collect(),
+            Err(_) if !orphan => return Ok(false),
+            Err(_) => Vec::new(),
+        };
+        let held = if matches!(kind, Eviction::Subagent) {
+            // Same activity-grace policy as the scan, on a fresh inventory. A running check counts as live work.
+            live.extend(checkout);
+            if let Some(work_dir) = root.parent() {
+                let state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
+                live.extend(state.protected_worktree_paths(work_dir));
+            }
+            crate::ops::claude_worktree_is_live(root, base, path, &live, std::time::SystemTime::now())
+        } else {
+            crate::ops::is_live_cwd(&live, &owner)
+        };
+        if held {
+            return Ok(false);
+        }
+        Ok(kind.remove(base, path))
     }
 
     fn try_claim_job_worktree_eviction(
