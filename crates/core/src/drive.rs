@@ -465,6 +465,36 @@ fn pr_body_howto() -> String {
     )
 }
 
+/// Both ordinary fixes and merge-conflict repairs must leave evidence for the final push.
+fn fix_handoff(branch: &str, integration: &str) -> String {
+    let body = pr_body::LANE_BODY;
+    let check = crate::needs::gatekeeper_check_cmd();
+    format!(
+        "Commit and push to `{branch}`. Before finishing, check the exact pushed HEAD.\n\
+         Update the full PR body in `{body}` with the current SHA (`git rev-parse HEAD`) and test evidence. \
+         Preserve the issue link and human summary. Leave this file uncommitted for Drover to publish before checks.\n\
+         Run the repo's check command. For Gatekeeper use `GATEKEEPER_HEAD=$(git rev-parse HEAD) \
+         {check} --base origin/{integration} --pr-body {body}`. Fix failures locally, including \
+         core/duplication, rust/complexity, core/test-health and core/pr-body. After any new push, refresh \
+         the SHA and rerun checks until green. Report the final SHA and results, or the exact blocker."
+    )
+}
+
+fn review_guidance(round: u32, max_rounds: u32) -> String {
+    let scope = if round >= 5 {
+        "Convergence mode. Emit `VERDICT: FAIL` only for P0/P1 blockers (correctness bugs, security \
+         vulnerabilities, data loss, broken requirements or regressions). Otherwise emit `VERDICT: PASS` \
+         and list any minor, theoretical or style concerns as concise follow-up recommendations in the review comment."
+    } else {
+        "Perform a full review and report actionable defects."
+    };
+    format!(
+        "Review round {round}/{max_rounds}. Check correctness, invariants, security, tests, and edge cases. {scope}\n\
+         After a pure-update merge, a passing `drover/checks` on this exact head is authoritative for those \
+         checks. Do not fail solely because the PR body still cites the pre-merge SHA."
+    )
+}
+
 fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
     matched_pr.map_or_else(|| format!("drover/issue-{issue}"), |p| p.head_branch.clone())
 }
@@ -1795,8 +1825,9 @@ pub(crate) fn drive_repo_with_context(
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let prompt = format!(
-                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\nCheck correctness, invariants, tests, and edge cases.\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
+                    review_guidance(entry.round, cfg.max_rounds),
                     ctx.conventions("rev", &cwd),
                     diff_excerpt(host, pr_number),
                 );
@@ -1891,12 +1922,12 @@ pub(crate) fn drive_repo_with_context(
                 let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                 let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                 let failure_notes = findings_section(entry, &head_sha);
-                let pr_body_note = pr_body_howto();
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue, run tests, and push to `{branch}`.\n{pr_body_note}",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
                     entry.issue,
                     owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),
+                    fix_handoff(&branch, &cfg.integration),
                 );
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
@@ -2024,10 +2055,11 @@ pub(crate) fn drive_repo_with_context(
                     let branch = pr_branch(matched_pr.as_ref(), entry.issue);
                     let cwd = worktrees.prepare(repo_name, cfg, entry.issue, &branch)?;
                     let prompt = format!(
-                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\nPush the resolved branch to `{branch}`.",
+                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\n{}",
                         entry.issue,
                         cfg.integration,
                         ctx.conventions("fix", &cwd),
+                        fix_handoff(&branch, &cfg.integration),
                     );
                     let req = SpawnRequest {
                         expected_stage: loaded_stage,

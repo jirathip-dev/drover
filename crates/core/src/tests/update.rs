@@ -396,6 +396,9 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
             .map_or_default(|l| l.prompt.clone())
     })?;
     assert!(review_prompt.contains(&new_head), "review must target the updated head");
+    assert!(review_prompt.contains("pure-update"));
+    assert!(review_prompt.contains("drover/checks"));
+    assert!(review_prompt.contains("exact head"));
     finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "merged PR"));
     let merged = host.with_state(|s| s.merged_prs.clone())?;

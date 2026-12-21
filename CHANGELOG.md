@@ -23,6 +23,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Fix lanes now check the pushed commit and refresh PR evidence. Starting at round five, reviewers reserve
+  blocking verdicts for P0/P1 defects and suggest smaller follow-ups in their review (#155).
 - drover is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#32).
 - **Upgrade note (reserved built-in job names)**: `speed-app` and `speed-build` are now built-in weekly ratchet jobs
   enabled on every repo by default (#98). Any existing `[repo.<r>.job.speed-app]` or `[repo.<r>.job.speed-build]`
