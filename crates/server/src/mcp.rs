@@ -262,9 +262,19 @@ fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, args: &Value) ->
         "drover_queue_add" => {
             let repo = req_str(args, "repo")?;
             let issue = req_u64(args, "issue")?;
-            if args.get("spike").and_then(Value::as_bool).unwrap_or(false) {
+            let spike = args.get("spike").and_then(Value::as_bool).unwrap_or(false);
+            let from_pr = args.get("from_pr").and_then(Value::as_u64);
+            if spike && from_pr.is_some() {
+                anyhow::bail!("`spike` and `from_pr` cannot be combined");
+            }
+            if spike {
                 let timebox = args.get("spike_timebox_secs").and_then(Value::as_u64);
                 return Ok(serde_json::to_value(svc.queue_add_spike(repo, issue, timebox, actor)?)?);
+            }
+            if let Some(pr_number) = from_pr {
+                return Ok(serde_json::to_value(
+                    svc.queue_add_from_pr(repo, issue, pr_number, actor)?,
+                )?);
             }
             Ok(serde_json::to_value(svc.queue_add(repo, issue, actor)?)?)
         }
@@ -412,13 +422,14 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "drover_queue_add",
-            "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover. With `spike`, run it as a time-boxed spike: one lane on `wip/spike-<slug>` with no gates, review or PR, ending in a findings note and a promote-or-drop ask.",
+            "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover. With `from_pr`, adopt an existing open same-repo PR targeting integration. With `spike`, run it as a time-boxed spike: one lane on `wip/spike-<slug>` with no gates, review or PR, ending in a findings note and a promote-or-drop ask.",
             &json!({
                 "type": "object",
                 "required": ["repo", "issue"],
                 "properties": {
                     "repo": {"type": "string"},
                     "issue": {"type": "integer"},
+                    "from_pr": {"type": "integer", "description": "Adopt an existing open PR targeting the repo's integration branch"},
                     "spike": {"type": "boolean", "description": "Run the issue as a spike (its body states the question)"},
                     "spike_timebox_secs": {"type": "integer", "description": "Spike time box in seconds (default: the repo's spike_timebox_secs, 2h)"}
                 }

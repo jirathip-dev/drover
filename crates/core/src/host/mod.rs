@@ -27,11 +27,18 @@ pub trait RepoHost: Send + Sync {
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()>;
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>>;
+    /// Every open PR of the repo across all host pages. Used by drive adoption and external PR status so older
+    /// open PRs are never hidden behind newer closed PRs or a single-page listing cap.
+    fn list_open_prs(&self) -> Result<Vec<HostPr>> {
+        self.list_prs(true)
+    }
     fn get_pr(&self, number: u64) -> Result<HostPr>;
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr>;
     /// Edit PR `pr_number` in one request: its title when `title` is given, its body when `body` is. A field not
     /// given is not sent, so the host keeps it as it is.
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()>;
+    /// Mark a draft PR ready for review on the host.
+    fn mark_pr_ready(&self, pr_number: u64) -> Result<()>;
     fn pr_diff(&self, number: u64) -> Result<String>;
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;

@@ -1220,6 +1220,10 @@ mod lock_tests {
             self.probe("list_prs");
             self.inner.list_prs(open_only)
         }
+        fn list_open_prs(&self) -> Result<Vec<HostPr>> {
+            self.probe("list_open_prs");
+            self.inner.list_open_prs()
+        }
         fn get_pr(&self, number: u64) -> Result<HostPr> {
             self.inner.get_pr(number)
         }
@@ -1228,6 +1232,9 @@ mod lock_tests {
         }
         fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
             self.inner.edit_pr(pr_number, title, body)
+        }
+        fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
+            self.inner.mark_pr_ready(pr_number)
         }
         fn pr_diff(&self, number: u64) -> Result<String> {
             self.inner.pr_diff(number)

@@ -581,9 +581,12 @@ enum QueueCmd {
     Add {
         repo: String,
         issue: u64,
+        /// Adopt an existing open same-repo PR targeting the repo's integration branch
+        #[arg(long, conflicts_with = "spike")]
+        from_pr: Option<u64>,
         /// Run the issue as a spike: a time-boxed lane on `wip/spike-<slug>` with no gates, review or PR. It ends
         /// with a findings note on the issue and one promote-or-drop ask; its code is never merged.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "from_pr")]
         spike: bool,
         /// The spike's time box (`2h`, `90m`, or seconds); default: the repo's `spike_timebox_secs` (2h).
         #[arg(long, requires = "spike", value_parser = drover_core::spike::parse_timebox)]
@@ -646,6 +649,11 @@ enum PrsCmd {
         /// Read the new body from this file
         #[arg(long)]
         body_file: Option<PathBuf>,
+    },
+    /// Mark a draft pull request ready for review on the host
+    Ready {
+        repo: String,
+        number: u64,
     },
 }
 
@@ -1125,8 +1133,13 @@ async fn main() -> Result<()> {
                 print_json(&snap)?;
             } else {
                 for r in &snap.repos {
+                    let ext = if r.external_prs.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" external_prs={}", r.external_prs.len())
+                    };
                     println!(
-                        "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}",
+                        "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{ext}",
                         r.name,
                         r.provider,
                         r.slug,
@@ -1167,11 +1180,14 @@ async fn main() -> Result<()> {
             QueueCmd::Add {
                 repo,
                 issue,
+                from_pr,
                 spike,
                 spike_timebox,
             } => {
                 let item = if spike {
                     svc.queue_add_spike(&repo, issue, spike_timebox, "cli")?
+                } else if let Some(pr_number) = from_pr {
+                    svc.queue_add_from_pr(&repo, issue, pr_number, "cli")?
                 } else {
                     svc.queue_add(&repo, issue, "cli")?
                 };
@@ -1252,6 +1268,14 @@ async fn main() -> Result<()> {
                     (_, true) => print_json(&pr)?,
                     (Some(pr), false) => println!("PR #{} updated ({})", pr.number, pr.url),
                     (None, false) => println!("PR #{number} updated"),
+                }
+            }
+            PrsCmd::Ready { repo, number } => {
+                svc.mark_pr_ready(&repo, number, "cli")?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "ok": true, "repo": repo, "pr": number, "draft": false }))?;
+                } else {
+                    println!("PR #{number} marked ready for review");
                 }
             }
         },
@@ -2292,6 +2316,38 @@ mod tests {
                     ..
                 }
             }) if script == "build"
+        ));
+    }
+
+    #[test]
+    fn queue_add_from_pr_and_prs_ready_cli_parse() {
+        let adopt = Cli::try_parse_from(["drover", "queue", "add", "demo", "42", "--from-pr", "9"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            adopt,
+            Some(Cmd::Queue {
+                sub: super::QueueCmd::Add {
+                    repo,
+                    issue: 42,
+                    from_pr: Some(9),
+                    spike: false,
+                    ..
+                }
+            }) if repo == "demo"
+        ));
+        assert!(
+            Cli::try_parse_from(["drover", "queue", "add", "demo", "42", "--from-pr", "9", "--spike"]).is_err(),
+            "--from-pr and --spike must conflict"
+        );
+        let ready = Cli::try_parse_from(["drover", "prs", "ready", "demo", "9"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            ready,
+            Some(Cmd::Prs {
+                sub: super::PrsCmd::Ready { repo, number: 9 }
+            }) if repo == "demo"
         ));
     }
 }

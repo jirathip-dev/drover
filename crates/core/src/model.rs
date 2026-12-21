@@ -24,6 +24,106 @@ pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 /// Ask option that retries a pre-PR `impl` lane after attempts end without opening a PR.
 pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
+/// Ask option prefix that adopts a specific PR number when multiple open PRs match an issue (drover#122).
+pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
+/// Ask option that declines all matching PRs and starts a fresh `drover/issue-<N>` impl lane.
+pub(crate) const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
+
+/// Format a multi-PR adoption ask option (`Adopt PR #<number> (<head_branch>)`).
+#[must_use]
+pub(crate) fn adopt_pr_option(number: u64, head_branch: &str) -> String {
+    format!("{ADOPT_PR_OPTION_PREFIX}{number} ({head_branch})")
+}
+
+/// Parse `(pr_number, optional head_branch)` from an owner's answer to a multi-PR adoption ask.
+#[must_use]
+pub(crate) fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>)> {
+    let trimmed = answer.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_lower = "adopt pr #";
+    if !lower.starts_with(prefix_lower) {
+        return None;
+    }
+    let rest = trimmed.get(prefix_lower.len()..)?;
+    let digits_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let num: u64 = rest.get(..digits_end)?.parse().ok().filter(|&n| n > 0)?;
+    let after = rest.get(digits_end..)?.trim();
+    let branch = if after.is_empty() {
+        None
+    } else {
+        let inner = after.strip_prefix('(')?.strip_suffix(')')?.trim();
+        if inner.is_empty() {
+            return None;
+        }
+        Some(inner.to_string())
+    };
+    Some((num, branch))
+}
+
+/// Resolve a 1-based numeric choice index against `options`, falling back to `choice` verbatim.
+#[must_use]
+pub(crate) fn resolve_ask_choice(options: &[String], choice: &str) -> String {
+    choice
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| options.get(i))
+        .cloned()
+        .unwrap_or_else(|| choice.to_string())
+}
+
+/// Whether `answer` is one of the park options (compared trimmed and case-insensitively).
+#[must_use]
+pub(crate) fn is_park_answer(answer: &str) -> bool {
+    let trimmed = answer.trim();
+    PARK_ANSWERS.iter().any(|p| trimmed.eq_ignore_ascii_case(p))
+}
+
+/// Return the PR number selected by `answer` if it matches one of the `Adopt PR #<N> (<branch>)` options
+/// offered in `options` (either matching the exact offered branch or omitting the branch suffix).
+#[must_use]
+pub(crate) fn match_offered_adopt_pr(options: &[String], answer: &str) -> Option<u64> {
+    let (num, answer_branch) = parse_adopt_pr_answer(answer)?;
+    let (_, offered_branch) = options
+        .iter()
+        .filter_map(|o| parse_adopt_pr_answer(o))
+        .find(|(n, _)| *n == num)?;
+    match (answer_branch.as_deref(), offered_branch.as_deref()) {
+        (None, _) => Some(num),
+        (Some(ab), Some(ob)) if ab == ob => Some(num),
+        _ => None,
+    }
+}
+
+/// All `(pr_number, optional head_branch)` pairs offered by a `pr-adopt` ask's options, deduplicated in option order.
+#[must_use]
+pub(crate) fn offered_adopt_prs(options: &[String]) -> Vec<(u64, Option<String>)> {
+    let mut out: Vec<(u64, Option<String>)> = Vec::new();
+    for opt in options {
+        if let Some((n, branch)) = parse_adopt_pr_answer(opt) {
+            if !out.iter().any(|(existing, _)| *existing == n) {
+                out.push((n, branch));
+            }
+        }
+    }
+    out
+}
+
+/// Allocate `drover/issue-<issue>` if unoccupied, otherwise `drover/issue-<issue>-fresh-<n>` (`n >= 2`).
+#[must_use]
+pub(crate) fn allocate_fresh_branch(issue: u64, is_occupied: impl Fn(&str) -> bool) -> String {
+    let base = format!("drover/issue-{issue}");
+    if !is_occupied(&base) {
+        return base;
+    }
+    for n in 2_u64.. {
+        let candidate = format!("{base}-fresh-{n}");
+        if !is_occupied(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-fresh")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -141,9 +241,17 @@ pub struct HostPr {
     pub head_branch: String,
     pub head_sha: String,
     pub base_branch: String,
+    /// Whether the host verified that the PR's head branch belongs to the base repository (not a fork or unknown).
+    #[serde(default)]
+    pub same_repo: bool,
     pub mergeable: bool,
     pub draft: bool,
     pub url: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// When the PR was last updated (unix seconds; 0 when the host did not say).
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +314,9 @@ pub struct QueueEntry {
     pub lane: Option<String>,
     pub pr_number: Option<u64>,
     pub pr_url: Option<String>,
+    /// Whether the tracked PR is currently a draft on the host.
+    #[serde(default)]
+    pub pr_draft: bool,
     pub issue_url: Option<String>,
     pub title: Option<String>,
     pub head_sha: Option<String>,
@@ -237,6 +348,18 @@ pub struct WorkflowState {
     /// branch, never a PR, review or merge (drover#2, `docs/architecture/spike-lane.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spike: Option<SpikeState>,
+    /// Head branch of an adopted or matched PR, when tracked (drover#122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_head_branch: Option<String>,
+    /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_branch: Option<String>,
+    /// Set when the owner declined multi-PR auto-adopt in favor of starting a fresh impl branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_auto_adopt: bool,
+    /// PR numbers explicitly declined via "Start fresh" so later ticks never re-adopt them automatically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_prs: Vec<u64>,
     /// Pre-PR `impl` lane attempts that ended without opening a PR (separate from post-PR fix/review `round`).
     #[serde(default, skip_serializing_if = "is_default")]
     pub impl_attempts: u32,
@@ -380,6 +503,24 @@ pub struct AgentKeyInfo {
     pub revoked_at: Option<i64>,
 }
 
+/// An open PR on a repo's host not currently tracked by any active `queue_items` row
+/// (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalPrInfo {
+    pub number: u64,
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepoStatus {
     pub name: String,
@@ -401,6 +542,9 @@ pub struct RepoStatus {
     /// The repo shares the fleet-wide heavy build slots.
     #[serde(default)]
     pub heavy: bool,
+    /// Open PRs on the host not currently tracked by any active `queue_items` entry for this repo.
+    #[serde(default)]
+    pub external_prs: Vec<ExternalPrInfo>,
 }
 
 /// Default lookback window in hours for `recent_done` merged issues.
@@ -433,6 +577,9 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub heavy_cap: usize,
     pub repos: Vec<RepoStatus>,
+    /// Active (non-terminal) tracked queue entries across repos, including live `pr_draft` status.
+    #[serde(default)]
+    pub queue_items: Vec<QueueEntry>,
     pub active_lanes: Vec<LaneInfo>,
     pub open_asks: Vec<AskRecord>,
     pub recent_events: Vec<EventRecord>,

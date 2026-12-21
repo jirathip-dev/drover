@@ -594,7 +594,8 @@ fn assert_stale_wait_and_unpark_guards(svc: &DroverService, issue: u64) -> Resul
     let mut stale_wait_update = stale_waiting;
     stale_wait_update.waiting = Some("waiting on owner ask".into());
     svc.with_store_ro(|s| {
-        assert!(!s.queue_save_drive_wait(&stale_wait_update, IssueStage::WaitingAsk, true, false)?);
+        let expected_pr = crate::db::ExpectedPrState::from_entry(&stale_wait_update);
+        assert!(!s.queue_save_drive_wait(&stale_wait_update, IssueStage::WaitingAsk, &expected_pr, true, false)?);
         assert!(!s.queue_save_drive(&stale_wait_update)?);
         Ok::<(), anyhow::Error>(())
     })??;
@@ -612,7 +613,8 @@ fn assert_stale_wait_and_unpark_guards(svc: &DroverService, issue: u64) -> Resul
         .ok_or_else(|| anyhow::anyhow!("missing issue"))?;
     assert!(svc.queue_set_parked("demo", issue, false, "owner")?);
     svc.with_store_ro(|s| {
-        assert!(!s.queue_save_drive_wait(&stale_parked, IssueStage::Parked, false, false)?);
+        let expected_pr = crate::db::ExpectedPrState::from_entry(&stale_parked);
+        assert!(!s.queue_save_drive_wait(&stale_parked, IssueStage::Parked, &expected_pr, false, false)?);
         assert!(!s.queue_save_drive(&stale_parked)?);
         Ok::<(), anyhow::Error>(())
     })?
@@ -707,6 +709,12 @@ impl RepoHost for GatedCloseHost {
     }
     fn list_prs(&self, open_only: bool) -> Result<Vec<crate::model::HostPr>> {
         self.inner.list_prs(open_only)
+    }
+    fn list_open_prs(&self) -> Result<Vec<crate::model::HostPr>> {
+        self.inner.list_open_prs()
+    }
+    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
+        self.inner.mark_pr_ready(pr_number)
     }
     fn get_pr(&self, number: u64) -> Result<crate::model::HostPr> {
         self.inner.get_pr(number)

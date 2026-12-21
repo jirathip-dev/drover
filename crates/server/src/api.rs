@@ -76,6 +76,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/jobs/{repo}/{job}/run", post(job_run))
         .route("/api/v1/issues", get(all_issues_list))
         .route("/api/v1/queue", get(queue_list).post(queue_add))
+        .route("/api/v1/queue/adopt", post(queue_adopt))
         .route("/api/v1/queue/{repo}/{issue}", delete(queue_remove))
         .route("/api/v1/queue/{repo}/reorder", post(queue_reorder))
         .route("/api/v1/queue/{repo}/{issue}/blockers", post(queue_blockers))
@@ -92,6 +93,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
         .route("/api/v1/repos/{repo}/prs", get(prs_list))
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
+        .route("/api/v1/repos/{repo}/prs/{pr}/ready", post(pr_mark_ready))
+        .route("/api/v1/repos/{repo}/pulls/{pr}/ready", post(pr_mark_ready))
         .route("/api/v1/drive", post(drive_now))
         .route("/api/v1/ops/mirror-sync", post(ops_mirror_sync))
         .route("/api/v1/ops/mirror-watch", post(ops_mirror_watch))
@@ -196,18 +199,47 @@ struct QueueAddBody {
     /// A spike's time box in seconds; default: the repo's `spike_timebox_secs`.
     #[serde(default)]
     spike_timebox_secs: Option<u64>,
+    /// Adopt an existing open same-repo PR targeting the repo's integration branch.
+    #[serde(default)]
+    from_pr: Option<u64>,
 }
 
 async fn queue_add(State(st): State<AppState>, Json(body): Json<QueueAddBody>) -> Result<Json<Value>, ApiError> {
     let item = blocking(&st, move |svc| {
         let actor = body.actor.as_deref().unwrap_or("http");
+        if body.spike && body.from_pr.is_some() {
+            return Err(anyhow::anyhow!("`spike` and `from_pr` cannot be combined"));
+        }
         if body.spike {
             svc.queue_add_spike(&body.repo, body.issue, body.spike_timebox_secs, actor)
         } else if body.spike_timebox_secs.is_some() {
             Err(anyhow::anyhow!("`spike_timebox_secs` needs `\"spike\": true`"))
+        } else if let Some(pr_number) = body.from_pr {
+            svc.queue_add_from_pr(&body.repo, body.issue, pr_number, actor)
         } else {
             svc.queue_add(&body.repo, body.issue, actor)
         }
+    })
+    .await?
+    .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    let v = serde_json::to_value(item).map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct QueueAdoptBody {
+    repo: String,
+    issue: u64,
+    #[serde(alias = "pr_number", alias = "from_pr")]
+    pr: u64,
+    actor: Option<String>,
+}
+
+async fn queue_adopt(State(st): State<AppState>, Json(body): Json<QueueAdoptBody>) -> Result<Json<Value>, ApiError> {
+    let item = blocking(&st, move |svc| {
+        let actor = body.actor.as_deref().unwrap_or("http");
+        svc.queue_add_from_pr(&body.repo, body.issue, body.pr, actor)
     })
     .await?
     .map_err(ApiError::bad_request_from_err)?;
@@ -653,6 +685,32 @@ async fn pr_diff(
         .map_err(ApiError::internal)?
         .map_err(ApiError::bad_request_from_err)?;
     Ok(Json(json!({ "diff": diff })))
+}
+
+#[derive(Deserialize, Default)]
+struct PrReadyBody {
+    actor: Option<String>,
+}
+
+async fn pr_mark_ready(
+    State(st): State<AppState>,
+    Path((repo, pr)): Path<(String, u64)>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let parsed: PrReadyBody = if body.iter().all(u8::is_ascii_whitespace) {
+        PrReadyBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    let actor = parsed.actor.unwrap_or_else(|| "http".into());
+    let repo_for_resp = repo.clone();
+    blocking(&st, move |svc| svc.mark_pr_ready(&repo, pr, &actor))
+        .await?
+        .map_err(ApiError::bad_request_from_err)?;
+    st.notify();
+    Ok(Json(
+        json!({ "ok": true, "repo": repo_for_resp, "pr": pr, "draft": false }),
+    ))
 }
 
 #[derive(Deserialize, Default)]

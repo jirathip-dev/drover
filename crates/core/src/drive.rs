@@ -1,16 +1,16 @@
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
-use crate::db::{PendingDriveAsk, Store, StoreAccess};
+use crate::db::{ExpectedPrState, PendingDriveAsk, Store, StoreAccess};
 use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
-    stage_feedback_key, FlowAction, IssueFacts, PreImplStage,
+    stage_feedback_key, unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
 };
 use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
-    AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict,
-    FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION,
+    adopt_pr_option, allocate_fresh_branch, AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry,
+    StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION, START_FRESH_PR_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
@@ -113,6 +113,16 @@ pub trait WorktreeManager: Send + Sync {
     fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
         Ok(())
     }
+
+    /// Current `HEAD` commit SHA in `cwd`, if verifiable. Default: `None` for non-git test managers.
+    fn checked_out_head(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
+    fn is_dirty(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<bool>> {
+        Ok(None)
+    }
 }
 
 pub struct GitWorktreeManager {
@@ -212,6 +222,14 @@ impl WorktreeManager for GitWorktreeManager {
     fn delete_branch(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
         crate::worktree::delete_remote_branch(&self.work_dir, repo_name, cfg, branch)
     }
+
+    fn checked_out_head(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
+        crate::worktree::checked_out_head(cfg, cwd).map(Some)
+    }
+
+    fn is_dirty(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<bool>> {
+        crate::worktree::is_dirty(cfg, cwd).map(Some)
+    }
 }
 
 fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
@@ -231,14 +249,17 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
     false
 }
 
-/// Strictly match an OPEN PR to an issue:
+/// Strictly match an OPEN same-repo PR to an issue:
 /// 1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
 /// 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
 /// 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
 /// 4. Exact `#<N>` token in title (word-bounded; never arbitrary PR body mentions).
 #[must_use]
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
-    let open_prs: Vec<&HostPr> = prs.iter().filter(|p| p.state.eq_ignore_ascii_case("open")).collect();
+    let open_prs: Vec<&HostPr> = prs
+        .iter()
+        .filter(|p| p.state.eq_ignore_ascii_case("open") && p.same_repo)
+        .collect();
 
     if let Some(pr) = open_prs.iter().find(|p| p.issue == Some(issue)) {
         return Some((*pr).clone());
@@ -263,6 +284,201 @@ pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
         .iter()
         .find(|p| title_mentions_issue_exact(&p.title, issue))
         .map(|p| (*p).clone())
+}
+
+/// Closing keywords that link a PR to an issue (case-insensitive, word-bounded).
+const CLOSING_KEYWORDS: [&str; 9] = [
+    "closes", "closed", "close", "fixes", "fixed", "fix", "resolves", "resolved", "resolve",
+];
+
+/// Extract issue numbers linked by `Closes/Fixes/Resolves #N` (and past/base tenses) in `text`.
+#[must_use]
+pub(crate) fn closing_issues(text: &str) -> Vec<u64> {
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let before_ok = i == 0
+            || !bytes
+                .get(i.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if before_ok {
+            let rest = lower.get(i..).unwrap_or("");
+            if let Some(kw) = CLOSING_KEYWORDS.iter().find(|k| rest.starts_with(**k)) {
+                let mut pos = i + kw.len();
+                let mut saw_sep = false;
+                while let Some(&b) = lower_bytes.get(pos) {
+                    if b.is_ascii_whitespace() || b == b':' {
+                        saw_sep = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if saw_sep && lower_bytes.get(pos) == Some(&b'#') {
+                    pos += 1;
+                    let digit_start = pos;
+                    while lower_bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                        pos += 1;
+                    }
+                    let after_ok = !lower_bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric);
+                    if pos > digit_start && after_ok {
+                        if let Some(n) = text.get(digit_start..pos).and_then(|s| s.parse::<u64>().ok()) {
+                            if n > 0 && !out.contains(&n) {
+                                out.push(n);
+                            }
+                        }
+                        i = pos;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Best-effort issue number linked to `pr`: authoritative `pr.issue`, else the first `Closes/Fixes/Resolves #N`
+/// in `pr.body`.
+#[must_use]
+pub(crate) fn pr_linked_issue(pr: &HostPr) -> Option<u64> {
+    pr.issue.or_else(|| closing_issues(&pr.body).into_iter().next())
+}
+
+/// Whether `pr` explicitly links `issue` via `pr.issue == Some(issue)` or `Closes/Fixes/Resolves #<issue>` in body.
+/// Rejects any PR explicitly owned by a different issue (`pr.issue == Some(other)`).
+#[must_use]
+pub(crate) fn pr_links_issue(pr: &HostPr, issue: u64) -> bool {
+    if let Some(linked) = pr.issue {
+        return linked == issue;
+    }
+    closing_issues(&pr.body).contains(&issue)
+}
+
+fn is_pr_tracked_by_other(issue: u64, pr: &HostPr, entries: &[QueueEntry]) -> bool {
+    entries.iter().any(|e| {
+        !e.stage.is_terminal()
+            && e.issue != issue
+            && (e.pr_number == Some(pr.number) || e.workflow.pr_head_branch.as_deref() == Some(pr.head_branch.as_str()))
+    })
+}
+
+/// Whether `pr` is on `entry`'s own implementation branch (`entry.workflow.impl_branch` or `drover/issue-<N>`).
+fn is_own_impl_branch(entry: &QueueEntry, pr: &HostPr) -> bool {
+    pr.head_branch == default_impl_branch(entry)
+}
+
+/// Consistent PR eligibility guard applied on first adoption and on every subsequent tick:
+/// open, verified same-repo, targeting `cfg.integration`, non-spike, draft-eligible (for external branches;
+/// PRs on the issue's own impl branch are always eligible even as drafts), not declined by the owner,
+/// and not already tracked by another active queue item.
+fn is_pr_eligible_for_entry(entry: &QueueEntry, cfg: &RepoConfig, pr: &HostPr, entries: &[QueueEntry]) -> bool {
+    pr.state.eq_ignore_ascii_case("open")
+        && pr.same_repo
+        && pr.base_branch == cfg.integration
+        && !pr.head_branch.starts_with(crate::spike::SPIKE_BRANCH_PREFIX)
+        && (is_own_impl_branch(entry, pr) || is_auto_adopt_eligible(pr, cfg))
+        && !entry.workflow.declined_prs.contains(&pr.number)
+        && !is_pr_tracked_by_other(entry.issue, pr, entries)
+}
+
+/// Open eligible same-repo PRs targeting `cfg.integration` that link `entry.issue` (`pr.issue == Some(issue)` or
+/// `Closes/Fixes/Resolves #N`), excluding spike branches, declined PRs, and PRs tracked by another active queue item.
+#[must_use]
+pub(crate) fn auto_adopt_candidates<'a>(
+    entry: &QueueEntry,
+    cfg: &RepoConfig,
+    prs: &'a [HostPr],
+    entries: &[QueueEntry],
+) -> Vec<&'a HostPr> {
+    let mut out: Vec<&HostPr> = prs
+        .iter()
+        .filter(|pr| is_pr_eligible_for_entry(entry, cfg, pr, entries) && pr_links_issue(pr, entry.issue))
+        .collect();
+    out.sort_by_key(|pr| pr.number);
+    out
+}
+
+/// Match an eligible open PR for `entry` outside the first-adoption ask path.
+/// When `entry.workflow.skip_auto_adopt` is set (owner chose "Start fresh"), only a new non-declined PR on
+/// `default_impl_branch(entry)` (the persisted fresh branch or `drover/issue-<N>`) can match.
+fn match_eligible_pr_for_entry(
+    entry: &QueueEntry,
+    cfg: &RepoConfig,
+    prs: &[HostPr],
+    entries: &[QueueEntry],
+) -> Option<HostPr> {
+    let eligible: Vec<HostPr> = prs
+        .iter()
+        .filter(|pr| is_pr_eligible_for_entry(entry, cfg, pr, entries))
+        .cloned()
+        .collect();
+    if entry.workflow.skip_auto_adopt {
+        let expected_branch = default_impl_branch(entry);
+        return eligible
+            .into_iter()
+            .find(|p| p.head_branch == expected_branch && p.issue.is_none_or(|n| n == entry.issue));
+    }
+    if let Some(branch) = entry.workflow.impl_branch.as_deref() {
+        if let Some(pr) = eligible
+            .iter()
+            .find(|p| p.head_branch == branch && p.issue.is_none_or(|n| n == entry.issue))
+        {
+            return Some(pr.clone());
+        }
+    }
+    match_pr_for_issue(entry.issue, &eligible)
+}
+
+fn sync_snapshot_entry(snapshot_entries: &mut [QueueEntry], updated: &QueueEntry) {
+    if let Some(slot) = snapshot_entries.iter_mut().find(|e| e.issue == updated.issue) {
+        *slot = updated.clone();
+    }
+}
+
+const DEFAULT_AUTO_ADOPT_DRAFT_AUTHORS: &[&str] = &[
+    "owner",
+    "drover",
+    "claude",
+    "codex",
+    "t3",
+    "t3-code",
+    "antigravity",
+    "antigravity-acp",
+];
+
+/// Whether a single matched PR is eligible for automatic adoption on first `impl` spawn:
+/// ready PRs are always eligible; draft PRs are eligible only when owned by the owner, the repo's configured
+/// `agent`, or an author in `cfg.auto_adopt_draft_authors` (defaulting to [`DEFAULT_AUTO_ADOPT_DRAFT_AUTHORS`]).
+#[must_use]
+pub(crate) fn is_auto_adopt_eligible(pr: &HostPr, cfg: &RepoConfig) -> bool {
+    if !pr.draft {
+        return true;
+    }
+    let Some(author) = pr.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return cfg.provider == ProviderKind::Anvil;
+    };
+    let slug_owner = cfg.slug.split_once('/').map(|(owner, _)| owner);
+    if slug_owner.is_some_and(|owner| owner.eq_ignore_ascii_case(author)) {
+        return true;
+    }
+    if !cfg.agent.is_empty() && cfg.agent.eq_ignore_ascii_case(author) {
+        return true;
+    }
+    match &cfg.auto_adopt_draft_authors {
+        Some(authors) => authors
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .any(|a| a.eq_ignore_ascii_case(author)),
+        None => DEFAULT_AUTO_ADOPT_DRAFT_AUTHORS
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(author)),
+    }
 }
 
 #[must_use]
@@ -360,6 +576,7 @@ pub(crate) struct LaneCtx<'a> {
 pub(crate) struct SpawnRequest<'a> {
     pub(crate) expected_stage: IssueStage,
     pub(crate) target_stage: IssueStage,
+    pub(crate) expected_pr: ExpectedPrState,
     pub(crate) role: &'a str,
     pub(crate) cwd: PathBuf,
     pub(crate) prompt: String,
@@ -443,8 +660,8 @@ impl LaneCtx<'_> {
     /// Atomically claim `entry` (`expected_stage -> target_stage`), spawn its Shed lane, and commit `entry` +
     /// optional event in one transaction.
     ///
-    /// - Returns `Ok(None)` without calling Shed if `entry` was concurrently parked, removed, changed stage, given
-    ///   an open ask, given an unresolved blocker, or already has a lane.
+    /// - Returns `Ok(None)` without calling Shed if `entry` was concurrently parked, removed, changed stage, changed
+    ///   PR identity/head, given an open ask, given an unresolved blocker, or already has a lane.
     /// - Rolls back the claim to `expected_stage` if spawning fails.
     /// - Closes the newly spawned lane if the row was concurrently removed while Shed was spawning it (or on DB error).
     pub(crate) fn claim_and_spawn<S: std::hash::BuildHasher>(
@@ -461,6 +678,7 @@ impl LaneCtx<'_> {
                 entry.issue,
                 req.expected_stage,
                 req.target_stage,
+                &req.expected_pr,
                 done_issues,
             )
         })?
@@ -490,7 +708,7 @@ impl LaneCtx<'_> {
         let ev = make_event(&lane_name);
         let commit_res = self.store.with(|s| {
             let ev_ref = ev.as_ref().map(|(k, v)| (k.as_str(), v));
-            s.queue_commit_spawn(entry, ev_ref, req.actor)
+            s.queue_commit_spawn(entry, &req.expected_pr, ev_ref, req.actor)
         });
         match commit_res {
             Ok(true) => Ok(Some(lane_name)),
@@ -578,8 +796,72 @@ fn review_guidance(round: u32, max_rounds: u32) -> String {
     )
 }
 
-fn pr_branch(matched_pr: Option<&HostPr>, issue: u64) -> String {
-    matched_pr.map_or_else(|| format!("drover/issue-{issue}"), |p| p.head_branch.clone())
+/// The default implementation branch for `entry`: its persisted fresh branch if allocated, else `drover/issue-<N>`.
+pub(crate) fn default_impl_branch(entry: &QueueEntry) -> String {
+    entry
+        .workflow
+        .impl_branch
+        .clone()
+        .unwrap_or_else(|| format!("drover/issue-{}", entry.issue))
+}
+
+fn pr_branch(matched_pr: Option<&HostPr>, entry: &QueueEntry) -> String {
+    matched_pr
+        .map(|p| p.head_branch.clone())
+        .or_else(|| entry.workflow.pr_head_branch.clone())
+        .unwrap_or_else(|| default_impl_branch(entry))
+}
+
+/// Resolve the branch for an `impl` lane. If a PR is already tracked or matched, reuse its branch.
+/// Otherwise prefer `default_impl_branch(entry)`, allocating a distinct `drover/issue-<N>-fresh-<k>`
+/// branch when the candidate is occupied by an existing open/declined PR, another active queue entry,
+/// or an existing remote branch on a first fresh spawn (so "Start fresh" never pushes over a declined PR).
+fn resolve_impl_branch(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    worktrees: &dyn WorktreeManager,
+    entry: &QueueEntry,
+    matched_pr: Option<&HostPr>,
+    prs: &[HostPr],
+    snapshot_entries: &[QueueEntry],
+) -> String {
+    if let Some(branch) = matched_pr
+        .map(|p| p.head_branch.as_str())
+        .or(entry.workflow.pr_head_branch.as_deref())
+    {
+        return branch.to_string();
+    }
+    let check_remote = entry.workflow.skip_auto_adopt && entry.workflow.impl_attempts == 0;
+    let is_occupied = |candidate: &str| -> bool {
+        let taken_by_pr = prs.iter().any(|p| {
+            p.head_branch == candidate
+                && (p.state.eq_ignore_ascii_case("open") || entry.workflow.declined_prs.contains(&p.number))
+        });
+        if taken_by_pr {
+            return true;
+        }
+        let taken_by_other_entry = snapshot_entries.iter().any(|e| {
+            !e.stage.is_terminal()
+                && e.issue != entry.issue
+                && (e.workflow.pr_head_branch.as_deref() == Some(candidate)
+                    || e.workflow.impl_branch.as_deref() == Some(candidate))
+        });
+        if taken_by_other_entry {
+            return true;
+        }
+        check_remote
+            && worktrees
+                .remote_head(repo_name, cfg, candidate)
+                .ok()
+                .flatten()
+                .is_some()
+    };
+    if let Some(existing) = entry.workflow.impl_branch.as_deref() {
+        if !is_occupied(existing) {
+            return existing.to_string();
+        }
+    }
+    allocate_fresh_branch(entry.issue, is_occupied)
 }
 
 fn diff_excerpt(host: &dyn RepoHost, pr_number: u64) -> String {
@@ -999,36 +1281,64 @@ fn impl_terminal_ts(lane: &LaneInfo) -> Option<i64> {
 }
 
 /// Host PR snapshot for a single drive tick, refreshed once after Shed's lane listing before any pre-PR `impl`
-/// failure or escalation is recorded against potentially stale PR data.
+/// failure or escalation is recorded against potentially stale PR data. Also caches direct `get_pr` lookups for
+/// tracked PRs outside the host's bounded `list_prs` page.
 struct PrSnapshot<'a> {
     host: &'a dyn RepoHost,
+    cfg: &'a RepoConfig,
     prs: Vec<HostPr>,
+    failed_lookups: HashMap<u64, String>,
     refreshed_after_lanes: bool,
 }
 
 impl PrSnapshot<'_> {
-    fn has_open_pr(&self, entry: &QueueEntry) -> bool {
-        entry
-            .pr_number
-            .and_then(|n| {
-                self.prs
-                    .iter()
-                    .find(|p| p.number == n && p.state.eq_ignore_ascii_case("open"))
-            })
-            .is_some()
-            || match_pr_for_issue(entry.issue, &self.prs).is_some()
+    /// Return PR `pr_number` from the snapshot, fetching it directly via `host.get_pr` if it was outside the
+    /// bounded `list_prs` page. Caches both hits and failures for the remainder of the tick.
+    fn lookup_tracked_pr(&mut self, pr_number: u64) -> std::result::Result<HostPr, String> {
+        if let Some(pr) = self.prs.iter().find(|p| p.number == pr_number) {
+            return Ok(pr.clone());
+        }
+        if let Some(err) = self.failed_lookups.get(&pr_number) {
+            return Err(err.clone());
+        }
+        match self.host.get_pr(pr_number) {
+            Ok(pr) => {
+                self.prs.push(pr.clone());
+                Ok(pr)
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                self.failed_lookups.insert(pr_number, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn has_open_pr(&mut self, entry: &QueueEntry, entries: &[QueueEntry]) -> Result<bool> {
+        if let Some(n) = entry.pr_number {
+            match self.lookup_tracked_pr(n) {
+                Ok(pr) if pr.state.eq_ignore_ascii_case("open") => return Ok(true),
+                Ok(_) => {}
+                Err(err) if entry.stage == IssueStage::Impl => {
+                    anyhow::bail!("PR #{n} lookup failed during impl harvest: {err}");
+                }
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(match_eligible_pr_for_entry(entry, self.cfg, &self.prs, entries).is_some())
     }
 
     /// Check whether `entry` has an open PR, refreshing from the host once after `list_lanes` before treating an
     /// `impl` lane as having ended without opening a PR.
-    fn has_open_pr_for_impl_harvest(&mut self, entry: &QueueEntry) -> Result<bool> {
-        if self.has_open_pr(entry) {
+    fn has_open_pr_for_impl_harvest(&mut self, entry: &QueueEntry, entries: &[QueueEntry]) -> Result<bool> {
+        if self.has_open_pr(entry, entries)? {
             return Ok(true);
         }
         if entry.stage == IssueStage::Impl && !self.refreshed_after_lanes {
-            self.prs = self.host.list_prs(false)?;
+            self.prs = self.host.list_open_prs()?;
+            self.failed_lookups.clear();
             self.refreshed_after_lanes = true;
-            return Ok(self.has_open_pr(entry));
+            return self.has_open_pr(entry, entries);
         }
         Ok(false)
     }
@@ -1090,11 +1400,12 @@ fn harvest_impl_or_fix(
     lane_name: &str,
     ended_at: Option<i64>,
     pr_snapshot: &mut PrSnapshot<'_>,
+    harvest_entries: &[QueueEntry],
     max_rounds: u32,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
-    let has_open_pr = pr_snapshot.has_open_pr_for_impl_harvest(entry)?;
+    let has_open_pr = pr_snapshot.has_open_pr_for_impl_harvest(entry, harvest_entries)?;
     let options = [RETRY_IMPL_OPTION.to_string(), PARK_OPTION.to_string()];
     let (prompt, backoff_secs) = if entry.stage == IssueStage::Impl && !has_open_pr {
         record_impl_no_pr(repo_name, entry, lane_name, ended_at, max_rounds, report)
@@ -1151,6 +1462,7 @@ fn harvest_missing_lane(
     entry: &mut QueueEntry,
     lane_name: &str,
     pr_snapshot: &mut PrSnapshot<'_>,
+    harvest_entries: &[QueueEntry],
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
@@ -1172,6 +1484,7 @@ fn harvest_missing_lane(
             lane_name,
             None,
             pr_snapshot,
+            harvest_entries,
             cfg.max_rounds,
             report,
             opened_asks,
@@ -1253,14 +1566,15 @@ fn follow_through_pending(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
-/// [`BranchFacts`] per issue for every queued issue with an open PR, when an update or overlap rule is on.
+/// [`BranchFacts`] per issue (paired with the `head_sha` they were computed for) for every queued issue with an
+/// open PR, when an update or overlap rule is on.
 fn open_pr_facts(
     repo_name: &str,
     cfg: &RepoConfig,
     entries: &[QueueEntry],
     all_prs: &[HostPr],
     worktrees: &dyn WorktreeManager,
-) -> HashMap<u64, BranchFacts> {
+) -> HashMap<u64, (String, BranchFacts)> {
     if !cfg.update_before_review && !cfg.serialize_overlaps {
         return HashMap::new();
     }
@@ -1271,7 +1585,7 @@ fn open_pr_facts(
             let pr = e
                 .pr_number
                 .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
-                .or_else(|| match_pr_for_issue(e.issue, all_prs))?;
+                .or_else(|| match_eligible_pr_for_entry(e, cfg, all_prs, entries))?;
             pr.state.eq_ignore_ascii_case("open").then_some((e.issue, pr.head_sha))
         })
         .collect();
@@ -1282,14 +1596,56 @@ fn open_pr_facts(
     let by_head = worktrees.branch_facts(repo_name, cfg, &shas).unwrap_or_default();
     heads
         .into_iter()
-        .filter_map(|(issue, head)| by_head.get(&head).cloned().map(|f| (issue, f)))
+        .filter_map(|(issue, head)| by_head.get(&head).cloned().map(|f| (issue, (head, f))))
         .collect()
+}
+
+/// Ensure `pr_facts` and `pr_files` reflect `matched_pr`'s current `head_sha` when update/overlap rules are on,
+/// covering freshly auto-adopted PRs (e.g. body-only `Closes #N` matches) and PRs reloaded mid-tick.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "branch-facts refresh helper updates per-issue facts and touched-file maps"
+)]
+fn ensure_entry_branch_facts(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    worktrees: &dyn WorktreeManager,
+    entry: &QueueEntry,
+    matched_pr: Option<&HostPr>,
+    hold_wait: bool,
+    pr_facts: &mut HashMap<u64, (String, BranchFacts)>,
+    pr_files: &mut HashMap<u64, Vec<String>>,
+) {
+    if hold_wait || (!cfg.update_before_review && !cfg.serialize_overlaps) {
+        return;
+    }
+    let Some(pr) = matched_pr.filter(|p| p.state.eq_ignore_ascii_case("open")) else {
+        pr_facts.remove(&entry.issue);
+        pr_files.remove(&entry.issue);
+        return;
+    };
+    if pr_facts
+        .get(&entry.issue)
+        .is_some_and(|(sha, _)| sha.eq_ignore_ascii_case(&pr.head_sha))
+    {
+        return;
+    }
+    let by_head = worktrees
+        .branch_facts(repo_name, cfg, std::slice::from_ref(&pr.head_sha))
+        .unwrap_or_default();
+    if let Some(facts) = by_head.get(&pr.head_sha) {
+        pr_files.insert(entry.issue, facts.files.clone());
+        pr_facts.insert(entry.issue, (pr.head_sha.clone(), facts.clone()));
+    } else {
+        pr_facts.remove(&entry.issue);
+        pr_files.remove(&entry.issue);
+    }
 }
 
 /// Run a [`FlowAction::Update`]: move the entry to the pushed merge, or record the conflict the next fix round resolves.
 #[allow(
     clippy::too_many_arguments,
-    reason = "update helper threads lane context, store, worktrees, entry and report"
+    reason = "update helper threads lane context, store, worktrees, entry, expected PR state, and report"
 )]
 fn run_update(
     ctx: &LaneCtx,
@@ -1297,6 +1653,7 @@ fn run_update(
     worktrees: &dyn WorktreeManager,
     actor: &str,
     entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
     branch: &str,
     (pr_number, head_sha): (u64, String),
     report: &mut DriveReport,
@@ -1308,6 +1665,7 @@ fn run_update(
     let (kind, note) = match update {
         Ok(UpdateOutcome::Updated { head, files }) => {
             entry.workflow.update_conflict = None;
+            entry.workflow.verify = None;
             entry.stage = IssueStage::Checking;
             entry.head_sha = Some(head.clone());
             entry.last_verdict = None;
@@ -1338,15 +1696,244 @@ fn run_update(
         }
     };
     entry.updated_at = Store::now_ts();
-    store.with(|s| {
-        s.queue_save_drive(entry)?;
-        s.append_event(repo_name, Some(entry.issue), kind, actor, &note)
+    let saved = store.with(|s| {
+        if s.queue_save_drive_expected(entry, expected_pr)? {
+            s.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     })?;
-    report.actions.push(format!(
-        "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
-        entry.issue
-    ));
+    if saved {
+        report.actions.push(format!(
+            "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
+            entry.issue
+        ));
+    }
     Ok(())
+}
+
+struct CheckoutSpec<'a> {
+    pr_number: u64,
+    head_sha: &'a str,
+    action_label: &'a str,
+    require_clean: bool,
+}
+
+/// Verify that `cwd` checked out the exact PR `head_sha` (and is clean when `spec.require_clean` is set)
+/// before running checks or spawning review, verification, or fix lanes. Returns `Ok(true)` when verified (or
+/// when the test worktree manager has no git checkout), and `Ok(false)` after recording a wait reason when the
+/// checkout mismatches, is dirty, or cannot be verified.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "checkout verification records wait state and report action on mismatch or dirty worktree"
+)]
+fn verify_checkout(
+    repo_name: &str,
+    cfg: &RepoConfig,
+    store: StoreAccess<'_>,
+    worktrees: &dyn WorktreeManager,
+    cwd: &Path,
+    entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
+    spec: &CheckoutSpec<'_>,
+    report: &mut DriveReport,
+) -> Result<bool> {
+    let head_reason = match worktrees.checked_out_head(cfg, cwd) {
+        Ok(Some(actual)) if actual.eq_ignore_ascii_case(spec.head_sha) => None,
+        Ok(None) => return Ok(true),
+        Ok(Some(actual)) => Some(format!(
+            "refused {}: worktree HEAD `{actual}` does not match PR #{} head `{}`",
+            spec.action_label, spec.pr_number, spec.head_sha
+        )),
+        Err(err) => Some(format!(
+            "refused {}: failed to verify worktree HEAD for PR #{}: {err:#}",
+            spec.action_label, spec.pr_number
+        )),
+    };
+    let reason = if let Some(r) = head_reason {
+        r
+    } else if spec.require_clean {
+        match worktrees.is_dirty(cfg, cwd) {
+            Ok(Some(false) | None) => return Ok(true),
+            Ok(Some(true)) => format!(
+                "refused {}: worktree `{}` has uncommitted changes for PR #{} head `{}`",
+                spec.action_label,
+                cwd.display(),
+                spec.pr_number,
+                spec.head_sha
+            ),
+            Err(err) => format!(
+                "refused {}: failed to verify clean worktree for PR #{}: {err:#}",
+                spec.action_label, spec.pr_number
+            ),
+        }
+    } else {
+        return Ok(true);
+    };
+    if entry.waiting.as_deref() == Some(reason.as_str()) {
+        report.actions.push(format!("{repo_name}#{}: {reason}", entry.issue));
+    } else {
+        entry.waiting = Some(reason.clone());
+        entry.updated_at = Store::now_ts();
+        if store.with(|s| s.queue_save_drive_expected(entry, expected_pr))? {
+            report.actions.push(format!("{repo_name}#{}: {reason}", entry.issue));
+        }
+    }
+    Ok(false)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prepare+verify helper threads lane context, worktrees, entry, expected PR, branch, spec, actor, and report"
+)]
+fn prepare_verified_checkout(
+    ctx: &LaneCtx,
+    worktrees: &dyn WorktreeManager,
+    entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
+    branch: &str,
+    spec: &CheckoutSpec<'_>,
+    actor: &str,
+    report: &mut DriveReport,
+) -> Result<Option<PathBuf>> {
+    let cwd = ctx.prepare(worktrees, entry.issue, branch, actor)?;
+    if verify_checkout(
+        ctx.repo_name,
+        ctx.cfg,
+        ctx.store,
+        worktrees,
+        &cwd,
+        entry,
+        expected_pr,
+        spec,
+        report,
+    )? {
+        Ok(Some(cwd))
+    } else {
+        Ok(None)
+    }
+}
+
+enum FirstImplAdoption {
+    None,
+    Matched(Box<HostPr>),
+    OpenedAsk,
+}
+
+fn open_pr_adopt_ask(
+    ctx: &LaneCtx,
+    entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
+    candidates: &[&HostPr],
+    actor: &str,
+    report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<()> {
+    let mut summary_rows = Vec::new();
+    let mut options = Vec::new();
+    for pr in candidates {
+        let draft_tag = if pr.draft { " [draft]" } else { "" };
+        summary_rows.push(format!(
+            "- PR #{} (`{}`){draft_tag}: {}",
+            pr.number, pr.head_branch, pr.title
+        ));
+        options.push(adopt_pr_option(pr.number, &pr.head_branch));
+    }
+    options.push(START_FRESH_PR_OPTION.into());
+    options.push(PARK_OPTION.into());
+    let question = format!(
+        "{}#{}: multiple open PRs target `{}` and link this issue — which PR should drover adopt?\n{}",
+        ctx.repo_name,
+        entry.issue,
+        ctx.cfg.integration,
+        summary_rows.join("\n")
+    );
+    entry.updated_at = Store::now_ts();
+    let pending = PendingDriveAsk::Standard {
+        kind: "pr-adopt",
+        question: &question,
+        options: &options,
+        waiting: Some("multiple open PRs match; waiting on owner ask"),
+    };
+    if let Some((ask, created)) = ctx
+        .store
+        .with(|s| s.queue_save_drive_with_ask_expected(entry, expected_pr, Some(pending), None, &[], actor))?
+    {
+        if created {
+            opened_asks.push(ask.clone());
+            report.actions.push(format!(
+                "{}#{}: multiple matching PRs; opened owner ask {}",
+                ctx.repo_name, entry.issue, ask.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve automatic PR adoption on an untracked `queued` issue's first `impl` candidate tick:
+/// - exact default-branch single match passes straight through,
+/// - multiple eligible matches open a `pr-adopt` owner ask,
+/// - a single eligible match atomically adopts the PR via [`Store::queue_adopt_pr_drive`],
+/// - otherwise falls back to an eligible open PR on `default_impl_branch(entry)`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "adoption helper coordinates lane context, snapshot, cap counter, and asks"
+)]
+fn resolve_first_impl_adoption(
+    ctx: &LaneCtx,
+    entry: &mut QueueEntry,
+    expected_pr: &mut ExpectedPrState,
+    prs: &[HostPr],
+    snapshot_entries: &mut [QueueEntry],
+    ready_for_impl: bool,
+    in_flight: &mut usize,
+    had_pr: &mut bool,
+    actor: &str,
+    report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<FirstImplAdoption> {
+    let expected_branch = default_impl_branch(entry);
+    let candidates = auto_adopt_candidates(entry, ctx.cfg, prs, snapshot_entries);
+    if candidates.len() == 1 && candidates.first().is_some_and(|c| c.head_branch == expected_branch) {
+        return Ok(candidates
+            .first()
+            .copied()
+            .cloned()
+            .map_or(FirstImplAdoption::None, |p| FirstImplAdoption::Matched(Box::new(p))));
+    }
+    if ready_for_impl && candidates.len() > 1 {
+        open_pr_adopt_ask(ctx, entry, expected_pr, &candidates, actor, report, opened_asks)?;
+        return Ok(FirstImplAdoption::OpenedAsk);
+    }
+    if ready_for_impl && candidates.len() == 1 {
+        if let Some(&cand) = candidates.first() {
+            if ctx.store.with(|s| s.queue_adopt_pr_drive(entry, cand, actor))? {
+                *expected_pr = ExpectedPrState::from_entry(entry);
+                *in_flight += 1;
+                *had_pr = true;
+                sync_snapshot_entry(snapshot_entries, entry);
+                report.actions.push(format!(
+                    "{}#{}: adopted PR #{} (`{}`)",
+                    ctx.repo_name, entry.issue, cand.number, cand.head_branch
+                ));
+                return Ok(FirstImplAdoption::Matched(Box::new(cand.clone())));
+            }
+        }
+        return Ok(FirstImplAdoption::None);
+    }
+    if candidates.is_empty() {
+        let fallback = prs
+            .iter()
+            .find(|p| {
+                is_pr_eligible_for_entry(entry, ctx.cfg, p, snapshot_entries)
+                    && p.head_branch == expected_branch
+                    && p.issue.is_none_or(|n| n == entry.issue)
+            })
+            .cloned();
+        return Ok(fallback.map_or(FirstImplAdoption::None, |p| FirstImplAdoption::Matched(Box::new(p))));
+    }
+    Ok(FirstImplAdoption::None)
 }
 
 /// Record that `lane` of `repo` now holds a heavy slot (a no-op outside heavy repos).
@@ -1391,7 +1978,18 @@ pub fn drive_repo(
         LaneAccounts::default(),
         None,
         &mut opened_asks,
+        None,
     )
+}
+
+fn record_open_prs_snapshot(out: Option<&mut Option<Vec<HostPr>>>, prs: Vec<HostPr>) {
+    if let Some(slot) = out {
+        *slot = Some(
+            prs.into_iter()
+                .filter(|p| p.state.eq_ignore_ascii_case("open"))
+                .collect(),
+        );
+    }
 }
 
 /// Keep only tracked, finished lanes for normal harvesting. Orphans have no queue row to consume their result.
@@ -1455,6 +2053,7 @@ pub(crate) fn drive_repo_with_context(
     accounts: LaneAccounts<'_>,
     mut heavy: Option<&mut HeavySlots>,
     opened_asks: &mut Vec<AskRecord>,
+    open_prs_out: Option<&mut Option<Vec<HostPr>>>,
 ) -> Result<DriveReport> {
     let mut report = DriveReport {
         repo: repo_name.to_string(),
@@ -1462,7 +2061,7 @@ pub(crate) fn drive_repo_with_context(
     };
 
     let mut entries = store.with(|s| s.queue_list(Some(repo_name), true))?;
-    let initial_prs = if cfg.paused { Vec::new() } else { host.list_prs(false)? };
+    let initial_prs = if cfg.paused { Vec::new() } else { host.list_open_prs()? };
     let (live_lanes, lanes_known) = match lanes.list_lanes(Some(repo_name)) {
         Ok(listed) => (listed, true),
         Err(err) => {
@@ -1474,7 +2073,9 @@ pub(crate) fn drive_repo_with_context(
     };
     let mut pr_snapshot = PrSnapshot {
         host,
+        cfg,
         prs: initial_prs,
+        failed_lookups: HashMap::new(),
         refreshed_after_lanes: false,
     };
     if cfg.paused {
@@ -1486,7 +2087,8 @@ pub(crate) fn drive_repo_with_context(
             .iter()
             .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
         {
-            pr_snapshot.prs = host.list_prs(false)?;
+            pr_snapshot.prs = host.list_open_prs()?;
+            pr_snapshot.failed_lookups.clear();
             pr_snapshot.refreshed_after_lanes = true;
         }
     }
@@ -1517,6 +2119,7 @@ pub(crate) fn drive_repo_with_context(
         lane_by_name.insert(l.name.clone(), l.clone());
     }
 
+    let harvest_entries = entries.clone();
     // Harvest finished lanes (review, impl, fix) before making new decisions.
     for entry in &mut entries {
         let Some(lane_name) = entry.lane.clone() else {
@@ -1536,6 +2139,7 @@ pub(crate) fn drive_repo_with_context(
                     entry,
                     &lane_name,
                     &mut pr_snapshot,
+                    &harvest_entries,
                     &mut report,
                     opened_asks,
                 )?;
@@ -1562,7 +2166,7 @@ pub(crate) fn drive_repo_with_context(
         // Refresh PRs before closing a finished `impl` lane so a host outage leaves the Shed lane and its terminal
         // timestamp intact for the next tick.
         if entry.stage == IssueStage::Impl {
-            pr_snapshot.has_open_pr_for_impl_harvest(entry)?;
+            pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
         }
         // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
         // opened ask and its `WaitingAsk` queue update.
@@ -1637,6 +2241,7 @@ pub(crate) fn drive_repo_with_context(
                 &lane_name,
                 impl_terminal_ts(lane),
                 &mut pr_snapshot,
+                &harvest_entries,
                 cfg.max_rounds,
                 &mut report,
                 opened_asks,
@@ -1702,11 +2307,18 @@ pub(crate) fn drive_repo_with_context(
         .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
         .count();
 
-    let all_prs = pr_snapshot.prs;
-    let snapshot_entries = entries.clone();
-    let pr_facts = open_pr_facts(repo_name, cfg, &entries, &all_prs, worktrees);
-    let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, f)| (*i, f.files.clone())).collect();
-    let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
+    let mut asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
+    // Hydrate any tracked PRs that aren't in the open-PR list (e.g. merged/closed) before computing branch facts.
+    for entry in &entries {
+        if !entry.stage.is_terminal() && entry.stage != IssueStage::Parked && !asked.contains(&entry.issue) {
+            if let Some(n) = entry.pr_number {
+                drop(pr_snapshot.lookup_tracked_pr(n));
+            }
+        }
+    }
+    let mut snapshot_entries = entries.clone();
+    let mut pr_facts = open_pr_facts(repo_name, cfg, &entries, &pr_snapshot.prs, worktrees);
+    let mut pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
 
     for entry in &mut entries {
         // Reload fresh entry and open-ask flag from one SQLite snapshot so a concurrent `answer_ask` can never
@@ -1717,57 +2329,15 @@ pub(crate) fn drive_repo_with_context(
         };
         *entry = fresh;
         let loaded_stage = entry.stage;
-        let had_pr = entry.pr_number.is_some();
+        let loaded_pr_draft = entry.pr_draft;
+        let mut expected_pr = ExpectedPrState::from_entry(entry);
+        let mut had_pr = entry.pr_number.is_some();
         if entry.stage.is_terminal() {
             continue;
         }
 
         let is_spike = entry.workflow.spike.is_some();
-        // A spike never has a PR: one that mentions the issue is not its own, and must not move it on.
-        let mut matched_pr = if is_spike {
-            None
-        } else {
-            entry
-                .pr_number
-                .and_then(|n| all_prs.iter().find(|p| p.number == n).cloned())
-                .or_else(|| match_pr_for_issue(entry.issue, &all_prs))
-        };
-
-        if let Some(pr) = &matched_pr {
-            let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
-            if pr.state.eq_ignore_ascii_case("closed") || foreign_issue {
-                entry.pr_number = None;
-                entry.pr_url = None;
-                entry.head_sha = None;
-                matched_pr = match_pr_for_issue(entry.issue, &all_prs);
-            }
-        }
-
-        let mut pr_just_opened = false;
-        if let Some(pr) = &matched_pr {
-            if entry.pr_number.is_none() && pr.state.eq_ignore_ascii_case("open") {
-                pr_just_opened = true;
-                entry.round = 0;
-                entry.workflow.clear_impl_retry();
-            }
-            entry.pr_number = Some(pr.number);
-            entry.pr_url = Some(pr.url.clone());
-            if entry.head_sha.as_deref() != Some(pr.head_sha.as_str()) && entry.stage != IssueStage::Review {
-                // Head moved — invalidate old verdict.
-                entry.last_verdict = None;
-            }
-        }
-
-        // Parked issues and issues with an open ask always resolve to `FlowAction::Wait`; skip host lookups so we
-        // don't hold a stale snapshot across network I/O.
         let hold_wait = entry.stage == IssueStage::Parked || open_ask;
-        let checks = match &matched_pr {
-            Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
-                host.pr_checks(pr).unwrap_or(CheckState::None)
-            }
-            _ => CheckState::None,
-        };
-
         let lane_live = entry
             .lane
             .as_ref()
@@ -1775,6 +2345,43 @@ pub(crate) fn drive_repo_with_context(
 
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
+
+        let first_impl_candidate = !is_spike
+            && entry.pr_number.is_none()
+            && entry.stage == IssueStage::Queued
+            && entry.round == 0
+            && entry.workflow.impl_attempts == 0
+            && !entry.workflow.skip_auto_adopt;
+
+        // A spike never has a PR: one that mentions the issue is not its own, and must not move it on.
+        let mut matched_pr = if is_spike {
+            None
+        } else if let Some(n) = entry.pr_number {
+            if hold_wait {
+                pr_snapshot.prs.iter().find(|p| p.number == n).cloned()
+            } else {
+                match pr_snapshot.lookup_tracked_pr(n) {
+                    Ok(pr) => Some(pr),
+                    Err(err) => {
+                        let reason = format!("PR #{n} lookup failed, waiting for the next tick");
+                        if entry.waiting.as_deref() != Some(reason.as_str()) {
+                            entry.waiting = Some(reason);
+                            entry.updated_at = Store::now_ts();
+                            store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
+                        }
+                        report.actions.push(format!(
+                            "{repo_name}#{}: PR #{n} lookup failed, waiting for the next tick: {err}",
+                            entry.issue
+                        ));
+                        continue;
+                    }
+                }
+            }
+        } else if first_impl_candidate {
+            None
+        } else {
+            match_eligible_pr_for_entry(entry, cfg, &pr_snapshot.prs, &snapshot_entries)
+        };
 
         let pre_impl = if !hold_wait && pre_impl_enabled && !is_spike && matched_pr.is_none() && !lane_live {
             // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
@@ -1792,6 +2399,109 @@ pub(crate) fn drive_repo_with_context(
             None
         };
 
+        if first_impl_candidate && pre_impl.is_none() {
+            let heavy_blocked = heavy.as_deref().is_some_and(|h| !h.free());
+            let ready_for_impl = !hold_wait
+                && !lane_live
+                && !heavy_blocked
+                && can_start_new
+                && unresolved_blockers(entry, &done_issues).is_empty();
+            match resolve_first_impl_adoption(
+                &ctx,
+                entry,
+                &mut expected_pr,
+                &pr_snapshot.prs,
+                &mut snapshot_entries,
+                ready_for_impl,
+                &mut in_flight,
+                &mut had_pr,
+                actor,
+                &mut report,
+                opened_asks,
+            )? {
+                FirstImplAdoption::None => {}
+                FirstImplAdoption::Matched(pr) => matched_pr = Some(*pr),
+                FirstImplAdoption::OpenedAsk => {
+                    asked.insert(entry.issue);
+                    continue;
+                }
+            }
+        }
+
+        if let Some(pr) = &matched_pr {
+            let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
+            if pr.state.eq_ignore_ascii_case("closed") || foreign_issue {
+                entry.pr_number = None;
+                entry.pr_url = None;
+                entry.pr_draft = false;
+                entry.head_sha = None;
+                entry.last_verdict = None;
+                entry.workflow.verify = None;
+                entry.workflow.update_conflict = None;
+                entry.workflow.pr_head_branch = None;
+                clear_findings(entry);
+                matched_pr = match_eligible_pr_for_entry(entry, cfg, &pr_snapshot.prs, &snapshot_entries);
+            }
+        }
+
+        let mut pr_just_opened = false;
+        if let Some(pr) = &matched_pr {
+            let pr_changed = entry.pr_number != Some(pr.number);
+            let head_changed = entry
+                .head_sha
+                .as_deref()
+                .is_some_and(|h| !h.eq_ignore_ascii_case(&pr.head_sha));
+            if entry.pr_number.is_none() && pr.state.eq_ignore_ascii_case("open") {
+                pr_just_opened = true;
+                entry.round = 0;
+                entry.workflow.clear_impl_retry();
+            }
+            entry.pr_number = Some(pr.number);
+            entry.pr_url = Some(pr.url.clone());
+            entry.pr_draft = pr.draft;
+            entry.workflow.pr_head_branch = Some(pr.head_branch.clone());
+            if pr_changed || ((head_changed || entry.head_sha.is_none()) && !lane_live) {
+                // PR or head moved — invalidate old review/verify evidence so a prior PASS never transfers.
+                entry.last_verdict = None;
+                entry.workflow.verify = None;
+            }
+            if pr_changed || (head_changed && !lane_live) {
+                clear_findings(entry);
+            }
+            if pr_changed
+                || entry
+                    .workflow
+                    .update_conflict
+                    .as_ref()
+                    .is_some_and(|c| !c.head.eq_ignore_ascii_case(&pr.head_sha))
+            {
+                entry.workflow.update_conflict = None;
+            }
+            if pr_changed {
+                sync_snapshot_entry(&mut snapshot_entries, entry);
+            }
+        }
+
+        ensure_entry_branch_facts(
+            repo_name,
+            cfg,
+            worktrees,
+            entry,
+            matched_pr.as_ref(),
+            hold_wait,
+            &mut pr_facts,
+            &mut pr_files,
+        );
+
+        // Parked issues and issues with an open ask always resolve to `FlowAction::Wait`; skip host lookups so we
+        // don't hold a stale snapshot across network I/O.
+        let checks = match &matched_pr {
+            Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
+                host.pr_checks(pr).unwrap_or(CheckState::None)
+            }
+            _ => CheckState::None,
+        };
+
         let facts = IssueFacts {
             entry: entry.clone(),
             pr: matched_pr.clone(),
@@ -1802,7 +2512,7 @@ pub(crate) fn drive_repo_with_context(
             max_rounds: cfg.max_rounds,
             pre_impl,
             verify: verify_enabled,
-            behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|f| f.behind),
+            behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|(_, f)| f.behind),
             overlap: if cfg.serialize_overlaps {
                 find_overlap(entry, &snapshot_entries, &pr_files, &asked)
             } else {
@@ -1819,13 +2529,23 @@ pub(crate) fn drive_repo_with_context(
         };
         match action {
             FlowAction::Wait { reason } => {
-                if pr_just_opened || entry.waiting.as_deref() != Some(reason.as_str()) {
+                if pr_just_opened
+                    || entry.pr_number != expected_pr.pr_number
+                    || entry.waiting.as_deref() != Some(reason.as_str())
+                    || entry.pr_draft != loaded_pr_draft
+                {
                     entry.waiting = Some(reason.clone());
                     entry.updated_at = Store::now_ts();
                     let overlap = facts.overlap.as_ref().filter(|o| reason == overlap_wait_reason(o));
                     let require_open_ask = open_ask && reason == "waiting on owner ask";
                     store.with(|s| {
-                        let saved = s.queue_save_drive_wait(entry, loaded_stage, require_open_ask, pr_just_opened)?;
+                        let saved = s.queue_save_drive_wait(
+                            entry,
+                            loaded_stage,
+                            &expected_pr,
+                            require_open_ask,
+                            pr_just_opened,
+                        )?;
                         if saved {
                             if let Some(overlap) = overlap {
                                 s.append_event(
@@ -1855,20 +2575,26 @@ pub(crate) fn drive_repo_with_context(
                 entry.waiting = None;
                 entry.lane = None;
                 entry.updated_at = Store::now_ts();
-                store.with(|s| {
-                    s.queue_save_drive(entry)?;
-                    s.append_event(repo_name, Some(entry.issue), "merged", actor, &data)
+                let saved = store.with(|s| {
+                    if s.queue_save_drive_expected(entry, &expected_pr)? {
+                        s.append_event(repo_name, Some(entry.issue), "merged", actor, &data)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
                 })?;
-                report
-                    .actions
-                    .push(format!("{repo_name}#{}: marked merged", entry.issue));
-                if let Some(pr_number) = pr_number {
-                    close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
+                if saved {
+                    report
+                        .actions
+                        .push(format!("{repo_name}#{}: marked merged", entry.issue));
+                    if let Some(pr_number) = pr_number {
+                        close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
+                    }
                 }
             }
             FlowAction::SpawnPreImpl { stage } => {
                 let role = stage.as_str();
-                let branch = format!("drover/issue-{}", entry.issue);
+                let branch = default_impl_branch(entry);
                 let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
@@ -1913,6 +2639,7 @@ pub(crate) fn drive_repo_with_context(
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
                     target_stage: stage.issue_stage(),
+                    expected_pr: expected_pr.clone(),
                     role,
                     cwd,
                     prompt,
@@ -1938,7 +2665,18 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::SpawnImpl => {
-                let branch = format!("drover/issue-{}", entry.issue);
+                let branch = resolve_impl_branch(
+                    repo_name,
+                    cfg,
+                    worktrees,
+                    entry,
+                    matched_pr.as_ref(),
+                    &pr_snapshot.prs,
+                    &snapshot_entries,
+                );
+                let persist_impl_branch = matched_pr.is_none()
+                    && entry.workflow.pr_head_branch.is_none()
+                    && (branch != format!("drover/issue-{}", entry.issue) || entry.workflow.impl_branch.is_some());
                 let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
@@ -1964,6 +2702,7 @@ pub(crate) fn drive_repo_with_context(
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
                     target_stage: IssueStage::Impl,
+                    expected_pr: expected_pr.clone(),
                     role: "impl",
                     cwd,
                     prompt,
@@ -1979,9 +2718,13 @@ pub(crate) fn drive_repo_with_context(
                         e.title = Some(title);
                         e.workflow.impl_started_at = Some(Store::now_ts());
                         e.workflow.impl_retry_after = None;
+                        if persist_impl_branch {
+                            e.workflow.impl_branch = Some(branch.clone());
+                        }
                     },
                     |lane_name| Some(("spawn-impl".into(), json!({"lane": lane_name, "branch": branch}))),
                 )? {
+                    sync_snapshot_entry(&mut snapshot_entries, entry);
                     hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
                     if !loaded_stage.is_in_flight() && !had_pr {
                         in_flight += 1;
@@ -1992,8 +2735,26 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
-                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                let branch = pr_branch(matched_pr.as_ref(), entry);
+                let spec = CheckoutSpec {
+                    pr_number,
+                    head_sha: &head_sha,
+                    action_label: "checks",
+                    require_clean: true,
+                };
+                let Some(cwd) = prepare_verified_checkout(
+                    &ctx,
+                    worktrees,
+                    entry,
+                    &expected_pr,
+                    &branch,
+                    &spec,
+                    actor,
+                    &mut report,
+                )?
+                else {
+                    continue;
+                };
                 let conv_chk = RepoConventions::load(&cwd);
                 let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
                 let Some(base_check_cmd) = resolved_cmd.as_deref() else {
@@ -2002,11 +2763,12 @@ pub(crate) fn drive_repo_with_context(
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
                     entry.updated_at = Store::now_ts();
-                    store.with(|s| s.queue_save_drive(entry))?;
-                    report.actions.push(format!(
-                        "{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)",
-                        entry.issue
-                    ));
+                    if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
+                        report.actions.push(format!(
+                            "{repo_name}#{}: PR #{pr_number} checks passed (no check_cmd)",
+                            entry.issue
+                        ));
+                    }
                     continue;
                 };
                 if heavy.as_deref().is_some_and(|slots| !slots.free()) {
@@ -2014,7 +2776,7 @@ pub(crate) fn drive_repo_with_context(
                     if entry.waiting.as_deref() != Some(HEAVY_WAIT) {
                         entry.waiting = Some(HEAVY_WAIT.into());
                         entry.updated_at = Store::now_ts();
-                        store.with(|s| s.queue_save_drive(entry))?;
+                        store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                     }
                     continue;
                 }
@@ -2133,38 +2895,63 @@ pub(crate) fn drive_repo_with_context(
                     None
                 };
                 entry.updated_at = Store::now_ts();
-                store.with(|s| {
-                    s.queue_save_drive(entry)?;
-                    s.append_event(
-                        repo_name,
-                        Some(entry.issue),
-                        if ok { "checks-pass" } else { "checks-fail" },
-                        actor,
-                        &json!({"pr": pr_number, "head_sha": head_sha, "tail": tail}),
-                    )
+                let saved = store.with(|s| {
+                    if s.queue_save_drive_expected(entry, &expected_pr)? {
+                        s.append_event(
+                            repo_name,
+                            Some(entry.issue),
+                            if ok { "checks-pass" } else { "checks-fail" },
+                            actor,
+                            &json!({"pr": pr_number, "head_sha": head_sha, "tail": tail}),
+                        )?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
                 })?;
-                report.actions.push(format!(
-                    "{repo_name}#{}: PR #{pr_number} checks {}",
-                    entry.issue,
-                    if ok { "passed" } else { "failed" }
-                ));
+                if saved {
+                    report.actions.push(format!(
+                        "{repo_name}#{}: PR #{pr_number} checks {}",
+                        entry.issue,
+                        if ok { "passed" } else { "failed" }
+                    ));
+                }
             }
             FlowAction::Update { pr_number, head_sha } => {
-                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
+                let branch = pr_branch(matched_pr.as_ref(), entry);
                 run_update(
                     &ctx,
                     store,
                     worktrees,
                     actor,
                     entry,
+                    &expected_pr,
                     &branch,
                     (pr_number, head_sha),
                     &mut report,
                 )?;
             }
             FlowAction::SpawnReview { pr_number, head_sha } => {
-                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                let branch = pr_branch(matched_pr.as_ref(), entry);
+                let spec = CheckoutSpec {
+                    pr_number,
+                    head_sha: &head_sha,
+                    action_label: "review",
+                    require_clean: true,
+                };
+                let Some(cwd) = prepare_verified_checkout(
+                    &ctx,
+                    worktrees,
+                    entry,
+                    &expected_pr,
+                    &branch,
+                    &spec,
+                    actor,
+                    &mut report,
+                )?
+                else {
+                    continue;
+                };
                 let prompt = format!(
                     "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
@@ -2175,6 +2962,7 @@ pub(crate) fn drive_repo_with_context(
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
                     target_stage: IssueStage::Review,
+                    expected_pr: expected_pr.clone(),
                     role: "review",
                     cwd,
                     prompt,
@@ -2206,8 +2994,26 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::SpawnVerify { pr_number, head_sha } => {
-                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                let branch = pr_branch(matched_pr.as_ref(), entry);
+                let spec = CheckoutSpec {
+                    pr_number,
+                    head_sha: &head_sha,
+                    action_label: "verify",
+                    require_clean: true,
+                };
+                let Some(cwd) = prepare_verified_checkout(
+                    &ctx,
+                    worktrees,
+                    entry,
+                    &expected_pr,
+                    &branch,
+                    &spec,
+                    actor,
+                    &mut report,
+                )?
+                else {
+                    continue;
+                };
                 let body = host.get_issue(entry.issue).map_or_default(|i| i.body);
                 let har_dir = crate::har::resolve_verify_har_dir(&cwd);
                 let har_note = format!(
@@ -2224,6 +3030,7 @@ pub(crate) fn drive_repo_with_context(
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
                     target_stage: IssueStage::Verify,
+                    expected_pr: expected_pr.clone(),
                     role: "verify",
                     cwd,
                     prompt,
@@ -2260,8 +3067,26 @@ pub(crate) fn drive_repo_with_context(
                 next_round,
                 reason,
             } => {
-                let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                let branch = pr_branch(matched_pr.as_ref(), entry);
+                let spec = CheckoutSpec {
+                    pr_number,
+                    head_sha: &head_sha,
+                    action_label: "fix",
+                    require_clean: false,
+                };
+                let Some(cwd) = prepare_verified_checkout(
+                    &ctx,
+                    worktrees,
+                    entry,
+                    &expected_pr,
+                    &branch,
+                    &spec,
+                    actor,
+                    &mut report,
+                )?
+                else {
+                    continue;
+                };
                 let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
@@ -2273,6 +3098,7 @@ pub(crate) fn drive_repo_with_context(
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
                     target_stage: IssueStage::Fix,
+                    expected_pr: expected_pr.clone(),
                     role: "fix",
                     cwd,
                     prompt,
@@ -2319,6 +3145,9 @@ pub(crate) fn drive_repo_with_context(
                         return Ok(PreMerge::Abort);
                     };
                     if fresh.stage != loaded_stage
+                        || fresh.pr_number != Some(pr_number)
+                        || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
+                        || fresh.head_sha.as_deref() != Some(sha_str.as_str())
                         || open_ask_now
                         || !crate::flow::unresolved_blockers(&fresh, &done_issues).is_empty()
                     {
@@ -2339,7 +3168,7 @@ pub(crate) fn drive_repo_with_context(
                         if entry.waiting.as_deref() != Some(reason.as_str()) {
                             entry.waiting = Some(reason);
                             entry.updated_at = Store::now_ts();
-                            store.with(|s| s.queue_save_drive(entry))?;
+                            store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                         }
                         continue;
                     }
@@ -2347,17 +3176,23 @@ pub(crate) fn drive_repo_with_context(
                         if entry.waiting.as_deref() != Some(reason.as_str()) {
                             entry.waiting = Some(reason.clone());
                             entry.updated_at = Store::now_ts();
-                            store.with(|s| {
-                                s.queue_save_drive(entry)?;
-                                s.append_event(
-                                    repo_name,
-                                    Some(entry.issue),
-                                    "merge-refused",
-                                    actor,
-                                    &json!({"pr": pr_number, "head_sha": sha_str, "reason": reason}),
-                                )
+                            let saved = store.with(|s| {
+                                if s.queue_save_drive_expected(entry, &expected_pr)? {
+                                    s.append_event(
+                                        repo_name,
+                                        Some(entry.issue),
+                                        "merge-refused",
+                                        actor,
+                                        &json!({"pr": pr_number, "head_sha": sha_str, "reason": reason}),
+                                    )?;
+                                    Ok(true)
+                                } else {
+                                    Ok(false)
+                                }
                             })?;
-                            report.actions.push(format!("{repo_name}#{}: {reason}", entry.issue));
+                            if saved {
+                                report.actions.push(format!("{repo_name}#{}: {reason}", entry.issue));
+                            }
                         }
                         continue;
                     }
@@ -2385,16 +3220,35 @@ pub(crate) fn drive_repo_with_context(
                         if !already_waiting {
                             entry.waiting = Some(HEAVY_WAIT.into());
                             entry.updated_at = Store::now_ts();
-                            store.with(|s| s.queue_save_drive(entry))?;
-                            report.actions.push(format!(
-                                "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits for a heavy build slot",
-                                entry.issue
-                            ));
+                            if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
+                                report.actions.push(format!(
+                                    "{repo_name}#{}: merge PR #{pr_number} failed; rebase lane waits for a heavy build slot",
+                                    entry.issue
+                                ));
+                            }
                         }
                         continue;
                     }
-                    let branch = pr_branch(matched_pr.as_ref(), entry.issue);
-                    let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                    let branch = pr_branch(matched_pr.as_ref(), entry);
+                    let spec = CheckoutSpec {
+                        pr_number,
+                        head_sha: &sha_str,
+                        action_label: "fix",
+                        require_clean: false,
+                    };
+                    let Some(cwd) = prepare_verified_checkout(
+                        &ctx,
+                        worktrees,
+                        entry,
+                        &expected_pr,
+                        &branch,
+                        &spec,
+                        actor,
+                        &mut report,
+                    )?
+                    else {
+                        continue;
+                    };
                     let prompt = format!(
                         "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}\n{}",
                         entry.issue,
@@ -2405,6 +3259,7 @@ pub(crate) fn drive_repo_with_context(
                     let req = SpawnRequest {
                         expected_stage: loaded_stage,
                         target_stage: IssueStage::Fix,
+                        expected_pr: expected_pr.clone(),
                         role: "fix",
                         cwd,
                         prompt,
@@ -2433,6 +3288,7 @@ pub(crate) fn drive_repo_with_context(
                     }
                     continue;
                 }
+                pr_snapshot.prs.retain(|p| p.number != pr_number);
                 drop(host.comment_issue(
                     entry.issue,
                     &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
@@ -2451,7 +3307,7 @@ pub(crate) fn drive_repo_with_context(
                 });
                 attach_issue_labels(host, entry.issue, &mut merged_data);
                 store.with(|s| {
-                    s.queue_save_drive(entry)?;
+                    s.queue_save_drive_expected(entry, &expected_pr)?;
                     s.append_event(repo_name, Some(entry.issue), "merged", actor, &merged_data)
                 })?;
                 if cfg.provider == ProviderKind::Anvil && !cfg.mirror.is_empty() {
@@ -2506,9 +3362,9 @@ pub(crate) fn drive_repo_with_context(
                     options: &options,
                     waiting: None,
                 };
-                if let Some((ask, created)) =
-                    store.with(|s| s.queue_save_drive_with_ask(entry, Some(pending), None, &[], actor))?
-                {
+                if let Some((ask, created)) = store.with(|s| {
+                    s.queue_save_drive_with_ask_expected(entry, &expected_pr, Some(pending), None, &[], actor)
+                })? {
                     if created {
                         opened_asks.push(ask.clone());
                     }
@@ -2520,6 +3376,7 @@ pub(crate) fn drive_repo_with_context(
         }
     }
 
+    record_open_prs_snapshot(open_prs_out, pr_snapshot.prs);
     report.in_flight = in_flight;
     Ok(report)
 }

@@ -290,6 +290,15 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
+    if !pr.same_repo {
+        return FlowAction::Wait {
+            reason: format!(
+                "refused: PR #{} is from a fork or unverified head repository",
+                pr.number
+            ),
+        };
+    }
+
     if !pr.mergeable {
         return fix_or_escalate(
             facts,

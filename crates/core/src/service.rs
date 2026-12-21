@@ -7,9 +7,9 @@ use crate::heavy::HeavySlots;
 use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::model::{
-    AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, FleetIssue, HostIssue, HostPr,
-    IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, StatusSnapshot, DEFAULT_DONE_HOURS,
-    FLEET_SCOPE,
+    AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, ExternalPrInfo, FleetIssue,
+    HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, StatusSnapshot,
+    DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
@@ -21,6 +21,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+/// Short TTL for cached per-repo open PR lists read by `status`, avoiding repeated slow host calls (such as `gh`
+/// on GitHub) across UI/API polls while still picking up external PR changes quickly. Drive ticks refresh the cache
+/// directly and PR mutations invalidate it immediately.
+const OPEN_PRS_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct OpenPrsCache {
+    gen: u64,
+    entries: HashMap<String, (Instant, Vec<HostPr>)>,
+}
 
 /// A bare file name: not empty, no path separator, NUL, or leading dot (so never `.` or `..`).
 fn is_plain_file_name(name: &str) -> bool {
@@ -149,6 +161,9 @@ pub struct DroverService {
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
+    /// Per-repo open PR snapshot cache shared between drive ticks and `status` polls.
+    cached_open_prs: Mutex<OpenPrsCache>,
+    open_prs_cache_ttl: Duration,
     /// In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
     /// takes the write lock once initialized.
     cached_vapid_key: RwLock<Option<String>>,
@@ -208,6 +223,8 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            cached_open_prs: Mutex::new(OpenPrsCache::default()),
+            open_prs_cache_ttl: OPEN_PRS_CACHE_TTL,
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
@@ -249,6 +266,8 @@ impl DroverService {
             worktrees,
             host_factory,
             cached_hosts: Mutex::new(HashMap::new()),
+            cached_open_prs: Mutex::new(OpenPrsCache::default()),
+            open_prs_cache_ttl: OPEN_PRS_CACHE_TTL,
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
@@ -329,6 +348,7 @@ impl DroverService {
                 &serde_json::json!({ "paused": paused }),
             )
         })?;
+        self.invalidate_open_prs_cache(repo_name);
         if paused {
             self.harvest_paused(Some(repo_name), actor);
         }
@@ -397,44 +417,80 @@ impl DroverService {
         self.status_with_done_hours(DEFAULT_DONE_HOURS)
     }
 
+    fn store_open_prs_cache(&self, repo: &str, prs: Vec<HostPr>) {
+        let mut guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.gen = guard.gen.wrapping_add(1);
+        guard.entries.insert(repo.to_string(), (Instant::now(), prs));
+    }
+
+    fn invalidate_open_prs_cache(&self, repo: &str) {
+        let mut guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.gen = guard.gen.wrapping_add(1);
+        guard.entries.remove(repo);
+    }
+
+    fn fetch_active_open_prs(&self, cfg_all: &Config) -> HashMap<String, Vec<HostPr>> {
+        let now = Instant::now();
+        let mut out = HashMap::new();
+        let mut missing_names = Vec::new();
+        let start_gen = {
+            let guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+            for (name, rcfg) in &cfg_all.repo {
+                if rcfg.paused {
+                    continue;
+                }
+                if let Some((ts, prs)) = guard.entries.get(name) {
+                    if now.saturating_duration_since(*ts) < self.open_prs_cache_ttl {
+                        out.insert(name.clone(), prs.clone());
+                        continue;
+                    }
+                }
+                missing_names.push(name.clone());
+            }
+            guard.gen
+        };
+        let missing: Vec<(String, Arc<dyn RepoHost>)> = missing_names
+            .into_iter()
+            .filter_map(|name| self.host(&name).ok().map(|h| (name, h)))
+            .collect();
+        if missing.is_empty() {
+            return out;
+        }
+        let fetched = fetch_hosts_open_prs(missing);
+        let fetched_at = Instant::now();
+        let mut guard = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache_writable = guard.gen == start_gen;
+        for (name, prs_opt) in fetched {
+            if let Some(prs) = prs_opt {
+                if cache_writable {
+                    guard.entries.insert(name.clone(), (fetched_at, prs.clone()));
+                }
+                out.insert(name, prs);
+            }
+        }
+        out
+    }
+
     /// Full daemon status snapshot, with `recent_done` populated for the past `done_hours` hours.
     pub fn status_with_done_hours(&self, done_hours: u64) -> Result<StatusSnapshot> {
         let mut active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
         let listed_accounts = self.list_accounts()?;
+        let cfg_all = self.read_cfg()?;
+        let open_prs_by_repo = self.fetch_active_open_prs(&cfg_all);
         self.with_read_store(|store| {
             enrich_lanes(store, &mut active_lanes, None)?;
             let all_asks = store.list_asks(None, true)?;
             let recent_events = store.recent_events(None, 30)?;
             let recent_done = store.recent_done(None, done_hours)?;
-            let mut repos = Vec::new();
-            let cfg_all = self.read_cfg()?;
-            for (name, rcfg) in &cfg_all.repo {
-                let entries = store.queue_list(Some(name), false)?;
-                let (effective_cap, recovery_active) =
-                    effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, &entries);
-                let in_flight = entries
-                    .iter()
-                    .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-                    .count();
-                let open_asks = all_asks.iter().filter(|a| a.repo == *name).count();
-                repos.push(RepoStatus {
-                    name: name.clone(),
-                    provider: rcfg.provider.as_str().to_string(),
-                    slug: rcfg.slug.clone(),
-                    integration: rcfg.integration.clone(),
-                    paused: rcfg.paused,
-                    auto_recovery: rcfg.auto_recovery,
-                    recovery_active,
-                    in_flight,
-                    effective_cap,
-                    configured_cap: rcfg.max_in_flight,
-                    queued: entries.len(),
-                    open_asks,
-                    web_url: rcfg.web_base(),
-                    max_rounds: rcfg.max_rounds,
-                    heavy: rcfg.heavy,
-                });
-            }
+            let mut all_queue = store.queue_list(None, false)?;
+            let repos = cfg_all
+                .repo
+                .iter()
+                .map(|(name, rcfg)| {
+                    let repo_open_prs = open_prs_by_repo.get(name).map_or(&[][..], Vec::as_slice);
+                    build_repo_status(name, rcfg, &mut all_queue, repo_open_prs, &all_asks)
+                })
+                .collect();
             let heavy = HeavySlots::from_lanes(&cfg_all, &active_lanes);
             let accounts = account_summaries(store, &cfg_all, listed_accounts)?;
             Ok(StatusSnapshot {
@@ -443,6 +499,7 @@ impl DroverService {
                 heavy_cap: heavy.max,
                 heavy,
                 repos,
+                queue_items: all_queue,
                 active_lanes,
                 open_asks: all_asks,
                 recent_events,
@@ -508,6 +565,25 @@ impl DroverService {
         let entry =
             self.with_store(|s| s.queue_add_spike(repo, issue, Some(&hi.title), Some(&hi.url), spike, actor))?;
         self.kick(Some(repo), "spike queued");
+        Ok(entry)
+    }
+
+    /// Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
+    ///
+    /// Refuses closed/merged PRs, fork or unverified head-repository PRs, spike branches, PRs linked to a different
+    /// issue, and PRs whose `base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
+    pub fn queue_add_from_pr(&self, repo: &str, issue: u64, pr_number: u64, actor: &str) -> Result<QueueEntry> {
+        let cfg = self.read_cfg()?.repo(repo)?.clone();
+        let hi = self.verified_issue(repo, issue)?;
+        let host = self.host(repo)?;
+        let pr = host
+            .get_pr(pr_number)
+            .map_err(|e| anyhow!("{repo} PR #{pr_number}: failed to load PR from host ({e:#})"))?;
+        validate_pr_for_adoption(repo, &cfg, issue, &pr)?;
+        let entry = self
+            .with_store(|s| s.queue_add_from_pr(repo, issue, Some(&hi.title), Some(&hi.url), &hi.labels, &pr, actor))?;
+        self.invalidate_open_prs_cache(repo);
+        self.kick(Some(repo), "pr adopted");
         Ok(entry)
     }
 
@@ -871,7 +947,11 @@ impl DroverService {
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
-        let ask = self.with_store(|s| s.answer_ask(id, choice, actor))?;
+        let adopted_pr = self.validate_pr_adopt_ask_choice(id, choice)?;
+        let ask = self.with_store(|s| s.answer_ask_with_pr(id, choice, actor, adopted_pr.as_ref()))?;
+        if ask.kind == "pr-adopt" || adopted_pr.is_some() {
+            self.invalidate_open_prs_cache(&ask.repo);
+        }
         if ask.kind == crate::signal::SIGNAL_ASK_KIND {
             self.apply_signal_ask_answer(&ask, actor);
         } else if ask.kind == crate::ratchet::invariants::LAW_ASK_KIND {
@@ -884,6 +964,48 @@ impl DroverService {
         }
         self.kick(Some(&ask.repo), "ask answered");
         Ok(ask)
+    }
+
+    /// For a drive-owned open `pr-adopt` ask, verify that a non-park / non-`Start fresh` answer matches one of
+    /// the ask's offered `Adopt PR #N (<branch>)` options and revalidate that PR against live host state using the
+    /// same constraints as `--from-pr`.
+    fn validate_pr_adopt_ask_choice(&self, id: &str, choice: &str) -> Result<Option<HostPr>> {
+        let maybe = self.with_read_store(|s| {
+            Ok(match s.get_ask(id)? {
+                Some(a) => Some((a, s.is_drive_owned(id)?)),
+                None => None,
+            })
+        })?;
+        let Some((ask, true)) = maybe else {
+            return Ok(None);
+        };
+        if ask.status != "open" || ask.kind != "pr-adopt" {
+            return Ok(None);
+        }
+        let resolved = crate::model::resolve_ask_choice(&ask.options, choice);
+        if crate::model::is_park_answer(&resolved)
+            || resolved
+                .trim()
+                .eq_ignore_ascii_case(crate::model::START_FRESH_PR_OPTION)
+        {
+            return Ok(None);
+        }
+        let pr_num = crate::model::match_offered_adopt_pr(&ask.options, &resolved).ok_or_else(|| {
+            anyhow!(
+                "answer `{resolved}` does not match any offered PR option on ask `{}`",
+                ask.id
+            )
+        })?;
+        let issue = ask
+            .issue
+            .ok_or_else(|| anyhow!("pr-adopt ask `{}` has no linked issue", ask.id))?;
+        let cfg = self.read_cfg()?.repo(&ask.repo)?.clone();
+        let host = self.host(&ask.repo)?;
+        let pr = host
+            .get_pr(pr_num)
+            .map_err(|e| anyhow!("{} PR #{pr_num}: failed to load PR from host ({e:#})", ask.repo))?;
+        validate_pr_for_adoption(&ask.repo, &cfg, issue, &pr)?;
+        Ok(Some(pr))
     }
 
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
@@ -1060,6 +1182,7 @@ impl DroverService {
         }
         let host = self.host(repo)?;
         host.edit_pr(pr_number, title, body)?;
+        self.invalidate_open_prs_cache(repo);
         let mut warnings = Vec::new();
         let pr = match host.get_pr(pr_number) {
             Ok(pr) => Some(pr),
@@ -1083,6 +1206,26 @@ impl DroverService {
             ));
         }
         Ok((pr, warnings))
+    }
+
+    /// Mark a draft PR ready for review on the host, verify it is no longer a draft, update any matching tracked
+    /// queue entry, and kick drive.
+    pub fn mark_pr_ready(&self, repo: &str, pr_number: u64, actor: &str) -> Result<()> {
+        let _ = self.read_cfg()?.repo(repo)?;
+        let host = self.host(repo)?;
+        host.mark_pr_ready(pr_number)?;
+        let pr = host.get_pr(pr_number).map_err(|e| {
+            anyhow!("{repo} PR #{pr_number}: marked ready on host, but failed to verify PR state ({e:#})")
+        })?;
+        if pr.draft {
+            return Err(anyhow!(
+                "{repo} PR #{pr_number} is still a draft on the host after marking ready"
+            ));
+        }
+        self.invalidate_open_prs_cache(repo);
+        let _ = self.with_store(|s| s.queue_mark_pr_ready(repo, pr_number, actor))?;
+        self.kick(Some(repo), "pr marked ready");
+        Ok(())
     }
 
     pub fn pr_diff(&self, repo: &str, pr_number: u64) -> Result<String> {
@@ -1130,6 +1273,7 @@ impl DroverService {
     ) -> Result<DriveReport> {
         let host = self.host(name)?;
         let mut opened = Vec::new();
+        let mut open_prs_snapshot = None;
         // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
         // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
         let rep = drive_repo_with_context(
@@ -1148,7 +1292,13 @@ impl DroverService {
             },
             heavy,
             &mut opened,
+            Some(&mut open_prs_snapshot),
         );
+        if rep.is_ok() {
+            if let Some(prs) = open_prs_snapshot {
+                self.store_open_prs_cache(name, prs);
+            }
+        }
         // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
         for ask in &opened {
             self.push_notify(name, PushMessage::for_ask(ask));
@@ -2950,12 +3100,178 @@ fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>
         if lane.branch.is_none() {
             if let Some(entry) = matched {
                 if entry.workflow.spike.is_none() {
-                    lane.branch = Some(format!("drover/issue-{}", entry.issue));
+                    lane.branch = Some(
+                        entry
+                            .workflow
+                            .pr_head_branch
+                            .clone()
+                            .unwrap_or_else(|| crate::drive::default_impl_branch(entry)),
+                    );
                 }
             }
         }
     }
     Ok(())
+}
+
+fn build_repo_status(
+    name: &str,
+    rcfg: &RepoConfig,
+    all_queue: &mut [QueueEntry],
+    repo_open_prs: &[HostPr],
+    all_asks: &[AskRecord],
+) -> RepoStatus {
+    let (repo_entries, tracked_prs, tracked_branches) = refresh_repo_queue_entries(name, all_queue, repo_open_prs);
+    let (effective_cap, recovery_active) =
+        effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, &repo_entries);
+    let in_flight = repo_entries
+        .iter()
+        .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
+        .count();
+    let open_asks = all_asks.iter().filter(|a| a.repo == name).count();
+    let external_prs = if rcfg.paused {
+        Vec::new()
+    } else {
+        collect_external_prs(repo_open_prs, &tracked_prs, &tracked_branches)
+    };
+    RepoStatus {
+        name: name.to_string(),
+        provider: rcfg.provider.as_str().to_string(),
+        slug: rcfg.slug.clone(),
+        integration: rcfg.integration.clone(),
+        paused: rcfg.paused,
+        auto_recovery: rcfg.auto_recovery,
+        recovery_active,
+        in_flight,
+        effective_cap,
+        configured_cap: rcfg.max_in_flight,
+        queued: repo_entries.len(),
+        open_asks,
+        web_url: rcfg.web_base(),
+        max_rounds: rcfg.max_rounds,
+        heavy: rcfg.heavy,
+        external_prs,
+    }
+}
+
+fn refresh_repo_queue_entries(
+    repo: &str,
+    all_queue: &mut [QueueEntry],
+    repo_open_prs: &[HostPr],
+) -> (Vec<QueueEntry>, HashSet<u64>, HashSet<String>) {
+    let open_by_num: HashMap<u64, &HostPr> = repo_open_prs
+        .iter()
+        .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+        .map(|pr| (pr.number, pr))
+        .collect();
+    let mut tracked_prs = HashSet::new();
+    let mut tracked_branches = HashSet::new();
+    let mut repo_entries = Vec::new();
+    for entry in all_queue.iter_mut().filter(|e| e.repo == repo) {
+        if let Some(pr_num) = entry.pr_number {
+            tracked_prs.insert(pr_num);
+            if let Some(live_pr) = open_by_num.get(&pr_num) {
+                entry.pr_draft = live_pr.draft;
+                let draft_msg = format!("PR #{pr_num} is draft");
+                if live_pr.draft && entry.waiting.is_none() {
+                    entry.waiting = Some(draft_msg);
+                } else if !live_pr.draft && entry.waiting.as_deref() == Some(draft_msg.as_str()) {
+                    entry.waiting = None;
+                }
+            }
+        }
+        if let Some(branch) = &entry.workflow.pr_head_branch {
+            tracked_branches.insert(branch.clone());
+        } else if entry.workflow.spike.is_none() && (entry.pr_number.is_some() || entry.stage.is_in_flight()) {
+            tracked_branches.insert(crate::drive::default_impl_branch(entry));
+        }
+        repo_entries.push(entry.clone());
+    }
+    (repo_entries, tracked_prs, tracked_branches)
+}
+
+/// Validate a live host PR before adopting it for `issue` of `repo` (shared by `--from-pr` and `pr-adopt` asks).
+pub(crate) fn validate_pr_for_adoption(repo: &str, cfg: &RepoConfig, issue: u64, pr: &HostPr) -> Result<()> {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        return Err(anyhow!(
+            "{repo} PR #{} is {} (only open PRs can be adopted)",
+            pr.number,
+            pr.state
+        ));
+    }
+    if !pr.same_repo {
+        return Err(anyhow!(
+            "{repo} PR #{} is from a fork or unverified head repository and cannot be adopted",
+            pr.number
+        ));
+    }
+    if pr.base_branch != cfg.integration {
+        return Err(anyhow!(
+            "BASE_MISMATCH: {repo} PR #{} targets `{}` but `{repo}` integration branch is `{}`",
+            pr.number,
+            pr.base_branch,
+            cfg.integration
+        ));
+    }
+    if pr.head_branch.starts_with(crate::spike::SPIKE_BRANCH_PREFIX) {
+        return Err(anyhow!(
+            "{repo} PR #{} is on spike branch `{}` and cannot be adopted as a normal PR",
+            pr.number,
+            pr.head_branch
+        ));
+    }
+    if let Some(linked) = pr.issue {
+        if linked != issue {
+            return Err(anyhow!(
+                "{repo} PR #{} is already linked to issue #{linked}, not #{issue}",
+                pr.number
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_external_prs(
+    repo_open_prs: &[HostPr],
+    tracked_prs: &HashSet<u64>,
+    tracked_branches: &HashSet<String>,
+) -> Vec<ExternalPrInfo> {
+    repo_open_prs
+        .iter()
+        .filter(|pr| {
+            pr.state.eq_ignore_ascii_case("open")
+                && !tracked_prs.contains(&pr.number)
+                && !(pr.same_repo && tracked_branches.contains(&pr.head_branch))
+        })
+        .map(|pr| ExternalPrInfo {
+            number: pr.number,
+            title: pr.title.clone(),
+            head_branch: pr.head_branch.clone(),
+            base_branch: pr.base_branch.clone(),
+            draft: pr.draft,
+            issue: crate::drive::pr_linked_issue(pr),
+            author: pr.author.clone(),
+            url: pr.url.clone(),
+            updated_at: pr.updated_at,
+        })
+        .collect()
+}
+
+fn fetch_hosts_open_prs(hosts: Vec<(String, Arc<dyn RepoHost>)>) -> Vec<(String, Option<Vec<HostPr>>)> {
+    if hosts.len() <= 1 || hosts.iter().all(|(_, h)| h.provider_name() == "fake") {
+        hosts
+            .into_iter()
+            .map(|(name, h)| (name, h.list_open_prs().ok()))
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = hosts
+                .into_iter()
+                .map(|(name, h)| scope.spawn(move || (name, h.list_open_prs().ok())))
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        })
+    }
 }
 
 // Test-only helpers live at the end of the file: gatekeeper's test-sleeps and test-health gates treat every line
@@ -2976,9 +3292,18 @@ impl DroverService {
         self
     }
 
+    #[must_use]
+    pub(crate) fn with_open_prs_cache_ttl_for_test(mut self, ttl: Duration) -> Self {
+        self.open_prs_cache_ttl = ttl;
+        self
+    }
+
     pub(crate) fn replace_config(&self, cfg: Config) -> Result<()> {
         let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
         *guard = cfg;
+        let mut cache = self.cached_open_prs.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.gen = cache.gen.wrapping_add(1);
+        cache.entries.clear();
         Ok(())
     }
 

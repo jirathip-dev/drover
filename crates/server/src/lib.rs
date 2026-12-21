@@ -1340,6 +1340,118 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn api_status_surfaces_external_prs_and_adopt_endpoints() -> Result<()> {
+        let (svc, host) = demo_service(Store::open_memory()?, Arc::new(FakeLaneRunner::new()));
+        let i1 = host.create_issue("Draft PR issue", "body", &[])?;
+        let i2 = host.create_issue("Adopt endpoint issue", "body", &[])?;
+        let pr_draft = host.create_pr("Outside draft", "Closes #1", "t3/draft-1", "staging")?;
+        host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr_draft.number) {
+                p.draft = true;
+                p.author = Some("t3-code".into());
+                p.updated_at = 1_700_000_200;
+            }
+        })?;
+        let pr_ready = host.create_pr("Outside ready", "Closes #2", "codex/ready-2", "staging")?;
+        let pr_wrong = host.create_pr("Wrong base", "Closes #2", "ext/main-2", "main")?;
+        let (app, _) = build_router(svc);
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.pointer("/repos/0/external_prs")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(3)
+        );
+        assert_eq!(body.pointer("/repos/0/external_prs/0/draft"), Some(&json!(true)));
+        assert_eq!(body.pointer("/repos/0/external_prs/0/issue"), Some(&json!(i1.number)));
+        assert_eq!(body.pointer("/repos/0/external_prs/0/author"), Some(&json!("t3-code")));
+
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/api/v1/queue",
+            Some(json!({"repo": "demo", "issue": i1.number, "spike": true, "from_pr": pr_draft.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/queue/adopt",
+            Some(json!({"repo": "demo", "issue": i2.number, "pr": pr_wrong.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.contains("BASE_MISMATCH")));
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/queue/adopt",
+            Some(json!({"repo": "demo", "issue": i2.number, "pr": pr_ready.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("pr_number"), Some(&json!(pr_ready.number)));
+        assert_eq!(body.get("pr_draft"), Some(&json!(false)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_pr_ready_endpoint_clears_draft_state() -> Result<()> {
+        let (svc, host) = demo_service(Store::open_memory()?, Arc::new(FakeLaneRunner::new()));
+        let i1 = host.create_issue("Draft PR issue", "body", &[])?;
+        let pr_draft = host.create_pr("Outside draft", "Closes #1", "t3/draft-1", "staging")?;
+        host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr_draft.number) {
+                p.draft = true;
+            }
+        })?;
+        let (app, _) = build_router(svc);
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            "/api/v1/queue",
+            Some(json!({"repo": "demo", "issue": i1.number, "from_pr": pr_draft.number})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("pr_draft"), Some(&json!(true)));
+        assert_eq!(
+            body.get("waiting"),
+            Some(&json!(format!("PR #{} is draft", pr_draft.number)))
+        );
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/queue_items/0/pr_draft"), Some(&json!(true)));
+
+        let (code, body) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/repos/demo/pulls/{}/ready", pr_draft.number),
+            None,
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.get("ok"), Some(&json!(true)));
+        assert_eq!(body.get("draft"), Some(&json!(false)));
+
+        let (code, body) = call(&app, "GET", "/api/v1/status", None).await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body.pointer("/queue_items/0/pr_draft"), Some(&json!(false)));
+        assert_eq!(body.pointer("/queue_items/0/waiting"), Some(&Value::Null));
+        Ok(())
+    }
+
     fn find_job_json<'a>(list: &'a Value, repo: &str, job: &str) -> Result<&'a Value> {
         list.as_array()
             .and_then(|arr| {

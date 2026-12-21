@@ -32,8 +32,18 @@ pub struct FakeState {
     pub fail_update_pr: BTreeSet<u64>,
     /// Every PR edit, in order: PR number, new title and new body (each if given).
     pub pr_edits: Vec<(u64, Option<String>, Option<String>)>,
+    /// PRs whose `mark_pr_ready` fails, as a host error or unsupported endpoint would.
+    pub fail_mark_ready: BTreeSet<u64>,
+    /// PRs whose `mark_pr_ready` returns `Ok(())` without clearing `draft`, simulating a host that quietly ignores it.
+    pub ignore_mark_ready: BTreeSet<u64>,
+    /// PR numbers marked ready for review via `mark_pr_ready`, in order.
+    pub marked_ready: Vec<u64>,
     /// When set, `merge_pr` fails with this error, as a merge conflict would.
     pub fail_merge: Option<String>,
+    /// Optional cap on the number of most-recent PRs returned by `list_prs`, simulating a bounded host page.
+    pub list_prs_limit: Option<usize>,
+    /// Number of times `list_open_prs` was invoked on this fake host.
+    pub list_open_prs_calls: usize,
 }
 
 #[derive(Clone, Default)]
@@ -159,9 +169,34 @@ impl RepoHost for FakeHost {
             return Err(anyhow!("fake PR listing failed"));
         }
         self.with_state(|s| {
-            s.prs
+            let mut prs: Vec<HostPr> = s
+                .prs
                 .values()
                 .filter(|p| !open_only || p.state == "open")
+                .cloned()
+                .collect();
+            if let Some(limit) = s.list_prs_limit {
+                if prs.len() > limit {
+                    let keep_from = prs.len().saturating_sub(limit);
+                    prs = prs.split_off(keep_from);
+                }
+            }
+            prs
+        })
+    }
+
+    fn list_open_prs(&self) -> Result<Vec<HostPr>> {
+        let failed = self.with_state(|s| {
+            s.list_open_prs_calls += 1;
+            s.fail_list_prs
+        })?;
+        if failed {
+            return Err(anyhow!("fake PR listing failed"));
+        }
+        self.with_state(|s| {
+            s.prs
+                .values()
+                .filter(|p| p.state.eq_ignore_ascii_case("open"))
                 .cloned()
                 .collect()
         })
@@ -193,9 +228,12 @@ impl RepoHost for FakeHost {
                 head_branch: head.to_string(),
                 head_sha: sha,
                 base_branch: base.to_string(),
+                same_repo: true,
                 mergeable: true,
                 draft: false,
                 url: format!("https://fake.local/repo/pulls/{n}"),
+                author: None,
+                updated_at: crate::db::Store::now_ts(),
             };
             s.prs.insert(n, pr.clone());
             pr
@@ -219,6 +257,25 @@ impl RepoHost for FakeHost {
             }
             s.pr_edits
                 .push((pr_number, title.map(String::from), body.map(String::from)));
+            Ok(())
+        })?
+    }
+
+    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
+        self.with_state(|s| {
+            if s.fail_mark_ready.contains(&pr_number) {
+                return Err(anyhow!("host refused marking PR #{pr_number} ready"));
+            }
+            let ignore = s.ignore_mark_ready.contains(&pr_number);
+            let pr = s
+                .prs
+                .get_mut(&pr_number)
+                .ok_or_else(|| anyhow!("PR #{pr_number} not found"))?;
+            if !ignore {
+                pr.draft = false;
+                pr.updated_at = crate::db::Store::now_ts();
+            }
+            s.marked_ready.push(pr_number);
             Ok(())
         })?
     }

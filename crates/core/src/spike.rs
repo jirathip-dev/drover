@@ -375,6 +375,7 @@ impl SpikeCtx<'_, '_> {
         let req = SpawnRequest {
             expected_stage,
             target_stage: IssueStage::Spike,
+            expected_pr: crate::db::ExpectedPrState::from_entry(entry),
             role: SPIKE_ROLE,
             prompt: prompt(entry, &title, &body, &spike.branch, spike.timebox_secs, &sections),
             cwd,

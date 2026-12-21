@@ -524,6 +524,10 @@ pub struct RepoConfig {
     /// deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_secret: Option<String>,
+    /// Extra draft PR authors eligible for automatic adoption on first `impl` spawn (in addition to the repo slug
+    /// owner and configured `agent`). Unset uses the default known-agent list; `[]` disables extra draft authors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_adopt_draft_authors: Option<Vec<String>>,
 }
 
 impl Default for RepoConfig {
@@ -571,6 +575,7 @@ impl Default for RepoConfig {
             env: BTreeMap::new(),
             mcp: Vec::new(),
             hook_secret: None,
+            auto_adopt_draft_authors: None,
         }
     }
 }

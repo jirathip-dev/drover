@@ -19,6 +19,7 @@ fn entry(stage: IssueStage) -> QueueEntry {
         lane: None,
         pr_number: None,
         pr_url: None,
+        pr_draft: false,
         issue_url: None,
         title: None,
         head_sha: None,
@@ -40,8 +41,11 @@ fn unowned_pr(title: &str) -> HostPr {
         head_branch: "misc".into(),
         head_sha: "9".repeat(40),
         base_branch: "staging".into(),
+        same_repo: true,
         mergeable: true,
         draft: false,
+        author: None,
+        updated_at: 0,
         url: "https://anvil.local/prs/90".into(),
     }
 }

@@ -321,6 +321,7 @@ mod tests {
             lane: None,
             pr_number: None,
             pr_url: None,
+            pr_draft: false,
             issue_url: None,
             title: Some(format!("Issue {issue}")),
             head_sha: None,

@@ -383,6 +383,12 @@ pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     Ok(!status.trim().is_empty())
 }
 
+/// Exact commit SHA currently checked out at `HEAD` in worktree `cwd`.
+pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
+    let sha = git_with_auth(cfg, &["rev-parse", "--verify", "HEAD"], Some(cwd))?;
+    Ok(sha.trim().to_string())
+}
+
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
 /// has the repo's private names scrubbed.
 pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
