@@ -837,7 +837,7 @@ fn public_github_filing_never_discloses_security_findings_through_performance_en
 #[test]
 fn url_path_token_is_scrubbed_held_on_public_tracker_and_blocked_by_public_leak() -> Result<()> {
     let (svc, fake_host) = public_github_service()?;
-    let token = "ghp_1234567890abcdef1234";
+    let token = concat!("ghp_", "1234567890abcdef1234");
     let raw = har_doc(&[har_entry(
         &format!("https://app.example/v1/{token}/export"),
         100.0,

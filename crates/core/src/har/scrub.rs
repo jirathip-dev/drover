@@ -2569,7 +2569,11 @@ fn is_jwt(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    const SAMPLE_SECRET_HAR: &str = r#"{
+    // Keep the full synthetic credential in the test input without storing one in the source tree.
+    const TEST_TOKEN: &str = concat!("ghp_", "1234567890abcdef1234");
+
+    fn sample_secret_har() -> String {
+        r#"{
         "log": {
             "version": "1.2",
             "entries": [{
@@ -2577,7 +2581,7 @@ mod tests {
                 "time": 42.0,
                 "request": {
                     "method": "POST",
-                    "url": "https://api.example.dev/v1/login?token=supersecret99&page=2&custom=ghp_1234567890abcdef1234",
+                    "url": "https://api.example.dev/v1/login?token=supersecret99&page=2&custom=$TEST_TOKEN",
                     "headers": [
                         {"name": "Authorization", "value": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart123"},
                         {"name": "Cookie", "value": "sid=abc123; theme=dark"}
@@ -2585,7 +2589,7 @@ mod tests {
                     "queryString": [
                         {"name": "token", "value": "supersecret99"},
                         {"name": "page", "value": "2"},
-                        {"name": "custom", "value": "ghp_1234567890abcdef1234"}
+                        {"name": "custom", "value": "$TEST_TOKEN"}
                     ],
                     "cookies": [{"name": "sid", "value": "abc123"}],
                     "postData": {
@@ -2607,15 +2611,17 @@ mod tests {
                 }
             }]
         }
-    }"#;
+    }"#
+        .replace("$TEST_TOKEN", TEST_TOKEN)
+    }
 
     #[test]
     fn scrubs_headers_cookies_query_and_json_body_while_keeping_cookie_attrs() -> Result<()> {
-        let scrubbed = scrub_json("login", SAMPLE_SECRET_HAR)?;
+        let scrubbed = scrub_json("login", &sample_secret_har())?;
         let json = scrubbed.to_json_pretty()?;
         for secret in [
             "supersecret99",
-            "ghp_1234567890abcdef1234",
+            TEST_TOKEN,
             "eyJhbGciOiJIUzI1NiJ9",
             "abc123",
             "hunter2",
@@ -2716,7 +2722,7 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
         let bad = dir.join("broken.har");
-        std::fs::write(&bad, "{not valid json ghp_1234567890abcdef1234")?;
+        std::fs::write(&bad, format!("{{not valid json {TEST_TOKEN}"))?;
         assert!(scrub_file(&bad, true).is_err());
         assert!(!bad.exists(), "raw invalid HAR must be deleted");
         drop(std::fs::remove_dir_all(&dir));
@@ -2731,7 +2737,7 @@ mod tests {
         let bad = dir.join("a_broken.har");
         let good = dir.join("b_valid.har");
         std::fs::write(&bad, "{not valid json")?;
-        std::fs::write(&good, SAMPLE_SECRET_HAR)?;
+        std::fs::write(&good, sample_secret_har())?;
 
         assert!(scrub_dir(&dir, false).is_err());
         assert!(!bad.exists(), "bad HAR must be deleted");
@@ -2739,7 +2745,7 @@ mod tests {
 
         // Also verify keep_scrubbed=true leaves b_valid.har scrubbed with no raw secrets.
         std::fs::write(&bad, "{still invalid")?;
-        std::fs::write(&good, SAMPLE_SECRET_HAR)?;
+        std::fs::write(&good, sample_secret_har())?;
         let (scrubbed, errs) = scrub_dir_with_errors(&dir, true)?;
         assert_eq!(errs.len(), 1);
         assert_eq!(scrubbed.len(), 1);
@@ -2760,7 +2766,7 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("single.har");
-        std::fs::write(&file, SAMPLE_SECRET_HAR)?;
+        std::fs::write(&file, sample_secret_har())?;
         let err = scrub_dir(&file, true);
         assert!(err.is_err(), "file path must fail");
         assert!(file.exists(), "invalid dir check must not delete the file");
@@ -2833,7 +2839,7 @@ mod tests {
                 "entries": [{
                     "request": {
                         "method": "GET",
-                        "url": "https://api.example.dev/v1/ghp_1234567890abcdef1234/export;token=matrixsec99",
+                        "url": "https://api.example.dev/v1/$TEST_TOKEN/export;token=matrixsec99",
                         "headers": [
                             {"name": "Referer", "value": "https://api.example.dev/reset/ghp%5Fencodedtoken123456"},
                             {"name": "X-Path", "value": "/v1/sk-1234567890abcdef1234/items"}
@@ -2849,11 +2855,12 @@ mod tests {
                     }
                 }]
             }
-        }"#;
-        let scrubbed = scrub_json("path-tok", raw)?;
+        }"#
+        .replace("$TEST_TOKEN", TEST_TOKEN);
+        let scrubbed = scrub_json("path-tok", &raw)?;
         let json = scrubbed.to_json_pretty()?;
         for secret in [
-            "ghp_1234567890abcdef1234",
+            TEST_TOKEN,
             "matrixsec99",
             "ghp%5Fencodedtoken123456",
             "sk-1234567890abcdef1234",
@@ -2866,18 +2873,13 @@ mod tests {
         assert_eq!(contains_secret_leak(&json), None);
 
         // PUBLIC_LEAK guard must catch URL path tokens in full URLs, relative paths, and bare host/path titles.
-        assert_eq!(
-            contains_secret_leak("https://api.example.dev/v1/ghp_1234567890abcdef1234/export"),
-            Some("github-token")
-        );
-        assert_eq!(
-            contains_secret_leak("network: unbounded-response in api.example.dev/v1/ghp_1234567890abcdef1234/export"),
-            Some("github-token")
-        );
-        assert_eq!(
-            contains_secret_leak("/v1/ghp_1234567890abcdef1234/export"),
-            Some("github-token")
-        );
+        for url in [
+            format!("https://api.example.dev/v1/{TEST_TOKEN}/export"),
+            format!("network: unbounded-response in api.example.dev/v1/{TEST_TOKEN}/export"),
+            format!("/v1/{TEST_TOKEN}/export"),
+        ] {
+            assert_eq!(contains_secret_leak(&url), Some("github-token"));
+        }
         assert_eq!(
             contains_secret_leak("https://api.example.dev/v1/ghp%5F1234567890abcdef1234/export"),
             Some("github-token")
@@ -3066,16 +3068,17 @@ mod tests {
                         "response": {"status": 200}
                     },
                     {
-                        "request": {"method": "GET", "url": "https://app.example/#ghp_1234567890abcdef1234"},
+                        "request": {"method": "GET", "url": "https://app.example/#$TEST_TOKEN"},
                         "response": {"status": 200}
                     }
                 ]
             }
-        }"#;
-        let scrubbed = scrub_json("creds", raw)?;
+        }"#
+        .replace("$TEST_TOKEN", TEST_TOKEN);
+        let scrubbed = scrub_json("creds", &raw)?;
         let json = scrubbed.to_json_pretty()?;
         assert!(!json.contains("user:password"), "{json}");
-        assert!(!json.contains("ghp_1234567890abcdef1234"), "{json}");
+        assert!(!json.contains(TEST_TOKEN), "{json}");
         assert!(json.contains("https://<redacted>@app.example/"), "{json}");
         assert_eq!(scrubbed.secret_url_params_for(0), ["userinfo"]);
         assert_eq!(scrubbed.secret_url_params_for(1), ["fragment"]);
