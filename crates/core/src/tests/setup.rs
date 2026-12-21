@@ -15,6 +15,7 @@ use crate::setup_runner::{ToolOutput, ToolRunner};
 use crate::setup_scan::{
     self, parse_tool_output_checked, record_scan_result, run_setup_job, scan_needs, scan_with_runner,
     snapshot_from_store, DeclaredTool, Gap, ScanResult, Scope, EVENT_GAP_CLOSED, EVENT_SCANNED,
+    GATEKEEPER_OLD_PIN_GAP_ID,
 };
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
@@ -710,7 +711,9 @@ fn empty_scan(repo: &str, gaps: Vec<Gap>) -> ScanResult {
         verified_tools: BTreeSet::new(),
         unverified_tools: BTreeSet::new(),
         failed_tools: BTreeSet::new(),
+        retired_tool_gaps: BTreeSet::new(),
         tools_config_invalid: false,
+        gatekeeper_pin_unverified: false,
     }
 }
 
@@ -1139,6 +1142,985 @@ fn setup_job_files_gaps_in_backlog_only_never_auto_queues() -> Result<()> {
     assert_eq!(
         queued.first().map(|e| (e.repo.as_str(), e.issue)),
         Some(("demo", chosen))
+    );
+    Ok(())
+}
+
+fn write_gatekeeper_pin(cwd: &Path, config_body: &str, with_run_wrapper: bool) -> Result<()> {
+    let gk_dir = cwd.join(".gatekeeper");
+    std::fs::create_dir_all(&gk_dir)?;
+    std::fs::write(gk_dir.join("config.toml"), config_body)?;
+    if with_run_wrapper {
+        std::fs::write(gk_dir.join("run"), "#!/bin/sh\n")?;
+    }
+    Ok(())
+}
+
+fn app_and_gk_fixture(name: &str) -> Result<(Arc<DirWorktree>, DroverService, FakeHost, FakeHost, PathBuf)> {
+    let wt = Arc::new(DirWorktree::new(name)?);
+    let (svc, hosts) = multi_repo_service(
+        vec![("app", RepoConfig::default()), ("gatekeeper", RepoConfig::default())],
+        wt_arc(&wt),
+    )?;
+    let app_host = hosts.get("app").ok_or_else(|| anyhow!("missing app host"))?.clone();
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))?
+        .clone();
+    let cwd = wt.root.join("app-job-setup");
+    std::fs::create_dir_all(&cwd)?;
+    Ok((wt, svc, app_host, gk_host, cwd))
+}
+
+fn old_gk_unknown_subcmd_runner() -> FakeToolRunner {
+    FakeToolRunner::new(&[
+        (
+            "gatekeeper",
+            Some(2),
+            "",
+            "error: unrecognized subcommand 'setup'\n\nUsage: gatekeeper <COMMAND>\n",
+        ),
+        ("shed", Some(0), "", ""),
+    ])
+}
+
+/// Regression test for drover#129: a repo pinned to gatekeeper < 1.14.0 must emit a repo-scoped
+/// upgrade gap on the scanned repo (backlog-only, never auto-queued) rather than filing a
+/// `Scope::Tool` gap against `gatekeeper`, and auto-close once the pin is upgraded to >= 1.14.0.
+#[test]
+fn old_gatekeeper_pin_files_repo_gap_not_tool_gap_against_gatekeeper() -> Result<()> {
+    let (_wt, svc, app_host, gk_host, cwd) = app_and_gk_fixture("old-gk-pin")?;
+    write_gatekeeper_pin(&cwd, "packs = [\"core\"]\n\n[pin]\nversion = \"1.12.0\"\n", true)?;
+
+    let old_gk_runner = old_gk_unknown_subcmd_runner();
+
+    let cfg = svc.config_snapshot()?;
+    let scan = scan_with_runner(&cfg, "app", &cwd, &old_gk_runner)?;
+    let pin_gap = scan
+        .gaps
+        .iter()
+        .find(|g| g.id == GATEKEEPER_OLD_PIN_GAP_ID)
+        .ok_or_else(|| anyhow!("expected old-pin repo gap, got: {:?}", scan.gaps))?;
+    assert_eq!(pin_gap.scope, Scope::Repo);
+    assert!(pin_gap.required);
+    assert!(pin_gap.gap.contains("1.12.0"));
+    assert!(pin_gap.fix.contains(">= 1.14.0"));
+    assert!(
+        scan.gaps.iter().all(|g| !matches!(g.scope, Scope::Tool { .. })),
+        "old pin must not emit any Scope::Tool gap: {:?}",
+        scan.gaps
+    );
+    assert!(scan.unverified_tools.contains("gatekeeper"));
+    assert!(!scan.failed_tools.contains("gatekeeper"));
+
+    // Daily setup job files one repo-scoped backlog issue on `app` (never auto-queued) and zero on `gatekeeper`.
+    let rep = run_setup_job(&svc, "app", &cwd, true, &old_gk_runner, "scheduler")?;
+    assert_eq!(rep.filed.len(), 1);
+    assert_eq!(gk_host.list_issues(true)?.len(), 0);
+    let app_open = app_host.list_issues(true)?;
+    assert_eq!(app_open.len(), 1);
+    let issue = app_open.first().ok_or_else(|| anyhow!("missing app issue"))?;
+    assert_eq!(issue.title, format!("setup: app {GATEKEEPER_OLD_PIN_GAP_ID}"));
+    assert!(issue.body.contains("<!-- drover-setup-scope: repo -->"));
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
+
+    // Re-running dedupes and keeps gatekeeper + queue empty.
+    assert_eq!(
+        run_setup_job(&svc, "app", &cwd, true, &old_gk_runner, "scheduler")?
+            .filed
+            .len(),
+        0
+    );
+    assert_eq!(app_host.list_issues(true)?.len(), 1);
+    assert_eq!(gk_host.list_issues(true)?.len(), 0);
+    assert_eq!(svc.with_store_ro(|s| s.queue_list(None, true))??, Vec::new());
+
+    // Upgrading pin to 1.14.0+ with working `setup --json` auto-closes the repo gap.
+    write_gatekeeper_pin(&cwd, "packs = [\"core\"]\n\n[pin]\nversion = \"1.14.0\"\n", true)?;
+    let (_, clean_runner) = gk_rule_runners();
+    let rep_fixed = run_setup_job(&svc, "app", &cwd, true, &clean_runner, "scheduler")?;
+    assert_eq!(rep_fixed.closed.len(), 1);
+    assert_eq!(app_host.list_issues(true)?.len(), 0);
+    assert_eq!(gk_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn gatekeeper_pin_version_boundaries_and_legacy_wrapper_fallback() -> Result<()> {
+    let cfg = tool_test_config();
+    let unknown_subcmd = old_gk_unknown_subcmd_runner();
+
+    // All pins strictly < 1.14.0 (including leading `v` and 1.14.0 prerelease) emit Scope::Repo.
+    for ver in ["0.9.5", "1.12.0", "v1.13.9", "1.14.0-rc.1"] {
+        let wt = DirWorktree::new(&format!("pin-old-{}", ver.replace('.', "-")))?;
+        write_gatekeeper_pin(&wt.root, &format!("[pin]\nversion = \"{ver}\"\n"), false)?;
+        let scan = scan_with_runner(&cfg, "app", &wt.root, &unknown_subcmd)?;
+        assert!(
+            scan.gaps
+                .iter()
+                .any(|g| g.id == GATEKEEPER_OLD_PIN_GAP_ID && g.scope == Scope::Repo),
+            "version {ver} should emit old-pin repo gap: {:?}",
+            scan.gaps
+        );
+        assert!(
+            scan.gaps.iter().all(|g| !matches!(g.scope, Scope::Tool { .. })),
+            "version {ver} must not emit Scope::Tool: {:?}",
+            scan.gaps
+        );
+    }
+
+    // Legacy `.gatekeeper/run` without a `[pin]` version rejecting `setup --json` also emits Scope::Repo.
+    let wt_legacy = DirWorktree::new("pin-legacy-wrapper")?;
+    write_gatekeeper_pin(&wt_legacy.root, "packs = [\"core\"]\n", true)?;
+    let legacy_scan = scan_with_runner(&cfg, "app", &wt_legacy.root, &unknown_subcmd)?;
+    assert!(legacy_scan
+        .gaps
+        .iter()
+        .any(|g| g.id == GATEKEEPER_OLD_PIN_GAP_ID && g.scope == Scope::Repo));
+    assert!(legacy_scan.gaps.iter().all(|g| !matches!(g.scope, Scope::Tool { .. })));
+
+    // Modern pins (>= 1.14.0) and `pin = "checkout"` still classify unknown subcommand as Scope::Tool.
+    for config_body in [
+        "[pin]\nversion = \"1.14.0\"\n",
+        "[pin]\nversion = \"1.15.0\"\n",
+        "pin = \"checkout\"\n",
+    ] {
+        let wt = DirWorktree::new("pin-modern")?;
+        write_gatekeeper_pin(&wt.root, config_body, true)?;
+        let scan = scan_with_runner(&cfg, "app", &wt.root, &unknown_subcmd)?;
+        assert!(
+            scan.gaps.iter().all(|g| g.id != GATEKEEPER_OLD_PIN_GAP_ID),
+            "modern pin `{config_body}` must not emit old-pin repo gap: {:?}",
+            scan.gaps
+        );
+        assert!(
+            scan.gaps.iter().any(|g| g.id == "gatekeeper:no-setup-json"
+                && matches!(
+                    &g.scope,
+                    Scope::Tool {
+                        tool,
+                        fleet: Some(fleet)
+                    } if tool == "gatekeeper" && fleet == "gatekeeper"
+                )),
+            "modern pin `{config_body}` unknown subcommand should report Scope::Tool: {:?}",
+            scan.gaps
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn old_gatekeeper_pin_on_one_repo_does_not_block_tool_closures_across_fleet() -> Result<()> {
+    let MultiCallerFixture {
+        svc, hosts, dir1, dir2, ..
+    } = multi_caller_gk_fixture("old-pin-fleet-closure")?;
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let (broken, clean) = gk_rule_runners();
+
+    // `app1` (modern pin) reports a real tool gap on gatekeeper.
+    write_gatekeeper_pin(&dir1, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    assert_eq!(
+        run_setup_job(&svc, "app1", &dir1, true, &broken, "test")?.filed.len(),
+        1
+    );
+    assert_eq!(gk_host.list_issues(true)?.len(), 1);
+
+    // `app2` is pinned to 1.12.0 -> files repo gap on app2 only, does NOT poison `failed_tools`.
+    write_gatekeeper_pin(&dir2, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    let old_runner = old_gk_unknown_subcmd_runner();
+    assert_eq!(
+        run_setup_job(&svc, "app2", &dir2, true, &old_runner, "test")?
+            .filed
+            .len(),
+        1
+    );
+    assert_eq!(gk_host.list_issues(true)?.len(), 1);
+
+    // `app1` clears -> gatekeeper tool issue still closes even while `app2` remains on 1.12.0!
+    assert_eq!(
+        run_setup_job(&svc, "app1", &dir1, true, &clean, "test")?.closed.len(),
+        1
+    );
+    assert_eq!(gk_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
+fn seed_pre_upgrade_gk_history(svc: &DroverService, repo: &str) -> Result<()> {
+    let gk_tool_scope = Scope::Tool {
+        tool: "gatekeeper".into(),
+        fleet: Some("gatekeeper".into()),
+    };
+    let gaps = vec![
+        Gap {
+            id: "gatekeeper:no-setup-json".into(),
+            gap: "gatekeeper does not support `setup --json`".into(),
+            fix: "add `setup --json` subcommand to gatekeeper".into(),
+            scope: gk_tool_scope.clone(),
+            required: true,
+            feature: "gatekeeper".into(),
+        },
+        Gap {
+            id: "gatekeeper:rule-1".into(),
+            gap: "bad-rule".into(),
+            fix: "fix gatekeeper".into(),
+            scope: gk_tool_scope,
+            required: true,
+            feature: "gatekeeper".into(),
+        },
+    ];
+    let items = setup_scan::items_from_gaps(&gaps);
+    let _ = setup_scan::reconcile_items(svc, repo, "setup", &items, false, "abc1234", "legacy")?;
+    let mut scan = empty_scan(repo, gaps);
+    scan.verified_tools.insert("shed".into());
+    scan.unverified_tools.insert("gatekeeper".into());
+    scan.failed_tools.insert("gatekeeper".into());
+    svc.with_store(|s| record_scan_result(s, &scan, "legacy"))
+}
+
+fn assert_pin_preserved(
+    svc: &DroverService,
+    app_host: &FakeHost,
+    cwd: &Path,
+    runner: &dyn ToolRunner,
+    pin_num: u64,
+    label: &str,
+) -> Result<()> {
+    let rep = run_setup_job(svc, "app", cwd, true, runner, "scheduler")?;
+    assert!(
+        rep.closed.iter().all(|c| !c.contains(GATEKEEPER_OLD_PIN_GAP_ID)),
+        "{label} must not close pin issue: {rep:?}"
+    );
+    assert!(
+        app_host.list_issues(true)?.iter().any(|i| i.number == pin_num),
+        "{label} closed pin issue prematurely"
+    );
+    Ok(())
+}
+
+/// Regression test for PR #167 finding 1: a pre-upgrade `gatekeeper:no-setup-json` gap recorded in
+/// scan history for an old-pinned caller is selectively retired once that caller rescans as an old
+/// pin, allowing another verified caller to close the false `gatekeeper:no-setup-json` issue without
+/// closing unrelated unverified tool gaps.
+#[test]
+fn old_gatekeeper_pin_selectively_retires_pre_upgrade_no_setup_json_issue() -> Result<()> {
+    let MultiCallerFixture {
+        svc, hosts, dir1, dir2, ..
+    } = multi_caller_gk_fixture("retire-pre-upgrade-no-setup-json")?;
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
+    let (_, clean) = gk_rule_runners();
+
+    seed_pre_upgrade_gk_history(&svc, "app2")?;
+    assert_eq!(gk_host.list_issues(true)?.len(), 2);
+
+    // Post-upgrade scan on `app2` (still 1.12.0): files repo gap and retires `gatekeeper:no-setup-json`
+    // from `app2`'s history, waiting until a caller verifies gatekeeper before closing.
+    write_gatekeeper_pin(&dir2, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    let rep_app2 = run_setup_job(&svc, "app2", &dir2, true, &old_gk_unknown_subcmd_runner(), "scheduler")?;
+    assert_eq!((rep_app2.filed.len(), rep_app2.closed.len()), (1, 0));
+    assert_eq!(
+        (app2_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (1, 2)
+    );
+
+    // `app1` (1.15.0) verifies gatekeeper cleanly: `gatekeeper:no-setup-json` closes,
+    // while `gatekeeper:rule-1` stays open (selectively preserved) and `app2`'s pin issue stays open.
+    write_gatekeeper_pin(&dir1, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    assert_eq!(
+        run_setup_job(&svc, "app1", &dir1, true, &clean, "scheduler")?
+            .closed
+            .len(),
+        1
+    );
+    let gk_remaining = gk_host.list_issues(true)?;
+    assert_eq!(gk_remaining.len(), 1);
+    assert_eq!(
+        gk_remaining.first().map(|i| i.title.as_str()),
+        Some("setup: gatekeeper gatekeeper:rule-1")
+    );
+    assert_eq!(app2_host.list_issues(true)?.len(), 1);
+
+    // Once `app2` upgrades to 1.14.0 and scans cleanly, both remaining issues close.
+    write_gatekeeper_pin(&dir2, "[pin]\nversion = \"1.14.0\"\n", true)?;
+    assert_eq!(
+        run_setup_job(&svc, "app2", &dir2, true, &clean, "scheduler")?
+            .closed
+            .len(),
+        2
+    );
+    assert_eq!(
+        (gk_host.list_issues(true)?.len(), app2_host.list_issues(true)?.len()),
+        (0, 0)
+    );
+    Ok(())
+}
+
+/// Regression test for PR #167 finding 2: malformed or invalid `.gatekeeper/config.toml` or a
+/// failing/missing wrapper after an old-pin scan must preserve the open `gatekeeper-pin-version`
+/// issue until a valid upgraded pin actually verifies cleanly.
+#[test]
+fn malformed_gatekeeper_config_and_failed_wrapper_preserve_pin_issue() -> Result<()> {
+    let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("malformed-pin-preserve")?;
+    let (_, clean_runner) = gk_rule_runners();
+
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    assert_eq!(
+        run_setup_job(&svc, "app", &cwd, true, &old_gk_unknown_subcmd_runner(), "scheduler")?
+            .filed
+            .len(),
+        1
+    );
+    let pin_num = first_open_number(&app_host)?;
+
+    // Malformed TOML with failing, timed-out, missing, or clean runner must preserve pin issue.
+    write_gatekeeper_pin(&cwd, "[pin\nbroken = [\n", true)?;
+    let parse_fail = FakeToolRunner::new(&[
+        (
+            "gatekeeper",
+            Some(1),
+            "",
+            "error: failed to parse .gatekeeper/config.toml\n",
+        ),
+        ("shed", Some(0), "", ""),
+    ]);
+    let timeout = FakeToolRunner::new(&[("shed", Some(0), "", "")]).with_error("gatekeeper", "timed out after 30s");
+    let missing = FakeToolRunner::new(&[("shed", Some(0), "", "")]);
+    for (label, runner) in [
+        ("parse_fail", &parse_fail),
+        ("timeout", &timeout),
+        ("missing", &missing),
+        ("clean_with_malformed_cfg", &clean_runner),
+    ] {
+        assert_pin_preserved(&svc, &app_host, &cwd, runner, pin_num, label)?;
+    }
+
+    // Invalid pin string, unreadable config path, or upgraded pin with failing wrapper still preserve it.
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"not-a-semver\"\n", true)?;
+    assert_pin_preserved(&svc, &app_host, &cwd, &parse_fail, pin_num, "invalid_pin_ver")?;
+    let cfg_path = cwd.join(".gatekeeper/config.toml");
+    std::fs::remove_file(&cfg_path)?;
+    std::fs::create_dir(&cfg_path)?;
+    assert_pin_preserved(&svc, &app_host, &cwd, &clean_runner, pin_num, "unreadable_cfg")?;
+    std::fs::remove_dir(&cfg_path)?;
+
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.14.0\"\n", true)?;
+    assert_pin_preserved(&svc, &app_host, &cwd, &parse_fail, pin_num, "upgraded_but_failing")?;
+
+    // Only once valid >= 1.14.0 config AND clean gatekeeper verification succeed does it close.
+    let rep_fixed = run_setup_job(&svc, "app", &cwd, true, &clean_runner, "scheduler")?;
+    assert!(rep_fixed.closed.iter().any(|c| c.contains(GATEKEEPER_OLD_PIN_GAP_ID)));
+    assert_eq!(app_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
+/// Regression test for PR #167 finding 3: marker-bearing version suffixes must be rejected by
+/// `SemVer` validation and cannot turn a repo-scoped gap into a tool-scoped issue during
+/// reconciliation.
+#[test]
+fn marker_bearing_gatekeeper_version_cannot_alter_issue_scope() -> Result<()> {
+    let (_wt, svc, app_host, gk_host, cwd) = app_and_gk_fixture("marker-version-scope")?;
+    let old_runner = old_gk_unknown_subcmd_runner();
+    let (_, clean_runner) = gk_rule_runners();
+
+    for injected in [
+        "1.12.0+<!-- drover-setup-scope: tool -->",
+        "1.12.0-rc<!-- drover-setup-scope: tool -->",
+    ] {
+        write_gatekeeper_pin(&cwd, &format!("[pin]\nversion = \"{injected}\"\n"), true)?;
+        assert_eq!(
+            run_setup_job(&svc, "app", &cwd, true, &old_runner, "scheduler")?
+                .filed
+                .len(),
+            1
+        );
+        assert_eq!(gk_host.list_issues(true)?.len(), 0);
+        let open = app_host.list_issues(true)?;
+        let issue = open.first().ok_or_else(|| anyhow!("missing app issue"))?;
+        assert!(!issue.body.contains("<!-- drover-setup-scope: tool -->"));
+        assert!(issue.body.ends_with("<!-- drover-setup-scope: repo -->"));
+
+        write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.14.0\"\n", true)?;
+        assert_eq!(
+            run_setup_job(&svc, "app", &cwd, true, &clean_runner, "scheduler")?
+                .closed
+                .len(),
+            1
+        );
+        assert_eq!(app_host.list_issues(true)?.len(), 0);
+    }
+
+    // Valid semver prerelease + build suffix renders normalized version and remains repo-scoped.
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"v1.12.0-rc.1+build.42\"\n", true)?;
+    let scan = scan_with_runner(&svc.config_snapshot()?, "app", &cwd, &old_runner)?;
+    let pin_gap = scan
+        .gaps
+        .iter()
+        .find(|g| g.id == GATEKEEPER_OLD_PIN_GAP_ID)
+        .ok_or_else(|| anyhow!("missing normalized pin gap"))?;
+    assert_eq!(pin_gap.scope, Scope::Repo);
+    assert!(pin_gap.gap.contains("1.12.0-rc.1+build.42") && !pin_gap.gap.contains("v1.12.0"));
+    Ok(())
+}
+
+/// Defense in depth for PR #167 finding 3: even if a tool emits a repo-scoped gap whose text
+/// contains a tool scope marker, reconciliation reads the canonical trailing scope marker and still
+/// closes it as repo-scoped.
+#[test]
+fn spoofed_scope_marker_in_tool_gap_text_does_not_alter_repo_reconciliation() -> Result<()> {
+    let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("spoofed-marker-gap")?;
+    let (_, clean_runner) = gk_rule_runners();
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    let spoofed_runner = FakeToolRunner::new(&[
+        (
+            "gatekeeper",
+            Some(0),
+            r#"{"gap":"bad <!-- drover-setup-scope: tool -->","id":"spoof-1","fix":"fix","scope":"repo"}"#,
+            "",
+        ),
+        ("shed", Some(0), "", ""),
+    ]);
+    let filed = run_setup_job(&svc, "app", &cwd, true, &spoofed_runner, "scheduler")?;
+    assert_eq!(filed.filed.len(), 1);
+    let closed = run_setup_job(&svc, "app", &cwd, true, &clean_runner, "scheduler")?;
+    assert_eq!(closed.closed.len(), 1);
+    assert_eq!(app_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
+/// Regression test for PR #167 round-2 finding 1: unrelated wrapper failures such as
+/// `curl: unknown flag --retry-all-errors` must not be misclassified as an old Gatekeeper pin,
+/// must not retire `gatekeeper:no-setup-json`, and must keep `gatekeeper` in `failed_tools`.
+#[test]
+fn unrelated_wrapper_error_does_not_file_pin_gap_or_retire_tool_gap() -> Result<()> {
+    let MultiCallerFixture {
+        svc, hosts, dir1, dir2, ..
+    } = multi_caller_gk_fixture("wrapper-error-no-retire")?;
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
+
+    write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
+    let cfg = svc.config_snapshot()?;
+    for stderr in [
+        "curl: unknown flag --retry-all-errors\n",
+        "tar: invalid option -- 'z'\n",
+        "curl: unknown flag --retry-all-errors\nwhile running gatekeeper setup --json\n",
+        "gatekeeper: unexpected argument '--other'\n",
+    ] {
+        let runner = FakeToolRunner::new(&[("gatekeeper", Some(2), "", stderr), ("shed", Some(0), "", "")]);
+        let scan = scan_with_runner(&cfg, "app2", &dir2, &runner)?;
+        assert!(
+            scan.failed_tools.contains("gatekeeper"),
+            "stderr={stderr:?} scan={scan:?}"
+        );
+        assert!(!scan.retired_tool_gaps.contains("gatekeeper:no-setup-json"), "{scan:?}");
+        assert!(scan.gaps.iter().all(|g| g.id != GATEKEEPER_OLD_PIN_GAP_ID), "{scan:?}");
+        assert!(scan.gaps.iter().any(|g| g.id == "gatekeeper:setup-failed"), "{scan:?}");
+    }
+
+    // Attributable Gatekeeper diagnostics rejecting `setup` or `--json` trigger the legacy-pin fallback.
+    for stderr in [
+        "error: unrecognized subcommand 'setup'\n\nUsage: gatekeeper <COMMAND>\n",
+        "gatekeeper: unexpected argument `--json`\n",
+        "gatekeeper: unknown flag: --json\n",
+        "gatekeeper: invalid option -- '--json'\n",
+        "./.gatekeeper/run: unknown command setup\n",
+        "Error: unknown command \"setup\" for \"gatekeeper\"\n",
+    ] {
+        let runner = FakeToolRunner::new(&[("gatekeeper", Some(2), "", stderr), ("shed", Some(0), "", "")]);
+        let scan = scan_with_runner(&cfg, "app2", &dir2, &runner)?;
+        assert!(
+            !scan.failed_tools.contains("gatekeeper"),
+            "stderr={stderr:?} scan={scan:?}"
+        );
+        assert!(scan.gaps.iter().any(|g| g.id == GATEKEEPER_OLD_PIN_GAP_ID), "{scan:?}");
+    }
+
+    assert_wrapper_err_preserves_open_no_setup_json(
+        &svc,
+        gk_host,
+        app2_host,
+        &dir1,
+        &dir2,
+        "curl: unknown flag --retry-all-errors\n",
+    )
+}
+
+fn assert_wrapper_err_preserves_open_no_setup_json(
+    svc: &DroverService,
+    gk_host: &FakeHost,
+    app2_host: &FakeHost,
+    dir1: &Path,
+    dir2: &Path,
+    stderr: &str,
+) -> Result<()> {
+    let (_, clean) = gk_rule_runners();
+    seed_pre_upgrade_gk_history(svc, "app2")?;
+    let err_runner = FakeToolRunner::new(&[("gatekeeper", Some(2), "", stderr), ("shed", Some(0), "", "")]);
+    let rep_app2 = run_setup_job(svc, "app2", dir2, true, &err_runner, "scheduler")?;
+    assert_eq!(rep_app2.closed.len(), 0);
+    assert_eq!(app2_host.list_issues(true)?.len(), 0);
+
+    write_gatekeeper_pin(dir1, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    let rep_app1 = run_setup_job(svc, "app1", dir1, true, &clean, "scheduler")?;
+    assert_eq!(rep_app1.closed.len(), 0);
+    assert!(gk_host
+        .list_issues(true)?
+        .iter()
+        .any(|i| i.title == "setup: gatekeeper gatekeeper:no-setup-json"));
+    Ok(())
+}
+
+/// Regression test for PR #167 round-2 finding 2: numeric `SemVer` components with leading zeros
+/// (e.g. `1.015.0`) or missing patch components must be rejected as invalid pins so the
+/// unverified-pin guard preserves an open `gatekeeper-pin-version` issue.
+#[test]
+fn malformed_leading_zero_semver_preserves_pin_issue() -> Result<()> {
+    let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("leading-zero-semver")?;
+    let (_, clean) = gk_rule_runners();
+
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    assert_eq!(
+        run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?.filed.len(),
+        1
+    );
+    let pin_num = first_open_number(&app_host)?;
+
+    let cfg = svc.config_snapshot()?;
+    for bad_ver in ["1.015.0", "01.15.0", "1.15.00", "+1.15.0", "1.15.0-01", "1.15"] {
+        write_gatekeeper_pin(&cwd, &format!("[pin]\nversion = \"{bad_ver}\"\n"), true)?;
+        let scan = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+        assert!(scan.gatekeeper_pin_unverified, "version {bad_ver} must be invalid");
+        assert_pin_preserved(&svc, &app_host, &cwd, &clean, pin_num, bad_ver)?;
+    }
+
+    // Valid SemVer (including leading zeros in build metadata per SemVer 2.0.0) clears the pin issue.
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0+001\"\n", true)?;
+    let rep = run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?;
+    assert_eq!(rep.closed.len(), 1);
+    assert_eq!(app_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
+/// Regression test for PR #167 round-2 finding 3: embedded HTML markers, comment terminators, or
+/// newlines inside tool-provided gap IDs must round-trip cleanly and never cause the scanner to
+/// close its own newly filed issue.
+#[test]
+fn embedded_markers_in_gap_id_round_trip_and_reconcile_cleanly() -> Result<()> {
+    // Direct marker round-trip identity across plain and adversarial IDs.
+    for id in [
+        "gatekeeper:swift/law",
+        "gatekeeper-pin-version",
+        "gatekeeper:x <!-- drover-setup-gap: other -->",
+        "gatekeeper:foo --> bar",
+        "gatekeeper:x <!-- drover-setup-gap-enc: other -->",
+        "gatekeeper:x\n<!-- drover-setup-scope: tool -->",
+        "gatekeeper:100% café",
+    ] {
+        let body = format!(
+            "**Gap:** spoof\n<!-- drover-setup-gap: spoofed -->\n\n{}\n<!-- drover-setup-scope: repo -->",
+            setup_scan::format_gap_marker(id)
+        );
+        assert_eq!(setup_scan::extract_gap_id(&body).as_deref(), Some(id), "id={id:?}");
+    }
+
+    // End-to-end reconciliation for repo-scoped and tool-scoped gaps with embedded markers in `id`.
+    let (_wt, svc, app_host, gk_host, cwd) = app_and_gk_fixture("embedded-marker-id")?;
+    let (_, clean) = gk_rule_runners();
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0\"\n", true)?;
+
+    let tool_jsonl = concat!(
+        r#"{"gap":"repo gap","id":"x <!-- drover-setup-gap: other -->","fix":"fix repo","scope":"repo"}"#,
+        "\n",
+        r#"{"gap":"newline gap","id":"y\n<!-- drover-setup-scope: tool -->","fix":"fix newline","scope":"repo"}"#,
+        "\n",
+        r#"{"gap":"tool gap","id":"z <!-- drover-setup-gap: other -->","fix":"fix tool","scope":"tool"}"#,
+    );
+    let adversarial = FakeToolRunner::new(&[("gatekeeper", Some(0), tool_jsonl, ""), ("shed", Some(0), "", "")]);
+
+    // First scan files all 3 issues and must NOT immediately close any of them.
+    let rep1 = run_setup_job(&svc, "app", &cwd, true, &adversarial, "scheduler")?;
+    assert_eq!((rep1.filed.len(), rep1.closed.len()), (3, 0), "{rep1:?}");
+    assert_eq!(
+        (app_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (2, 1)
+    );
+
+    // Re-running with the same output dedupes cleanly (0 filed, 0 closed).
+    let rep2 = run_setup_job(&svc, "app", &cwd, true, &adversarial, "scheduler")?;
+    assert_eq!((rep2.filed.len(), rep2.closed.len()), (0, 0), "{rep2:?}");
+    assert_eq!(
+        (app_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (2, 1)
+    );
+
+    // Once resolved, all 3 issues close cleanly.
+    let rep3 = run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?;
+    assert_eq!((rep3.filed.len(), rep3.closed.len()), (0, 3), "{rep3:?}");
+    assert_eq!(
+        (app_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (0, 0)
+    );
+    Ok(())
+}
+
+/// Regression test for PR #167 round-3 finding 1: checkout config reads must reject symlinks
+/// (including `/dev/zero` or symlinked parent dirs) and bound file size so scans cannot exhaust
+/// memory or bypass the unverified-pin guard.
+#[test]
+fn checkout_config_reads_reject_symlinks_and_oversized_files() -> Result<()> {
+    let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("bounded-config-reads")?;
+    let (_, clean) = gk_rule_runners();
+
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    assert_eq!(
+        run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?.filed.len(),
+        1
+    );
+    let pin_num = first_open_number(&app_host)?;
+
+    let cfg = svc.config_snapshot()?;
+    let gk_cfg = cwd.join(".gatekeeper/config.toml");
+
+    // Oversized regular `.gatekeeper/config.toml` (> 256 KiB) must be rejected as invalid.
+    let oversized = format!("[pin]\nversion = \"1.15.0\"\n# {}\n", "x".repeat(300 * 1024));
+    std::fs::write(&gk_cfg, &oversized)?;
+    let scan_big = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+    assert!(scan_big.gatekeeper_pin_unverified, "{scan_big:?}");
+    assert_pin_preserved(&svc, &app_host, &cwd, &clean, pin_num, "oversized_gk_cfg")?;
+
+    // Oversized regular `.agents/tools.toml` must also be rejected cleanly as invalid.
+    let agents_dir = cwd.join(".agents");
+    std::fs::create_dir_all(&agents_dir)?;
+    let tools_cfg = agents_dir.join("tools.toml");
+    std::fs::write(&tools_cfg, format!("# {}\n", "y".repeat(300 * 1024)))?;
+    let scan_big_tools = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+    assert!(scan_big_tools.tools_config_invalid, "{scan_big_tools:?}");
+    assert!(scan_big_tools.gaps.iter().any(|g| g.id == "tools-toml-invalid"));
+    std::fs::remove_file(&tools_cfg)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked `.gatekeeper/config.toml` -> `/dev/zero` must fail fast without exhausting memory.
+        std::fs::remove_file(&gk_cfg)?;
+        symlink("/dev/zero", &gk_cfg)?;
+        let scan_zero = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+        assert!(scan_zero.gatekeeper_pin_unverified, "{scan_zero:?}");
+        assert_pin_preserved(&svc, &app_host, &cwd, &clean, pin_num, "dev_zero_symlink")?;
+
+        // Symlinked `.gatekeeper/config.toml` -> valid regular file is still rejected.
+        let external = cwd.join("external-config.toml");
+        std::fs::write(&external, "[pin]\nversion = \"1.15.0\"\n")?;
+        std::fs::remove_file(&gk_cfg)?;
+        symlink(&external, &gk_cfg)?;
+        let scan_link = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+        assert!(scan_link.gatekeeper_pin_unverified, "{scan_link:?}");
+        assert_pin_preserved(&svc, &app_host, &cwd, &clean, pin_num, "file_symlink")?;
+
+        // Symlinked `.gatekeeper` parent directory is also rejected.
+        let ext_dir = cwd.join("external-gk");
+        std::fs::create_dir_all(&ext_dir)?;
+        std::fs::write(ext_dir.join("config.toml"), "[pin]\nversion = \"1.15.0\"\n")?;
+        std::fs::remove_dir_all(cwd.join(".gatekeeper"))?;
+        symlink(&ext_dir, cwd.join(".gatekeeper"))?;
+        let scan_dir_link = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+        assert!(scan_dir_link.gatekeeper_pin_unverified, "{scan_dir_link:?}");
+        assert_pin_preserved(&svc, &app_host, &cwd, &clean, pin_num, "dir_symlink")?;
+        std::fs::remove_file(cwd.join(".gatekeeper"))?;
+
+        // Symlinked `.agents/tools.toml` -> `/dev/zero` must fail fast as `tools-toml-invalid`.
+        symlink("/dev/zero", &tools_cfg)?;
+        let scan_tools_zero = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+        assert!(scan_tools_zero.tools_config_invalid, "{scan_tools_zero:?}");
+        assert!(scan_tools_zero.gaps.iter().any(|g| g.id == "tools-toml-invalid"));
+        std::fs::remove_file(&tools_cfg)?;
+    }
+
+    // Valid regular upgraded config closes the preserved pin issue cleanly.
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    let rep_fixed = run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?;
+    assert_eq!(rep_fixed.closed.len(), 1);
+    assert_eq!(app_host.list_issues(true)?.len(), 0);
+    Ok(())
+}
+
+/// Regression test for PR #167 round-3 finding 2: punctuation inside a rejected argument (e.g.
+/// `helper: unknown flag --json.pretty`) must not match `--json` or `setup`, must keep
+/// `gatekeeper` in `failed_tools`, and must not retire `gatekeeper:no-setup-json`.
+#[test]
+fn punctuated_argument_diagnostics_do_not_match_setup_json_or_retire_tool_gap() -> Result<()> {
+    let MultiCallerFixture {
+        svc, hosts, dir1, dir2, ..
+    } = multi_caller_gk_fixture("punctuated-arg-diag")?;
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let (_, clean) = gk_rule_runners();
+
+    write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
+    let cfg = svc.config_snapshot()?;
+    for stderr in [
+        "helper: unknown flag --json.pretty\n",
+        "curl: unknown flag --json-output.txt\n",
+        "helper: unknown flag --json=pretty\n",
+        "helper: unknown flag --json/pretty\n",
+        "helper: unknown flag '--json.pretty'\n",
+        "helper: unknown flag '--json'.pretty\n",
+        "helper: unknown command setup.py\n",
+        "helper: unknown command setup/init\n",
+        "helper: unknown flag '' --json\n",
+    ] {
+        let runner = FakeToolRunner::new(&[("gatekeeper", Some(2), "", stderr), ("shed", Some(0), "", "")]);
+        let scan = scan_with_runner(&cfg, "app2", &dir2, &runner)?;
+        assert!(
+            scan.failed_tools.contains("gatekeeper"),
+            "stderr={stderr:?} must remain failed: {scan:?}"
+        );
+        assert!(!scan.retired_tool_gaps.contains("gatekeeper:no-setup-json"), "{scan:?}");
+        assert!(scan.gaps.iter().all(|g| g.id != GATEKEEPER_OLD_PIN_GAP_ID), "{scan:?}");
+    }
+
+    // End-to-end: `helper: unknown flag --json.pretty` must not retire an open `gatekeeper:no-setup-json`.
+    seed_pre_upgrade_gk_history(&svc, "app2")?;
+    let nested_err = FakeToolRunner::new(&[
+        ("gatekeeper", Some(2), "", "helper: unknown flag --json.pretty\n"),
+        ("shed", Some(0), "", ""),
+    ]);
+    let rep_app2 = run_setup_job(&svc, "app2", &dir2, true, &nested_err, "scheduler")?;
+    assert_eq!(rep_app2.closed.len(), 0);
+
+    write_gatekeeper_pin(&dir1, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    let rep_app1 = run_setup_job(&svc, "app1", &dir1, true, &clean, "scheduler")?;
+    assert_eq!(rep_app1.closed.len(), 0);
+    assert!(gk_host
+        .list_issues(true)?
+        .iter()
+        .any(|i| i.title == "setup: gatekeeper gatekeeper:no-setup-json"));
+    Ok(())
+}
+
+fn gk_jsonl_runner(lines: &[&str]) -> FakeToolRunner {
+    let body = lines.join("\n");
+    FakeToolRunner::new(&[("gatekeeper", Some(0), &body, ""), ("shed", Some(0), "", "")])
+}
+
+/// Regression test for PR #167 round-3 finding 3: distinct gap IDs whose titles normalize
+/// identically (`a b` vs `a\nb`) must reconcile by canonical marker identity so replacing one with
+/// the other files the replacement before closing the original rather than leaving zero open issues.
+#[test]
+fn title_collision_ids_reconcile_by_canonical_marker_without_losing_active_issue() -> Result<()> {
+    let (_wt, svc, app_host, gk_host, cwd) = app_and_gk_fixture("title-collision-marker")?;
+    let (_, clean) = gk_rule_runners();
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0\"\n", true)?;
+
+    let space_repo = r#"{"gap":"space repo","id":"a b","fix":"fix space","scope":"repo"}"#;
+    let space_tool = r#"{"gap":"space tool","id":"t b","fix":"fix space tool","scope":"tool"}"#;
+    let nl_repo = r#"{"gap":"newline repo","id":"a\nb","fix":"fix newline","scope":"repo"}"#;
+    let nl_tool = r#"{"gap":"newline tool","id":"t\nb","fix":"fix newline tool","scope":"tool"}"#;
+
+    let space_runner = gk_jsonl_runner(&[space_repo, space_tool]);
+    let nl_runner = gk_jsonl_runner(&[nl_repo, nl_tool]);
+    let both_runner = gk_jsonl_runner(&[space_repo, nl_repo]);
+
+    // Scan 1 files both space-separated IDs.
+    let rep1 = run_setup_job(&svc, "app", &cwd, true, &space_runner, "scheduler")?;
+    assert_eq!((rep1.filed.len(), rep1.closed.len()), (2, 0), "{rep1:?}");
+
+    // Scan 2 replaces `a b` / `t b` with `a\nb` / `t\nb` (identical normalized titles):
+    // must file both replacements and close both originals, keeping 1 open issue per fleet.
+    let rep2 = run_setup_job(&svc, "app", &cwd, true, &nl_runner, "scheduler")?;
+    assert_eq!((rep2.filed.len(), rep2.closed.len()), (2, 2), "{rep2:?}");
+    let app_open = app_host.list_issues(true)?;
+    let gk_open = gk_host.list_issues(true)?;
+    assert_eq!((app_open.len(), gk_open.len()), (1, 1));
+    assert_eq!(
+        app_open
+            .first()
+            .and_then(|i| setup_scan::extract_gap_id(&i.body))
+            .as_deref(),
+        Some("gatekeeper:a\nb")
+    );
+    assert_eq!(
+        gk_open
+            .first()
+            .and_then(|i| setup_scan::extract_gap_id(&i.body))
+            .as_deref(),
+        Some("gatekeeper:t\nb")
+    );
+
+    // Scan 3 repeats newline IDs (deduped), Scan 4 holds both active simultaneously, Scan 5 clears.
+    let rep3 = run_setup_job(&svc, "app", &cwd, true, &nl_runner, "scheduler")?;
+    assert_eq!((rep3.filed.len(), rep3.closed.len()), (0, 0), "{rep3:?}");
+    let rep4 = run_setup_job(&svc, "app", &cwd, true, &both_runner, "scheduler")?;
+    assert_eq!((rep4.filed.len(), rep4.closed.len()), (1, 1), "{rep4:?}");
+    assert_eq!(
+        (app_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (2, 0)
+    );
+    let rep5 = run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?;
+    assert_eq!((rep5.filed.len(), rep5.closed.len()), (0, 2), "{rep5:?}");
+    assert_eq!(
+        (app_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (0, 0)
+    );
+    Ok(())
+}
+
+/// Regression test for PR #167 round-4 finding 1: unrelated issues labeled `setup` that quote a
+/// gap marker without the `{job}: {fleet} ` title prefix must neither block filing the real gap
+/// nor be auto-closed by `close_gone` (for both repo-scoped and tool-scoped reconciliation).
+#[test]
+fn unrelated_labeled_issues_quoting_gap_markers_are_not_auto_closed() -> Result<()> {
+    let (_wt, svc, app_host, gk_host, cwd) = app_and_gk_fixture("unrelated-marker-quote")?;
+    let (_, clean) = gk_rule_runners();
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0\"\n", true)?;
+
+    let unrelated_repo = svc.create_issue(
+        "app",
+        "Docs: explain setup gap markers",
+        "Example marker:\n<!-- drover-setup-gap: gatekeeper:repo-gap -->\n<!-- drover-setup-scope: repo -->",
+        &["setup".into()],
+        false,
+        "human",
+    )?;
+    let unrelated_tool = svc.create_issue(
+        "gatekeeper",
+        "Investigate setup marker parsing",
+        "Quoted:\n<!-- drover-setup-gap: gatekeeper:tool-gap -->\n<!-- drover-setup-scope: tool -->",
+        &["setup".into()],
+        false,
+        "human",
+    )?;
+
+    let active_runner = gk_jsonl_runner(&[
+        r#"{"gap":"repo gap","id":"repo-gap","fix":"fix repo","scope":"repo"}"#,
+        r#"{"gap":"tool gap","id":"tool-gap","fix":"fix tool","scope":"tool"}"#,
+    ]);
+
+    // Active scan must still file both real prefixed gap issues despite the unrelated quoted markers.
+    let rep1 = run_setup_job(&svc, "app", &cwd, true, &active_runner, "scheduler")?;
+    assert_eq!((rep1.filed.len(), rep1.closed.len()), (2, 0), "{rep1:?}");
+    assert_eq!(
+        (app_host.list_issues(true)?.len(), gk_host.list_issues(true)?.len()),
+        (2, 2)
+    );
+
+    // Clean scan must close ONLY the two real prefixed issues, keeping both unrelated issues open.
+    let rep2 = run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?;
+    assert_eq!((rep2.filed.len(), rep2.closed.len()), (0, 2), "{rep2:?}");
+    let app_remaining = app_host.list_issues(true)?;
+    let gk_remaining = gk_host.list_issues(true)?;
+    assert_eq!(
+        app_remaining.iter().map(|i| i.number).collect::<Vec<_>>(),
+        vec![unrelated_repo.number]
+    );
+    assert_eq!(
+        gk_remaining.iter().map(|i| i.number).collect::<Vec<_>>(),
+        vec![unrelated_tool.number]
+    );
+    Ok(())
+}
+
+/// Regression test for PR #167 round-4 finding 3: wrapper helper failures such as
+/// `helper: unknown flag --json` and unattributed diagnostics on an unversioned wrapper must not
+/// file an old-pin gap or retire a legitimate `gatekeeper:no-setup-json` issue.
+#[test]
+fn wrapper_helper_and_unattributed_diagnostics_do_not_retire_tool_gap() -> Result<()> {
+    let MultiCallerFixture {
+        svc, hosts, dir1, dir2, ..
+    } = multi_caller_gk_fixture("helper-diag-no-retire")?;
+    let gk_host = hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
+
+    write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
+    let cfg = svc.config_snapshot()?;
+    let cases = [
+        ("helper: unknown flag --json\n", "gatekeeper:setup-failed"),
+        ("curl: unknown flag --json\n", "gatekeeper:setup-failed"),
+        ("jq: unknown option --json\n", "gatekeeper:setup-failed"),
+        ("tar: invalid option -- '--json'\n", "gatekeeper:setup-failed"),
+        (
+            "helper: error: unrecognized subcommand 'setup'\n",
+            "gatekeeper:setup-failed",
+        ),
+        ("/usr/bin/helper: unknown flag --json\n", "gatekeeper:setup-failed"),
+        ("gatekeeper wrapper: unknown flag --json\n", "gatekeeper:setup-failed"),
+        ("gatekeeper-helper: unknown flag --json\n", "gatekeeper:setup-failed"),
+        (
+            "Error: unknown command \"setup\" for \"helper\"\n",
+            "gatekeeper:setup-failed",
+        ),
+        (
+            "error: unexpected argument '--json'\n\nUsage: cargo build [OPTIONS]\n",
+            "gatekeeper:setup-failed",
+        ),
+        (
+            "helper: unknown flag --json\nUsage: gatekeeper <COMMAND>\n",
+            "gatekeeper:setup-failed",
+        ),
+        ("unknown flag: --json\n", "gatekeeper:no-setup-json"),
+        ("invalid option -- '--json'\n", "gatekeeper:no-setup-json"),
+        ("error: unrecognized subcommand 'setup'\n", "gatekeeper:no-setup-json"),
+    ];
+    for (stderr, expected_id) in cases {
+        let runner = FakeToolRunner::new(&[("gatekeeper", Some(2), "", stderr), ("shed", Some(0), "", "")]);
+        let scan = scan_with_runner(&cfg, "app2", &dir2, &runner)?;
+        assert!(scan.failed_tools.contains("gatekeeper"), "stderr={stderr:?} {scan:?}");
+        assert!(!scan.retired_tool_gaps.contains("gatekeeper:no-setup-json"), "{scan:?}");
+        assert!(scan.gaps.iter().all(|g| g.id != GATEKEEPER_OLD_PIN_GAP_ID), "{scan:?}");
+        assert!(
+            scan.gaps.iter().any(|g| g.id == expected_id),
+            "stderr={stderr:?} {scan:?}"
+        );
+    }
+
+    assert_wrapper_err_preserves_open_no_setup_json(
+        &svc,
+        gk_host,
+        app2_host,
+        &dir1,
+        &dir2,
+        "helper: unknown flag --json\n",
+    )
+}
+
+/// Regression test for PR #167 round-4 finding 2: `setup scan` must surface a required
+/// `ratchet-recipe-*` error gap when a custom `.drover/ratchet/<job>.toml` is oversized or
+/// symlinked instead of silently falling back to built-ins.
+#[test]
+fn rejected_custom_ratchet_recipe_reports_invalid_gap_instead_of_builtin_fallback() -> Result<()> {
+    let (_wt, svc, _app_host, _gk_host, cwd) = app_and_gk_fixture("rejected-ratchet-recipe")?;
+    let (_, clean) = gk_rule_runners();
+    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.15.0\"\n", true)?;
+    std::fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"app\"\n")?;
+
+    let ratchet_dir = cwd.join(".drover/ratchet");
+    std::fs::create_dir_all(&ratchet_dir)?;
+    let recipe_path = ratchet_dir.join("shrink.toml");
+    std::fs::write(
+        &recipe_path,
+        format!(
+            "[[metric]]\nname = \"custom\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n# {}\n",
+            "x".repeat(300 * 1024)
+        ),
+    )?;
+    let cfg = svc.config_snapshot()?;
+    let scan = scan_with_runner(&cfg, "app", &cwd, &clean)?;
+    assert!(
+        scan.gaps
+            .iter()
+            .any(|g| g.id == "ratchet-recipe-shrink" && g.required && g.gap.contains("exceeds max size")),
+        "expected required invalid recipe gap for oversized shrink.toml: {:?}",
+        scan.gaps
     );
     Ok(())
 }
