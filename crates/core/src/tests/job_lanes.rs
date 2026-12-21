@@ -4,6 +4,7 @@ use super::{acted, demo_service, finish, DummyWorktree};
 use crate::config::{Config, ProviderKind, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
+use crate::host::RepoHost;
 use crate::ops::JobRunReport;
 use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner};
@@ -55,6 +56,33 @@ fn lane_ended_events(svc: &DroverService) -> Result<Vec<serde_json::Value>> {
         .filter(|e| e.kind == "lane-ended")
         .map(|e| e.data)
         .collect())
+}
+
+#[test]
+fn a_paused_repo_keeps_the_review_verdict_and_waits_to_merge_until_resume() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Add widget", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    svc.set_repo_paused("demo", true, "test")?;
+    assert_eq!(lanes.list_lanes(None)?.len(), 1);
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    lanes.with_state(|s| s.fail_read = true)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(lanes.list_lanes(None)?.len(), 1);
+    lanes.with_state(|s| s.fail_read = false)?;
+    svc.drive_now(None, "test")?;
+    assert_eq!(lanes.list_lanes(None)?, Vec::new());
+    let queue = svc.queue_list(Some("demo"), false)?;
+    assert_eq!(queue.first().and_then(|q| q.last_verdict.as_deref()), Some("PASS"));
+    assert!(queue.iter().all(|q| q.lane.is_none()));
+    assert!(host.with_state(|h| h.merged_prs.is_empty())?);
+    svc.set_repo_paused("demo", false, "test")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "merged PR"));
+    assert_eq!(lanes.with_state(|s| s.spawned.len())?, 1);
+    Ok(())
 }
 
 #[test]
@@ -238,6 +266,33 @@ fn backdate_job(svc: &DroverService, lane: &str, secs: i64) -> Result<()> {
 
 fn assert_no_lane_ended(svc: &DroverService) -> Result<()> {
     assert_eq!(lane_ended_events(svc)?, Vec::<serde_json::Value>::new());
+    Ok(())
+}
+
+#[test]
+fn a_paused_job_waits_for_the_turn_to_finish_even_past_the_stall_timeout() -> Result<()> {
+    let (svc, _, lanes) = demo_service(three_jobs(1))?;
+    svc.run_due_jobs(false, Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let name = "drv-demo-job-audit";
+    backdate_job(&svc, name, 2000)?;
+    svc.set_repo_paused("demo", true, "test")?;
+    svc.drive_now(None, "test")?;
+    let mut stale = lanes
+        .list_lanes(None)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("removed active job"))?;
+    stale.state = "done".into();
+    assert!(!crate::shed::close_paused_lane(lanes.as_ref(), "demo", &stale)?);
+    finish(&lanes, name, "finished audit")?;
+    svc.set_repo_paused("demo", true, "test")?;
+    assert_eq!(lanes.list_lanes(None)?, Vec::new());
+    let ended = lane_ended_events(&svc)?;
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        ended.first().and_then(|e| e.get("tail")?.as_str()),
+        Some("finished audit")
+    );
     Ok(())
 }
 

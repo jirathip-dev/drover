@@ -248,6 +248,28 @@ pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
 }
 
+/// Shed's listing is owner-filtered. Never infer ownership from the name or idleness from an unknown state.
+pub(crate) fn paused_candidate(lane: &LaneInfo, repo: &str) -> bool {
+    lane.repo.as_deref() == Some(repo) && is_drover_lane_name(&lane.name) && is_reapable_lane_state(&lane.state)
+}
+
+/// A paused lane may have resumed or been replaced since the sweep took its snapshot.
+pub(crate) fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneInfo) -> Result<bool> {
+    let current = lanes.list_lanes(Some(repo))?;
+    if !current.iter().any(|now| {
+        now.name == lane.name
+            && now.issue == lane.issue
+            && now.role == lane.role
+            && now.cwd == lane.cwd
+            && now.since == lane.since
+            && paused_candidate(now, repo)
+    }) {
+        return Ok(false);
+    }
+    lanes.close_lane(&lane.name)?;
+    Ok(true)
+}
+
 /// Extract `(model, effort, tok_s)` from Shed's optional ACP session telemetry.
 fn acp_session_telemetry(
     session: Option<&shed_client::proto::AcpSession>,
@@ -863,6 +885,69 @@ mod tests {
                 "{expected_state} must not be reapable"
             );
         }
+        Ok(())
+    }
+
+    fn seed_paused_lane(server: &Server, name: &str, state: Life, labels: BTreeMap<String, String>) -> Result<()> {
+        seed_terminal(server, name, labels)?;
+        server.with(|w| {
+            let term = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            term.flow = flow(state);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pause_drive_and_housekeep_reap_only_idle_owned_lanes_without_starting_work() -> Result<()> {
+        use crate::config::{Config, RepoConfig};
+        use crate::drive::GitWorktreeManager;
+        use crate::host::fake::FakeHost;
+        use std::sync::Arc;
+
+        let server = Server::start()?;
+        let work_dir = server.socket().with_extension("work");
+        let runner = Arc::new(ShedRunner::new(server.socket()));
+        let mut cfg = Config {
+            work_dir: work_dir.clone(),
+            derived_data_max_age_hours: 0,
+            ..Config::default()
+        };
+        cfg.repo.insert("plush".into(), RepoConfig::default());
+        let store = crate::db::Store::open_memory()?;
+        store.queue_add("plush", 51, Some("waiting"), None, "test")?;
+        let svc = crate::DroverService::with_components(
+            cfg,
+            store,
+            runner.clone(),
+            Arc::new(GitWorktreeManager { work_dir }),
+            Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        );
+        let seed = |name, state| seed_paused_lane(&server, name, state, drover_labels());
+        seed("drv-plush-50-fix", Life::Asleep)?;
+        seed("drv-plush-51-impl", Life::Running)?;
+        seed("manual", Life::Done)?;
+        for (key, value) in [(OWNER_LABEL_KEY, "elsewhere"), ("repo", "other")] {
+            let mut labels = drover_labels();
+            labels.insert(key.into(), value.into());
+            seed_paused_lane(&server, &format!("drv-{value}"), Life::Done, labels)?;
+        }
+        let exists = |name: &str| server.with(|w| w.terminal(name).is_ok());
+        svc.set_repo_paused("plush", true, "test")?;
+        assert!(!exists("drv-plush-50-fix"));
+        seed("drv-plush-52-fix", Life::Done)?;
+        seed("drv-plush-53-fix", Life::Gone)?;
+        assert!(svc.drive_now(Some("plush"), "test")?.is_empty());
+        assert!(!exists("drv-plush-52-fix") && !exists("drv-plush-53-fix"));
+        seed("drv-plush-54-fix", Life::Exited)?;
+        svc.housekeep("test")?;
+        assert!(!exists("drv-plush-54-fix"));
+        for kept in ["manual", "drv-elsewhere", "drv-other", "drv-plush-51-impl"] {
+            assert!(exists(kept), "removed {kept}");
+        }
+        assert!(!server
+            .seen()
+            .iter()
+            .any(|(m, _)| matches!(m, Method::Run | Method::Send)));
         Ok(())
     }
 

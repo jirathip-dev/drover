@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Pausing a repo now closes finished Shed lanes and keeps completed review results. Drive and housekeeping
+  also collect lanes that finish during the pause, leaving active turns alone (#153).
 - Check commands run with drover's own `PATH` first, even after a login profile reorders it (macOS `path_helper`
   put the system `python3` ahead of Homebrew's) (#50).
 

@@ -13,7 +13,7 @@ use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::model::LaneInfo;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
-use crate::shed::{lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::shed::{close_paused_lane, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
@@ -942,11 +942,8 @@ fn is_job_lane(lane: &LaneInfo) -> bool {
 }
 
 /// Scrub and trim the end of a job lane's output for its `lane-ended` event.
-fn format_job_tail(cfg: &Config, repo: &str, raw_tail: &str) -> String {
-    let scrubbed = cfg
-        .repo
-        .get(repo)
-        .map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
+fn format_job_tail(cfg: Option<&RepoConfig>, raw_tail: &str) -> String {
+    let scrubbed = cfg.map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
     let trimmed = scrubbed.trim();
     let skip = trimmed.chars().count().saturating_sub(1200);
     trimmed.chars().skip(skip).collect()
@@ -983,7 +980,7 @@ fn reap_stalled_job_lane(
     if lanes.close_lane(&lane.name).is_err() {
         return Ok(false);
     }
-    let tail = format_job_tail(cfg, repo, &raw_tail);
+    let tail = format_job_tail(cfg.repo.get(repo), &raw_tail);
     store.with(|s| {
         s.lane_watch_forget(&lane.name)?;
         s.append_event(
@@ -999,6 +996,42 @@ fn reap_stalled_job_lane(
                 "reason": "stalled",
                 "silent_secs": silent_secs,
                 "empty_log": empty_log,
+                "tail": tail,
+            }),
+        )
+    })?;
+    Ok(true)
+}
+
+/// Keep the scrubbed job result even when pausing the repo closes the lane.
+pub(crate) fn finish_job_lane(
+    cfg: Option<&RepoConfig>,
+    lanes: &dyn LaneRunner,
+    store: StoreAccess<'_>,
+    lane: &LaneInfo,
+    actor: &str,
+) -> Result<bool> {
+    let repo = lane.repo.as_deref().unwrap_or("drover");
+    let raw = lanes.read_lane(&lane.name, 120).unwrap_or_default();
+    if cfg.is_some_and(|r| r.paused) {
+        if !close_paused_lane(lanes, repo, lane).unwrap_or(false) {
+            return Ok(false);
+        }
+    } else if lanes.close_lane(&lane.name).is_err() {
+        return Ok(false);
+    }
+    let tail = format_job_tail(cfg, &raw);
+    store.with(|s| {
+        s.append_event(
+            repo,
+            None,
+            "lane-ended",
+            actor,
+            &json!({
+                "lane": lane.name,
+                "job": lane.role,
+                "state": lane.state,
+                "exit": lane.exit,
                 "tail": tail,
             }),
         )
@@ -1030,34 +1063,20 @@ pub(crate) fn harvest_job_lanes(
 
     let mut closed = Vec::new();
     for lane in listed.iter().filter(|l| is_job_lane(l)) {
+        let repo = lane.repo.as_deref().unwrap_or("drover");
+        let rcfg = cfg.repo.get(repo);
+        if rcfg.is_some_and(|r| r.paused) && !paused_candidate(lane, repo) {
+            continue;
+        }
         if lane.is_live() {
             if reap_stalled_job_lane(cfg, lanes, store, lane, now, actor)? {
                 closed.push(lane.name.clone());
             }
             continue;
         }
-        let raw_tail = lanes.read_lane(&lane.name, 120).unwrap_or_default();
-        if lanes.close_lane(&lane.name).is_err() {
-            continue;
+        if finish_job_lane(rcfg, lanes, store, lane, actor)? {
+            closed.push(lane.name.clone());
         }
-        let repo = lane.repo.as_deref().unwrap_or("drover");
-        let tail = format_job_tail(cfg, repo, &raw_tail);
-        store.with(|s| {
-            s.append_event(
-                repo,
-                None,
-                "lane-ended",
-                actor,
-                &json!({
-                    "lane": lane.name,
-                    "job": lane.role,
-                    "state": lane.state,
-                    "exit": lane.exit,
-                    "tail": tail,
-                }),
-            )
-        })?;
-        closed.push(lane.name.clone());
     }
     Ok(closed)
 }

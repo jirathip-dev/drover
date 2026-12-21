@@ -12,7 +12,7 @@ use crate::model::{
     FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
-use crate::shed::{is_drover_lane_name, provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook;
 use anyhow::{anyhow, Result};
@@ -247,6 +247,9 @@ impl DroverService {
                 &serde_json::json!({ "paused": paused }),
             )
         })?;
+        if paused {
+            self.harvest_paused(Some(repo_name), actor);
+        }
         let snap = self.status()?;
         snap.repos
             .into_iter()
@@ -1011,6 +1014,73 @@ impl DroverService {
         self.host(repo)?.pr_diff(pr_number)
     }
 
+    /// Pausing and housekeeping must not race a drive reading the same verdict. A busy drive defers this
+    /// best-effort cleanup to the next tick. Only pass paused targets from the same config snapshot.
+    fn harvest_paused(&self, only: Option<&str>, actor: &str) {
+        let Ok(_guard) = self
+            .drive_lock
+            .as_deref()
+            .map(|p| acquire_drive_lock(p, std::time::Duration::ZERO))
+            .transpose()
+        else {
+            return;
+        };
+        let Ok(cfg) = self.read_cfg() else { return };
+        let Ok(listed) = self.lanes.list_lanes(only) else {
+            return;
+        };
+        for (name, rcfg) in &cfg.repo {
+            if !rcfg.paused || only.is_some_and(|r| r != name) || !listed.iter().any(|l| paused_candidate(l, name)) {
+                continue;
+            }
+            if let Err(e) = self.drive_one(&cfg, name, rcfg, None, actor) {
+                drop(self.append_event(
+                    name,
+                    None,
+                    "paused-harvest-failed",
+                    actor,
+                    &serde_json::json!({"error": e.to_string()}),
+                ));
+            }
+        }
+    }
+
+    fn drive_one(
+        &self,
+        cfg_all: &Config,
+        name: &str,
+        cfg: &RepoConfig,
+        heavy: Option<&mut HeavySlots>,
+        actor: &str,
+    ) -> Result<DriveReport> {
+        let host = self.host(name)?;
+        let mut opened = Vec::new();
+        // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
+        // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
+        let rep = drive_repo_with_context(
+            name,
+            cfg,
+            StoreAccess::Locked(&self.store),
+            host.as_ref(),
+            self.lanes.as_ref(),
+            self.worktrees.as_ref(),
+            actor,
+            &cfg_all.host_tools,
+            cfg_all.policy_file.as_deref(),
+            LaneAccounts {
+                default: cfg_all.default_account.as_deref(),
+                rotation: &cfg_all.accounts,
+            },
+            heavy,
+            &mut opened,
+        );
+        // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
+        for ask in &opened {
+            self.push_notify(name, PushMessage::for_ask(ask));
+        }
+        rep
+    }
+
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
         let wait = std::time::Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
@@ -1062,7 +1132,7 @@ impl DroverService {
         let mut reports = Vec::new();
         for name in targets {
             let cfg = cfg_all.repo(&name)?;
-            if cfg.paused {
+            if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, &name)) {
                 continue;
             }
             let mut effective_cfg = cfg.clone();
@@ -1070,31 +1140,13 @@ impl DroverService {
             if serial_busy {
                 effective_cfg.max_in_flight = 0;
             }
-            let host = self.host(&name)?;
-            let mut opened = Vec::new();
-            // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
-            // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
-            let rep = drive_repo_with_context(
+            let rep = self.drive_one(
+                &cfg_all,
                 &name,
                 &effective_cfg,
-                StoreAccess::Locked(&self.store),
-                host.as_ref(),
-                self.lanes.as_ref(),
-                self.worktrees.as_ref(),
-                actor,
-                &cfg_all.host_tools,
-                cfg_all.policy_file.as_deref(),
-                LaneAccounts {
-                    default: cfg_all.default_account.as_deref(),
-                    rotation: &cfg_all.accounts,
-                },
                 cfg.heavy.then_some(&mut heavy_slots),
-                &mut opened,
+                actor,
             );
-            // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
-            for ask in &opened {
-                self.push_notify(&name, PushMessage::for_ask(ask));
-            }
             // One repo's failure is logged and skipped so the other repos still drive.
             let mut rep = match rep {
                 Ok(rep) => rep,
@@ -1109,6 +1161,9 @@ impl DroverService {
                     continue;
                 }
             };
+            if cfg.paused {
+                continue;
+            }
             // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
             if let Some((dir, synced)) = crate::ui_sync::check(&cfg_all, &name) {
                 match self.with_store(|s| crate::ui_sync::record(s, &name, actor, &dir, &synced)) {
@@ -1340,6 +1395,9 @@ impl DroverService {
         let mut rep =
             crate::ops::housekeep_with_access(&cfg_all, StoreAccess::Locked(&self.store), live_cwds.as_deref(), actor)?;
         rep.harvested_job_lanes = harvested;
+        if cfg_all.repo.values().any(|r| r.paused) {
+            self.harvest_paused(None, actor);
+        }
         Ok(rep)
     }
 

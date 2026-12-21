@@ -13,7 +13,7 @@ use crate::model::{
     FLEET_SCOPE, PARK_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
-use crate::shed::{default_lane_name, lane_mcp_servers, LaneRunner, SpawnSpec};
+use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::SpikeCtx;
 use crate::worktree::{
     branch_facts, ensure_issue_worktree, ensure_job_worktree, run_check_command, update_branch, BranchFacts,
@@ -1155,6 +1155,47 @@ pub fn drive_repo(
     )
 }
 
+/// Keep only tracked, finished lanes for normal harvesting. Orphans have no queue row to consume their result.
+fn paused_entries(
+    repo: &str,
+    cfg: &RepoConfig,
+    lanes: &dyn LaneRunner,
+    listed: &[LaneInfo],
+    entries: &mut Vec<QueueEntry>,
+    store: StoreAccess<'_>,
+    actor: &str,
+) -> Result<()> {
+    let idle: HashMap<_, _> = listed
+        .iter()
+        .filter(|l| paused_candidate(l, repo))
+        .map(|l| (l.name.as_str(), l))
+        .collect();
+    let tracked: HashSet<_> = entries.iter().filter_map(|e| e.lane.as_deref()).collect();
+    for (&name, &lane) in &idle {
+        if lane.issue == Some(0) {
+            crate::ops::finish_job_lane(Some(cfg), lanes, store, lane, actor)?;
+        } else if !tracked.contains(name) && close_paused_lane(lanes, repo, lane)? {
+            store.with(|s| {
+                s.lane_watch_forget(name)?;
+                s.append_event(
+                    repo,
+                    lane.issue,
+                    "lane-ended",
+                    actor,
+                    &json!({"lane": name, "state": lane.state, "reason": "paused"}),
+                )
+            })?;
+        }
+    }
+    entries.retain(|e| {
+        e.lane
+            .as_deref()
+            .and_then(|name| idle.get(name))
+            .is_some_and(|lane| lane.issue == Some(e.issue))
+    });
+    Ok(())
+}
+
 /// Drive `repo_name`, acquiring `store` only around SQLite operations so slow checks, git, shed, and host HTTP calls
 /// never block concurrent API writes. Newly opened asks are appended to `opened_asks` so the caller can push them
 /// without diffing `list_asks` across concurrent writes.
@@ -1181,13 +1222,21 @@ pub(crate) fn drive_repo_with_context(
         ..DriveReport::default()
     };
 
-    if cfg.paused {
-        return Ok(report);
-    }
-
     let mut entries = store.with(|s| s.queue_list(Some(repo_name), true))?;
-    let all_prs = host.list_prs(false)?;
+    let mut all_prs = if cfg.paused { Vec::new() } else { host.list_prs(false)? };
     let live_lanes = lanes.list_lanes(Some(repo_name)).unwrap_or_default();
+    if cfg.paused {
+        paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
+        if entries.is_empty() {
+            return Ok(report);
+        }
+        if entries
+            .iter()
+            .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
+        {
+            all_prs = host.list_prs(false)?;
+        }
+    }
 
     let ctx = LaneCtx {
         repo_name,
@@ -1251,7 +1300,17 @@ pub(crate) fn drive_repo_with_context(
         };
         // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
         // opened ask and its `WaitingAsk` queue update.
-        drop(lanes.close_lane(&lane_name));
+        if cfg.paused {
+            // A transient read failure must not consume a verdict or stage note that is still available.
+            if read.is_err() && lane.state != "gone" && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix) {
+                continue;
+            }
+            if !close_paused_lane(lanes, repo_name, lane)? {
+                continue;
+            }
+        } else {
+            drop(lanes.close_lane(&lane_name));
+        }
         entry.lane = None;
         entry.updated_at = Store::now_ts();
         if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
@@ -1328,6 +1387,11 @@ pub(crate) fn drive_repo_with_context(
             }
             store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
         }
+    }
+
+    // Keep completed verdicts and stage notes, but never nudge, spawn, check or land while paused.
+    if cfg.paused {
+        return Ok(report);
     }
 
     // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
