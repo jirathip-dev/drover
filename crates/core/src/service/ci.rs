@@ -3,10 +3,11 @@
 use super::{acquire_drive_lock, open_job_lock_file, DriveReport, DroverService, PushMessage, RepoConfig};
 use crate::db::ExpectedPrState;
 use crate::drive::checks::{Check, Reservation};
+use crate::lockfile::LockGuard;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -45,13 +46,16 @@ impl Slot {
         }
         let mut file = open_job_lock_file(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                drop(LockGuard::new(file));
+                Ok(None)
+            }
             Err(TryLockError::WouldBlock) => Ok(Some(serde_json::from_reader(&mut file)?)),
             Err(TryLockError::Error(err)) => Err(err.into()),
         }
     }
 
-    fn claim(&self, claim: Reservation) -> Result<Option<File>> {
+    fn claim(&self, claim: Reservation) -> Result<Option<LockGuard>> {
         let mut local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         ensure!(
             !self.shutting_down.load(Ordering::Acquire),
@@ -59,11 +63,12 @@ impl Slot {
         );
         ensure!(local.is_none(), "local check worker busy");
         let file = if let Some(path) = &self.path {
-            let mut file = open_job_lock_file(path)?;
+            let file = open_job_lock_file(path)?;
             file.try_lock().map_err(|e| anyhow!("claim CI worker: {e}"))?;
-            file.set_len(0)?;
-            serde_json::to_writer(&mut file, &claim)?;
-            Some(file)
+            let guard = LockGuard::new(file);
+            guard.file().set_len(0)?;
+            serde_json::to_writer(guard.file(), &claim)?;
+            Some(guard)
         } else {
             None
         };
@@ -91,7 +96,7 @@ impl Slot {
 /// The worker and its checkout stay reserved until publication or any early exit, including unwind.
 struct Lease {
     svc: Arc<DroverService>,
-    file: Option<File>,
+    file: Option<LockGuard>,
     wake: bool,
 }
 
@@ -109,7 +114,7 @@ impl Drop for Lease {
 }
 
 impl DroverService {
-    pub(super) fn drive_guard(&self) -> Result<Option<File>> {
+    pub(super) fn drive_guard(&self) -> Result<Option<LockGuard>> {
         self.drive_lock
             .as_deref()
             .map(|p| {
@@ -141,14 +146,14 @@ impl DroverService {
         );
     }
 
-    pub(crate) fn maintenance_guard(&self) -> Result<Option<File>> {
+    pub(crate) fn maintenance_guard(&self) -> Result<Option<LockGuard>> {
         self.drive_lock
             .as_deref()
             .map(|p| acquire_drive_lock(p, Duration::ZERO))
             .transpose()
     }
 
-    pub(crate) fn protect_ci_cleanup(&self) -> Result<Option<File>> {
+    pub(crate) fn protect_ci_cleanup(&self) -> Result<Option<LockGuard>> {
         let guard = self.maintenance_guard()?;
         ensure!(
             self.ci.current()?.is_none(),
@@ -210,9 +215,12 @@ impl DroverService {
         // The dispatcher's remaining repositories can outlast a CLI drive timeout. Queue for
         // publication without holding a store lock so a finished build is not run all over again.
         let guard = self.drive_lock.as_deref().map(open_job_lock_file).transpose()?;
-        if let Some(file) = &guard {
+        let _guard = if let Some(file) = guard {
             file.lock()?;
-        }
+            Some(LockGuard::new(file))
+        } else {
+            None
+        };
         let repo = check.entry.repo.clone();
         let live = self.read_cfg()?;
         let current = live.repo(&repo)?;
