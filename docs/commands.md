@@ -131,6 +131,11 @@ On macOS the jobs are LaunchAgent plists, on Linux `systemctl --user` units. `de
 `drover serve`, kept alive and logging to `serve.log` beside the state DB. `dev.drover.backup` runs
 `drover backup stream` when `[backup]` is set. A job file with other contents is kept unless you pass `--force`.
 
+GitHub `ci` compares a staging push with the previous tip from the push event, including every
+commit delivered together. A missing, unrelated or empty range runs the full regular checks, as
+does every main push. Pull requests use their base, head and body. The Actions summary names the
+tested commit and lists each gate's result. Scheduled checks keep their own workflow.
+
 After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`,
 `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`; a push to
 `staging` publishes the prerelease `build-staging-<sha7>`. `self-update`:
