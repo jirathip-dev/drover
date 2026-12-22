@@ -1807,43 +1807,132 @@ fn live_editor_keeps_a_briefly_clean_checkout_or_a_detached_local_commit() -> Re
 }
 
 #[test]
-fn clean_or_dirty_pending_git_operations_block_the_update_and_keep_their_state() -> Result<()> {
-    let markers = [
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-apply",
-        "rebase-merge",
-        "sequencer",
-        "BISECT_START",
-        "index.lock",
-    ];
-    for (n, marker) in markers.into_iter().enumerate() {
-        let clean = n % 2 == 0;
-        let Interrupted { tmp, wt, svc, head, .. } = ended_dirty_fix(&format!("op-{n}"))?;
-        if clean {
-            git(&wt, &["restore", "--source=HEAD", "--worktree", "--staged", "file"])?;
-            std::fs::remove_file(wt.join("notes"))?;
+fn pending_git_operations_block_updates_in_a_clean_worktree() -> Result<()> {
+    check_pending_operations("op-clean", true)
+}
+
+#[test]
+fn pending_git_operations_block_updates_in_a_dirty_worktree() -> Result<()> {
+    check_pending_operations("op-dirty", false)
+}
+
+#[test]
+fn pending_operation_reports_each_marker_in_a_linked_worktree() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("drover-update-op-markers-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    let (main, wt) = (tmp.join("main"), tmp.join("wt"));
+    std::fs::create_dir_all(&main)?;
+    git(&main, &["init", "-q", "-b", "staging"])?;
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "base"])?;
+    git(
+        &main,
+        &["worktree", "add", "-q", "-b", "issue-1", &wt.to_string_lossy()],
+    )?;
+    let head = git(&wt, &["rev-parse", "HEAD"])?;
+    let admin = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"])?);
+    let cfg = RepoConfig::default();
+    assert_eq!(crate::worktree::pending_operation(&cfg, &wt)?, None);
+    for marker in PENDING_MARKERS {
+        let (token, directory) = plant_marker(&admin, marker, &head)?;
+        assert_eq!(crate::worktree::pending_operation(&cfg, &wt)?, Some(marker), "{marker}");
+        clear_marker(&token, directory, &head)?;
+        assert_eq!(crate::worktree::pending_operation(&cfg, &wt)?, None, "{marker}");
+    }
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+/// Git state markers that block an update (see `PENDING_OPERATIONS` in the worktree module).
+const PENDING_MARKERS: [&str; 7] = [
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+    "BISECT_START",
+    "index.lock",
+];
+
+/// Create `marker` in the Git admin dir `admin` (a directory for rebase and sequencer state, else a file
+/// naming `head`), returning its path and whether it is a directory.
+fn plant_marker(admin: &Path, marker: &str, head: &str) -> Result<(PathBuf, bool)> {
+    let token = admin.join(marker);
+    let directory = marker.starts_with("rebase") || marker == "sequencer";
+    if directory {
+        std::fs::create_dir(&token)?;
+    } else {
+        std::fs::write(&token, format!("{head}\n"))?;
+    }
+    Ok((token, directory))
+}
+
+/// Remove a marker planted by [`plant_marker`], checking a file marker kept its contents.
+fn clear_marker(token: &Path, directory: bool, head: &str) -> Result<()> {
+    if directory {
+        std::fs::remove_dir(token)?;
+    } else {
+        assert_eq!(std::fs::read_to_string(token)?, format!("{head}\n"), "{token:?}");
+        std::fs::remove_file(token)?;
+    }
+    Ok(())
+}
+
+/// A registered linked worktree at the PR head of a PR that is behind `staging`, with no conflict.
+/// Dispatch checks pending Git operations before history or dirtiness, so no fix attempt is needed.
+fn stale_pr_checkout(tag: &str) -> Result<(PathBuf, PathBuf, crate::DroverService, String)> {
+    use crate::drive::GitWorktreeManager;
+    let (tmp, seed, work, cfg) = init_git_fixture(tag)?;
+    let base = push_change(&seed, "staging", "", "file", "base")?;
+    let head = push_change(&seed, "issue-1", &base, "file", "ours")?;
+    push_change(&seed, "staging", &base, "other", "theirs")?;
+    let wt = GitWorktreeManager { work_dir: work.clone() }.prepare("demo", &cfg, 1, "issue-1")?;
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head);
+    let (svc, host, _) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
+    let issue = host.create_issue("Repair", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    let pr = host.create_pr("Repair", "Closes #1", "issue-1", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha.clone_from(&head);
         }
-        let token = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"])?).join(marker);
-        if marker.starts_with("rebase") || marker == "sequencer" {
-            std::fs::create_dir(&token)?;
-        } else {
-            std::fs::write(&token, format!("{head}\n"))?;
-        }
+    })?;
+    Ok((tmp, wt, svc, head))
+}
+
+fn check_pending_operations(tag: &str, clean: bool) -> Result<()> {
+    let (tmp, wt, svc, head) = stale_pr_checkout(tag)?;
+    if !clean {
+        std::fs::write(wt.join("file"), "partially fixed")?;
+        git(&wt, &["add", "file"])?;
+        std::fs::write(wt.join("file"), "additional edits")?;
+        std::fs::write(wt.join("notes"), "untracked")?;
+    }
+    let admin = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"])?);
+    let index = git(&wt, &["ls-files", "--stage"])?;
+    let contents = std::fs::read(wt.join("file"))?;
+    // A blocked update leaves this checkout untouched, so it is reused for every marker.
+    for marker in PENDING_MARKERS {
+        let (token, directory) = plant_marker(&admin, marker, &head)?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         for kind in ["spawned fix", "update-conflict", "update-failed", "pure-update"] {
             assert!(!acted(&reports, kind), "{marker} {reports:?}");
         }
-        assert!(token.exists(), "{marker}");
         assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head, "{marker}");
-        let entries = svc.queue_list(Some("demo"), false)?;
-        let waiting = entries.first().and_then(|e| e.waiting.clone()).unwrap_or_default();
+        let waiting = waiting_of(&svc, 1)?;
         assert!(
-            waiting.starts_with("update blocked by local edits") && waiting.contains(marker),
+            waiting.starts_with("update blocked by local edits") && waiting.contains(&format!("({marker})")),
             "{marker} {waiting}"
         );
-        std::fs::remove_dir_all(tmp)?;
+        clear_marker(&token, directory, &head)?;
+        assert_eq!(std::fs::read(wt.join("file"))?, contents, "{marker}");
+        if clean {
+            assert!(!wt.join("notes").exists(), "{marker}");
+        } else {
+            assert_eq!(std::fs::read_to_string(wt.join("notes"))?, "untracked", "{marker}");
+        }
+        assert_eq!(git(&wt, &["ls-files", "--stage"])?, index, "{marker}");
     }
+    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
