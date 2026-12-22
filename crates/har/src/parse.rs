@@ -165,7 +165,7 @@ pub(crate) struct RawTimings {
 
 /// Parsed URL components without requiring external URL crates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedUrl {
+pub struct ParsedUrl {
     pub scheme: String,
     pub authority: String,
     pub host: String,
@@ -176,7 +176,7 @@ pub(crate) struct ParsedUrl {
 
 impl ParsedUrl {
     /// Parse an HTTP/HTTPS/WS URL into its components.
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
+    pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         let (scheme_raw, rest) = trimmed.split_once("://")?;
         if scheme_raw.is_empty()
@@ -353,7 +353,7 @@ pub(crate) fn sanitize_screen_name(raw: &str) -> String {
 }
 
 /// Normalize path segments that look like per-entity IDs (numeric, UUID, long hex) into `:id` for N+1 grouping.
-pub(crate) fn normalize_path_template(path: &str) -> String {
+pub fn normalize_path_template(path: &str) -> String {
     if path.is_empty() || path == "/" {
         return "/".to_string();
     }
@@ -451,7 +451,7 @@ fn sum_timings(timings: Option<&RawTimings>) -> f64 {
 
 /// Parse an RFC 3339 timestamp with optional fractional seconds into unix milliseconds.
 pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
-    let secs = crate::host::parse_rfc3339(s)?;
+    let secs = crate::time::parse_rfc3339(s)?;
     let ms = parse_fractional_ms(s).unwrap_or(0);
     secs.checked_mul(1_000)?.checked_add(ms)
 }
@@ -628,7 +628,7 @@ pub(crate) fn perf_entry_to_json(entry: &RawEntry) -> String {
 }
 
 /// Defense-in-depth sanitizer for performance finding entry JSON before filing on a public tracker.
-pub(crate) fn sanitize_perf_entry_json(raw_json: &str) -> String {
+pub fn sanitize_perf_entry_json(raw_json: &str) -> String {
     match serde_json::from_str::<RawEntry>(raw_json) {
         Ok(entry) => perf_entry_to_json(&entry),
         Err(_) => raw_json.to_string(),

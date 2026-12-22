@@ -1,29 +1,26 @@
-//! Speed-app network leg (ADR `docs/architecture/ratchet-jobs`, S9 / `#3214`): HAR capture scrubbing,
-//! deterministic network metrics & budgets, and reproducible bug filing for unsafe or pathological requests.
+//! Speed-app network leg (ADR `docs/architecture/ratchet-jobs`, S9 / `#3214`): HAR directory resolution for
+//! `verify` lanes and reproducible bug filing for unsafe or pathological requests.
 //!
-//! Invariant: nothing reads, counts, or attaches a HAR except through [`Scrubbed`]. Raw HAR files are
-//! deleted immediately on ingestion.
+//! Parsing, scrubbing, and analysis live in the leaf crate `drover-har` (re-exported here), which Cargo caches
+//! independently of `drover-core`. Invariant: nothing reads, counts, or attaches a HAR except through [`Scrubbed`].
 
-mod analyze;
 mod file;
-mod parse;
-mod scrub;
 
-pub use analyze::{
+pub use drover_har::analyze::{
     analyze, AnalysisConfig, BudgetBreach, DuplicateGroup, EndpointTiming, HarFinding, HarReport, NPlusOneGroup,
     NetworkNumber, ScreenReport, SecurityClass, Unsafe,
 };
-pub(crate) use analyze::{
+pub(crate) use drover_har::analyze::{
     analyze_ab_runs, analyze_runs, findings, numbers, DEFAULT_N_PLUS_ONE_THRESHOLD, DEFAULT_UNBOUNDED_BYTES,
 };
+pub(crate) use drover_har::scrub::scrub_dir_with_errors;
+#[cfg(test)]
+pub(crate) use drover_har::scrub::scrub_json;
+pub use drover_har::scrub::{scrub_dir, Scrubbed};
 pub(crate) use file::file_findings_best_effort_detailed;
 pub use file::{file_findings, FiledFinding};
 #[cfg(test)]
 pub(crate) use file::{file_findings_best_effort, EVENT_HAR_FINDING};
-pub(crate) use scrub::scrub_dir_with_errors;
-#[cfg(test)]
-pub(crate) use scrub::scrub_json;
-pub use scrub::{scrub_dir, Scrubbed};
 
 use crate::needs::{self, Need};
 use std::path::{Component, Path, PathBuf};

@@ -288,7 +288,7 @@ fn capture_once(runner: &dyn Runner, cwd: &Path, cmd: &str, budget_secs: u64, ta
         bail!("network capture `{cmd}` wrote no `.har` files into ${HAR_DIR_ENV}");
     }
     for har in &hars {
-        if har.entries().is_empty() {
+        if har.is_empty() {
             bail!(
                 "network capture `{cmd}` recorded 0 requests for screen `{}`",
                 har.screen()

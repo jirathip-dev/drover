@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Default single-response payload threshold for [`Unsafe::UnboundedResponse`] (2 MiB).
-pub(crate) const DEFAULT_UNBOUNDED_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_UNBOUNDED_BYTES: u64 = 2 * 1024 * 1024;
 /// Default distinct parameterized calls to the same endpoint template that trigger [`Unsafe::NPlusOne`].
-pub(crate) const DEFAULT_N_PLUS_ONE_THRESHOLD: usize = 5;
+pub const DEFAULT_N_PLUS_ONE_THRESHOLD: usize = 5;
 /// Default slow request threshold in milliseconds (`net-slow`).
 pub(crate) const DEFAULT_SLOW_MS: u64 = 800;
 
@@ -136,7 +136,7 @@ impl SecurityClass {
 
     /// True for security-sensitive classes that must be held on public trackers (`PUBLIC_FINDING`).
     #[must_use]
-    pub(crate) fn is_security(self) -> bool {
+    pub fn is_security(self) -> bool {
         matches!(self, Self::SecretLeak | Self::MissingGuard | Self::Other)
     }
 }
@@ -176,7 +176,7 @@ impl Unsafe {
     }
 
     #[must_use]
-    pub(crate) fn kind_slug(&self) -> &'static str {
+    pub fn kind_slug(&self) -> &'static str {
         match self {
             Self::SecretInUrl { .. } => "secret-in-url",
             Self::LooseCookie { .. } => "loose-cookie",
@@ -235,7 +235,7 @@ impl HarFinding {
 
     /// Canonical issue title used for filing and open-issue deduplication.
     #[must_use]
-    pub(crate) fn issue_title(&self) -> String {
+    pub fn issue_title(&self) -> String {
         let prefix = if self.class().is_security() {
             "security"
         } else {
@@ -246,7 +246,7 @@ impl HarFinding {
 
     /// Stable deduplication key stamped into issue bodies and events.
     #[must_use]
-    pub(crate) fn dedupe_key(&self) -> String {
+    pub fn dedupe_key(&self) -> String {
         let extra = match &self.kind {
             Unsafe::SecretInUrl { param } => format!(":{param}"),
             Unsafe::LooseCookie { name, .. } => format!(":{name}"),
@@ -413,7 +413,7 @@ fn median_u64(values: &[u64]) -> u64 {
 /// Evaluate hard network budgets against cross-run medians (matching cached `ratchet-row` medians) and
 /// collect deduplicated findings across **all** capture runs so no earlier run's findings are discarded.
 #[must_use]
-pub(crate) fn analyze_runs(runs: &[Vec<Scrubbed>], cfg: &AnalysisConfig) -> (Vec<BudgetBreach>, Vec<HarFinding>) {
+pub fn analyze_runs(runs: &[Vec<Scrubbed>], cfg: &AnalysisConfig) -> (Vec<BudgetBreach>, Vec<HarFinding>) {
     if runs.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -454,7 +454,7 @@ pub(crate) fn analyze_runs(runs: &[Vec<Scrubbed>], cfg: &AnalysisConfig) -> (Vec
 /// Evaluate hard network budgets against head cross-run medians while collecting deduplicated findings
 /// from both head and base capture runs so unsafe requests present only at base are never discarded.
 #[must_use]
-pub(crate) fn analyze_ab_runs(
+pub fn analyze_ab_runs(
     base_runs: &[Vec<Scrubbed>],
     head_runs: &[Vec<Scrubbed>],
     cfg: &AnalysisConfig,
@@ -507,7 +507,7 @@ fn check_budget_values(
 
 /// Pure unsafe & pathological request detector across `hars`.
 #[must_use]
-pub(crate) fn findings(hars: &[Scrubbed], cfg: &AnalysisConfig) -> Vec<HarFinding> {
+pub fn findings(hars: &[Scrubbed], cfg: &AnalysisConfig) -> Vec<HarFinding> {
     let mut ordered: Vec<&Scrubbed> = hars.iter().collect();
     ordered.sort_by(|a, b| a.screen().cmp(b.screen()));
 
@@ -996,7 +996,7 @@ fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::har::scrub::scrub_json;
+    use crate::scrub::scrub_json;
     use anyhow::Result;
 
     fn sample_har() -> Result<Scrubbed> {

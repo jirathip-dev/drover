@@ -378,6 +378,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "drover-har",
  "drover-laws",
  "farrier-service",
  "hkdf",
@@ -388,6 +389,17 @@ dependencies = [
  "sha2",
  "shed-client",
  "toml",
+]
+
+[[package]]
+name = "drover-har"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-laws",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -4,16 +4,21 @@ paths = ["crates/laws/**"]
 may_use = []
 
 [[layer]]
+name = "har"
+paths = ["crates/har/**"]
+may_use = ["laws"]
+
+[[layer]]
 name = "core"
 paths = ["crates/core/**"]
-may_use = ["laws"]
+may_use = ["laws", "har"]
 
 [[layer]]
 name = "server"
 paths = ["crates/server/**"]
-may_use = ["laws", "core"]
+may_use = ["laws", "har", "core"]
 
 [[layer]]
 name = "cli"
 paths = ["crates/cli/**"]
-may_use = ["laws", "core", "server"]
+may_use = ["laws", "har", "core", "server"]
