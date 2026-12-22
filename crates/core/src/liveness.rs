@@ -8,7 +8,7 @@
 
 use crate::db::{LaneWatch, PendingDriveAsk, StoreAccess};
 use crate::drive::DriveReport;
-use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, PARK_OPTION};
+use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, StallRetry, PARK_OPTION};
 use crate::shed::{provider_of, LaneRunner};
 use anyhow::Result;
 use serde_json::json;
@@ -294,7 +294,13 @@ impl Watch<'_> {
                        "error": sent.err().map(|e| format!("{e:#}"))})
             }
             StallStep::Respawn => {
-                let respawns = self.store.with(|s| s.lane_watch_respawned(&lane.name, self.now))?;
+                let respawns = watch.respawns.saturating_add(1);
+                entry.workflow.stall_retry = Some(StallRetry {
+                    lane: lane.name.clone(),
+                    pr: entry.pr_number,
+                    head: entry.head_sha.clone(),
+                    respawns,
+                });
                 self.release(entry, lane, report)?;
                 report.actions.push(format!(
                     "{repo}#{issue}: lane {} silent {silent_secs}s after a nudge, closed for respawn {respawns}/{}",

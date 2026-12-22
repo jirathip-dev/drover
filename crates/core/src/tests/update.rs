@@ -484,6 +484,49 @@ fn drive_turns_update_conflict_into_fix_round_naming_files() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn conflict_repair_stalls_reach_the_limit_across_later_drive_ticks() -> Result<()> {
+    const FIX: &str = "drv-demo-1-fix";
+    let wt = Arc::new(ScriptedWorktree::default());
+    let cfg = RepoConfig {
+        max_rounds: 2,
+        ..RepoConfig::default()
+    };
+    let (svc, host, lanes) = demo_service_with(cfg, wt.clone())?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    let issue = host.create_issue("Conflicting", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    tick()?;
+    let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+    wt.set_behind(&pr.head_sha, true)?;
+    wt.set_outcome(UpdateOutcome::Conflict {
+        files: strings(&["src/lib.rs"]),
+    })?;
+    assert!(acted(&tick()?, "update-conflict"));
+    for attempt in 1..=2 {
+        let start = tick()?;
+        assert!(acted(&start, "spawned fix"), "{start:?}");
+        tick()?;
+        svc.with_store_ro(|s| s.lane_watch_backdate(FIX, 1300))??;
+        let nudge = tick()?;
+        assert!(acted(&nudge, "nudged"), "{nudge:?}");
+        svc.with_store_ro(|s| s.lane_watch_backdate(FIX, 1300))??;
+        let stopped = tick()?;
+        assert!(
+            acted(&stopped, &format!("closed for respawn {attempt}/2")),
+            "{stopped:?}"
+        );
+        assert!(acted(&stopped, "update-conflict"), "{stopped:?}");
+        assert!(!acted(&stopped, "spawned fix"), "{stopped:?}");
+    }
+    // Here the independent limit on PR fix rounds trips before a third fix can start.
+    let limited = tick()?;
+    assert!(acted(&limited, "escalated ask"), "{limited:?}");
+    assert!(!acted(&limited, "spawned fix"));
+    Ok(())
+}
+
 fn seed_shared_file(
     svc: &super::DroverService,
     host: &super::FakeHost,

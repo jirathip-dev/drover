@@ -378,9 +378,21 @@ impl FailedInput {
     }
 }
 
+/// An interrupted lane may need several drive ticks before it can start again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallRetry {
+    pub lane: String,
+    pub pr: Option<u64>,
+    pub head: Option<String>,
+    pub respawns: u32,
+}
+
 /// Progress through the optional `design` / `architect` / `verify` stages of one issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowState {
+    /// Consumed by the next successful spawn. A different lane or PR head starts fresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_retry: Option<StallRetry>,
     /// The PR input (head, branch, base, body digest) the last failed local check ran on (Anvil only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_input: Option<FailedInput>,

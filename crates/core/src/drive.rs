@@ -758,6 +758,8 @@ impl LaneCtx<'_> {
         };
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
+        // The spawn transaction transfers the saved retry count into the new watch.
+        entry.workflow.stall_retry = None;
         entry.updated_at = Store::now_ts();
         prepare_commit(entry);
         let ev = make_event(&lane_name);
