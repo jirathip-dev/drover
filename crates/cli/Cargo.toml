@@ -27,3 +27,6 @@ drover-server.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
