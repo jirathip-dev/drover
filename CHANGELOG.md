@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `drover promote` recognizes a scanned wildcard mirror for staging. It still requires the release
+  policy's GitHub repository and refuses unscanned mirrors (#183).
 - Mirror watch records a confirmed GitHub hosted runner shortage without starting an implementation
   lane. A failure on another job or a later rerun still follows the usual bug workflow, and an earlier
   code failure no longer hides a shortage on a later attempt of the same run (#242).

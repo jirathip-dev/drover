@@ -328,7 +328,7 @@ pub fn run(cfg: &Config, args: &Args) -> Result<()> {
     policy.validate()?;
     ensure!(
         repo.mirror.iter().any(|m| m.leak_check
-            && m.branch == "staging"
+            && (m.branch == repo.integration || m.branch == "*")
             && drover_core::mirror_watch::github_slug(&m.remote_url).as_ref() == Some(&policy.github)),
         "expected a scanned staging mirror"
     );
