@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(crate) const REDACTED: &str = "<redacted>";
+pub(crate) const REDACTED: &str = drover_laws::public_guard::REDACTED;
 const SECRET_QUERY_LABEL: &str = "query";
 
 /// A HAR archive whose secrets (auth headers, cookies, secret query values, URL-carrying headers,

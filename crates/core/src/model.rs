@@ -188,25 +188,36 @@ impl IssueStage {
         }
     }
 
+    /// This stage in the Kani-verified statechart (`drover_laws::stage`).
+    #[must_use]
+    pub fn law(self) -> drover_laws::stage::Stage {
+        use drover_laws::stage::Stage;
+        match self {
+            Self::Queued => Stage::Queued,
+            Self::Spike => Stage::Spike,
+            Self::Design => Stage::Design,
+            Self::Architect => Stage::Architect,
+            Self::Impl => Stage::Impl,
+            Self::Checking => Stage::Checking,
+            Self::Review => Stage::Review,
+            Self::Verify => Stage::Verify,
+            Self::Fix => Stage::Fix,
+            Self::ReadyToMerge => Stage::ReadyToMerge,
+            Self::Merged => Stage::Merged,
+            Self::WaitingAsk => Stage::WaitingAsk,
+            Self::Parked => Stage::Parked,
+            Self::Closed => Stage::Closed,
+        }
+    }
+
     #[must_use]
     pub fn is_in_flight(self) -> bool {
-        matches!(
-            self,
-            Self::Spike
-                | Self::Design
-                | Self::Architect
-                | Self::Impl
-                | Self::Checking
-                | Self::Review
-                | Self::Verify
-                | Self::Fix
-                | Self::ReadyToMerge
-        )
+        self.law().is_in_flight()
     }
 
     #[must_use]
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Merged | Self::Closed)
+        self.law().is_terminal()
     }
 }
 
@@ -951,4 +962,40 @@ pub struct DashboardStats {
     pub needs_you: usize,
     pub in_progress: usize,
     pub queued: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IssueStage;
+    use drover_laws::stage::Stage;
+
+    #[test]
+    fn issue_stages_map_one_to_one_onto_the_verified_statechart() {
+        let all: Vec<IssueStage> = Stage::ALL.iter().map(|s| IssueStage::parse(stage_name(*s))).collect();
+        for (stage, law) in all.iter().zip(Stage::ALL) {
+            assert_eq!(stage.law(), law, "{stage:?}");
+            assert_eq!(IssueStage::parse(stage.as_str()), *stage);
+            assert_eq!(stage.is_in_flight(), law.is_in_flight());
+            assert_eq!(stage.is_terminal(), law.is_terminal());
+        }
+    }
+
+    fn stage_name(s: Stage) -> &'static str {
+        match s {
+            Stage::Queued => "queued",
+            Stage::Spike => "spike",
+            Stage::Design => "design",
+            Stage::Architect => "architect",
+            Stage::Impl => "impl",
+            Stage::Checking => "checking",
+            Stage::Review => "review",
+            Stage::Verify => "verify",
+            Stage::Fix => "fix",
+            Stage::ReadyToMerge => "ready-to-merge",
+            Stage::Merged => "merged",
+            Stage::WaitingAsk => "waiting-ask",
+            Stage::Parked => "parked",
+            Stage::Closed => "closed",
+        }
+    }
 }

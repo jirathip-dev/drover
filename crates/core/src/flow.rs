@@ -3,8 +3,9 @@ use crate::model::{
     PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
 };
 use drover_laws::flow_guard::{is_spike_branch, recovery_cap, round_outcome, start_work_gate, RoundOutcome, StartGate};
-use drover_laws::issue::{admits, Class, Phase};
+use drover_laws::issue::{admits, Class};
 use drover_laws::merge::{grant, Evidence, Facts, MayMerge, Refused, Sha, Verdict};
+use drover_laws::overlap::{may_wait_on, Peer, QueueKey};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::str::FromStr;
@@ -216,12 +217,7 @@ pub fn unresolved_blockers<S: BuildHasher>(entry: &QueueEntry, done_issues: &Has
 pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issues: &HashSet<u64, S>) -> FlowAction {
     let e = &facts.entry;
 
-    let phase = match e.stage {
-        IssueStage::Merged => Phase::Merged,
-        IssueStage::Closed => Phase::Closed,
-        _ => Phase::Open,
-    };
-    if !admits(phase, Class::Other) {
+    if !admits(e.stage.law().phase(), Class::Other) {
         return FlowAction::Wait {
             reason: format!("terminal ({})", e.stage.as_str()),
         };
@@ -540,13 +536,25 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
     mut compatible: impl FnMut(&QueueEntry) -> bool,
 ) -> Option<Overlap> {
     let mine: BTreeSet<&String> = touched.get(&me.issue)?.iter().collect();
+    let key = |e: &QueueEntry| QueueKey {
+        position: e.position,
+        issue: e.issue,
+    };
     let mut peers: Vec<&QueueEntry> = entries
         .iter()
-        .filter(|p| (p.position, p.issue) < (me.position, me.issue))
-        .filter(|p| !p.stage.is_terminal() && !matches!(p.stage, IssueStage::Parked | IssueStage::WaitingAsk))
-        .filter(|p| !asked.contains(&p.issue) && !p.blocked_by.contains(&me.issue))
+        .filter(|p| {
+            may_wait_on(
+                key(me),
+                Peer {
+                    key: key(p),
+                    stage: p.stage.law(),
+                    asked: asked.contains(&p.issue),
+                    blocked_on_me: p.blocked_by.contains(&me.issue),
+                },
+            )
+        })
         .collect();
-    peers.sort_by_key(|p| (p.position, p.issue));
+    peers.sort_by_key(|p| key(p));
     peers.into_iter().find_map(|p| {
         let files: Vec<String> = touched
             .get(&p.issue)?

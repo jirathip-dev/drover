@@ -572,7 +572,7 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = scan_invariants(&repo_root, Some(Lang::Rust))?;
         assert_eq!(own.laws_count, 3, "{own:?}");
-        assert_eq!(own.kani_count, 18, "{own:?}");
+        assert_eq!(own.kani_count, 27, "{own:?}");
         Ok(())
     }
 

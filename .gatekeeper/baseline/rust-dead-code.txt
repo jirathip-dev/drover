@@ -18,9 +18,7 @@ crates/core/src/host/anvil.rs: pub fn trigger_mirror: no other crate names it
 crates/core/src/host/forgejo.rs: pub fn from_config: no other crate names it
 crates/core/src/host/github.rs: pub fn from_config: no other crate names it
 crates/core/src/host/mod.rs: pub fn build_host: no other crate names it
-crates/core/src/model.rs: pub fn is_in_flight: no other crate names it
 crates/core/src/model.rs: pub fn is_live: no other crate names it
-crates/core/src/model.rs: pub fn is_terminal: no other crate names it
 crates/core/src/repo_ctx.rs: pub fn host_tools_prompt_section: no other crate names it
 crates/core/src/repo_ctx.rs: pub fn policy_prompt_section: no other crate names it
 crates/core/src/repo_ctx.rs: pub fn prompt_section: no other crate names it

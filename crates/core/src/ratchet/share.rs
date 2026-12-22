@@ -4,6 +4,7 @@
 //! speedups multiply). 10x is only the threshold for queuing an idea ahead of the rest.
 
 use anyhow::{bail, Result};
+use drover_laws::queue::{place as laws_place, Rank, Slot};
 use drover_laws::ratchet::{
     reaches_goal as laws_reaches_goal, share_ahead as laws_share_ahead, share_fits as laws_share_fits, GoalKind,
     ShareKind, WHOLE_PERCENT, WHOLE_TIMES,
@@ -141,25 +142,18 @@ pub(crate) fn reaches_goal(goal: Goal, shares: &[Share]) -> bool {
 /// among the places ideas hold, ahead ideas first, then the rest, each biggest share first (ties keep their
 /// order). Other entries keep their places.
 pub(crate) fn place(order: &[u64], share_of: impl Fn(u64) -> Option<Share>) -> Vec<u64> {
-    let mut ideas: Vec<(usize, u64, Share)> = order
+    let mut slots: Vec<Slot> = order
         .iter()
-        .enumerate()
-        .filter_map(|(i, n)| share_of(*n).map(|s| (i, *n, s)))
+        .map(|n| Slot {
+            id: *n,
+            rank: share_of(*n).map(|s| Rank {
+                ahead: s.ahead(),
+                fraction: s.fraction(),
+            }),
+        })
         .collect();
-    let slots: Vec<usize> = ideas.iter().map(|(i, _, _)| *i).collect();
-    ideas.sort_by(|(ia, _, a), (ib, _, b)| {
-        b.ahead()
-            .cmp(&a.ahead())
-            .then(b.fraction().total_cmp(&a.fraction()))
-            .then(ia.cmp(ib))
-    });
-    let mut out = order.to_vec();
-    for (slot, (_, n, _)) in slots.iter().zip(ideas) {
-        if let Some(cell) = out.get_mut(*slot) {
-            *cell = n;
-        }
-    }
-    out
+    laws_place(&mut slots);
+    slots.into_iter().map(|s| s.id).collect()
 }
 
 #[cfg(test)]

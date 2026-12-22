@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `drover-laws` now holds the stage statechart, overlap wait order, HAR public-tracker isolation and ratchet idea
+  placement, each proven with Kani on every PR (24 proofs in `local/kani-invariants`, alongside the three
+  separate law gates). Core calls these laws directly (#169).
+
 - Drive checks available space before starting heavy builds and checks. It can reclaim old, ignored Cargo
   incremental caches and defer new work until the configurable disk reserve recovers (#189).
 
