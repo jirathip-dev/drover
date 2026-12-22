@@ -2068,6 +2068,7 @@ impl HeavyTickTracker {
 }
 
 struct HeavyPlanCtx<'a> {
+    worktrees: &'a dyn WorktreeManager,
     cfg: &'a RepoConfig,
     host: &'a dyn RepoHost,
     snapshot_entries: &'a [QueueEntry],
@@ -2173,9 +2174,14 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
         None
     };
     let checks = match &matched_pr {
-        Some(pr) if pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo => {
-            plan.host.pr_checks(pr).unwrap_or(CheckState::None)
-        }
+        Some(pr) if pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo => pr_body::status(
+            plan.cfg,
+            plan.host,
+            plan.worktrees,
+            &planned_entry,
+            pr,
+            !plan.lanes_known,
+        ),
         _ => CheckState::None,
     };
     let dep_override = is_dependency_of_occupied(entry.issue, plan.snapshot_entries);
@@ -2722,6 +2728,7 @@ pub(crate) fn drive_repo_with_context(
         let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
         let remaining = if let Some(slots) = heavy.as_deref() {
             let plan = HeavyPlanCtx {
+                worktrees,
                 cfg,
                 host,
                 snapshot_entries: &snapshot_entries,
@@ -2992,7 +2999,7 @@ pub(crate) fn drive_repo_with_context(
         // don't hold a stale snapshot across network I/O.
         let checks = match &matched_pr {
             Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
-                host.pr_checks(pr).unwrap_or(CheckState::None)
+                pr_body::status(cfg, host, worktrees, entry, pr, lane_live || !lanes_known)
             }
             _ => CheckState::None,
         };
@@ -3321,6 +3328,11 @@ pub(crate) fn drive_repo_with_context(
                 let conv_chk = RepoConventions::load(&cwd);
                 let resolved_cmd = conv_chk.resolve_check_cmd(cfg.check_cmd.as_deref(), &cwd);
                 let Some(base_check_cmd) = resolved_cmd.as_deref() else {
+                    if cfg.provider == crate::config::ProviderKind::Anvil && entry.failed_heads.contains(&head_sha) {
+                        let reason = "cannot recheck a failed head without a gate command";
+                        record_refusal(repo_name, store, entry, &expected_pr, reason, &mut report)?;
+                        continue;
+                    }
                     // No local check_cmd configured — mark status pass so review can proceed.
                     drop(host.post_commit_status(&head_sha, "success", "drover/checks", "no check_cmd configured"));
                     entry.stage = IssueStage::Checking;
@@ -3361,11 +3373,16 @@ pub(crate) fn drive_repo_with_context(
                 if fast_path_pr {
                     heavy_tracker.record_fast_check(entry);
                 }
-                let live_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
+                let Some(pr) = matched_pr.as_ref() else {
+                    continue;
+                };
+                let live_body = pr.body.as_str();
                 let mut body_warnings = Vec::new();
-                let body_sync = pr_body::sync(host, &cwd, pr_number, live_body, &mut body_warnings);
+                let (body_sync, refused) =
+                    pr_body::sync_for_check(host, &cwd, pr, entry.workflow.failed_input.as_ref(), &mut body_warnings);
                 pr_body::record(store, repo_name, entry.issue, actor, &body_sync, pr_number, &mut report);
                 let pr_body = body_sync.body(live_body);
+                let base_check_cmd = pr_body::gate_command(cfg, base_check_cmd);
                 let gk_cmd = crate::needs::gatekeeper_check_cmd();
                 let effective_cmd = if (base_check_cmd.starts_with(&gk_cmd)
                     || base_check_cmd.starts_with("gatekeeper check"))
@@ -3381,7 +3398,7 @@ pub(crate) fn drive_repo_with_context(
                     };
                     format!("GATEKEEPER_HEAD='{safe_head}' {base_check_cmd}{base_flag} --pr-body {body_rel}")
                 } else {
-                    base_check_cmd.to_string()
+                    base_check_cmd
                 };
                 for warning in body_warnings {
                     report
@@ -3395,6 +3412,7 @@ pub(crate) fn drive_repo_with_context(
                     branch,
                     cwd,
                     body: pr_body.to_string(),
+                    refused,
                     command: effective_cmd,
                     overflow: consumed_overflow_check,
                     retry: checks::is_errored(entry),

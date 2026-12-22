@@ -333,6 +333,20 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             };
         }
         CheckState::Fail => {
+            if e.stage == IssueStage::Checking
+                && e.workflow
+                    .failed_input
+                    .as_ref()
+                    .is_some_and(|f| f.matches(pr) && f.retried_unchanged)
+            {
+                return FlowAction::EscalateAsk {
+                    question: format!(
+                        "{}#{} (PR #{}) failed again with unchanged code and PR description after a fix. How should we proceed?",
+                        e.repo, e.issue, pr.number
+                    ),
+                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
+                };
+            }
             return match round_outcome(e.round, facts.max_rounds) {
                 RoundOutcome::Escalate => FlowAction::EscalateAsk {
                     question: format!(

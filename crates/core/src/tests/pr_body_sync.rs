@@ -11,6 +11,7 @@ use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const GATE: &str = "target/gatekeeper/pr-body.md";
@@ -28,6 +29,9 @@ struct BodyWorktree {
     dir: PathBuf,
     host: FakeHost,
     seen: Mutex<Vec<Seen>>,
+    pass: AtomicBool,
+    /// The next check run errors before it reads anything, as a lost worker would.
+    error: AtomicBool,
 }
 
 impl WorktreeManager for BodyWorktree {
@@ -36,6 +40,9 @@ impl WorktreeManager for BodyWorktree {
     }
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+        if self.error.swap(false, Ordering::Relaxed) {
+            return Err(anyhow!("check worker lost"));
+        }
         let file = check_cmd.rsplit("--pr-body ").next().unwrap_or_default().trim();
         let seen = Seen {
             cmd: check_cmd.to_string(),
@@ -43,7 +50,11 @@ impl WorktreeManager for BodyWorktree {
             gate_body: std::fs::read_to_string(cwd.join(file)).unwrap_or_default(),
         };
         self.seen.lock().map_err(|_| anyhow!("poisoned"))?.push(seen);
-        Ok((true, "ok".into()))
+        Ok((self.pass.load(Ordering::Relaxed), "local gate result".into()))
+    }
+
+    fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
+        Some(self.dir.clone())
     }
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
@@ -63,6 +74,8 @@ fn setup(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<
         dir,
         host: host.clone(),
         seen: Mutex::new(Vec::new()),
+        pass: AtomicBool::new(true),
+        error: AtomicBool::new(false),
     });
     let lanes = Arc::new(FakeLaneRunner::new());
     let mut repo = BTreeMap::new();
@@ -221,6 +234,8 @@ fn an_unstored_edit_event_is_a_warning() -> Result<()> {
             dir,
             host: host.clone(),
             seen: Mutex::new(Vec::new()),
+            pass: AtomicBool::new(true),
+            error: AtomicBool::new(false),
         }),
         Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
     );
@@ -289,5 +304,389 @@ fn a_failed_read_back_after_an_edit_is_a_warning() -> Result<()> {
         .filter(|e| e.kind == "pr-edit")
         .count();
     assert_eq!(edits, 1);
+    Ok(())
+}
+
+fn failed_anvil(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<FakeLaneRunner>)> {
+    let (svc, host, worktrees, lanes) = setup(name)?;
+    let mut cfg = (*svc.read_cfg()?).clone();
+    let repo = cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing repo"))?;
+    repo.provider = ProviderKind::Anvil;
+    repo.slug = "demo".into();
+    repo.private_names = vec!["fixture-marker".into()];
+    repo.check_cmd = Some(format!(
+        "DROVER_PRIVATE_NAMES=fixture-marker {}",
+        crate::needs::gatekeeper_check_cmd()
+    ));
+    svc.replace_config(cfg)?;
+    worktrees.pass.store(false, Ordering::Relaxed);
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 1);
+    Ok((svc, host, worktrees, lanes))
+}
+
+#[test]
+fn anvil_rechecks_a_fixed_lane_body_on_the_same_head_without_another_repair() -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("unchanged")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let before = host.get_pr(2)?;
+    let good = format!(
+        "Fixes #1\n\n## For humans\nFixed the evidence.\n\nHead: {}",
+        before.head_sha
+    );
+    std::fs::write(
+        worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)),
+        &good,
+    )?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 1);
+    assert_eq!(host.get_pr(2)?.body, before.body);
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    worktrees.pass.store(true, Ordering::Relaxed);
+    svc.drive_now(Some("demo"), "test")?;
+    let after = host.get_pr(2)?;
+    assert_eq!(after.head_sha, before.head_sha);
+    assert_eq!(after.body, good);
+    let runs = seen(&worktrees)?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.last().is_some_and(|r| r.gate_body == good && r.host_body == good));
+    assert_eq!(host.pr_checks(&after)?, crate::model::CheckState::Pass);
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert_eq!(
+        svc.queue_list(Some("demo"), false)?
+            .first()
+            .and_then(|e| e.lane.as_deref()),
+        Some("drv-demo-1-review")
+    );
+    Ok(())
+}
+
+#[test]
+fn anvil_direct_body_edit_spends_only_one_fresh_check() -> Result<()> {
+    let (svc, host, worktrees, _lanes) = failed_anvil("direct")?;
+    let pr = host.get_pr(2)?;
+    let changed = format!("Fixes #1\n\n## For humans\nFirst revision.\n\nHead: {}", pr.head_sha);
+    host.edit_pr(2, None, Some(&changed))?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    host.edit_pr(2, None, Some(&format!("  {changed}\n")))?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert_eq!(host.pr_checks(&pr)?, crate::model::CheckState::Fail);
+    Ok(())
+}
+
+#[test]
+fn configured_hygiene_names_do_not_hide_gatekeeper_inputs_or_appear_in_diagnostics() -> Result<()> {
+    let (svc, host, worktrees, _lanes) = failed_anvil("prefix")?;
+    let runs = seen(&worktrees)?;
+    let r = runs.first().ok_or_else(|| anyhow!("missing run"))?;
+    assert_eq!(r.gate_body, "Fixes #1");
+    assert!(r
+        .cmd
+        .contains(&format!("GATEKEEPER_HEAD='{}'", host.get_pr(2)?.head_sha)));
+    assert!(r.cmd.contains("--base 'origin/staging'"));
+    assert!(r.cmd.ends_with(&format!("--pr-body {GATE}")));
+    let state = serde_json::to_string(&svc.queue_list(Some("demo"), false)?)?;
+    assert!(!state.contains("fixture-marker") && !r.cmd.contains("fixture-marker"));
+    Ok(())
+}
+
+#[test]
+fn anvil_unchanged_fix_gets_one_recheck_before_asking_the_owner() -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("bounded")?;
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-fix", "the gate still fails")?;
+    for _ in 0..4 {
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Fail);
+    let asks = svc.list_asks(Some("demo"), true)?;
+    assert_eq!(asks.len(), 1);
+    let ask = asks.first().ok_or_else(|| anyhow!("missing escalation"))?;
+    assert!(ask.question.contains("unchanged"));
+    svc.answer_ask(&ask.id, "Give one more fix round", "owner")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let entries = svc.queue_list(Some("demo"), false)?;
+    assert_eq!(entries.first().and_then(|e| e.lane.as_deref()), Some("drv-demo-1-fix"));
+    Ok(())
+}
+
+#[test]
+fn anvil_preserves_an_external_edit_over_a_copy_of_the_failed_body() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("stale-copy")?;
+    let before = host.get_pr(2)?;
+    let path = worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody));
+    std::fs::write(&path, &before.body)?;
+    let fixed = format!("Fixes #1\n\n## For humans\nCorrect evidence for {}", before.head_sha);
+    host.edit_pr(2, None, Some(&fixed))?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert_eq!(host.get_pr(2)?.body, fixed);
+    assert!(seen(&worktrees)?.last().is_some_and(|r| r.gate_body == fixed));
+    Ok(())
+}
+
+#[test]
+fn anvil_body_refresh_cannot_replace_failure_with_an_empty_gate() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("gate-removed")?;
+    let mut cfg = (*svc.read_cfg()?).clone();
+    cfg.repo
+        .get_mut("demo")
+        .ok_or_else(|| anyhow!("missing repo"))?
+        .check_cmd = None;
+    svc.replace_config(cfg)?;
+    host.edit_pr(2, None, Some("Fixes #1\n\n## For humans\nNew evidence."))?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 1);
+    assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Fail);
+    Ok(())
+}
+
+#[test]
+fn legacy_failure_on_current_head_uses_the_already_published_correction_once() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("upgrade")?;
+    let pr = host.get_pr(2)?;
+    svc.with_store(|s| {
+        let mut e = s.queue_get("demo", 1)?.ok_or_else(|| anyhow!("missing issue"))?;
+        e.workflow.failed_input = None;
+        e.workflow.checked_input = None;
+        s.queue_upsert(&e)
+    })?;
+    let fixed = format!("Fixes #1\n\n## For humans\nAlready published for {}", pr.head_sha);
+    host.edit_pr(2, None, Some(&fixed))?;
+    std::fs::write(
+        worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)),
+        &fixed,
+    )?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let runs = seen(&worktrees)?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .last()
+        .is_some_and(|r| r.host_body == fixed && r.gate_body == fixed));
+    assert_eq!(host.pr_checks(&pr)?, crate::model::CheckState::Fail);
+    let saved = serde_json::to_string(&svc.queue_list(Some("demo"), false)?)?;
+    assert!(saved.contains("body_digest") && !saved.contains("Already published"));
+    Ok(())
+}
+
+#[test]
+fn a_passed_recheck_is_not_repeated_while_another_check_fails() -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("other-check")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let head = host.get_pr(2)?.head_sha;
+    let good = format!("Fixes #1\n\n## For humans\nFixed the evidence.\n\nHead: {head}");
+    std::fs::write(
+        worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)),
+        &good,
+    )?;
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    worktrees.pass.store(true, Ordering::Relaxed);
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    host.post_commit_status(&head, "failure", "lint/other", "another named check failed")?;
+    for _ in 0..3 {
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn legacy_failure_rechecks_a_pending_body_without_the_head_sha_once() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("legacy-pending")?;
+    svc.with_store(|s| {
+        let mut e = s.queue_get("demo", 1)?.ok_or_else(|| anyhow!("missing issue"))?;
+        e.workflow.failed_input = None;
+        e.workflow.checked_input = None;
+        s.queue_upsert(&e)
+    })?;
+    let corrected = "Fixes #1\n\n## For humans\nCorrected description";
+    std::fs::write(
+        worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)),
+        corrected,
+    )?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(host.get_pr(2)?.body, corrected);
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    for _ in 0..3 {
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_refused_body_that_cannot_be_spent_is_not_new_evidence_every_tick() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("refused-unspent")?;
+    host.with_state(|s| s.fail_update_pr.insert(2))?;
+    // The refused body can't be saved, so the lane's file can't be spent and stays pending.
+    std::fs::create_dir_all(worktrees.dir.join("target/gatekeeper/pr-body.failed.md"))?;
+    let lane = worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody));
+    std::fs::write(&lane, "Fixes #1\n\n## For humans\nRefused description")?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert!(lane.exists(), "the file could not be spent");
+    for _ in 0..4 {
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert_eq!(event_kinds(&svc)?, vec!["pr-body-sync-failed".to_string()]);
+    assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Fail);
+    Ok(())
+}
+
+#[test]
+fn legacy_failure_rechecks_a_direct_host_edit_without_the_head_sha_once() -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("legacy-direct")?;
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    svc.with_store(|s| {
+        let mut e = s.queue_get("demo", 1)?.ok_or_else(|| anyhow!("missing issue"))?;
+        e.workflow.failed_input = None;
+        e.workflow.checked_input = None;
+        s.queue_upsert(&e)
+    })?;
+    let corrected = "Fixes #1\n\n## For humans\nCites the commit before the integration merge.";
+    host.edit_pr(2, None, Some(corrected))?;
+    svc.drive_now(Some("demo"), "test")?;
+    let runs = seen(&worktrees)?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.last().is_some_and(|r| r.gate_body == corrected));
+    for _ in 0..3 {
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_stale_lane_body_that_cannot_be_spent_never_replaces_a_later_host_edit() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("stale-unspent")?;
+    // The lane file still holds the body the check failed with, and its folder is read-only so it can't be spent.
+    let lane_dir = worktrees.dir.join(".drover");
+    std::fs::write(
+        worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)),
+        host.get_pr(2)?.body,
+    )?;
+    set_readonly(&lane_dir, true)?;
+    let good = "Fixes #1\n\n## For humans\nPublished correction";
+    host.edit_pr(2, None, Some(good))?;
+    let mut bodies = Vec::new();
+    for _ in 0..3 {
+        svc.drive_now(Some("demo"), "test")?;
+        bodies.push(host.get_pr(2)?.body);
+    }
+    set_readonly(&lane_dir, false)?;
+    assert_eq!(bodies, vec![good.to_string(); 3]);
+    assert_eq!(seen(&worktrees)?.len(), 2, "the host edit is checked once");
+    Ok(())
+}
+
+fn set_readonly(dir: &Path, readonly: bool) -> Result<()> {
+    let mut perms = std::fs::metadata(dir)?.permissions();
+    perms.set_readonly(readonly);
+    Ok(std::fs::set_permissions(dir, perms)?)
+}
+
+#[test]
+fn a_head_the_pr_returns_to_still_publishes_its_corrected_body() -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("return-head")?;
+    let first = host.get_pr(2)?.head_sha;
+    for head in ["e".repeat(40), first.clone()] {
+        host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&2) {
+                p.head_sha = head;
+            }
+        })?;
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    let good = "Fixes #1\n\n## For humans\nCorrection on the first head";
+    std::fs::write(worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)), good)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(host.get_pr(2)?.head_sha, first);
+    assert_eq!(host.get_pr(2)?.body, good);
+    assert!(seen(&worktrees)?.last().is_some_and(|r| r.gate_body == good));
+    Ok(())
+}
+
+/// Review finding 1 (round 7): a body the host refused once, whose file drive spent, is pushed when the lane writes
+/// it again after the host accepts edits.
+#[test]
+fn a_refused_body_written_again_is_pushed_once_the_host_accepts_edits() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("refused-rewrite")?;
+    host.with_state(|s| s.fail_update_pr.insert(2))?;
+    let lane = worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody));
+    let good = "Fixes #1\n\n## For humans\nCorrection the host refused once";
+    std::fs::write(&lane, good)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(seen(&worktrees)?.len(), 2);
+    assert!(!lane.exists(), "the refused file is spent");
+    host.with_state(|s| s.fail_update_pr.remove(&2))?;
+    std::fs::write(&lane, good)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(host.get_pr(2)?.body, good);
+    let runs = seen(&worktrees)?;
+    assert_eq!(runs.len(), 3);
+    assert!(runs.last().is_some_and(|r| r.gate_body == good && r.host_body == good));
+    Ok(())
+}
+
+/// Review finding 2 (round 7): a recheck after an unchanged fix that errors in the worker, or while publishing its
+/// status, is still owed: it runs again instead of starting another fix.
+#[test]
+fn an_errored_recheck_after_a_fix_runs_again() -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("worker-error")?;
+    let svc = Arc::new(svc);
+    let names: std::collections::BTreeSet<String> = ["demo".to_string()].into();
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    worktrees.error.store(true, Ordering::Relaxed);
+    svc.drive_daemon(Some(&names), "test")?;
+    svc.wait_check_worker();
+    assert_eq!(seen(&worktrees)?.len(), 1, "the worker errored before the gate ran");
+    host.with_state(|s| s.fail_commit_status = true)?;
+    svc.drive_daemon(Some(&names), "test")?;
+    svc.wait_check_worker();
+    assert_eq!(
+        seen(&worktrees)?.len(),
+        2,
+        "the retry ran, but its status was not published"
+    );
+    host.with_state(|s| s.fail_commit_status = false)?;
+    worktrees.pass.store(true, Ordering::Relaxed);
+    svc.drive_daemon(Some(&names), "test")?;
+    svc.wait_check_worker();
+    assert_eq!(seen(&worktrees)?.len(), 3);
+    assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Pass);
+    assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0, "no owner ask");
+    let fixes = svc
+        .recent_events(Some("demo"), 100)?
+        .iter()
+        .filter(|e| e.kind == "spawn-fix")
+        .count();
+    assert_eq!(fixes, 1, "no second fix round");
+    Ok(())
+}
+
+/// Review finding 3 (round 7): a stale lane file does not hide a correction the lane wrote to the gate file.
+#[test]
+fn a_stale_lane_file_does_not_hide_a_gate_file_correction() -> Result<()> {
+    let (svc, host, worktrees, _) = failed_anvil("stale-lane-gate")?;
+    let lane = worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody));
+    std::fs::write(&lane, host.get_pr(2)?.body)?;
+    let good = "Fixes #1\n\n## For humans\nCorrection in the gate file";
+    std::fs::write(worktrees.dir.join(GATE), good)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(host.get_pr(2)?.body, good);
+    let runs = seen(&worktrees)?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.last().is_some_and(|r| r.gate_body == good));
+    assert!(!lane.exists(), "the stale lane file is spent");
     Ok(())
 }

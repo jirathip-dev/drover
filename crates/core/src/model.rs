@@ -331,9 +331,44 @@ pub struct QueueEntry {
     pub workflow: WorkflowState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedInput {
+    pub pr: u64,
+    pub head: String,
+    pub branch: String,
+    pub base: String,
+    pub body_digest: String,
+    #[serde(default)]
+    pub retried_unchanged: bool,
+    /// The fingerprint (body digest and file time) of each lane body file the host refused, or a stale one drive
+    /// held back, that drive could not spend for this input. That file stays in place, so a later run neither pushes
+    /// it again nor takes it for new evidence; a lane that writes it again gives a new fingerprint and is heard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<String>,
+}
+
+impl FailedInput {
+    pub(crate) fn matches(&self, pr: &HostPr) -> bool {
+        self.pr == pr.number && self.head == pr.head_sha && self.branch == pr.head_branch && self.base == pr.base_branch
+    }
+
+    /// Whether a pending lane body with `digest`, in a file with `fingerprint`, was already tried for this input: it
+    /// is the body this input failed with, or that very file was refused or held back and is still in place.
+    pub(crate) fn tried(&self, digest: &str, fingerprint: &str) -> bool {
+        self.body_digest == digest || self.refused.iter().any(|f| f == fingerprint)
+    }
+}
+
 /// Progress through the optional `design` / `architect` / `verify` stages of one issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowState {
+    /// The PR input (head, branch, base, body digest) the last failed local check ran on (Anvil only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_input: Option<FailedInput>,
+    /// The PR input the last local check ran on, pass or fail (Anvil only). A head already checked with this input
+    /// is not rechecked for another failing check on the PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_input: Option<FailedInput>,
     /// Pre-impl stages (`design`, `architect`) already run for this issue.
     #[serde(default)]
     pub done: Vec<String>,

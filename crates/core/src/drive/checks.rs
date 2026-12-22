@@ -137,6 +137,9 @@ pub(crate) struct Check {
     pub(crate) branch: String,
     pub(crate) cwd: PathBuf,
     pub(crate) body: String,
+    /// The fingerprint of each lane body file the host refused or drive held back this run and could not spend (see
+    /// [`crate::model::FailedInput::refused`]).
+    pub(crate) refused: Vec<String>,
     pub(crate) command: String,
     pub(crate) overflow: bool,
     /// The worker errored on this check before, so launching it advances the repository's retry cursor.
@@ -295,6 +298,7 @@ impl Check {
             Some(outcome) => self.deliver(cfg, store, host, &outcome, actor, opened, report)?,
             None => false,
         };
+        let checked_input = (cfg.provider == crate::config::ProviderKind::Anvil).then(|| self.failure(cfg));
         let Self {
             mut entry,
             pr,
@@ -302,10 +306,13 @@ impl Check {
             command,
             ..
         } = self;
+        entry.workflow.failed_input = checked_input.clone().filter(|_| !ok);
+        entry.workflow.checked_input = checked_input;
         let state = if ok { "success" } else { "failure" };
         let desc = if ok { "checks passed" } else { "checks failed" };
         if !ok {
             record_failed_head(&mut entry, &head);
+            let command = cfg.scrub(&command);
             let message = format!("Check command `{command}` failed:\n```\n{}\n```", tail.trim());
             record_findings(&mut entry, Some(&head), &message);
         }
@@ -348,6 +355,23 @@ impl Check {
             issue: self.entry.issue,
             expected: ExpectedPrState::from_entry(&self.entry),
         }
+    }
+
+    fn failure(&self, cfg: &RepoConfig) -> crate::model::FailedInput {
+        let mut current = crate::model::FailedInput {
+            pr: self.pr,
+            head: self.head.clone(),
+            branch: self.branch.clone(),
+            base: cfg.integration.clone(),
+            body_digest: super::pr_body::digest(&self.body),
+            retried_unchanged: false,
+            refused: self.refused.clone(),
+        };
+        let old = self.entry.workflow.failed_input.as_ref().filter(|old| {
+            old.pr == current.pr && old.head == current.head && old.branch == current.branch && old.base == current.base
+        });
+        current.retried_unchanged = old.is_some_and(|old| old.body_digest == current.body_digest);
+        current
     }
 
     pub(crate) fn reserve(&mut self, store: StoreAccess<'_>, expected: &ExpectedPrState) -> Result<()> {
