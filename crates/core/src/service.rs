@@ -2370,9 +2370,13 @@ impl DroverService {
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
-        let pressure = if let Ok(_guard) = self.maintenance_guard() {
+        let mut pass = HousekeepPass::default();
+        let pressure = if live_shed_cwds.is_none() {
+            crate::disk::Pressure::default()
+        } else if let Turn::Held(_guard) = self.housekeep_guard(&mut pass.wait)? {
             self.maintain_disk(&cfg_all, actor)
         } else {
+            pass.busy = true;
             live_shed_cwds = None;
             crate::disk::Pressure::default()
         };
@@ -2386,7 +2390,7 @@ impl DroverService {
         let mut evict = |base_clone: &Path, wt_path: &Path, kind: crate::ops::Eviction| -> bool {
             on_before_evict_claim(wt_path);
             let Some((repo_name, dir_name)) = job_worktree_repo_and_dir(&cfg_all.work_dir, wt_path) else {
-                return self.evict_checkout(base_clone, wt_path, kind).unwrap_or(false);
+                return self.evict_under_drive_lock(&mut pass, base_clone, wt_path, kind);
             };
             let Some(shed_cwds) = live_shed_cwds.as_mut() else {
                 return false;
@@ -2408,24 +2412,67 @@ impl DroverService {
             &mut evict,
             actor,
         )?;
+        if let Some(e) = pass.failure {
+            return Err(e);
+        }
         rep.removed_caches = pressure.removed;
         rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || crate::ops::disk_usage(&cfg_all.work_dir));
         rep.harvested_job_lanes = harvested;
+        crate::ops::record_housekeep(self.store_access(), actor, &rep, pass.busy, initial_live_cwds.is_some())?;
         if cfg_all.repo.values().any(|r| r.paused) {
             self.harvest_paused(None, actor);
         }
         Ok(rep)
     }
 
-    /// A busy drive or an unreadable reservation defers this candidate. Never hold the
-    /// dispatcher across the inventory walk, budget recounts or job-specific evictions.
+    fn evict_under_drive_lock(
+        &self,
+        pass: &mut HousekeepPass,
+        base: &Path,
+        path: &Path,
+        kind: crate::ops::Eviction,
+    ) -> bool {
+        if pass.failure.is_some() {
+            return false;
+        }
+        match self.housekeep_guard(&mut pass.wait) {
+            Ok(Turn::Held(_guard)) => self.evict_checkout(base, path, kind).unwrap_or(false),
+            Ok(Turn::Busy) => {
+                pass.busy = true;
+                false
+            }
+            Err(e) => {
+                pass.failure = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Only a drive holding the lock past `wait` is contention. Opening or locking failures are errors.
+    fn housekeep_guard(&self, wait: &mut Duration) -> Result<Turn> {
+        let Some(path) = self.drive_lock.as_deref() else {
+            return Ok(Turn::Held(None));
+        };
+        let start = Instant::now();
+        let file = lockfile::open(path)?;
+        let locked =
+            lockfile::lock_within(&file, *wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()));
+        *wait = wait.saturating_sub(start.elapsed());
+        Ok(if locked? {
+            Turn::Held(Some(LockGuard::new(file)))
+        } else {
+            Turn::Busy
+        })
+    }
+
+    /// The caller holds the drive lock. An unreadable reservation defers this candidate. Never hold
+    /// the dispatcher across the inventory walk, budget recounts or job-specific evictions.
     fn evict_checkout(&self, base: &Path, path: &Path, kind: crate::ops::Eviction) -> Result<bool> {
         use crate::ops::Eviction;
         let Some(root) = base.parent() else { return Ok(false) };
         let Some(repo) = root.file_name().and_then(|n| n.to_str()) else {
             return Ok(false);
         };
-        let _guard = self.maintenance_guard()?;
         let cfg = self.read_cfg()?;
         if cfg.work_dir.join(repo) != root || !crate::disk::real_dir(root) || !crate::disk::real_dir(path) {
             return Ok(false);
@@ -3553,6 +3600,31 @@ fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
 
 /// Takes the exclusive advisory lock on `path`, waiting at most `wait` for another holder to release it; released
 /// when the guard drops. A still-held lock after `wait` is an error, so a slow drive never stalls the caller.
+/// The hourly timer can fire at exactly the same time as the periodic drive. Retry the drive lock
+/// briefly, sharing one wait budget across the pass, never across the inventory walk. Contention
+/// defers the pass. Any other lock failure is a fault that ends the pass with an error.
+struct HousekeepPass {
+    wait: Duration,
+    busy: bool,
+    failure: Option<anyhow::Error>,
+}
+
+impl Default for HousekeepPass {
+    fn default() -> Self {
+        Self {
+            wait: Duration::from_secs(1),
+            busy: false,
+            failure: None,
+        }
+    }
+}
+
+/// The housekeeping pass either holds the drive lock (or runs without one) or found it busy.
+enum Turn {
+    Held(Option<LockGuard>),
+    Busy,
+}
+
 fn acquire_drive_lock(path: &Path, wait: Duration) -> Result<LockGuard> {
     let file = lockfile::open(path)?;
     if lockfile::lock_within(&file, wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))? {

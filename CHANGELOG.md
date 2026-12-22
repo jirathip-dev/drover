@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
 
 - Drive checks available space before starting heavy builds and checks. It can reclaim old, ignored Cargo
   incremental caches and defer new work until the configurable disk reserve recovers (#189).
+  If those caches run out, it can reclaim verified idle debug libraries from both Cargo layouts, `deps` and
+  `build/<package>/<hash>/out`, in up to three batches per pass. Hourly cleanup
+  retries a busy drive lock and records when work is skipped or held (#237).
 
 - Heavy repos can opt into `finish_prs_first` to advance ready merges and reviews and share building
   slots between repairs and eligible new work. Existing scheduling stays the default (#208).

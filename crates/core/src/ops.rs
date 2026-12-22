@@ -713,6 +713,7 @@ pub(crate) fn housekeep_probed(
     let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
     report.removed_caches = pressure.removed;
     report.disk_wait = crate::disk::settle(cfg, pressure.wait, probe);
+    record_housekeep(access, actor, &report, false, live_cwds.is_some())?;
     Ok(report)
 }
 
@@ -750,24 +751,6 @@ fn housekeep_at_with_access(
         }
     }
 
-    if !rep.removed_worktrees.is_empty() || !rep.removed_derived_data.is_empty() {
-        drop(store.with(|s| {
-            s.append_event(
-                "drover",
-                None,
-                "housekeep",
-                actor,
-                &json!({
-                    "removed": rep.removed_worktrees.len(),
-                    "removed_derived_data": rep.removed_derived_data.len(),
-                    "held": rep.held.len(),
-                    "bytes_before": rep.bytes_before,
-                    "bytes_after": rep.bytes_after,
-                }),
-            )
-        }));
-    }
-
     if let Some(usage) = disk_usage(&cfg.work_dir) {
         rep.disk_used_pct = Some(usage.used_pct);
         if usage.used_pct > DISK_WARNING_THRESHOLD_PCT {
@@ -776,6 +759,64 @@ fn housekeep_at_with_access(
     }
 
     Ok(rep)
+}
+
+/// One summary per periodic pass, never one event per held checkout. Coalesce repeated empty
+/// passes (including retries from separate clients) while always recording actual removals and
+/// any pass whose disk pressure became unresolved or resolved since the last summary.
+pub(crate) fn record_housekeep(
+    store: StoreAccess<'_>,
+    actor: &str,
+    rep: &HousekeepReport,
+    busy: bool,
+    listed: bool,
+) -> Result<()> {
+    let changed =
+        !rep.removed_worktrees.is_empty() || !rep.removed_derived_data.is_empty() || !rep.removed_caches.is_empty();
+    let outcome = if busy {
+        "busy"
+    } else if !listed {
+        "inventory-unavailable"
+    } else if !rep.held.is_empty() || (rep.budget_bytes > 0 && rep.bytes_after > rep.budget_bytes) {
+        "held"
+    } else if rep.disk_wait.is_some() {
+        "low-disk"
+    } else if changed {
+        "reclaimed"
+    } else {
+        "no-op"
+    };
+    store.with(|s| {
+        if !changed
+            && s.list_events(Some("drover"), None, &["housekeep".into()], 1)?
+                .first()
+                .is_some_and(|last| {
+                    last.data.get("outcome").and_then(serde_json::Value::as_str) == Some(outcome)
+                        && last.data.get("disk_wait").is_some_and(|w| !w.is_null()) == rep.disk_wait.is_some()
+                        && Store::now_ts().saturating_sub(last.ts) < 300
+                })
+        {
+            return Ok(());
+        }
+        s.append_event(
+            "drover",
+            None,
+            "housekeep",
+            actor,
+            &json!({
+                "outcome": outcome,
+                "removed": rep.removed_worktrees.len(),
+                "removed_caches": rep.removed_caches.len(),
+                "removed_derived_data": rep.removed_derived_data.len(),
+                "held": rep.held.len(),
+                "disk_wait": rep.disk_wait,
+                "budget_bytes": rep.budget_bytes,
+                "bytes_before": rep.bytes_before,
+                "bytes_after": rep.bytes_after,
+            }),
+        )?;
+        Ok(())
+    })
 }
 
 fn trim_worktrees_to_budget(

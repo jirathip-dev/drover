@@ -241,7 +241,26 @@ Under pressure, Drover tries the oldest idle Cargo `target/debug/incremental` di
 supported Apple debug targets. Only registered issue and ratchet checkouts with clean, published work qualify.
 The cache must be Git-ignored, untracked, free of links and recognizable as compiler output. Drover takes Cargo's
 locks without waiting and skips caches modified within five minutes. It checks actual free space after each
-removal. The pressure pass preserves compiled dependencies, reports, source and whole worktrees.
+removal. If space is still low it can reclaim hashed debug libraries and metadata from idle `deps` directories
+and from `build/<package>/<hash>/out/` unit directories with a sibling `fingerprint/`. One limit of three
+batches per pass covers both layouts together. Each file needs a dep-info rule that names exactly that file
+and lists its inputs, a compiler file header and a single link. Every directory from the work directory down to
+the file, including the checkout and its repository directory, must be a real directory on the work volume with
+the work directory's owner, checked again right before and after the move, and the profile's Cargo lock must
+stay held.
+Drover moves each verified file into a fresh private directory under the work directory and deletes it only after
+confirming there that it is the same, unchanged file it checked. Anything else goes back to its name, never over a
+newer file, and ends the pass; libraries already removed still count.
+Drover skips the fallback when the repo's `[repo.<name>.env]` or the host sets a Cargo target or build
+directory, or when the effective Cargo home (repo env first, then host) is relative or missing. Cargo config files
+are judged after TOML decoding. Any key or string naming a target or build directory, any `include`, or config that
+does not parse also skips the fallback. This keeps binaries, dep-info, fingerprints, build script products, every
+`out/` directory, unknown files, reports, source and whole worktrees in place.
+
+Hourly housekeeping retries a busy drive lock for up to one second across the pass. The `housekeep` event
+records the budget, bytes before and after, removal counts and whether the pass was busy, lacked inventory,
+held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason), reclaimed space or had
+nothing to do. Repeated empty results are coalesced for five minutes, unless a disk wait appears or clears.
 
 Use `drover waiting` for the free and reserved amounts and look for `disk-reclaimed` events or `removed_caches`
 in the housekeeping report. When space is insufficient or cannot be measured, drive leaves heavy work queued

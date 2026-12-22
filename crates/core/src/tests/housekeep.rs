@@ -317,6 +317,7 @@ fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
     );
 
     let outage_rep = svc.housekeep("test")?;
+    assert_eq!(last_housekeep(&svc)?, "inventory-unavailable");
     assert!(
         in_use.exists(),
         "shed outage must not remove subagent worktrees under repo.git/.claude/worktrees"
@@ -705,6 +706,22 @@ fn disk_warning_parses_df_and_emits_only_above_85_percent() -> Result<()> {
     Ok(())
 }
 
+// A fixture owns its own Cargo paths, even when the test binary uses a shared target: a private empty HOME and
+// none of the host's Cargo variables.
+fn reclaim_fixture(
+    cfg: &Config,
+    store: crate::db::StoreAccess<'_>,
+    lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
+    probe: impl FnMut() -> Option<DiskUsage>,
+    now: SystemTime,
+) -> crate::disk::Pressure {
+    crate::disk::reclaim(cfg, store, lanes, probe, now, &|key| fixture_env(cfg, key))
+}
+
+fn fixture_env(cfg: &Config, key: &str) -> Option<std::ffi::OsString> {
+    (key == "HOME").then(|| cfg.work_dir.with_file_name("home").into_os_string())
+}
+
 fn sweep_time() -> SystemTime {
     fake_now() + Duration::from_secs(3600)
 }
@@ -760,7 +777,7 @@ fn reserve_rechecks_the_volume_and_stops_after_the_oldest_safe_cache() -> Result
         &older.join("target/debug/incremental/app-abc/s-xyz/one.o"),
         sweep_time() - Duration::from_secs(301),
     )?;
-    let result = crate::disk::reclaim(&cfg, db, || Some(vec![]), || readings.next().map(space), sweep_time());
+    let result = reclaim_fixture(&cfg, db, || Some(vec![]), || readings.next().map(space), sweep_time());
     assert_eq!(result.removed, ["demo/issue-2/target/debug/incremental"]);
     assert_eq!(result.wait, None);
     assert!(readings.next().is_none());
@@ -780,24 +797,18 @@ fn reserve_rechecks_the_volume_and_stops_after_the_oldest_safe_cache() -> Result
             ..space(1)
         })
     };
-    assert!(crate::disk::reclaim(&cfg, db, || None, probe, sweep_time())
-        .wait
-        .is_none());
+    assert!(reclaim_fixture(&cfg, db, || None, probe, sweep_time()).wait.is_none());
     cfg.min_free_disk_gb = Some(2);
-    let no_lanes = crate::disk::reclaim(&cfg, db, || None, probe, sweep_time());
+    let no_lanes = reclaim_fixture(&cfg, db, || None, probe, sweep_time());
     assert!(no_lanes.wait.is_some_and(|s| s.contains("inventory unavailable")));
     assert!(newer.join("target/debug/incremental").exists());
     let mut missed = [space(1)].into_iter();
-    let lost = crate::disk::reclaim(&cfg, db, || Some(vec![]), || missed.next(), sweep_time());
+    let lost = reclaim_fixture(&cfg, db, || Some(vec![]), || missed.next(), sweep_time());
     assert_eq!(lost.removed.len(), 1);
     assert!(lost.wait.is_some_and(|s| s.contains("cannot recheck")));
-    assert!(crate::disk::reclaim(&cfg, db, || None, || None, sweep_time())
-        .wait
-        .is_some());
+    assert!(reclaim_fixture(&cfg, db, || None, || None, sweep_time()).wait.is_some());
     cfg.min_free_disk_gb = Some(0);
-    assert!(crate::disk::reclaim(&cfg, db, || None, || None, sweep_time())
-        .wait
-        .is_none());
+    assert!(reclaim_fixture(&cfg, db, || None, || None, sweep_time()).wait.is_none());
     Ok(())
 }
 
@@ -812,7 +823,7 @@ fn pressure_keeps_a_locked_rustc_session() -> Result<()> {
     let marker = cache.join("app-abc/s-xyz.lock");
     let lock = std::fs::File::open(&marker)?;
     lock.try_lock()?;
-    let reclaim = || crate::disk::reclaim(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    let reclaim = || reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
     assert_eq!(reclaim().removed, Vec::<String>::new());
     assert!(marker.is_file() && cache.join("app-abc/s-xyz/one.o").is_file());
     lock.unlock()?;
@@ -829,7 +840,7 @@ fn pressure_keeps_debug_while_a_sibling_builds() -> Result<()> {
     let db = crate::db::StoreAccess::Direct(&store);
     let wt = cache_fixture(&cfg, "issue-3")?;
     let cache = wt.join("target/debug/incremental");
-    let reclaim = || crate::disk::reclaim(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    let reclaim = || reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
     for profile in ["release", "aarch64-apple-darwin/bench"] {
         let sibling = wt.join("target").join(profile);
         std::fs::create_dir_all(&sibling)?;
@@ -871,7 +882,7 @@ fn disk_pressure_keeps_busy_or_unverified_outputs() -> Result<()> {
     let wt = cache_fixture(&cfg, "issue-3")?;
     let cache = wt.join("target/debug/incremental");
     let assert_kept = |paths| {
-        let result = crate::disk::reclaim(&cfg, db, || Some(paths), || Some(space(1)), sweep_time());
+        let result = reclaim_fixture(&cfg, db, || Some(paths), || Some(space(1)), sweep_time());
         assert!(result.wait.is_some() && result.removed.is_empty() && cache.exists());
     };
     assert_kept(vec![wt.join("src")]);
@@ -910,6 +921,34 @@ fn disk_pressure_keeps_busy_or_unverified_outputs() -> Result<()> {
     Ok(())
 }
 
+// A tracked `Target/` differs from `target/` only in case. On a case-insensitive volume it is the very directory
+// the cache lives in, and Git reports a clean checkout, so the tracked check must ignore case on every volume.
+#[test]
+fn pressure_keeps_a_target_tracked_under_another_case() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-icase")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let wt = cache_fixture(&cfg, "issue-3")?;
+    let tracked = wt.join("Target/debug/tracked.rlib");
+    std::fs::create_dir_all(tracked.parent().ok_or_else(|| anyhow!("parent"))?)?;
+    std::fs::write(&tracked, "!<arch>\ntracked")?;
+    sh_git(&wt, &["add", "-f", "Target/debug/tracked.rlib"])?;
+    sh_git(&wt, &["commit", "-m", "track a library under another case"])?;
+    sh_git(&wt, &["update-ref", "refs/remotes/origin/fixture", "HEAD"])?;
+    assert_eq!(sh_git(&wt, &["status", "--porcelain"])?.trim(), "");
+    assert_eq!(sh_git(&wt, &["ls-files", "--", "target/"])?.trim(), "");
+    let result = reclaim_fixture(
+        &cfg,
+        crate::db::StoreAccess::Direct(&store),
+        || Some(vec![]),
+        || Some(space(1)),
+        sweep_time(),
+    );
+    assert!(result.wait.is_some() && result.removed.is_empty());
+    assert!(wt.join("target/debug/incremental").exists() && tracked.is_file());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn pressure_skips_linked_targets_and_links_inside_the_cache() -> Result<()> {
@@ -925,7 +964,7 @@ fn pressure_skips_linked_targets_and_links_inside_the_cache() -> Result<()> {
     let cache = other.join("target/debug/incremental");
     symlink(&shared, cache.join("app-abc/s-xyz/other.o"))?;
     set_tree_mtime(&cache, fake_now())?;
-    let result = crate::disk::reclaim(
+    let result = reclaim_fixture(
         &cfg,
         crate::db::StoreAccess::Direct(&store),
         || Some(vec![]),
@@ -958,6 +997,7 @@ fn housekeep_defers_to_drive_and_protects_both_sides_of_a_ratchet() -> Result<()
     .with_drive_lock_for_test(lock_path);
     let held = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
     assert!(held.removed_worktrees.is_empty() && held.removed_caches.is_empty());
+    assert_eq!(last_housekeep(&svc)?, "busy");
     drop(lock);
     let held = ops::housekeep(&cfg, &Store::open_memory()?, &[wt.join("src")], "test")?;
     assert!(held.removed_worktrees.is_empty() && held.removed_caches.is_empty());
@@ -1022,7 +1062,7 @@ fn pressure_respects_registered_lanes_and_shared_target_overrides() -> Result<()
     row.lane = Some("drv-demo-14-impl".into());
     assert!(store.queue_save_drive(&row)?);
     let sweep = |config: &Config| {
-        crate::disk::reclaim(
+        reclaim_fixture(
             config,
             crate::db::StoreAccess::Direct(&store),
             || Some(vec![]),
@@ -1224,5 +1264,588 @@ fn housekeeping_reports_the_disk_wait_from_the_final_free_space() -> Result<()> 
         assert!(readings.is_empty(), "measured before and after cleanup");
         assert_eq!(rep.disk_wait.as_deref(), expect, "final reading {last:?}");
     }
+    Ok(())
+}
+
+const LIBRARY: &str = "libdemo-0123456789abcdef.rlib";
+fn library_fixture(cfg: &Config, name: &str) -> Result<PathBuf> {
+    let wt = managed_worktree(&cfg.work_dir, "demo", name)?;
+    let profile = wt.join("target/debug");
+    let deps = profile.join("deps");
+    std::fs::create_dir_all(&deps)?;
+    std::fs::write(profile.join(".cargo-lock"), "")?;
+    std::fs::write(deps.join(LIBRARY), b"!<arch>\ncompiled")?;
+    std::fs::write(
+        deps.join("demo-0123456789abcdef.d"),
+        format!("target/debug/deps/{LIBRARY}: src/lib.rs\n"),
+    )?;
+    std::fs::write(deps.join("libkeep-0123456789abcdef.rlib"), b"!<arch>\nno dep-info")?;
+    std::fs::write(deps.join("report.json"), "evidence")?;
+    set_tree_mtime(&profile, fake_now())?;
+    Ok(wt)
+}
+
+#[test]
+fn host_cargo_overrides_protect_idle_libraries() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-host-env")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let library = library_fixture(&cfg, "issue-1")?
+        .join("target/debug/deps")
+        .join(LIBRARY);
+    let home = tmp.join("cargo-home");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(home.join("config.toml"), "[build]\ntarget-dir = 'shared'\n")?;
+    for key in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_HOME",
+    ] {
+        let env = |name: &str| {
+            (name == key)
+                .then(|| home.clone().into_os_string())
+                .or_else(|| fixture_env(&cfg, name))
+        };
+        let result = crate::disk::reclaim(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time(), &env);
+        assert!(result.removed.is_empty() && library.is_file(), "{key}");
+    }
+    let result = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    assert_eq!(result.removed.len(), 1);
+    assert!(!library.exists());
+    Ok(())
+}
+
+// TOML lets a key be quoted, escaped, dotted or inlined. Each spelling below makes Cargo redirect its outputs or
+// load more configuration, and unparseable configuration is ambiguous. Plain settings are a positive control.
+#[test]
+fn every_toml_spelling_of_a_cargo_redirect_protects_libraries() -> Result<()> {
+    for (name, config, kept) in [
+        ("escaped key", "[build]\n\"target\\u002Ddir\" = 'other'\n", true),
+        ("inline table", "build = { \"build\\u002ddir\" = 'shared' }\n", true),
+        ("dotted key", "build.target-dir = 'shared'\n", true),
+        ("env", "[env]\n\"CARGO_BUILD_BUILD_D\\u0049R\" = 'other'\n", true),
+        ("alias", "[alias]\nb = ['build', '--target-dir', 'shared']\n", true),
+        ("escaped include", "\"in\\u0063lude\" = ['other.toml']\n", true),
+        ("invalid", "[build\n", true),
+        ("plain", "[net]\noffline = true\n", false),
+    ] {
+        let tmp = crate::scratch::ScratchDir::new("disk-toml")?;
+        let cfg = disk_fixture(&tmp);
+        let store = Store::open_memory()?;
+        let db = crate::db::StoreAccess::Direct(&store);
+        let library = library_fixture(&cfg, "issue-1")?
+            .join("target/debug/deps")
+            .join(LIBRARY);
+        let cargo = tmp.join("home/.cargo");
+        std::fs::create_dir_all(&cargo)?;
+        std::fs::write(cargo.join("config.toml"), config)?;
+        let result = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+        assert_eq!(library.is_file(), kept, "{name}");
+        assert_eq!(result.removed.is_empty(), kept, "{name}");
+    }
+    Ok(())
+}
+
+const UNIT: &str = "0123456789abcdef";
+// The installed Cargo keeps each unit in `build/<package>/<hash>/` with `out/` and `fingerprint/`.
+fn build_layout_fixture(cfg: &Config, name: &str) -> Result<PathBuf> {
+    let wt = managed_worktree(&cfg.work_dir, "demo", name)?;
+    let profile = wt.join("target/debug");
+    let unit = profile.join("build/demo-lib").join(UNIT);
+    let out = unit.join("out");
+    std::fs::create_dir_all(&out)?;
+    std::fs::create_dir_all(unit.join("fingerprint"))?;
+    std::fs::write(unit.join("fingerprint/lib-demo"), "fingerprint")?;
+    std::fs::write(profile.join(".cargo-lock"), "")?;
+    std::fs::write(out.join(LIBRARY), b"!<arch>\ncompiled")?;
+    std::fs::write(out.join(format!("libdemo-{UNIT}.rmeta")), b"rust\0\0\0meta")?;
+    let mut info = String::new();
+    for file in [
+        LIBRARY.to_owned(),
+        format!("libdemo-{UNIT}.rmeta"),
+        "libdemo-1111111111111111.rlib".into(),
+    ] {
+        info.push_str(&format!("{}: src/lib.rs\n\n", out.join(file).display()));
+    }
+    std::fs::write(out.join(format!("demo-{UNIT}.d")), info)?;
+    std::fs::write(out.join("libdemo-1111111111111111.rlib"), b"!<arch>\nother unit")?;
+    let script = profile.join("build/demo-lib/fedcba9876543210");
+    std::fs::create_dir_all(script.join("out"))?;
+    std::fs::create_dir_all(script.join("fingerprint"))?;
+    std::fs::write(script.join("out/build_script_build"), "binary")?;
+    std::fs::create_dir_all(profile.join("build/demo-lib/aaaaaaaaaaaaaaaa/run"))?;
+    std::fs::write(
+        profile.join("build/demo-lib/aaaaaaaaaaaaaaaa/run/stdout"),
+        "cargo:rerun-if-changed=x",
+    )?;
+    set_tree_mtime(&profile, fake_now())?;
+    Ok(wt)
+}
+
+#[test]
+fn idle_libraries_in_the_build_unit_layout_keep_out_fingerprints_and_scripts() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-build-layout")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = build_layout_fixture(&cfg, "issue-1")?;
+    let build = wt.join("target/debug/build/demo-lib");
+    let out = build.join(UNIT).join("out");
+    let report = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    assert_eq!(report.removed, ["demo/issue-1/target/debug/build"]);
+    assert!(!out.join(LIBRARY).exists() && !out.join(format!("libdemo-{UNIT}.rmeta")).exists());
+    for kept in [
+        out.join(format!("demo-{UNIT}.d")),
+        out.join("libdemo-1111111111111111.rlib"),
+        build.join(UNIT).join("fingerprint/lib-demo"),
+        build.join("fedcba9876543210/out/build_script_build"),
+        build.join("aaaaaaaaaaaaaaaa/run/stdout"),
+        wt.join("target/debug/.cargo-lock"),
+    ] {
+        assert!(kept.is_file(), "{}", kept.display());
+    }
+    assert!(out.is_dir());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn build_unit_layout_skips_linked_ancestors_and_locked_profiles() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-build-links")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = build_layout_fixture(&cfg, "issue-1")?;
+    let build = wt.join("target/debug/build");
+    let elsewhere = tmp.join("elsewhere");
+    std::fs::rename(build.join("demo-lib"), &elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, build.join("demo-lib"))?;
+    set_mtime(&build, fake_now())?;
+    let run = || reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    assert!(run().removed.is_empty() && elsewhere.join(UNIT).join("out").join(LIBRARY).is_file());
+    std::fs::remove_file(build.join("demo-lib"))?;
+    std::fs::rename(&elsewhere, build.join("demo-lib"))?;
+    set_mtime(&build, fake_now())?;
+    let lock = std::fs::File::open(wt.join("target/debug/.cargo-lock"))?;
+    lock.try_lock()?;
+    assert_eq!(run().removed, Vec::<String>::new());
+    lock.unlock()?;
+    assert_eq!(run().removed, ["demo/issue-1/target/debug/build"]);
+    Ok(())
+}
+
+#[test]
+fn dep_info_must_name_this_exact_output() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-dep-info")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = library_fixture(&cfg, "issue-1")?;
+    let deps = wt.join("target/debug/deps");
+    let other = cfg.work_dir.join("demo/issue-2/target/debug/deps").join(LIBRARY);
+    let run = |info: String| -> Result<bool> {
+        std::fs::write(deps.join("demo-0123456789abcdef.d"), info)?;
+        set_tree_mtime(&wt.join("target"), fake_now())?;
+        let report = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+        Ok(!report.removed.is_empty())
+    };
+    for foreign in [
+        format!("{}: src/lib.rs\n", other.display()),
+        format!("other/target/debug/deps/{LIBRARY}: src/lib.rs\n"),
+        format!("src/lib.rs: target/debug/deps/{LIBRARY}\n"),
+        format!("debug/deps/{LIBRARY}: src/lib.rs\n"),
+        format!("{}x: src/lib.rs\n", deps.join(LIBRARY).display()),
+        // rustc writes an empty rule for every file it read, such as an `include_bytes!` input.
+        format!("{}:\n", deps.join(LIBRARY).display()),
+        format!("{}:   \n", deps.join(LIBRARY).display()),
+        format!("{0}: src/lib.rs\n{0}:\n", deps.join(LIBRARY).display()),
+        format!("{0}: src/lib.rs\n{0}:  \n", deps.join(LIBRARY).display()),
+        format!(
+            "target/debug/deps/libother-0123456789abcdef.rmeta: src/lib.rs {}\n",
+            deps.join(LIBRARY).display()
+        ),
+    ] {
+        assert!(!run(foreign.clone())?, "{foreign}");
+        assert!(deps.join(LIBRARY).is_file());
+    }
+    assert!(run(format!("{}: src/lib.rs\n", deps.join(LIBRARY).display()))?);
+    assert!(!deps.join(LIBRARY).exists());
+    Ok(())
+}
+
+#[test]
+fn housekeeping_surfaces_drive_lock_faults_instead_of_reporting_busy() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-lock-fault")?;
+    let cfg = disk_fixture(&tmp);
+    let wt = cache_fixture(&cfg, "issue-7-ratchet-base")?;
+    let unusable = tmp.join("drive.lock");
+    std::fs::create_dir_all(&unusable)?;
+    let svc = DroverService::with_components(
+        cfg,
+        Store::open_memory()?,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    )
+    .with_drive_lock_for_test(unusable);
+    let err = svc
+        .housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})
+        .err()
+        .map(|e| format!("{e:#}"));
+    assert!(err.is_some_and(|e| e.contains("drive.lock")));
+    assert_ne!(last_housekeep(&svc)?, "busy");
+    assert!(wt.exists());
+    Ok(())
+}
+
+#[test]
+fn idle_libraries_without_incremental_stop_at_the_reserve_and_keep_evidence() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-outputs")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let first = library_fixture(&cfg, "issue-1")?.join("target/debug/deps");
+    let second = library_fixture(&cfg, "issue-2")?.join("target/debug/deps");
+    let mut usage = [space(1), space(32)].into_iter();
+    let report = reclaim_fixture(&cfg, db, || Some(vec![]), || usage.next(), sweep_time());
+    assert!(report.wait.is_none());
+    assert_eq!(report.removed, ["demo/issue-1/target/debug/deps"]);
+    assert!(!first.join(LIBRARY).exists());
+    assert!(first.join("libkeep-0123456789abcdef.rlib").is_file());
+    assert_eq!(std::fs::read_to_string(first.join("report.json"))?, "evidence");
+    assert!(first.join("../.cargo-lock").is_file() && second.join(LIBRARY).is_file());
+    Ok(())
+}
+
+#[test]
+fn fallback_is_bounded_and_incremental_goes_first() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-limit")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    for n in 1..=4 {
+        library_fixture(&cfg, &format!("issue-{n}"))?;
+    }
+    cache_fixture(&cfg, "issue-5")?;
+    let mut probes = 0;
+    let report = reclaim_fixture(
+        &cfg,
+        db,
+        || Some(vec![]),
+        || {
+            probes += 1;
+            Some(space(1))
+        },
+        sweep_time(),
+    );
+    assert_eq!(
+        report.removed.first().map(String::as_str),
+        Some("demo/issue-5/target/debug/incremental")
+    );
+    assert_eq!(probes, 5);
+    assert!(report.wait.is_some_and(|msg| msg.contains("limit reached")));
+    assert!(cfg
+        .work_dir
+        .join("demo/issue-4/target/debug/deps")
+        .join(LIBRARY)
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn library_reclamation_requires_exclusive_known_published_ownership() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-lib-owners")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = library_fixture(&cfg, "issue-1-ratchet-base")?;
+    let lib = wt.join("target/debug/deps").join(LIBRARY);
+    let kept = |paths| {
+        let report = reclaim_fixture(&cfg, db, || paths, || Some(space(1)), sweep_time());
+        assert!(report.removed.is_empty() && report.wait.is_some() && lib.is_file());
+    };
+    kept(None);
+    kept(Some(vec![wt.with_file_name("issue-1").join("src")]));
+    let lock = std::fs::File::open(wt.join("target/debug/.cargo-lock"))?;
+    lock.try_lock()?;
+    kept(Some(vec![]));
+    lock.unlock()?;
+    std::fs::write(&lib, "not compiler output")?;
+    set_tree_mtime(&wt.join("target"), fake_now())?;
+    kept(Some(vec![]));
+    std::fs::write(&lib, b"!<arch>\ncompiled")?;
+    set_tree_mtime(&wt.join("target"), fake_now())?;
+    std::fs::write(wt.join("README.md"), "local")?;
+    kept(Some(vec![]));
+    sh_git(&wt, &["commit", "-am", "unpushed"])?;
+    kept(Some(vec![]));
+    Ok(())
+}
+
+#[test]
+fn repeated_housekeeping_reports_distinguish_busy_skipped_held_low_disk_and_empty() -> Result<()> {
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let mut report = HousekeepReport::default();
+    for (busy, listed, expected) in [
+        (true, false, "busy"),
+        (false, false, "inventory-unavailable"),
+        (false, true, "no-op"),
+        (false, true, "low-disk"),
+        (false, true, "held"),
+    ] {
+        if expected == "low-disk" {
+            report.disk_wait = Some("low disk space: 1 GiB free".into());
+        }
+        if expected == "held" {
+            report.budget_bytes = 1;
+            report.bytes_after = 2;
+        }
+        for _ in 0..2 {
+            ops::record_housekeep(db, "daemon", &report, busy, listed)?;
+        }
+        let latest = store.recent_events(None, 1)?;
+        assert_eq!(
+            latest
+                .first()
+                .and_then(|e| e.data.get("outcome"))
+                .and_then(serde_json::Value::as_str),
+            Some(expected)
+        );
+        let wait = latest
+            .first()
+            .and_then(|e| e.data.get("disk_wait"))
+            .and_then(serde_json::Value::as_str);
+        assert_eq!(wait, report.disk_wait.as_deref(), "{expected}");
+    }
+    assert_eq!(store.recent_events(None, 10)?.len(), 5);
+    Ok(())
+}
+
+// A held pass hides `low-disk` in the outcome, so newly unresolved disk pressure must still be recorded.
+#[test]
+fn a_held_pass_that_gains_a_disk_wait_is_not_coalesced() -> Result<()> {
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let mut report = HousekeepReport {
+        budget_bytes: 1,
+        bytes_after: 2,
+        ..HousekeepReport::default()
+    };
+    ops::record_housekeep(db, "daemon", &report, false, true)?;
+    report.disk_wait = Some("low disk space: 1 MiB free".into());
+    ops::record_housekeep(db, "daemon", &report, false, true)?;
+    ops::record_housekeep(db, "daemon", &report, false, true)?;
+    let events = store.recent_events(None, 10)?;
+    assert_eq!(
+        events.len(),
+        2,
+        "the second held pass carries a new disk wait; the third repeats it"
+    );
+    let waits: Vec<_> = events
+        .iter()
+        .map(|e| e.data.get("disk_wait").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(waits.contains(&Some("low disk space: 1 MiB free")) && waits.contains(&None));
+    assert!(events
+        .iter()
+        .all(|e| e.data.get("outcome").and_then(serde_json::Value::as_str) == Some("held")));
+    Ok(())
+}
+
+fn last_housekeep(svc: &DroverService) -> Result<String> {
+    let events = svc.with_store(|store| store.list_events(Some("drover"), None, &["housekeep".into()], 1))?;
+    Ok(events
+        .first()
+        .and_then(|e| e.data.get("outcome"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .into())
+}
+
+#[cfg(unix)]
+#[test]
+fn fallback_rejects_shared_outputs_links_and_failed_remeasurement() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("shared-deps")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let first = library_fixture(&cfg, "issue-1")?;
+    let deps = first.join("target/debug/deps");
+    let other = library_fixture(&cfg, "issue-2")?;
+    let linked = other.join("target/debug/deps").join(LIBRARY);
+    std::fs::hard_link(&linked, tmp.join("external"))?;
+    let config = cfg.work_dir.join(".cargo/config.toml");
+    std::fs::create_dir_all(cfg.work_dir.join(".cargo"))?;
+    std::fs::write(&config, "[build]\ntarget-dir = 'shared'")?;
+    let run = || {
+        let mut usage = Some(space(1));
+        reclaim_fixture(&cfg, db, || Some(vec![]), || usage.take(), sweep_time())
+    };
+    assert_eq!(run().removed, Vec::<String>::new());
+    std::fs::remove_file(config)?;
+    std::os::unix::fs::symlink(tmp.join("external"), deps.join("symlink"))?;
+    set_mtime(&deps, fake_now())?;
+    assert_eq!(run().removed, Vec::<String>::new());
+    std::fs::remove_file(deps.join("symlink"))?;
+    set_mtime(&deps, fake_now())?;
+    let report = run();
+    assert!(report.wait.is_some_and(|msg| msg.contains("cannot recheck")));
+    assert_eq!(report.removed.len(), 1);
+    assert!(!deps.join(LIBRARY).exists() && linked.is_file());
+    Ok(())
+}
+
+#[test]
+fn one_cleanup_limit_covers_both_cargo_layouts() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-host-mixed")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    for n in 1..=3 {
+        library_fixture(&cfg, &format!("issue-{n}"))?;
+    }
+    build_layout_fixture(&cfg, "issue-4")?;
+    let report = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    assert_eq!(report.removed.len(), 3, "{:?}", report.removed);
+    Ok(())
+}
+
+// Checks and lanes run with `[repo.<name>.env]` over the host environment, so a repository Cargo home or HOME
+// with a shared-directory redirect, or a relative or empty home, keeps every library.
+#[test]
+fn repository_cargo_homes_protect_idle_libraries() -> Result<()> {
+    for (n, (key, value)) in [
+        ("CARGO_HOME", "abs"),
+        ("HOME", "abs"),
+        ("CARGO_HOME", "target/alternate"),
+        ("HOME", "target/alternate"),
+        ("CARGO_HOME", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tmp = crate::scratch::ScratchDir::new("disk-repo-env")?;
+        let mut cfg = disk_fixture(&tmp);
+        let store = Store::open_memory()?;
+        let db = crate::db::StoreAccess::Direct(&store);
+        let wt = library_fixture(&cfg, &format!("issue-{}", n + 1))?;
+        let library = wt.join("target/debug/deps").join(LIBRARY);
+        let home = if value == "abs" {
+            tmp.join("other")
+        } else {
+            wt.join(value)
+        };
+        let cargo = if key == "HOME" {
+            home.join(".cargo")
+        } else {
+            home.clone()
+        };
+        // An empty home has no config of its own and is refused by itself.
+        if !value.is_empty() {
+            std::fs::create_dir_all(&cargo)?;
+            std::fs::write(cargo.join("config.toml"), "[build]\ntarget-dir = 'shared'\n")?;
+        }
+        let setting = if value == "abs" {
+            home.display().to_string()
+        } else {
+            value.to_owned()
+        };
+        cfg.repo
+            .get_mut("demo")
+            .ok_or_else(|| anyhow!("demo missing"))?
+            .env
+            .insert(key.into(), setting);
+        set_tree_mtime(&wt.join("target/debug"), fake_now())?;
+        let report = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+        assert!(report.removed.is_empty() && library.is_file(), "{key}={value}");
+        cfg.repo
+            .get_mut("demo")
+            .ok_or_else(|| anyhow!("demo missing"))?
+            .env
+            .clear();
+        let report = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+        assert_eq!(report.removed.len(), 1, "control for {key}={value}");
+        assert!(!library.exists());
+    }
+    Ok(())
+}
+
+// A binary and a path dependency library, the smallest project with a reusable rlib.
+fn consumer_project(project: &Path) -> Result<()> {
+    use std::fs;
+    fs::create_dir_all(project.join("src"))?;
+    fs::create_dir_all(project.join("producer/src"))?;
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nproducer={path='producer'}\n[workspace]\n",
+    )?;
+    fs::write(
+        project.join("producer/Cargo.toml"),
+        "[package]\nname='producer'\nversion='0.1.0'\nedition='2021'\n",
+    )?;
+    fs::write(project.join("producer/src/lib.rs"), "pub fn val() -> u32 { 101 }\n")?;
+    fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", producer::val()); }\n",
+    )?;
+    Ok(())
+}
+
+// A real offline build reuses nothing it should not: reclaimed libraries are rebuilt identically and unrelated
+// files in the profile and the checkout stay untouched.
+#[test]
+fn private_cargo_can_rebuild_after_reclamation() -> Result<()> {
+    use std::fs;
+    let tmp = crate::scratch::ScratchDir::new("disk-real-cargo")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = managed_worktree(&cfg.work_dir, "demo", "issue-99")?;
+    let project = tmp.join("consumer");
+    let target = wt.join("target");
+    let debug = target.join("debug");
+    consumer_project(&project)?;
+    let build = || -> Result<()> {
+        let result = Command::new("cargo")
+            .current_dir(&project)
+            .args(["run", "--offline", "--jobs", "1", "--target-dir"])
+            .arg(&target)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_HOME", tmp.join("cargo-home"))
+            .output()?;
+        anyhow::ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "101");
+        Ok(())
+    };
+    build()?;
+    let found = Command::new("find")
+        .arg(&debug)
+        .args(["-name", "libproducer-*.rlib"])
+        .output()?;
+    let libs: Vec<PathBuf> = String::from_utf8_lossy(&found.stdout)
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    assert_ne!(libs, Vec::<PathBuf>::new());
+    let original = libs.iter().map(fs::read).collect::<std::io::Result<Vec<_>>>()?;
+    fs::write(debug.join("unscheduled.txt"), "sentinel")?;
+    set_tree_mtime(&debug, fake_now())?;
+    let result = reclaim_fixture(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    assert!(!result.removed.is_empty(), "{:?}", result.wait);
+    assert!(libs.iter().any(|lib| !lib.exists()));
+    assert_eq!(fs::read_to_string(debug.join("unscheduled.txt"))?, "sentinel");
+    build()?;
+    for (lib, before) in libs.iter().zip(original) {
+        assert_eq!(fs::read(lib)?.len(), before.len());
+    }
+    assert_eq!(sh_git(&wt, &["status", "--porcelain"])?, "");
     Ok(())
 }
