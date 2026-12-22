@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Add an opt-in [outbound CI pilot](docs/outbound-ci.md) for verified commit statuses and a separate,
+  bounded Linux job on GitHub or Azure. Existing mirrors and gates keep their defaults (#221).
+
 - Limit heavy commands across participating repos independently of open agent sessions with the
   opt-in `heavy_commands` setting and inspect wait times using `drover heavy status` (#219).
 
@@ -39,18 +42,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Hourly housekeeping now remembers the last pass across daemon restarts and retries a busy dispatcher or
+  unavailable inventory after five minutes (#259).
+
 - `drover promote` recognizes a scanned wildcard mirror for staging. It still requires the release
   policy's GitHub repository and refuses unscanned mirrors (#183).
 - Mirror watch records a confirmed GitHub hosted runner shortage without starting an implementation
   lane. A failure on another job or a later rerun still follows the usual bug workflow, and an earlier
   code failure no longer hides a shortage on a later attempt of the same run (#242).
 - Keep the compiler cache usable after a check finishes and shorten macOS check paths for test sockets (#236).
+- Preserve a stalled lane's retry count when a conflict delays its replacement until a later drive tick (#246).
 - Pin Anvil merges to the approved commit and defer unconfirmed merges without opening a fix lane (#201).
 - GitHub CI checks the entire staging push and shows the result of each gate in the run summary (#223).
 - Housekeeping protects dirty, unpushed and in-use checkouts, including ratchet bases, and skips worktree
   removal when lane inventory is unavailable. Checks and tests release their own scratch directories (#189).
 - Interrupted integration merges return to the normal fix queue after Drover verifies the PR head,
   merge and lane history. `drover queue resume-conflict` previews recovery for a single issue (#193).
+- A PR that only partly recovers a regressed metric keeps the earlier target and its history of contributing merges (#247).
 - Fleet drives share heavy build slots and serial locks across repos. With overflow checks enabled, ready
   lanes start before synchronous heavy checks. Scheduled jobs and mirror passes rotate their starting repo (#187).
 - Pausing a repo now closes finished Shed lanes and keeps completed review results. Drive and housekeeping

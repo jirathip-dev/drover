@@ -2317,7 +2317,20 @@ impl DroverService {
     /// active in-process job's). When shed cannot list lanes, subagent worktree pruning and budget eviction of
     /// active/job worktrees are skipped so live lanes are never disrupted.
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
-        self.housekeep_with_budget_and_hook(actor, None, &mut |_| {}, &mut |_| {})
+        self.housekeep_with_budget_and_hook(actor, None, HousekeepPass::default(), &mut |_| {}, &mut |_| {})
+    }
+
+    /// Resume the hourly schedule after a restart. Only the background worker can wait for up to a
+    /// minute across all lock acquisitions. The inventory walk still runs outside the drive lock.
+    pub fn housekeep_if_due(&self) -> Result<()> {
+        if self.with_store(|store| crate::ops::housekeep_due(store, Store::now_ts()))? {
+            let pass = HousekeepPass {
+                wait: Duration::from_mins(1),
+                ..HousekeepPass::default()
+            };
+            self.housekeep_with_budget_and_hook("daemon", None, pass, &mut |_| {}, &mut |_| {})?;
+        }
+        Ok(())
     }
 
     fn protected_paths(&self, cfg: &Config) -> Option<Vec<PathBuf>> {
@@ -2368,12 +2381,12 @@ impl DroverService {
         &self,
         actor: &str,
         budget_bytes_override: Option<u64>,
+        mut pass: HousekeepPass,
         on_before_evict_claim: &mut dyn FnMut(&Path),
         on_during_evict: &mut dyn FnMut(&Path),
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
-        let mut pass = HousekeepPass::default();
         let pressure = if live_shed_cwds.is_none() {
             crate::disk::Pressure::default()
         } else if let Turn::Held(_guard) = self.housekeep_guard(&mut pass.wait)? {
@@ -4587,7 +4600,13 @@ impl DroverService {
         on_before_evict_claim: &mut dyn FnMut(&Path),
         on_during_evict: &mut dyn FnMut(&Path),
     ) -> Result<crate::ops::HousekeepReport> {
-        self.housekeep_with_budget_and_hook(actor, Some(budget_bytes), on_before_evict_claim, on_during_evict)
+        self.housekeep_with_budget_and_hook(
+            actor,
+            Some(budget_bytes),
+            HousekeepPass::default(),
+            on_before_evict_claim,
+            on_during_evict,
+        )
     }
 
     pub(crate) fn run_panicking_ratchet_worker_guard_for_test(self: &Arc<Self>) {

@@ -1,3 +1,5 @@
+pub(crate) mod outbound;
+
 use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::{
@@ -33,6 +35,20 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         actor TEXT NOT NULL,
         data TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS outbound_ci (
+        repo TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        source_seq INTEGER NOT NULL,
+        started INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('reserved','accepted','done')),
+        remote_id INTEGER,
+        passed INTEGER,
+        PRIMARY KEY (repo, destination, sha, source_seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbound_ci_budget ON outbound_ci (repo, started) WHERE source_seq = 0;
+    CREATE INDEX IF NOT EXISTS idx_outbound_ci_active ON outbound_ci (repo) WHERE state != 'done';
+
     CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
     CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
     CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events (kind, ts DESC, seq DESC);
@@ -1593,6 +1609,9 @@ impl Store {
             return Ok(false);
         }
         let mut workflow = entry.workflow.clone();
+        if entry.stage.is_terminal() || matches!(entry.stage, IssueStage::WaitingAsk | IssueStage::Parked) {
+            workflow.stall_retry = None;
+        }
         match fresh.workflow.notes.get(crate::amend::OWNER_NOTES_KEY) {
             Some(notes) => {
                 workflow
@@ -1734,6 +1753,18 @@ impl Store {
             }
             let saved = s.queue_save_drive_in_tx(&fresh, entry, expected_pr, false)?;
             if saved {
+                if let Some(name) = entry.lane.as_deref() {
+                    if let Some(retry) = fresh
+                        .workflow
+                        .stall_retry
+                        .filter(|r| name == r.lane && entry.pr_number == r.pr && entry.head_sha == r.head)
+                    {
+                        s.lane_watch_resume(name, entry.updated_at, retry.respawns)?;
+                    } else {
+                        // A different head can reuse a lane name before the next prune.
+                        s.lane_watch_forget(name)?;
+                    }
+                }
                 if let Some((kind, data)) = event {
                     s.append_event(&entry.repo, Some(entry.issue), kind, actor, data)?;
                 }
@@ -2881,8 +2912,9 @@ impl Store {
              ON CONFLICT(lane) DO UPDATE SET
                 nudged = CASE WHEN fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
                     THEN 0 ELSE nudged END,
-                respawns = CASE WHEN fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
+                respawns = CASE WHEN fingerprint <> '' AND fingerprint <> excluded.fingerprint AND excluded.changed_at - since >= ?4
                     THEN 0 ELSE respawns END,
+                since = CASE WHEN fingerprint = '' THEN excluded.changed_at ELSE since END,
                 changed_at = CASE WHEN fingerprint = excluded.fingerprint THEN changed_at ELSE excluded.changed_at END,
                 fingerprint = excluded.fingerprint",
             params![lane, fingerprint, now, recover_secs],
@@ -2912,20 +2944,16 @@ impl Store {
         Ok(())
     }
 
-    /// Counts one stall respawn of `lane` and starts its watch afresh for the lane that replaces it; returns the
-    /// respawns so far.
-    pub(crate) fn lane_watch_respawned(&self, lane: &str, now: i64) -> Result<u32> {
+    /// Start a replacement lane with the previous stall count. Its first observation starts the
+    /// recovery clock, so waiting for admission or a drive tick cannot look like progress.
+    pub(crate) fn lane_watch_resume(&self, lane: &str, now: i64, respawns: u32) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO lane_watch (lane, fingerprint, changed_at, nudged, respawns, since) VALUES (?1, '', ?2, 0, 1, ?2)
+            "INSERT INTO lane_watch (lane, fingerprint, changed_at, nudged, respawns, since) VALUES (?1, '', ?2, 0, ?3, ?2)
              ON CONFLICT(lane) DO UPDATE SET
-                fingerprint = '', changed_at = ?2, nudged = 0, respawns = respawns + 1, since = ?2",
-            params![lane, now],
+                fingerprint = '', changed_at = ?2, nudged = 0, respawns = ?3, since = ?2",
+            params![lane, now, respawns],
         )?;
-        self.conn
-            .query_row("SELECT respawns FROM lane_watch WHERE lane = ?1", params![lane], |r| {
-                r.get(0)
-            })
-            .map_err(Into::into)
+        Ok(())
     }
 
     /// Records scheduled job lane `lane`'s output `fingerprint` at `now` and returns its watch: `changed_at`

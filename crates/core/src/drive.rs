@@ -758,6 +758,8 @@ impl LaneCtx<'_> {
         };
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
+        // The spawn transaction transfers the saved retry count into the new watch.
+        entry.workflow.stall_retry = None;
         entry.updated_at = Store::now_ts();
         prepare_commit(entry);
         let ev = make_event(&lane_name);
@@ -1636,7 +1638,7 @@ fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr:
 }
 
 pub(crate) fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
-    if cfg.provider != ProviderKind::Anvil {
+    if cfg.batch_mirrors || cfg.provider != ProviderKind::Anvil {
         return Vec::new();
     }
     cfg.mirror

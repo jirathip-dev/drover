@@ -159,6 +159,16 @@ enum Cmd {
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
+    /// Validate the detached integration snapshot locally for optional status mirroring.
+    MirrorCheck {
+        repo: String,
+        #[arg(long)]
+        head: String,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        pr_body: PathBuf,
+    },
     /// Push configured external git mirrors (with leak check)
     MirrorSync {
         #[arg(long)]
@@ -1816,6 +1826,15 @@ fn main() -> Result<()> {
             emit(json, &rep, |r| println!("{}", r.reference))?;
         }
         Cmd::Events { repo, limit } => run_events_cmd(&svc, repo.as_deref(), limit, json)?,
+        Cmd::MirrorCheck {
+            repo,
+            head,
+            base,
+            pr_body,
+        } => {
+            svc.mirror_check(&repo, &head, &base, &pr_body)?;
+            print_json(&serde_json::json!({"repo":repo,"head":head,"base":base,"local_gate":"passed"}))?;
+        }
         Cmd::MirrorSync { repo } => print_json(&svc.sync_mirrors(repo.as_deref(), "cli")?)?,
         Cmd::MirrorWatch { repo } => print_json(&svc.watch_mirrors(repo.as_deref(), "cli")?)?,
         Cmd::Housekeep => print_json(&svc.housekeep("cli")?)?,

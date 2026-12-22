@@ -155,6 +155,10 @@ impl AnvilHost {
         })
     }
 
+    pub(crate) fn recorded_check(&self, sha: &str) -> Result<Value> {
+        self.request("GET", &format!("/repos/{}/checks/{sha}", self.repo), None)
+    }
+
     pub fn trigger_mirror(&self, remote_url: &str, branch: &str, leak_check: bool) -> Result<String> {
         let v = self.request(
             "POST",

@@ -341,12 +341,119 @@ fn a_respawned_lane_that_recovers_gets_its_respawn_budget_back() -> Result<()> {
 }
 
 #[test]
+fn delayed_admission_after_each_stall_escalates_after_two_replacements() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        max_rounds: 2,
+        ..RepoConfig::default()
+    })?;
+    let issue = host.create_issue("Quiet", "AC: done", &[])?;
+    let dependency = host.create_issue("Open", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    assert!(acted(&tick()?, "spawned impl lane"));
+    for attempt in 1..=3 {
+        tick()?;
+        backdate(&svc, 1300)?;
+        assert!(acted(&tick()?, "nudged"));
+        backdate(&svc, 1300)?;
+        if attempt == 3 {
+            let exhausted = tick()?;
+            assert!(
+                acted(&exhausted, "stalled after 2 respawn(s), escalated ask"),
+                "{exhausted:?}"
+            );
+            break;
+        }
+        svc.queue_set_blockers("demo", issue.number, &[dependency.number], "owner")?;
+        let stopped = tick()?;
+        assert!(
+            acted(&stopped, &format!("closed for respawn {attempt}/2")),
+            "{stopped:?}"
+        );
+        assert!(lanes.with_state(|s| s.lanes.is_empty())?, "{stopped:?}");
+        tick()?;
+        assert!(lanes.with_state(|s| s.lanes.is_empty())?);
+        svc.queue_set_blockers("demo", issue.number, &[], "owner")?;
+        let restarted = tick()?;
+        assert!(acted(&restarted, "spawned impl lane"), "{restarted:?}");
+    }
+    assert_eq!(spawned(&lanes)?, 3);
+    assert_eq!(
+        stalled_actions(&svc)?,
+        vec!["nudge", "respawn", "nudge", "respawn", "nudge", "escalate"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stall_retry_only_transfers_to_the_matching_replacement() -> Result<()> {
+    use crate::db::ExpectedPrState;
+    use crate::model::StallRetry;
+    const FIX: &str = "drv-demo-1-fix";
+    for (lane, pr, head, budget) in [
+        (FIX, 2, "original", 2),
+        ("drv-demo-1-review", 2, "original", 0),
+        (FIX, 3, "original", 0),
+        (FIX, 2, "moved", 0),
+    ] {
+        let store = Store::open_memory()?;
+        let mut entry = store.queue_add("demo", 1, None, None, "test")?;
+        let original = ExpectedPrState::from_entry(&entry);
+        entry.stage = IssueStage::Fix;
+        entry.pr_number = Some(pr);
+        entry.head_sha = Some(head.into());
+        entry.workflow.stall_retry = Some(StallRetry {
+            lane: FIX.into(),
+            pr: Some(2),
+            head: Some("original".into()),
+            respawns: 2,
+        });
+        assert!(store.queue_save_drive_expected(&entry, &original)?);
+        // The previous watch can still exist if both attempts happen in one tick.
+        store.lane_watch_resume(FIX, entry.updated_at, 1)?;
+        store.lane_watch_set(FIX, entry.updated_at, true)?;
+        entry.lane = Some(lane.into());
+        entry.workflow.stall_retry = None;
+        assert!(!store.queue_commit_spawn(&entry, &original, None, "test")?);
+        let matched = ExpectedPrState::from_entry(&entry);
+        assert!(store.queue_commit_spawn(&entry, &matched, None, "test")?);
+        let first = store.lane_watch_observe(lane, "first", entry.updated_at, 1200)?;
+        assert_eq!(first.respawns, budget);
+        assert!(!first.nudged);
+        assert!(store
+            .queue_get("demo", 1)?
+            .is_some_and(|e| e.workflow.stall_retry.is_none()));
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_replacement_gets_its_own_silence_clock_and_the_remaining_stall_budget() -> Result<()> {
+    use crate::liveness::{stall_step, StallStep};
+    let store = Store::open_memory()?;
+    let now = Store::now_ts();
+    store.lane_watch_resume(LANE, now - 4000, 2)?;
+    let first = store.lane_watch_observe(LANE, "started", now, 1200)?;
+    assert_eq!(first.respawns, 2);
+    assert_eq!(stall_step(&first, now, 1200, 2), StallStep::Fine);
+    let echo = store.lane_watch_observe(LANE, "echo", now + 1, 1200)?;
+    assert_eq!(stall_step(&echo, now + 1300, 1200, 2), StallStep::Nudge);
+    store.lane_watch_set(LANE, now + 1300, true)?;
+    let quiet = store.lane_watch_observe(LANE, "echo", now + 2600, 1200)?;
+    assert_eq!(stall_step(&quiet, now + 2600, 1200, 2), StallStep::Escalate);
+    let recovered = store.lane_watch_observe(LANE, "work", now + 2700, 1200)?;
+    assert_eq!(recovered.respawns, 0);
+    assert!(!recovered.nudged);
+    Ok(())
+}
+
+#[test]
 fn a_lane_name_let_go_of_any_other_way_starts_a_fresh_watch() -> Result<()> {
     let store = Store::open_memory()?;
     let now = Store::now_ts();
     store.lane_watch_observe(LANE, &fingerprint("running", ""), now, 1200)?;
     store.lane_watch_set(LANE, now, true)?;
-    store.lane_watch_respawned(LANE, now)?;
+    store.lane_watch_resume(LANE, now, 1)?;
     store.lane_watch_set(LANE, now, true)?;
     // No queue entry holds the lane (parked, merged, cleared by a CLI verb): its watch goes.
     store.lane_watch_prune()?;

@@ -14,6 +14,7 @@ pub(crate) struct Schedule {
     pub(crate) ratchets: Rotation,
     pub(crate) mirror_sync: Rotation,
     pub(crate) mirror_watch: Rotation,
+    pub(crate) outbound_ci: Rotation,
     drive: Rotation,
     history: Mutex<History>,
 }

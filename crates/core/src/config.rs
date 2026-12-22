@@ -497,6 +497,10 @@ pub struct RepoConfig {
     /// External git mirrors to push (with leak check) after merges.
     #[serde(default)]
     pub mirror: Vec<MirrorConfig>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_mirrors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_ci: Option<crate::outbound::Route>,
     #[serde(default)]
     pub local_nightly: bool,
     #[serde(default)]
@@ -584,6 +588,8 @@ impl Default for RepoConfig {
             role_labels: BTreeMap::new(),
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),
+            batch_mirrors: false,
+            outbound_ci: None,
             local_nightly: false,
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
@@ -790,6 +796,18 @@ impl Config {
         for (name, r) in &self.repo {
             for m in &r.mirror {
                 m.validate(name)?;
+            }
+            if r.batch_mirrors && (self.mirror_push_secs == 0 || r.provider != ProviderKind::Anvil) {
+                anyhow::bail!("batched mirrors require Anvil and a periodic mirror worker");
+            }
+            if r.batch_mirrors && !std::path::Path::new(&r.resolved_clone_url()).is_absolute() {
+                anyhow::bail!("batched mirrors require a local bare clone path");
+            }
+            if r.outbound_ci.as_ref().is_some_and(|o| o.enabled && o.linux.is_some()) && !self.state_db.is_absolute() {
+                anyhow::bail!("Linux dispatch budgets require a persistent, absolute state_db");
+            }
+            if let Some(route) = &r.outbound_ci {
+                route.validate(r)?;
             }
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }

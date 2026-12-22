@@ -73,6 +73,17 @@ pub async fn serve(
     ));
 
     if drive_interval_secs > 0 {
+        if cfg
+            .repo
+            .values()
+            .any(|repo| repo.outbound_ci.as_ref().is_some_and(|route| route.enabled))
+        {
+            spawn_periodic(&service, &events_tx, Duration::from_mins(1), Some("outbound CI"), |s| {
+                if s.deliver_outbound_ci().is_err() {
+                    eprintln!("outbound CI did not finish, inspect delivery events");
+                }
+            });
+        }
         if cfg.mirror_push_secs > 0 {
             spawn_periodic(
                 &service,
@@ -103,11 +114,17 @@ pub async fn serve(
                 },
             );
         }
-        spawn_periodic(&service, &events_tx, Duration::from_secs(3600), None, |s| {
-            if let Err(e) = s.housekeep("daemon") {
-                eprintln!("housekeeping pass failed: {e:#}");
-            }
-        });
+        spawn_periodic(
+            &service,
+            &events_tx,
+            Duration::from_mins(5),
+            Some("housekeeping"),
+            |s| {
+                if let Err(e) = s.housekeep_if_due() {
+                    eprintln!("housekeeping pass failed: {e:#}");
+                }
+            },
+        );
         spawn_periodic(&service, &events_tx, Duration::from_mins(15), None, |s| {
             drop(s.run_due_non_ratchet_jobs(false, None, "daemon"));
         });

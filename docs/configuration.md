@@ -31,6 +31,14 @@ FOO = "bar"
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with
 `strictMcpConfig`.
 
+## Outbound mirrors and checks
+
+Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
+local bare clone path. Mirror sync skips a branch whose push receipt is current, and pushes again when the
+receipt is over a day old or the forge reported a different tip.
+The [outbound CI pilot](outbound-ci.md) documents exact-commit status publication and
+the separate Linux runner. Both are disabled by default.
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays
@@ -309,7 +317,11 @@ are judged after TOML decoding. Any key or string naming a target or build direc
 does not parse also skips the fallback. This keeps binaries, dep-info, fingerprints, build script products, every
 `out/` directory, unknown files, reports, source and whole worktrees in place.
 
-Hourly housekeeping retries a busy drive lock for up to one second across the pass. The `housekeep` event
+With automatic drive enabled, the daemon checks the last recorded housekeeping pass every five minutes,
+starting five minutes after launch. A completed pass is due again after one hour. A busy dispatcher or
+unavailable inventory makes the pass eligible again after five minutes. The daemon can spend up to one
+minute waiting for the drive lock across the whole pass. Explicit requests still run immediately with a
+one-second wait budget. The scan runs outside the drive lock. The `housekeep` event
 records the budget, bytes before and after, removal counts and whether the pass was busy, lacked inventory,
 held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason), reclaimed space or had
 nothing to do. Repeated empty results are coalesced for five minutes, unless a disk wait appears or clears.
