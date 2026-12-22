@@ -508,7 +508,7 @@ enum SetupCmd {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 enum BenchCmd {
     /// Measure mean ms per `DroverService::status()` call over a deterministic in-memory fleet
     Status {
@@ -577,6 +577,13 @@ enum BackupCmd {
 
 #[derive(Subcommand)]
 enum QueueCmd {
+    /// Inspect an interrupted integration merge. With --apply, restore the normal fix request.
+    ResumeConflict {
+        repo: String,
+        issue: u64,
+        #[arg(long)]
+        apply: bool,
+    },
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -1026,10 +1033,499 @@ fn run_bench(sub: &BenchCmd, json: bool) -> Result<()> {
     )
 }
 
-fn main() -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+enum FastCmd {
+    Version,
+    Bench {
+        sub: BenchCmd,
+        json: bool,
+    },
+    Status {
+        config: Option<PathBuf>,
+        json: bool,
+    },
+    Drive {
+        config: Option<PathBuf>,
+        repo: Option<String>,
+    },
+    QueueLs {
+        config: Option<PathBuf>,
+        json: bool,
+        repo: Option<String>,
+        all: bool,
+    },
+    AsksLs {
+        config: Option<PathBuf>,
+        json: bool,
+        repo: Option<String>,
+        all: bool,
+    },
+    LanesLs {
+        config: Option<PathBuf>,
+        json: bool,
+        repo: Option<String>,
+    },
+    Events {
+        config: Option<PathBuf>,
+        json: bool,
+        repo: Option<String>,
+        limit: usize,
+    },
+}
+
+enum OptVal<'a> {
+    NoMatch,
+    Missing,
+    Value(&'a str),
+}
+
+fn take_opt_val<'a>(arg: &'a str, flag: &str, iter: &mut std::slice::Iter<'a, String>) -> OptVal<'a> {
+    if arg == flag {
+        return iter.next().map_or(OptVal::Missing, |v| OptVal::Value(v.as_str()));
+    }
+    if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        return OptVal::Value(rest);
+    }
+    OptVal::NoMatch
+}
+
+fn consume_global_flag<'a>(
+    arg: &'a str,
+    iter: &mut std::slice::Iter<'a, String>,
+    config: &mut Option<PathBuf>,
+    json: &mut bool,
+) -> Option<bool> {
+    if arg == "--json" {
+        if *json {
+            return None;
+        }
+        *json = true;
+        return Some(true);
+    }
+    match take_opt_val(arg, "--config", iter) {
+        OptVal::Value(path) => {
+            if config.is_some() || path.is_empty() {
+                return None;
+            }
+            *config = Some(PathBuf::from(path));
+            Some(true)
+        }
+        OptVal::Missing => None,
+        OptVal::NoMatch => Some(false),
+    }
+}
+
+fn parse_fast_bench_status(
+    iter: &mut std::slice::Iter<'_, String>,
+    config: &mut Option<PathBuf>,
+    json: &mut bool,
+) -> Option<FastCmd> {
+    let mut ms = false;
+    let mut iters: Option<u32> = None;
+    while let Some(arg) = iter.next().map(String::as_str) {
+        if consume_global_flag(arg, iter, config, json)? {
+            continue;
+        }
+        if arg == "--ms" {
+            if ms {
+                return None;
+            }
+            ms = true;
+        } else if let OptVal::Value(val) = take_opt_val(arg, "--iters", iter) {
+            if iters.is_some() {
+                return None;
+            }
+            iters = Some(val.parse().ok()?);
+        } else {
+            return None;
+        }
+    }
+    Some(FastCmd::Bench {
+        sub: BenchCmd::Status {
+            ms,
+            iters: iters.unwrap_or(drover_core::ratchet::bench::DEFAULT_STATUS_ITERS),
+        },
+        json: *json,
+    })
+}
+
+fn parse_fast_bench_idle_pass(
+    iter: &mut std::slice::Iter<'_, String>,
+    config: &mut Option<PathBuf>,
+    json: &mut bool,
+) -> Option<FastCmd> {
+    let mut peak_mb = false;
+    let mut passes: Option<u32> = None;
+    let mut inner = false;
+    while let Some(arg) = iter.next().map(String::as_str) {
+        if consume_global_flag(arg, iter, config, json)? {
+            continue;
+        }
+        if arg == "--peak-mb" {
+            if peak_mb {
+                return None;
+            }
+            peak_mb = true;
+        } else if arg == "--inner" {
+            if inner {
+                return None;
+            }
+            inner = true;
+        } else if let OptVal::Value(val) = take_opt_val(arg, "--passes", iter) {
+            if passes.is_some() {
+                return None;
+            }
+            passes = Some(val.parse().ok()?);
+        } else {
+            return None;
+        }
+    }
+    Some(FastCmd::Bench {
+        sub: BenchCmd::IdlePass {
+            peak_mb,
+            passes: passes.unwrap_or(drover_core::ratchet::bench::DEFAULT_IDLE_PASSES),
+            inner,
+        },
+        json: *json,
+    })
+}
+
+fn parse_fast_bench_wall(
+    iter: &mut std::slice::Iter<'_, String>,
+    config: &mut Option<PathBuf>,
+    json: &mut bool,
+) -> Option<FastCmd> {
+    let mut prep: Option<String> = None;
+    let mut clean_rust_workspace = false;
+    let mut pm_install = false;
+    let mut pm_script: Option<String> = None;
+    let mut cmd: Vec<String> = Vec::new();
+    while let Some(arg) = iter.next().map(String::as_str) {
+        if arg == "--" {
+            cmd.extend(iter.cloned());
+            break;
+        }
+        if consume_global_flag(arg, iter, config, json)? {
+            continue;
+        }
+        if arg == "--clean-rust-workspace" {
+            if clean_rust_workspace {
+                return None;
+            }
+            clean_rust_workspace = true;
+        } else if arg == "--pm-install" {
+            if pm_install {
+                return None;
+            }
+            pm_install = true;
+        } else if let OptVal::Value(val) = take_opt_val(arg, "--prep", iter) {
+            if prep.is_some() {
+                return None;
+            }
+            prep = Some(val.to_string());
+        } else if let OptVal::Value(val) = take_opt_val(arg, "--pm-script", iter) {
+            if pm_script.is_some() {
+                return None;
+            }
+            pm_script = Some(val.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(FastCmd::Bench {
+        sub: BenchCmd::Wall {
+            prep,
+            clean_rust_workspace,
+            pm_install,
+            pm_script,
+            cmd,
+        },
+        json: *json,
+    })
+}
+
+fn parse_fast_bench(
+    iter: &mut std::slice::Iter<'_, String>,
+    config: &mut Option<PathBuf>,
+    json: &mut bool,
+) -> Option<FastCmd> {
+    match iter.next()?.as_str() {
+        "status" => parse_fast_bench_status(iter, config, json),
+        "idle-pass" => parse_fast_bench_idle_pass(iter, config, json),
+        "wall" => parse_fast_bench_wall(iter, config, json),
+        _ => None,
+    }
+}
+
+fn parse_fast_repo_all(
+    iter: &mut std::slice::Iter<'_, String>,
+    config: &mut Option<PathBuf>,
+    json: &mut bool,
+    allow_all: bool,
+) -> Option<(Option<String>, bool)> {
+    let mut repo: Option<String> = None;
+    let mut all = false;
+    while let Some(arg) = iter.next().map(String::as_str) {
+        if consume_global_flag(arg, iter, config, json)? {
+            continue;
+        }
+        if allow_all && arg == "--all" {
+            if all {
+                return None;
+            }
+            all = true;
+        } else if let OptVal::Value(r) = take_opt_val(arg, "--repo", iter) {
+            if repo.is_some() || r.starts_with('-') {
+                return None;
+            }
+            repo = Some(r.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some((repo, all))
+}
+
+fn parse_fast_events(
+    iter: &mut std::slice::Iter<'_, String>,
+    mut config: Option<PathBuf>,
+    mut json: bool,
+) -> Option<FastCmd> {
+    let mut repo: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    while let Some(arg) = iter.next().map(String::as_str) {
+        if consume_global_flag(arg, iter, &mut config, &mut json)? {
+            continue;
+        }
+        if let OptVal::Value(r) = take_opt_val(arg, "--repo", iter) {
+            if repo.is_some() || r.starts_with('-') {
+                return None;
+            }
+            repo = Some(r.to_string());
+        } else if let OptVal::Value(val) = take_opt_val(arg, "--limit", iter) {
+            if limit.is_some() {
+                return None;
+            }
+            limit = Some(val.parse().ok()?);
+        } else {
+            return None;
+        }
+    }
+    Some(FastCmd::Events {
+        config,
+        json,
+        repo,
+        limit: limit.unwrap_or(40),
+    })
+}
+
+/// Lightweight argument parser for hot CLI commands that avoids constructing the full `clap` command AST.
+/// Returns `None` on `--help`, unknown subcommands/flags, or invalid syntax so `clap` handles them identically.
+fn parse_fast_path(args: &[String]) -> Option<FastCmd> {
+    if args.is_empty()
+        || args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "-h" || a == "--help")
+    {
+        return None;
+    }
+    if args.len() == 1 && matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        return Some(FastCmd::Version);
+    }
+    let mut iter = args.iter();
+    let mut config: Option<PathBuf> = None;
+    let mut json = false;
+    let cmd = loop {
+        let arg = iter.next()?.as_str();
+        if consume_global_flag(arg, &mut iter, &mut config, &mut json)? {
+            continue;
+        }
+        break arg;
+    };
+    match cmd {
+        "bench" => parse_fast_bench(&mut iter, &mut config, &mut json),
+        "status" => {
+            while let Some(arg) = iter.next().map(String::as_str) {
+                if !consume_global_flag(arg, &mut iter, &mut config, &mut json)? {
+                    return None;
+                }
+            }
+            Some(FastCmd::Status { config, json })
+        }
+        "drive" => {
+            let (repo, _) = parse_fast_repo_all(&mut iter, &mut config, &mut json, false)?;
+            Some(FastCmd::Drive { config, repo })
+        }
+        "queue" | "asks" | "lanes" => parse_fast_list_subcmd(cmd, &mut iter, config, json),
+        "events" => parse_fast_events(&mut iter, config, json),
+        _ => None,
+    }
+}
+
+fn parse_fast_list_subcmd(
+    cmd: &str,
+    iter: &mut std::slice::Iter<'_, String>,
+    mut config: Option<PathBuf>,
+    mut json: bool,
+) -> Option<FastCmd> {
+    if iter.next().map(String::as_str) != Some("ls") {
+        return None;
+    }
+    let allow_all = cmd != "lanes";
+    let (repo, all) = parse_fast_repo_all(iter, &mut config, &mut json, allow_all)?;
+    match cmd {
+        "queue" => Some(FastCmd::QueueLs {
+            config,
+            json,
+            repo,
+            all,
+        }),
+        "asks" => Some(FastCmd::AsksLs {
+            config,
+            json,
+            repo,
+            all,
+        }),
+        "lanes" => Some(FastCmd::LanesLs { config, json, repo }),
+        _ => None,
+    }
+}
+
+fn open_service(config: Option<PathBuf>) -> Result<DroverService> {
+    let cfg_path = config.unwrap_or_else(Config::default_path);
+    let cfg = load_config(&cfg_path)?;
+    DroverService::open_with_path(cfg, Some(cfg_path))
+}
+
+fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
+    emit(json, &svc.status()?, |snap| {
+        for r in &snap.repos {
+            let ext = if r.external_prs.is_empty() {
+                String::new()
+            } else {
+                format!(" external_prs={}", r.external_prs.len())
+            };
+            println!(
+                "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{ext}",
+                r.name,
+                r.provider,
+                r.slug,
+                r.in_flight,
+                r.effective_cap,
+                if r.recovery_active { "(rec)" } else { "" },
+                r.queued,
+                r.open_asks
+            );
+        }
+        println!(
+            "lanes={} open_asks={} recent_events={}",
+            snap.active_lanes.len(),
+            snap.open_asks.len(),
+            snap.recent_events.len()
+        );
+    })
+}
+
+fn run_queue_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bool) -> Result<()> {
+    emit(json, &svc.queue_list(repo, all)?, |items| {
+        for it in items {
+            println!(
+                "{} #{} [{}] pr={:?} blockers={:?} {}",
+                it.repo,
+                it.issue,
+                it.stage.as_str(),
+                it.pr_number,
+                it.blocked_by,
+                it.title.as_deref().unwrap_or_default()
+            );
+        }
+    })
+}
+
+fn run_asks_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bool) -> Result<()> {
+    emit(json, &svc.list_asks(repo, !all)?, |asks| {
+        for a in asks {
+            let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
+            println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
+        }
+    })
+}
+
+fn run_lanes_ls_cmd(svc: &DroverService, repo: Option<&str>, json: bool) -> Result<()> {
+    emit(json, &svc.list_lanes(repo)?, |lanes| {
+        for l in lanes {
+            println!(
+                "{} state={} repo={:?} issue={:?} role={:?}",
+                l.name, l.state, l.repo, l.issue, l.role
+            );
+        }
+    })
+}
+
+fn run_events_cmd(svc: &DroverService, repo: Option<&str>, limit: usize, json: bool) -> Result<()> {
+    emit(json, &svc.recent_events(repo, limit)?, |evs| {
+        for e in evs {
+            println!("{} {} {} {:?} {}", e.seq, e.repo, e.kind, e.issue, e.data);
+        }
+    })
+}
+
+fn execute_fast_cmd(cmd: FastCmd) -> Result<()> {
+    match cmd {
+        FastCmd::Version => {
+            println!("drover {}", drover_core::version_line());
+            Ok(())
+        }
+        FastCmd::Bench { sub, json } => run_bench(&sub, json),
+        FastCmd::Status { config, json } => run_status_cmd(&open_service(config)?, json),
+        FastCmd::Drive { config, repo } => print_json(&open_service(config)?.drive_now(repo.as_deref(), "cli")?),
+        FastCmd::QueueLs {
+            config,
+            json,
+            repo,
+            all,
+        } => run_queue_ls_cmd(&open_service(config)?, repo.as_deref(), all, json),
+        FastCmd::AsksLs {
+            config,
+            json,
+            repo,
+            all,
+        } => run_asks_ls_cmd(&open_service(config)?, repo.as_deref(), all, json),
+        FastCmd::LanesLs { config, json, repo } => run_lanes_ls_cmd(&open_service(config)?, repo.as_deref(), json),
+        FastCmd::Events {
+            config,
+            json,
+            repo,
+            limit,
+        } => run_events_cmd(&open_service(config)?, repo.as_deref(), limit, json),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_clap_cli() -> Result<Cli> {
     // `drover <version> (<sha>)`: `self-update` reads the commit back from a downloaded binary.
     let version: &'static str = drover_core::version_line().leak();
-    let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches())?;
+    Ok(Cli::from_arg_matches(&Cli::command().version(version).get_matches())?)
+}
+
+#[cold]
+#[inline(never)]
+fn run_serve(svc: Arc<DroverService>, addr: &str, drive_secs: u64, ui_dir: Option<PathBuf>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting tokio runtime for `drover serve`")?;
+    rt.block_on(drover_server::serve(svc, addr, drive_secs, ui_dir))
+}
+
+fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = parse_fast_path(&raw_args) {
+        return execute_fast_cmd(cmd);
+    }
+    let cli = parse_clap_cli()?;
     let cfg_path = cli.config.unwrap_or_else(Config::default_path);
     let json = cli.json;
 
@@ -1141,46 +1637,16 @@ fn main() -> Result<()> {
     let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
 
     match cli.cmd {
-        Cmd::Status => emit(json, &svc.status()?, |snap| {
-            for r in &snap.repos {
-                let ext = if r.external_prs.is_empty() {
-                    String::new()
-                } else {
-                    format!(" external_prs={}", r.external_prs.len())
-                };
-                println!(
-                    "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{ext}",
-                    r.name,
-                    r.provider,
-                    r.slug,
-                    r.in_flight,
-                    r.effective_cap,
-                    if r.recovery_active { "(rec)" } else { "" },
-                    r.queued,
-                    r.open_asks
-                );
-            }
-            println!(
-                "lanes={} open_asks={} recent_events={}",
-                snap.active_lanes.len(),
-                snap.open_asks.len(),
-                snap.recent_events.len()
-            );
-        })?,
+        Cmd::Status => run_status_cmd(&svc, json)?,
         Cmd::Queue { sub } => match sub {
-            QueueCmd::Ls { repo, all } => emit(json, &svc.queue_list(repo.as_deref(), all)?, |items| {
-                for it in items {
-                    println!(
-                        "{} #{} [{}] pr={:?} blockers={:?} {}",
-                        it.repo,
-                        it.issue,
-                        it.stage.as_str(),
-                        it.pr_number,
-                        it.blocked_by,
-                        it.title.as_deref().unwrap_or_default()
-                    );
-                }
-            })?,
+            QueueCmd::ResumeConflict { repo, issue, apply } => {
+                let conflict = svc.resume_conflict(&repo, issue, apply, "cli")?;
+                emit(json, &conflict, |c| {
+                    let state = if apply { "queued" } else { "eligible (dry run)" };
+                    println!("{repo} #{issue}: {state} at {} ({} files)", c.head, c.files.len());
+                })?;
+            }
+            QueueCmd::Ls { repo, all } => run_queue_ls_cmd(&svc, repo.as_deref(), all, json)?,
             QueueCmd::Add {
                 repo,
                 issue,
@@ -1264,23 +1730,11 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Lanes { sub } => match sub {
-            LanesCmd::Ls { repo } => emit(json, &svc.list_lanes(repo.as_deref())?, |lanes| {
-                for l in lanes {
-                    println!(
-                        "{} state={} repo={:?} issue={:?} role={:?}",
-                        l.name, l.state, l.repo, l.issue, l.role
-                    );
-                }
-            })?,
+            LanesCmd::Ls { repo } => run_lanes_ls_cmd(&svc, repo.as_deref(), json)?,
             LanesCmd::Tail { name, lines } => println!("{}", svc.read_lane_tail(&name, lines)?),
         },
         Cmd::Asks { sub } => match sub {
-            AsksCmd::Ls { repo, all } => emit(json, &svc.list_asks(repo.as_deref(), !all)?, |asks| {
-                for a in asks {
-                    let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
-                    println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
-                }
-            })?,
+            AsksCmd::Ls { repo, all } => run_asks_ls_cmd(&svc, repo.as_deref(), all, json)?,
             AsksCmd::New {
                 repo,
                 question,
@@ -1313,11 +1767,7 @@ fn main() -> Result<()> {
             )?;
             emit(json, &rep, |r| println!("{}", r.reference))?;
         }
-        Cmd::Events { repo, limit } => emit(json, &svc.recent_events(repo.as_deref(), limit)?, |evs| {
-            for e in evs {
-                println!("{} {} {} {:?} {}", e.seq, e.repo, e.kind, e.issue, e.data);
-            }
-        })?,
+        Cmd::Events { repo, limit } => run_events_cmd(&svc, repo.as_deref(), limit, json)?,
         Cmd::MirrorSync { repo } => print_json(&svc.sync_mirrors(repo.as_deref(), "cli")?)?,
         Cmd::MirrorWatch { repo } => print_json(&svc.watch_mirrors(repo.as_deref(), "cli")?)?,
         Cmd::Housekeep => print_json(&svc.housekeep("cli")?)?,
@@ -1539,11 +1989,7 @@ fn main() -> Result<()> {
             ui_dir,
         } => {
             let addr = bind.unwrap_or(bind_default);
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("starting tokio runtime for `drover serve`")?;
-            rt.block_on(drover_server::serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default)))?;
+            run_serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default))?;
         }
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
         Cmd::Key { sub } => match sub {
@@ -2264,6 +2710,28 @@ mod tests {
     }
 
     #[test]
+    fn resume_conflict_requires_explicit_apply() {
+        for apply in [false, true] {
+            let mut args = vec!["drover", "queue", "resume-conflict", "demo", "42"];
+            if apply {
+                args.push("--apply");
+            }
+            // The `queue ls` fast path must leave this subcommand to clap.
+            let tail: Vec<String> = args.iter().skip(1).map(|s| (*s).to_string()).collect();
+            assert_eq!(super::parse_fast_path(&tail), None);
+            for global in [["--json", "queue"], ["--config=/tmp/d.toml", "queue"]] {
+                let mut prefixed: Vec<String> = global.iter().map(|s| (*s).to_string()).collect();
+                prefixed.extend(tail.iter().skip(1).cloned());
+                assert_eq!(super::parse_fast_path(&prefixed), None);
+            }
+            assert!(matches!(
+                Cli::try_parse_from(args).map(|c| c.cmd),
+                Ok(Cmd::Queue { sub: super::QueueCmd::ResumeConflict { issue: 42, apply: flag, .. } }) if flag == apply
+            ));
+        }
+    }
+
+    #[test]
     fn queue_add_from_pr_and_prs_ready_cli_parse() {
         let adopt = Cli::try_parse_from(["drover", "queue", "add", "demo", "42", "--from-pr", "9"])
             .ok()
@@ -2293,5 +2761,133 @@ mod tests {
                 sub: super::PrsCmd::Ready { repo, number: 9 }
             }) if repo == "demo"
         ));
+    }
+
+    fn parse_fast_argv(argv: &[&str]) -> Option<super::FastCmd> {
+        let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        super::parse_fast_path(&owned)
+    }
+
+    #[test]
+    fn fast_path_dispatch_core_commands_and_fallbacks() {
+        assert_eq!(parse_fast_argv(&["--version"]), Some(super::FastCmd::Version));
+        assert_eq!(parse_fast_argv(&["-V"]), Some(super::FastCmd::Version));
+        assert_eq!(
+            parse_fast_argv(&["--json", "--config", "/tmp/d.toml", "status"]),
+            Some(super::FastCmd::Status {
+                config: Some(std::path::PathBuf::from("/tmp/d.toml")),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_fast_argv(&["status", "--config=/tmp/d.toml", "--json"]),
+            Some(super::FastCmd::Status {
+                config: Some(std::path::PathBuf::from("/tmp/d.toml")),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_fast_argv(&["drive", "--repo", "alpha"]),
+            Some(super::FastCmd::Drive {
+                config: None,
+                repo: Some("alpha".into()),
+            })
+        );
+        assert_eq!(
+            parse_fast_argv(&["queue", "ls", "--repo=alpha", "--all", "--json"]),
+            Some(super::FastCmd::QueueLs {
+                config: None,
+                json: true,
+                repo: Some("alpha".into()),
+                all: true,
+            })
+        );
+        assert_eq!(
+            parse_fast_argv(&["asks", "ls", "--all"]),
+            Some(super::FastCmd::AsksLs {
+                config: None,
+                json: false,
+                repo: None,
+                all: true,
+            })
+        );
+        assert_eq!(
+            parse_fast_argv(&["lanes", "ls", "--repo", "alpha"]),
+            Some(super::FastCmd::LanesLs {
+                config: None,
+                json: false,
+                repo: Some("alpha".into()),
+            })
+        );
+        assert_eq!(
+            parse_fast_argv(&["events", "--repo", "alpha", "--limit", "25"]),
+            Some(super::FastCmd::Events {
+                config: None,
+                json: false,
+                repo: Some("alpha".into()),
+                limit: 25,
+            })
+        );
+    }
+
+    #[test]
+    fn fast_path_dispatch_bench_parity_and_clap_fallbacks() {
+        for argv in [
+            vec!["bench", "status", "--ms", "--iters", "10"],
+            vec!["bench", "idle-pass", "--peak-mb", "--passes", "3", "--inner"],
+            vec![
+                "bench",
+                "wall",
+                "--prep",
+                "true",
+                "--clean-rust-workspace",
+                "--pm-install",
+                "--pm-script",
+                "build",
+                "--",
+                "echo",
+                "hi",
+            ],
+        ] {
+            let fast = parse_fast_argv(&argv);
+            let mut clap_argv = vec!["drover"];
+            clap_argv.extend_from_slice(&argv);
+            let clap_parsed = Cli::try_parse_from(&clap_argv).ok();
+            match (fast, clap_parsed) {
+                (
+                    Some(super::FastCmd::Bench {
+                        sub: fast_sub,
+                        json: fast_json,
+                    }),
+                    Some(Cli {
+                        json: clap_json,
+                        cmd: Cmd::Bench { sub: clap_sub },
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(fast_json, clap_json);
+                    assert_eq!(fast_sub, clap_sub);
+                }
+                _ => panic!("expected fast-path and clap parity for {argv:?}"),
+            }
+        }
+
+        for fallback in [
+            vec!["--help"],
+            vec!["-h"],
+            vec!["status", "--help"],
+            vec!["bench", "--help"],
+            vec!["status", "--unknown"],
+            vec!["drive", "--repo", "a", "--repo", "b"],
+            vec!["events", "--limit", "nope"],
+            vec!["serve"],
+            vec!["queue", "add", "alpha", "1"],
+        ] {
+            assert_eq!(
+                parse_fast_argv(&fallback),
+                None,
+                "expected None fallback for {fallback:?}"
+            );
+        }
     }
 }

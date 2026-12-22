@@ -285,22 +285,7 @@ impl RepoHost for AnvilHost {
         let Some(arr) = v.as_array() else {
             return Ok(CheckState::None);
         };
-        if arr.is_empty() {
-            return Ok(CheckState::None);
-        }
-        let mut any_pending = false;
-        for run in arr {
-            match run.get("state").and_then(Value::as_str).unwrap_or("") {
-                "fail" | "failure" | "error" => return Ok(CheckState::Fail),
-                "pending" | "running" => any_pending = true,
-                _ => {}
-            }
-        }
-        Ok(if any_pending {
-            CheckState::Pending
-        } else {
-            CheckState::Pass
-        })
+        Ok(check_state(arr))
     }
 
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
@@ -330,6 +315,38 @@ impl RepoHost for AnvilHost {
             Some(&json!({ "allow_main": false, "actor": "drover" })),
         )?;
         Ok(())
+    }
+}
+
+fn check_state(runs: &[Value]) -> CheckState {
+    let mut latest = std::collections::BTreeMap::<&str, i64>::new();
+    for run in runs {
+        let Some(name) = run["name"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let stamp = super::parse_timestamp(&run["updated_at"]);
+        let newest = latest.entry(name).or_default();
+        *newest = (*newest).max(stamp);
+    }
+    let mut pending = false;
+    for run in runs {
+        let name = run["name"].as_str().unwrap_or_default();
+        let stamp = super::parse_timestamp(&run["updated_at"]);
+        if stamp > 0 && latest.get(name).is_some_and(|t| stamp < *t) {
+            continue;
+        }
+        match run["state"].as_str() {
+            Some("fail" | "failure" | "error") => return CheckState::Fail,
+            Some("pass" | "success") if latest.contains_key(name) => {}
+            _ => pending = true,
+        }
+    }
+    if pending {
+        CheckState::Pending
+    } else if latest.contains_key("drover/checks") {
+        CheckState::Pass
+    } else {
+        CheckState::None
     }
 }
 
@@ -463,5 +480,35 @@ mod tests {
         assert_eq!(line, "PATCH /api/v1/repos/demo/prs/19 HTTP/1.1");
         assert_eq!(body, json!({ "draft": false, "actor": "drover" }));
         Ok(())
+    }
+
+    #[test]
+    fn anvil_only_a_strictly_newer_result_for_the_same_check_can_replace_a_failure() {
+        use crate::model::CheckState;
+        let old = json!({"name": "drover/checks", "state": "fail", "updated_at": 1});
+        let pass = json!({"name": "drover/checks", "state": "pass", "updated_at": 2});
+        let current = json!({"name": "drover/checks", "state": "failure", "updated_at": 3});
+        assert_eq!(super::check_state(&[pass.clone(), old.clone()]), CheckState::Pass);
+        assert_eq!(
+            super::check_state(&[old.clone(), pass.clone(), current]),
+            CheckState::Fail
+        );
+        for conflict in [
+            json!({"name": "drover/checks", "state": "fail", "updated_at": 2}),
+            json!({"name": "drover/checks", "state": "fail"}),
+            json!({"name": "other", "state": "error", "updated_at": 1}),
+            json!({"state": "fail", "updated_at": 1}),
+        ] {
+            assert_eq!(super::check_state(&[pass.clone(), conflict]), CheckState::Fail);
+        }
+        for state in ["pending", "running", "unknown"] {
+            let pending = json!({"name": "other", "state": state, "updated_at": 1});
+            assert_eq!(super::check_state(&[pending, pass.clone()]), CheckState::Pending);
+        }
+        assert_eq!(super::check_state(&[]), CheckState::None);
+        assert_eq!(
+            super::check_state(&[json!({"name":"other", "state":"pass"})]),
+            CheckState::None
+        );
     }
 }

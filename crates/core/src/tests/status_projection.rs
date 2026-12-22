@@ -391,3 +391,331 @@ fn drive_idle_fast_path_reports_cap_and_populates_open_prs_cache() -> Result<()>
     assert_eq!(snap.repos.first().map(|r| r.external_prs.len()), Some(1));
     Ok(())
 }
+
+fn assert_snapshot_projection_parity(projected: &StatusSnapshot, fresh: &StatusSnapshot) {
+    assert_eq!(projected.repos, fresh.repos, "repos mismatch");
+    assert_eq!(projected.queue_items, fresh.queue_items, "queue_items mismatch");
+    assert_eq!(projected.open_asks, fresh.open_asks, "open_asks mismatch");
+    assert_eq!(projected.recent_events, fresh.recent_events, "recent_events mismatch");
+    assert_eq!(projected.recent_done, fresh.recent_done, "recent_done mismatch");
+}
+
+#[test]
+fn write_through_queue_mutations_avoid_rebuilds_and_match_fresh() -> Result<()> {
+    let host = FakeHost::new();
+    let i1 = host.create_issue("First", "body", &[])?;
+    let i2 = host.create_issue("Second", "body", &[])?;
+    let i3 = host.create_issue("Spike", "body", &[])?;
+    let host_for_factory = host.clone();
+
+    let svc = DroverService::with_components(
+        make_config(&["alpha", "beta"]),
+        Store::open_memory()?,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
+    );
+
+    assert!(svc.status()?.queue_items.is_empty());
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    let gen0 = svc.status_projection_gen();
+
+    let _ = svc.queue_add("alpha", i1.number, "owner")?;
+    let _ = svc.queue_add("alpha", i2.number, "owner")?;
+    let _ = svc.queue_add_spike("beta", i3.number, None, "owner")?;
+    svc.queue_set_blockers("alpha", i2.number, &[i1.number], "owner")?;
+    assert!(svc.queue_set_parked("alpha", i2.number, true, "owner")?);
+    assert_eq!(
+        svc.status()?
+            .queue_items
+            .iter()
+            .find(|e| e.issue == i2.number)
+            .map(|e| e.stage),
+        Some(IssueStage::Parked)
+    );
+    assert!(svc.queue_set_parked("alpha", i2.number, false, "owner")?);
+    assert!(svc.queue_remove("beta", i3.number, "owner")?);
+
+    let projected = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    assert_ne!(svc.status_projection_gen(), gen0);
+    assert_eq!(projected.queue_items.len(), 2);
+
+    svc.clear_status_projection_for_test();
+    let fresh = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 2);
+    assert_snapshot_projection_parity(&projected, &fresh);
+    Ok(())
+}
+
+#[test]
+fn write_through_ask_and_event_mutations_avoid_rebuilds_and_match_fresh() -> Result<()> {
+    let host = FakeHost::new();
+    let i1 = host.create_issue("First", "body", &[])?;
+    let host_for_factory = host.clone();
+
+    let svc = DroverService::with_components(
+        make_config(&["alpha", "beta"]),
+        Store::open_memory()?,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
+    );
+
+    let _ = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+
+    svc.append_event("alpha", None, "note", "owner", &serde_json::json!({"step": 1}))?;
+    let standalone = svc.create_ask("beta", None, "owner", "Proceed?", &["Yes".into(), "No".into()], "bot")?;
+    assert_eq!(svc.status()?.open_asks.len(), 1);
+    let _ = svc.answer_ask(&standalone.id, "Yes", "owner")?;
+
+    let mut waiting = svc.queue_add("alpha", i1.number, "owner")?;
+    waiting.stage = IssueStage::WaitingAsk;
+    waiting.waiting = Some("needs owner".into());
+    svc.queue_upsert(&waiting)?;
+    let issue_ask = svc.create_ask(
+        "alpha",
+        Some(i1.number),
+        "owner",
+        "Approve?",
+        &["Approve".into()],
+        "bot",
+    )?;
+    let _ = svc.answer_ask(&issue_ask.id, "Approve", "owner")?;
+
+    let projected = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    assert!(projected.open_asks.is_empty());
+    assert_eq!(
+        projected
+            .queue_items
+            .iter()
+            .find(|e| e.issue == i1.number)
+            .map(|e| e.stage),
+        Some(IssueStage::Queued)
+    );
+
+    svc.clear_status_projection_for_test();
+    let fresh = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 2);
+    assert_snapshot_projection_parity(&projected, &fresh);
+    Ok(())
+}
+
+#[test]
+fn file_backed_write_through_and_external_writer_soundness() -> Result<()> {
+    let db_path = unique_temp_db("write-through-wal");
+    let host = FakeHost::new();
+    let i1 = host.create_issue("First", "body", &[])?;
+    let host_for_factory = host.clone();
+
+    let svc = DroverService::with_components(
+        make_config(&["alpha"]),
+        Store::open(&db_path)?,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
+    );
+
+    let _ = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+
+    // Service write-through mutations on a file-backed WAL DB keep rebuild count at 1.
+    let _ = svc.queue_add("alpha", i1.number, "owner")?;
+    svc.append_event(
+        "alpha",
+        Some(i1.number),
+        "note",
+        "owner",
+        &serde_json::json!({"ok": true}),
+    )?;
+    let ask = svc.create_ask("alpha", Some(i1.number), "owner", "Go?", &["Yes".into()], "bot")?;
+    let _ = svc.answer_ask(&ask.id, "Yes", "owner")?;
+    let after_local = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    assert_eq!(after_local.queue_items.len(), 1);
+    assert!(after_local.open_asks.is_empty());
+
+    // An independent external writer bumps PRAGMA data_version -> next status() rebuilds cleanly.
+    let external = Store::open(&db_path)?;
+    external.queue_upsert(&make_entry("alpha", 99, IssueStage::Review))?;
+    drop(external);
+    let after_external = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 2);
+    assert_eq!(after_external.queue_items.len(), 2);
+    assert!(after_external.queue_items.iter().any(|e| e.issue == 99));
+
+    // Subsequent service write-through mutations resume O(1) updates without rebuilding.
+    svc.append_event("alpha", Some(99), "note", "owner", &serde_json::json!({"after": "ext"}))?;
+    let after_resume = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 2);
+    assert!(after_resume.recent_events.iter().any(|e| e.issue == Some(99)));
+
+    drop(svc);
+    drop(std::fs::remove_file(&db_path));
+    drop(std::fs::remove_file(db_path.with_extension("db-wal")));
+    drop(std::fs::remove_file(db_path.with_extension("db-shm")));
+    Ok(())
+}
+
+#[test]
+fn merged_event_falls_back_to_rebuild_and_updates_recent_done() -> Result<()> {
+    let host = FakeHost::new();
+    let store = Store::open_memory()?;
+    let mut entry = make_entry("alpha", 7, IssueStage::Merged);
+    entry.pr_number = Some(70);
+    store.queue_upsert(&entry)?;
+
+    let svc = DroverService::with_components(
+        make_config(&["alpha"]),
+        store,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    );
+
+    let before = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    assert!(before.recent_done.is_empty());
+
+    // A "merged" event impacts recent_done, so write-through falls back to a clean SQLite rebuild.
+    svc.append_event("alpha", Some(7), "merged", "bot", &serde_json::json!({"pr": 70}))?;
+    let after = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 2);
+    assert_eq!(after.recent_done.len(), 1);
+    assert_eq!(after.recent_done.first().map(|d| d.issue), Some(7));
+    Ok(())
+}
+
+#[test]
+fn status_json_reuses_bytes_splices_now_and_invalidates_on_mutation() -> Result<()> {
+    let host = FakeHost::new();
+    let i1 = host.create_issue("JSON cached", "body", &[])?;
+    let host_for_factory = host.clone();
+
+    let svc = DroverService::with_components(
+        make_config(&["alpha"]),
+        Store::open_memory()?,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
+    );
+
+    // Warm and verify cached Arc<[u8]> reuse and exact schema validity.
+    let b1 = svc.status_json()?;
+    let b2 = svc.status_json()?;
+    let decoded1: StatusSnapshot = serde_json::from_slice(&b1)?;
+    let decoded2: StatusSnapshot = serde_json::from_slice(&b2)?;
+    if decoded1.now == decoded2.now {
+        assert!(Arc::ptr_eq(&b1, &b2), "same-second status_json should reuse Arc<[u8]>");
+    }
+    assert!(decoded1.queue_items.is_empty());
+
+    // Mutation advances projection generation and invalidates cached JSON bytes immediately.
+    let _ = svc.queue_add("alpha", i1.number, "owner")?;
+    let b3 = svc.status_json()?;
+    assert!(!Arc::ptr_eq(&b2, &b3));
+    let decoded3: StatusSnapshot = serde_json::from_slice(&b3)?;
+    assert_eq!(decoded3.queue_items.len(), 1);
+    assert_eq!(decoded3.queue_items.first().map(|e| e.issue), Some(i1.number));
+
+    // Verify json_tail_offset splicing works cleanly across differing timestamp digit widths.
+    let mut snap = svc.status()?;
+    snap.now = 999;
+    let encoded_short = serde_json::to_vec(&snap)?;
+    let offset = crate::service::json_tail_offset(&encoded_short, 999)
+        .ok_or_else(|| anyhow!("expected json_tail_offset to match leading now field"))?;
+    let tail = encoded_short
+        .get(offset..)
+        .ok_or_else(|| anyhow!("tail slice out of bounds"))?;
+    let spliced = format!("{{\"now\":{}{}", 1_700_000_000_i64, std::str::from_utf8(tail)?);
+    let reparsed: StatusSnapshot = serde_json::from_str(&spliced)?;
+    assert_eq!(reparsed.now, 1_700_000_000);
+    assert_eq!(reparsed.queue_items, snap.queue_items);
+    assert_eq!(reparsed.repos, snap.repos);
+    Ok(())
+}
+
+#[test]
+fn noop_open_prs_cache_refresh_preserves_projection() -> Result<()> {
+    let host = FakeHost::new();
+    let _ = host.create_pr("External PR", "", "feat/ext", "staging")?;
+    let host_for_factory = host.clone();
+
+    let store = Store::open_memory()?;
+    store.queue_upsert(&make_entry("alpha", 1, IssueStage::Merged))?;
+
+    let svc = DroverService::with_components(
+        make_config(&["alpha"]),
+        store,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
+    );
+
+    // Warm projection (caches initial open_prs snapshot).
+    let s1 = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    assert_eq!(s1.repos.first().map(|r| r.external_prs.len()), Some(1));
+
+    // Idle drive refreshes open_prs with the identical PR list -> must NOT bump cache gen or rebuild projection.
+    let _ = svc.drive_now(Some("alpha"), "bot")?;
+    let s2 = svc.status()?;
+    assert_eq!(svc.status_projection_rebuilds(), 1);
+    assert_eq!(s1.repos.as_ptr(), s2.repos.as_ptr());
+    Ok(())
+}
+
+/// A heavy check held by another process (via the sidecar `ci.lock`) must show in cached `/status` JSON and clear
+/// once released, even though the materialized projection generation does not change.
+#[test]
+fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
+    let db_path = unique_temp_db("status-json-ci");
+    let host = FakeHost::new();
+    let mut cfg = make_config(&["alpha"]);
+    cfg.max_heavy_in_flight = Some(2);
+    if let Some(r) = cfg.repo.get_mut("alpha") {
+        r.heavy = true;
+    }
+    let svc = DroverService::with_components(
+        cfg,
+        Store::open(&db_path)?,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(move |_| Ok(Box::new(host.clone()))),
+    );
+
+    let idle: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
+    assert_eq!((idle.heavy.active, idle.heavy_in_flight), (0, 0));
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(db_path.with_extension("ci.lock"))?;
+    lock.lock()?;
+    serde_json::to_writer(
+        &lock,
+        &serde_json::json!({
+            "repo": "alpha", "issue": 4, "pr": 40, "branch": "drover/issue-4", "head": "abc",
+            "heavy": true, "overflow": false,
+        }),
+    )?;
+    let busy: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
+    assert_eq!((busy.heavy.active, busy.heavy_in_flight), (1, 1));
+    assert_eq!(busy.heavy.holders.first().map(|h| h.role.as_str()), Some("check"));
+
+    lock.unlock()?;
+    drop(lock);
+    let released: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
+    assert_eq!((released.heavy.active, released.heavy_in_flight), (0, 0));
+
+    drop(svc);
+    for ext in ["ci.lock", "db-wal", "db-shm"] {
+        drop(std::fs::remove_file(db_path.with_extension(ext)));
+    }
+    drop(std::fs::remove_file(&db_path));
+    Ok(())
+}

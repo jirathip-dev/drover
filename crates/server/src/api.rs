@@ -339,12 +339,17 @@ async fn all_issues_list(
     .await
 }
 
-async fn status(
-    State(st): State<AppState>,
-    Query(q): Query<StatusQuery>,
-) -> JsonRes<drover_core::model::StatusSnapshot> {
+async fn status(State(st): State<AppState>, Query(q): Query<StatusQuery>) -> Result<Response, ApiError> {
     let done_hours = q.done_hours.unwrap_or(drover_core::model::DEFAULT_DONE_HOURS);
-    call_ok(&st, move |svc| svc.status_with_done_hours(done_hours)).await
+    let bytes = blocking(&st, move |svc| svc.status_json_with_done_hours(done_hours))
+        .await?
+        .map_err(ApiError::internal)?;
+    Ok((
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        Bytes::from_owner(bytes),
+    )
+        .into_response())
 }
 
 async fn queue_list(State(st): State<AppState>, Query(q): Query<QueueQuery>) -> JsonRes {

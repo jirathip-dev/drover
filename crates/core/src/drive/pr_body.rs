@@ -39,6 +39,123 @@ pub(crate) struct LaneBody {
     pub body: String,
 }
 
+pub(super) fn digest(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(body.trim().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(super) fn status(
+    cfg: &crate::config::RepoConfig,
+    host: &dyn RepoHost,
+    worktrees: &dyn super::WorktreeManager,
+    entry: &crate::model::QueueEntry,
+    pr: &crate::model::HostPr,
+    busy: bool,
+) -> crate::model::CheckState {
+    use crate::model::CheckState;
+    let checks = host.pr_checks(pr).unwrap_or(CheckState::None);
+    if checks != CheckState::Fail
+        || busy
+        || cfg.provider != crate::config::ProviderKind::Anvil
+        || cfg.paused
+        || pr.draft
+        || !pr.same_repo
+        || pr.base_branch != cfg.integration
+        || pr.head_sha.is_empty()
+        || entry.pr_number != Some(pr.number)
+        || entry.head_sha.as_deref() != Some(pr.head_sha.as_str())
+        || pr.issue.is_some_and(|i| i != entry.issue)
+    {
+        return checks;
+    }
+    // A failed input recorded for another head (the PR moved away and back) says nothing about this one: the head
+    // falls back to the legacy rule, which rechecks it once. A check that errored (in the worker or while publishing)
+    // left no result, so the recheck it was dispatched for is still owed.
+    let changed = match entry.workflow.failed_input.as_ref().filter(|f| f.matches(pr)) {
+        Some(failure) => {
+            let pending = worktrees
+                .issue_worktree(&entry.repo, cfg, entry.issue)
+                .is_some_and(|cwd| {
+                    candidates(&cwd)
+                        .iter()
+                        .any(|b| !failure.tried(&digest(&b.body), &fingerprint(&cwd, b)))
+                });
+            pending
+                || failure.body_digest != digest(&pr.body)
+                || (entry.stage == crate::model::IssueStage::Fix && entry.lane.is_none())
+                || super::checks::is_errored(entry)
+        }
+        None => legacy_recheck(entry, pr),
+    };
+    if changed {
+        CheckState::None
+    } else {
+        checks
+    }
+}
+
+/// Whether a failed head with no recorded failed input for it (a failure from before inputs were recorded, a head
+/// whose last local check passed while another check fails, or a head the PR left and came back to) gets one local recheck: only when that head was never
+/// checked with a recorded input. Whatever the evidence (a pending lane body, a direct host edit, or none), the gate
+/// judges it; the input the recheck records bounds it to once.
+fn legacy_recheck(entry: &crate::model::QueueEntry, pr: &crate::model::HostPr) -> bool {
+    entry.failed_heads.contains(&pr.head_sha) && !entry.workflow.checked_input.as_ref().is_some_and(|c| c.matches(pr))
+}
+
+/// [`sync`] for a check of `pr`, except that a file equal to the live body is spent and passed over, and every
+/// pending body file already tried for the `previous` failed input
+/// (the body it failed with while the host now has another, or the very file left from a refused push) is spent
+/// again, not pushed, and the first file that is not stale is pushed instead. Each file is judged on its own, so a
+/// stale [`LANE_BODY`] never hides a correction in [`GATE_BODY`]. Also returns the [`fingerprint`] of every
+/// held or refused file still in place, so the check records it and the file stays held after the check fails with
+/// another body; a file spent here leaves no trace, so a lane that writes the same body again is heard.
+pub(super) fn sync_for_check(
+    host: &dyn RepoHost,
+    cwd: &Path,
+    pr: &crate::model::HostPr,
+    previous: Option<&crate::model::FailedInput>,
+    warnings: &mut Vec<String>,
+) -> (Sync, Vec<String>) {
+    let failure = previous.filter(|f| f.matches(pr));
+    let live = digest(&pr.body);
+    let mut held = Vec::new();
+    let mut fresh = None;
+    for found in candidates(cwd) {
+        let body = digest(&found.body);
+        let stale = failure.is_some_and(|f| {
+            f.refused.contains(&fingerprint(cwd, &found)) || (body == f.body_digest && f.body_digest != live)
+        });
+        if body == live {
+            spend(cwd, &found, false, warnings);
+        } else if !stale {
+            fresh = fresh.or(Some(found));
+        } else if !spend(cwd, &found, true, warnings) {
+            held.push(fingerprint(cwd, &found));
+        }
+    }
+    let sync = sync_found(host, cwd, pr.number, &pr.body, fresh, warnings);
+    if let Sync::Failed {
+        pending: Some(left), ..
+    } = &sync
+    {
+        held.push(left.clone());
+    }
+    (sync, held)
+}
+
+pub(super) fn gate_command(cfg: &crate::config::RepoConfig, configured: &str) -> String {
+    let wrapper = crate::needs::gatekeeper_check_cmd();
+    let names = cfg.private_names_env();
+    if !names.is_empty() && configured == format!("DROVER_PRIVATE_NAMES={names} {wrapper}") {
+        wrapper
+    } else {
+        configured.to_string()
+    }
+}
+
 fn read_trimmed(cwd: &Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(cwd.join(rel))
         .ok()
@@ -79,28 +196,45 @@ fn gate_rewritten(cwd: &Path, body: &str) -> bool {
     }
 }
 
-/// The untried body in the lane worktree `cwd`, if any: [`LANE_BODY`] when non-empty, else [`GATE_BODY`] when it
-/// has a `## For humans` part and was written since drive last noted it there ([`gate_rewritten`]).
-fn untried(cwd: &Path) -> Option<LaneBody> {
+/// Every untried body in the lane worktree `cwd`, [`LANE_BODY`] first: [`LANE_BODY`] when non-empty, and
+/// [`GATE_BODY`] when it has a `## For humans` part and was written since drive last noted it there
+/// ([`gate_rewritten`]).
+fn candidates(cwd: &Path) -> Vec<LaneBody> {
     let lane = read_trimmed(cwd, LANE_BODY)
         .filter(|b| !b.is_empty())
         .map(|body| LaneBody {
             source: LANE_BODY,
             body,
         });
-    lane.or_else(|| {
-        read_trimmed(cwd, GATE_BODY)
-            .filter(|b| b.contains(HUMANS_HEADING) && gate_rewritten(cwd, b))
-            .map(|body| LaneBody {
-                source: GATE_BODY,
-                body,
-            })
-    })
+    let gate = read_trimmed(cwd, GATE_BODY)
+        .filter(|b| b.contains(HUMANS_HEADING) && gate_rewritten(cwd, b))
+        .map(|body| LaneBody {
+            source: GATE_BODY,
+            body,
+        });
+    lane.into_iter().chain(gate).collect()
+}
+
+/// The untried body a plain [`sync`] pushes: the first of [`candidates`].
+#[cfg(test)]
+fn untried(cwd: &Path) -> Option<LaneBody> {
+    candidates(cwd).into_iter().next()
+}
+
+/// One write of `found`'s file: the body's [`digest`] and the file's modification time. A refused or held file
+/// that drive could not spend keeps its fingerprint, while a lane writing the same body again gives a new one.
+pub(super) fn fingerprint(cwd: &Path, found: &LaneBody) -> String {
+    let body = digest(&found.body);
+    match modified(cwd, found.source).and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(at) => format!("{body}@{}", at.as_nanos()),
+        None => body,
+    }
 }
 
 /// Mark `found` as tried so no later run pushes it: [`LANE_BODY`] is removed, or moved to [`FAILED_BODY`] when
 /// `keep` (a refused push); a [`GATE_BODY`] is noted in [`GATE_SEEN`], and copied to [`FAILED_BODY`] when `keep`.
-fn spend(cwd: &Path, found: &LaneBody, keep: bool, warnings: &mut Vec<String>) {
+/// Returns whether the file is spent; when not, it is still in place for a later run to find.
+fn spend(cwd: &Path, found: &LaneBody, keep: bool, warnings: &mut Vec<String>) -> bool {
     let mut warn = |what: &str, rel: &str, e: std::io::Error| {
         warnings.push(format!(
             "{rel} not {what} ({e}): the same body may be tried again next run"
@@ -112,18 +246,27 @@ fn spend(cwd: &Path, found: &LaneBody, keep: bool, warnings: &mut Vec<String>) {
         } else {
             std::fs::remove_file(cwd.join(LANE_BODY))
         };
-        if let Err(e) = spent {
-            warn("removed", LANE_BODY, e);
+        match spent {
+            Ok(()) => true,
+            Err(e) => {
+                warn("removed", LANE_BODY, e);
+                false
+            }
         }
     } else {
-        if let Err(e) = write(cwd, GATE_SEEN, &found.body).and_then(|()| stamp_seen(cwd)) {
-            warn("written", GATE_SEEN, e);
-        }
+        let noted = match write(cwd, GATE_SEEN, &found.body).and_then(|()| stamp_seen(cwd)) {
+            Ok(()) => true,
+            Err(e) => {
+                warn("written", GATE_SEEN, e);
+                false
+            }
+        };
         if keep {
             if let Err(e) = write(cwd, FAILED_BODY, &found.body) {
                 warnings.push(format!("{FAILED_BODY} not written ({e})"));
             }
         }
+        noted
     }
 }
 
@@ -135,7 +278,12 @@ pub(crate) enum Sync {
     /// The lane's body is now the PR's body.
     Pushed(LaneBody),
     /// The host refused the edit: the live body stands, and the lane's body is kept in [`FAILED_BODY`].
-    Failed { from: LaneBody, error: String },
+    /// `pending` is the [`fingerprint`] of the refused file when drive could not spend it.
+    Failed {
+        from: LaneBody,
+        error: String,
+        pending: Option<String>,
+    },
 }
 
 impl Sync {
@@ -191,8 +339,21 @@ impl Sync {
 /// Push the lane's untried PR body (see [`untried`]) for PR `pr_number` from worktree `cwd` when it differs
 /// from the live body `live`. The body's file is spent whatever comes of it (see [`spend`]), and so is a file that
 /// already equals `live` or a blank [`LANE_BODY`]. Files that can't be spent are named in `warnings`.
+#[cfg(test)]
 pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
-    let Some(found) = untried(cwd) else {
+    sync_found(host, cwd, pr_number, live, untried(cwd), warnings)
+}
+
+/// [`sync`] with the body file `found` already chosen.
+fn sync_found(
+    host: &dyn RepoHost,
+    cwd: &Path,
+    pr_number: u64,
+    live: &str,
+    found: Option<LaneBody>,
+    warnings: &mut Vec<String>,
+) -> Sync {
+    let Some(found) = found else {
         if read_trimmed(cwd, LANE_BODY).is_some_and(|b| b.is_empty()) {
             if let Err(e) = std::fs::remove_file(cwd.join(LANE_BODY)) {
                 warnings.push(format!("blank {LANE_BODY} not removed ({e})"));
@@ -210,10 +371,11 @@ pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, 
             Sync::Pushed(found)
         }
         Err(e) => {
-            spend(cwd, &found, true, warnings);
+            let pending = (!spend(cwd, &found, true, warnings)).then(|| fingerprint(cwd, &found));
             Sync::Failed {
                 from: found,
                 error: format!("{e:#}"),
+                pending,
             }
         }
     }
@@ -237,7 +399,7 @@ pub(super) fn record(
             json!({"pr": pr_number, "source": b.source}),
             format!("PR #{pr_number} body updated from {}", b.source),
         ),
-        Sync::Failed { from, error } => (
+        Sync::Failed { from, error, .. } => (
             "pr-body-sync-failed",
             json!({"pr": pr_number, "source": from.source, "error": error}),
             format!(

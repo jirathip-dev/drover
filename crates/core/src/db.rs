@@ -265,45 +265,49 @@ impl Store {
         self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
+    /// External database change counter (`PRAGMA data_version` on file-backed DBs, `0` on `:memory:`).
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        if self.is_memory {
+            return Ok(0);
+        }
+        let external: i64 = self
+            .conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        Ok(external)
+    }
+
     /// Monotonic database state token for read-projection invalidation.
     ///
     /// Combines `Connection::total_changes()` (catches every write on this connection in O(1)) with
     /// `PRAGMA data_version` on file-backed databases (catches writes from any other connection or process).
     pub(crate) fn state_version(&self) -> Result<(u64, i64)> {
         let local = self.conn.total_changes();
-        if self.is_memory {
-            return Ok((local, 0));
-        }
-        let external: i64 = self
-            .conn
-            .prepare_cached("PRAGMA data_version")?
-            .query_row([], |r| r.get(0))?;
+        let external = self.data_version()?;
         Ok((local, external))
     }
 
-    /// A second, query-only connection to this store's database file, so reads never queue behind a writer
-    /// holding this one (WAL lets them run side by side). `None` for an in-memory store, which has no file.
-    pub(crate) fn reader(&self) -> Result<Option<Self>> {
-        let Some(path) = self.path() else {
-            return Ok(None);
-        };
-        let conn = Connection::open(&path).with_context(|| format!("opening sqlite reader {}", path.display()))?;
+    /// Open a query-only reader connection to an existing database file so reads never queue behind a writer.
+    pub(crate) fn open_reader(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening sqlite reader {}", path.display()))?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "query_only", true)?;
-        conn.pragma_update(None, "cache_size", -512)?;
-        Ok(Some(Self { conn, is_memory: false }))
+        conn.pragma_update(None, "cache_size", -128)?;
+        Ok(Self { conn, is_memory: false })
     }
 
     fn init(conn: Connection, is_memory: bool) -> Result<Self> {
+        conn.set_prepared_statement_cache_capacity(8);
         if is_memory {
-            conn.pragma_update(None, "page_size", 1024)?;
-            conn.pragma_update(None, "cache_size", -128)?;
+            conn.pragma_update(None, "cache_size", -16)?;
+            conn.pragma_update(None, "synchronous", "OFF")?;
+            conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         } else {
             // Set busy_timeout first so WAL mode and schema DDL wait instead of returning SQLITE_BUSY when
             // another connection is writing concurrently.
             conn.pragma_update(None, "busy_timeout", 5000)?;
             conn.pragma_update(None, "journal_mode", "WAL")?;
-            conn.pragma_update(None, "cache_size", -512)?;
+            conn.pragma_update(None, "cache_size", -128)?;
         }
         conn.execute_batch(SCHEMA)?;
         if !is_memory {
@@ -380,17 +384,16 @@ impl Store {
         data: &Value,
     ) -> Result<EventRecord> {
         let json = serde_json::to_string(data)?;
-        self.conn.execute(
-            "INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
+        self.conn
+            .prepare_cached("INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+            .execute(params![
                 ts,
                 repo,
                 issue.map(|n| i64::try_from(n).unwrap_or(0)),
                 kind,
                 actor,
                 json
-            ],
-        )?;
+            ])?;
         let seq = self.conn.last_insert_rowid();
         Ok(EventRecord {
             seq,
@@ -400,6 +403,40 @@ impl Store {
             kind: kind.to_string(),
             actor: actor.to_string(),
             data: data.clone(),
+        })
+    }
+
+    /// The last attempt, including older attempts whose spawn predates the current event page.
+    pub(crate) fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, ts, repo, issue, kind, actor, data FROM events
+             WHERE repo = ?1 AND issue = ?2
+             AND kind IN ('lane-ended', 'spawn-fix', 'update-conflict', 'conflict-resumed', 'pure-update', 'queued', 'dequeued')
+             ORDER BY seq DESC LIMIT 3",
+        )?;
+        let rows = stmt.query_map(params![entry.repo, i64::try_from(entry.issue)?], parse_event_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Restore only the inspected conflict, never an old snapshot over a new lane, ask or adoption.
+    pub(crate) fn restore_conflict(
+        &self,
+        before: &QueueEntry,
+        after: &QueueEntry,
+        merge: &str,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            if s.queue_get(&before.repo, before.issue)?.as_ref() != Some(before)
+                || s.has_open_ask(&before.repo, before.issue)?
+                || !s.queue_save_drive_in_tx(before, after, &ExpectedPrState::from_entry(before), false)?
+            {
+                return Ok(false);
+            }
+            let data = serde_json::json!({"pr": before.pr_number, "head_sha": before.head_sha, "round": before.round,
+                "files": after.workflow.update_conflict.as_ref().map(|c| &c.files), "merge": merge});
+            s.append_event(&before.repo, Some(before.issue), "conflict-resumed", actor, &data)?;
+            Ok(true)
         })
     }
 
@@ -729,7 +766,7 @@ impl Store {
         Ok(out)
     }
 
-    fn queue_insert_if_missing(
+    fn queue_insert_if_missing_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -738,12 +775,12 @@ impl Store {
         labels: &[String],
         actor: &str,
         front: bool,
-    ) -> Result<QueueEntry> {
+    ) -> Result<(QueueEntry, Option<EventRecord>)> {
         let now = Self::now_ts();
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         self.in_immediate_tx(|s| {
             if let Some(existing) = s.queue_get(repo, issue)? {
-                return Ok(existing);
+                return Ok((existing, None));
             }
             let pos = if front {
                 let min_pos: Option<i64> = s.conn.query_row(
@@ -760,11 +797,12 @@ impl Store {
                 )?;
                 max_pos + 10
             };
-            s.conn.execute(
-                "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
-                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
-                params![repo, issue_i64, pos, title, issue_url, now],
-            )?;
+            s.conn
+                .prepare_cached(
+                    "INSERT INTO queue_items (repo, issue, position, stage, title, issue_url, updated_at)
+                     VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+                )?
+                .execute(params![repo, issue_i64, pos, title, issue_url, now])?;
             let mut data = if front {
                 serde_json::json!({"position": pos, "title": title, "priority": "front"})
             } else {
@@ -775,9 +813,11 @@ impl Store {
                     obj.insert("labels".into(), serde_json::json!(labels));
                 }
             }
-            s.append_event(repo, Some(issue), "queued", actor, &data)?;
-            s.queue_get(repo, issue)?
-                .ok_or_else(|| anyhow!("queue item missing after insert"))
+            let ev = s.append_event(repo, Some(issue), "queued", actor, &data)?;
+            let entry = s
+                .queue_get(repo, issue)?
+                .ok_or_else(|| anyhow!("queue item missing after insert"))?;
+            Ok((entry, Some(ev)))
         })
     }
 
@@ -789,7 +829,9 @@ impl Store {
         issue_url: Option<&str>,
         actor: &str,
     ) -> Result<QueueEntry> {
-        self.queue_insert_if_missing(repo, issue, title, issue_url, &[], actor, false)
+        Ok(self
+            .queue_insert_if_missing_with_event(repo, issue, title, issue_url, &[], actor, false)?
+            .0)
     }
 
     pub(crate) fn queue_add_labeled(
@@ -801,7 +843,21 @@ impl Store {
         labels: &[String],
         actor: &str,
     ) -> Result<QueueEntry> {
-        self.queue_insert_if_missing(repo, issue, title, issue_url, labels, actor, false)
+        Ok(self
+            .queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, false)?
+            .0)
+    }
+
+    pub(crate) fn queue_add_labeled_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        labels: &[String],
+        actor: &str,
+    ) -> Result<(QueueEntry, Option<EventRecord>)> {
+        self.queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, false)
     }
 
     /// Queue `issue` at the front of `repo`'s active queue (ahead of regular backlog items) and emit a `queued`
@@ -815,7 +871,21 @@ impl Store {
         labels: &[String],
         actor: &str,
     ) -> Result<QueueEntry> {
-        self.queue_insert_if_missing(repo, issue, title, issue_url, labels, actor, true)
+        Ok(self
+            .queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, true)?
+            .0)
+    }
+
+    pub(crate) fn queue_add_front_labeled_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        labels: &[String],
+        actor: &str,
+    ) -> Result<(QueueEntry, Option<EventRecord>)> {
+        self.queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, true)
     }
 
     /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
@@ -830,12 +900,26 @@ impl Store {
         spike: SpikeState,
         actor: &str,
     ) -> Result<QueueEntry> {
+        Ok(self
+            .queue_add_spike_with_event(repo, issue, title, issue_url, spike, actor)?
+            .0)
+    }
+
+    pub(crate) fn queue_add_spike_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        spike: SpikeState,
+        actor: &str,
+    ) -> Result<(QueueEntry, Option<EventRecord>)> {
         let now = Self::now_ts();
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         self.in_immediate_tx(|s| {
             if let Some(existing) = s.queue_get(repo, issue)? {
                 if existing.workflow.spike.is_some() {
-                    return Ok(existing);
+                    return Ok((existing, None));
                 }
                 return Err(anyhow!(
                     "{repo}#{issue} is already queued as a normal issue ({}); `drover queue rm {repo} {issue}` first to run it as a spike",
@@ -858,15 +942,17 @@ impl Store {
                  VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
                 params![repo, issue_i64, pos, title, issue_url, now, workflow],
             )?;
-            s.append_event(
+            let ev = s.append_event(
                 repo,
                 Some(issue),
                 "queued",
                 actor,
                 &serde_json::json!({"position": pos, "title": title, "spike": {"branch": branch, "timebox_secs": timebox}}),
             )?;
-            s.queue_get(repo, issue)?
-                .ok_or_else(|| anyhow!("queue item missing after insert"))
+            let entry = s
+                .queue_get(repo, issue)?
+                .ok_or_else(|| anyhow!("queue item missing after insert"))?;
+            Ok((entry, Some(ev)))
         })
     }
 
@@ -1324,8 +1410,9 @@ impl Store {
         let blocked = serde_json::to_string(&entry.blocked_by)?;
         let failed = serde_json::to_string(&entry.failed_heads)?;
         let workflow = serde_json::to_string(&entry.workflow)?;
-        self.conn.execute(
-            "INSERT INTO queue_items (
+        self.conn
+            .prepare_cached(
+                "INSERT INTO queue_items (
                 repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
                 issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
@@ -1346,7 +1433,8 @@ impl Store {
                 waiting = excluded.waiting,
                 updated_at = excluded.updated_at,
                 workflow = excluded.workflow",
-            params![
+            )?
+            .execute(params![
                 entry.repo,
                 i64::try_from(entry.issue).unwrap_or(0),
                 entry.position,
@@ -1365,8 +1453,7 @@ impl Store {
                 entry.waiting,
                 entry.updated_at,
                 workflow,
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -1941,15 +2028,26 @@ impl Store {
     }
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
+        Ok(self.queue_remove_with_event(repo, issue, actor)?.0)
+    }
+
+    pub(crate) fn queue_remove_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        actor: &str,
+    ) -> Result<(bool, Option<EventRecord>)> {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        let n = self.conn.execute(
-            "DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2",
-            params![repo, issue_i64],
-        )?;
-        if n > 0 {
-            self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?;
-        }
-        Ok(n > 0)
+        let n = self
+            .conn
+            .prepare_cached("DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2")?
+            .execute(params![repo, issue_i64])?;
+        let ev = if n > 0 {
+            Some(self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?)
+        } else {
+            None
+        };
+        Ok((n > 0, ev))
     }
 
     pub fn queue_reorder(&self, repo: &str, ordered_issues: &[u64], actor: &str) -> Result<()> {
@@ -1975,26 +2073,41 @@ impl Store {
     }
 
     pub fn queue_set_blockers(&self, repo: &str, issue: u64, blockers: &[u64], actor: &str) -> Result<()> {
+        let _ = self.queue_set_blockers_with_event(repo, issue, blockers, actor)?;
+        Ok(())
+    }
+
+    pub(crate) fn queue_set_blockers_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        blockers: &[u64],
+        actor: &str,
+    ) -> Result<(QueueEntry, EventRecord)> {
         self.in_immediate_tx(|s| {
-            let Some(_) = s.queue_get(repo, issue)? else {
+            let Some(mut entry) = s.queue_get(repo, issue)? else {
                 return Err(anyhow!("{repo}#{issue} is not queued"));
             };
             let mut normalized = blockers.to_vec();
             normalized.sort_unstable();
             normalized.dedup();
+            let now = Self::now_ts();
             let issue_i64 = i64::try_from(issue).unwrap_or(0);
-            s.conn.execute(
-                "UPDATE queue_items SET blocked_by = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
-                params![serde_json::to_string(&normalized)?, Self::now_ts(), repo, issue_i64],
-            )?;
-            s.append_event(
+            s.conn
+                .prepare_cached(
+                    "UPDATE queue_items SET blocked_by = ?1, updated_at = ?2 WHERE repo = ?3 AND issue = ?4",
+                )?
+                .execute(params![serde_json::to_string(&normalized)?, now, repo, issue_i64])?;
+            let ev = s.append_event(
                 repo,
                 Some(issue),
                 "blockers-updated",
                 actor,
                 &serde_json::json!({"blocked_by": normalized}),
             )?;
-            Ok(())
+            entry.blocked_by = normalized;
+            entry.updated_at = now;
+            Ok((entry, ev))
         })
     }
 
@@ -2002,6 +2115,16 @@ impl Store {
     /// the stage changed: asking for the stage it already has is a no-op. Any other stage (in flight, waiting on
     /// an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
     pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
+        Ok(self.queue_set_parked_with_event(repo, issue, parked, actor)?.0)
+    }
+
+    pub(crate) fn queue_set_parked_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        parked: bool,
+        actor: &str,
+    ) -> Result<(bool, Option<QueueEntry>, Option<EventRecord>)> {
         self.in_immediate_tx(|s| {
             let mut entry = s
                 .queue_get(repo, issue)?
@@ -2012,7 +2135,7 @@ impl Store {
                 (IssueStage::Parked, IssueStage::Queued)
             };
             if entry.stage == to {
-                return Ok(false);
+                return Ok((false, None, None));
             }
             if entry.stage != from {
                 return Err(anyhow!(
@@ -2021,25 +2144,31 @@ impl Store {
                     from.as_str()
                 ));
             }
+            let now = Self::now_ts();
             let waiting = parked.then(|| format!("parked by {actor}"));
             let issue_i64 = i64::try_from(issue).unwrap_or(0);
             if !parked && entry.pr_number.is_none() {
                 entry.workflow.clear_impl_retry();
                 let workflow_json = serde_json::to_string(&entry.workflow)?;
-                s.conn.execute(
-                    "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3, workflow = ?4
-                     WHERE repo = ?5 AND issue = ?6",
-                    params![to.as_str(), waiting, Self::now_ts(), workflow_json, repo, issue_i64],
-                )?;
+                s.conn
+                    .prepare_cached(
+                        "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3, workflow = ?4
+                         WHERE repo = ?5 AND issue = ?6",
+                    )?
+                    .execute(params![to.as_str(), waiting, now, workflow_json, repo, issue_i64])?;
             } else {
-                s.conn.execute(
-                    "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3 WHERE repo = ?4 AND issue = ?5",
-                    params![to.as_str(), waiting, Self::now_ts(), repo, issue_i64],
-                )?;
+                s.conn
+                    .prepare_cached(
+                        "UPDATE queue_items SET stage = ?1, waiting = ?2, updated_at = ?3 WHERE repo = ?4 AND issue = ?5",
+                    )?
+                    .execute(params![to.as_str(), waiting, now, repo, issue_i64])?;
             }
             let kind = if parked { "parked" } else { "unparked" };
-            s.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
-            Ok(true)
+            let ev = s.append_event(repo, Some(issue), kind, actor, &serde_json::json!({}))?;
+            entry.stage = to;
+            entry.waiting = waiting;
+            entry.updated_at = now;
+            Ok((true, Some(entry), Some(ev)))
         })
     }
 
@@ -2102,7 +2231,21 @@ impl Store {
         options: &[String],
         actor: &str,
     ) -> Result<AskRecord> {
-        self.in_immediate_tx(|s| s.insert_ask(repo, issue, kind, question, options, &[], actor, false))
+        Ok(self
+            .create_ask_with_event(repo, issue, kind, question, options, actor)?
+            .0)
+    }
+
+    pub(crate) fn create_ask_with_event(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+    ) -> Result<(AskRecord, EventRecord)> {
+        self.in_immediate_tx(|s| s.insert_ask_with_event(repo, issue, kind, question, options, &[], actor, false))
     }
 
     /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
@@ -2119,19 +2262,39 @@ impl Store {
         actor: &str,
         drive_owned: bool,
     ) -> Result<AskRecord> {
+        Ok(self
+            .insert_ask_with_event(repo, issue, kind, question, options, images, actor, drive_owned)?
+            .0)
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one column per argument of the asks row")]
+    fn insert_ask_with_event(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        images: &[String],
+        actor: &str,
+        drive_owned: bool,
+    ) -> Result<(AskRecord, EventRecord)> {
         let now = Self::now_ts();
-        let next_n: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(CASE WHEN id LIKE 'q%' THEN CAST(SUBSTR(id, 2) AS INTEGER) ELSE 0 END), 0) + 1 FROM asks",
-            [],
-            |r| r.get(0),
-        )?;
+        let next_n: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COALESCE(MAX(CASE WHEN id LIKE 'q%' THEN CAST(SUBSTR(id, 2) AS INTEGER) ELSE 0 END), 0) + 1 FROM asks",
+            )?
+            .query_row([], |r| r.get(0))?;
         let id = format!("q{next_n}");
         let opts_json = serde_json::to_string(options)?;
         let images_json = serde_json::to_string(images)?;
-        self.conn.execute(
-            "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned, images)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9)",
-            params![
+        self.conn
+            .prepare_cached(
+                "INSERT INTO asks (id, repo, issue, kind, question, options, status, created_at, drive_owned, images)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9)",
+            )?
+            .execute(params![
                 id,
                 repo,
                 issue.map(|n| i64::try_from(n).unwrap_or(0)),
@@ -2141,29 +2304,31 @@ impl Store {
                 now,
                 drive_owned,
                 images_json
-            ],
-        )?;
-        self.append_event(
+            ])?;
+        let ev = self.append_event(
             repo,
             issue,
             "ask-opened",
             actor,
             &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options, "images": images}),
         )?;
-        Ok(AskRecord {
-            id,
-            repo: repo.to_string(),
-            issue,
-            kind: kind.to_string(),
-            question: question.to_string(),
-            options: options.to_vec(),
-            status: "open".to_string(),
-            answer: None,
-            answered_by: None,
-            created_at: now,
-            answered_at: None,
-            images: images.to_vec(),
-        })
+        Ok((
+            AskRecord {
+                id,
+                repo: repo.to_string(),
+                issue,
+                kind: kind.to_string(),
+                question: question.to_string(),
+                options: options.to_vec(),
+                status: "open".to_string(),
+                answer: None,
+                answered_by: None,
+                created_at: now,
+                answered_at: None,
+                images: images.to_vec(),
+            },
+            ev,
+        ))
     }
 
     /// Drive's own asks: reuses the oldest open drive-owned ask for the same `(repo, issue, kind)` so repeated
@@ -2319,6 +2484,16 @@ impl Store {
         actor: &str,
         adopted_pr: Option<&HostPr>,
     ) -> Result<AskRecord> {
+        Ok(self.answer_ask_with_pr_delta(id, choice, actor, adopted_pr)?.0)
+    }
+
+    pub(crate) fn answer_ask_with_pr_delta(
+        &self,
+        id: &str,
+        choice: &str,
+        actor: &str,
+        adopted_pr: Option<&HostPr>,
+    ) -> Result<(AskRecord, Option<QueueEntry>, Vec<EventRecord>)> {
         let now = Self::now_ts();
         self.in_immediate_tx(|s| {
             let existing = s.get_ask(id)?.ok_or_else(|| anyhow!("ask `{id}` not found"))?;
@@ -2332,25 +2507,32 @@ impl Store {
             } else {
                 None
             };
-            s.conn.execute(
-                "UPDATE asks SET status = 'answered', answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4",
-                params![resolved, actor, now, id],
-            )?;
-            s.append_event(
+            s.conn
+                .prepare_cached(
+                    "UPDATE asks SET status = 'answered', answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4",
+                )?
+                .execute(params![resolved, actor, now, id])?;
+            let mut events = Vec::with_capacity(2);
+            events.push(s.append_event(
                 &existing.repo,
                 existing.issue,
                 "ask-answered",
                 actor,
                 &serde_json::json!({"id": id, "answer": resolved}),
-            )?;
-            s.apply_answer_to_queue(&existing, &resolved, validated_pr, drive_owned, actor, now)?;
-            Ok(AskRecord {
-                status: "answered".into(),
-                answer: Some(resolved),
-                answered_by: Some(actor.to_string()),
-                answered_at: Some(now),
-                ..existing
-            })
+            )?);
+            let updated_queue =
+                s.apply_answer_to_queue(&existing, &resolved, validated_pr, drive_owned, actor, now, &mut events)?;
+            Ok((
+                AskRecord {
+                    status: "answered".into(),
+                    answer: Some(resolved),
+                    answered_by: Some(actor.to_string()),
+                    answered_at: Some(now),
+                    ..existing
+                },
+                updated_queue,
+                events,
+            ))
         })
     }
 
@@ -2370,28 +2552,29 @@ impl Store {
         drive_owned: bool,
         actor: &str,
         now: i64,
-    ) -> Result<()> {
+        events: &mut Vec<EventRecord>,
+    ) -> Result<Option<QueueEntry>> {
         let Some(issue_n) = ask.issue else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(mut entry) = self.queue_get(&ask.repo, issue_n)? else {
-            return Ok(());
+            return Ok(None);
         };
         if entry.stage != IssueStage::WaitingAsk {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(spike) = entry.workflow.spike.as_mut().filter(|sp| sp.findings.is_some()) {
             // A finished spike's promote-or-drop ask: record the decision; drive files or deletes next tick.
             // Any other answer re-asks, as a spike has no other way on.
             if let Some(decision) = SpikeDecision::from_answer(resolved) {
                 spike.decision = Some(decision);
-                self.append_event(
+                events.push(self.append_event(
                     &ask.repo,
                     Some(issue_n),
                     "spike-decided",
                     actor,
                     &serde_json::json!({"ask": ask.id, "decision": decision}),
-                )?;
+                )?);
             }
         }
         if is_park_answer(resolved) {
@@ -2399,13 +2582,13 @@ impl Store {
             entry.waiting = Some(format!("parked by ask {}", ask.id));
             entry.updated_at = now;
             self.queue_upsert(&entry)?;
-            self.append_event(
+            events.push(self.append_event(
                 &ask.repo,
                 Some(issue_n),
                 "parked",
                 actor,
                 &serde_json::json!({"ask": ask.id, "answer": resolved}),
-            )?;
+            )?);
         } else {
             let mut keep_waiting = false;
             if drive_owned {
@@ -2418,10 +2601,11 @@ impl Store {
                 if let Some(stage) =
                     PreImplStage::from_role(&ask.kind).filter(|_| ask.options.iter().any(|o| o == APPROVE_STAGE_OPTION))
                 {
-                    self.apply_stage_approval(&mut entry, stage, ask, resolved, actor)?;
+                    self.apply_stage_approval(&mut entry, stage, ask, resolved, actor, events)?;
                 }
                 if ask.kind == "pr-adopt" {
-                    keep_waiting = self.apply_pr_adopt_answer(&mut entry, ask, resolved, validated_pr, actor, now)?;
+                    keep_waiting =
+                        self.apply_pr_adopt_answer(&mut entry, ask, resolved, validated_pr, actor, now, events)?;
                 }
             }
             entry.stage = IssueStage::Queued;
@@ -2431,7 +2615,7 @@ impl Store {
             entry.updated_at = now;
             self.queue_upsert(&entry)?;
         }
-        Ok(())
+        Ok(Some(entry))
     }
 
     /// Apply the owner's validated answer to a multi-match `pr-adopt` ask: either skip auto-adopt and remember
@@ -2445,6 +2629,7 @@ impl Store {
         validated_pr: Option<&HostPr>,
         actor: &str,
         now: i64,
+        events: &mut Vec<EventRecord>,
     ) -> Result<bool> {
         if resolved.trim().eq_ignore_ascii_case(START_FRESH_PR_OPTION) {
             entry.workflow.skip_auto_adopt = true;
@@ -2476,7 +2661,7 @@ impl Store {
             .ok_or_else(|| anyhow!("PR adoption answer `{resolved}` requires live host validation before applying"))?;
         self.ensure_pr_untracked_by_others(&ask.repo, entry.issue, pr)?;
         apply_adopted_pr_to_entry(entry, pr, now)?;
-        self.append_event(
+        events.push(self.append_event(
             &ask.repo,
             Some(entry.issue),
             "pr-adopted",
@@ -2489,7 +2674,7 @@ impl Store {
                 "source": "ask",
                 "ask": ask.id,
             }),
-        )?;
+        )?);
         Ok(entry.waiting.is_some())
     }
 
@@ -2502,16 +2687,17 @@ impl Store {
         ask: &AskRecord,
         resolved: &str,
         actor: &str,
+        events: &mut Vec<EventRecord>,
     ) -> Result<()> {
         let name = stage.as_str();
         if resolved.trim().eq_ignore_ascii_case(APPROVE_STAGE_OPTION) {
-            self.append_event(
+            events.push(self.append_event(
                 &ask.repo,
                 Some(entry.issue),
                 "stage-approved",
                 actor,
                 &serde_json::json!({"stage": name, "ask": ask.id}),
-            )?;
+            )?);
             return Ok(());
         }
         let feedback = if resolved.trim().eq_ignore_ascii_case(REQUEST_REVISIONS_OPTION) {
@@ -2522,13 +2708,13 @@ impl Store {
         entry.workflow.done.retain(|d| !d.eq_ignore_ascii_case(name));
         entry.workflow.notes.insert(stage_feedback_key(stage), feedback);
         entry.round = 0;
-        self.append_event(
+        events.push(self.append_event(
             &ask.repo,
             Some(entry.issue),
             "stage-revisions-requested",
             actor,
             &serde_json::json!({"stage": name, "ask": ask.id, "answer": resolved}),
-        )?;
+        )?);
         Ok(())
     }
 
@@ -3250,5 +3436,13 @@ impl Store {
         self.conn
             .execute("UPDATE events SET ts = ts + ?1", params![delta_secs])?;
         Ok(())
+    }
+
+    /// Open a query-only reader connection to the same database file, or `None` for `:memory:` stores.
+    pub(crate) fn reader(&self) -> Result<Option<Self>> {
+        let Some(path) = self.path() else {
+            return Ok(None);
+        };
+        Self::open_reader(&path).map(Some)
     }
 }

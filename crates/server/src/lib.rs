@@ -2173,4 +2173,46 @@ mod tests {
         assert_eq!(adv.get("active_lane"), Some(&Value::Null), "{adv}");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn status_endpoint_serves_cached_json_and_reflects_mutations() -> Result<()> {
+        let svc = test_service()?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/status")
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("application/json"),
+            "unexpected content-type: {content_type}"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+        let snap1: drover_core::model::StatusSnapshot = serde_json::from_slice(&bytes)?;
+        assert_eq!(snap1.repos.len(), 1);
+        assert!(snap1.recent_events.is_empty());
+
+        svc.append_event("demo", Some(42), "note", "owner", &json!({"k": "v"}))?;
+
+        let req2 = Request::builder()
+            .method("GET")
+            .uri("/api/v1/status")
+            .body(Body::empty())?;
+        let resp2 = app.oneshot(req2).await?;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), usize::MAX).await?;
+        let snap2: drover_core::model::StatusSnapshot = serde_json::from_slice(&bytes2)?;
+        assert!(snap2
+            .recent_events
+            .iter()
+            .any(|e| e.kind == "note" && e.issue == Some(42)));
+        Ok(())
+    }
 }
