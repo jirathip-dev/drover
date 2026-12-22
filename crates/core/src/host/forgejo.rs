@@ -5,8 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use drover_laws::merge::MayMerge;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub struct ForgejoHost {
     api_base: String,
@@ -41,15 +40,13 @@ impl ForgejoHost {
             cmd.arg(serde_json::to_string(payload)?);
         }
         cmd.arg(&url);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().context("spawning curl for Forgejo API")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Some(tok) = &self.token {
-                writeln!(stdin, "header = \"Authorization: token {tok}\"")?;
-            }
-        }
-        let output = child.wait_with_output()?;
+        let config = self
+            .token
+            .as_ref()
+            .map_or_default(|tok| format!("header = \"Authorization: token {tok}\"\n"));
+        let (output, written) =
+            crate::process::run_with_stdin(&mut cmd, config.as_bytes()).context("spawning curl for Forgejo API")?;
+        written.context("writing curl config for Forgejo API")?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             let out = String::from_utf8_lossy(&output.stdout);

@@ -1,8 +1,56 @@
-//! Advisory file locks with a bounded wait.
+//! Advisory file locks: open-or-create, blocking, non-blocking and bounded-wait acquisition, and an unlocking guard.
 
+use anyhow::{anyhow, Result};
 use std::fs::{File, TryLockError};
 use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// Exclusive (one holder) or shared (many readers, no exclusive holder).
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    Exclusive,
+    Shared,
+}
+
+/// Opens (creating it and its parent directory) the lock file at `path` without truncating it.
+pub(crate) fn open(path: &Path) -> Result<File> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| anyhow!("open lock {}: {e}", path.display()))
+}
+
+/// Blocks until `path` is locked in `mode`; released when the guard drops.
+pub(crate) fn acquire(path: &Path, mode: Mode) -> Result<LockGuard> {
+    let file = open(path)?;
+    match mode {
+        Mode::Exclusive => file.lock(),
+        Mode::Shared => file.lock_shared(),
+    }
+    .map_err(|e| anyhow!("lock {}: {e}", path.display()))?;
+    Ok(LockGuard::new(file))
+}
+
+/// Takes the exclusive lock on `path` without blocking; `Ok(None)` when another holder has it.
+pub(crate) fn try_acquire(path: &Path) -> Result<Option<LockGuard>> {
+    try_lock(open(path)?, path)
+}
+
+/// Takes the exclusive lock on the already open `file` without blocking; `Ok(None)` when another holder has it.
+pub(crate) fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
+    match file.try_lock() {
+        Ok(()) => Ok(Some(LockGuard::new(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(anyhow!("lock {}: {e}", path.display())),
+    }
+}
 
 /// Longest pause between two lock attempts.
 const MAX_PAUSE: Duration = Duration::from_millis(250);

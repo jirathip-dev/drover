@@ -7,10 +7,8 @@ use super::measure::{self, NetworkAb, Runner};
 use super::recipe::{self, Metric, Network, Resolved, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Runs a measure under `sh -c` in its own process group, killing the whole group past its budget.
@@ -39,86 +37,22 @@ impl ShellRunner {
             }
         }
         let mut command = Command::new("sh");
-        command
-            .args(["-c", cmd])
-            .current_dir(cwd)
-            .envs(env.iter().copied())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
+        command.args(["-c", cmd]).current_dir(cwd).envs(env.iter().copied());
         if let Some(ref bugs) = self.fixed_bugs {
             command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
         }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("starting measure `{cmd}` in {}", cwd.display()))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("measure `{cmd}`: no stdout"))?;
-        let (eof_tx, eof_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let reader = std::thread::spawn(move || {
-            let mut out = String::new();
-            let res = stdout.read_to_string(&mut out).map(|_| out);
-            eof_tx.send(()).ok();
-            res
-        });
-        let status = wait_for_child(&mut child, &eof_rx, cmd, budget)?;
-        let out = reader
-            .join()
-            .map_err(|_| anyhow!("measure `{cmd}`: reading its output failed"))?
-            .with_context(|| format!("measure `{cmd}`: reading its output"))?;
-        if !status.success() {
-            bail!("measure `{cmd}` failed ({status})");
+        // stderr is never read, so it goes to /dev/null rather than growing in memory under a noisy build.
+        let out = crate::process::run_group_stdout(&mut command, budget).map_err(|e| {
+            if crate::process::is_timeout(&e) {
+                anyhow!("measure `{cmd}` ran past its budget of {}s", budget.as_secs())
+            } else {
+                e.context(format!("running measure `{cmd}` in {}", cwd.display()))
+            }
+        })?;
+        if !out.status.success() {
+            bail!("measure `{cmd}` failed ({})", out.status);
         }
-        Ok(out)
-    }
-}
-
-fn kill_process_group(pid: u32) {
-    // The measure's own children (a build, a bench) go too, not just `sh`.
-    drop(
-        Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    );
-}
-
-fn wait_for_child(
-    child: &mut std::process::Child,
-    eof_rx: &std::sync::mpsc::Receiver<()>,
-    cmd: &str,
-    budget: Duration,
-) -> Result<std::process::ExitStatus> {
-    let deadline = Instant::now() + budget;
-    let mut stdout_closed = false;
-    let mut poll = Duration::from_millis(1);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            // Always kill the group: a child left running (`server &`) may hold stdout open, or may have redirected
-            // it away and so be invisible to the reader, and either way must not outlive the measure.
-            kill_process_group(child.id());
-            return Ok(status);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            kill_process_group(child.id());
-            drop(child.kill());
-            drop(child.wait());
-            bail!("measure `{cmd}` ran past its budget of {}s", budget.as_secs());
-        }
-        let wait = poll.min(deadline.saturating_duration_since(now));
-        if stdout_closed {
-            std::thread::sleep(wait);
-        } else if eof_rx.recv_timeout(wait).is_ok() {
-            stdout_closed = true;
-            continue;
-        }
-        poll = (poll * 2).min(Duration::from_millis(50));
+        String::from_utf8(out.stdout).with_context(|| format!("measure `{cmd}`: its output is not UTF-8"))
     }
 }
 
@@ -132,31 +66,8 @@ impl Runner for ShellRunner {
     }
 }
 
-pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    Ok(git_raw(dir, args)?.trim().to_string())
-}
-
-/// `git args` in `dir`: its raw stdout bytes.
-fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
-    if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(out.stdout)
-}
-
-/// `git args` in `dir`: its stdout as is.
-fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).into_owned())
-}
+pub(super) use crate::git::out as git;
+use crate::git::{bytes as git_bytes, raw as git_raw};
 
 /// The commit checked out in `dir`, or `unknown`.
 pub(crate) fn head_sha(dir: &Path) -> String {

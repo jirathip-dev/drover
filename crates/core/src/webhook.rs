@@ -1,8 +1,7 @@
 use crate::config::WebhookConfig;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Standard RFC 2104 HMAC-SHA256 hex digest using sha2.
 #[must_use]
@@ -85,13 +84,8 @@ pub(crate) fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data
                 cmd.args(["-H", &format!("X-Drover-Signature-256: {sig}")]);
             }
             cmd.args(["--data-binary", "@-", &url]);
-            cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-            if let Ok(mut child) = cmd.spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    drop(stdin.write_all(body.as_bytes()));
-                }
-                drop(child.wait());
-            }
+            // The response is never read: `feed_stdin` discards it rather than buffering whatever the endpoint sends.
+            drop(crate::process::feed_stdin(&mut cmd, body.as_bytes()));
         });
     }
 }

@@ -361,28 +361,13 @@ pub(crate) fn claude_worktree_is_live(
 
 pub(crate) fn prune_git_worktrees(base_clone: &Path) {
     if base_clone.exists() {
-        drop(
-            Command::new("git")
-                .args(["-C", &base_clone.to_string_lossy(), "worktree", "prune"])
-                .output(),
-        );
+        crate::git::ok(base_clone, &["worktree", "prune"]);
     }
 }
 
 pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
     if base_clone.exists() {
-        drop(
-            Command::new("git")
-                .args([
-                    "-C",
-                    &base_clone.to_string_lossy(),
-                    "worktree",
-                    "remove",
-                    "--force",
-                    &wt.to_string_lossy(),
-                ])
-                .output(),
-        );
+        crate::git::ok(base_clone, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
     }
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
@@ -578,13 +563,7 @@ pub(crate) fn evict_idle_worktree(bare: &Path, wt: &Path) -> bool {
     let Some(_locks) = crate::disk::checkout_locks(wt) else {
         return false;
     };
-    let removed = Command::new("git")
-        .arg("-C")
-        .arg(bare)
-        .args(["worktree", "remove"])
-        .arg(wt)
-        .output()
-        .is_ok_and(|out| out.status.success());
+    let removed = crate::git::ok(bare, &["worktree", "remove", &wt.to_string_lossy()]);
     if removed && crate::har::is_issue_worktree_dir(wt) {
         let har = crate::har::default_har_dir(wt);
         if crate::har::is_verified_issue_har_dir(&har) {

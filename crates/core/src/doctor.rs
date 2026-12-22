@@ -260,15 +260,6 @@ fn anvil_checks(cfg: &Config) -> Vec<Check> {
         .collect()
 }
 
-fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
 }
@@ -294,10 +285,10 @@ fn gatekeeper_checks(cfg: &Config) -> Vec<Check> {
             }
             let gk_run = crate::needs::path(crate::needs::Need::GatekeeperRun);
             let gk_cfg = crate::needs::path(crate::needs::Need::GatekeeperConfig);
-            if git_ok(&bare, &["cat-file", "-e", &at(gk_run)]) {
+            if crate::git::ok(&bare, &["cat-file", "-e", &at(gk_run)]) {
                 return Check::ok(label, format!("pinned `{}`", crate::needs::gatekeeper_check_cmd()));
             }
-            if git_ok(&bare, &["cat-file", "-e", &at(gk_cfg)]) {
+            if crate::git::ok(&bare, &["cat-file", "-e", &at(gk_cfg)]) {
                 return if global {
                     Check::ok(label, "`gatekeeper check` (from PATH)")
                 } else {

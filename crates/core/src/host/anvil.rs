@@ -6,8 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use drover_laws::merge::MayMerge;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 #[derive(Deserialize)]
 struct AnvilPr {
@@ -81,19 +80,11 @@ impl AnvilHost {
         if body.is_some() {
             cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
         }
-        cmd.arg(&url)
-            .stdin(if body.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().with_context(|| format!("curl {method} {url}"))?;
-        if let Some(val) = body {
-            let payload = serde_json::to_string(val)?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(payload.as_bytes())?;
-            }
-        }
-        let out = child.wait_with_output()?;
+        cmd.arg(&url);
+        let payload = body.map(serde_json::to_vec).transpose()?.unwrap_or_default();
+        let (out, written) =
+            crate::process::run_with_stdin(&mut cmd, &payload).with_context(|| format!("curl {method} {url}"))?;
+        written.with_context(|| format!("writing body to curl {method} {url}"))?;
         if !out.status.success() {
             bail!("curl {method} {url} failed: {}", String::from_utf8_lossy(&out.stderr));
         }

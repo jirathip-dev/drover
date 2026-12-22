@@ -279,12 +279,7 @@ impl Host<'_> {
     }
 
     fn run(&self, cmd: &mut Command, what: &str) -> Result<String> {
-        let out = crate::mirror_watch::run_capture(cmd, self.timeout()).with_context(|| what.to_string())?;
-        if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(anyhow!("{what} failed ({}): {said}", out.status));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        crate::process::run_ok(cmd, self.timeout(), what)
     }
 }
 
