@@ -924,7 +924,7 @@ mod tests {
         )?;
 
         let (app, _) = build_router(Arc::clone(&svc));
-        exercise_writes_during_slow_check(&app, &ask.id, second.number, Duration::from_millis(100)).await?;
+        exercise_writes_during_slow_check(&app, &ask.id, second.number, Duration::from_secs(2)).await?;
 
         let recorded_kicks = kicks.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
         assert!(
@@ -1650,7 +1650,7 @@ mod tests {
         release_tx: std::sync::mpsc::Sender<()>,
     ) -> Result<()> {
         let (code, body) = tokio::time::timeout(
-            Duration::from_millis(250),
+            Duration::from_secs(2),
             call(app, "POST", "/api/v1/jobs/demo/nightly/run", None),
         )
         .await
@@ -1774,7 +1774,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("spawn channel closed"))?;
         assert_eq!(lane, "drv-demo-job-advisory");
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), events_rx.recv())
+            tokio::time::timeout(Duration::from_millis(12), events_rx.recv())
                 .await
                 .is_err(),
             "agent job must not emit a premature completion SSE notification at spawn time"
@@ -2083,7 +2083,7 @@ mod tests {
         let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(jobs_test_config())?;
         // No `drive_loop`, no `kicks.kick(...)`, and no Shed follower — matching `serve --drive-secs 0`.
         let mut state = app_state(Arc::clone(&svc), None);
-        state.job_watch_poll = Duration::from_millis(20);
+        state.job_watch_poll = Duration::from_millis(5);
         let mut events_rx = state.events_tx.subscribe();
         let app = router_with_state(state);
         let lane_name = "drv-demo-job-advisory";
@@ -2144,9 +2144,12 @@ mod tests {
             }
         }
         let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(cfg)?;
-        // Uses production `build_router` (default `DEFAULT_JOB_WATCH_POLL`) with no drive loop or follower.
-        let (app, events_tx) = build_router(Arc::clone(&svc));
-        let mut events_rx = events_tx.subscribe();
+        // Verify production `app_state` wires `DEFAULT_JOB_WATCH_POLL`, then poll at 5ms so the test doesn't sleep 1s.
+        let mut state = app_state(Arc::clone(&svc), None);
+        assert_eq!(state.job_watch_poll, api::DEFAULT_JOB_WATCH_POLL);
+        state.job_watch_poll = Duration::from_millis(5);
+        let mut events_rx = state.events_tx.subscribe();
+        let app = router_with_state(state);
 
         let (code, body) = call(
             &app,

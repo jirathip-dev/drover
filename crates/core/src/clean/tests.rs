@@ -132,6 +132,8 @@ fn branches_are_pruned_by_issue_state_open_prs_and_wip_age() {
 
 fn sh_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
         .arg("-C")
         .arg(dir)
         .args([
@@ -151,59 +153,94 @@ fn sh_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// An origin with `staging`, `drover/issue-{1,2,3,6,7}` at `staging`, `drover/issue-8` one commit past it, an
-/// old and a new `wip/` branch; drover's bare clone of
-/// it; and worktrees for issues 1 (clean), 2 (in flight) and 4 (dirty).
-fn fixture(root: &Path) -> Result<(PathBuf, PathBuf)> {
-    let origin = root.join("origin.git");
-    let seed = root.join("seed");
-    let work = root.join("work");
+fn build_origin_template() -> Result<PathBuf> {
+    let tpl_root = std::env::temp_dir().join(format!("drover-clean-tpl-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tpl_root));
+    let origin = tpl_root.join("origin.git");
+    let seed = tpl_root.join("seed");
     std::fs::create_dir_all(&seed)?;
     sh_git(
-        root,
-        &["init", "--bare", "-b", "staging", &origin.to_string_lossy()],
+        &tpl_root,
+        &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
         &[],
     )?;
-    sh_git(&seed, &["init", "-b", "staging"], &[])?;
+    sh_git(&seed, &["init", "-q", "-b", "staging"], &[])?;
     std::fs::write(seed.join("a.txt"), "a\n")?;
     sh_git(&seed, &["add", "."], &[])?;
-    sh_git(&seed, &["commit", "-m", "init"], &[])?;
+    sh_git(&seed, &["commit", "-q", "-m", "init"], &[])?;
     sh_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()], &[])?;
-    for b in [
-        "drover/issue-1",
-        "drover/issue-2",
-        "drover/issue-3",
-        "drover/issue-6",
-        "drover/issue-7",
-        "wip/new",
-    ] {
-        sh_git(&seed, &["push", "origin", &format!("staging:refs/heads/{b}")], &[])?;
-    }
+    sh_git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "staging:refs/heads/staging",
+            "staging:refs/heads/drover/issue-1",
+            "staging:refs/heads/drover/issue-2",
+            "staging:refs/heads/drover/issue-3",
+            "staging:refs/heads/drover/issue-6",
+            "staging:refs/heads/drover/issue-7",
+            "staging:refs/heads/wip/new",
+        ],
+        &[],
+    )?;
     let old = [
         ("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z"),
         ("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z"),
     ];
-    sh_git(&seed, &["commit", "--allow-empty", "-m", "old wip"], &old)?;
-    sh_git(&seed, &["push", "origin", "HEAD:refs/heads/wip/old"], &[])?;
-    sh_git(&seed, &["reset", "--hard", "HEAD~1"], &[])?;
-    sh_git(&seed, &["commit", "--allow-empty", "-m", "unmerged work"], &[])?;
-    sh_git(&seed, &["push", "origin", "HEAD:refs/heads/drover/issue-8"], &[])?;
-    sh_git(&seed, &["reset", "--hard", "HEAD~1"], &[])?;
-    sh_git(&seed, &["push", "origin", "staging"], &[])?;
+    sh_git(&seed, &["commit", "-q", "--allow-empty", "-m", "old wip"], &old)?;
+    sh_git(&seed, &["push", "-q", "origin", "HEAD:refs/heads/wip/old"], &[])?;
+    sh_git(&seed, &["reset", "-q", "--hard", "HEAD~1"], &[])?;
+    sh_git(&seed, &["commit", "-q", "--allow-empty", "-m", "unmerged work"], &[])?;
+    sh_git(&seed, &["push", "-q", "origin", "HEAD:refs/heads/drover/issue-8"], &[])?;
+    Ok(origin)
+}
+
+/// An origin with `staging`, `drover/issue-{1,2,3,6,7}` at `staging`, `drover/issue-8` one commit past it, an
+/// old and a new `wip/` branch; drover's bare clone of
+/// it; and worktrees for issues 1 (clean), 2 (in flight) and 4 (dirty).
+fn fixture(root: &Path) -> Result<(PathBuf, PathBuf)> {
+    static ORIGIN_TPL: std::sync::OnceLock<std::result::Result<PathBuf, String>> = std::sync::OnceLock::new();
+    let tpl_origin = ORIGIN_TPL
+        .get_or_init(|| build_origin_template().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let origin = root.join("origin.git");
+    let work = root.join("work");
+    crate::tests::copy_dir_all(tpl_origin, &origin)?;
 
     let bare = work.join("demo").join("repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
     sh_git(
         root,
-        &["clone", "--bare", &origin.to_string_lossy(), &bare.to_string_lossy()],
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &origin.to_string_lossy(),
+            &bare.to_string_lossy(),
+        ],
         &[],
     )?;
-    sh_git(&bare, &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], &[])?;
+    sh_git(
+        &bare,
+        &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        &[],
+    )?;
     for n in [1, 2, 4] {
         let wt = work.join("demo").join(format!("issue-{n}"));
         sh_git(
             &bare,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), "origin/staging"],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.to_string_lossy(),
+                "origin/staging",
+            ],
             &[],
         )?;
     }

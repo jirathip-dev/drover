@@ -1143,6 +1143,8 @@ max_bytes = 2000000
 
         fn git(&self, args: &[&str]) -> Result<String> {
             let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
                 .args(args)
                 .current_dir(&self.0)
                 .output()

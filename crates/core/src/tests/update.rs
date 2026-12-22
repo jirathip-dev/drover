@@ -614,6 +614,8 @@ fn compatible_heads_can_review_independently_and_disabled_policy_never_probes() 
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
         .args([
             "-c",
             "user.name=t",
@@ -651,16 +653,38 @@ fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str)
 }
 
 fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)> {
+    static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
+    let (tpl_origin, tpl_seed) = TPL
+        .get_or_init(|| {
+            let build = || -> Result<(PathBuf, PathBuf)> {
+                let tpl = std::env::temp_dir().join(format!("drover-update-tpl-{}", std::process::id()));
+                drop(std::fs::remove_dir_all(&tpl));
+                let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
+                std::fs::create_dir_all(&seed)?;
+                git(
+                    &tpl,
+                    &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+                )?;
+                git(&seed, &["init", "-q", "-b", "staging"])?;
+                git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+                Ok((origin, seed))
+            };
+            build().map_err(|e| format!("{e:#}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))?;
+
     let tmp = std::env::temp_dir().join(format!("drover-update-{tag}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
-    std::fs::create_dir_all(&seed)?;
-    git(
-        &tmp,
-        &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+    super::copy_dir_all(tpl_origin, &origin)?;
+    super::copy_dir_all(tpl_seed, &seed)?;
+    let cfg_path = seed.join(".git/config");
+    let cfg_text = std::fs::read_to_string(&cfg_path)?;
+    std::fs::write(
+        &cfg_path,
+        cfg_text.replace(&tpl_origin.to_string_lossy().into_owned(), &origin.to_string_lossy()),
     )?;
-    git(&seed, &["init", "-q", "-b", "staging"])?;
-    git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
     let cfg = RepoConfig {
         clone_url: Some(origin.to_string_lossy().into_owned()),
         integration: "staging".into(),

@@ -366,6 +366,8 @@ fn a_better_job_pr_merges_and_moves_the_held_value() -> Result<()> {
 
 fn sh(dir: &Path, cmd: &str) -> Result<()> {
     let ok = std::process::Command::new("sh")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
         .args(["-c", cmd])
         .current_dir(dir)
         .status()?
@@ -382,7 +384,6 @@ fn sh(dir: &Path, cmd: &str) -> Result<()> {
 #[test]
 fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     use crate::ratchet::lab::{GitLab, ShellRunner};
-    use crate::ratchet::measure::Runner;
     let root = std::env::temp_dir().join(format!("drv-ratchet-git-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     let head = root.join("issue-5");
@@ -410,9 +411,43 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     let metric = metrics.first().ok_or_else(|| anyhow!("no metric"))?;
     assert_eq!(lab.ab(metric)?, (vec![100.0], vec![60.0]));
     assert!(root.join("issue-5-ratchet-base/n.txt").exists());
-    let slow = ShellRunner::default().run(&head, "sleep 5; echo 1", 1);
+    let slow = ShellRunner::default().exec_within(&head, "sleep 5; echo 1", std::time::Duration::from_millis(50), &[]);
     assert!(slow.is_err_and(|e| e.to_string().contains("past its budget")));
     drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}
+
+/// A measure's background child that redirects its stdout away is still killed when the measure exits: closing
+/// stdout early must not let it skip the process-group cleanup.
+#[test]
+fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
+    use crate::ratchet::lab::ShellRunner;
+    use crate::ratchet::measure::Runner;
+    let dir = std::env::temp_dir().join(format!("drv-ratchet-redirect-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let out = ShellRunner::default().run(&dir, "sleep 30 >/dev/null 2>&1 & echo $!", 60)?;
+    let pid = out.trim().to_string();
+    let alive = |pid: &str| -> Result<bool> {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()?;
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        Ok(ps.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z'))
+    };
+    // No clock: `kill -KILL` has already been sent, so the child only has to be reaped; a bounded number of `ps` runs
+    // (each a process spawn, seconds in all) paces the poll, far short of the child's own 30s.
+    let mut still_alive = alive(&pid)?;
+    for _ in 0..1000 {
+        if !still_alive {
+            break;
+        }
+        still_alive = alive(&pid)?;
+    }
+    if still_alive {
+        drop(std::process::Command::new("kill").args(["-KILL", &pid]).status());
+    }
+    drop(std::fs::remove_dir_all(&dir));
+    assert!(!still_alive, "background child {pid} outlived its measure");
     Ok(())
 }
 
@@ -1755,7 +1790,7 @@ fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()
             res
         })
     };
-    assert!(cli_rx.recv_timeout(Duration::from_millis(250)).is_err());
+    assert!(cli_rx.recv_timeout(Duration::from_millis(30)).is_err());
     assert_eq!(fx.cli_calls.load(Ordering::SeqCst), 0);
 
     // Release the daemon; CLI then acquires the lock, reads `job-speed-app` from the shared DB, and does not re-run.

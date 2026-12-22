@@ -654,9 +654,18 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=Drover Test", "-c", "user.email=test@drover.local"])
+        .args([
+            "-c",
+            "user.name=Drover Test",
+            "-c",
+            "user.email=test@drover.local",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
         .output()?;
     if !out.status.success() {
@@ -670,23 +679,44 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn init_bare_staging_origin(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
+    let (tpl_origin, tpl_seed) = TPL
+        .get_or_init(|| {
+            let build = || -> Result<(PathBuf, PathBuf)> {
+                let tpl = std::env::temp_dir().join(format!("drover-ext-pr-tpl-{}", std::process::id()));
+                drop(std::fs::remove_dir_all(&tpl));
+                let origin = tpl.join("origin.git");
+                let seed = tpl.join("seed");
+                std::fs::create_dir_all(&origin)?;
+                std::fs::create_dir_all(&seed)?;
+                run_git(&origin, &["init", "--bare", "-q"])?;
+                run_git(&seed, &["init", "-q", "-b", "staging"])?;
+                run_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+                std::fs::write(seed.join("README.md"), "base\n")?;
+                run_git(&seed, &["add", "README.md"])?;
+                run_git(&seed, &["commit", "-q", "-m", "base"])?;
+                run_git(&seed, &["push", "-q", "origin", "staging"])?;
+                Ok((origin, seed))
+            };
+            build().map_err(|e| format!("{e:#}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))?;
+
     let tmp = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let origin = tmp.join("origin.git");
     let seed = tmp.join("seed");
     let work = tmp.join("work");
-    std::fs::create_dir_all(&origin)?;
-    std::fs::create_dir_all(&seed)?;
+    super::copy_dir_all(tpl_origin, &origin)?;
+    super::copy_dir_all(tpl_seed, &seed)?;
     std::fs::create_dir_all(&work)?;
-
-    run_git(&origin, &["init", "--bare", "-q"])?;
-    run_git(&seed, &["init", "-q", "-b", "staging"])?;
-    run_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-
-    std::fs::write(seed.join("README.md"), "base\n")?;
-    run_git(&seed, &["add", "README.md"])?;
-    run_git(&seed, &["commit", "-q", "-m", "base"])?;
-    run_git(&seed, &["push", "-q", "origin", "staging"])?;
+    let cfg_path = seed.join(".git/config");
+    let cfg_text = std::fs::read_to_string(&cfg_path)?;
+    std::fs::write(
+        &cfg_path,
+        cfg_text.replace(&tpl_origin.to_string_lossy().into_owned(), &origin.to_string_lossy()),
+    )?;
     Ok((tmp, origin, seed, work))
 }
 

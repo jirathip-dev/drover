@@ -56,25 +56,41 @@ pub(crate) fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let start = Instant::now();
+    let mut stdout_bytes: Option<Vec<u8>> = None;
+    let mut poll = Duration::from_millis(1);
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
-        if start.elapsed() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             drop(child.kill());
             drop(child.wait());
             return Err(anyhow!("timed out after {}s", timeout.as_secs()));
         }
-        std::thread::sleep(POLL);
+        let wait = poll.min(timeout.saturating_sub(elapsed));
+        if stdout_bytes.is_none() {
+            if let Ok(bytes) = stdout.recv_timeout(wait) {
+                stdout_bytes = Some(bytes);
+                continue;
+            }
+        } else {
+            std::thread::sleep(wait);
+        }
+        poll = (poll * 2).min(POLL);
     };
     // A leftover grandchild can hold a pipe open after the child exits; never wait past the deadline for it.
     let collect = |rx: &mpsc::Receiver<Vec<u8>>| {
         rx.recv_timeout(timeout.saturating_sub(start.elapsed()).max(POLL))
             .map_err(|_| anyhow!("output not closed within {}s", timeout.as_secs()))
     };
+    let out_bytes = match stdout_bytes {
+        Some(bytes) => bytes,
+        None => collect(&stdout)?,
+    };
     Ok(Output {
         status,
-        stdout: collect(&stdout)?,
+        stdout: out_bytes,
         stderr: collect(&stderr)?,
     })
 }
@@ -948,7 +964,7 @@ mod tests {
         // `tail -f` never exits on its own, so this returns only if the timeout kills it.
         let res = run_capture(
             Command::new("tail").args(["-f", "/dev/null"]),
-            Duration::from_millis(200),
+            Duration::from_millis(30),
         );
         assert!(res.is_err_and(|e| e.to_string().contains("timed out")));
         let ok = run_capture(Command::new("git").arg("--version"), Duration::from_secs(30));

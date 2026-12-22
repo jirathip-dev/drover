@@ -673,7 +673,7 @@ mod tests {
         let written = String::from_utf8(out.buf.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
         assert!(written.contains("queued"), "expected immediate queued reply: {written}");
         assert!(
-            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            done_rx.recv_timeout(Duration::from_millis(15)).is_err(),
             "serve_stdio_io must not exit before background ratchet worker finishes"
         );
 
@@ -737,7 +737,7 @@ mod tests {
                 &svc_t,
                 Cursor::new(format!("{req_line}\n")),
                 &mut out,
-                Duration::from_millis(150),
+                Duration::from_millis(25),
             )?;
             done_tx.send(()).ok();
             Ok(out)

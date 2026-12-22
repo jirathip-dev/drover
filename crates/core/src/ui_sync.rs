@@ -106,6 +106,8 @@ mod tests {
 
     fn sh(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
             .arg("-C")
             .arg(dir)
             .args([

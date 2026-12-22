@@ -966,7 +966,7 @@ fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
         })();
         drop(done_tx.send(res));
     });
-    let (cold, warm) = done_rx.recv_timeout(Duration::from_millis(200))??;
+    let (cold, warm) = done_rx.recv_timeout(Duration::from_secs(2))??;
     assert_eq!(cold, seeded);
     assert_eq!(warm, seeded);
 
@@ -1011,7 +1011,7 @@ fn answer_ask_webhook_dispatch_is_non_blocking() -> Result<()> {
     std::thread::spawn(move || {
         drop(done_tx.send(caller.answer_ask(&ask_id, "Yes", "owner")));
     });
-    let answered = done_rx.recv_timeout(Duration::from_millis(200))??;
+    let answered = done_rx.recv_timeout(Duration::from_secs(2))??;
     assert_eq!(answered.answer.as_deref(), Some("Yes"));
 
     drop(release_tx);

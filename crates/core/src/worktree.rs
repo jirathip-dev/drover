@@ -707,7 +707,12 @@ mod job_worktree_tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git").args(args).current_dir(dir).output()?;
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .args(args)
+            .current_dir(dir)
+            .output()?;
         if !out.status.success() {
             return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
         }
