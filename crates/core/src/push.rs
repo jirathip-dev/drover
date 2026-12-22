@@ -111,32 +111,7 @@ pub fn b64url_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes base64url or standard base64, padded or not.
-pub fn b64url_decode(s: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for c in s.trim().trim_end_matches('=').bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => bail!("invalid base64 character {:?}", char::from(c)),
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xff).unwrap_or(0));
-        }
-    }
-    if bits >= 6 {
-        bail!("truncated base64");
-    }
-    Ok(out)
-}
+pub use drover_har::b64::b64url_decode;
 
 /// A fresh random P-256 key.
 pub fn generate_key() -> Result<SecretKey> {

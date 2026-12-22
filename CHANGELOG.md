@@ -62,6 +62,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- HAR parsing, scrubbing and network analysis moved into the `drover-har` crate, allowing Cargo to cache them
+  independently of `drover-core` (#179).
+
 - A stopped fix lane can leave edits for the next registered repair when staging advances. Drive records
   one actionable wait for an unverified checkout and keeps the edits intact. Pending Git operations, unpushed
   local commits and late owners block the update, and damaged pointers use the normal checkout recovery.

@@ -19,6 +19,7 @@ workspace = true
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
+drover-har.workspace = true
 drover-laws.workspace = true
 farrier-service.workspace = true
 hkdf.workspace = true

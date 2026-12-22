@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(crate) const REDACTED: &str = drover_laws::public_guard::REDACTED;
+pub const REDACTED: &str = drover_laws::public_guard::REDACTED;
 const SECRET_QUERY_LABEL: &str = "query";
 
 /// A HAR archive whose secrets (auth headers, cookies, secret query values, URL-carrying headers,
@@ -32,17 +32,23 @@ pub struct Scrubbed {
 impl Scrubbed {
     /// Sanitized screen name (`[a-z0-9-]`).
     #[must_use]
-    pub(crate) fn screen(&self) -> &str {
+    pub fn screen(&self) -> &str {
         &self.screen
     }
 
     /// Serialize the scrubbed HAR back to JSON (safe to keep or attach).
-    pub(crate) fn to_json_pretty(&self) -> Result<String> {
+    pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(&self.har).context("serializing scrubbed HAR")
     }
 
     pub(crate) fn entries(&self) -> &[RawEntry] {
         &self.har.log.entries
+    }
+
+    /// Whether the scrubbed capture recorded no requests.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.har.log.entries.is_empty()
     }
 
     pub(crate) fn secret_url_params_for(&self, idx: usize) -> &[String] {
@@ -115,7 +121,7 @@ fn parse_raw_har(screen: &str, raw_json: &str) -> Result<RawHar> {
 }
 
 /// Parse and scrub a raw HAR JSON document in memory, returning [`Scrubbed`].
-pub(crate) fn scrub_json(screen: &str, raw_json: &str) -> Result<Scrubbed> {
+pub fn scrub_json(screen: &str, raw_json: &str) -> Result<Scrubbed> {
     let mut har = parse_raw_har(screen, raw_json)?;
     for page in &mut har.log.pages {
         page.title = scrub_free_text(&page.title);
@@ -157,7 +163,7 @@ pub(crate) fn scrub_file(path: &Path, keep_scrubbed: bool) -> Result<Scrubbed> {
 
 /// Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file even if an
 /// earlier file fails to parse. Returns all successfully scrubbed archives alongside any per-file errors.
-pub(crate) fn scrub_dir_with_errors(dir: &Path, keep_scrubbed: bool) -> Result<(Vec<Scrubbed>, Vec<anyhow::Error>)> {
+pub fn scrub_dir_with_errors(dir: &Path, keep_scrubbed: bool) -> Result<(Vec<Scrubbed>, Vec<anyhow::Error>)> {
     let meta = std::fs::metadata(dir).with_context(|| format!("inspecting HAR dir {}", dir.display()))?;
     if !meta.is_dir() {
         anyhow::bail!("HAR path {} is not a directory", dir.display());
@@ -742,7 +748,7 @@ fn scrub_post_data(post: &mut RawPostData) {
 
 fn decode_base64_lenient(raw: &str) -> Result<Vec<u8>> {
     let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    crate::push::b64url_decode(&compact)
+    crate::b64::b64url_decode(&compact)
 }
 
 /// Scrub a HAR body respecting its `encoding` (`base64`, plain UTF-8, or unknown).
@@ -2557,7 +2563,7 @@ fn detect_segment_secret_leak(seg: &str) -> Option<&'static str> {
 
 /// Check if `text` still contains any unredacted secret token pattern or URL secret parameter (`PUBLIC_LEAK` guard).
 #[must_use]
-pub(crate) fn contains_secret_leak(text: &str) -> Option<&'static str> {
+pub fn contains_secret_leak(text: &str) -> Option<&'static str> {
     const SEPS: [char; 9] = ['"', '\'', ',', ';', '(', ')', '{', '}', '`'];
     const OUTER: [char; 11] = ['"', '\'', ',', '(', ')', '[', ']', '{', '}', '`', '\\'];
     if let Some(kind) = detect_multipart_secret_leak(text)
@@ -2689,6 +2695,14 @@ mod tests {
         }
     }"#
         .replace("$TEST_TOKEN", TEST_TOKEN)
+    }
+
+    #[test]
+    fn is_empty_reports_whether_scrubbed_capture_has_requests() -> Result<()> {
+        assert!(!scrub_json("login", &sample_secret_har())?.is_empty());
+        let empty = scrub_json("idle", r#"{"log": {"version": "1.2", "entries": []}}"#)?;
+        assert!(empty.is_empty());
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/laws", "crates/core", "crates/server", "crates/cli"]
+members = ["crates/laws", "crates/har", "crates/core", "crates/server", "crates/cli"]
 resolver = "2"
 
 [workspace.package]
@@ -45,6 +45,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 drover-laws = { path = "crates/laws" }
 drover-core = { path = "crates/core" }
+drover-har = { path = "crates/har" }
 drover-server = { path = "crates/server" }
 farrier-service = "0.1"
 hkdf = "0.13.0"

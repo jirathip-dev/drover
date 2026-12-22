@@ -8,15 +8,15 @@
 //! - Every filed text goes through `RepoConfig::scrub` (`private_names`) and `contains_secret_leak`
 //!   (`PUBLIC_LEAK`) before touching the host.
 
-use super::analyze::{HarFinding, Unsafe};
-use super::parse::{normalize_path_template, sanitize_perf_entry_json};
-use super::scrub::contains_secret_leak;
 use crate::config::{ProviderKind, RepoConfig};
 use crate::db::StoreAccess;
 use crate::host::RepoHost;
 use crate::model::HostIssue;
 use crate::service::DroverService;
 use anyhow::{bail, Result};
+use drover_har::analyze::{HarFinding, Unsafe};
+use drover_har::parse::{normalize_path_template, sanitize_perf_entry_json};
+use drover_har::scrub::contains_secret_leak;
 use drover_laws::public_guard::{may_file, must_hold, PeerFinding, PeerKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

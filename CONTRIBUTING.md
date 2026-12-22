@@ -32,8 +32,8 @@ For a quick loop on one crate, `cargo nextest run -p drover-core <filter>`.
 - New behaviour comes with a test that fails without it.
 - No `unsafe`, `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `dbg!`, `as` conversions or unchecked
   indexing in production code; clippy enforces it. Code is formatted with `rustfmt.toml` (`max_width = 120`).
-- Keep the layers in `.drover/arch.toml`: `laws` uses nothing of ours, `core` uses `laws`, `server` uses both, and
-  `cli` uses all three.
+- Keep the layers in `.drover/arch.toml`: `laws` uses nothing of ours, the leaf `har` uses `laws`, `core` uses both,
+  `server` uses those, and `cli` uses all four.
 - The rules for agents and humans alike are in [`.drover/rules.md`](.drover/rules.md).
 - Placeholders only in docs, tests and fixtures (`example.com`, `127.0.0.1`, `alice`, `/home/user`): no real
   names, hostnames, tokens or keys.
