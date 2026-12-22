@@ -96,9 +96,11 @@ A refusal makes the check red, so it comes back as an ordinary fix round with th
 | `NO_BASELINE` | a `playbook = "perf"` job's PR has no ratchet row at its head |
 | `OWNER_APPROVE` | a PR adds or rewords `[law]` gate `about` lines without owner approval of the law-list digest |
 
-A PR naming `Idea: #N` may leave every metric flat; it is still never allowed worse. When a PR merges, each metric
-whose row was better moves its held value (`ratchet-moved`), and an `Idea: #N` link records a `ratchet-slice`, which
-marks the idea started.
+A PR naming `Idea: #N` may leave every metric flat. A worse row still blocks the PR. At merge, an improved row
+moves its held value (`ratchet-moved`) only if it also meets or beats the target on the same host. A partial
+recovery keeps the original target. If the remaining gap exceeds the noise band, Drover records a slip and
+keeps the original list of contributing merges available to the weekly run. An `Idea: #N` link records a
+`ratchet-slice` and marks the idea started.
 
 ### Law-list approval (`OWNER_APPROVE`)
 

@@ -55,6 +55,7 @@ All notable changes to this project are documented here. The format follows
   removal when lane inventory is unavailable. Checks and tests release their own scratch directories (#189).
 - Interrupted integration merges return to the normal fix queue after Drover verifies the PR head,
   merge and lane history. `drover queue resume-conflict` previews recovery for a single issue (#193).
+- A PR that only partly recovers a regressed metric keeps the earlier target and its history of contributing merges (#247).
 - Fleet drives share heavy build slots and serial locks across repos. With overflow checks enabled, ready
   lanes start before synchronous heavy checks. Scheduled jobs and mirror passes rotate their starting repo (#187).
 - Pausing a repo now closes finished Shed lanes and keeps completed review results. Drive and housekeeping

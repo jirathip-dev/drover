@@ -3,8 +3,8 @@
 //! | Event | Written by |
 //! |---|---|
 //! | `ratchet-seeded` (`why: first \| host`) | the job's weekly run, or a merge with no held value on this host |
-//! | `ratchet-moved` | a merge whose head row was `Better` |
-//! | `ratchet-slipped` | the job's weekly run, finding the integration head worse than held |
+//! | `ratchet-moved` | a merge that improved its base without weakening the held value |
+//! | `ratchet-slipped` | a weekly run or a partial recovery still outside the held band |
 //! | `ratchet-run` | the job's weekly run, naming the issue it filed |
 //! | `ratchet-row` | the `ratchet` check part, one per metric at a PR head |
 //! | `ratchet-network-breach` | the `ratchet` check part, hard `[network]` budget breaches and findings at a PR head |
@@ -693,8 +693,33 @@ pub(crate) fn started(store: &Store, repo: &str, n: u64) -> Result<bool> {
     }))
 }
 
-/// At the merge of `issue`'s PR `pr` at `head_sha`: move each metric whose head row is `Better` (seeding one with no
-/// held value on the row's host), and record a slice when the PR body names an idea. Returns the moved metrics.
+/// A PR may improve on a regressed base while still missing the held value. Keep the original
+/// anchor and attribution window in that case. Noise controls the slip warning only, so repeated
+/// changes inside the band cannot accumulate into a weaker target.
+fn leaves_drift(store: &Store, repo: &str, issue: u64, pr: u64, at: &RowAt, h: &Held, actor: &str) -> Result<bool> {
+    let r = &at.row;
+    if compare(h.value, r.head, 0.0, r.better) != Verdict::Worse {
+        return Ok(false);
+    }
+    if !h.slipped && compare(h.value, r.head, r.band_pct, r.better) == Verdict::Worse {
+        let mut prs = merged_prs_since(store, repo, h.at)?;
+        if !prs.contains(&pr) {
+            prs.push(pr);
+        }
+        store.append_event(
+            repo,
+            Some(issue),
+            SLIPPED,
+            actor,
+            &json!({"job": r.job, "metric": r.metric, "held": h.value, "value": r.head,
+                    "band_pct": r.band_pct, "sha": at.head_sha, "prs": prs}),
+        )?;
+    }
+    Ok(true)
+}
+
+/// Move improved rows that meet the held target, seed a first measurement on this host and
+/// record any linked idea slice. Returns the moved metrics.
 pub(crate) fn on_merge(
     store: &Store,
     repo: &str,
@@ -712,6 +737,9 @@ pub(crate) fn on_merge(
         let r = &at.row;
         match held(store, repo, &r.job, &r.metric)? {
             Some(h) if h.host == at.host => {
+                if leaves_drift(store, repo, issue, pr, &at, &h, actor)? {
+                    continue;
+                }
                 store.append_event(
                     repo,
                     Some(issue),
@@ -789,6 +817,93 @@ mod tests {
             held(&store, "demo", "speed-app", "idle-pass-mem")?.map(|h| h.value),
             Some(30.0)
         );
+        Ok(())
+    }
+
+    fn improve_from_base(store: &Store, m: &Measured, base: f64, head: f64, host: &str) -> Result<Vec<String>> {
+        let at = RowAt {
+            row: Row {
+                job: "speed-app".into(),
+                metric: m.metric.clone(),
+                unit: m.unit.clone(),
+                better: m.better,
+                base,
+                head,
+                band_pct: m.band_pct,
+                runs: 5,
+            },
+            head_sha: "head".into(),
+            base_sha: "base".into(),
+            host: host.into(),
+        };
+        record_row(store, "demo", 5, &at, "test")?;
+        on_merge(store, "demo", 5, 50, "head", "", "test")
+    }
+
+    #[test]
+    fn a_partial_recovery_cannot_walk_the_held_value_backwards() -> Result<()> {
+        use anyhow::Context;
+        for (better, base, head, restored) in [(Better::Lower, 130.0, 120.0, 90.0), (Better::Higher, 70.0, 80.0, 110.0)]
+        {
+            let store = Store::open_memory()?;
+            let metric = Measured { better, ..m(100.0) };
+            let run = |value| {
+                let sample = Measured {
+                    value,
+                    ..metric.clone()
+                };
+                record_run(&store, "demo", "speed-app", "abc", "mini", &[sample], "test")
+            };
+            run(100.0)?;
+            store.append_event("demo", Some(4), "merged", "test", &json!({"pr": 40}))?;
+            if better == Better::Higher {
+                // The landing event may already be present when the merge hook runs.
+                store.append_event("demo", Some(5), "merged", "test", &json!({"pr": 50}))?;
+            }
+            let current = || held(&store, "demo", "speed-app", &metric.metric);
+            let seed = current()?.context("expected seed")?;
+            assert_eq!(
+                improve_from_base(&store, &metric, base, head, "mini")?,
+                Vec::<String>::new()
+            );
+            assert_eq!(store.events_of_kinds("demo", &[MOVED])?, Vec::new());
+            let slips = store.events_of_kinds("demo", &[SLIPPED])?;
+            assert_eq!(slips.len(), 1);
+            assert_eq!(slips.first().and_then(|e| e.data.get("prs")), Some(&json!([40, 50])));
+            let drift = Held { slipped: true, ..seed };
+            assert_eq!(current()?, Some(drift.clone()));
+            assert_eq!(run(head)?.first().map(|(_, step, _)| step), Some(&Step::Slip));
+            assert_eq!(
+                improve_from_base(&store, &metric, base, head, "mini")?,
+                Vec::<String>::new()
+            );
+            assert_eq!(store.events_of_kinds("demo", &[SLIPPED])?.len(), 2);
+            assert_eq!(current()?, Some(drift));
+            assert_eq!(
+                improve_from_base(&store, &metric, head, restored, "mini")?,
+                std::slice::from_ref(&metric.metric)
+            );
+            assert_eq!(current()?.map(|h| (h.value, h.slipped)), Some((restored, false)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_noisy_partial_recovery_does_not_compound_or_compare_across_hosts() -> Result<()> {
+        let store = Store::open_memory()?;
+        record_run(&store, "demo", "speed-app", "abc", "mini", &[m(100.0)], "test")?;
+        let current = || held(&store, "demo", "speed-app", "idle-pass-mem");
+        let before = current()?;
+        assert_eq!(
+            improve_from_base(&store, &m(100.0), 130.0, 101.0, "mini")?,
+            Vec::<String>::new()
+        );
+        assert_eq!(current()?, before);
+        assert_eq!(
+            improve_from_base(&store, &m(100.0), 130.0, 120.0, "studio")?,
+            ["idle-pass-mem"]
+        );
+        assert_eq!(current()?.map(|h| (h.host, h.value)), Some(("studio".into(), 120.0)));
         Ok(())
     }
 
