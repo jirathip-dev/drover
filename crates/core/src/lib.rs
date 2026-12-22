@@ -68,6 +68,7 @@ mod tests {
     mod jobs_api;
     mod lane_telemetry;
     mod liveness;
+    mod mirror_capacity;
     mod ops;
     mod owner_merge;
     mod parity;
