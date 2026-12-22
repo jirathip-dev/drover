@@ -104,7 +104,9 @@ pub async fn serve(
             );
         }
         spawn_periodic(&service, &events_tx, Duration::from_secs(3600), None, |s| {
-            drop(s.housekeep("daemon"));
+            if let Err(e) = s.housekeep("daemon") {
+                eprintln!("housekeeping pass failed: {e:#}");
+            }
         });
         spawn_periodic(&service, &events_tx, Duration::from_mins(15), None, |s| {
             drop(s.run_due_non_ratchet_jobs(false, None, "daemon"));
