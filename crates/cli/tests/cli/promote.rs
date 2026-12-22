@@ -78,7 +78,7 @@ done\n",
     Ok((older, tip))
 }
 
-fn setup(dir: &Path) -> Result<()> {
+fn mirror(dir: &Path, branch: &str, scan: bool) -> Result<()> {
     fs::write(
         dir.join("config.toml"),
         format!(
@@ -88,12 +88,18 @@ provider="anvil"
 slug="demo"
 clone_url="{}"
 [[repo.demo.mirror]]
-branch="staging"
+branch="{branch}"
+leak_check={scan}
 remote_url="https://github.com/org/demo.git"
 "#,
             dir.join("demo.git").display()
         ),
     )?;
+    Ok(())
+}
+
+fn setup(dir: &Path) -> Result<()> {
+    mirror(dir, "staging", true)?;
     fs::write(
         dir.join("demo.git/promotion.json"),
         r#"{"github":"org/demo","ci":["ci.yml"],"nightly":["nightly.yml"]}"#,
@@ -122,6 +128,20 @@ fn run(sha: &str, file: &str, id: u64, conclusion: &str) -> Value {
     json!({"id":id,"status":"completed","conclusion":conclusion,"run_attempt":1,
         "head_sha":sha,"head_branch":"staging","repository":repo,"head_repository":repo,
         "path":format!(".github/workflows/{file}.yml"),"event":if file=="ci"{"push"}else{"schedule"}})
+}
+
+fn rejects_unscanned_or_wrong_branch_mirrors(dir: &Path, cli: &dyn Fn(&[&str]) -> Result<String>) -> Result<()> {
+    for (branch, scan) in [("*", false), ("main", true)] {
+        mirror(dir, branch, scan)?;
+        let error = cli(&[])
+            .expect_err("unscanned or wrong-branch mirror must fail")
+            .to_string();
+        assert!(
+            error.contains("expected a scanned staging mirror"),
+            "{branch} {scan}: {error}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -155,6 +175,10 @@ fn a_failed_tip_keeps_the_older_release_and_requests_are_pinned_once() -> Result
     let report: Value = serde_json::from_str(&cli(&[])?)?;
     assert_eq!(report.get("candidate"), Some(&json!(older)));
     assert_eq!(report.get("newer_waiting"), Some(&json!(1)));
+    rejects_unscanned_or_wrong_branch_mirrors(dir, &cli)?;
+    mirror(dir, "*", true)?;
+    let wildcard: Value = serde_json::from_str(&cli(&[])?)?;
+    assert_eq!(wildcard.get("candidate"), report.get("candidate"));
     assert!(cli(&["--prepare", &tip]).is_err());
     cli(&["--request", &tip])?;
     assert!(!dir.join("sent").exists());
