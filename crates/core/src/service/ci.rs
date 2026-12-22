@@ -194,7 +194,7 @@ impl DroverService {
             let svc = &lease.svc;
             let marker = check.marker();
             match svc.complete_check(check, &cfg, &actor) {
-                Ok(()) => lease.wake = true,
+                Ok(wake) => lease.wake = wake,
                 Err(err) => {
                     // A persistent infrastructure failure must not generate an unbounded self-kick loop. Leave a
                     // retryable state so the next drive tries the repository's other ready checks first.
@@ -209,9 +209,12 @@ impl DroverService {
         Ok(claim)
     }
 
-    fn complete_check(&self, check: Check, cfg: &RepoConfig, actor: &str) -> Result<()> {
+    fn complete_check(&self, check: Check, cfg: &RepoConfig, actor: &str) -> Result<bool> {
         let store = self.store_access();
-        let result = check.run(cfg, store, self.worktrees.as_ref(), actor)?;
+        let Some(result) = check.run(cfg, store, self.worktrees.as_ref(), actor, Duration::from_secs(15))? else {
+            check.defer_capacity(store)?;
+            return Ok(false);
+        };
         // The dispatcher's remaining repositories can outlast a CLI drive timeout. Queue for
         // publication without holding a store lock so a finished build is not run all over again.
         let _guard = self
@@ -233,7 +236,7 @@ impl DroverService {
                 actor,
                 &json!({"pr": check.pr, "head_sha": check.head}),
             )?;
-            return Ok(());
+            return Ok(true);
         }
         let expected = ExpectedPrState::from_entry(&check.entry);
         let mut opened = Vec::new();
@@ -250,6 +253,6 @@ impl DroverService {
         for ask in &opened {
             self.push_notify(&repo, PushMessage::for_ask(ask));
         }
-        published
+        published.map(|()| true)
     }
 }

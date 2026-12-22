@@ -8,6 +8,8 @@
 //! Lanes that do not build (design, architect, review, verify) never take a slot, nor do lanes stuck on the owner
 //! or a quota (`blocked`, `waiting-approval`, `rate-limited`).
 
+pub mod commands;
+
 use crate::config::Config;
 use crate::flow::FlowAction;
 use crate::model::LaneInfo;
@@ -45,6 +47,10 @@ pub struct HeavySlots {
     pub max: usize,
     #[serde(default)]
     pub holders: Vec<HeavyHolder>,
+    #[serde(default)]
+    pub command_mode: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<commands::Command>,
     /// Per-tick overflow heavy check passes allowed while `active >= max` (0 when `max == 0`).
     #[serde(skip)]
     check_max: usize,
@@ -69,7 +75,7 @@ impl HeavySlots {
             .filter_map(|l| {
                 let repo = l.repo.as_deref()?;
                 let role = l.role.as_deref()?;
-                let heavy = cfg.repo.get(repo).is_some_and(|r| r.heavy);
+                let heavy = !cfg.heavy_commands && cfg.repo.get(repo).is_some_and(|r| r.heavy);
                 lane_holds_slot(heavy, role.as_bytes(), l.state.as_bytes()).then(|| HeavyHolder {
                     repo: repo.to_string(),
                     issue: l.issue,
@@ -82,9 +88,36 @@ impl HeavySlots {
             active: holders.len(),
             max: cfg.heavy_cap(),
             holders,
+            command_mode: cfg.heavy_commands,
+            commands: Vec::new(),
             check_max: cfg.heavy_check_cap(),
             checks_used: 0,
         }
+    }
+
+    pub fn snapshot(cfg: &Config) -> anyhow::Result<Self> {
+        let mut slots = Self::from_lanes(cfg, &[]);
+        slots.refresh_commands(cfg)?;
+        Ok(slots)
+    }
+
+    pub(crate) fn refresh_commands(&mut self, cfg: &Config) -> anyhow::Result<()> {
+        if self.command_mode {
+            self.commands = commands::status(cfg)?;
+            self.holders = self
+                .commands
+                .iter()
+                .filter(|c| c.started_at.is_some())
+                .map(|c| HeavyHolder {
+                    repo: c.repo.clone(),
+                    issue: c.issue,
+                    role: c.role.clone(),
+                    lane: format!("{}-{}", c.tool, c.pid),
+                })
+                .collect();
+            self.active = self.holders.len();
+        }
+        Ok(())
     }
 
     /// Successful building-lane and overflow-check allocations in the current tick.
@@ -95,13 +128,13 @@ impl HeavySlots {
     /// With an overflow budget a ready check is guaranteed a turn even if
     /// builders take every slot. Otherwise keep checks ahead of that repo's builds.
     pub(crate) fn allows_overflow(&self) -> bool {
-        self.max > 0 && self.check_max > 0
+        self.command_mode || (self.max > 0 && self.check_max > 0)
     }
 
     /// Whether a building lane (`impl`/`fix`) slot is free.
     #[must_use]
     pub(crate) fn free(&self) -> bool {
-        self.cap().free()
+        self.command_mode || self.cap().free()
     }
 
     /// Whether a heavy repo's local check run may execute now.
@@ -127,6 +160,9 @@ impl HeavySlots {
 
     /// Record a lane that now holds a slot.
     pub(crate) fn take(&mut self, holder: HeavyHolder) {
+        if self.command_mode {
+            return;
+        }
         let next = HeavyCap {
             active: self.holders.len(),
             max: self.max,
@@ -139,7 +175,7 @@ impl HeavySlots {
     /// `action`, or a wait on [`HEAVY_WAIT`] when it builds and no slot is free.
     #[must_use]
     pub(crate) fn gate(&self, action: FlowAction) -> FlowAction {
-        let slot_action = if action_needs_slot(&action) {
+        let slot_action = if !self.command_mode && action_needs_slot(&action) {
             SlotAction::Builds
         } else {
             SlotAction::NonBuilding

@@ -700,3 +700,64 @@ fn a_stale_lane_file_does_not_hide_a_gate_file_correction() -> Result<()> {
     assert!(!lane.exists(), "the stale lane file is spent");
     Ok(())
 }
+
+#[derive(Debug)]
+enum Pause {
+    Lanes,
+    Commands,
+    BeforeCommandAdmission,
+}
+
+#[test]
+fn capacity_waits_preserve_a_failed_workers_retry() -> Result<()> {
+    for background in [false, true] {
+        for pause in [Pause::Lanes, Pause::Commands, Pause::BeforeCommandAdmission] {
+            retry_through_pause(background, &pause)?;
+        }
+    }
+    Ok(())
+}
+
+fn retry_through_pause(background: bool, pause: &Pause) -> Result<()> {
+    let (svc, host, worktrees, lanes) = failed_anvil("capacity-retry")?;
+    let svc = Arc::new(svc);
+    let names = ["demo".to_string()].into();
+    let daemon = || -> Result<()> {
+        svc.drive_daemon(Some(&names), "test")?;
+        svc.wait_check_worker();
+        Ok(())
+    };
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    worktrees.error.store(true, Ordering::Relaxed);
+    daemon()?;
+    assert_eq!(seen(&worktrees)?.len(), 1);
+    let mut cfg = (*svc.read_cfg()?).clone();
+    cfg.state_db = worktrees.dir.join("state.db");
+    cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing repo"))?.heavy = true;
+    cfg.heavy_commands = !matches!(pause, Pause::Lanes);
+    let config = worktrees.dir.join("limits.toml");
+    let mut limit = |n| {
+        cfg.max_heavy_in_flight = Some(n);
+        cfg.save(&config)
+    };
+    limit(usize::from(matches!(pause, Pause::BeforeCommandAdmission)))?;
+    svc.replace_config(Config::load(&config)?)?;
+    limit(0)?;
+    if background {
+        daemon()?;
+    } else {
+        svc.drive_now(Some("demo"), "test")?;
+    }
+    assert_eq!(seen(&worktrees)?.len(), 1, "no capacity");
+    limit(1)?;
+    svc.replace_config(Config::load(&config)?)?;
+    worktrees.pass.store(true, Ordering::Relaxed);
+    daemon()?;
+    assert_eq!(seen(&worktrees)?.len(), 2, "background={background}, pause={pause:?}");
+    assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Pass);
+    assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);
+    let events = svc.recent_events(Some("demo"), 100)?;
+    assert_eq!(events.iter().filter(|e| e.kind == "spawn-fix").count(), 1);
+    Ok(())
+}

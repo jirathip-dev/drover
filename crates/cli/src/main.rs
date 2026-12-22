@@ -67,6 +67,11 @@ impl From<CliSignalSeverity> for drover_core::signal::SignalSeverity {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(about = "Inspect or reserve heavy command capacity")]
+    Heavy {
+        #[command(subcommand)]
+        sub: HeavyCmd,
+    },
     /// Inspect tested staging snapshots or explicitly request validation or prepare owner review.
     Promote(promote::Args),
     /// Initialize config file if it does not exist
@@ -1048,6 +1053,21 @@ fn run_bench(sub: &BenchCmd, json: bool) -> Result<()> {
     )
 }
 
+#[derive(Subcommand)]
+enum HeavyCmd {
+    #[command(about = "Show heavy commands and queue times")]
+    Status,
+    #[command(about = "Run one build tree inside the shared heavy command pool")]
+    Run {
+        #[arg(long)]
+        repo: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum FastCmd {
     Version,
@@ -1536,6 +1556,7 @@ fn run_serve(svc: Arc<DroverService>, addr: &str, drive_secs: u64, ui_dir: Optio
 }
 
 fn main() -> Result<()> {
+    drover_core::heavy::commands::run_shim()?;
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = parse_fast_path(&raw_args) {
         return execute_fast_cmd(cmd);
@@ -1630,6 +1651,18 @@ fn main() -> Result<()> {
     let (bind_default, ui_dir_default) = (cfg.bind.clone(), cfg.ui_dir.clone());
     // Neither opens the state DB: a self-update must not migrate it before the new build is checked.
     match cli.cmd {
+        Cmd::Heavy { sub: HeavyCmd::Status } if cfg.heavy_commands => {
+            return print_json(&drover_core::heavy::HeavySlots::snapshot(&cfg)?);
+        }
+        Cmd::Heavy {
+            sub: HeavyCmd::Run {
+                repo,
+                wait_secs,
+                command,
+            },
+        } => {
+            return drover_core::heavy::commands::run(&cfg, &repo, &command, std::time::Duration::from_secs(wait_secs));
+        }
         Cmd::Promote(args) => return promote::run(&cfg, &args),
         Cmd::SelfUpdate {
             dry_run,
@@ -2047,7 +2080,11 @@ fn main() -> Result<()> {
             })?,
             KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
         },
+        Cmd::Heavy { sub: HeavyCmd::Status } => print_json(&svc.status()?.heavy)?,
         Cmd::Init
+        | Cmd::Heavy {
+            sub: HeavyCmd::Run { .. },
+        }
         | Cmd::Promote(_)
         | Cmd::Attach { .. }
         | Cmd::Lessons { .. }
@@ -2239,8 +2276,27 @@ fn print_har_report(report: &drover_core::har::HarReport, slow_ms: u64, filed: &
 
 #[cfg(test)]
 mod tests {
-    use super::{BenchCmd, Cli, CliSignalSeverity, Cmd, PrsCmd, RatchetCmd, SetupCmd};
+    use super::{parse_fast_path, BenchCmd, Cli, CliSignalSeverity, Cmd, HeavyCmd, PrsCmd, RatchetCmd, SetupCmd};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn heavy_commands_skip_the_fast_path_and_still_parse_with_clap() {
+        for argv in [
+            vec!["heavy", "status"],
+            vec!["--json", "heavy", "run", "--repo", "demo", "--", "cargo", "build"],
+        ] {
+            let args: Vec<String> = argv.iter().map(ToString::to_string).collect();
+            assert!(parse_fast_path(&args).is_none(), "{argv:?} must reach clap");
+        }
+        let run = Cli::try_parse_from(["drover", "heavy", "run", "--repo", "demo", "--", "cargo", "build"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            &run,
+            Some(Cmd::Heavy { sub: HeavyCmd::Run { repo, wait_secs: 1800, command } })
+                if repo == "demo" && command.len() == 2
+        ));
+    }
 
     #[test]
     fn setup_and_ratchet_setup_cli_parse() {

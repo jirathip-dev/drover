@@ -45,9 +45,11 @@ pub(crate) fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> 
 }
 
 /// [`run_group`] with stderr sent to `/dev/null`, for callers that never read it: a noisy build can't grow it in
-/// memory. The returned `stderr` is always empty.
-pub(crate) fn run_group_stdout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
-    run(cmd, timeout, true, Stderr::Discard)
+/// memory. The returned `stderr` is always empty. The child reads `stdin` (`/dev/null` or a heavy command lease it
+/// must hold).
+pub(crate) fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
+    cmd.stdin(stdin);
+    spawn_and_wait(cmd, timeout, true, Stderr::Discard)
 }
 
 /// [`run_capture`] that also requires a zero exit: stdout on success, else an error naming `what`, the status
@@ -88,11 +90,16 @@ pub(crate) fn is_timeout(err: &anyhow::Error) -> bool {
 }
 
 fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result<Output> {
+    cmd.stdin(Stdio::null());
+    spawn_and_wait(cmd, timeout, group, err)
+}
+
+fn spawn_and_wait(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result<Output> {
     let err_to = match err {
         Stderr::Capture => Stdio::piped(),
         Stderr::Discard => Stdio::null(),
     };
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(err_to);
+    cmd.stdout(Stdio::piped()).stderr(err_to);
     if group {
         cmd.process_group(0);
     }
