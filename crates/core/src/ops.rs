@@ -5,7 +5,8 @@
 
 use crate::clean::worktree_hold;
 use crate::config::{
-    expand_tilde, home_dir, Config, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
+    expand_tilde, home_dir, Config, MirrorConfig, ProviderKind, RepoConfig, ScheduledJobConfig,
+    DEFAULT_STALL_TIMEOUT_SECS,
 };
 use crate::db::{JobHistory, Store, StoreAccess};
 use crate::disk::{issue_number, real_dir, Inventory};
@@ -88,6 +89,19 @@ pub(crate) fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str
     }
 }
 
+/// Whether the configured clone path is a readable bare repository (not missing, not a working tree).
+fn is_bare_repo(repo_cfg: &RepoConfig) -> bool {
+    Command::new("git")
+        .args([
+            "--git-dir",
+            &repo_cfg.resolved_clone_url(),
+            "rev-parse",
+            "--is-bare-repository",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
+}
+
 pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
     let url = repo_cfg.resolved_clone_url();
     let p = Path::new(&url);
@@ -115,23 +129,6 @@ pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<Str
     }
 }
 
-fn last_mirrored_sha(svc: &DroverService, repo: &str, remote_url: &str, branch: &str) -> Option<String> {
-    svc.with_store_ro(|s| {
-        let evs = s.recent_events(Some(repo), 120).unwrap_or_default();
-        for ev in evs {
-            if ev.kind == "mirror-pushed"
-                && ev.data.get("remote_url").and_then(|v| v.as_str()) == Some(remote_url)
-                && ev.data.get("branch").and_then(|v| v.as_str()) == Some(branch)
-            {
-                return ev.data.get("sha").and_then(|v| v.as_str()).map(ToString::to_string);
-            }
-        }
-        None
-    })
-    .ok()
-    .flatten()
-}
-
 /// Push configured mirrors for one or all attached Anvil repos (with leak check).
 pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
     let (cfg_all, schedule) = svc.scheduling_snapshot()?;
@@ -142,53 +139,76 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
         let ah = AnvilHost::from_config(rcfg)?;
+        // Batched mirrors have no inline push to fall back on, so an unreadable source must surface as a failure.
+        let unreadable = rcfg.batch_mirrors && !is_bare_repo(rcfg);
         for m in &rcfg.mirror {
             for br in resolve_mirror_branches(rcfg, &m.branch) {
-                let Some(head_sha) = bare_branch_sha(rcfg, &br) else {
+                let Some(pushed) = push_branch(svc, &name, rcfg, &ah, m, &br, unreadable)? else {
                     continue;
                 };
-                if last_mirrored_sha(svc, &name, &m.remote_url, &br).as_deref() == Some(head_sha.as_str()) {
-                    continue;
-                }
-                match ah.trigger_mirror(&m.remote_url, &br, m.leak_check) {
-                    Ok(sha) => {
-                        drop(svc.append_event(
-                            &name,
-                            None,
-                            "mirror-pushed",
-                            actor,
-                            &json!({ "remote_url": m.remote_url, "branch": br, "sha": sha }),
-                        ));
-                        results.push(MirrorSyncResult {
-                            repo: name.clone(),
-                            remote_url: m.remote_url.clone(),
-                            branch: br,
-                            ok: true,
-                            detail: sha,
-                        });
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        drop(svc.append_event(
-                            &name,
-                            None,
-                            "mirror-failed",
-                            actor,
-                            &json!({ "remote_url": m.remote_url, "branch": br, "error": msg }),
-                        ));
-                        results.push(MirrorSyncResult {
-                            repo: name.clone(),
-                            remote_url: m.remote_url.clone(),
-                            branch: br,
-                            ok: false,
-                            detail: msg,
-                        });
-                    }
-                }
+                let (kind, ok, detail) = match pushed {
+                    Ok(sha) => ("mirror-pushed", true, sha),
+                    Err(error) => ("mirror-failed", false, error.to_string()),
+                };
+                let event = if ok {
+                    json!({"remote_url":m.remote_url,"branch":br,"sha":detail,"leak_check":m.leak_check})
+                } else {
+                    json!({"remote_url":m.remote_url,"branch":br,"error":detail})
+                };
+                drop(svc.append_event(&name, None, kind, actor, &event));
+                results.push(MirrorSyncResult {
+                    repo: name.clone(),
+                    remote_url: m.remote_url.clone(),
+                    branch: br,
+                    ok,
+                    detail,
+                });
             }
         }
     }
     Ok(results)
+}
+
+/// Push one mirror branch, or `None` when there is nothing to push (no local ref yet, or a current receipt).
+fn push_branch(
+    svc: &DroverService,
+    name: &str,
+    rcfg: &RepoConfig,
+    ah: &AnvilHost,
+    m: &MirrorConfig,
+    br: &str,
+    unreadable: bool,
+) -> Result<Option<Result<String>>> {
+    if unreadable {
+        let url = rcfg.resolved_clone_url();
+        return Ok(Some(Err(anyhow!(
+            "batched mirror source {url} is not a readable bare repository"
+        ))));
+    }
+    let Some(head_sha) = bare_branch_sha(rcfg, br) else {
+        return Ok(None);
+    };
+    let tip = crate::db::outbound::MirrorTip {
+        repo: name,
+        remote: &m.remote_url,
+        branch: br,
+        require_scan: rcfg.outbound_ci.as_ref().is_some_and(|r| r.enabled) && m.leak_check,
+    };
+    if svc
+        .with_read_store(|s| s.last_mirror_tip(&tip, Store::now_ts()))?
+        .as_deref()
+        == Some(head_sha.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ah.trigger_mirror(&m.remote_url, br, m.leak_check).and_then(
+        |sha| {
+            if rcfg.batch_mirrors {
+                crate::outbound::confirm_tip(&head_sha, &sha)?;
+            }
+            Ok(sha)
+        },
+    )))
 }
 
 /// Grace window (1 hour) protecting a recently-modified `.claude/worktrees/*` directory while another live lane

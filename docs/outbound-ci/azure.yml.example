@@ -1,0 +1,27 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: expected_sha
+    type: string
+    default: invalid
+
+jobs:
+  - job: LinuxCompat
+    displayName: linux-compat
+    timeoutInMinutes: 20
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+      - checkout: self
+        fetchDepth: 1
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          [[ "$BUILD_SOURCEBRANCH" == refs/heads/staging && "$SYSTEM_JOBATTEMPT" == 1 ]] || exit 1
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$BUILD_SOURCEVERSION" == "$EXPECTED_SHA" ]] || exit 1
+          [[ "$(git rev-parse --verify HEAD)" == "$EXPECTED_SHA" ]] || exit 1
+          bash ci/linux-compat.sh
+        displayName: gate
+        env:
+          EXPECTED_SHA: ${{ parameters.expected_sha }}

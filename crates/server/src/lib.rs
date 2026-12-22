@@ -73,6 +73,17 @@ pub async fn serve(
     ));
 
     if drive_interval_secs > 0 {
+        if cfg
+            .repo
+            .values()
+            .any(|repo| repo.outbound_ci.as_ref().is_some_and(|route| route.enabled))
+        {
+            spawn_periodic(&service, &events_tx, Duration::from_mins(1), Some("outbound CI"), |s| {
+                if s.deliver_outbound_ci().is_err() {
+                    eprintln!("outbound CI did not finish, inspect delivery events");
+                }
+            });
+        }
         if cfg.mirror_push_secs > 0 {
             spawn_periodic(
                 &service,

@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Add an opt-in [outbound CI pilot](docs/outbound-ci.md) for verified commit statuses and a separate,
+  bounded Linux job on GitHub or Azure. Existing mirrors and gates keep their defaults (#221).
+
 - Limit heavy commands across participating repos independently of open agent sessions with the
   opt-in `heavy_commands` setting and inspect wait times using `drover heavy status` (#219).
 

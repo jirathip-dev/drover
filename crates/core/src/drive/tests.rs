@@ -428,6 +428,11 @@ fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
             ("git@gh:org/repo-all", "staging", false),
         ]
     );
+    let batched = RepoConfig {
+        batch_mirrors: true,
+        ..anvil
+    };
+    assert_eq!(super::mirror_targets(&batched), Vec::new());
     let github = RepoConfig {
         provider: ProviderKind::Github,
         integration: "staging".into(),

@@ -1638,7 +1638,7 @@ fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr:
 }
 
 pub(crate) fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
-    if cfg.provider != ProviderKind::Anvil {
+    if cfg.batch_mirrors || cfg.provider != ProviderKind::Anvil {
         return Vec::new();
     }
     cfg.mirror

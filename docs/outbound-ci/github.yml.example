@@ -1,0 +1,36 @@
+name: Linux compatibility
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full commit selected by the approved mirror worker
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drover-linux-compat
+  cancel-in-progress: false
+
+jobs:
+  linux-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+      - name: gate
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/staging && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$EXPECTED_SHA" ]] || exit 1
+          [[ "$(git rev-parse --verify HEAD)" == "$EXPECTED_SHA" ]] || exit 1
+          bash ci/linux-compat.sh

@@ -1,3 +1,5 @@
+pub(crate) mod outbound;
+
 use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::{
@@ -33,6 +35,20 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         actor TEXT NOT NULL,
         data TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS outbound_ci (
+        repo TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        source_seq INTEGER NOT NULL,
+        started INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('reserved','accepted','done')),
+        remote_id INTEGER,
+        passed INTEGER,
+        PRIMARY KEY (repo, destination, sha, source_seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbound_ci_budget ON outbound_ci (repo, started) WHERE source_seq = 0;
+    CREATE INDEX IF NOT EXISTS idx_outbound_ci_active ON outbound_ci (repo) WHERE state != 'done';
+
     CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events (repo, seq DESC);
     CREATE INDEX IF NOT EXISTS idx_events_repo_kind ON events (repo, kind);
     CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events (kind, ts DESC, seq DESC);

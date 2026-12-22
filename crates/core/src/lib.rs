@@ -18,6 +18,7 @@ pub mod mirror_watch;
 pub mod model;
 pub(crate) mod needs;
 pub mod ops;
+pub mod outbound;
 mod process;
 pub mod push;
 pub mod ratchet;
