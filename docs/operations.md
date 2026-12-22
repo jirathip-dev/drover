@@ -58,6 +58,25 @@ A hold stops only the final merge: impl, check, review and fix lanes keep workin
 `landing paused …` (shown by `waiting`). Without a repo the hold is fleet-wide and wins over repo holds. Resuming
 kicks a drive; the merge is then re-earned at the PR's current head, as always.
 
+## Anvil reviewed merges
+
+Install Anvil with `POST /api/v1/repos/{repo}/prs/{number}/merge-reviewed` before updating Drover.
+Every automated merge sends the full approved commit as `expected_head` and requires a matching merged PR in
+the response. Anvil checks the live branch under its lock and requires `drover/checks` at that commit.
+When a head changes, the next drive tick reevaluates the PR. A missing route (HTTP 404 or 405), failed
+check or unconfirmed response leaves a `merge-refused` reason in `drover waiting`. Check the host version
+and the PR's current checks. Drover never retries through the old unpinned endpoint. Only a confirmed
+Git content conflict starts a rebase lane.
+
+Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
+target before sending a merge. If the response is lost, the next drive can confirm that exact merge
+from Anvil. A direct merge answer counts only when it names the same repo, PR, branch, target and commit.
+It records completion and benchmark changes in one transaction before requesting the mirror.
+A different merged commit remains an external merge and receives no credit for the previous tests.
+A definite refusal (any HTTP 4xx) clears the saved merge, so a later manual merge is also external. A merged PR
+from another repository, or with another number, never closes the issue; it waits for the owner to check the host.
+A host lookup that answers the tracked PR with another number is treated as a failed lookup.
+
 ## Resuming an interrupted merge
 
 If a fix lane stops mid-merge, drive can return that same checkout to a fix lane. It checks the prior

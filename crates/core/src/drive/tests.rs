@@ -1507,8 +1507,12 @@ impl crate::host::RepoHost for FailSecondListHost {
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> anyhow::Result<()> {
         self.inner.post_commit_status(sha, state, context, description)
     }
-    fn merge_pr(&self, pr_number: u64, grant: &drover_laws::merge::MayMerge) -> anyhow::Result<()> {
-        self.inner.merge_pr(pr_number, grant)
+    fn merge_pr(
+        &self,
+        target: &crate::model::PendingMerge,
+        grant: &drover_laws::merge::MayMerge,
+    ) -> anyhow::Result<()> {
+        self.inner.merge_pr(target, grant)
     }
 }
 

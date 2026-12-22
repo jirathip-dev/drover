@@ -1,6 +1,6 @@
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostIssue, HostPr};
+use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
 use anyhow::{anyhow, Context, Result};
 use drover_laws::merge::MayMerge;
 use serde::Deserialize;
@@ -320,8 +320,8 @@ impl RepoHost for GithubHost {
         Ok(())
     }
 
-    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
-        let n = pr_number.to_string();
+    fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
+        let n = target.pr.to_string();
         let sha = grant.head().to_string();
         let _ = Self::gh(&[
             "pr",

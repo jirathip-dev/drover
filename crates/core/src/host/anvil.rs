@@ -1,6 +1,6 @@
 use crate::config::RepoConfig;
-use crate::host::RepoHost;
-use crate::model::{CheckState, HostIssue, HostPr};
+use crate::host::{MergeDeferred, MergeRefused, RepoHost};
+use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
 use anyhow::{anyhow, bail, Context, Result};
 use drover_laws::merge::MayMerge;
 use serde::Deserialize;
@@ -61,10 +61,22 @@ impl AnvilHost {
         })
     }
 
-    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    fn request_raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String)> {
         let url = format!("{}/api/v1{path}", self.api_base);
         let mut cmd = Command::new("curl");
-        cmd.args(["-sS", "--max-time", "15", "-w", "\n%{http_code}", "-X", method]);
+        cmd.args([
+            "-q",
+            "--globoff",
+            "--max-redirs",
+            "0",
+            "-sS",
+            "--max-time",
+            "15",
+            "-w",
+            "\n%{http_code}",
+            "-X",
+            method,
+        ]);
         if body.is_some() {
             cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
         }
@@ -89,13 +101,18 @@ impl AnvilHost {
             .rsplit_once('\n')
             .ok_or_else(|| anyhow!("unexpected curl response from {url}"))?;
         let status: u16 = code_str.trim().parse().unwrap_or(500);
-        if status >= 400 {
+        Ok((status, resp_body.to_owned()))
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let (status, resp_body) = self.request_raw(method, path, body)?;
+        if !(200..300).contains(&status) {
             bail!("anvil HTTP {status} on {method} {path}: {}", resp_body.trim());
         }
         if resp_body.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(resp_body).with_context(|| format!("parsing JSON from anvil {method} {path}"))
+        serde_json::from_str(&resp_body).with_context(|| format!("parsing JSON from anvil {method} {path}"))
     }
 
     fn parse_issue(&self, v: &Value) -> Result<HostIssue> {
@@ -121,7 +138,11 @@ impl AnvilHost {
     fn parse_pr(&self, v: &Value) -> Result<HostPr> {
         let p: AnvilPr = serde_json::from_value(v.clone()).context("parsing anvil PR JSON")?;
         let author = p.author.or(p.actor).filter(|s| !s.trim().is_empty());
-        let same_repo = p.repo.as_deref().is_none_or(|r| r.eq_ignore_ascii_case(&self.repo));
+        let merged = p.state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("merged"));
+        let same_repo = p
+            .repo
+            .as_deref()
+            .map_or(!merged, |r| r.eq_ignore_ascii_case(&self.repo));
         Ok(HostPr {
             number: p.number,
             issue: p.issue,
@@ -130,7 +151,9 @@ impl AnvilHost {
             state: p.state.unwrap_or_else(|| "open".to_string()),
             head_branch: p.head_branch.unwrap_or_default(),
             head_sha: p.head_sha.unwrap_or_default(),
-            base_branch: p.base_branch.unwrap_or_else(|| "staging".to_string()),
+            base_branch: p
+                .base_branch
+                .unwrap_or_else(|| if merged { String::new() } else { "staging".to_string() }),
             same_repo,
             mergeable: true,
             draft: p.draft.unwrap_or(false),
@@ -307,13 +330,53 @@ impl RepoHost for AnvilHost {
         Ok(())
     }
 
-    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
-        let _proof_head = grant.head();
-        let _ = self.request(
-            "POST",
-            &format!("/repos/{}/prs/{pr_number}/merge", self.repo),
-            Some(&json!({ "allow_main": false, "actor": "drover" })),
-        )?;
+    fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
+        let pr_number = target.pr;
+        let expected_head = grant.head().to_string();
+        let (status, body) = self
+            .request_raw(
+                "POST",
+                &format!("/repos/{}/prs/{pr_number}/merge-reviewed", self.repo),
+                Some(&json!({ "expected_head": expected_head, "actor": "drover" })),
+            )
+            .context(MergeDeferred(
+                "Anvil merge unconfirmed, refresh PR before retrying".into(),
+            ))?;
+        if status == 409
+            && serde_json::from_str::<Value>(&body)
+                .is_ok_and(|v| v.get("code").and_then(Value::as_str) == Some("merge_conflict"))
+        {
+            bail!("Anvil reported a Git merge conflict for PR #{pr_number}");
+        }
+        if status != 200 {
+            let action = match status {
+                404 | 405 => "check Anvil supports merge-reviewed",
+                409 => "refresh the PR head and review",
+                _ => "check PR state, required checks and Anvil availability",
+            };
+            let reason = format!("Anvil merge refused (HTTP {status}), {action}");
+            // A 4xx answer means Anvil refused before merging; anything else may hide a landed merge.
+            return Err(if (400..500).contains(&status) {
+                MergeRefused(reason).into()
+            } else {
+                MergeDeferred(reason).into()
+            });
+        }
+        // Confirmation names the exact reviewed target: repository, PR, branches and head.
+        let confirmed = serde_json::from_str::<AnvilPr>(&body).is_ok_and(|pr| {
+            pr.repo.as_deref() == Some(&self.repo)
+                && pr.number == pr_number
+                && pr.state.as_deref() == Some("merged")
+                && pr.head_sha.as_deref() == Some(&expected_head)
+                && pr.head_branch.as_deref() == Some(target.branch.as_str())
+                && pr.base_branch.as_deref() == Some(target.base.as_str())
+        });
+        if !confirmed {
+            return Err(MergeDeferred(format!(
+                "Anvil did not confirm PR #{pr_number} merged at {expected_head}"
+            ))
+            .into());
+        }
         Ok(())
     }
 }
@@ -354,6 +417,7 @@ fn check_state(runs: &[Value]) -> CheckState {
 mod tests {
     use super::AnvilHost;
     use crate::host::RepoHost;
+    use crate::model::PendingMerge;
     use anyhow::{anyhow, Result};
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -405,6 +469,158 @@ mod tests {
             web_base: "http://anvil.local/demo".into(),
             repo: "demo".into(),
         }
+    }
+
+    const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    fn target() -> PendingMerge {
+        PendingMerge {
+            pr: 12,
+            head: HEAD.into(),
+            branch: "drover/issue-1".into(),
+            base: "staging".into(),
+        }
+    }
+
+    fn reviewed_grant() -> Result<drover_laws::merge::MayMerge> {
+        use drover_laws::merge::{grant, Evidence, Facts, Verdict};
+        let head = HEAD.parse().map_err(|()| anyhow!("invalid fixture head"))?;
+        grant(&Facts {
+            head,
+            base: b"staging",
+            integration: b"staging",
+            evidence: Evidence::Reviewed {
+                updates: &[],
+                verdicts: &[Verdict {
+                    at: head,
+                    stage: 0,
+                    pass: true,
+                }],
+                stages: 1,
+                ci_green: true,
+            },
+        })
+        .map_err(|reason| anyhow!("grant refused: {reason:?}"))
+    }
+
+    #[test]
+    fn curl_defaults_cannot_redirect_a_reviewed_merge() -> Result<()> {
+        if std::env::var_os("DROVER_TEST_REDIRECT").is_none() {
+            let home = std::env::temp_dir().join(format!("drover-curl-home-{}", std::process::id()));
+            std::fs::create_dir(&home)?;
+            std::fs::write(home.join(".curlrc"), "location\n")?;
+            let outcome = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "host::anvil::tests::curl_defaults_cannot_redirect_a_reviewed_merge",
+                ])
+                .env("CURL_HOME", &home)
+                .env("DROVER_TEST_REDIRECT", "1")
+                .output()?;
+            std::fs::remove_file(home.join(".curlrc"))?;
+            std::fs::remove_dir(home)?;
+            let summary = String::from_utf8_lossy(&outcome.stdout);
+            assert!(outcome.status.success() && summary.contains("1 passed"), "{summary}");
+            return Ok(());
+        }
+
+        let legacy = TcpListener::bind("127.0.0.1:0")?;
+        let dest = legacy.local_addr()?;
+        let (base, served) = one_shot(
+            &format!("307 Temporary Redirect\r\nLocation: http://{dest}/api/v1/repos/demo/prs/12/merge"),
+            "",
+        )?;
+        let result = host_at(base).merge_pr(&target(), &reviewed_grant()?);
+        let (line, _) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(line, "POST /api/v1/repos/demo/prs/12/merge-reviewed HTTP/1.1");
+        assert!(result.is_err_and(|e| e.is::<super::MergeDeferred>() && e.to_string().contains("307")));
+        legacy.set_nonblocking(true)?;
+        assert!(legacy
+            .accept()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_posts_the_granted_head_to_the_reviewed_endpoint() -> Result<()> {
+        let (base, served) = one_shot(
+            "200 OK",
+            r#"{"repo":"demo","number":12,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"drover/issue-1","base_branch":"staging"}"#,
+        )?;
+        host_at(base).merge_pr(&target(), &reviewed_grant()?)?;
+        let (line, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert_eq!(line, "POST /api/v1/repos/demo/prs/12/merge-reviewed HTTP/1.1");
+        assert_eq!(body, json!({"expected_head": HEAD, "actor": "drover"}));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_cannot_succeed_on_legacy_or_unconfirmed_responses() -> Result<()> {
+        for (status, reply) in [
+            ("404 Not Found", ""),
+            ("405 Method Not Allowed", ""),
+            ("409 Conflict", r#"{"error":"head changed"}"#),
+            ("400 Bad Request", r#"{"error":"missing checks"}"#),
+            ("200 OK", "<html>unknown route</html>"),
+            ("204 No Content", ""),
+            ("200 OK", "{}"),
+            (
+                "200 OK",
+                r#"{"repo":"demo","number":12,"state":"merged","head_sha":"0000000000000000000000000000000000000000","head_branch":"drover/issue-1","base_branch":"staging"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"repo":"demo","number":12,"state":"open","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"drover/issue-1","base_branch":"staging"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"repo":"other","number":12,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"drover/issue-1","base_branch":"staging"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"repo":"demo","number":13,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"drover/issue-1","base_branch":"staging"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"repo":"demo","number":12,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"repo":"demo","number":12,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"other","base_branch":"staging"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"repo":"demo","number":12,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"drover/issue-1","base_branch":"main"}"#,
+            ),
+            (
+                "302 Found",
+                r#"{"repo":"demo","number":12,"state":"merged","head_sha":"abcdef0123456789abcdef0123456789abcdef01","head_branch":"drover/issue-1","base_branch":"staging"}"#,
+            ),
+        ] {
+            let (base, served) = one_shot(status, reply)?;
+            let result = host_at(base).merge_pr(&target(), &reviewed_grant()?);
+            let (line, _) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+            // A 4xx answer is a definite refusal; everything else may hide a landed merge.
+            let refused = status.starts_with('4');
+            assert!(
+                result.is_err_and(
+                    |err| err.is::<super::MergeRefused>() == refused && err.is::<super::MergeDeferred>() != refused
+                ),
+                "{status} {reply}"
+            );
+            assert_eq!(line, "POST /api/v1/repos/demo/prs/12/merge-reviewed HTTP/1.1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_defers_all_but_explicit_git_conflicts() -> Result<()> {
+        let (base, served) = one_shot("409 Conflict", r#"{"code":"merge_conflict","error":"conflict"}"#)?;
+        let result = host_at(base).merge_pr(&target(), &reviewed_grant()?);
+        served.join().map_err(|_| anyhow!("server thread panicked"))??;
+        assert!(result
+            .is_err_and(|err| !err.is::<super::MergeDeferred>() && err.to_string().contains("Git merge conflict")));
+        Ok(())
     }
 
     #[test]

@@ -64,6 +64,44 @@ fn assert_fix_checks(prompt: &str) {
 }
 
 #[test]
+fn refused_merge_waits_for_refresh_without_spending_a_fix_round() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Parse rows", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    let pr = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
+    host.with_state(|s| s.defer_merge = Some("refresh the reviewed head".into()))?;
+    svc.drive_now(Some("demo"), "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    assert!(acted(
+        &svc.drive_now(Some("demo"), "test")?,
+        "refresh the reviewed head"
+    ));
+    svc.drive_now(Some("demo"), "test")?;
+    let queue = svc.queue_list(Some("demo"), false)?;
+    assert_eq!(queue.first().map(|e| e.round), Some(0));
+    assert_eq!(
+        queue.first().and_then(|e| e.waiting.as_deref()),
+        Some("refresh the reviewed head")
+    );
+    assert!(host.with_state(|s| s.merged_prs.is_empty())?);
+    assert!(lanes.with_state(|s| s.spawned.iter().all(|l| l.role != "fix"))?);
+    let events = svc.recent_events(Some("demo"), 50)?;
+    assert_eq!(events.iter().filter(|e| e.kind == "merge-refused").count(), 1);
+
+    host.with_state(|s| {
+        s.defer_merge = None;
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha = "ab".repeat(20);
+        }
+    })?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    assert!(host.with_state(|s| s.merged_prs.is_empty())?);
+    Ok(())
+}
+
+#[test]
 fn a_rebase_after_merge_failure_also_requires_fresh_evidence() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
     let issue = host.create_issue("Parse rows", "AC", &[])?;
@@ -271,17 +309,122 @@ fn ready_for_merge(
 }
 
 #[test]
-fn merge_reports_ratchet_moved_and_law_refusal_dedup() -> Result<()> {
+fn committed_merge_with_lost_response_reconciles_exactly_once() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let (n, pr) = ready_for_merge(&svc, &host, "Lost response")?;
+    add_better_row(&svc, n, &pr.head_sha)?;
+    host.with_state(|s| s.lose_merge_response = true)?;
+    let first = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&first, "lost merge response"));
+    assert_eq!(host.with_state(|s| s.merged_prs.len())?, 1);
+    assert!(!svc.recent_events(Some("demo"), 40)?.iter().any(|e| e.kind == "merged"));
+    let second = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&second, "ratchet moved idle-pass-mem"));
+    svc.drive_now(Some("demo"), "test")?;
+    let events = svc.recent_events(Some("demo"), 40)?;
+    assert_eq!(events.iter().filter(|e| e.kind == "ratchet-seeded").count(), 1);
+    let merged = events.iter().filter(|e| e.kind == "merged").collect::<Vec<_>>();
+    assert_eq!(merged.len(), 1);
+    assert!(merged
+        .first()
+        .is_some_and(|e| e.data["reconciled"] == true && e.data["head_sha"] == pr.head_sha));
+    assert_eq!(host.with_state(|s| s.merged_prs.len())?, 1);
+    assert!(lanes.with_state(|s| s.spawned.is_empty())?);
+    Ok(())
+}
+
+#[test]
+fn unrelated_merged_pr_never_inherits_pending_merge_evidence() -> Result<()> {
+    for mismatch in ["head", "branch", "base", "repo", "number"] {
+        let (svc, host, _) = demo_service(RepoConfig::default())?;
+        let (n, pr) = ready_for_merge(&svc, &host, "Changed head")?;
+        add_better_row(&svc, n, &pr.head_sha)?;
+        host.with_state(|s| s.lose_merge_response = true)?;
+        svc.drive_now(Some("demo"), "test")?;
+        host.with_state(|s| {
+            if let Some(p) = s.prs.get_mut(&pr.number) {
+                match mismatch {
+                    "head" => p.head_sha = "ab".repeat(20),
+                    "branch" => p.head_branch = "other".to_owned(),
+                    "base" => p.base_branch = "elsewhere".to_owned(),
+                    // The host answers the tracked lookup with a different PR number.
+                    "number" => p.number += 100,
+                    _ => p.same_repo = false,
+                }
+            }
+        })?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        let events = svc.recent_events(Some("demo"), 40)?;
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.kind == "ratchet-seeded" || e.data["reconciled"] == true),
+            "{mismatch}"
+        );
+        assert_eq!(host.with_state(|s| s.merged_prs.len())?, 1);
+        if matches!(mismatch, "repo" | "number") {
+            // A foreign PR never finalizes the issue: no merged event, the issue and queue entry stay open.
+            assert!(!events.iter().any(|e| e.kind == "merged"));
+            let open = host.with_state(|s| s.issues.get(&n).is_some_and(|i| i.state == "open"))?;
+            assert!(open, "foreign merge closed the issue");
+            let entry = svc
+                .with_store(|s| s.queue_get("demo", n))?
+                .ok_or_else(|| anyhow!("missing entry"))?;
+            assert_ne!(entry.stage, IssueStage::Merged);
+            assert_eq!(entry.pr_number, Some(pr.number), "{mismatch}");
+            let wait = if mismatch == "repo" {
+                "not this repo's tracked PR"
+            } else {
+                "lookup failed"
+            };
+            assert!(entry.waiting.is_some_and(|w| w.contains(wait)), "{mismatch}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_manual_merge_after_a_definite_refusal_gets_no_drover_credit() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let (n, pr) = ready_for_merge(&svc, &host, "Refused merge")?;
+    add_better_row(&svc, n, &pr.head_sha)?;
+    host.with_state(|s| s.refuse_merge = Some("Anvil merge refused (HTTP 405)".into()))?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "HTTP 405"));
+    let entry = svc
+        .with_store(|s| s.queue_get("demo", n))?
+        .ok_or_else(|| anyhow!("missing entry"))?;
+    assert_eq!(entry.workflow.pending_merge, None);
+    svc.drive_now(Some("demo"), "test")?;
+    let refused = svc.recent_events(Some("demo"), 40)?;
+    assert_eq!(refused.iter().filter(|e| e.kind == "merge-refused").count(), 1);
+
+    // The owner merges the same commit by hand: Drover records it as an external merge only.
+    host.with_state(|s| {
+        s.refuse_merge = None;
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.state = "merged".into();
+        }
+    })?;
+    let report = svc.drive_now(Some("demo"), "test")?;
+    assert!(
+        acted(&report, "marked merged") && !acted(&report, "merged PR #"),
+        "{report:?}"
+    );
+    let events = svc.recent_events(Some("demo"), 40)?;
+    assert!(!events.iter().any(|e| e.kind == "ratchet-seeded"));
+    let merged = events.iter().filter(|e| e.kind == "merged").collect::<Vec<_>>();
+    assert_eq!(merged.len(), 1);
+    assert!(merged.first().is_some_and(|e| e.data.get("integration").is_none()));
+    assert!(host.with_state(|s| s.merged_prs.is_empty())?);
+    assert!(lanes.with_state(|s| s.spawned.is_empty())?);
+    Ok(())
+}
+
+fn add_better_row(svc: &crate::service::DroverService, issue: u64, sha: &str) -> Result<()> {
     use crate::ratchet::recipe::Better;
-    use crate::ratchet::store::{record_law_change, record_row, RowAt};
+    use crate::ratchet::store::{record_row, RowAt};
     use crate::ratchet::verdict::Row;
-
-    let (svc, host, _) = demo_service(RepoConfig::default())?;
-    let _ = ready_for_merge(&svc, &host, "Plain merge")?;
-    let r1 = svc.drive_now(Some("demo"), "test")?;
-    assert!(acted(&r1, "merged PR #") && !acted(&r1, "ratchet moved"), "{r1:?}");
-
-    let (n2, pr2) = ready_for_merge(&svc, &host, "Ratchet merge")?;
     let row = RowAt {
         row: Row {
             job: "perf".into(),
@@ -293,11 +436,24 @@ fn merge_reports_ratchet_moved_and_law_refusal_dedup() -> Result<()> {
             band_pct: 3.0,
             runs: 3,
         },
-        head_sha: pr2.head_sha.clone(),
+        head_sha: sha.to_string(),
         base_sha: "0".repeat(40),
         host: "mac".into(),
     };
-    svc.with_store(|s| record_row(s, "demo", n2, &row, "test"))?;
+    svc.with_store(|s| record_row(s, "demo", issue, &row, "test"))?;
+    Ok(())
+}
+
+#[test]
+fn merge_reports_ratchet_moved_and_law_refusal_dedup() -> Result<()> {
+    use crate::ratchet::store::record_law_change;
+    let (svc, host, _) = demo_service(RepoConfig::default())?;
+    let _ = ready_for_merge(&svc, &host, "Plain merge")?;
+    let r1 = svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&r1, "merged PR #") && !acted(&r1, "ratchet moved"), "{r1:?}");
+
+    let (n2, pr2) = ready_for_merge(&svc, &host, "Ratchet merge")?;
+    add_better_row(&svc, n2, &pr2.head_sha)?;
     let r2 = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r2, "ratchet moved idle-pass-mem"), "{r2:?}");
 

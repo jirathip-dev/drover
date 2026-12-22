@@ -1,6 +1,6 @@
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostIssue, HostPr};
+use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
 use anyhow::{anyhow, Context, Result};
 use drover_laws::merge::MayMerge;
 use serde::Deserialize;
@@ -305,7 +305,8 @@ impl RepoHost for ForgejoHost {
         Ok(())
     }
 
-    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+    fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
+        let pr_number = target.pr;
         let payload = json!({
             "Do": "squash",
             "head_commit_id": grant.head().to_string(),

@@ -1245,8 +1245,8 @@ mod lock_tests {
         fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
             self.inner.post_commit_status(sha, state, context, description)
         }
-        fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
-            self.inner.merge_pr(pr_number, grant)
+        fn merge_pr(&self, target: &crate::model::PendingMerge, grant: &MayMerge) -> Result<()> {
+            self.inner.merge_pr(target, grant)
         }
     }
 

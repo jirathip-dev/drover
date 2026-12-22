@@ -1582,7 +1582,7 @@ impl Store {
         Ok(!other_owner)
     }
 
-    fn queue_save_drive_in_tx(
+    pub(crate) fn queue_save_drive_in_tx(
         &self,
         fresh: &QueueEntry,
         entry: &QueueEntry,

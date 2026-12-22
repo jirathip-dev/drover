@@ -4,10 +4,34 @@ pub mod forgejo;
 pub mod github;
 
 use crate::config::{ProviderKind, RepoConfig};
-use crate::model::{CheckState, HostIssue, HostPr};
+use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
 use anyhow::Result;
 use drover_laws::merge::MayMerge;
 use serde_json::Value;
+
+/// A refused or unconfirmed merge needs fresh host state, not a rebase lane.
+#[derive(Debug)]
+pub(crate) struct MergeDeferred(pub String);
+
+impl std::fmt::Display for MergeDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeDeferred {}
+
+/// The host definitely refused a merge without landing anything: the saved merge intent is void.
+#[derive(Debug)]
+pub(crate) struct MergeRefused(pub String);
+
+impl std::fmt::Display for MergeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeRefused {}
 
 pub trait RepoHost: Send + Sync {
     fn provider_name(&self) -> &'static str;
@@ -42,7 +66,8 @@ pub trait RepoHost: Send + Sync {
     fn pr_diff(&self, number: u64) -> Result<String>;
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;
-    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()>;
+    /// Merge the reviewed `target` at the granted head. Success means the host confirmed that exact PR landed.
+    fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()>;
 }
 
 pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {

@@ -332,6 +332,14 @@ pub struct QueueEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMerge {
+    pub pr: u64,
+    pub head: String,
+    pub branch: String,
+    pub base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedInput {
     pub pr: u64,
     pub head: String,
@@ -388,6 +396,8 @@ pub struct WorkflowState {
     /// Head branch of an adopted or matched PR, when tracked (drover#122).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_head_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_merge: Option<PendingMerge>,
     /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_branch: Option<String>,
