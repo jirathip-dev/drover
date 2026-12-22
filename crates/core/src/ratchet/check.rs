@@ -34,6 +34,11 @@ pub trait Lab {
         let _ = (job, net);
         anyhow::bail!("network capture is not configured on this lab")
     }
+    /// Hand every measure a duplicate of the heavy command `lease` file, so a reservation outlives drover until the
+    /// measure exits. Default: ignore it, for labs that start no process.
+    fn hold_lease(&mut self, lease: std::fs::File) {
+        drop(lease);
+    }
     /// Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(None)

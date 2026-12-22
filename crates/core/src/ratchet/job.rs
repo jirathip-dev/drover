@@ -188,6 +188,8 @@ pub(crate) fn run(
     jcfg: &ScheduledJobConfig,
     actor: &str,
 ) -> Result<(String, String)> {
+    let permit = rcfg.command_pool.as_ref().map(|pool| pool.job("ratchet")).transpose()?;
+    let lease = permit.as_ref().map(|p| p.lease().try_clone()).transpose()?;
     let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
     run_with(
         svc,
@@ -195,7 +197,7 @@ pub(crate) fn run(
         rcfg,
         job,
         jcfg,
-        &ShellRunner::with_fixed_bugs(fixed_bugs),
+        &ShellRunner::with_fixed_bugs(fixed_bugs).leased(lease),
         actor,
     )
 }

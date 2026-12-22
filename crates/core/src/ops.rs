@@ -2498,7 +2498,7 @@ fn spawn_prepared_agent_job(
                 effort: prepared.effort,
                 account,
                 prompt: prepared.prompt,
-                env: ctx.rcfg.lane_env(),
+                env: ctx.rcfg.agent_env("job", None)?,
                 mcp_servers: prepared.mcp_servers,
             })
         });

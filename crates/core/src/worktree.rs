@@ -533,13 +533,17 @@ pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
 /// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
 /// has the repo's private names scrubbed.
 pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
-    let (ok, tail) = run_check_command(cwd, check_cmd, &cfg.lane_env())?;
+    let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
+    let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
+    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease)?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
 /// Run a repo job command and return `(ok, full_stdout, scrubbed_tail)` so JSONL item jobs are never truncated.
 pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
-    let (ok, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env())?;
+    let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
+    let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
+    let (ok, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease)?;
     Ok((ok, stdout, cfg.scrub(&tail)))
 }
 
@@ -556,18 +560,37 @@ fn check_script(check_cmd: &str) -> String {
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
 /// The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
+    run_check_command_leased(cwd, check_cmd, env, None)
+}
+
+/// [`run_check_command`] holding a heavy command lease: the check keeps a duplicate of the locked `lease` file (see
+/// [`crate::heavy::commands::leased_shell`]), so the reservation lasts as long as the check and its children run,
+/// even when drover itself exits first.
+pub(crate) fn run_check_command_leased(
+    cwd: &Path,
+    check_cmd: &str,
+    env: &BTreeMap<String, String>,
+    lease: Option<&std::fs::File>,
+) -> Result<(bool, String)> {
     // Synchronous checks (including mutation tests) can leave large copies behind on failure. Keep an explicit
     // repo TMPDIR caller-owned. Never sweep the system temp folder or change the parent process's environment.
     let mut check_env = env.clone();
     let _scratch = check_env::prepare(&mut check_env, cwd)?;
-    let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env)?;
+    let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease)?;
     Ok((ok, tail))
 }
 
-fn run_shell_command(cwd: &Path, cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String, String)> {
+fn run_shell_command(
+    cwd: &Path,
+    cmd: &str,
+    env: &BTreeMap<String, String>,
+    lease: Option<&std::fs::File>,
+) -> Result<(bool, String, String)> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
+    let (stdin, script) = crate::heavy::commands::leased_shell(&check_script(cmd), lease)?;
     let out = Command::new("sh")
-        .args(["-lc", &check_script(cmd)])
+        .args(["-lc", &script])
+        .stdin(stdin)
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
         .current_dir(cwd)

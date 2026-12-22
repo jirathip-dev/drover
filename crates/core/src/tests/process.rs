@@ -120,6 +120,7 @@ fn run_group_stdout_discards_stderr() -> Result<()> {
     let out = run_group_stdout(
         Command::new("sh").args(["-c", "head -c 4000000 /dev/zero >&2; echo out"]),
         Duration::from_secs(30),
+        std::process::Stdio::null(),
     )?;
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");

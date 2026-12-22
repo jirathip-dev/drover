@@ -1,6 +1,7 @@
 //! Cross-repo heavy build slots shared by `heavy = true` repos (#24).
 
 mod backlog;
+mod commands;
 
 use super::{finish, sample_entry};
 
@@ -100,7 +101,6 @@ impl Fleet {
         tweak_repo: impl Fn(&mut RepoConfig),
     ) -> Result<Self> {
         let mut repo = BTreeMap::new();
-        let mut hosts = BTreeMap::new();
         for (name, heavy) in [("app", true), ("big", true), ("web", false)] {
             let mut rcfg = RepoConfig {
                 provider: ProviderKind::Forgejo,
@@ -113,7 +113,6 @@ impl Fleet {
             };
             tweak_repo(&mut rcfg);
             repo.insert(name.to_string(), rcfg);
-            hosts.insert(name.to_string(), FakeHost::new());
         }
         let cfg = Config {
             max_heavy_in_flight: Some(max_heavy_in_flight),
@@ -121,6 +120,11 @@ impl Fleet {
             repo,
             ..Config::default()
         };
+        Self::configured(cfg)
+    }
+
+    fn configured(cfg: Config) -> Result<Self> {
+        let hosts: BTreeMap<_, _> = cfg.repo.keys().map(|name| (name.clone(), FakeHost::new())).collect();
         let lanes = Arc::new(FakeLaneRunner::new());
         let worktrees = Arc::new(HeavyWorktree::default());
         let by_slug = hosts.clone();

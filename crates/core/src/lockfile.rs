@@ -58,17 +58,27 @@ const MAX_PAUSE: Duration = Duration::from_millis(250);
 /// Takes the exclusive advisory lock on `file`, polling until it is free or `wait` has passed. `Ok(false)` means
 /// another holder still had it at the deadline; `wait` of zero tries exactly once.
 pub(crate) fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + wait;
+    wait_within(wait, || match file.try_lock() {
+        Ok(()) => Ok(Some(())),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
+    })
+    .map(|slot| slot.is_some())
+}
+
+pub(crate) fn wait_within<T, E>(
+    wait: Duration,
+    mut attempt: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    let start = Instant::now();
     let mut pause = Duration::from_millis(10);
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(true),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => return Err(e),
+        if let Some(value) = attempt()? {
+            return Ok(Some(value));
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = wait.saturating_sub(start.elapsed());
         if left.is_zero() {
-            return Ok(false);
+            return Ok(None);
         }
         std::thread::sleep(pause.min(left));
         pause = (pause * 2).min(MAX_PAUSE);

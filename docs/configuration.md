@@ -115,6 +115,58 @@ dependency override would let it pass its repo's `max_in_flight`. Review, verify
 take a slot. `GET /api/v1/status` reports `heavy: {active, max, holders}` (plus flat `heavy_in_flight` /
 `heavy_cap`), and each repo's `heavy` and `max_rounds`.
 
+### Command limits for heavy repos
+
+Opt in on one host only after verifying that every participating agent can use the wrappers.
+
+```toml
+heavy_commands = true
+max_heavy_in_flight = 4
+
+[repo.example]
+provider = "anvil"
+slug = "example"
+heavy = true
+max_in_flight = 3
+```
+
+With this option, the host counts command trees. A lane can read, edit or review independently of the
+four builds. Its own `max_in_flight` still applies. The default command limit is four when both limit
+settings are absent. The older `max_heavy` still supplies a limit if present. A zero limit prevents new
+heavy work. There is no overflow, including for `max_heavy_checks`. A check waiting for a slot can
+defer to a later tick without a failed status or another fix round. Checks and fixes take priority.
+Once two priority commands start, the oldest waiting ordinary command gets the next turn.
+
+Lane environments prepend wrappers for Cargo, nextest, Clippy, rustc, Swift, xcodebuild, xcrun,
+Gatekeeper, npm, pnpm, Yarn, Bun, Vitest and tsc. Version and help probes can run immediately.
+A nested tool in a live command tree uses the same reservation. A scheduled heavy job or a PR
+check, including its retries and ratchet work, holds one reservation. That command keeps the reservation
+on file descriptor 8 with stdin reset to `/dev/null`, so it stays held until the build exits even if
+Drover stops first. Any descendant that keeps an inherited lease descriptor also keeps the slot. This includes
+a background child left by a command that exited normally. The slot is freed when the last copy closes. A
+long-lived tool daemon first started by a heavy command (for example an sccache, Gradle or Bazel server, a watch
+mode or a build service) can hold the slot after the real build exits, until that daemon stops. Start such daemons
+outside heavy commands, or stop them, when status shows a finished command still active. `lsof` on the
+`lease-N.lock` file in the `.heavy` directory next to the state database lists the holders. Agent commands wait for up to
+30 minutes. A timeout returns an error and never starts an extra command. A process that exits
+releases its file lock. The next reader discards stale queue records.
+
+Use `drover heavy status` to see active and waiting commands, role, repo, issue, process ID and
+seconds spent waiting. The same data is in `heavy.commands` on the status endpoint. For a tool
+outside the wrapper list run `drover heavy run --repo example --wait-secs 300 -- ./build.sh`.
+Subcommands can use their own parallelism. Set suitable thread counts inside each build.
+
+Use a single local absolute state database path for all processes. Before either switching modes
+or changing that path, drain existing checks, jobs and agents. Restart Drover and start new sessions.
+Verify tool resolution in each provider's real shell, including login shells, then hold a build,
+inspect status and check that another repo waits at the cap. Measure free disk, memory pressure
+and wait times before increasing it. Absolute tool paths, tools that discard the environment,
+and providers that reset PATH can bypass wrappers. On a macOS trial host, non-login zsh, bash
+and sh and login bash found every wrapper tested (cargo, rustc, xcrun, swift, npm and pnpm). Login zsh
+found only cargo and rustc, and login sh found none. Drover does not edit shell startup files, so keep
+lane limits in effect on hosts that cannot cover those paths. To roll back, drain the host, set `heavy_commands = false`, restore the
+previous lane cap and start fresh sessions. Existing repos keep their lane behavior by default.
+
 ### Finishing a PR backlog
 
 For a trial, set `finish_prs_first = true` on one heavy repo with a positive

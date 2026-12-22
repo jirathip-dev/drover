@@ -54,6 +54,18 @@ pub trait WorktreeManager: Send + Sync {
     /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
 
+    /// [`Self::run_checks`] holding the heavy command `lease` file: a real check inherits it so the reservation
+    /// outlives drover until the check exits. Default: ignore the lease, for managers that start no process.
+    fn run_checks_leased(
+        &self,
+        cwd: &Path,
+        check_cmd: &str,
+        env: &BTreeMap<String, String>,
+        _lease: Option<&std::fs::File>,
+    ) -> Result<(bool, String)> {
+        self.run_checks(cwd, check_cmd, env)
+    }
+
     /// The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
 
@@ -190,6 +202,16 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         run_check_command(cwd, check_cmd, env)
+    }
+
+    fn run_checks_leased(
+        &self,
+        cwd: &Path,
+        check_cmd: &str,
+        env: &BTreeMap<String, String>,
+        lease: Option<&std::fs::File>,
+    ) -> Result<(bool, String)> {
+        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease)
     }
 
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
@@ -665,7 +687,7 @@ impl LaneCtx<'_> {
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
-        let mut env = cfg.lane_env();
+        let mut env = cfg.agent_env(role, Some(issue))?;
         if role == "verify" {
             crate::har::clear_har_files(&cwd);
             env.insert(
@@ -3439,7 +3461,7 @@ pub(crate) fn drive_repo_with_context(
                 // Share the daemon's one local worker across all repos. Revisit waiting checks in
                 // scheduler order after giving every ready non-check action a chance.
                 if turn.checking.is_some() && cfg.check_cmd.is_some() {
-                    checks::wait(store, entry, &expected_pr, heavy_tracker.bypassed_by_check(entry))?;
+                    checks::wait(store, entry, &expected_pr, checks::WORKER_WAIT, &heavy_tracker)?;
                     continue;
                 }
                 if turn.background && !turn.check_pass && heavy.as_deref().is_none_or(HeavySlots::allows_overflow) {
@@ -3494,22 +3516,12 @@ pub(crate) fn drive_repo_with_context(
                     continue;
                 };
                 if turn.checking.is_some() {
-                    checks::wait(store, entry, &expected_pr, heavy_tracker.bypassed_by_check(entry))?;
+                    checks::wait(store, entry, &expected_pr, checks::WORKER_WAIT, &heavy_tracker)?;
                     continue;
                 }
                 if heavy.as_deref().is_some_and(|slots| !slots.can_run_check()) {
                     turn.waiting.heavy = true;
-                    // A check command will build: in a heavy repo it needs a free slot or an overflow check pass.
-                    if heavy_tracker.bypassed_by_check(entry) {
-                        entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
-                    }
-                    if entry.waiting.as_deref() != Some(HEAVY_WAIT)
-                        || entry.workflow.heavy_bypasses != loaded_heavy_bypasses
-                    {
-                        entry.waiting = Some(HEAVY_WAIT.into());
-                        entry.updated_at = Store::now_ts();
-                        store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
-                    }
+                    checks::wait(store, entry, &expected_pr, HEAVY_WAIT, &heavy_tracker)?;
                     continue;
                 }
                 if heavy.is_some() {
@@ -3579,7 +3591,12 @@ pub(crate) fn drive_repo_with_context(
                         entry.issue
                     ));
                 } else {
-                    let result = check.run(cfg, store, worktrees, actor)?;
+                    let Some(result) = check.run(cfg, store, worktrees, actor, std::time::Duration::ZERO)? else {
+                        entry.waiting = Some(check.capacity_wait());
+                        entry.updated_at = Store::now_ts();
+                        store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
+                        continue;
+                    };
                     check.publish(result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)?;
                 }
             }

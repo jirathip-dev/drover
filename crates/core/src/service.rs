@@ -79,7 +79,8 @@ struct ConfigState {
 }
 
 impl ConfigState {
-    fn new(config: Config) -> Self {
+    fn new(mut config: Config) -> Self {
+        crate::heavy::commands::configure(&mut config, None);
         let configured_providers = configured_providers_of(&config);
         Self {
             config: Arc::new(config),
@@ -1014,6 +1015,8 @@ impl DroverService {
             };
             Ok((cached_gen, snap))
         })?;
+        snapshot.heavy.refresh_commands(&cfg_all)?;
+        snapshot.heavy_in_flight = snapshot.heavy.active;
         if let Ok(Some(active)) = self.ci.current() {
             active.account(&mut snapshot.heavy);
             snapshot.heavy_in_flight = snapshot.heavy.active;

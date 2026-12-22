@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Limit heavy commands across participating repos independently of open agent sessions with the
+  opt-in `heavy_commands` setting and inspect wait times using `drover heavy status` (#219).
+
 - `drover-laws` now holds the stage statechart, overlap wait order, HAR public-tracker isolation and ratchet idea
   placement, each proven with Kani on every PR (24 proofs in `local/kani-invariants`, alongside the three
   separate law gates). Core calls these laws directly (#169).

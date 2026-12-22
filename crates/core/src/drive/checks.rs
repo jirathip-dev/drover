@@ -31,7 +31,7 @@ impl Reservation {
             pr: check.pr,
             branch: check.branch.clone(),
             head: check.head.clone(),
-            heavy: cfg.heavy,
+            heavy: cfg.heavy && cfg.command_pool.is_none(),
             overflow: check.overflow,
         }
     }
@@ -55,10 +55,10 @@ impl Reservation {
     }
 }
 
-/// Wait reason prefix for a check whose worker failed before producing a result. It is retried after the
-/// repository's other ready checks.
 const RUNNING: &str = "checks running";
+pub(super) const WORKER_WAIT: &str = "waiting for local check worker";
 
+/// Wait reason prefix for a check whose worker failed before producing a result.
 pub(crate) const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
 
 pub(super) fn is_errored(entry: &QueueEntry) -> bool {
@@ -106,23 +106,22 @@ pub(super) fn branch_refusal(
     }
 }
 
-/// Park a check behind the busy worker. `bypassed` means a later fast-path check took this tick's heavy check
-/// pass, which counts toward the anti-starvation limit exactly as when the heavy slots themselves are full.
+/// Deferring a check for capacity preserves its retry and counts any fast-path bypass.
 pub(super) fn wait(
     store: StoreAccess<'_>,
     entry: &mut QueueEntry,
     expected: &ExpectedPrState,
-    bypassed: bool,
+    reason: &str,
+    tracker: &super::HeavyTickTracker,
 ) -> Result<()> {
-    const WAIT: &str = "waiting for local check worker";
+    let bypassed = tracker.bypassed_by_check(entry);
     if bypassed {
         entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
     }
-    // Keep the error marker so the entry stays behind the repository's other ready checks.
     let errored = is_errored(entry);
-    if bypassed || (!errored && (entry.waiting.as_deref() != Some(WAIT) || !expected.matches(entry))) {
+    if bypassed || (!errored && (entry.waiting.as_deref() != Some(reason) || !expected.matches(entry))) {
         if !errored {
-            entry.waiting = Some(WAIT.into());
+            entry.waiting = Some(reason.into());
         }
         entry.updated_at = Store::now_ts();
         store.with(|s| s.queue_save_drive_expected(entry, expected))?;
@@ -177,24 +176,61 @@ impl Check {
         }
     }
 
+    pub(super) fn capacity_wait(&self) -> String {
+        let wait = crate::heavy::commands::WAIT;
+        if self.retry {
+            format!("{ERROR_WAIT}: {wait}")
+        } else {
+            wait.into()
+        }
+    }
+
+    pub(crate) fn defer_capacity(&self, store: StoreAccess<'_>) -> Result<()> {
+        let expected = ExpectedPrState::from_entry(&self.entry);
+        store.with(|s| {
+            s.queue_replace_check_wait(
+                &self.entry.repo,
+                self.entry.issue,
+                &expected,
+                RUNNING,
+                &self.capacity_wait(),
+            )
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn run(
         &self,
         cfg: &RepoConfig,
         store: StoreAccess<'_>,
         worktrees: &dyn WorktreeManager,
         actor: &str,
-    ) -> Result<ResultAtHead> {
-        let env = cfg.lane_env();
-        let (mut ok, mut tail) = worktrees.run_checks(&self.cwd, &self.command, &env)?;
+        wait: std::time::Duration,
+    ) -> Result<Option<ResultAtHead>> {
+        let mut env = cfg.lane_env();
+        let permit = if let Some(pool) = &cfg.command_pool {
+            let Some(permit) = pool.check(self.entry.issue, wait)? else {
+                return Ok(None);
+            };
+            permit.mark(&mut env);
+            Some(permit)
+        } else {
+            None
+        };
+        let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
+        let (mut ok, mut tail) = worktrees.run_checks_leased(&self.cwd, &self.command, &env, lease)?;
         for _ in 0..cfg.ci_flaky_retries {
             if ok {
                 break;
             }
-            (ok, tail) = worktrees.run_checks(&self.cwd, &self.command, &env)?;
+            (ok, tail) = worktrees.run_checks_leased(&self.cwd, &self.command, &env, lease)?;
         }
         let ratchet = if ok {
             let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
             let mut lab = worktrees.ratchet_lab(cfg, &self.cwd, bugs);
+            if let (Some(lab), Some(lease)) = (lab.as_deref_mut(), lease) {
+                lab.hold_lease(lease.try_clone()?);
+            }
             let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
             if outcome.ran && !outcome.ok() {
                 ok = false;
@@ -204,11 +240,11 @@ impl Check {
         } else {
             None
         };
-        Ok(ResultAtHead {
+        Ok(Some(ResultAtHead {
             ok,
             tail: cfg.scrub(&tail),
             ratchet,
-        })
+        }))
     }
 
     /// A removed, parked or re-adopted entry and a change to the PR invalidate the result.

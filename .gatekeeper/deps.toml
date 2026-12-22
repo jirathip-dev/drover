@@ -9,6 +9,7 @@ farrier-service = "launchd/systemd plists for `drover timer` and the self-update
 hkdf = "Web Push RFC 8291 key derivation (#10)"
 p256 = "Web Push ECDH and ES256 VAPID signatures (#10)"
 rusqlite = "required workspace dependency (rusqlite)"
+rustix = "Preserve the heavy command lease across exec without unsafe code (#219)"
 serde = "required workspace dependency (serde)"
 serde_json = "required workspace dependency (serde_json)"
 sha2 = "required workspace dependency (sha2)"

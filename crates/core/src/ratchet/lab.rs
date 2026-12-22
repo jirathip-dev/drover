@@ -15,13 +15,22 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(crate) struct ShellRunner {
     fixed_bugs: Option<BTreeSet<u64>>,
+    /// A heavy command lease each measure keeps (see [`crate::heavy::commands::leased_shell`]) until it exits.
+    lease: Option<std::fs::File>,
 }
 
 impl ShellRunner {
     pub(crate) fn with_fixed_bugs(fixed_bugs: BTreeSet<u64>) -> Self {
         Self {
             fixed_bugs: Some(fixed_bugs),
+            lease: None,
         }
+    }
+
+    /// Hand each measure a duplicate of the locked heavy command `lease` file.
+    pub(crate) fn leased(mut self, lease: Option<std::fs::File>) -> Self {
+        self.lease = lease;
+        self
     }
 }
 
@@ -36,13 +45,14 @@ impl ShellRunner {
                 return result;
             }
         }
+        let (stdin, script) = crate::heavy::commands::leased_shell(cmd, self.lease.as_ref())?;
         let mut command = Command::new("sh");
-        command.args(["-c", cmd]).current_dir(cwd).envs(env.iter().copied());
+        command.args(["-c", &script]).current_dir(cwd).envs(env.iter().copied());
         if let Some(ref bugs) = self.fixed_bugs {
             command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
         }
         // stderr is never read, so it goes to /dev/null rather than growing in memory under a noisy build.
-        let out = crate::process::run_group_stdout(&mut command, budget).map_err(|e| {
+        let out = crate::process::run_group_stdout(&mut command, budget, stdin).map_err(|e| {
             if crate::process::is_timeout(&e) {
                 anyhow!("measure `{cmd}` ran past its budget of {}s", budget.as_secs())
             } else {
@@ -287,6 +297,8 @@ pub(crate) struct GitLab {
     base: Option<String>,
     base_dir: Option<PathBuf>,
     fixed_bugs: Option<BTreeSet<u64>>,
+    /// The heavy command lease the check holds, inherited by every measure (see [`ShellRunner::leased`]).
+    lease: Option<std::fs::File>,
 }
 
 impl GitLab {
@@ -300,7 +312,12 @@ impl GitLab {
             base: None,
             base_dir: None,
             fixed_bugs: None,
+            lease: None,
         }
+    }
+
+    fn shared_lease(&self) -> Result<Option<std::fs::File>> {
+        Ok(self.lease.as_ref().map(std::fs::File::try_clone).transpose()?)
     }
 
     /// Filter `bug-tests` counts to merged `--repro` / `bug`-labelled issues from drover's event log.
@@ -336,6 +353,10 @@ impl GitLab {
 }
 
 impl Lab for GitLab {
+    fn hold_lease(&mut self, lease: std::fs::File) {
+        self.lease = Some(lease);
+    }
+
     fn base_sha(&mut self) -> Result<String> {
         if let Some(sha) = &self.base {
             return Ok(sha.clone());
@@ -393,6 +414,7 @@ impl Lab for GitLab {
         };
         let runner = ShellRunner {
             fixed_bugs: self.fixed_bugs.clone(),
+            lease: self.shared_lease()?,
         };
         measure::interleaved(&runner, &base, &self.head, metric, &drover_exe(), limits)
     }
@@ -413,7 +435,7 @@ impl Lab for GitLab {
             left_secs: &left_secs,
         };
         measure::interleaved_network(
-            &ShellRunner::default(),
+            &ShellRunner::default().leased(self.shared_lease()?),
             &base,
             &self.head,
             job,
