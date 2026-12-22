@@ -1,3 +1,5 @@
+mod check_env;
+
 use crate::config::{ProviderKind, RepoConfig};
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
@@ -440,12 +442,7 @@ pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, Str
     // Synchronous checks (including mutation tests) can leave large copies behind on failure. Keep an explicit
     // repo TMPDIR caller-owned. Never sweep the system temp folder or change the parent process's environment.
     let mut check_env = env.clone();
-    let scratch = (!env.contains_key("TMPDIR"))
-        .then(|| crate::scratch::ScratchDir::new("ci"))
-        .transpose()?;
-    if let Some(dir) = &scratch {
-        check_env.insert("TMPDIR".into(), dir.display().to_string());
-    }
+    let _scratch = check_env::prepare(&mut check_env, cwd)?;
     let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env)?;
     Ok((ok, tail))
 }
@@ -696,7 +693,8 @@ mod check_path_tests {
             let (ok, tail) = run_check_command(&cwd, &cmd, &env)?;
             assert_eq!(ok, code == 0);
             let dir = Path::new(tail.trim());
-            assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(dir.is_absolute());
+            assert_eq!(dir.parent(), crate::scratch::ScratchDir::for_check()?.parent());
             assert!(!dir.exists(), "{tail}");
         }
         let env = BTreeMap::from([("TMPDIR".into(), cwd.display().to_string())]);

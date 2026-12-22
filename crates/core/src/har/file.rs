@@ -17,6 +17,7 @@ use crate::host::RepoHost;
 use crate::model::HostIssue;
 use crate::service::DroverService;
 use anyhow::{bail, Result};
+use drover_laws::public_guard::{may_file, must_hold, PeerFinding, PeerKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -112,21 +113,43 @@ fn build_repro_body(finding: &HarFinding, entry_json: &str, capture_cmd: Option<
 
 /// True when `finding` must be held off a public tracker (`PUBLIC_FINDING`): either it is itself a security
 /// finding, its redacted path would disclose a path secret, or its endpoint metadata would disclose a
-/// co-occurring `UnknownHost` or `MixedContent` finding.
+/// co-occurring `UnknownHost` or `MixedContent` finding. The decision is the Kani-verified
+/// `drover_laws::public_guard::must_hold`, evaluated lazily: security and redacted findings return before any
+/// peer is looked at, and peers are checked one at a time, stopping at the first that discloses.
 fn should_hold_public(finding: &HarFinding, batch: &[(HarFinding, Option<String>)]) -> bool {
-    if finding.class().is_security() || finding.path.contains(super::scrub::REDACTED) {
-        return true;
+    must_hold(finding.class().is_security(), finding.path.as_bytes(), &[])
+        || batch
+            .iter()
+            .filter_map(|(other, _)| peer_finding(finding, other))
+            .any(|peer| must_hold(false, &[], &[peer]))
+}
+
+/// `other` as a [`PeerFinding`] of `finding`, or `None` when it is on another endpoint and so can never disclose
+/// anything (the law's `discloses` is false whenever `same_endpoint` is false). Path templates are only
+/// normalized for same-endpoint `MixedContent` peers whose raw path differs.
+fn peer_finding(finding: &HarFinding, other: &HarFinding) -> Option<PeerFinding> {
+    #[cfg(test)]
+    tests::PEER_EVALS.with(|n| n.set(n.get().saturating_add(1)));
+    if other.screen != finding.screen || other.host != finding.host {
+        return None;
     }
-    batch.iter().any(|(other, _)| {
-        if other.screen != finding.screen || other.host != finding.host {
-            return false;
-        }
-        match other.kind {
-            Unsafe::UnknownHost => true,
-            Unsafe::MixedContent => other.path == finding.path || normalize_path_template(&other.path) == finding.path,
-            _ => false,
-        }
+    let kind = match other.kind {
+        Unsafe::UnknownHost => PeerKind::UnknownHost,
+        Unsafe::MixedContent => PeerKind::MixedContent {
+            same_path: other.path == finding.path || normalize_path_template(&other.path) == finding.path,
+        },
+        _ => PeerKind::Other,
+    };
+    Some(PeerFinding {
+        same_endpoint: true,
+        kind,
     })
+}
+
+/// Whether `finding` may be posted to the repo's tracker: always on a private one (the hold check is skipped
+/// entirely), only unheld on a public one.
+fn may_file_finding(is_public: bool, finding: &HarFinding, batch: &[(HarFinding, Option<String>)]) -> bool {
+    !is_public || may_file(is_public, should_hold_public(finding, batch))
 }
 
 fn assert_no_public_leak(title: &str, body: &str) -> Result<()> {
@@ -178,9 +201,7 @@ pub(crate) fn file_findings_with_access(
         return Ok(Vec::new());
     }
     let is_public = rcfg.provider == ProviderKind::Github;
-    let needs_host_lookup = findings
-        .iter()
-        .any(|(f, _)| !(is_public && should_hold_public(f, findings)));
+    let needs_host_lookup = findings.iter().any(|(f, _)| may_file_finding(is_public, f, findings));
     let mut open_issues = if needs_host_lookup {
         host.list_issues(true)?
     } else {
@@ -197,15 +218,15 @@ pub(crate) fn file_findings_with_access(
 
     let mut out = Vec::with_capacity(findings.len());
     for (finding, capture_cmd) in findings {
-        if is_public && should_hold_public(finding, findings) {
-            out.push(hold_public_finding(repo, rcfg, store, finding, actor)?);
-        } else {
+        if may_file_finding(is_public, finding, findings) {
             out.push(file_one_finding(
                 &ctx,
                 &mut open_issues,
                 finding,
                 capture_cmd.as_deref(),
             )?);
+        } else {
+            out.push(hold_public_finding(repo, rcfg, store, finding, actor)?);
         }
     }
     Ok(out)
@@ -226,7 +247,7 @@ fn deliver_best_effort_finding(
     capture_cmd: Option<&str>,
     out: &mut BestEffortFiling,
 ) {
-    let outcome = if ctx.is_public && should_hold_public(finding, all_findings) {
+    let outcome = if !may_file_finding(ctx.is_public, finding, all_findings) {
         hold_public_finding(ctx.repo, ctx.rcfg, ctx.store, finding, ctx.actor)
             .map_err(|err| format!("holding HAR finding ({}): {err:#}", finding.kind.kind_slug()))
     } else if let Some(issues) = open_issues.as_mut() {
@@ -263,9 +284,7 @@ pub(crate) fn file_findings_best_effort_detailed(
         return out;
     }
     let is_public = rcfg.provider == ProviderKind::Github;
-    let needs_host_lookup = findings
-        .iter()
-        .any(|(f, _)| !(is_public && should_hold_public(f, findings)));
+    let needs_host_lookup = findings.iter().any(|(f, _)| may_file_finding(is_public, f, findings));
     let mut open_issues = if needs_host_lookup {
         match host.list_issues(true) {
             Ok(issues) => Some(issues),
@@ -467,4 +486,117 @@ fn hold_public_finding(
         deduped,
         held_public: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Peer evaluations made by [`peer_finding`] on this thread, so tests can pin the hold check's cost.
+        pub(super) static PEER_EVALS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn finding(kind: Unsafe, screen: &str, host: &str, path: &str) -> HarFinding {
+        HarFinding {
+            kind,
+            screen: screen.into(),
+            host: host.into(),
+            path: path.into(),
+            entry: String::new(),
+        }
+    }
+
+    fn perf(path: &str) -> HarFinding {
+        finding(
+            Unsafe::NPlusOne {
+                method: "GET".into(),
+                count: 5,
+            },
+            "home",
+            "a.example",
+            path,
+        )
+    }
+
+    fn evals_for_all(is_public: bool, batch: &[(HarFinding, Option<String>)]) -> (usize, usize) {
+        PEER_EVALS.with(|n| n.set(0));
+        let filed = batch
+            .iter()
+            .filter(|(f, _)| may_file_finding(is_public, f, batch))
+            .count();
+        (filed, PEER_EVALS.with(Cell::get))
+    }
+
+    #[test]
+    fn large_security_only_batch_never_evaluates_peers() {
+        let batch: Vec<(HarFinding, Option<String>)> = (0..5_000)
+            .map(|i| {
+                (
+                    finding(Unsafe::UnknownHost, "home", &format!("h{i}.example"), "/x"),
+                    None,
+                )
+            })
+            .collect();
+        assert_eq!(
+            evals_for_all(true, &batch),
+            (0, 0),
+            "public: every finding held, no peer work"
+        );
+        assert_eq!(
+            evals_for_all(false, &batch),
+            (5_000, 0),
+            "private: every finding filed, no peer work"
+        );
+    }
+
+    #[test]
+    fn redacted_path_is_held_without_evaluating_peers() {
+        let batch = vec![(perf("/u/<redacted>"), None)];
+        assert_eq!(evals_for_all(true, &batch), (0, 0));
+    }
+
+    #[test]
+    fn peer_scan_stops_at_the_first_disclosing_peer() {
+        let perf = perf("/api");
+        let batch = vec![
+            (perf.clone(), None),
+            (finding(Unsafe::UnknownHost, "home", "a.example", "/other"), None),
+            (finding(Unsafe::UnknownHost, "home", "a.example", "/third"), None),
+        ];
+        PEER_EVALS.with(|n| n.set(0));
+        assert!(!may_file_finding(true, &perf, &batch));
+        assert_eq!(PEER_EVALS.with(Cell::get), 2);
+    }
+
+    #[test]
+    fn hold_decision_matches_the_law_over_the_full_peer_list() {
+        let perf = perf("/api");
+        let cases: Vec<Vec<HarFinding>> = vec![
+            vec![perf.clone()],
+            vec![perf.clone(), finding(Unsafe::UnknownHost, "other", "a.example", "/api")],
+            vec![perf.clone(), finding(Unsafe::UnknownHost, "home", "b.example", "/api")],
+            vec![
+                perf.clone(),
+                finding(Unsafe::MixedContent, "home", "a.example", "/elsewhere"),
+            ],
+            vec![perf.clone(), finding(Unsafe::MixedContent, "home", "a.example", "/api")],
+            vec![perf.clone(), finding(Unsafe::UnknownHost, "home", "a.example", "/x")],
+        ];
+        for case in cases {
+            let batch: Vec<(HarFinding, Option<String>)> = case.into_iter().map(|f| (f, None)).collect();
+            let peers: Vec<PeerFinding> = batch
+                .iter()
+                .map(|(other, _)| {
+                    peer_finding(&perf, other).unwrap_or(PeerFinding {
+                        same_endpoint: false,
+                        kind: PeerKind::Other,
+                    })
+                })
+                .collect();
+            let law = must_hold(perf.class().is_security(), perf.path.as_bytes(), &peers);
+            assert_eq!(should_hold_public(&perf, &batch), law, "{batch:?}");
+        }
+    }
 }

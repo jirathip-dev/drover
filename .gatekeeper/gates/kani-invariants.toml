@@ -1,4 +1,4 @@
-about = "Kani formal proofs for drover-laws invariants (liveness, heavy slots, flow guards, ratchet verdict/goals, issue completeness)"
+about = "Kani formal proofs for drover-laws invariants (liveness, heavy slots, flow guards, ratchet verdict/goals/placement, issue completeness, stage statechart, overlap order, public-tracker isolation)"
 fix = "Kani found a counterexample in drover-laws: fix the decision kernel under crates/laws/src/, not the proof"
 budget_secs = 120
 setup = ["rust"]
@@ -11,5 +11,9 @@ paths = [
   "crates/laws/src/heavy.rs",
   "crates/laws/src/flow_guard.rs",
   "crates/laws/src/ratchet.rs",
+  "crates/laws/src/stage.rs",
+  "crates/laws/src/overlap.rs",
+  "crates/laws/src/public_guard.rs",
+  "crates/laws/src/queue.rs",
   "crates/laws/src/invariants_proofs/**",
 ]

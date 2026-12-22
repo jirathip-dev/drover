@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `drover-laws` now holds the stage statechart, overlap wait order, HAR public-tracker isolation and ratchet idea
+  placement, each proven with Kani on every PR (24 proofs in `local/kani-invariants`, alongside the three
+  separate law gates). Core calls these laws directly (#169).
+
 - Drive checks available space before starting heavy builds and checks. It can reclaim old, ignored Cargo
   incremental caches and defer new work until the configurable disk reserve recovers (#189).
 
@@ -28,6 +32,8 @@ All notable changes to this project are documented here. The format follows
   A lane rewrite of the gate file counts even when its text matches drive's last copy (#50).
 
 ### Fixed
+
+- Keep the compiler cache usable after a check finishes and shorten macOS check paths for test sockets (#236).
 
 - Pin Anvil merges to the approved commit and defer unconfirmed merges without opening a fix lane (#201).
 - GitHub CI checks the entire staging push and shows the result of each gate in the run summary (#223).

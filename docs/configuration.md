@@ -250,4 +250,9 @@ leaves the worktree budget and the 85% warning in effect.
 
 Synchronous checks, including nightly mutation tests, get a private temporary directory that is removed when
 the command returns, even on failure. An explicit `TMPDIR` in the repository environment stays caller-owned.
-Drover never sweeps the host's temporary directory.
+On macOS Drover shortens long scratch roots to leave room for nested Unix sockets. Drover restores the
+parent's temporary directory for the `sccache` server, including restarts during the check, wherever Cargo
+already runs it: by name on `PATH`, or as an absolute path in `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER`.
+It never changes which wrapper Cargo selects, so a nested project keeps its own. An absolute `sccache` path in a
+Cargo config file is not intercepted; write `rustc-wrapper = "sccache"` there instead. Drover never sweeps the
+host's temporary directory.

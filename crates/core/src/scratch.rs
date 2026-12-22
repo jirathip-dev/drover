@@ -8,6 +8,19 @@ pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     pub(crate) fn new(label: &str) -> io::Result<Self> {
+        Self::in_dir(&std::env::temp_dir(), label)
+    }
+
+    pub(crate) fn for_check() -> io::Result<Self> {
+        // Test servers append their own paths. Darwin limits a Unix socket path to 103 bytes.
+        #[cfg(target_os = "macos")]
+        if std::env::temp_dir().canonicalize()?.as_os_str().len() > 32 {
+            return Self::in_dir(Path::new("/tmp"), "ci");
+        }
+        Self::new("ci")
+    }
+
+    fn in_dir(base: &Path, label: &str) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if Path::new(label).file_name() != Some(label.as_ref()) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -15,7 +28,6 @@ impl ScratchDir {
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        let base = std::env::temp_dir();
         loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("drv-{}-{seq}-{label}", std::process::id()));
