@@ -1,6 +1,8 @@
 //! GitHub mirror watch (#9): read GitHub Actions runs on watched mirrors, file an Anvil `nightly` bug when a
 //! watched workflow goes red on the integration branch or `main`, and publish GitHub Releases for local tags.
 
+mod capacity;
+
 use crate::config::{Config, MirrorConfig, RepoConfig};
 use crate::model::EventRecord;
 use crate::ops::{bare_branch_sha, resolve_mirror_branches};
@@ -23,7 +25,8 @@ const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
 /// Event kinds that hold the watch's durable state (handled red runs, release baselines, attempts, outcomes and
 /// failures).
-const STATE_KINDS: [&str; 5] = [
+const STATE_KINDS: [&str; 6] = [
+    "mirror-ci-capacity",
     "mirror-ci-red",
     "release-baseline",
     "release-create-attempt",
@@ -71,7 +74,7 @@ pub struct MirrorWatchReport {
     pub kind: String,
     /// `<workflow>@<branch>` for CI watches, the tag for releases.
     pub target: String,
-    /// `green`, `filed`, `open`, `seen`, `published`, `skipped`, `pending` or `error`.
+    /// `green`, `capacity`, `filed`, `open`, `seen`, `published`, `skipped`, `pending` or `error`.
     pub status: String,
     pub detail: String,
 }
@@ -102,6 +105,8 @@ pub fn github_slug(url: &str) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 struct GhRun {
     database_id: u64,
+    #[serde(default)]
+    attempt: u64,
     #[serde(default)]
     workflow_name: String,
     #[serde(default)]
@@ -142,7 +147,7 @@ fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, kind: &str, m: &Mirror
     }
     args.extend(strs(&[
         "--json",
-        "databaseId,workflowName,status,conclusion,headSha,url",
+        "databaseId,attempt,workflowName,status,conclusion,headSha,url",
     ]));
     let raw = gh.gh(&args)?;
     serde_json::from_str(&raw).with_context(|| format!("parsing `gh run list` for {slug}@{branch}"))
@@ -180,11 +185,16 @@ fn issue_title(repo: &str, workflow: &str, branch: &str) -> String {
     format!("nightly: {repo} `{workflow}` failed on {branch}")
 }
 
-fn run_seen(events: &[EventRecord], slug: &str, run_id: u64) -> bool {
+/// Reruns share the run ID, so a red event only covers its own attempt. Events written before attempts were
+/// recorded carry none and cover the first attempt, so an upgrade never refiles it but a rerun gets a fresh look.
+fn run_seen(events: &[EventRecord], slug: &str, run: &GhRun) -> bool {
     events.iter().any(|e| {
         e.kind == "mirror-ci-red"
             && e.data.get("mirror").and_then(|v| v.as_str()) == Some(slug)
-            && e.data.get("run_id").and_then(serde_json::Value::as_u64) == Some(run_id)
+            && e.data.get("run_id").and_then(serde_json::Value::as_u64) == Some(run.database_id)
+            // An unknown attempt (0) counts as the first, the same as a legacy event.
+            && e.data.get("attempt").map_or(Some(1), serde_json::Value::as_u64).map(|a| a.max(1))
+                == Some(run.attempt.max(1))
     })
 }
 
@@ -340,8 +350,30 @@ impl Pass<'_> {
 
     fn red_run(&mut self, slug: &str, kind: &str, branch: &str, run: &GhRun) -> Result<()> {
         let target = format!("{}@{branch}", run.workflow_name);
-        if run_seen(&self.events, slug, run.database_id) {
+        if run_seen(&self.events, slug, run) {
             self.report(slug, kind, &target, "seen", run.url.clone());
+            return Ok(());
+        }
+        // Reruns share the run ID. A capacity event must never mask a subsequent failed attempt.
+        let shortage = self.events.iter().any(|event| {
+            event.kind == "mirror-ci-capacity"
+                && event.data.get("mirror").and_then(serde_json::Value::as_str) == Some(slug)
+                && event.data.get("run_id").and_then(serde_json::Value::as_u64) == Some(run.database_id)
+                && event.data.get("attempt").and_then(serde_json::Value::as_u64) == Some(run.attempt)
+                && event.data.get("sha").and_then(serde_json::Value::as_str) == Some(run.head_sha.as_str())
+        });
+        if shortage || capacity::confirmed(self.gh, slug, run) {
+            if !shortage {
+                self.append_state(
+                    "mirror-ci-capacity",
+                    json!({
+                        "mirror": slug, "watch": kind, "workflow": run.workflow_name, "branch": branch,
+                        "run_id": run.database_id, "attempt": run.attempt, "url": run.url, "sha": run.head_sha,
+                        "conclusion": run.conclusion, "queued": false,
+                    }),
+                )?;
+            }
+            self.report(slug, kind, &target, "capacity", run.url.clone());
             return Ok(());
         }
         let title = issue_title(self.repo, &run.workflow_name, branch);
@@ -353,8 +385,8 @@ impl Pass<'_> {
         };
         let data = json!({
             "mirror": slug, "watch": kind, "workflow": run.workflow_name, "branch": branch,
-            "run_id": run.database_id, "conclusion": run.conclusion, "url": run.url, "sha": run.head_sha,
-            "filed": status == "filed", "queued": queued,
+            "run_id": run.database_id, "attempt": run.attempt, "conclusion": run.conclusion, "url": run.url,
+            "sha": run.head_sha, "filed": status == "filed", "queued": queued,
         });
         self.svc
             .append_event(self.repo, Some(number), "mirror-ci-red", self.actor, &data)?;
@@ -887,6 +919,7 @@ mod tests {
     fn latest_completed_ignores_running_and_older_runs() {
         let run = |id, wf: &str, status: &str, conclusion: &str| GhRun {
             database_id: id,
+            attempt: 1,
             workflow_name: wf.into(),
             status: status.into(),
             conclusion: conclusion.into(),

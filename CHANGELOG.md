@@ -33,8 +33,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Mirror watch records a confirmed GitHub hosted runner shortage without starting an implementation
+  lane. A failure on another job or a later rerun still follows the usual bug workflow, and an earlier
+  code failure no longer hides a shortage on a later attempt of the same run (#242).
 - Keep the compiler cache usable after a check finishes and shorten macOS check paths for test sockets (#236).
-
 - Pin Anvil merges to the approved commit and defer unconfirmed merges without opening a fix lane (#201).
 - GitHub CI checks the entire staging push and shows the result of each gate in the run summary (#223).
 - Housekeeping protects dirty, unpushed and in-use checkouts, including ratchet bases, and skips worktree

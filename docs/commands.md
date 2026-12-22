@@ -150,6 +150,19 @@ After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-a
 A build that is not published yet is reported as waiting, not as an error. The config for it is under
 [`[self_update]`](configuration.md#self-update-and-the-ui).
 
+### Hosted runner shortages
+
+`drover mirror-watch` reports `capacity` when GitHub confirms that a hosted runner never acquired
+a cancelled job and every other job either succeeded, was skipped or has the same evidence. The
+`mirror-ci-capacity` event records the run URL, attempt and commit once per attempt. Drover leaves
+the run red and skips opening a code issue. It does not retry the workflow or change existing issues.
+
+A later attempt gets a fresh decision, even after an earlier attempt opened a code issue. A
+`mirror-ci-red` event records its attempt; an older event without one covers only the first attempt.
+A job failure, missing evidence or a response larger than
+the inspection limit follows the normal bug workflow. Drover checks up to 100 jobs per attempt,
+four cancelled jobs and 100 annotations per cancelled job.
+
 ### Tested snapshots
 
 `drover promote REPO` reads the local Anvil forge and GitHub Actions. It reports the latest fully
