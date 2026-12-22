@@ -2,7 +2,13 @@
 #![cfg(unix)]
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 fn checked(cmd: &mut Command) -> Result<String> {
     let out = cmd.output()?;
@@ -10,19 +16,66 @@ fn checked(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.fsync=none",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+    cmd
+}
+
 fn seed(dir: &Path) -> Result<(String, String)> {
-    let git = |args: &[&str]| checked(Command::new("git").current_dir(dir).args(args));
-    git(&["init", "-q", "-b", "main"])?;
-    git(&["config", "user.name", "Tester"])?;
-    git(&["config", "user.email", "test@example.org"])?;
-    let commit = || git(&["commit", "--allow-empty", "-qm", "test"]);
-    commit()?;
-    git(&["checkout", "-qb", "staging"])?;
-    commit()?;
-    let older = git(&["rev-parse", "HEAD"])?;
-    commit()?;
-    git(&["clone", "--bare", ".", "demo.git"])?;
-    Ok((older, git(&["rev-parse", "HEAD"])?))
+    let bare = dir.join("demo.git");
+    checked(git_cmd().args(["init", "--bare", "-q", "-b", "main"]).arg(&bare))?;
+    let mut child = git_cmd()
+        .arg("--git-dir")
+        .arg(&bare)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(
+            b"commit refs/heads/main\n\
+mark :1\n\
+committer Tester <test@example.org> 1700000000 +0000\n\
+data 4\n\
+test\n\
+commit refs/heads/staging\n\
+mark :2\n\
+committer Tester <test@example.org> 1700000001 +0000\n\
+data 4\n\
+test\n\
+from :1\n\
+commit refs/heads/staging\n\
+mark :3\n\
+committer Tester <test@example.org> 1700000002 +0000\n\
+data 4\n\
+test\n\
+from :2\n\
+done\n",
+        )?;
+    }
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let revs = checked(
+        git_cmd()
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["rev-parse", "staging~1", "staging"]),
+    )?;
+    let mut lines = revs.lines();
+    let older = lines.next().unwrap_or_default().to_owned();
+    let tip = lines.next().unwrap_or_default().to_owned();
+    Ok((older, tip))
 }
 
 fn setup(dir: &Path) -> Result<()> {
@@ -50,12 +103,12 @@ remote_url="https://github.com/org/demo.git"
         &gh,
         r#"#!/bin/sh
 case "$4" in
-*/ci.yml/runs*) cat ci ;;
-*/nightly.yml/runs*) cat nightly ;;
-*/compare/*) echo "{\"merge_base_commit\":{\"sha\":\"$TIP\"}}" ;;
-*/matching-refs/*) echo '[]' ;;
-*/git/refs) echo "{\"object\":{\"sha\":\"$TIP\"}}" ;;
-*/dispatches|*/rerun) echo "$*" >> sent ;;
+*/ci.yml/runs*) IFS= read -r l < ci; printf '%s\n' "$l" ;;
+*/nightly.yml/runs*) IFS= read -r l < nightly; printf '%s\n' "$l" ;;
+*/compare/*) printf '{"merge_base_commit":{"sha":"%s"}}\n' "$TIP" ;;
+*/matching-refs/*) printf '[]\n' ;;
+*/git/refs) printf '{"object":{"sha":"%s"}}\n' "$TIP" ;;
+*/dispatches|*/rerun) printf '%s\n' "$*" >> sent ;;
 *) exit 2 ;;
 esac
 "#,
@@ -73,15 +126,20 @@ fn run(sha: &str, file: &str, id: u64, conclusion: &str) -> Value {
 
 #[test]
 fn a_failed_tip_keeps_the_older_release_and_requests_are_pinned_once() -> Result<()> {
-    let tmp = checked(Command::new("mktemp").arg("-d"))?;
-    let dir = Path::new(&tmp);
+    let dir_buf = std::env::temp_dir().join(format!("drover-promote-test-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir_buf));
+    fs::create_dir_all(&dir_buf)?;
+    let dir = dir_buf.as_path();
     let (older, tip) = seed(dir)?;
     setup(dir)?;
+    let path_env = format!("{}:{}", dir.display(), std::env::var("PATH")?);
     let cli = |args: &[&str]| {
         checked(
             Command::new(env!("CARGO_BIN_EXE_drover"))
                 .current_dir(dir)
-                .env("PATH", format!("{tmp}:{}", std::env::var("PATH")?))
+                .env("PATH", &path_env)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("TIP", &tip)
                 .args(["--config", "config.toml", "promote", "demo"])
                 .args(args),

@@ -29,6 +29,10 @@ impl ShellRunner {
 
 impl ShellRunner {
     fn exec(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
+        self.exec_within(cwd, cmd, Duration::from_secs(budget_secs.max(1)), env)
+    }
+
+    pub(crate) fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration, env: &[(&str, &str)]) -> Result<String> {
         if env.is_empty() {
             if let Some(result) = try_run_builtin_scanner(cwd, cmd, self.fixed_bugs.as_ref()) {
                 return result;
@@ -53,27 +57,14 @@ impl ShellRunner {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("measure `{cmd}`: no stdout"))?;
+        let (eof_tx, eof_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let reader = std::thread::spawn(move || {
             let mut out = String::new();
-            stdout.read_to_string(&mut out).map(|_| out)
+            let res = stdout.read_to_string(&mut out).map(|_| out);
+            eof_tx.send(()).ok();
+            res
         });
-        let deadline = Instant::now() + Duration::from_secs(budget_secs.max(1));
-        // The measure's own children (a build, a bench) go too, not just `sh`.
-        let kill_group = |pid: u32| drop(Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status());
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                // A child left running (`server &`) would hold stdout open and the read below would never end.
-                kill_group(child.id());
-                break status;
-            }
-            if Instant::now() >= deadline {
-                kill_group(child.id());
-                drop(child.kill());
-                drop(child.wait());
-                bail!("measure `{cmd}` ran past its budget of {budget_secs}s");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let status = wait_for_child(&mut child, &eof_rx, cmd, budget)?;
         let out = reader
             .join()
             .map_err(|_| anyhow!("measure `{cmd}`: reading its output failed"))?
@@ -82,6 +73,52 @@ impl ShellRunner {
             bail!("measure `{cmd}` failed ({status})");
         }
         Ok(out)
+    }
+}
+
+fn kill_process_group(pid: u32) {
+    // The measure's own children (a build, a bench) go too, not just `sh`.
+    drop(
+        Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    );
+}
+
+fn wait_for_child(
+    child: &mut std::process::Child,
+    eof_rx: &std::sync::mpsc::Receiver<()>,
+    cmd: &str,
+    budget: Duration,
+) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + budget;
+    let mut stdout_closed = false;
+    let mut poll = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // Always kill the group: a child left running (`server &`) may hold stdout open, or may have redirected
+            // it away and so be invisible to the reader, and either way must not outlive the measure.
+            kill_process_group(child.id());
+            return Ok(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_process_group(child.id());
+            drop(child.kill());
+            drop(child.wait());
+            bail!("measure `{cmd}` ran past its budget of {}s", budget.as_secs());
+        }
+        let wait = poll.min(deadline.saturating_duration_since(now));
+        if stdout_closed {
+            std::thread::sleep(wait);
+        } else if eof_rx.recv_timeout(wait).is_ok() {
+            stdout_closed = true;
+            continue;
+        }
+        poll = (poll * 2).min(Duration::from_millis(50));
     }
 }
 

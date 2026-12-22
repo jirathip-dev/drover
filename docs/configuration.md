@@ -209,6 +209,7 @@ device off. Subscriptions and the VAPID key live in `drover.db`. Devices the pus
 
 ```toml
 worktree_budget_gb = 120          # total work_dir size limit (counts repo.git/.claude/worktrees; evicts idle issue/job worktrees when over)
+# min_free_disk_gb = 32           # override the default of 10% of the work volume, capped at 32 GiB (0 disables)
 derived_data_max_age_hours = 24   # macOS: prune Xcode DerivedData dirs older than this (0 disables; 1h hard floor)
 # derived_data_dir = "~/Library/Developer/Xcode/DerivedData"  # optional override
 ```
@@ -220,3 +221,33 @@ removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (ne
 the last hour). Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
 `worktree_budget_gb`, evicting the oldest idle `issue-*`/`job-*` worktrees until under budget. When the filesystem
 holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.
+
+Worktree removal requires a lane inventory and an idle drive. A synchronous PR check owns both its issue checkout
+and its `issue-N-ratchet-base` checkout until it finishes. An unharvested session, including a sleeping lane,
+protects its checkout too. Inspect `held` in the housekeeping report for uncommitted changes, commits missing
+from origin and unverifiable Git state. Scheduled jobs retain their own in-process and cross-process locks.
+Drover rechecks the current queue, registered lanes, local CI reservation and Git work at eviction time.
+An active check protects both its issue checkout and its ratchet base. A busy drive, unavailable lane
+inventory, unresolved Git state or an occupied Cargo profile leaves the affected checkout for a later pass.
+
+### Free space for builds
+
+`min_free_disk_gb` applies to free space on the entire volume containing `work_dir`. Choose a reserve large
+enough for the remaining output of concurrent builds. Drive checks it before granting a heavy implementation,
+fix or local check (including overflow checks), and at the end of a drive. Housekeeping also checks it before
+applying the separate worktree budget.
+
+Under pressure, Drover tries the oldest idle Cargo `target/debug/incremental` directories first, including the
+supported Apple debug targets. Only registered issue and ratchet checkouts with clean, published work qualify.
+The cache must be Git-ignored, untracked, free of links and recognizable as compiler output. Drover takes Cargo's
+locks without waiting and skips caches modified within five minutes. It checks actual free space after each
+removal. The pressure pass preserves compiled dependencies, reports, source and whole worktrees.
+
+Use `drover waiting` for the free and reserved amounts and look for `disk-reclaimed` events or `removed_caches`
+in the housekeeping report. When space is insufficient or cannot be measured, drive leaves heavy work queued
+and retries on a later tick. Existing lanes keep running and reviews can start. Setting the reserve to zero
+leaves the worktree budget and the 85% warning in effect.
+
+Synchronous checks, including nightly mutation tests, get a private temporary directory that is removed when
+the command returns, even on failure. An explicit `TMPDIR` in the repository environment stays caller-owned.
+Drover never sweeps the host's temporary directory.

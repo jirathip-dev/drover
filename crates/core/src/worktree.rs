@@ -437,7 +437,16 @@ fn check_script(check_cmd: &str) -> String {
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
 /// The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-    let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, env)?;
+    // Synchronous checks (including mutation tests) can leave large copies behind on failure. Keep an explicit
+    // repo TMPDIR caller-owned. Never sweep the system temp folder or change the parent process's environment.
+    let mut check_env = env.clone();
+    let scratch = (!env.contains_key("TMPDIR"))
+        .then(|| crate::scratch::ScratchDir::new("ci"))
+        .transpose()?;
+    if let Some(dir) = &scratch {
+        check_env.insert("TMPDIR".into(), dir.display().to_string());
+    }
+    let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env)?;
     Ok((ok, tail))
 }
 
@@ -678,6 +687,24 @@ mod hygiene_tests {
 mod check_path_tests {
     use super::*;
 
+    #[test]
+    fn cleans_only_its_own_check_scratch_on_success_and_failure() -> Result<()> {
+        let cwd = crate::scratch::ScratchDir::new("owner")?;
+        for code in [0, 1] {
+            let cmd = format!(r#"mkdir "$TMPDIR/cargo-mutants" && echo "$TMPDIR" && exit {code}"#);
+            let env = BTreeMap::from([("HOME".into(), cwd.display().to_string())]);
+            let (ok, tail) = run_check_command(&cwd, &cmd, &env)?;
+            assert_eq!(ok, code == 0);
+            let dir = Path::new(tail.trim());
+            assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(!dir.exists(), "{tail}");
+        }
+        let env = BTreeMap::from([("TMPDIR".into(), cwd.display().to_string())]);
+        let (ok, _) = run_check_command(&cwd, r#"touch "$TMPDIR/owned" && exit 7"#, &env)?;
+        assert!(!ok && cwd.join("owned").exists());
+        Ok(())
+    }
+
     /// A `python3` first on the caller's `PATH` is the one the check runs, even after the login profile (macOS
     /// `path_helper` puts `/usr/bin` first).
     #[test]
@@ -707,7 +734,12 @@ mod job_worktree_tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git").args(args).current_dir(dir).output()?;
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .args(args)
+            .current_dir(dir)
+            .output()?;
         if !out.status.success() {
             return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
         }

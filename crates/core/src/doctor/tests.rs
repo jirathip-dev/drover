@@ -93,6 +93,8 @@ fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
 
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
     let ok = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
         .arg("-C")
         .arg(dir)
         .args([

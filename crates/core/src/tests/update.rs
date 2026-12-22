@@ -614,6 +614,8 @@ fn compatible_heads_can_review_independently_and_disabled_policy_never_probes() 
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
         .args([
             "-c",
             "user.name=t",
@@ -651,16 +653,38 @@ fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str)
 }
 
 fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)> {
+    static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
+    let (tpl_origin, tpl_seed) = TPL
+        .get_or_init(|| {
+            let build = || -> Result<(PathBuf, PathBuf)> {
+                let tpl = std::env::temp_dir().join(format!("drover-update-tpl-{}", std::process::id()));
+                drop(std::fs::remove_dir_all(&tpl));
+                let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
+                std::fs::create_dir_all(&seed)?;
+                git(
+                    &tpl,
+                    &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+                )?;
+                git(&seed, &["init", "-q", "-b", "staging"])?;
+                git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+                Ok((origin, seed))
+            };
+            build().map_err(|e| format!("{e:#}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))?;
+
     let tmp = std::env::temp_dir().join(format!("drover-update-{tag}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
-    std::fs::create_dir_all(&seed)?;
-    git(
-        &tmp,
-        &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+    super::copy_dir_all(tpl_origin, &origin)?;
+    super::copy_dir_all(tpl_seed, &seed)?;
+    let cfg_path = seed.join(".git/config");
+    let cfg_text = std::fs::read_to_string(&cfg_path)?;
+    std::fs::write(
+        &cfg_path,
+        cfg_text.replace(&tpl_origin.to_string_lossy().into_owned(), &origin.to_string_lossy()),
     )?;
-    git(&seed, &["init", "-q", "-b", "staging"])?;
-    git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
     let cfg = RepoConfig {
         clone_url: Some(origin.to_string_lossy().into_owned()),
         integration: "staging".into(),
@@ -1381,8 +1405,12 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
         .prepare_for_lane("demo", &cfg, 154, "drover/issue-154", &lanes)
         .is_err());
 
-    // Once idle, every corruption shape recovers cleanly and preserves the dirty checkout.
-    lanes.with_state(|s| s.lanes.clear())?;
+    // Once idle (reapable), every corruption shape recovers cleanly and preserves the dirty checkout.
+    lanes.with_state(|s| {
+        if let Some(l) = s.lanes.get_mut("drv-demo-154-impl") {
+            l.state = "done".into();
+        }
+    })?;
     for broken in [None, Some("gitdir: ../missing\n"), Some("not-a-gitdir\n")] {
         if let Some(content) = broken {
             std::fs::write(wt.join(".git"), content)?;
@@ -1396,6 +1424,29 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
         std::fs::read_to_string(work.join("demo/recovered-154-1/checkout/a.txt"))?,
         "unsaved-local"
     );
+
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn git_worktree_manager_paths_lab_remote_head_and_delete_branch() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    use std::collections::BTreeSet;
+
+    let (tmp, seed, work, cfg) = init_git_fixture("gwm-extra")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let head = push_change(&seed, "drover/issue-9", &base, "b.txt", "feat\n")?;
+    let wm = GitWorktreeManager { work_dir: work.clone() };
+    let wt = wm.prepare("demo", &cfg, 9, "drover/issue-9")?;
+
+    assert_eq!(wm.issue_worktree("demo", &cfg, 9), Some(work.join("demo/issue-9")));
+    assert!(wm.ratchet_lab(&cfg, &wt, BTreeSet::new()).is_some());
+    assert_eq!(wm.remote_head("demo", &cfg, "drover/issue-9")?, Some(head));
+    assert_eq!(wm.remote_head("demo", &cfg, "drover/missing-branch")?, None);
+
+    wm.delete_branch("demo", &cfg, "drover/issue-9")?;
+    assert_eq!(wm.remote_head("demo", &cfg, "drover/issue-9")?, None);
 
     drop(std::fs::remove_dir_all(&tmp));
     Ok(())

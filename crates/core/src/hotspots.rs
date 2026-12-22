@@ -697,7 +697,12 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
-        let out = Command::new("git").args(args).current_dir(dir).output()?;
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .args(args)
+            .current_dir(dir)
+            .output()?;
         anyhow::ensure!(
             out.status.success(),
             "git {args:?}: {}",
@@ -717,7 +722,19 @@ mod tests {
         git(dir, &["add", "-A"])?;
         let date = format!("@{at} +0000");
         let out = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+            ])
             .arg(format!("change {n}"))
             .env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date)

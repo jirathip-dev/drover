@@ -1246,7 +1246,7 @@ fn old_gatekeeper_pin_files_repo_gap_not_tool_gap_against_gatekeeper() -> Result
 }
 
 #[test]
-fn gatekeeper_pin_version_boundaries_and_legacy_wrapper_fallback() -> Result<()> {
+fn bug_129_gatekeeper_pin_version_boundaries_and_legacy_wrapper_fallback() -> Result<()> {
     let cfg = tool_test_config();
     let unknown_subcmd = old_gk_unknown_subcmd_runner();
 

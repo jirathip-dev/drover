@@ -182,9 +182,8 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     let tmp = std::env::temp_dir().join(format!("drover-job-hk-test-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let live_wt = tmp.join("demo/job-audit");
-    let old_shared = tmp.join("demo/issue-0");
+    super::housekeep::managed_worktree(&tmp, "demo", "issue-0")?;
     std::fs::create_dir_all(&live_wt)?;
-    std::fs::create_dir_all(&old_shared)?;
 
     let host = FakeHost::new();
     let lanes = Arc::new(FakeLaneRunner::new());

@@ -141,11 +141,32 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// branch is pruned, but the host took them as the PR head and landed them, so that exact HEAD is not held.
 pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<String> {
     // Read-only: refreshing the index would bump the gitdir mtime that marks a subagent worktree as active.
-    let Some(status) = git(wt, &["--no-optional-locks", "status", "--porcelain"]) else {
+    let Some(status) = git(
+        wt,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    ) else {
         return Some("not a readable git worktree".into());
     };
     if !status.trim().is_empty() {
         return Some("uncommitted changes".into());
+    }
+    // Status skips files marked assume-unchanged or skip-worktree, so edits to them stay hidden. `ls-files -v`
+    // tags those with a lowercase letter or `S`. Drover never sets either flag, so keep any checkout that has one.
+    let Some(tagged) = git(wt, &["--no-optional-locks", "ls-files", "-v", "-z"]) else {
+        return Some("unreadable index, so could not check hidden edits".into());
+    };
+    if tagged
+        .split('\0')
+        .filter_map(|entry| entry.chars().next())
+        .any(|tag| tag == 'S' || tag.is_ascii_lowercase())
+    {
+        return Some("tracked files marked assume-unchanged or skip-worktree may hide uncommitted edits".into());
     }
     // Fail closed: if what is on origin can't be read, the worktree may hold the only copy of its commits.
     if git(wt, &["remote", "get-url", "origin"]).is_none() {

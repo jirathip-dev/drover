@@ -1697,7 +1697,7 @@ impl crate::drive::WorktreeManager for WorkDirJobWorktrees {
     fn prepare_job(&self, repo: &str, _: &RepoConfig, job: &str) -> Result<std::path::PathBuf> {
         let dir = self.work_dir.join(repo).join(crate::worktree::job_worktree_dir(job));
         if let Some(flag) = &self.eviction_done_flag {
-            let clean = flag.load(std::sync::atomic::Ordering::SeqCst) && !dir.join("payload.bin").exists();
+            let clean = flag.load(std::sync::atomic::Ordering::SeqCst) && !dir.join("target/payload.bin").exists();
             self.saw_clean_after_eviction
                 .store(clean, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1748,9 +1748,9 @@ fn housekeep_job_service(
 }
 
 fn seed_job_worktree_dir(work_dir: &std::path::Path, repo: &str, job: &str) -> Result<std::path::PathBuf> {
-    let dir = work_dir.join(repo).join(crate::worktree::job_worktree_dir(job));
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("payload.bin"), vec![b'x'; 256])?;
+    let dir = super::housekeep::managed_worktree(work_dir, repo, &crate::worktree::job_worktree_dir(job))?;
+    std::fs::create_dir_all(dir.join("target"))?;
+    std::fs::write(dir.join("target/payload.bin"), vec![b'x'; 256])?;
     Ok(dir)
 }
 

@@ -1,12 +1,13 @@
-//! Declared feature setup needs collected at build time from `crates/core/needs/*.toml`.
+//! Declared feature setup needs mirrored from `crates/core/needs/*.toml`.
 //!
-//! Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) lives in one TOML file
-//! and is referenced by [`path`] instead of raw string literals.
+//! Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) lives in `crates/core/needs/*.toml`
+//! and is referenced by [`path`] instead of raw string literals; unit tests enforce exact parity with the
+//! TOML declarations without paying `build.rs` compile/run latency on every clean workspace check.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "all registry schema variants are supported by build.rs and setup_scan"
+    reason = "all registry schema variants are supported by needs/*.toml and setup_scan"
 )]
 pub(crate) enum When {
     Always,
@@ -18,7 +19,7 @@ pub(crate) enum When {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "all registry schema variants are supported by build.rs and setup_scan"
+    reason = "all registry schema variants are supported by needs/*.toml and setup_scan"
 )]
 pub(crate) enum Kind {
     File(&'static str),
@@ -30,7 +31,7 @@ pub(crate) enum Kind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NeedSpec {
-    #[allow(dead_code, reason = "links every generated Need variant into ALL")]
+    #[allow(dead_code, reason = "links every declared Need variant into ALL")]
     pub(crate) need: Need,
     pub(crate) id: &'static str,
     pub(crate) feature: &'static str,
@@ -41,7 +42,185 @@ pub(crate) struct NeedSpec {
     pub(crate) check: bool,
 }
 
-include!(concat!(env!("OUT_DIR"), "/needs_gen.rs"));
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Need {
+    RulesMd,
+    DocsMd,
+    ArchToml,
+    LessonsDir,
+    ToolsToml,
+    PrBody,
+    GatekeeperConfig,
+    GatekeeperRun,
+    GatekeeperBaseline,
+    GatekeeperGates,
+    GatekeeperTool,
+    RatchetDir,
+    ShedTool,
+    VerifyRecipe,
+}
+
+pub(crate) const ALL: &[NeedSpec] = &[
+    NeedSpec {
+        need: Need::RulesMd,
+        id: "rules-md",
+        feature: "conventions",
+        when: When::Always,
+        kind: Kind::File(".drover/rules.md"),
+        fix: "add .drover/rules.md listing repo invariants and the gates that enforce them",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::DocsMd,
+        id: "docs-md",
+        feature: "conventions",
+        when: When::Always,
+        kind: Kind::File(".drover/docs.md"),
+        fix: "add .drover/docs.md summarizing crate architecture for agent lanes",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::ArchToml,
+        id: "arch-toml",
+        feature: "conventions",
+        when: When::Always,
+        kind: Kind::File(".drover/arch.toml"),
+        fix: "add .drover/arch.toml declaring crate layers and allowed dependencies",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::LessonsDir,
+        id: "lessons-dir",
+        feature: "conventions",
+        when: When::Always,
+        kind: Kind::File(".drover/lessons"),
+        fix: "add .drover/lessons/<topic>.md when recurring review lessons need durable rules",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::ToolsToml,
+        id: "tools-toml",
+        feature: "conventions",
+        when: When::Always,
+        kind: Kind::File(".agents/tools.toml"),
+        fix: "add .agents/tools.toml if this repo declares extra tool CLIs for setup scanning",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::PrBody,
+        id: "pr-body",
+        feature: "drive",
+        when: When::Always,
+        kind: Kind::File(".drover/pr-body.md"),
+        fix: "lane-local PR body file; written by lanes and removed by drive",
+        required: false,
+        check: false,
+    },
+    NeedSpec {
+        need: Need::GatekeeperConfig,
+        id: "gatekeeper-config",
+        feature: "gatekeeper",
+        when: When::Always,
+        kind: Kind::File(".gatekeeper/config.toml"),
+        fix: "initialize .gatekeeper/config.toml (or set check_cmd in drover.toml)",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::GatekeeperRun,
+        id: "gatekeeper-run",
+        feature: "gatekeeper",
+        when: When::Always,
+        kind: Kind::File(".gatekeeper/run"),
+        fix: "commit the pinned .gatekeeper/run wrapper so checks run identically everywhere",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::GatekeeperBaseline,
+        id: "gatekeeper-baseline",
+        feature: "gatekeeper",
+        when: When::Always,
+        kind: Kind::File(".gatekeeper/baseline"),
+        fix: "commit gatekeeper baselines under .gatekeeper/baseline/",
+        required: false,
+        check: false,
+    },
+    NeedSpec {
+        need: Need::GatekeeperGates,
+        id: "gatekeeper-gates",
+        feature: "gatekeeper",
+        when: When::Always,
+        kind: Kind::File(".gatekeeper/gates"),
+        fix: "add local gate and [law] definitions under .gatekeeper/gates/",
+        required: false,
+        check: false,
+    },
+    NeedSpec {
+        need: Need::GatekeeperTool,
+        id: "gatekeeper-tool",
+        feature: "gatekeeper",
+        when: When::Always,
+        kind: Kind::Tool("gatekeeper"),
+        fix: "install gatekeeper or commit the pinned .gatekeeper/run wrapper",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::RatchetDir,
+        id: "ratchet-dir",
+        feature: "ratchet",
+        when: When::Always,
+        kind: Kind::File(".drover/ratchet"),
+        fix: "add .drover/ratchet/<job>.toml to customize ratchet metrics for this repo",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::ShedTool,
+        id: "shed-tool",
+        feature: "shed",
+        when: When::Always,
+        kind: Kind::Tool("shed"),
+        fix: "install shed so drover can run agent lanes",
+        required: false,
+        check: true,
+    },
+    NeedSpec {
+        need: Need::VerifyRecipe,
+        id: "verify-recipe",
+        feature: "verify",
+        when: When::Role("verify"),
+        kind: Kind::File(".drover/verify.md"),
+        fix: "write .drover/verify.md describing how to verify changes in this repo",
+        required: true,
+        check: true,
+    },
+];
+
+pub(crate) const fn path(n: Need) -> &'static str {
+    match n {
+        Need::RulesMd => ".drover/rules.md",
+        Need::DocsMd => ".drover/docs.md",
+        Need::ArchToml => ".drover/arch.toml",
+        Need::LessonsDir => ".drover/lessons",
+        Need::ToolsToml => ".agents/tools.toml",
+        Need::PrBody => ".drover/pr-body.md",
+        Need::GatekeeperConfig => ".gatekeeper/config.toml",
+        Need::GatekeeperRun => ".gatekeeper/run",
+        Need::GatekeeperBaseline => ".gatekeeper/baseline",
+        Need::GatekeeperGates => ".gatekeeper/gates",
+        Need::GatekeeperTool => "gatekeeper",
+        Need::RatchetDir => ".drover/ratchet",
+        Need::ShedTool => "shed",
+        Need::VerifyRecipe => ".drover/verify.md",
+    }
+}
 
 pub(crate) fn all() -> &'static [NeedSpec] {
     ALL
@@ -58,7 +237,50 @@ pub(crate) fn gatekeeper_baseline_prefix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{ensure, Result};
+    use serde::Deserialize;
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NeedFile {
+        feature: String,
+        when: WhenSpec,
+        #[serde(default)]
+        need: Vec<NeedEntry>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WhenSpec {
+        #[serde(default)]
+        always: bool,
+        role: Option<String>,
+        job: Option<String>,
+        key: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NeedEntry {
+        id: String,
+        kind: String,
+        path: Option<String>,
+        key: Option<String>,
+        secret: Option<String>,
+        tool: Option<String>,
+        recipe: Option<String>,
+        fix: String,
+        #[serde(default)]
+        required: bool,
+        #[serde(default = "default_true")]
+        check: bool,
+    }
+
+    fn default_true() -> bool {
+        true
+    }
 
     #[test]
     fn registry_contains_expected_paths() {
@@ -68,6 +290,133 @@ mod tests {
         assert_eq!(path(Need::ToolsToml), ".agents/tools.toml");
         assert_eq!(path(Need::GatekeeperRun), ".gatekeeper/run");
         assert_eq!(gatekeeper_check_cmd(), "./.gatekeeper/run check");
+    }
+
+    type NeedRow = (
+        String,
+        String,
+        (&'static str, String),
+        String,
+        String,
+        String,
+        bool,
+        bool,
+    );
+
+    fn parse_need_when(file_path: &Path, when: WhenSpec) -> Result<(&'static str, String)> {
+        let mut whens = Vec::new();
+        if when.always {
+            whens.push(("always", String::new()));
+        }
+        if let Some(r) = when.role {
+            whens.push(("role", r));
+        }
+        if let Some(j) = when.job {
+            whens.push(("job", j));
+        }
+        if let Some(k) = when.key {
+            whens.push(("key", k));
+        }
+        ensure!(
+            whens.len() == 1,
+            "{}: when must set exactly one variant",
+            file_path.display()
+        );
+        whens.into_iter().next().ok_or_else(|| anyhow::anyhow!("missing when"))
+    }
+
+    fn parse_need_file(file_path: &Path, seen_ids: &mut BTreeSet<String>) -> Result<Vec<NeedRow>> {
+        let parsed: NeedFile = toml::from_str(&std::fs::read_to_string(file_path)?)?;
+        ensure!(
+            !parsed.feature.trim().is_empty(),
+            "{}: empty feature",
+            file_path.display()
+        );
+        let when = parse_need_when(file_path, parsed.when)?;
+        let mut rows = Vec::new();
+        for entry in parsed.need {
+            let valid_id = !entry.id.is_empty()
+                && entry
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                && entry.id.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && entry.id.split('-').all(|seg| !seg.is_empty());
+            ensure!(valid_id, "{}: invalid need id `{}`", file_path.display(), entry.id);
+            ensure!(seen_ids.insert(entry.id.clone()), "duplicate need id `{}`", entry.id);
+            ensure!(!entry.fix.trim().is_empty(), "empty fix for `{}`", entry.id);
+            let target = match entry.kind.as_str() {
+                "file" => entry.path,
+                "key" => entry.key,
+                "secret" => entry.secret,
+                "tool" => entry.tool,
+                "recipe" => entry.recipe.or(entry.path),
+                other => anyhow::bail!("unknown kind `{other}`"),
+            }
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing target for `{}`", entry.id))?;
+            rows.push((
+                entry.id,
+                parsed.feature.clone(),
+                when.clone(),
+                entry.kind,
+                target,
+                entry.fix,
+                entry.required,
+                entry.check,
+            ));
+        }
+        Ok(rows)
+    }
+
+    fn spec_row(spec: &NeedSpec) -> NeedRow {
+        let when = match spec.when {
+            When::Always => ("always", String::new()),
+            When::Role(s) => ("role", s.to_string()),
+            When::Job(s) => ("job", s.to_string()),
+            When::Key(s) => ("key", s.to_string()),
+        };
+        let (kind, target) = match spec.kind {
+            Kind::File(s) => ("file".to_string(), s.to_string()),
+            Kind::Key(s) => ("key".to_string(), s.to_string()),
+            Kind::Secret(s) => ("secret".to_string(), s.to_string()),
+            Kind::Tool(s) => ("tool".to_string(), s.to_string()),
+            Kind::Recipe(s) => ("recipe".to_string(), s.to_string()),
+        };
+        assert_eq!(path(spec.need), target, "path() mismatch for {}", spec.id);
+        (
+            spec.id.to_string(),
+            spec.feature.to_string(),
+            when,
+            kind,
+            target,
+            spec.fix.to_string(),
+            spec.required,
+            spec.check,
+        )
+    }
+
+    #[test]
+    fn needs_table_matches_toml_files() -> Result<()> {
+        let needs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("needs");
+        let mut files: Vec<_> = std::fs::read_dir(&needs_dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+            .collect();
+        files.sort();
+        let mut expected = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for file_path in files {
+            expected.extend(parse_need_file(&file_path, &mut seen_ids)?);
+        }
+        let actual: Vec<_> = all().iter().map(spec_row).collect();
+        assert_eq!(
+            actual, expected,
+            "crates/core/src/needs.rs static table drifted from crates/core/needs/*.toml"
+        );
+        Ok(())
     }
 
     #[test]

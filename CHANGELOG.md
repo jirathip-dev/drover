@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Drive checks available space before starting heavy builds and checks. It can reclaim old, ignored Cargo
+  incremental caches and defer new work until the configurable disk reserve recovers (#189).
+
 - Heavy repos can opt into `finish_prs_first` to advance ready merges and reviews and share building
   slots between repairs and eligible new work. Existing scheduling stays the default (#208).
 
@@ -26,6 +29,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Housekeeping protects dirty, unpushed and in-use checkouts, including ratchet bases, and skips worktree
+  removal when lane inventory is unavailable. Checks and tests release their own scratch directories (#189).
 - Interrupted integration merges return to the normal fix queue after Drover verifies the PR head,
   merge and lane history. `drover queue resume-conflict` previews recovery for a single issue (#193).
 - Fleet drives share heavy build slots and serial locks across repos. With overflow checks enabled, ready

@@ -2182,6 +2182,9 @@ fn parse_adjacent_json_field(after_first_val: &str, expected_key: &str) -> Optio
 }
 
 fn detect_secret_header_line_leak(text: &str) -> Option<&'static str> {
+    if !text.contains(':') {
+        return None;
+    }
     for line in text.lines() {
         if let Some((hname, hval)) = line.trim().split_once(':') {
             let hname_trim = hname.trim();
@@ -2285,45 +2288,46 @@ fn detect_har_json_and_cookie_leak_depth(text: &str, depth: usize) -> Option<&'s
             }
         }
     }
-    let bytes = text.as_bytes();
-    let mut section = HarJsonSection::Other;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b']' {
-            section = HarJsonSection::Other;
-            i += 1;
-            continue;
-        }
-        if b != b'"' {
-            i += 1;
-            continue;
-        }
-        let Some(slice) = text.get(i..) else {
-            break;
-        };
-        let Some((key, after_key)) = take_json_string(slice) else {
-            i += 1;
-            continue;
-        };
-        let consumed = slice.len().saturating_sub(after_key.len());
-        let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
-            i += consumed.max(1);
-            continue;
-        };
-        let val_start = after_colon.trim_start();
-        if val_start.starts_with('[') {
-            section = match key.as_str() {
-                "queryString" | "params" => HarJsonSection::QueryOrParams,
-                "cookies" => HarJsonSection::Cookies,
-                _ => HarJsonSection::Other,
+    if text.contains('"') {
+        let mut section = HarJsonSection::Other;
+        let mut i = 0usize;
+        while let Some(slice) = text.get(i..) {
+            let Some(rel) = slice.find(['"', ']']) else {
+                break;
             };
-        } else if let Some(kind) = check_har_json_pair_field(section, &key, val_start)
-            .or_else(|| check_json_secret_field(&key, val_start))
-            .or_else(|| check_embedded_json_string_leak(val_start, depth))
-        {
-            return Some(kind);
+            let pos = i + rel;
+            let Some(rest) = text.get(pos..) else {
+                break;
+            };
+            if rest.starts_with(']') {
+                section = HarJsonSection::Other;
+                i = pos + 1;
+                continue;
+            }
+            let Some((key, after_key)) = take_json_string(rest) else {
+                i = pos + 1;
+                continue;
+            };
+            let consumed = rest.len().saturating_sub(after_key.len());
+            let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
+                i = pos + consumed.max(1);
+                continue;
+            };
+            let val_start = after_colon.trim_start();
+            if val_start.starts_with('[') {
+                section = match key.as_str() {
+                    "queryString" | "params" => HarJsonSection::QueryOrParams,
+                    "cookies" => HarJsonSection::Cookies,
+                    _ => HarJsonSection::Other,
+                };
+            } else if let Some(kind) = check_har_json_pair_field(section, &key, val_start)
+                .or_else(|| check_json_secret_field(&key, val_start))
+                .or_else(|| check_embedded_json_string_leak(val_start, depth))
+            {
+                return Some(kind);
+            }
+            i = pos + consumed.max(1);
         }
-        i += consumed.max(1);
     }
     detect_parsed_json_pair_leak(text, trimmed, depth)
 }
@@ -2502,7 +2506,7 @@ fn detect_raw_multipart_secret_leak(raw: &str) -> Option<&'static str> {
 }
 
 fn detect_multipart_secret_leak(text: &str) -> Option<&'static str> {
-    if !text.to_ascii_lowercase().contains("content-disposition:") {
+    if !text.contains(':') || !text.to_ascii_lowercase().contains("content-disposition:") {
         return None;
     }
     if let Some(kind) = detect_raw_multipart_secret_leak(text) {
@@ -2530,6 +2534,9 @@ fn detect_segment_secret_leak(seg: &str) -> Option<&'static str> {
     }
     for word in trimmed.split_whitespace() {
         let word = word.trim_matches(['[', ']', '\\']);
+        if word == trimmed {
+            continue;
+        }
         if let Some(kind) = detect_word_secret_leak(word) {
             return Some(kind);
         }

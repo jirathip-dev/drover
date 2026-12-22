@@ -212,6 +212,42 @@ impl Fleet {
 }
 
 #[test]
+fn low_disk_defers_build_and_check_then_resumes_without_holding_review() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("drive-disk")?;
+    let mut fleet = Fleet::new(2)?;
+    let svc = Arc::into_inner(fleet.svc).ok_or_else(|| anyhow!("shared test service"))?;
+    fleet.svc = Arc::new(svc.with_drive_lock_for_test(tmp.join("drive.lock")));
+    let mut cfg = (*fleet.svc.read_cfg()?).clone();
+    cfg.work_dir = tmp.to_path_buf();
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    fleet.svc.replace_config(cfg.clone())?;
+    fleet
+        .host("big")?
+        .create_pr("Build it", "Fixes #1", "drover/issue-1", "staging")?;
+    fleet.drive()?;
+    for repo in ["app", "big"] {
+        assert_eq!(fleet.lane_names(repo)?, Vec::<String>::new());
+        let rows = fleet.svc.waiting(Some(repo))?;
+        assert!(
+            rows.first().is_some_and(|r| r.why.starts_with("low disk space")),
+            "{rows:?}"
+        );
+    }
+    assert!(fleet.host("big")?.with_state(|s| s.checks.is_empty())?);
+    assert_eq!(fleet.lane_names("web")?, ["drv-web-1-impl"]);
+    cfg.min_free_disk_gb = Some(0);
+    fleet.svc.replace_config(cfg.clone())?;
+    assert!(checks_passed_for(&fleet.drive()?, "big", 1));
+    assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    fleet.svc.replace_config(cfg)?;
+    fleet.drive()?;
+    assert_eq!(fleet.lane_names("big")?, ["drv-big-1-review"]);
+    assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
+    Ok(())
+}
+
+#[test]
 fn a_second_heavy_repo_waits_for_the_slot_and_light_repos_do_not() -> Result<()> {
     let fleet = Fleet::new(1)?;
     fleet.drive()?;

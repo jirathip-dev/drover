@@ -638,9 +638,18 @@ test("bug_99999_bogus", () => {});
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = count_mutant_survivors(&repo_root)?;
         assert!(own.configured);
-        assert!(
-            own.survivors > 0,
-            "expected drover's rust-mutants baseline to be counted"
+        let expected = match std::fs::read_to_string(repo_root.join(rust_mutants_baseline())) {
+            Ok(text) => text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        assert_eq!(
+            own.survivors, expected,
+            "expected drover's rust-mutants baseline count to match file"
         );
         Ok(())
     }

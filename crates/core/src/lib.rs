@@ -2,6 +2,7 @@ pub mod amend;
 pub mod clean;
 pub mod config;
 pub mod db;
+mod disk;
 pub mod doctor;
 pub mod drive;
 pub mod flow;
@@ -22,6 +23,7 @@ pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
 mod schedule;
+mod scratch;
 pub mod self_update;
 pub mod service;
 pub(crate) mod setup_runner;
@@ -289,6 +291,16 @@ mod tests {
         Ok(())
     }
 
+    pub(crate) fn drive_demo(
+        cfg: &RepoConfig,
+        store: &Store,
+        host: &dyn RepoHost,
+        lanes: &dyn LaneRunner,
+        worktrees: &dyn WorktreeManager,
+    ) -> Result<crate::drive::DriveReport> {
+        crate::drive::drive_repo("demo", cfg, store, host, lanes, worktrees, "daemon")
+    }
+
     fn issue_state(host: &FakeHost, number: u64) -> Result<Option<String>> {
         host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
     }
@@ -320,14 +332,12 @@ mod tests {
             check_cmd: Some("cargo test".into()),
             ..RepoConfig::default()
         };
-        crate::drive::drive_repo(
-            "demo",
+        drive_demo(
             &cfg,
             &store,
             &fake_host,
             &FakeLaneRunner::new(),
             &DummyWorktree { checks_ok: true },
-            "daemon",
         )?;
         assert_eq!(
             store.queue_get("demo", issue.number)?.map(|e| e.stage),
@@ -679,7 +689,7 @@ mod tests {
             res
         });
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            rx.recv_timeout(std::time::Duration::from_millis(30)).is_err(),
             "drive ran while the lock was held"
         );
         holder.unlock()?;
@@ -697,7 +707,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let svc = DroverService::open(Config {
             state_db: dir.join("drover.db"),
-            drive_lock_wait_ms: 200,
+            drive_lock_wait_ms: 30,
             ..Config::default()
         })?;
         let holder = std::fs::OpenOptions::new()
@@ -712,7 +722,7 @@ mod tests {
             return Err(anyhow::anyhow!("drive ran while another drive held the lock"));
         };
         assert!(
-            err.to_string().contains("still held by another drive after 200 ms"),
+            err.to_string().contains("still held by another drive after 30 ms"),
             "{err:#}"
         );
 
@@ -896,10 +906,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("drover-hk-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&tmp));
         let active_wt = tmp.join("demo/issue-10");
-        let done_wt = tmp.join("demo/issue-99");
+        let done_wt = housekeep::managed_worktree(&tmp, "demo", "issue-99")?;
         std::fs::create_dir_all(&active_wt)?;
-        std::fs::create_dir_all(&done_wt)?;
-        std::fs::write(done_wt.join("junk.txt"), "old")?;
 
         let store = Store::open_memory()?;
         store.queue_add("demo", 10, Some("Active"), None, "test")?;
@@ -2447,8 +2455,71 @@ mod tests {
         }
     }
 
+    /// Shared test gitconfig disabling fsync and background `gc`/`maintenance`/`receive.autogc`.
+    ///
+    /// `git push` strips `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT` before spawning `git-receive-pack`,
+    /// but preserves `GIT_CONFIG_GLOBAL`, so pointing `GIT_CONFIG_GLOBAL` here stops detached
+    /// `git maintenance run --auto` children from racing on `objects/maintenance.lock` during template copies.
+    pub(crate) fn test_git_config() -> &'static Path {
+        static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        CFG.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("drover-test-gitconfig-{}", std::process::id()));
+            let body = concat!(
+                "[core]\n\tfsync = none\n",
+                "[gc]\n\tauto = 0\n\tautoDetach = false\n",
+                "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
+                "[receive]\n\tautogc = false\n",
+            );
+            if std::fs::write(&path, body).is_ok() {
+                path
+            } else {
+                PathBuf::from("/dev/null")
+            }
+        })
+        .as_path()
+    }
+
+    #[test]
+    fn test_git_config_disables_detached_maintenance_and_autogc() -> Result<()> {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", test_git_config())
+            .args(["config", "--list"])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git config --list failed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        for expected in [
+            "core.fsync=none",
+            "gc.auto=0",
+            "maintenance.auto=false",
+            "receive.autogc=false",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in:\n{text}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+        use anyhow::Context;
+        std::fs::create_dir_all(dst).with_context(|| format!("create_dir_all {}", dst.display()))?;
+        for entry in std::fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let dst_path = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&entry.path(), &dst_path)?;
+            } else {
+                std::fs::copy(entry.path(), &dst_path)
+                    .with_context(|| format!("copy {} -> {}", entry.path().display(), dst_path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
         let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", test_git_config())
             .arg("-C")
             .arg(dir)
             .args([
@@ -2473,31 +2544,46 @@ mod tests {
 
     /// A bare repo with `v1.0` on `main` and `side-only` on an unmirrored branch; returns (tmp, bare, v1.0 sha).
     fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
+        static TEMPLATE: std::sync::OnceLock<std::result::Result<(PathBuf, String), String>> =
+            std::sync::OnceLock::new();
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let (tpl_root, sha) = TEMPLATE
+            .get_or_init(|| {
+                let build = || -> Result<(PathBuf, String)> {
+                    let tpl = std::env::temp_dir().join(format!("drover-mw-tpl-{}", std::process::id()));
+                    drop(std::fs::remove_dir_all(&tpl));
+                    let work = tpl.join("work");
+                    std::fs::create_dir_all(&work)?;
+                    git(&work, &["init", "-q", "-b", "main"])?;
+                    git(&work, &["commit", "-q", "--allow-empty", "-m", "one"])?;
+                    git(&work, &["tag", "-a", "v1.0", "-m", "First release"])?;
+                    let sha = git(&work, &["rev-parse", "HEAD"])?;
+                    git(&work, &["checkout", "-q", "-b", "side"])?;
+                    git(&work, &["commit", "-q", "--allow-empty", "-m", "unmirrored"])?;
+                    git(&work, &["tag", "side-only"])?;
+                    let bare = tpl.join("demo.git");
+                    git(
+                        &tpl,
+                        &[
+                            "clone",
+                            "-q",
+                            "--bare",
+                            &work.to_string_lossy(),
+                            &bare.to_string_lossy(),
+                        ],
+                    )?;
+                    Ok((tpl, sha))
+                };
+                build().map_err(|e| format!("{e:#}"))
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let tmp = std::env::temp_dir().join(format!("drover-mw-test-{}-{n}", std::process::id()));
         drop(std::fs::remove_dir_all(&tmp));
-        let work = tmp.join("work");
-        std::fs::create_dir_all(&work)?;
-        git(&work, &["init", "-q", "-b", "main"])?;
-        git(&work, &["commit", "-q", "--allow-empty", "-m", "one"])?;
-        git(&work, &["tag", "-a", "v1.0", "-m", "First release"])?;
-        let sha = git(&work, &["rev-parse", "HEAD"])?;
-        git(&work, &["checkout", "-q", "-b", "side"])?;
-        git(&work, &["commit", "-q", "--allow-empty", "-m", "unmirrored"])?;
-        git(&work, &["tag", "side-only"])?;
+        copy_dir_all(tpl_root, &tmp)?;
         let bare = tmp.join("demo.git");
-        git(
-            &tmp,
-            &[
-                "clone",
-                "-q",
-                "--bare",
-                &work.to_string_lossy(),
-                &bare.to_string_lossy(),
-            ],
-        )?;
-        Ok((tmp, bare, sha))
+        Ok((tmp, bare, sha.clone()))
     }
 
     /// Commit on `main` in the work tree, tag it (annotated, `notes` as message) and push both to `bare`; returns the sha.

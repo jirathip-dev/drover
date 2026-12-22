@@ -8,6 +8,7 @@ use crate::config::{
     expand_tilde, home_dir, Config, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
 };
 use crate::db::{JobHistory, Store, StoreAccess};
+use crate::disk::{issue_number, real_dir, Inventory};
 use crate::host::anvil::AnvilHost;
 use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::model::{EventRecord, LaneInfo};
@@ -44,6 +45,12 @@ pub struct HeldWorktree {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HousekeepReport {
     pub removed_worktrees: Vec<String>,
+    /// Relative paths to ignored Cargo scratch removed to restore the free-space reserve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_caches: Vec<String>,
+    /// A remaining block on heavy starts, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_wait: Option<String>,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub budget_bytes: u64,
@@ -53,7 +60,7 @@ pub struct HousekeepReport {
     /// Stale Xcode `DerivedData` subdirectories removed by this pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_derived_data: Vec<String>,
-    /// Orphaned subagent worktrees kept because they have uncommitted or unpushed work (or unreadable git state).
+    /// Worktrees kept because they have uncommitted or unpushed work (or unreadable git state).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldWorktree>,
     /// Capacity percentage (0..=100) of the filesystem holding `work_dir`, when readable.
@@ -203,7 +210,7 @@ pub(crate) struct DiskUsage {
     pub available_bytes: u64,
 }
 
-fn dir_size_bytes(path: &Path) -> u64 {
+pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -267,7 +274,7 @@ fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bo
 }
 
 /// If `wt_path/.git` is a git worktree link file (`gitdir: <path>`), return the resolved gitdir path.
-fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
+pub(crate) fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).ok()?;
     if !meta.is_file() {
@@ -298,7 +305,11 @@ pub(crate) fn is_live_cwd(live_cwds: &[PathBuf], wt: &Path) -> bool {
 
 /// Subagent worktree directories under `<base_clone>/.claude/worktrees/*`, sorted by name.
 pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
-    let root = base_clone.join(".claude").join("worktrees");
+    let parent = base_clone.join(".claude");
+    let root = parent.join("worktrees");
+    if !real_dir(&parent) || !real_dir(&root) {
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
@@ -463,7 +474,7 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|p| p.exists())
 }
 
-fn disk_usage(path: &Path) -> Option<DiskUsage> {
+pub(crate) fn disk_usage(path: &Path) -> Option<DiskUsage> {
     let target = existing_ancestor(path)?;
     let out = Command::new("df").arg("-Pk").arg(target).output().ok()?;
     if !out.status.success() {
@@ -502,10 +513,10 @@ pub(crate) enum Eviction {
 
 impl Eviction {
     pub(crate) fn remove(self, base: &Path, path: &Path) -> bool {
-        if matches!(self, Self::Har(_)) {
-            return crate::har::is_verified_issue_har_dir(path) && std::fs::remove_dir_all(path).is_ok();
+        match self {
+            Self::Har(_) => crate::har::is_verified_issue_har_dir(path) && std::fs::remove_dir_all(path).is_ok(),
+            Self::Subagent | Self::Budget | Self::Orphan(_) => evict_idle_worktree(base, path),
         }
-        remove_worktree_dir(base, path)
     }
 }
 
@@ -541,41 +552,51 @@ fn prune_claude_worktrees(
 }
 
 fn prune_orphan_har_dir(
-    repo_name: &str,
+    repo: &str,
     name: &str,
     har_path: &Path,
-    active_keys: &HashSet<(String, u64)>,
-    live_cwds: Option<&[PathBuf]>,
+    inventory: &Inventory,
     evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
-) -> bool {
+) {
     let Some(issue_num) = crate::har::issue_har_owner_number(name) else {
+        return;
+    };
+    let owner = format!("issue-{issue_num}");
+    let path = har_path.with_file_name(&owner);
+    // An existing owner's captures are removed with it, never while that worktree is held.
+    if matches!(path.try_exists(), Ok(false))
+        && !inventory.in_use(&path, &owner)
+        && evict(&path.with_file_name("repo.git"), har_path, Eviction::Har(issue_num))
+    {
+        rep.removed_worktrees.push(format!("{repo}/{name}"));
+    }
+}
+
+/// Unlike an explicitly requested clean, automatic eviction must also respect Git's last-minute refusal.
+pub(crate) fn evict_idle_worktree(bare: &Path, wt: &Path) -> bool {
+    let Some(_locks) = crate::disk::checkout_locks(wt) else {
         return false;
     };
-    if !crate::har::is_verified_issue_har_dir(har_path) {
-        return false;
+    let removed = Command::new("git")
+        .arg("-C")
+        .arg(bare)
+        .args(["worktree", "remove"])
+        .arg(wt)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if removed && crate::har::is_issue_worktree_dir(wt) {
+        let har = crate::har::default_har_dir(wt);
+        if crate::har::is_verified_issue_har_dir(&har) {
+            drop(std::fs::remove_dir_all(har));
+        }
     }
-    let owner_path = har_path.with_file_name(format!("issue-{issue_num}"));
-    if live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &owner_path)) {
-        return true;
-    }
-    let issue_inactive = !active_keys.contains(&(repo_name.to_string(), issue_num));
-    if (issue_inactive || !owner_path.exists())
-        && evict(
-            &owner_path.with_file_name("repo.git"),
-            har_path,
-            Eviction::Har(issue_num),
-        )
-    {
-        rep.removed_worktrees.push(format!("{repo_name}/{name}"));
-    }
-    true
+    removed
 }
 
 fn prune_repo_worktrees(
     repo_path: &Path,
-    active_keys: &HashSet<(String, u64)>,
-    live_cwds: Option<&[PathBuf]>,
+    inventory: &Inventory,
     now: SystemTime,
     idle_candidates: &mut Vec<(u64, PathBuf, PathBuf)>,
     evict: &mut Evict<'_>,
@@ -585,42 +606,33 @@ fn prune_repo_worktrees(
         return;
     };
     let base_clone = repo_path.join("repo.git");
-    if let Ok(wts) = std::fs::read_dir(repo_path) {
-        for wt_entry in wts.flatten() {
-            let wt_path = wt_entry.path();
-            if !wt_path.is_dir() {
-                continue;
-            }
-            let Some(name) = wt_entry.file_name().into_string().ok() else {
-                continue;
-            };
-            if name == "repo.git"
-                || !(name.starts_with("issue-") || name.starts_with("job-"))
-                || live_cwds.is_some_and(|cwds| is_live_cwd(cwds, &wt_path))
-            {
-                continue;
-            }
-            if prune_orphan_har_dir(repo_name, &name, &wt_path, active_keys, live_cwds, evict, rep) {
-                continue;
-            }
-            if let Some(issue_num) = name.strip_prefix("issue-").and_then(|s| s.parse::<u64>().ok()) {
-                if !active_keys.contains(&(repo_name.to_string(), issue_num)) {
-                    if evict(&base_clone, &wt_path, Eviction::Orphan(issue_num)) {
-                        rep.removed_worktrees.push(format!("{repo_name}/{name}"));
-                    }
-                    continue;
-                }
-            }
-            if live_cwds.is_some() {
-                idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
-            }
+    let Ok(wts) = std::fs::read_dir(repo_path) else { return };
+    for wt_entry in wts.flatten() {
+        let wt_path = wt_entry.path();
+        let Ok(name) = wt_entry.file_name().into_string() else {
+            continue;
+        };
+        if !wt_entry.file_type().is_ok_and(|ty| ty.is_dir()) || inventory.in_use(&wt_path, &name) {
+            continue;
         }
+        if let Some(issue) = issue_number(&name) {
+            if !inventory.active.contains(&(repo_name.to_string(), issue)) {
+                let target = format!("{repo_name}/{name}");
+                if let Some(why) = inventory.hold(&base_clone, &wt_path) {
+                    rep.held.push(HeldWorktree { target, why });
+                } else if evict(&base_clone, &wt_path, Eviction::Orphan(issue)) {
+                    rep.removed_worktrees.push(target);
+                }
+                continue;
+            }
+        } else if !name.starts_with("job-") {
+            prune_orphan_har_dir(repo_name, &name, &wt_path, inventory, evict, rep);
+            continue;
+        }
+        idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
     }
-
-    // Only prune subagent worktrees when shed could list live lanes; without a live-lane list we cannot distinguish
-    // an active subagent's worktree from an orphan.
-    if let Some(cwds) = live_cwds {
-        prune_claude_worktrees(repo_name, repo_path, &base_clone, cwds, now, evict, rep);
+    if real_dir(&base_clone) {
+        prune_claude_worktrees(repo_name, repo_path, &base_clone, &inventory.protected, now, evict, rep);
     }
 }
 
@@ -634,14 +646,17 @@ fn housekeep_work_dir(
     rep: &mut HousekeepReport,
 ) -> Result<()> {
     rep.bytes_before = dir_size_bytes(&cfg.work_dir);
-    let active_entries = store.with(|s| s.queue_list(None, false))?;
-    let active_keys: HashSet<(String, u64)> = active_entries.iter().map(|e| (e.repo.clone(), e.issue)).collect();
+    let Some(paths) = live_cwds else {
+        rep.bytes_after = rep.bytes_before;
+        return Ok(());
+    };
+    let inventory = Inventory::load(cfg, store, paths.to_vec())?;
 
     let mut idle_candidates: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
     if let Ok(repo_dirs) = std::fs::read_dir(&cfg.work_dir) {
         for rdir in repo_dirs.flatten() {
             let repo_path = rdir.path();
-            if !repo_path.is_dir() {
+            if !real_dir(&repo_path) {
                 continue;
             }
             let Some(repo_name) = rdir.file_name().into_string().ok() else {
@@ -650,20 +665,19 @@ fn housekeep_work_dir(
             if repo_name.starts_with('.') {
                 continue;
             }
-            prune_repo_worktrees(
-                &repo_path,
-                &active_keys,
-                live_cwds,
-                now,
-                &mut idle_candidates,
-                evict,
-                rep,
-            );
+            prune_repo_worktrees(&repo_path, &inventory, now, &mut idle_candidates, evict, rep);
         }
     }
 
     rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-    trim_worktrees_to_budget(&cfg.work_dir, budget_bytes, &mut idle_candidates, evict, rep);
+    trim_worktrees_to_budget(
+        &cfg.work_dir,
+        budget_bytes,
+        &mut idle_candidates,
+        &inventory,
+        evict,
+        rep,
+    );
     Ok(())
 }
 
@@ -703,8 +717,24 @@ pub(crate) fn housekeep_at(
     actor: &str,
     now: SystemTime,
 ) -> Result<HousekeepReport> {
+    housekeep_probed(cfg, store, live_cwds, actor, now, &mut || disk_usage(&cfg.work_dir))
+}
+
+pub(crate) fn housekeep_probed(
+    cfg: &Config,
+    store: &Store,
+    live_cwds: Option<&[PathBuf]>,
+    actor: &str,
+    now: SystemTime,
+    probe: &mut dyn FnMut() -> Option<DiskUsage>,
+) -> Result<HousekeepReport> {
     let mut evict = |base: &Path, wt: &Path, kind: Eviction| kind.remove(base, wt);
-    housekeep_at_with_access(cfg, StoreAccess::Direct(store), live_cwds, None, &mut evict, actor, now)
+    let access = StoreAccess::Direct(store);
+    let pressure = crate::disk::maintain_with(cfg, access, actor, || live_cwds.map(<[PathBuf]>::to_vec), &mut *probe);
+    let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
+    report.removed_caches = pressure.removed;
+    report.disk_wait = crate::disk::settle(cfg, pressure.wait, probe);
+    Ok(report)
 }
 
 fn housekeep_at_with_access(
@@ -720,6 +750,8 @@ fn housekeep_at_with_access(
         budget_bytes_override.unwrap_or_else(|| cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024));
     let mut rep = HousekeepReport {
         removed_worktrees: Vec::new(),
+        removed_caches: Vec::new(),
+        disk_wait: None,
         bytes_before: 0,
         bytes_after: 0,
         budget_bytes,
@@ -729,7 +761,7 @@ fn housekeep_at_with_access(
         disk_used_pct: None,
     };
 
-    if cfg.work_dir.exists() {
+    if real_dir(&cfg.work_dir) {
         housekeep_work_dir(cfg, store, live_cwds, now, budget_bytes, evict, &mut rep)?;
     }
 
@@ -771,6 +803,7 @@ fn trim_worktrees_to_budget(
     work_dir: &Path,
     budget_bytes: u64,
     idle_candidates: &mut [(u64, PathBuf, PathBuf)],
+    inventory: &Inventory,
     evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) {
@@ -782,6 +815,12 @@ fn trim_worktrees_to_budget(
         if rep.bytes_after <= budget_bytes {
             break;
         }
+        let target = wt_path.strip_prefix(work_dir).unwrap_or(wt_path).display().to_string();
+        if let Some(why) = inventory.hold(base_clone, wt_path) {
+            rep.held.push(HeldWorktree { target, why });
+            continue;
+        }
+        // Eviction also drops sibling HAR captures and Git admin files, so measure what is actually left.
         if evict(base_clone, wt_path, Eviction::Budget) {
             rep.removed_worktrees.push(wt_path.display().to_string());
             rep.bytes_after = dir_size_bytes(work_dir);

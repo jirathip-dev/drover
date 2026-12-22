@@ -30,6 +30,23 @@ fn impl_spawns(lanes: &FakeLaneRunner) -> Result<usize> {
     lanes.with_state(|s| s.spawned.iter().filter(|l| l.role == "impl").count())
 }
 
+fn assert_retry_after_window(
+    retry_after: Option<i64>,
+    before_ts: i64,
+    after_ts: i64,
+    expected_delay: i64,
+    label: &str,
+) -> Result<()> {
+    let actual = retry_after.ok_or_else(|| anyhow!("{label}: missing impl_retry_after"))?;
+    let lo = before_ts + expected_delay;
+    let hi = after_ts + expected_delay;
+    assert!(
+        (lo..=hi).contains(&actual),
+        "{label}: expected impl_retry_after in {lo}..={hi}, got {actual}"
+    );
+    Ok(())
+}
+
 #[test]
 fn impl_retry_backoff_schedule_and_fast_exit_threshold() {
     assert_eq!(impl_retry_backoff_secs(0, Some(0)), None);
@@ -84,12 +101,14 @@ fn pre_pr_impl_crashes_backoff_escalate_reset_on_retry_and_never_exhaust_fix_rou
 
     // Attempt 1 exits quickly without a PR: impl_attempts = 1, round stays 0, 30s backoff blocks immediate respawn.
     finish(&lanes, "drv-demo-1-impl", "No space left on device")?;
+    let before1 = Store::now_ts();
     let r1 = svc.drive_now(Some("demo"), "test")?;
+    let after1 = Store::now_ts();
     assert!(acted(&r1, "backing off 30s"), "{r1:?}");
     assert!(!acted(&r1, "spawned impl lane"), "{r1:?}");
     let e1 = entry(&svc, issue.number)?;
     assert_eq!((e1.round, e1.workflow.impl_attempts), (0, 1));
-    assert_eq!(e1.workflow.impl_retry_after, Some(e1.updated_at + 30));
+    assert_retry_after_window(e1.workflow.impl_retry_after, before1, after1, 30, "attempt 1")?;
     assert_eq!(impl_spawns(&lanes)?, 1);
 
     // Another tick during backoff still waits.
@@ -100,11 +119,13 @@ fn pre_pr_impl_crashes_backoff_escalate_reset_on_retry_and_never_exhaust_fix_rou
     update_entry(&svc, issue.number, |e| e.workflow.impl_retry_after = Some(0))?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     finish(&lanes, "drv-demo-1-impl", "No space left on device")?;
+    let before2 = Store::now_ts();
     let r2 = svc.drive_now(Some("demo"), "test")?;
+    let after2 = Store::now_ts();
     assert!(acted(&r2, "backing off 60s"), "{r2:?}");
     let e2 = entry(&svc, issue.number)?;
     assert_eq!((e2.round, e2.workflow.impl_attempts), (0, 2));
-    assert_eq!(e2.workflow.impl_retry_after, Some(e2.updated_at + 60));
+    assert_retry_after_window(e2.workflow.impl_retry_after, before2, after2, 60, "attempt 2")?;
 
     // Expire backoff -> attempt 3 spawns and crashes quickly -> escalates owner ask, round still 0.
     update_entry(&svc, issue.number, |e| e.workflow.impl_retry_after = Some(0))?;
@@ -225,23 +246,27 @@ fn vanished_impl_lane_records_attempt_backs_off_and_escalates_at_max_rounds() ->
 
     // Attempt 1 disappears from Shed: records attempt 1, applies 30s backoff, and does not immediately respawn.
     lanes.with_state(|s| s.lanes.clear())?;
+    let before1 = Store::now_ts();
     let r1 = svc.drive_now(Some("demo"), "test")?;
+    let after1 = Store::now_ts();
     assert!(acted(&r1, "backing off 30s"), "{r1:?}");
     assert!(!acted(&r1, "spawned impl lane"), "{r1:?}");
     let e1 = entry(&svc, issue.number)?;
     assert_eq!((impl_spawns(&lanes)?, e1.round, e1.workflow.impl_attempts), (1, 0, 1));
     assert_eq!(e1.lane, None);
-    assert_eq!(e1.workflow.impl_retry_after, Some(e1.updated_at + 30));
+    assert_retry_after_window(e1.workflow.impl_retry_after, before1, after1, 30, "vanished 1")?;
 
     // Expire backoff -> attempt 2 spawns and vanishes -> 60s backoff.
     update_entry(&svc, issue.number, |e| e.workflow.impl_retry_after = Some(0))?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     lanes.with_state(|s| s.lanes.clear())?;
+    let before2 = Store::now_ts();
     let r2 = svc.drive_now(Some("demo"), "test")?;
+    let after2 = Store::now_ts();
     assert!(acted(&r2, "backing off 60s"), "{r2:?}");
     let e2 = entry(&svc, issue.number)?;
     assert_eq!((impl_spawns(&lanes)?, e2.round, e2.workflow.impl_attempts), (2, 0, 2));
-    assert_eq!(e2.workflow.impl_retry_after, Some(e2.updated_at + 60));
+    assert_retry_after_window(e2.workflow.impl_retry_after, before2, after2, 60, "vanished 2")?;
 
     // Expire backoff -> attempt 3 spawns and vanishes -> escalates owner ask, round still 0.
     update_entry(&svc, issue.number, |e| e.workflow.impl_retry_after = Some(0))?;
@@ -377,12 +402,14 @@ fn delayed_harvest_uses_terminal_timestamp_and_still_applies_crash_backoff() -> 
     let started = Store::now_ts() - (IMPL_FAST_EXIT_SECS + 80);
     update_entry(&svc, issue.number, |e| e.workflow.impl_started_at = Some(started))?;
     set_impl_terminal(&lanes, "exited", Some(1), Some(started + 5))?;
+    let before1 = Store::now_ts();
     let r1 = svc.drive_now(Some("demo"), "test")?;
+    let after1 = Store::now_ts();
     assert!(acted(&r1, "backing off 30s"), "{r1:?}");
     assert!(!acted(&r1, "spawned impl lane"), "{r1:?}");
     let e1 = entry(&svc, issue.number)?;
     assert_eq!((impl_spawns(&lanes)?, e1.workflow.impl_attempts), (1, 1));
-    assert_eq!(e1.workflow.impl_retry_after, Some(e1.updated_at + 30));
+    assert_retry_after_window(e1.workflow.impl_retry_after, before1, after1, 30, "delayed 1")?;
 
     // Expire backoff -> attempt 2 finishes `done` 5s after start, harvested 200s later -> 60s backoff.
     update_entry(&svc, issue.number, |e| e.workflow.impl_retry_after = Some(0))?;
@@ -390,12 +417,14 @@ fn delayed_harvest_uses_terminal_timestamp_and_still_applies_crash_backoff() -> 
     let started2 = Store::now_ts() - (IMPL_FAST_EXIT_SECS + 80);
     update_entry(&svc, issue.number, |e| e.workflow.impl_started_at = Some(started2))?;
     set_impl_terminal(&lanes, "done", None, Some(started2 + 5))?;
+    let before2 = Store::now_ts();
     let r2 = svc.drive_now(Some("demo"), "test")?;
+    let after2 = Store::now_ts();
     assert!(acted(&r2, "backing off 60s"), "{r2:?}");
     assert!(!acted(&r2, "spawned impl lane"), "{r2:?}");
     let e2 = entry(&svc, issue.number)?;
     assert_eq!((impl_spawns(&lanes)?, e2.workflow.impl_attempts), (2, 2));
-    assert_eq!(e2.workflow.impl_retry_after, Some(e2.updated_at + 60));
+    assert_retry_after_window(e2.workflow.impl_retry_after, before2, after2, 60, "delayed 2")?;
     Ok(())
 }
 
@@ -416,7 +445,9 @@ fn assert_unknown_exit_backoff(
     let old_start = Store::now_ts() - (IMPL_FAST_EXIT_SECS + 180);
     update_entry(svc, issue, |e| e.workflow.impl_started_at = Some(old_start))?;
     mutate_lane(lanes)?;
+    let before = Store::now_ts();
     let report = svc.drive_now(Some("demo"), "test")?;
+    let after_ts = Store::now_ts();
     assert!(
         acted(&report, &format!("backing off {expected_delay}s")),
         "{label}: {report:?}"
@@ -424,11 +455,7 @@ fn assert_unknown_exit_backoff(
     assert!(!acted(&report, "spawned impl lane"), "{label}: {report:?}");
     let after = entry(svc, issue)?;
     assert_eq!(impl_spawns(lanes)?, expected_spawns, "{label}");
-    assert_eq!(
-        after.workflow.impl_retry_after,
-        Some(after.updated_at + expected_delay),
-        "{label}"
-    );
+    assert_retry_after_window(after.workflow.impl_retry_after, before, after_ts, expected_delay, label)?;
     Ok(())
 }
 

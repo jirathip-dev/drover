@@ -247,6 +247,9 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
 /// Nothing holds it: a not-yet-started issue waits on the (recovery-cut) cap or is next; else drive's own note.
 fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
+    if crate::disk::is_disk_wait(waiting) {
+        return (WaitKind::Other, waiting.to_string(), None);
+    }
     if entry.stage == IssueStage::Queued && entry.pr_number.is_none() {
         let in_flight = facts.in_flight();
         if in_flight < facts.effective_cap {
