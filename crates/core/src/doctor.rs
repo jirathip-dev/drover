@@ -1,10 +1,3 @@
-//! `drover doctor`: is this host ready to run the fleet? One row per check, `ok`, `warn` or `fail`, each failing
-//! or warning row with the command that fixes it. Read-only.
-//!
-//! Checks: the shed socket answers; every agent the repos use has a signed-in shed account (and every
-//! configured account name exists and is signed in); each Anvil API is healthy; each repo has Gatekeeper (or a
-//! check command); the Litestream backup streams; issue worktrees are clean and owned.
-
 use crate::config::{Config, ProviderKind};
 use crate::model::QueueEntry;
 use serde::{Deserialize, Serialize};
@@ -15,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-/// Default Anvil API when a repo names none (as `AnvilHost` assumes).
 const ANVIL_DEFAULT_API: &str = "http://127.0.0.1:7781";
-/// Litestream uploads older than this, with the database written since, mean the stream went quiet.
 const QUIET_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -76,7 +67,6 @@ impl DoctorReport {
     }
 }
 
-/// One shed account as `doctor` judges it: `(provider, name, flow state)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AccountRow {
     pub(crate) provider: String,
@@ -85,13 +75,11 @@ pub(crate) struct AccountRow {
 }
 
 impl AccountRow {
-    /// Signed in and usable: `signed_in`, or `at_limit` (signed in, waiting out its window).
     fn signed_in(&self) -> bool {
         matches!(self.state.as_str(), "signed_in" | "at_limit")
     }
 }
 
-/// Account rows: one per agent the repos use (it needs a signed-in account), one per configured account name.
 pub(crate) fn judge_accounts(
     accounts: &[AccountRow],
     agents: &BTreeSet<String>,
@@ -139,7 +127,6 @@ pub(crate) fn judge_accounts(
     out
 }
 
-/// The shed rows: the socket answers, then the account rows.
 fn shed_checks(cfg: &Config) -> Vec<Check> {
     let socket = &cfg.shed_socket;
     if !socket.exists() {
@@ -181,7 +168,6 @@ fn shed_checks(cfg: &Config) -> Vec<Check> {
     out
 }
 
-/// Every shed account, with its account-flow state (`signed_in`, `signed_out`, `at_limit`, `switched`).
 fn shed_accounts(shed: &Shed) -> Result<Vec<AccountRow>, shed_client::Error> {
     Ok(shed
         .accounts(None)?
@@ -197,7 +183,6 @@ fn shed_accounts(shed: &Shed) -> Result<Vec<AccountRow>, shed_client::Error> {
         .collect())
 }
 
-/// The agents the repos run (each needs a signed-in account) and the account names drover.toml pins.
 fn wanted_accounts(cfg: &Config) -> (BTreeSet<String>, BTreeSet<String>) {
     let agents = cfg
         .repo
@@ -215,7 +200,6 @@ fn wanted_accounts(cfg: &Config) -> (BTreeSet<String>, BTreeSet<String>) {
     (agents, named)
 }
 
-/// Whether an Anvil `/api/v1/health` body says it is up.
 pub(crate) fn health_ok(body: &str) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|v| v.get("ok").and_then(Value::as_bool) == Some(true))
 }
@@ -314,7 +298,6 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Newest modification time of any file under `dir`.
 fn newest_under(dir: &Path) -> Option<SystemTime> {
     let mut newest: Option<SystemTime> = None;
     let mut stack = vec![dir.to_path_buf()];
@@ -332,14 +315,11 @@ fn newest_under(dir: &Path) -> Option<SystemTime> {
     newest
 }
 
-/// Litestream's local state folder for `db` (`<dir>/.<file>-litestream`).
 fn litestream_meta(db: &Path) -> Option<PathBuf> {
     let file = db.file_name()?.to_string_lossy().into_owned();
     Some(db.with_file_name(format!(".{file}-litestream")))
 }
 
-/// Whether the stream for a database last written at `written` went quiet: its newest upload state is more than
-/// [`QUIET_SECS`] older than that write.
 pub(crate) fn stream_quiet(written: Option<SystemTime>, streamed: Option<SystemTime>) -> bool {
     match (written, streamed) {
         (Some(w), Some(s)) => w.duration_since(s).is_ok_and(|d| d.as_secs() > QUIET_SECS),
@@ -411,8 +391,6 @@ fn backup_checks(cfg: &Config) -> Vec<Check> {
     out
 }
 
-/// Worktree row of one repo: worktrees no queued or in-flight issue owns, and which of those are dirty (`clean`
-/// keeps a dirty one). A live issue's worktree is dirty while its lane works, so that is never flagged.
 pub(crate) fn worktree_check(repo: &str, repo_dir: &Path, entries: &[QueueEntry]) -> Check {
     let label = format!("worktrees {repo}");
     let Ok(rd) = std::fs::read_dir(repo_dir) else {
@@ -467,7 +445,6 @@ pub(crate) fn worktree_check(repo: &str, repo_dir: &Path, entries: &[QueueEntry]
     )
 }
 
-/// One `Warn` row per required gap from each repo's last `setup-scanned` event (read-only).
 pub(crate) fn setup_gap_checks(setup: &crate::setup_scan::SetupSnapshot) -> Vec<Check> {
     let mut out = Vec::new();
     for repo in &setup.repos {
@@ -483,8 +460,6 @@ pub(crate) fn setup_gap_checks(setup: &crate::setup_scan::SetupSnapshot) -> Vec<
     out
 }
 
-/// Run every check against `entries` (every queue entry) and the last stored `setup-scanned` snapshot.
-/// Takes no store: the checks shell out and wait on sockets for seconds, so the caller reads the store first.
 #[must_use]
 pub(crate) fn run_with_setup(
     cfg: &Config,

@@ -2,8 +2,7 @@ use crate::config::{expand_tilde, home_dir, HostToolConfig};
 use crate::needs::{self, Need};
 use std::path::Path;
 
-/// Reads existing `.drover/` and `.gatekeeper/` conventions from a repo worktree
-/// so all existing repositories work seamlessly with Drover.
+/// Reads existing `.drover/` and `.gatekeeper/` conventions from a repo worktree so all existing repositories work seamlessly with Drover.
 #[derive(Debug, Clone, Default)]
 pub struct RepoConventions {
     pub rules: Option<String>,

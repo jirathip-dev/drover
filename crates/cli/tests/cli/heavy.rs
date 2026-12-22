@@ -146,7 +146,6 @@ fn shim_covers_a_real_process_tree_and_keeps_exit_codes_and_arguments() -> Resul
     Ok(())
 }
 
-/// Stops a stray build if the test fails before it does.
 struct Build(String);
 impl Drop for Build {
     fn drop(&mut self) {
@@ -154,8 +153,6 @@ impl Drop for Build {
     }
 }
 
-/// A one-slot pool: killing the `jobs run` runner while its build (which reset its own stdin) is still running keeps
-/// the slot taken, so another repo cannot start until the build itself exits.
 #[test]
 fn a_killed_runner_leaves_its_running_build_holding_the_slot() -> Result<()> {
     let f = Fixture::make("crash")?;

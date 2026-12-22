@@ -1,5 +1,3 @@
-//! RFC 3339 timestamp parsing shared by HAR `startedDateTime` and drover's host timestamps.
-
 /// Parse an RFC 3339 / ISO 8601 UTC-or-offset timestamp (`2026-12-19T10:00:00Z`) to unix seconds.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let s = s.trim();

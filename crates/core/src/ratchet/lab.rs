@@ -1,7 +1,3 @@
-//! The real processes behind the ratchet: `sh` with a budget, and a PR's base and head trees through git.
-//!
-//! No `#[cfg(test)]` in this file: gatekeeper's test-sleeps gate reads everything after one as test code.
-
 use super::check::Lab;
 use super::measure::{self, NetworkAb, Runner};
 use super::recipe::{self, Metric, Network, Resolved, Tree};
@@ -11,11 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// Runs a measure under `sh -c` in its own process group, killing the whole group past its budget.
 #[derive(Default)]
 pub(crate) struct ShellRunner {
     fixed_bugs: Option<BTreeSet<u64>>,
-    /// A heavy command lease each measure keeps (see [`crate::heavy::commands::leased_shell`]) until it exits.
     lease: Option<std::fs::File>,
 }
 
@@ -27,7 +21,6 @@ impl ShellRunner {
         }
     }
 
-    /// Hand each measure a duplicate of the locked heavy command `lease` file.
     pub(crate) fn leased(mut self, lease: Option<std::fs::File>) -> Self {
         self.lease = lease;
         self
@@ -51,7 +44,6 @@ impl ShellRunner {
         if let Some(ref bugs) = self.fixed_bugs {
             command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
         }
-        // stderr is never read, so it goes to /dev/null rather than growing in memory under a noisy build.
         let out = crate::process::run_group_stdout(&mut command, budget, stdin).map_err(|e| {
             if crate::process::is_timeout(&e) {
                 anyhow!("measure `{cmd}` ran past its budget of {}s", budget.as_secs())
@@ -79,12 +71,10 @@ impl Runner for ShellRunner {
 pub(super) use crate::git::out as git;
 use crate::git::{bytes as git_bytes, raw as git_raw};
 
-/// The commit checked out in `dir`, or `unknown`.
 pub(crate) fn head_sha(dir: &Path) -> String {
     git(dir, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "unknown".into())
 }
 
-/// This machine's name, which held values are tied to.
 pub(crate) fn host_name() -> String {
     Command::new("hostname")
         .output()
@@ -94,7 +84,6 @@ pub(crate) fn host_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// This drover binary, for `{drover}` in a measure.
 pub(crate) fn drover_exe() -> String {
     std::env::current_exe().map_or_else(|_| "drover".into(), |p| p.display().to_string())
 }
@@ -161,7 +150,6 @@ fn strict_rel_parts(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-/// One commit's files, read through git in a checkout.
 pub(crate) struct GitTree<'a> {
     pub dir: &'a Path,
     pub sha: &'a str,
@@ -205,7 +193,6 @@ impl GitTree<'_> {
         Ok(None)
     }
 
-    /// Resolve `path` through intra-repo symlinks to a regular-file blob OID, or `Ok(None)` if absent/non-file.
     fn resolve_blob(&self, path: &str) -> Result<Option<String>> {
         let Some(mut parts) = normalize_git_rel_path(&[], path) else {
             return Ok(None);
@@ -287,22 +274,18 @@ impl Tree for GitTree<'_> {
     }
 }
 
-/// A PR's base (its merge base with `origin/<integration>`) and head, for the `ratchet` check part.
 pub(crate) struct GitLab {
     head: PathBuf,
     integration: String,
     max_secs: u64,
-    /// When the whole part's measuring must end (`ratchet_check_max_minutes` from the lab's making).
     deadline: Instant,
     base: Option<String>,
     base_dir: Option<PathBuf>,
     fixed_bugs: Option<BTreeSet<u64>>,
-    /// The heavy command lease the check holds, inherited by every measure (see [`ShellRunner::leased`]).
     lease: Option<std::fs::File>,
 }
 
 impl GitLab {
-    /// `max_minutes` caps one measure run, `total_minutes` all of them together.
     pub(crate) fn new(head: &Path, integration: &str, max_minutes: u64, total_minutes: u64) -> Self {
         Self {
             head: head.to_path_buf(),
@@ -320,13 +303,11 @@ impl GitLab {
         Ok(self.lease.as_ref().map(std::fs::File::try_clone).transpose()?)
     }
 
-    /// Filter `bug-tests` counts to merged `--repro` / `bug`-labelled issues from drover's event log.
     pub(crate) fn with_fixed_bugs(mut self, fixed_bugs: BTreeSet<u64>) -> Self {
         self.fixed_bugs = Some(fixed_bugs);
         self
     }
 
-    /// The base tree checked out beside the head: `<head>-ratchet-base`, detached at the merge base.
     fn base_checkout(&mut self) -> Result<PathBuf> {
         let sha = self.base_sha()?;
         if let Some(dir) = &self.base_dir {
@@ -396,7 +377,6 @@ impl Lab for GitLab {
 
     fn changed_files(&mut self) -> Result<Vec<String>> {
         let sha = self.base_sha()?;
-        // `-z`: paths as they are, not C-quoted (`"caf\303\251.rs"`), so non-ASCII ones still match a glob.
         Ok(git_raw(&self.head, &["diff", "-z", "--name-only", &sha, "HEAD"])?
             .split('\0')
             .filter(|p| !p.is_empty())
@@ -446,7 +426,6 @@ impl Lab for GitLab {
     }
 }
 
-/// Read `[law]` gates from `.gatekeeper/gates/**/*.toml` at commit `sha` via git.
 fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::LawGate> {
     let Ok(listing) = git_raw(
         dir,
@@ -495,8 +474,6 @@ enum BuiltinScanner {
     },
 }
 
-/// Fast-path `{drover} ratchet bugs|invariants ...` measures in-process so `GitLab` works identically inside
-/// `cargo test -p drover-core` (where `current_exe()` is the test harness binary) and avoids fork/exec overhead.
 fn try_run_builtin_scanner(cwd: &Path, cmd: &str, fixed_bugs: Option<&BTreeSet<u64>>) -> Option<Result<String>> {
     let scanner = parse_builtin_scanner(cwd, cmd)?;
     Some(run_builtin_scanner(scanner, fixed_bugs))

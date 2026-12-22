@@ -23,9 +23,7 @@ pub struct AppState {
     pub service: Arc<DroverService>,
     pub events_tx: broadcast::Sender<()>,
     pub ui_dir: Option<PathBuf>,
-    /// Drive kicks the daemon's drive loop acts on.
     pub(crate) kicks: Arc<crate::kick::Kicks>,
-    /// Poll cadence for watching spawned agent job lanes so SSE completion updates fire even when `--drive-secs 0`.
     pub(crate) job_watch_poll: Duration,
 }
 
@@ -64,8 +62,6 @@ fn actor_or<'a>(actor: Option<&'a str>, default: &'static str) -> &'a str {
     actor.unwrap_or(default)
 }
 
-/// Runs `f` on the blocking pool: service calls take the store lock or shell out, and must never park the async
-/// workers that serve `/api/v1/health`, the UI assets and the event stream. The outer error is a panicked task.
 async fn blocking<T: Send + 'static>(
     st: &AppState,
     f: impl FnOnce(&Arc<DroverService>) -> T + Send + 'static,
@@ -250,7 +246,6 @@ struct PushKeys {
     auth: String,
 }
 
-/// `PushSubscription.toJSON()` plus an optional device `label`.
 #[derive(Deserialize)]
 struct PushSubscribeBody {
     endpoint: String,
@@ -265,16 +260,13 @@ struct PushUnsubscribeBody {
     actor: Option<String>,
 }
 
-/// Events `GET /api/v1/events` returns when the request has no `limit`.
 const DEFAULT_EVENTS_PAGE: usize = 150;
 
 #[derive(Deserialize)]
 struct EventsQuery {
     repo: Option<String>,
     limit: Option<usize>,
-    /// Page back: only events with a `seq` strictly below this.
     before_seq: Option<i64>,
-    /// Comma-separated event kinds to keep, e.g. `review-verdict,verify-verdict`.
     kind: Option<String>,
 }
 
@@ -313,7 +305,6 @@ struct JobRunBody {
     actor: Option<String>,
 }
 
-/// `sha` names the build serving, so `drover self-update` can tell the restarted serve from the old one.
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "sha": drover_core::BUILD_SHA }))
 }
@@ -505,7 +496,6 @@ async fn ask_create(
     .await
 }
 
-/// An image attached to an ask (a stage approval ask's mockup), by file name. Unknown asks and names are a 404.
 async fn ask_image(State(st): State<AppState>, Path((id, name)): Path<(String, String)>) -> Result<Response, ApiError> {
     let lookup = name.clone();
     let bytes = blocking(&st, move |svc| svc.ask_image(&id, &lookup))
@@ -580,7 +570,6 @@ async fn push_unsubscribe(State(st): State<AppState>, Json(body): Json<PushUnsub
     .await
 }
 
-/// The kinds of a comma-separated `kind` query value; blanks are dropped, so an empty value filters nothing.
 fn parse_kinds(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or_default()
         .split(',')
@@ -684,8 +673,6 @@ async fn stream(State(st): State<AppState>) -> Sse<impl tokio_stream::Stream<Ite
     Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
-/// An Anvil webhook delivery for `repo` (a push, a new PR, a comment…): kick a drive tick of that repo. When the
-/// repo has a `hook_secret`, the delivery must carry a matching `X-Anvil-Signature-256`.
 async fn hook_trigger(
     State(st): State<AppState>,
     Path(repo): Path<String>,
@@ -717,7 +704,6 @@ async fn hook_trigger(
     Ok(Json(json!({ "accepted": true, "repo": repo, "event": event })))
 }
 
-/// Whether `sent` is `sha256=<hex HMAC-SHA256 of body under secret>`, compared in constant time.
 fn signature_matches(secret: &str, body: &[u8], sent: &str) -> bool {
     let want = format!(
         "sha256={}",
@@ -893,9 +879,6 @@ fn run_job_permit_background(
     let handle = tokio::runtime::Handle::current();
     let poll_interval = st.job_watch_poll;
     drop(tokio::task::spawn_blocking(move || {
-        // Spawned agent lanes run asynchronously until Shed exits or stall reaping harvests them. Watch the spawned
-        // lane so completion SSE updates still fire even when automatic drive ticks and the Shed follower are disabled
-        // (`serve --drive-secs 0`). Any other job lanes harvested during dispatch still notify immediately.
         let before_seq = svc_bg.latest_event_seq(Some(&repo)).unwrap_or(0);
         let tx_harvest = tx.clone();
         match permit.run_notifying(|_| drop(tx_harvest.send(()))) {

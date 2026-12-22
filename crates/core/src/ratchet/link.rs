@@ -1,20 +1,13 @@
-//! `Idea: #N` and `Whole goal:` under a PR body's `## Biggest idea` (ADR §3 and §5), and their checks against
-//! the ideas `drover ratchet file` recorded.
-
 use super::share::{reaches_goal, Goal, Share};
 use super::verdict::BadLink;
 use std::collections::BTreeMap;
 
-/// The `Whole goal:` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WholeGoal {
-    /// `Whole goal: #N …`: the idea, and any companion ideas `#M` the line names after it.
     Idea { issue: u64, with: Vec<u64> },
-    /// `Whole goal: not possible: …` with the measured reason: a fenced command and a fenced output.
     NotPossible { command: String, output: String },
 }
 
-/// What a PR body's `## Biggest idea` section says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Section {
     /// `Idea: #N`: this PR is a slice or measured spike of idea `#N`.
@@ -23,7 +16,6 @@ pub(crate) struct Section {
     pub whole_goal: Option<Result<WholeGoal, String>>,
 }
 
-/// The issue numbers `#N` in `text`, in order.
 fn refs(text: &str) -> Vec<u64> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -38,7 +30,6 @@ fn refs(text: &str) -> Vec<u64> {
     out
 }
 
-/// The lines of the `## Biggest idea` section of `body`, or `None` when it has none.
 fn section_lines(body: &str) -> Option<Vec<&str>> {
     let mut lines = body.lines();
     lines.find(|l| {
@@ -48,7 +39,6 @@ fn section_lines(body: &str) -> Option<Vec<&str>> {
     Some(lines.take_while(|l| !l.trim_start().starts_with("## ")).collect())
 }
 
-/// The fenced blocks in `lines`, each block's text.
 fn fenced(lines: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur: Option<Vec<&str>> = None;
@@ -72,7 +62,6 @@ fn after_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
         .then(|| t.get(label.len()..).unwrap_or_default().trim())
 }
 
-/// Parse the `## Biggest idea` section of a PR body.
 pub(crate) fn parse(body: &str) -> Section {
     let Some(lines) = section_lines(body) else {
         return Section::default();
@@ -120,18 +109,14 @@ pub(crate) fn parse(body: &str) -> Section {
     out
 }
 
-/// One idea `drover ratchet file` filed: its job and share.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Idea {
     pub job: String,
     pub share: Share,
 }
 
-/// The ideas filed on one repo, by issue, from its `ratchet-filed` events.
 pub(crate) type Ideas = BTreeMap<u64, Idea>;
 
-/// How a PR is linked to an idea: `Ok(Some(job))` a good link (a slice or spike of an idea of `job`, or the idea
-/// issue's own PR), `Ok(None)` no link, `Err` a link that does not count.
 pub(crate) fn link(
     section: &Section,
     issue: u64,
@@ -151,9 +136,6 @@ pub(crate) fn link(
     }
 }
 
-/// `RATCHET_AIM` for a ratchet job `job`'s PR: `Err(why)` unless its `Whole goal:` line names a filed idea of `job`
-/// that, alone or with the companions it names, reaches the whole goal, and that idea is started (`started`) or
-/// this PR is a slice of it; or says `not possible:` with a fenced command and output.
 pub(crate) fn aim(job: &str, section: &Section, ideas: &Ideas, started: impl Fn(u64) -> bool) -> Result<(), String> {
     let Some(goal) = Goal::of(job) else {
         return Ok(());
@@ -240,20 +222,16 @@ mod tests {
         assert!(aim("speed-app", &none, &ideas(), |_| true).is_err_and(|e| e.contains("no `Whole goal:` line")));
         let no_section = parse("Fixes #1");
         assert!(aim("speed-app", &no_section, &ideas(), |_| true).is_err());
-        // 40x alone is not 100x.
         let alone = parse("## Biggest idea\nWhole goal: #3321\nIdea: #3321\n");
         let err = aim("speed-app", &alone, &ideas(), |_| true).err().unwrap_or_default();
         assert!(err.contains("is a 40x idea; speed-app's goal is 100x"), "{err}");
-        // An unfiled or other job's idea.
         let unfiled = parse("## Biggest idea\nWhole goal: #9\n");
         assert!(aim("speed-app", &unfiled, &ideas(), |_| true).is_err());
         let other = parse("## Biggest idea\nWhole goal: #3330\n");
         assert!(aim("speed-app", &other, &ideas(), |_| true).is_err_and(|e| e.contains("idea of shrink")));
-        // A small win needs the big idea started first.
         let small = parse("## Biggest idea\nWhole goal: #3323\n");
         assert!(aim("speed-app", &small, &ideas(), |_| false).is_err_and(|e| e.contains("not started")));
         assert_eq!(aim("speed-app", &small, &ideas(), |n| n == 3323), Ok(()));
-        // Not possible needs the command and its output, fenced.
         let bare = parse("## Biggest idea\nWhole goal: not possible: it is already instant\n");
         assert!(aim("speed-app", &bare, &ideas(), |_| true).is_err());
         let measured =
@@ -270,7 +248,6 @@ mod tests {
             link(&linked, 50, &ideas(), |_| false),
             Ok(Some((3321, "speed-app".into())))
         );
-        // The idea issue's own PR is linked by construction.
         assert_eq!(
             link(&Section::default(), 3330, &ideas(), |_| false),
             Ok(Some((3330, "shrink".into())))
@@ -279,7 +256,6 @@ mod tests {
         let bad = parse("## Biggest idea\nIdea: #77\n");
         assert_eq!(link(&bad, 50, &ideas(), |_| false), Err(BadLink::NotAnIdea(77)));
         assert_eq!(link(&bad, 50, &ideas(), |n| n == 77), Err(BadLink::OtherFleet(77)));
-        // `Idea:` outside the section does not count.
         assert_eq!(parse("Idea: #3321\n## Biggest idea\n").idea, None);
     }
 }

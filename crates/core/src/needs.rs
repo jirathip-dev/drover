@@ -1,9 +1,3 @@
-//! Declared feature setup needs mirrored from `crates/core/needs/*.toml`.
-//!
-//! Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) lives in `crates/core/needs/*.toml`
-//! and is referenced by [`path`] instead of raw string literals; unit tests enforce exact parity with the
-//! TOML declarations without paying `build.rs` compile/run latency on every clean workspace check.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     dead_code,
@@ -496,7 +490,6 @@ const AFTER_MOD: &str = \".agents/caught-after-mod\";
         }
     }
 
-    /// Blank out only items annotated with `#[cfg(test)]`, preserving newlines so line numbers stay accurate.
     fn strip_cfg_test(src: &str) -> String {
         let bytes = src.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());

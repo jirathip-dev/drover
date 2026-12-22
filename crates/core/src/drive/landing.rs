@@ -29,8 +29,6 @@ impl PendingMerge {
 }
 
 impl LaneCtx<'_> {
-    /// A merged PR whose repository or number is not the tracked one never finalizes the issue: it stays open
-    /// with a wait reason until the owner checks the host.
     fn refuse_foreign_merge(
         &self,
         entry: &mut QueueEntry,
@@ -107,7 +105,6 @@ impl LaneCtx<'_> {
             return self.refuse_foreign_merge(entry, expected, number, report);
         }
         let intent = entry.workflow.pending_merge.take();
-        // An immediate success and a reconciled merge earn managed credit only for the exact recorded target.
         let managed = intent.as_ref().is_some_and(|m| m.matches(pr, integration));
         let mut data = json!({"pr": number, "head_sha": sha, "title": entry.title});
         if let Some(fields) = data.as_object_mut().filter(|_| managed) {

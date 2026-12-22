@@ -37,33 +37,25 @@ pub trait LaneRunner: Send + Sync {
     fn read_lane(&self, name: &str, lines: usize) -> Result<String>;
     fn close_lane(&self, name: &str) -> Result<()>;
 
-    /// Gracefully stop a drover-owned lane (cancel the active ACP turn, or signal a non-ACP process).
     fn stop_lane(&self, name: &str) -> Result<()> {
         self.close_lane(name)
     }
 
-    /// Forcibly terminate and remove a drover-owned lane.
     fn kill_lane(&self, name: &str) -> Result<()> {
         self.close_lane(name)
     }
 
-    /// Type `text` into lane `name` as a new prompt (owner notes, the stall nudge).
     fn send_lane(&self, name: &str, text: &str) -> Result<()>;
 
-    /// `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
     fn accounts(&self, _provider: &str) -> Result<Vec<AccountInfo>> {
         Ok(Vec::new())
     }
 
-    /// Every account Shed lists across all providers (`shed account ls`), grouped by normalized provider in Shed's
-    /// order.
     fn all_accounts(&self) -> Result<BTreeMap<String, Vec<AccountInfo>>> {
         Ok(BTreeMap::new())
     }
 }
 
-/// The Shed account provider for an agent, matching `shed account ls`: `claude`/`claude-acp` are `claude`,
-/// `codex`/`codex-acp` are `codex`, and `antigravity`/`antigravity-acp` stay `antigravity-acp`.
 #[must_use]
 pub(crate) fn provider_of(agent: &str) -> String {
     match resolve_acp_agent(agent).as_str() {
@@ -73,7 +65,6 @@ pub(crate) fn provider_of(agent: &str) -> String {
     }
 }
 
-/// One `shed account ls` row as drover reads it.
 fn map_account(a: shed_client::proto::Account) -> AccountInfo {
     let state = a
         .flow
@@ -155,7 +146,6 @@ impl ShedRunner {
         }
     }
 
-    /// Validate that `name` is a drover-owned `drv-*` terminal before stopping or killing it.
     fn verify_drover_lane(client: &Shed, name: &str, action: &str) -> Result<TerminalInfo> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
@@ -181,8 +171,6 @@ impl ShedRunner {
         Ok(term)
     }
 
-    /// Reap an existing stale (`asleep`/`done`/`exited`/`gone`) `drv-*` session after `NAME_TAKEN` and retry `run`
-    /// once. Never kills a genuinely active (`starting`/`running`/`working`/etc.) lane.
     fn reap_stale_and_retry(
         client: &Shed,
         params: &RunParams,
@@ -192,15 +180,11 @@ impl ShedRunner {
         let should_reap = match client.get(name) {
             Ok(existing) => is_reapable_terminal(existing),
             Err(e) if e.is(ErrorCode::NoSuchTerminal) => {
-                // The colliding session vanished between `run` and `get`; retry directly.
                 return client
                     .run(params)
                     .with_context(|| format!("spawning shed lane `{name}`"));
             }
-            Err(_) => {
-                // `get` failed; fall back to the holder state carried in the `NAME_TAKEN` payload.
-                name_taken_flow_state(&name_taken).is_some_and(is_reapable_lane_state)
-            }
+            Err(_) => name_taken_flow_state(&name_taken).is_some_and(is_reapable_lane_state),
         };
 
         if !should_reap {
@@ -216,13 +200,11 @@ impl ShedRunner {
     }
 }
 
-/// Whether a lane state represents a non-live / stale session that is safe to reap on `NAME_TAKEN`.
 #[must_use]
 pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
 }
 
-/// Resolve a Shed terminal's mapped state and `since` timestamp (unix seconds).
 fn terminal_state_and_since(t: &TerminalInfo) -> (String, Option<i64>) {
     let flow_state = serde_json::to_value(t.flow.state)
         .ok()
@@ -262,11 +244,6 @@ fn terminal_state_and_since(t: &TerminalInfo) -> (String, Option<i64>) {
     (state, since)
 }
 
-/// Timestamp (`since`, unix seconds) for a mapped Shed terminal:
-/// - When `turn_done` turns a still-`running` flow into `"done"`, use `turn_ended` rather than the `running` start.
-/// - For terminal flow states (`done`, `exited`, `gone`), prefer the earlier of `turn_ended` and `flow.since` so an
-///   idle delay between turn completion and process exit does not stretch apparent runtime.
-/// - Otherwise preserve `flow.since`.
 fn terminal_since(
     state: &str,
     flow_terminal: bool,
@@ -291,12 +268,10 @@ fn terminal_since(
     }
 }
 
-/// Shed's listing is owner-filtered. Never infer ownership from the name or idleness from an unknown state.
 pub(crate) fn paused_candidate(lane: &LaneInfo, repo: &str) -> bool {
     lane.repo.as_deref() == Some(repo) && is_drover_lane_name(&lane.name) && is_reapable_lane_state(&lane.state)
 }
 
-/// A paused lane may have resumed or been replaced since the sweep took its snapshot.
 pub(crate) fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneInfo) -> Result<bool> {
     let current = lanes.list_lanes(Some(repo))?;
     if !current.iter().any(|now| {
@@ -313,7 +288,6 @@ pub(crate) fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneI
     Ok(true)
 }
 
-/// Extract `(model, effort, tok_s)` from Shed's optional ACP session telemetry.
 fn acp_session_telemetry(
     session: Option<&shed_client::proto::AcpSession>,
 ) -> (Option<String>, Option<String>, Option<u64>) {
@@ -329,19 +303,16 @@ fn acp_session_telemetry(
     (model, effort, tok_s)
 }
 
-/// Whether `name` follows drover's lane naming prefix (`drv-*`).
 #[must_use]
 pub(crate) fn is_drover_lane_name(name: &str) -> bool {
     name.starts_with(LANE_NAME_PREFIX)
 }
 
-/// Whether a colliding Shed terminal is drover-owned (or unowned) and in a stale/reapable state.
 fn is_reapable_terminal(term: TerminalInfo) -> bool {
     let drover_owned = term.labels.get(OWNER_LABEL_KEY).is_none_or(|v| v == OWNER_LABEL_VAL);
     drover_owned && is_reapable_lane_state(&ShedRunner::map_terminal(term).state)
 }
 
-/// Extract the colliding holder's flow state from a Shed `NAME_TAKEN` RPC error payload, if present.
 fn name_taken_flow_state(err: &shed_client::Error) -> Option<&str> {
     let shed_client::Error::Rpc(rpc) = err else {
         return None;
@@ -361,8 +332,6 @@ fn resolve_acp_agent(agent: &str) -> String {
     }
 }
 
-/// The ACP session options for `acp`: Claude lanes load only the MCP servers drover passes (`strictMcpConfig`),
-/// never the user's global stdio servers from `~/.claude.json`, whose wrappers outlive the turn.
 fn acp_meta(acp: &str) -> Option<Map<String, Value>> {
     if acp != "claude-acp" {
         return None;
@@ -372,7 +341,6 @@ fn acp_meta(acp: &str) -> Option<Map<String, Value>> {
     Some(meta)
 }
 
-/// `{"K": "v"}` as ACP's `[{"name": "K", "value": "v"}]`.
 fn name_values(v: Option<&Value>) -> Value {
     let pairs: Vec<Value> = v
         .and_then(Value::as_object)
@@ -383,7 +351,6 @@ fn name_values(v: Option<&Value>) -> Value {
     Value::Array(pairs)
 }
 
-/// One `.mcp.json` entry in ACP's shape: stdio `{name, command, args, env}`, or `{type, name, url, headers}`.
 fn acp_mcp_server(name: &str, entry: &Value) -> Result<Value> {
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("stdio");
     if matches!(kind, "http" | "sse") {
@@ -401,9 +368,6 @@ fn acp_mcp_server(name: &str, entry: &Value) -> Result<Value> {
     Ok(json!({"name": name, "command": command, "args": args, "env": name_values(entry.get("env"))}))
 }
 
-/// The MCP servers named in `names`, read from `<cwd>/.mcp.json` and turned into ACP's shapes. No names gives no
-/// servers (the file is not read); a name the file lacks is an error, so a lane never starts without a server it
-/// was configured to have.
 pub(crate) fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -423,8 +387,6 @@ pub(crate) fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value
         .collect()
 }
 
-/// Why a Shed event should start a drive tick now, or `None` for an event drive need not react to: a lane's turn
-/// ended (`reply`), it ran `git push`, or its program exited. Replayed history never kicks.
 #[must_use]
 pub(crate) fn kick_reason(event: &Event) -> Option<&'static str> {
     if event.replay {
@@ -451,9 +413,7 @@ fn is_git_push(title: &str, raw_input: Option<&Value>) -> bool {
     [title, command].iter().any(|t| t.contains("git push"))
 }
 
-/// Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for each event [`kick_reason`]
-/// names, `repo` being the lane's `repo` label. Reconnects after `retry` when the stream ends or Shed is down,
-/// resuming after the last event seen. Runs until `keep_going` returns false (checked at least every `retry`).
+/// Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for each event [`kick_reason`] names, `repo` being the lane's `repo` label.
 pub fn follow_lane_events(
     socket: &Path,
     retry: Duration,
@@ -475,7 +435,6 @@ pub fn follow_lane_events(
                             kick(event.labels.get("repo").map(String::as_str), reason);
                         }
                     }
-                    // A gap: something may have finished unseen, so look now.
                     Streamed::Reset(seq) => {
                         since = Some(seq);
                         kick(None, "shed events reset");
@@ -888,7 +847,6 @@ mod tests {
         seed_terminal(&server, name, drover_labels())?;
         let working_rep = reported("working")?;
 
-        // `asleep`, `done`, `exited`, and `gone` are non-live and reapable even with stale `reported: working`.
         for (life, expected_state, pid) in [
             (Life::Asleep, "asleep", Some(1)),
             (Life::Done, "done", Some(1)),
@@ -909,7 +867,6 @@ mod tests {
             assert!(is_reapable_terminal(term));
         }
 
-        // `running` with `turn_ended` and no active report maps to `done` (non-live and reapable).
         let session: AcpSession = serde_json::from_value(json!({ "id": "s1", "turn_ended": 100 }))?;
         let turn_ended_term = server.with(|w| {
             let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
@@ -1028,7 +985,6 @@ mod tests {
         let name = "drv-plush-50-fix";
 
         let old_id = seed_terminal(&server, name, drover_labels())?;
-        // Shed hibernates the idle lane into `asleep` (even if reported still says working).
         let working_rep = reported("working")?;
         server.with(|w| {
             let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
@@ -1037,14 +993,12 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })?;
 
-        // Listing sees it as non-live `asleep`.
         let listed = runner.list_lanes(Some("plush"))?;
         assert_eq!(listed.len(), 1);
         let first = listed.first().ok_or_else(|| anyhow!("expected listed lane"))?;
         assert_eq!(first.state, "asleep");
         assert!(!first.is_live());
 
-        // Spawning the same lane name reaps the asleep session (`kill` + `rm`) and spawns cleanly.
         let spawned = runner.spawn_lane(&test_spec(name))?;
         assert_eq!(spawned.name, name);
         assert_eq!(spawned.state, "running");
@@ -1132,7 +1086,6 @@ mod tests {
         let runner = ShedRunner::new(server.socket());
         let hibernated = reported("hibernated")?;
 
-        // Non-`drv-*` terminal that is asleep: never reaped.
         let shell_name = "user-shell";
         seed_terminal(&server, shell_name, BTreeMap::new())?;
         server
@@ -1140,7 +1093,6 @@ mod tests {
             .map_err(|e| anyhow!("{e}"))?;
         assert!(runner.spawn_lane(&test_spec(shell_name)).is_err());
 
-        // `drv-*` terminal explicitly owned by someone else: never reaped.
         let foreign_name = "drv-foreign-1-impl";
         seed_terminal(
             &server,
@@ -1181,7 +1133,6 @@ mod tests {
         assert_eq!(spawned.name, name);
         assert_eq!(spawned.state, "running");
 
-        // When `get` fails AND the NAME_TAKEN payload says `running`, never reap.
         let err = runner
             .spawn_lane(&test_spec(name))
             .err()
@@ -1202,7 +1153,6 @@ mod tests {
             .with(|w| w.report(name, hibernated))
             .map_err(|e| anyhow!("{e}"))?;
 
-        // Simulate the colliding session disappearing between `run` (NAME_TAKEN) and `get`.
         server.handle(Method::Get, move |w, _params| {
             w.terminals.remove(name);
             Err(RpcError::new(ErrorCode::NoSuchTerminal, name))
@@ -1319,7 +1269,6 @@ mod tests {
         let server = Server::start()?;
         let runner = ShedRunner::new(server.socket());
 
-        // ACP drover lane: stop sends cancel (Method::Send), not Kill/Rm.
         let acp_name = "drv-drover-96-impl";
         seed_terminal(&server, acp_name, drover_labels())?;
         server.with(|w| {
@@ -1333,7 +1282,6 @@ mod tests {
         assert!(seen.iter().any(|(m, _)| *m == Method::Send));
         assert!(!seen.iter().any(|(m, _)| *m == Method::Kill || *m == Method::Rm));
 
-        // Non-ACP drover lane: stop sends Method::Kill (without Rm).
         let raw_name = "drv-drover-96-raw";
         seed_terminal(&server, raw_name, drover_labels())?;
         let before_raw = server.seen().len();
@@ -1342,7 +1290,6 @@ mod tests {
         assert!(raw_methods.contains(&Method::Kill), "{raw_methods:?}");
         assert!(!raw_methods.contains(&Method::Rm), "{raw_methods:?}");
 
-        // Non-`drv-*` and foreign-owned `drv-*` sessions are refused without sending/killing/removing.
         seed_terminal(&server, "user-shell", BTreeMap::new())?;
         seed_terminal(
             &server,
@@ -1442,7 +1389,6 @@ mod tests {
         let name = "drv-drover-104-impl";
         seed_terminal(&server, name, drover_labels())?;
 
-        // Still `Life::Running` with `turn_ended` set: `since` must be `turn_ended`, not the `Running` start time.
         let session: AcpSession = serde_json::from_value(json!({ "id": "s1", "turn_ended": 1_700_000_005 }))?;
         let term = server.with(|w| {
             let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
@@ -1461,7 +1407,6 @@ mod tests {
         assert_eq!(lane.state, "done");
         assert_eq!(lane.since, Some(1_700_000_005));
 
-        // `turn_ended == 0` under `Life::Running` must map `since` to `None`, never the `Running` start time.
         let zero_session: AcpSession = serde_json::from_value(json!({ "id": "s2", "turn_ended": 0 }))?;
         let zero_term = server.with(|w| {
             let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
@@ -1473,7 +1418,6 @@ mod tests {
         assert_eq!(zero_lane.state, "done");
         assert_eq!(zero_lane.since, None);
 
-        // Terminal `Exited` with earlier `turn_ended` prefers `turn_ended` over the later process exit time.
         let exited_session: AcpSession = serde_json::from_value(json!({ "id": "s3", "turn_ended": 1_700_000_005 }))?;
         let exited_term = server.with(|w| {
             let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;

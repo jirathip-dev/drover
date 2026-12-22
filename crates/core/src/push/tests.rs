@@ -4,7 +4,6 @@ use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::VerifyingKey;
 use std::sync::Mutex;
 
-// RFC 8291 Appendix A.
 const PLAIN: &str = "When I grow up, I want to be a watermelon";
 const AS_PRIVATE: &str = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
 pub(crate) const UA_PRIVATE: &str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
@@ -13,7 +12,6 @@ const SALT: &str = "DGv6ra1nlYgDCS1FRnbzlw";
 pub(crate) const AUTH: &str = "BTBZMqHH6r4Tts7J_aSIgg";
 const BODY: &str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN";
 
-/// The user agent's side of RFC 8291, to read back what `encrypt` produced.
 pub(crate) fn decrypt(body: &[u8], ua: &SecretKey, auth: &[u8]) -> Result<Vec<u8>> {
     let salt = body.get(..16).ok_or_else(|| anyhow!("short body"))?;
     let id_len = usize::from(*body.get(20).ok_or_else(|| anyhow!("short body"))?);
@@ -166,8 +164,6 @@ fn endpoint_targets_must_be_public() {
 
 #[test]
 fn pinned_host_is_the_name_curl_reads() -> Result<()> {
-    // The pinned host must be the name curl reads from the URL, or curl skips `--resolve` and looks it up
-    // again (a DNS-rebinding bypass). Only ASCII case may differ; curl matches `--resolve` case-insensitively.
     for url in [
         "https://Push.Example/x",
         "https://push.example:8443/x?y",
@@ -193,7 +189,6 @@ fn pinned_host_is_the_name_curl_reads() -> Result<()> {
 
 #[test]
 fn resolve_refuses_non_public_addresses() -> Result<()> {
-    // IP literals resolve without DNS, so this exercises the post-resolution check offline.
     let private = Target {
         host: "127.0.0.1".into(),
         port: 443,
@@ -225,10 +220,8 @@ fn deliver_skips_a_stored_internal_endpoint() -> Result<()> {
     Ok(())
 }
 
-/// One recorded post: endpoint, headers, encrypted body.
 pub(crate) type Call = (String, Vec<(String, String)>, Vec<u8>);
 
-/// Records each post; answers with a status per endpoint.
 #[derive(Default)]
 pub(crate) struct FakeTransport {
     pub(crate) calls: Mutex<Vec<Call>>,
@@ -398,7 +391,6 @@ fn curl_never_globs_and_pins_only_dns_names() -> Result<()> {
         Some("push.example:8443:[2606:4700::1111]")
     );
 
-    // An IP-literal host (already checked public) gets no `--resolve`, which curl can't parse for bare IPv6.
     let literal = "https://[2606:4700::1111]/x";
     let args = curl_args(&Target::parse(literal)?, None, literal, &[]);
     assert!(flag(&args, "--resolve").is_none(), "{args:?}");

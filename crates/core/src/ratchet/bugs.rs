@@ -1,21 +1,12 @@
-//! Bug-test coverage and mutation-survivor scanner (`drover ratchet bugs`, ADR S7).
-//!
-//! Scans a checkout for:
-//! - tests linked to a fixed bug (`bug_<n>_*` in Rust/TS tests and proptests, `bug-<n>.toml` sim seeds), and
-//! - surviving mutants listed in `.gatekeeper/baseline/rust-mutants.txt` (from `drover#5`'s `cargo-mutants` recipe).
-
 use super::recipe::Lang;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Environment variable used by `ShellRunner` to pass a repo's fixed bug/`repro` issue numbers
-/// (comma-separated, or empty string when none exist) to child `drover ratchet bugs` processes.
 pub(crate) const FIXED_BUGS_ENV: &str = "DROVER_FIXED_BUGS";
 
-/// Parse `DROVER_FIXED_BUGS` from the process environment, returning `Some(set)` whenever set
-/// (including `Some(empty)` when set to `""`).
+/// Parse `DROVER_FIXED_BUGS` from the process environment, returning `Some(set)` whenever set (including `Some(empty)` when set to `""`).
 #[must_use]
 pub fn fixed_bugs_from_env() -> Option<BTreeSet<u64>> {
     let raw = std::env::var(FIXED_BUGS_ENV).ok()?;
@@ -32,8 +23,7 @@ pub(crate) fn format_fixed_bugs_list(bugs: &BTreeSet<u64>) -> String {
     bugs.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// Merged issues of `repo` that were queued `--repro`, filed as a counterexample, or labelled `bug`/`repro`
-/// in drover's event log (ADR S7).
+/// Merged issues of `repo` that were queued `--repro`, filed as a counterexample, or labelled `bug`/`repro` in drover's event log (ADR S7).
 pub fn fixed_bug_issues(svc: &crate::service::DroverService, repo: &str) -> Result<BTreeSet<u64>> {
     svc.with_store_ro(|s| super::store::fixed_bug_issues(s, repo))?
 }
@@ -83,7 +73,6 @@ pub struct MutantReport {
     pub survivors: usize,
 }
 
-/// Directory names skipped when walking a repository tree for tests and proofs.
 const IGNORED_DIRS: [&str; 12] = [
     ".git",
     "target",
@@ -99,7 +88,6 @@ const IGNORED_DIRS: [&str; 12] = [
     "coverage",
 ];
 
-/// Relative path of gatekeeper's `rust/mutants` survivor baseline file.
 pub(crate) fn rust_mutants_baseline() -> String {
     format!(
         "{}/rust-mutants.txt",
@@ -111,7 +99,6 @@ pub(crate) fn is_ts_ext(ext: &str) -> bool {
     matches!(ext, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
 }
 
-/// Walk `root` deterministically in sorted path order, skipping build/VCS directories.
 pub(crate) fn walk_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     walk_dir(root, root, &mut out)?;
@@ -240,7 +227,6 @@ fn try_skip_c_comment(bytes: &[u8], i: usize, nested_block: bool) -> Option<usiz
     None
 }
 
-/// Replace Rust comments, string literals, raw strings, and char literals with spaces while preserving newlines.
 pub(crate) fn strip_rust_literals_and_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -273,7 +259,6 @@ fn is_rust_char_literal(bytes: &[u8], i: usize) -> bool {
     }
 }
 
-/// Replace JS/TS line and block comments with spaces while optionally masking string/template literals.
 pub(crate) fn strip_js_comments(src: &str, mask_strings: bool) -> String {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -330,7 +315,6 @@ fn parse_bug_ident(rest: &str) -> Option<(u64, String)> {
     Some((bug, full.to_string()))
 }
 
-/// Update brace-depth tracker for a `proptest! { ... }` block on one cleaned line.
 pub(crate) fn step_proptest_block(line: &str, depth: &mut usize, pending: &mut bool) {
     if line.contains("proptest!") {
         *pending = true;
@@ -437,8 +421,6 @@ fn scan_ts_file(rel: &str, src: &str, hits: &mut Vec<BugHit>) {
 }
 
 /// Scan `root` for linked bug tests (`bug_<n>_*`) and simulation seeds (`bug-<n>.toml`).
-/// When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs` (merged `--repro`
-/// or `bug`-labelled issues from drover's event log) are counted.
 pub fn scan_bugs(root: &Path, lang: Option<Lang>, fixed_bugs: Option<&BTreeSet<u64>>) -> Result<BugReport> {
     let want_rust = matches!(lang, None | Some(Lang::Rust | Lang::Any));
     let want_ts = matches!(lang, None | Some(Lang::Ts | Lang::Any));
@@ -569,7 +551,6 @@ fn bug_99999_not_a_fixed_bug() {}
         let unfiltered = scan_bugs(&dir, Some(Lang::Rust), None)?;
         assert_eq!(unfiltered.count, 5, "{unfiltered:?}");
 
-        // With drover's fixed-bug set, bogus `bug_99999_*` is excluded and only known fixed bugs count.
         let fixed: BTreeSet<u64> = [12, 34, 56, 78].into_iter().collect();
         let rep = scan_bugs(&dir, Some(Lang::Rust), Some(&fixed))?;
         assert_eq!(rep.count, 4, "{rep:?}");
@@ -584,7 +565,6 @@ fn bug_99999_not_a_fixed_bug() {}
             ]
         );
 
-        // An empty fixed-bug set counts 0 even when tests named `bug_*` exist.
         let empty = BTreeSet::new();
         assert_eq!(scan_bugs(&dir, Some(Lang::Rust), Some(&empty))?.count, 0);
         assert_eq!(parse_fixed_bugs_list(&format_fixed_bugs_list(&fixed)), fixed);

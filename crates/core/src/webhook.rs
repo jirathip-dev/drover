@@ -43,7 +43,6 @@ pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     out
 }
 
-/// Dispatch an event to all matching configured webhooks (general, zero Cooee hardcoding).
 pub(crate) fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data: &Value) {
     if webhooks.is_empty() {
         return;
@@ -84,7 +83,6 @@ pub(crate) fn dispatch(webhooks: &[WebhookConfig], event: &str, repo: &str, data
                 cmd.args(["-H", &format!("X-Drover-Signature-256: {sig}")]);
             }
             cmd.args(["--data-binary", "@-", &url]);
-            // The response is never read: `feed_stdin` discards it rather than buffering whatever the endpoint sends.
             drop(crate::process::feed_stdin(&mut cmd, body.as_bytes()));
         });
     }

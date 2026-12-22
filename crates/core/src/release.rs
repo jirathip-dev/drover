@@ -1,7 +1,3 @@
-//! Release builds (#17): the tags `.github/workflows/release.yml` publishes (`build-<sha7>` on `main`,
-//! `build-<branch>-<sha7>` elsewhere), their `SHA256SUMS`, and fetching one asset from a local releases dir or the
-//! GitHub release.
-
 use crate::config::{Config, ReleaseSource};
 use crate::mirror_watch::github_slug;
 use crate::process::run_capture;
@@ -12,12 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// The checksum list every release carries.
 pub(crate) const SUMS: &str = "SHA256SUMS";
-/// The UI release's one asset: `dist/` packed by drover-ui's `release.yml`.
 pub(crate) const UI_ASSET: &str = "drover-ui-dist.tar.gz";
 
-/// The release tag of `sha` on `branch`: `build-<sha7>` for `main`, `build-<branch>-<sha7>` for another.
 pub(crate) fn tag(branch: &str, sha: &str) -> String {
     let short = sha.get(..7).unwrap_or(sha);
     if branch == "main" {
@@ -27,7 +20,6 @@ pub(crate) fn tag(branch: &str, sha: &str) -> String {
     }
 }
 
-/// `SHA256SUMS` as asset name → lowercase hex digest (`sha256sum` text or binary mode lines).
 pub(crate) fn parse_sums(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter_map(|l| {
@@ -39,20 +31,17 @@ pub(crate) fn parse_sums(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The 40-hex commit in a `drover <version> (<sha>)` line; `None` for a local `(unknown)` build.
 pub(crate) fn sha_of(version: &str) -> Option<String> {
     let inner = version.trim().rsplit_once('(')?.1.strip_suffix(')')?;
     (inner.len() == 40 && inner.bytes().all(|b| b.is_ascii_hexdigit())).then(|| inner.to_ascii_lowercase())
 }
 
-/// The hex sha256 of the file at `path`.
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let digest = Sha256::digest(&bytes);
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Check `path` against its `name` line in `sums`.
 pub(crate) fn verify(sums: &BTreeMap<String, String>, name: &str, path: &Path) -> Result<()> {
     let want = sums.get(name).ok_or_else(|| anyhow!("{SUMS} lists no `{name}`"))?;
     let got = sha256_file(path)?;
@@ -62,7 +51,6 @@ pub(crate) fn verify(sums: &BTreeMap<String, String>, name: &str, path: &Path) -
     Ok(())
 }
 
-/// This platform's drover asset, as `release.yml` names it.
 pub(crate) fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("drover-aarch64-apple-darwin"),
@@ -71,7 +59,6 @@ pub(crate) fn asset_name() -> Option<&'static str> {
     }
 }
 
-/// A release that is not published (yet): the build may still be running.
 #[derive(Debug)]
 pub(crate) struct NotPublished(pub(crate) String);
 
@@ -83,7 +70,6 @@ impl std::fmt::Display for NotPublished {
 
 impl std::error::Error for NotPublished {}
 
-/// Where one source's release assets are read: a local `<dir>/<tag>/<asset>` first, then the GitHub release.
 pub(crate) struct Origin {
     dir: Option<PathBuf>,
     github: Option<String>,
@@ -91,7 +77,6 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
-    /// `src`'s origin: its `releases_dir`, and its `github` repo or else its repo's first GitHub mirror.
     pub(crate) fn of(cfg: &Config, src: &ReleaseSource) -> Self {
         let github = src.github.clone().or_else(|| {
             let rcfg = cfg.repo.get(&src.repo)?;
@@ -104,7 +89,6 @@ impl Origin {
         }
     }
 
-    /// Copy asset `name` of release `tag` to `dest`; a release found nowhere is a [`NotPublished`] error.
     pub(crate) fn fetch(&self, tag: &str, name: &str, dest: &Path) -> Result<()> {
         if let Some(local) = self
             .dir
@@ -140,7 +124,6 @@ impl Origin {
     }
 }
 
-/// The head commit of `branch` in attached repo `repo`: its local bare repo, else `git ls-remote`.
 pub(crate) fn head(cfg: &Config, repo: &str, branch: &str) -> Result<String> {
     let rcfg = cfg.repo(repo)?;
     if let Some(sha) = crate::ops::bare_branch_sha(rcfg, branch) {

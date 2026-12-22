@@ -1,5 +1,3 @@
-//! Prepare under the drive lock, run the expensive checks separately, then publish only a current result.
-//! Manual drives use the same command, ratchet and publication path synchronously.
 use super::{
     file_har_findings_for_drive, record_failed_head, record_findings, DriveReport, ExpectedPrState, RepoHost, Store,
     StoreAccess, WorktreeManager,
@@ -11,7 +9,6 @@ use anyhow::{ensure, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// Only the owner of a locked reservation file is active. No credentials, output or commands go in it.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Reservation {
     pub(crate) repo: String,
@@ -58,19 +55,16 @@ impl Reservation {
 const RUNNING: &str = "checks running";
 pub(super) const WORKER_WAIT: &str = "waiting for local check worker";
 
-/// Wait reason prefix for a check whose worker failed before producing a result.
 pub(crate) const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
 
 pub(super) fn is_errored(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Checking && entry.waiting.as_deref().is_some_and(|w| w.starts_with(ERROR_WAIT))
 }
 
-/// Git reports the local branch name, the host reports `branch` with or without `origin/`.
 fn local_branch(branch: &str) -> &str {
     branch.strip_prefix("origin/").unwrap_or(branch)
 }
 
-/// Why checks for `pr` must not be dispatched: publication only accepts a PR that targets integration.
 pub(super) fn base_refusal(cfg: &RepoConfig, pr_number: u64, pr: Option<&HostPr>) -> Option<String> {
     let pr = pr?;
     (pr.base_branch != cfg.integration).then(|| {
@@ -81,8 +75,6 @@ pub(super) fn base_refusal(cfg: &RepoConfig, pr_number: u64, pr: Option<&HostPr>
     })
 }
 
-/// Why the prepared checkout must not run checks: publication requires the PR branch to be checked out, so a
-/// detached or foreign checkout would only produce a result that is thrown away.
 pub(super) fn branch_refusal(
     cfg: &RepoConfig,
     worktrees: &dyn WorktreeManager,
@@ -106,7 +98,6 @@ pub(super) fn branch_refusal(
     }
 }
 
-/// Deferring a check for capacity preserves its retry and counts any fast-path bypass.
 pub(super) fn wait(
     store: StoreAccess<'_>,
     entry: &mut QueueEntry,
@@ -136,12 +127,9 @@ pub(crate) struct Check {
     pub(crate) branch: String,
     pub(crate) cwd: PathBuf,
     pub(crate) body: String,
-    /// The fingerprint of each lane body file the host refused or drive held back this run and could not spend (see
-    /// [`crate::model::FailedInput::refused`]).
     pub(crate) refused: Vec<String>,
     pub(crate) command: String,
     pub(crate) overflow: bool,
-    /// The worker errored on this check before, so launching it advances the repository's retry cursor.
     pub(crate) retry: bool,
 }
 
@@ -152,8 +140,6 @@ pub(crate) struct ErrorMarker {
 }
 
 impl ErrorMarker {
-    /// The worker failed before producing a result. Replace `checks running` with a retryable state unless the
-    /// entry has already moved on.
     pub(crate) fn record_error(&self, store: StoreAccess<'_>, error: &str) -> Result<bool> {
         let reason = format!("{ERROR_WAIT}: {error}");
         store.with(|s| s.queue_replace_check_wait(&self.repo, self.issue, &self.expected, RUNNING, &reason))
@@ -247,8 +233,6 @@ impl Check {
         }))
     }
 
-    /// A removed, parked or re-adopted entry and a change to the PR invalidate the result.
-    /// Never publish against a cached host list after a long run.
     pub(crate) fn current(
         &self,
         cfg: &RepoConfig,
@@ -363,8 +347,6 @@ impl Check {
             None
         };
         entry.updated_at = Store::now_ts();
-        // Post first: a rejected status must leave the reservation in place so the worker marks it errored and
-        // the repository's other ready checks run before it is retried. The status only describes this head.
         host.post_commit_status(&head, state, "drover/checks", desc)?;
         let saved = store.with(|s| s.queue_save_drive_expected(&entry, expected))?;
         if saved {
@@ -384,7 +366,6 @@ impl Check {
         Ok(())
     }
 
-    /// What the worker needs to mark this reservation as errored after the check itself is consumed.
     pub(crate) fn marker(&self) -> ErrorMarker {
         ErrorMarker {
             repo: self.entry.repo.clone(),

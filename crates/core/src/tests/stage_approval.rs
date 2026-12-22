@@ -1,5 +1,3 @@
-//! Pre-impl stages run in `roles` order and pause on an owner approval ask with their mockups attached (#25).
-
 use super::{acted, answer_stage, demo_service, demo_service_with, finish, stage_ask};
 use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
@@ -12,7 +10,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Every issue worktree is one real folder.
 struct DirWorktree {
     dir: PathBuf,
 }
@@ -31,7 +28,6 @@ impl WorktreeManager for DirWorktree {
     }
 }
 
-/// A fresh, empty temp folder for test `name`.
 fn tmpdir(name: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("drv-approval-{}-{name}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
@@ -50,7 +46,6 @@ fn entry(svc: &DroverService, issue: u64) -> Result<QueueEntry> {
         .ok_or_else(|| anyhow!("#{issue} not queued"))
 }
 
-/// The prompt of the latest lane spawned for `role`.
 fn last_prompt(lanes: &FakeLaneRunner, role: &str) -> Result<String> {
     lanes.with_state(|s| {
         s.spawned
@@ -65,8 +60,6 @@ fn spawned(lanes: &FakeLaneRunner, role: &str) -> Result<usize> {
     lanes.with_state(|s| s.spawned.iter().filter(|l| l.role == role).count())
 }
 
-/// A `docs/design` folder in `dir` with two PNG mockups, a non-image and (on unix) a symlink out of the worktree.
-/// Returns the folder and the images an approval ask should attach, sorted.
 fn seed_mockups(dir: &Path) -> Result<Vec<String>> {
     let design = dir.join("docs/design");
     std::fs::create_dir_all(&design)?;
@@ -81,7 +74,6 @@ fn seed_mockups(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-/// A service whose worktree is `dir`, with `roles`, and one queued issue labelled for both pre-impl stages.
 fn queued_board(dir: &Path, stage_roles: &[&str]) -> Result<(DroverService, Arc<FakeLaneRunner>, u64)> {
     let (svc, host, lanes) = demo_service_with(
         RepoConfig {
@@ -101,13 +93,11 @@ fn architect_runs_before_design_when_listed_first_and_waits_for_approval_with_mo
     let expect = seed_mockups(&dir)?;
     let (svc, lanes, n) = queued_board(&dir, &["architect", "design", "impl", "rev"])?;
 
-    // `roles` lists architect first, so it runs first.
     let reports = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&reports, "spawned architect lane"), "{reports:?}");
     assert!(!acted(&reports, "spawned design lane"));
     assert!(last_prompt(&lanes, "architect")?.contains("docs/design/"));
 
-    // A finished architect lane opens an approval ask with the mockups; the issue waits on it.
     finish(&lanes, &format!("drv-demo-{n}-architect"), "Plan: a board module.")?;
     let reports = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&reports, "architect stage awaits owner approval"), "{reports:?}");
@@ -122,7 +112,6 @@ fn architect_runs_before_design_when_listed_first_and_waits_for_approval_with_mo
     assert_eq!(entry(&svc, n)?.stage, IssueStage::WaitingAsk);
     assert!(!acted(&svc.drive_now(Some("demo"), "test")?, "spawned"));
 
-    // Approval moves on to the next stage in `roles` order: design, with the architect notes.
     let reports = answer_stage(&svc, n, "architect", "Approve and continue")?;
     assert!(acted(&reports, "spawned design lane"), "{reports:?}");
     assert!(last_prompt(&lanes, "design")?.contains("Plan: a board module."));
@@ -136,7 +125,6 @@ fn feedback_reruns_the_stage_with_it_and_approval_then_starts_impl() -> Result<(
     let (svc, lanes, n) = queued_board(&dir, &["design", "impl", "rev"])?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
 
-    // Free-text feedback reruns design with that feedback and its previous notes in the prompt.
     finish(&lanes, &format!("drv-demo-{n}-design"), "Design: a grid of cards.")?;
     assert!(acted(
         &svc.drive_now(Some("demo"), "test")?,
@@ -151,7 +139,6 @@ fn feedback_reruns_the_stage_with_it_and_approval_then_starts_impl() -> Result<(
     assert_eq!(entry(&svc, n)?.workflow.done, Vec::<String>::new());
     assert_eq!(spawned(&lanes, "impl")?, 0);
 
-    // The revised design is approved (by option number): impl starts with its notes and no stale feedback.
     finish(&lanes, &format!("drv-demo-{n}-design"), "Design: list on phones.")?;
     assert!(acted(
         &svc.drive_now(Some("demo"), "test")?,
@@ -199,7 +186,6 @@ fn request_revisions_reruns_the_stage_and_park_parks_it() -> Result<()> {
 
 #[test]
 fn approval_off_or_no_pre_impl_stage_never_pauses() -> Result<()> {
-    // `approve_pre_impl = false`: a finished design lane goes straight on to impl.
     let (svc, host, lanes) = demo_service(RepoConfig {
         roles: roles(&["impl", "rev", "design"]),
         approve_pre_impl: false,
@@ -213,7 +199,6 @@ fn approval_off_or_no_pre_impl_stage_never_pauses() -> Result<()> {
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     assert_eq!(svc.list_asks(Some("demo"), true)?, Vec::new());
 
-    // Default roles (impl, rev): fully autonomous, no approval card on the way to review.
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
     let issue = host.create_issue("Parse rows", "AC: rows parse", &roles(&["design"]))?;
     svc.queue_add("demo", issue.number, "test")?;
@@ -242,7 +227,6 @@ fn a_hand_made_ask_of_stage_kind_never_reopens_the_stage() -> Result<()> {
         "design stage awaits owner approval"
     ));
     assert_eq!(entry(&svc, n)?.stage, IssueStage::WaitingAsk);
-    // Someone opens and answers their own `design` ask while drive's approval card is open.
     let ask = svc.create_ask(
         "demo",
         Some(n),
@@ -253,7 +237,6 @@ fn a_hand_made_ask_of_stage_kind_never_reopens_the_stage() -> Result<()> {
     )?;
     svc.answer_ask(&ask.id, "Request revisions", "owner")?;
     assert_eq!(entry(&svc, n)?.workflow.done, roles(&["design"]));
-    // Drive's own card still gates the issue.
     assert!(!acted(&svc.drive_now(Some("demo"), "test")?, "spawned"));
     assert!(acted(
         &answer_stage(&svc, n, "design", "Approve and continue")?,

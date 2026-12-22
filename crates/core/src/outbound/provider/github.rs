@@ -132,7 +132,6 @@ impl Adapter for Github {
     }
 }
 
-/// GitHub owner and repository names are case-insensitive, so `Example/Demo` acknowledges `example/demo`.
 fn same_repo(run: &Value, pointer: &str, project: &str) -> bool {
     run.pointer(pointer)
         .and_then(Value::as_str)

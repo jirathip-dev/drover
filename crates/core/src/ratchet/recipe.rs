@@ -1,8 +1,3 @@
-//! How a ratchet job finds its recipe in a repo (ADR `docs/architecture/ratchet-jobs`, §4).
-//!
-//! Resolution at one tree: `.drover/ratchet/<job>.toml` whole, else drover's built-ins for each detected language
-//! plus `<job>/any`, else a quiet [`Resolved::Skip`].
-
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -17,12 +12,10 @@ pub enum Lang {
     Swift,
     Python,
     Go,
-    /// A built-in that applies whatever the language (`<job>/any.toml`); never detected.
     Any,
 }
 
 impl Lang {
-    /// The detectable languages and their root marker files, in display order.
     pub(crate) const MARKERS: [(Self, &'static str); 5] = [
         (Self::Rust, "Cargo.toml"),
         (Self::Ts, "package.json"),
@@ -84,8 +77,7 @@ pub struct Network {
     pub capture: String,
     /// Threshold in milliseconds above which a request counts as slow (`net-slow`).
     pub slow_ms: u64,
-    /// Allowed hosts (exact match or `*.domain` wildcard). When non-empty, every host outside this list is an
-    /// `UnknownHost` finding (including the inferred origin); when empty, only the inferred app origin is allowed.
+    /// Allowed hosts (exact match or `*.domain` wildcard). When non-empty, every host outside this list is an `UnknownHost` finding (including the inferred origin); when empty, only the inferred app origin is allowed.
     #[serde(default)]
     pub allow_hosts: Vec<String>,
     /// Number of capture runs per measurement (default 3).
@@ -121,7 +113,6 @@ pub struct Network {
 }
 
 impl Network {
-    /// Build a [`crate::har::AnalysisConfig`] from this `[network]` table.
     #[must_use]
     pub(crate) fn analysis_config(&self) -> crate::har::AnalysisConfig {
         crate::har::AnalysisConfig {
@@ -177,7 +168,6 @@ struct RecipeFile {
     network: Option<Network>,
 }
 
-/// Parsed contents of one recipe file.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedRecipe {
     pub metrics: Vec<Metric>,
@@ -199,11 +189,9 @@ pub enum Resolved {
         metrics: Vec<Metric>,
         network: Option<Box<Network>>,
     },
-    /// Why the job skips quietly: no issue, no lane, one `job-skipped` line.
     Skip(String),
 }
 
-/// One built-in recipe drover ships: `roles/ratchet/<job>/<lang>.toml`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Builtin {
     pub job: &'static str,
@@ -211,7 +199,6 @@ pub(crate) struct Builtin {
     pub text: &'static str,
 }
 
-/// drover's built-in recipes (`roles/ratchet/<job>/<lang>.toml`).
 pub(crate) const BUILTINS: &[Builtin] = &[
     Builtin {
         job: "speed-build",
@@ -280,28 +267,18 @@ pub(crate) const BUILTINS: &[Builtin] = &[
     },
 ];
 
-/// Read access to one tree of a repo: a checkout on disk, or a commit read through git.
 pub(crate) trait Tree {
-    /// Whether `path` (relative to the repo root) exists as a regular file in the tree (following symlinks).
     fn exists(&self, path: &str) -> bool {
         self.read(path).ok().flatten().is_some()
     }
 
-    /// The text of `path` (relative to the repo root), or `Ok(None)` when the tree has no such file.
-    ///
-    /// Used for repo files such as `package.json`; follows symlinks and does not impose the tight config size cap.
     fn read(&self, path: &str) -> Result<Option<String>>;
 
-    /// The text of the repo's own recipe file (`.drover/ratchet/<job>.toml`), or `Ok(None)` when absent.
-    ///
-    /// Applies hardened config checks (refusing symlinks, non-regular files, and oversized files) and propagates
-    /// errors so rejected custom recipes never silently fall back to built-ins.
     fn read_recipe(&self, path: &str) -> Result<Option<String>> {
         self.read(path)
     }
 }
 
-/// A checkout on disk.
 pub(crate) struct Dir<'a>(pub &'a Path);
 
 fn read_regular_following_symlinks(path: &Path) -> Result<Option<String>> {
@@ -340,12 +317,10 @@ impl Tree for Dir<'_> {
     }
 }
 
-/// The repo's own recipe file for `job`.
 pub(crate) fn repo_recipe_path(job: &str) -> String {
     format!("{}/{job}.toml", crate::needs::path(crate::needs::Need::RatchetDir))
 }
 
-/// The languages whose marker file is at the tree's root, in [`Lang::MARKERS`] order.
 pub(crate) fn detect(tree: &dyn Tree) -> Vec<Lang> {
     Lang::MARKERS
         .iter()
@@ -354,7 +329,6 @@ pub(crate) fn detect(tree: &dyn Tree) -> Vec<Lang> {
         .collect()
 }
 
-/// Parse and check one recipe file. `origin` names it in errors.
 pub(crate) fn parse(text: &str, origin: &str) -> Result<ParsedRecipe> {
     let file: RecipeFile = toml::from_str(text).with_context(|| format!("{origin}: not a ratchet recipe"))?;
     check_metrics(&file.metric, origin)?;
@@ -435,7 +409,6 @@ fn check_metrics(metrics: &[Metric], origin: &str) -> Result<()> {
     Ok(())
 }
 
-/// Extract the script name from a built-in measure command using `--pm-script <name>` or `--pm-script=<name>`.
 fn pm_script_arg(measure: &str) -> Option<&str> {
     let mut parts = measure.split_whitespace();
     while let Some(tok) = parts.next() {
@@ -449,7 +422,6 @@ fn pm_script_arg(measure: &str) -> Option<&str> {
     None
 }
 
-/// Omit built-in TS `--pm-script <name>` metrics whose script is absent or npm's default placeholder in `package.json`.
 fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Result<Vec<Metric>> {
     if !metrics.iter().any(|m| pm_script_arg(&m.measure).is_some()) {
         return Ok(metrics);
@@ -467,7 +439,6 @@ fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Result<Vec<Met
         .collect())
 }
 
-/// Look up `(unit, better)` for `metric` in drover's embedded built-in recipes for `job` (pure in-memory, no I/O).
 pub(crate) fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Better)> {
     for b in BUILTINS.iter().filter(|b| b.job == job) {
         if let Ok(parsed) = parse(b.text, b.job) {
@@ -479,12 +450,10 @@ pub(crate) fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Be
     None
 }
 
-/// Resolve `job`'s recipe at `tree` with drover's [`BUILTINS`].
 pub(crate) fn resolve(tree: &dyn Tree, job: &str) -> Result<Resolved> {
     resolve_with(tree, job, BUILTINS)
 }
 
-/// [`resolve`] against an explicit built-in table.
 pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> Result<Resolved> {
     let own = repo_recipe_path(job);
     if let Some(text) = tree.read_recipe(&own)? {
@@ -654,7 +623,6 @@ max_bytes = 2000000
         assert_eq!(net.max_requests, Some(40));
         assert_eq!(net.max_bytes, Some(2_000_000));
 
-        // [network] is rejected on non-speed-app jobs.
         let bad_job = files(&[(".drover/ratchet/shrink.toml", NET)]);
         assert!(resolve_with(&bad_job, "shrink", &[])
             .err()
@@ -727,7 +695,6 @@ max_bytes = 2000000
 
     #[test]
     fn bug_tests_and_invariants_builtins_resolve_override_and_skip() -> Result<()> {
-        // Rust repo resolves bug-tests (bugs-covered-rust + mutant-survivors-rust) and invariants (kani + proptest + laws).
         let rust = files(&[("Cargo.toml", "")]);
         let Resolved::Recipe { from, metrics, .. } = resolve(&rust, "bug-tests")? else {
             bail!("expected rust bug-tests recipe");
@@ -751,7 +718,6 @@ max_bytes = 2000000
             .iter()
             .all(|m| m.guard == Guard::Pr && m.better == Better::Higher));
 
-        // Multi-language Rust+TS repo resolves both languages cleanly without duplicate metric names.
         let both = files(&[("Cargo.toml", ""), ("package.json", "{}")]);
         let Resolved::Recipe { metrics, .. } = resolve(&both, "bug-tests")? else {
             bail!("expected multi-lang bug-tests");
@@ -772,7 +738,6 @@ max_bytes = 2000000
 
     #[test]
     fn bug_tests_and_invariants_override_and_skip() -> Result<()> {
-        // Gatekeeper-only repo resolves invariants/any.toml, while bug-tests skips quietly.
         let gk_only = files(&[(".gatekeeper/config.toml", "packs = [\"core\"]\n")]);
         let Resolved::Recipe { from, metrics, .. } = resolve(&gk_only, "invariants")? else {
             bail!("expected gatekeeper-only invariants recipe");
@@ -781,7 +746,6 @@ max_bytes = 2000000
         assert_eq!(metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["laws"]);
         assert!(matches!(resolve(&gk_only, "bug-tests")?, Resolved::Skip(_)));
 
-        // Repo-owned `.drover/ratchet/<job>.toml` overrides built-ins whole.
         let custom = files(&[
             ("Cargo.toml", ""),
             (
@@ -810,7 +774,6 @@ max_bytes = 2000000
             ["custom-laws"]
         );
 
-        // Empty repo skips both quietly.
         assert!(matches!(resolve(&files(&[]), "bug-tests")?, Resolved::Skip(_)));
         assert!(matches!(resolve(&files(&[]), "invariants")?, Resolved::Skip(_)));
         Ok(())
@@ -840,7 +803,6 @@ max_bytes = 2000000
             assert_eq!(m.guard, Guard::Run);
         }
 
-        // Multi-language repo resolves one metric per detected language.
         let multi = files(&[("Cargo.toml", ""), ("package.json", "{}"), ("go.mod", "")]);
         let Resolved::Recipe { from, metrics, .. } = resolve(&multi, "shrink")? else {
             bail!("expected multi-language shrink recipe");
@@ -849,7 +811,6 @@ max_bytes = 2000000
         let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["src-lines-rust", "src-lines-ts", "src-lines-go"]);
 
-        // Repo-owned `.drover/ratchet/shrink.toml` overrides language built-ins whole.
         let custom = files(&[
             ("Cargo.toml", ""),
             (
@@ -866,7 +827,6 @@ max_bytes = 2000000
             ["custom-lines"]
         );
 
-        // No detected language skips quietly.
         assert_eq!(
             resolve(&files(&[]), "shrink")?,
             Resolved::Skip("no recipe for no detected language (add .drover/ratchet/shrink.toml)".into())
@@ -876,7 +836,6 @@ max_bytes = 2000000
 
     #[test]
     fn drover_speed_app_and_speed_build_resolve_and_skip_as_specified() -> Result<()> {
-        // Drover's own checkout resolves `.drover/ratchet/speed-app.toml` and built-in Rust `speed-build`.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let Resolved::Recipe { from, metrics, .. } = resolve(&Dir(&root), "speed-app")? else {
             bail!("expected drover's own speed-app recipe");
@@ -885,14 +844,12 @@ max_bytes = 2000000
         let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["idle-pass-mem", "status-ms"]);
 
-        // `speed-app` skips quietly on any repo without `.drover/ratchet/speed-app.toml`.
         let rust_only = files(&[("Cargo.toml", "")]);
         assert_eq!(
             resolve(&rust_only, "speed-app")?,
             Resolved::Skip("no recipe for rust (add .drover/ratchet/speed-app.toml)".into())
         );
 
-        // `speed-build` resolves Rust, TS, Swift, and multi-language built-ins.
         let Resolved::Recipe { from, metrics, .. } = resolve(&rust_only, "speed-build")? else {
             bail!("expected rust speed-build recipe");
         };
@@ -915,7 +872,6 @@ max_bytes = 2000000
             ["build-ts-ms", "test-ts-ms", "build-swift-ms", "test-swift-ms"]
         );
 
-        // Repo-owned `.drover/ratchet/speed-build.toml` overrides language built-ins whole.
         let custom_build = files(&[
             ("Cargo.toml", ""),
             (
@@ -932,7 +888,6 @@ max_bytes = 2000000
             ["custom-ms"]
         );
 
-        // Languages without a built-in speed-build recipe skip quietly.
         let py_only = files(&[("pyproject.toml", "")]);
         assert_eq!(
             resolve(&py_only, "speed-build")?,
@@ -1005,7 +960,6 @@ max_bytes = 2000000
             );
         }
 
-        // Merged built-in recipes with `[network]` + `net-*` metric across languages are also rejected.
         let builtins = [
             Builtin {
                 job: "speed-app",
@@ -1027,14 +981,12 @@ max_bytes = 2000000
             "{merged_err:#}"
         );
 
-        // Non-conflicting explicit metric alongside `[network]` is allowed.
         let mixed = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n\n\
                      [network]\ncapture = \"./cap.sh\"\nslow_ms = 500\n";
         let parsed = parse(mixed, ".drover/ratchet/speed-app.toml")?;
         assert_eq!(parsed.metrics.len(), 1);
         assert!(parsed.network.is_some());
 
-        // `net-*` explicit metric without `[network]` remains allowed.
         let plain_net =
             "[[metric]]\nname = \"net-requests\"\nunit = \"req\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n";
         let parsed_plain = parse(plain_net, ".drover/ratchet/speed-app.toml")?;
@@ -1090,13 +1042,11 @@ max_bytes = 2000000
         let root = dir.0.as_path();
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
 
-        // Genuinely absent custom recipe falls back to built-in Rust `shrink` recipe.
         let Resolved::Recipe { from, .. } = resolve(&Dir(root), "shrink")? else {
             bail!("expected built-in fallback when custom recipe is absent");
         };
         assert!(matches!(from, Source::Builtin(ref langs) if langs.contains(&Lang::Rust)));
 
-        // Oversized custom recipe (> 256 KiB) must fail instead of falling back to built-ins.
         let ratchet_dir = root.join(".drover/ratchet");
         std::fs::create_dir_all(&ratchet_dir)?;
         let recipe_path = ratchet_dir.join("shrink.toml");
@@ -1111,7 +1061,6 @@ max_bytes = 2000000
         #[cfg(unix)]
         assert_symlink_recipes_fail(root, &ratchet_dir, &recipe_path)?;
 
-        // Valid regular custom recipe wins over built-ins.
         std::fs::write(&recipe_path, valid_custom)?;
         let Resolved::Recipe { from, metrics, .. } = resolve(&Dir(root), "shrink")? else {
             bail!("expected repo recipe");
@@ -1171,7 +1120,6 @@ max_bytes = 2000000
         let repo = TempGitRepo::new("large-pkg-parity")?;
         let root = repo.0.as_path();
 
-        // > 256 KiB package.json must still be detected and keep its `--pm-script` metrics in both readers.
         let padding = "x".repeat(300 * 1024);
         let big_pkg = format!(
             r#"{{"name":"monorepo","scripts":{{"build":"vite build","test":"vitest run"}},"pad":"{padding}"}}"#
@@ -1196,7 +1144,6 @@ max_bytes = 2000000
             ["build-ts-ms", "test-ts-ms"]
         );
 
-        // Oversized repo-owned `.drover/ratchet/shrink.toml` (> 256 KiB) must fail in both Dir and GitTree.
         let ratchet_dir = root.join(".drover/ratchet");
         std::fs::create_dir_all(&ratchet_dir)?;
         std::fs::write(
@@ -1223,7 +1170,6 @@ max_bytes = 2000000
         let repo = TempGitRepo::new("symlink-marker-parity")?;
         let root = repo.0.as_path();
 
-        // Monorepo layout: root Cargo.toml and package.json are relative symlinks into subpackages.
         std::fs::create_dir_all(root.join("crates/app"))?;
         std::fs::write(root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\n")?;
         symlink("crates/app/Cargo.toml", root.join("Cargo.toml"))?;
@@ -1264,7 +1210,6 @@ max_bytes = 2000000
         let repo = TempGitRepo::new("symlink-gk-recipe-parity")?;
         let root = repo.0.as_path();
 
-        // Symlinked `.gatekeeper/config.toml` alone anchors `invariants/any.toml` in both Dir and GitTree.
         std::fs::create_dir_all(root.join("shared"))?;
         std::fs::write(root.join("shared/gk.toml"), "packs = [\"core\"]\n")?;
         std::fs::create_dir_all(root.join(".gatekeeper"))?;
@@ -1284,7 +1229,6 @@ max_bytes = 2000000
         assert_eq!(from, Source::Builtin(vec![Lang::Any]));
         assert_eq!(metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["laws"]);
 
-        // Symlinked `.drover/ratchet/shrink.toml` still fails in BOTH Dir and GitTree.
         std::fs::write(
             root.join("shared/shrink.toml"),
             "[[metric]]\nname = \"custom\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n",

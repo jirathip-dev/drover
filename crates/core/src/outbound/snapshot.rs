@@ -75,7 +75,6 @@ fn verify(cfg: &RepoConfig, root: &Path, head: &str, base: &str) -> Result<()> {
             .is_empty(),
         "use a clean, detached, independent clone at the integration commit"
     );
-    // Status trusts index flags; assume-unchanged, skip-worktree (sparse) or unmerged entries can hide edits.
     ensure!(
         git(root, &["ls-files", "-v"])?.lines().all(|l| l.starts_with("H ")),
         "hidden index changes or sparse checkout"

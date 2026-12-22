@@ -1,5 +1,3 @@
-//! Cross-repo heavy build slots shared by `heavy = true` repos (#24).
-
 mod backlog;
 mod commands;
 
@@ -20,7 +18,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Worktree manager with scripted per-head [`BranchFacts`] for heavy-repo fast-path and overlap tests.
 #[derive(Default)]
 struct HeavyWorktree {
     facts: Mutex<HashMap<String, BranchFacts>>,
@@ -67,7 +64,6 @@ impl WorktreeManager for HeavyWorktree {
     }
 }
 
-/// Repos `app` and `big` (heavy) and `web` (not heavy), each on its own fake host with issue #1 queued.
 struct Fleet {
     svc: Arc<DroverService>,
     hosts: BTreeMap<String, FakeHost>,
@@ -172,7 +168,6 @@ impl Fleet {
         Ok(self.lanes.list_lanes(Some(repo))?.into_iter().map(|l| l.name).collect())
     }
 
-    /// Set the shed state of lane `name`, as a lane stuck on the owner or a quota would report.
     fn set_lane_state(&self, name: &str, state: &str) -> Result<()> {
         self.lanes.with_state(|s| {
             if let Some(l) = s.lanes.get_mut(name) {
@@ -198,7 +193,6 @@ impl Fleet {
             .flat_map(|r| r.actions)
             .collect())
     }
-    /// One resident-scheduler tick that waits for the check it handed to the worker.
     fn daemon_tick(&self) -> Result<()> {
         self.svc.drive_daemon(None, "tick")?;
         self.svc.wait_check_worker();
@@ -261,7 +255,6 @@ fn a_second_heavy_repo_waits_for_the_slot_and_light_repos_do_not() -> Result<()>
     assert_eq!(fleet.entry("big", 1)?.waiting.as_deref(), Some(HEAVY_WAIT));
     assert_eq!(fleet.lane_names("web")?, ["drv-web-1-impl"], "light repos never wait");
 
-    // The impl lane ends with a PR open: the slot frees, so both heavy repos may build again.
     fleet
         .host("app")?
         .create_pr("Build it", "Fixes #1", "drover/issue-1", "staging")?;
@@ -276,7 +269,6 @@ fn a_second_heavy_repo_waits_for_the_slot_and_light_repos_do_not() -> Result<()>
 #[test]
 fn check_runs_of_a_heavy_repo_wait_while_the_slots_are_held_when_overflow_checks_disabled() -> Result<()> {
     let fleet = Fleet::build(1, Some(0), 4, Some("cargo test"))?;
-    // `big` already has a PR, so its next step is a local check run, not an impl lane.
     fleet
         .host("big")?
         .create_pr("Build it", "Fixes #1", "drover/issue-1", "staging")?;
@@ -290,7 +282,6 @@ fn check_runs_of_a_heavy_repo_wait_while_the_slots_are_held_when_overflow_checks
 #[test]
 fn overflow_check_pass_lets_ready_prs_advance_while_building_slots_are_full() -> Result<()> {
     let fleet = Fleet::new(1)?;
-    // Queue a second ready PR on `big` while `app#1` occupies the single heavy building slot.
     let big2 = fleet.host("big")?.create_issue("Second", "Small PR", &[])?;
     fleet.svc.queue_add("big", big2.number, "test")?;
     fleet
@@ -303,7 +294,6 @@ fn overflow_check_pass_lets_ready_prs_advance_while_building_slots_are_full() ->
         "staging",
     )?;
 
-    // Tick 1: `app#1` takes the heavy building slot; `big#1` gets the 1 overflow check pass; `big#2` waits.
     let tick1 = fleet.drive()?;
     assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
     assert!(
@@ -318,7 +308,6 @@ fn overflow_check_pass_lets_ready_prs_advance_while_building_slots_are_full() ->
     );
     assert_eq!(fleet.entry("big", big2.number)?.waiting.as_deref(), Some(HEAVY_WAIT));
 
-    // Tick 2 (while `app#1` still holds the building slot): `big#1` enters 0-slot review and `big#2` clears checks.
     let tick2 = fleet.drive()?;
     assert_eq!(fleet.lane_names("big")?, ["drv-big-1-review"]);
     assert!(
@@ -328,13 +317,11 @@ fn overflow_check_pass_lets_ready_prs_advance_while_building_slots_are_full() ->
         "{tick2:?}"
     );
 
-    // Review passes while `app#1` still holds the building slot: `big#1` merges!
     finish(&fleet.lanes, "drv-big-1-review", "LGTM\nVERDICT: PASS")?;
     fleet.drive()?;
     assert_eq!(fleet.entry("big", 1)?.stage, IssueStage::Merged);
     assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
 
-    // `max_heavy_in_flight = 0` still pauses heavy checks even with default `max_heavy_checks`.
     let paused = Fleet::new(0)?;
     paused
         .host("big")?
@@ -361,7 +348,6 @@ fn two_slots_let_two_heavy_repos_build_at_once() -> Result<()> {
 fn a_dependency_override_lifts_the_repo_cap_but_not_the_heavy_slot() -> Result<()> {
     let fleet = Fleet::with_repo_cap(1, 1)?;
     fleet.drive()?;
-    // `big#5` is in flight and blocked by `big#1`, so `big#1` may start past `big`'s own cap of 1.
     let mut blocked = sample_entry(5, IssueStage::Impl);
     blocked.repo = "big".into();
     blocked.blocked_by = vec![1];
@@ -475,7 +461,6 @@ fn a_heavy_repo_without_a_check_command_does_not_wait_for_a_slot() -> Result<()>
 fn a_failed_merge_waiting_for_a_slot_logs_once_and_rebases_when_one_frees() -> Result<()> {
     let fleet = Fleet::new(1)?;
     fleet.drive()?;
-    // app's PR goes green and passes review while big's impl lane takes the slot app's lane gave up.
     fleet
         .host("app")?
         .create_pr("Build it", "Fixes #1", "drover/issue-1", "staging")?;
@@ -512,7 +497,6 @@ fn a_failed_merge_waiting_for_a_slot_logs_once_and_rebases_when_one_frees() -> R
         "no rebase lane yet: {app_lanes:?}"
     );
 
-    // big's lane ends: the slot frees and the still-failing merge gets its rebase lane.
     finish(&fleet.lanes, "drv-big-1-impl", "done")?;
     fleet.drive()?;
     assert!(
@@ -580,7 +564,6 @@ impl<'a> PrSeed<'a> {
     }
 }
 
-/// Seed a queued issue with an open PR, touched files, round, check state, and blockers in `repo`.
 fn seed_heavy_pr(fleet: &Fleet, repo: &str, seed: PrSeed<'_>) -> Result<u64> {
     let host = fleet.host(repo)?;
     let issue = host.create_issue(&format!("Issue pos {}", seed.position), "work", &[])?;
@@ -673,7 +656,6 @@ fn small_non_overlapping_ready_prs_advance_ahead_of_multi_round_fix_and_respect_
             .any(|a| a.starts_with(&format!("app#{big_fix}: spawned fix round 3"))),
         "{tick1:?}"
     );
-    // The file overlap gives this PR no fast-path credit. Its CI still needs an available check pass.
     assert_eq!(fleet.entry("app", overlapping)?.waiting.as_deref(), Some(HEAVY_WAIT));
     assert_eq!(
         fleet.entry("app", blocked)?.waiting.as_deref(),
@@ -708,7 +690,6 @@ fn fast_path_small_pr_fix_enforces_anti_starvation() -> Result<()> {
     let small_60 = seed_heavy_pr(&fleet, "app", PrSeed::failing(60, 0, &["src/s60.rs"]))?;
     let _small_70 = seed_heavy_pr(&fleet, "app", PrSeed::failing(70, 0, &["src/s70.rs"]))?;
 
-    // Tick 1: `small_50` jumps ahead; idle Tick 2 does NOT inflate `heavy_bypasses`.
     fleet.drive()?;
     assert_eq!(fleet.lane_names("app")?, [format!("drv-app-{small_50}-fix")]);
     assert_eq!(fleet.entry("app", high_round)?.waiting.as_deref(), Some(HEAVY_WAIT));
@@ -716,14 +697,12 @@ fn fast_path_small_pr_fix_enforces_anti_starvation() -> Result<()> {
     fleet.drive()?;
     assert_eq!(fleet.entry("app", high_round)?.workflow.heavy_bypasses, 1);
 
-    // Tick 3: `small_60` jumps ahead -> both `high_round` and `fresh_issue` reach 2 bypasses.
     retire_merged_lane(&fleet, "app", small_50, &format!("drv-app-{small_50}-fix"))?;
     fleet.drive()?;
     assert_eq!(fleet.lane_names("app")?, [format!("drv-app-{small_60}-fix")]);
     assert_eq!(fleet.entry("app", high_round)?.workflow.heavy_bypasses, 2);
     assert_eq!(fleet.entry("app", fresh_issue)?.workflow.heavy_bypasses, 2);
 
-    // Tick 4 & 5: anti-starvation guarantees `high_round` then `fresh_issue` run ahead of `small_70` and reset.
     retire_merged_lane(&fleet, "app", small_60, &format!("drv-app-{small_60}-fix"))?;
     fleet.drive()?;
     assert_eq!(fleet.lane_names("app")?, [format!("drv-app-{high_round}-fix")]);
@@ -756,13 +735,11 @@ fn fast_path_skips_large_and_overlapping_prs_ahead_of_fresh_impl() -> Result<()>
     let large_80 = seed_heavy_pr(&fleet, "app", PrSeed::failing(80, 0, &large_files))?;
     let overlap_90 = seed_heavy_pr(&fleet, "app", PrSeed::failing(90, 0, &["src/shared.rs"]))?;
 
-    // Tick 1: `anchor` spawns 0-slot review and `small_50` jumps ahead of `fresh_20`.
     fleet.drive()?;
     assert!(fleet.lane_names("app")?.contains(&format!("drv-app-{anchor}-review")));
     assert!(fleet.lane_names("app")?.contains(&format!("drv-app-{small_50}-fix")));
     assert_eq!(fleet.entry("app", fresh_20)?.workflow.heavy_bypasses, 1);
 
-    // Tick 2: after `small_50` retires, neither `large_80` (> 4 files) nor `overlap_90` jumps ahead of `fresh_20`.
     retire_merged_lane(&fleet, "app", small_50, &format!("drv-app-{small_50}-fix"))?;
     fleet.drive()?;
     assert!(fleet.lane_names("app")?.contains(&format!("drv-app-{fresh_20}-impl")));
@@ -771,13 +748,10 @@ fn fast_path_skips_large_and_overlapping_prs_ahead_of_fresh_impl() -> Result<()>
     Ok(())
 }
 
-/// `big` with a large ready check ahead of three small fast-path ready checks, while `app`'s impl will take the
-/// only building slot so every `big` check needs the single overflow pass.
 fn overflow_check_fleet() -> Result<(Fleet, [u64; 4])> {
     check_fleet(&["big", "web"])
 }
 
-/// The same `big` checks with `parked` repos' initial issues parked.
 fn check_fleet(parked: &[&str]) -> Result<(Fleet, [u64; 4])> {
     let fleet = fast_path_fleet()?;
     park_initial_issues(&fleet, parked)?;
@@ -814,8 +788,6 @@ fn overflow_check_fast_path_enforces_anti_starvation_when_building_slots_are_ful
     Ok(())
 }
 
-/// Three daemon ticks over [`check_fleet`]'s `big` checks: two small checks jump the large one, each wait for the
-/// worker counts as a bypass, and the large check then runs ahead of the third small one.
 fn assert_daemon_bypass_limit(fleet: &Fleet, [large_10, small_50, small_60, small_70]: [u64; 4]) -> Result<()> {
     fleet.daemon_tick()?;
     assert_eq!(fleet.checks_started("big", small_50)?, 1);
@@ -833,8 +805,6 @@ fn assert_daemon_bypass_limit(fleet: &Fleet, [large_10, small_50, small_60, smal
     Ok(())
 }
 
-/// The resident scheduler's single worker is busy with the fast-path check when the bypassed check is reached,
-/// and that wait still counts toward the bypass limit, so the bypassed check runs after `fast_path_max_bypasses`.
 #[test]
 fn daemon_overflow_check_fast_path_enforces_anti_starvation_while_the_worker_is_busy() -> Result<()> {
     let (fleet, checks) = overflow_check_fleet()?;
@@ -843,8 +813,6 @@ fn daemon_overflow_check_fast_path_enforces_anti_starvation_while_the_worker_is_
     Ok(())
 }
 
-/// With the building slot free no check needs the overflow pass, yet the fast-path check still takes the
-/// resident scheduler's one worker ahead of the older check, so that wait counts toward the bypass limit too.
 #[test]
 fn daemon_fast_path_check_on_a_free_slot_counts_as_a_bypass() -> Result<()> {
     let (fleet, checks) = check_fleet(&["app", "big", "web"])?;
@@ -1077,7 +1045,6 @@ fn mirror_watch_rotates_only_eligible_repos_independently_of_sync() -> Result<()
     assert_eq!(watch(Some("big"))?, ["big"]);
     fleet.svc.sync_mirrors(None, "test")?;
     fleet.svc.sync_mirrors(Some("big"), "test")?;
-    // The fixture has no local ref to push. Inspect the next sync order without any network I/O.
     let (cfg, schedule) = fleet.svc.scheduling_snapshot()?;
     assert_eq!(
         schedule.mirror_sync.targets(&cfg, None, |_| true)?,
@@ -1138,8 +1105,6 @@ fn serial_waiters_join_release_kicks_even_when_they_are_light() -> Result<()> {
 
 #[test]
 fn ready_builders_start_before_a_backlog_of_synchronous_checks() -> Result<()> {
-    // Four starts fit. Neither the first repo's own fixes nor another repo should
-    // wait through its entire Gatekeeper backlog when overflow checks are enabled.
     let fleet = Fleet::build(4, Some(1), 8, Some("test"))?;
     let first = seed_heavy_pr(&fleet, "app", PrSeed::ready(5, 0, &["src/one.rs"]))?;
     let second = seed_heavy_pr(&fleet, "app", PrSeed::ready(6, 0, &["src/two.rs"]))?;
@@ -1233,8 +1198,6 @@ fn a_large_adopted_backlog_refills_six_idle_slots_before_running_checks() -> Res
     fleet.drive()?;
     assert_eq!(fleet.svc.status()?.heavy.active, 2);
 
-    // Adopted PRs already count against the repo cap. Their conflicts still need
-    // fix lanes even when a long list of checks appears earlier in queue order.
     for position in 3..=10 {
         seed_heavy_pr(&fleet, "app", PrSeed::ready(position, 0, &["ready.rs"]))?;
     }

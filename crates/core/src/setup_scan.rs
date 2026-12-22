@@ -1,9 +1,3 @@
-//! Setup gap discovery, `<tool> setup --json` collection, `setup-scanned` events, and `close_gone` reconciliation.
-//!
-//! Only this module writes `setup-scanned` events. Read paths (`/api/v1/setup`, `drover doctor`) read the
-//! latest stored `setup-scanned` event per repo without touching git or spawning subprocesses.
-//! Filed setup gap issues go into the forge backlog only and are never auto-queued.
-
 use crate::config::{Config, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
 use crate::model::{HostIssue, IssueStage};
@@ -138,7 +132,6 @@ impl SetupJobReport {
     }
 }
 
-/// Effective config for the built-in daily `setup` job, applying `[repo.<r>.job.setup]` overrides key by key.
 #[must_use]
 pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
@@ -153,7 +146,6 @@ pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     job
 }
 
-/// One tool CLI declared in `needs/*.toml` or `.agents/tools.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct DeclaredTool {
     pub(crate) name: String,
@@ -203,7 +195,6 @@ struct ToolScanAcc {
     gatekeeper_pin_unverified: bool,
 }
 
-/// Scan `cwd` for declared feature needs, ratchet recipe status, and `<tool> setup --json` gaps.
 pub(crate) fn scan_with_runner(cfg: &Config, repo: &str, cwd: &Path, runner: &dyn ToolRunner) -> Result<ScanResult> {
     let rcfg = cfg.repo(repo)?;
     let mut acc = ToolScanAcc {
@@ -282,7 +273,6 @@ fn scan_tool(tool: DeclaredTool, cfg: &Config, cwd: &Path, runner: &dyn ToolRunn
     }
 }
 
-/// Evaluate a slice of [`NeedSpec`] entries against `rcfg` and checkout `cwd`.
 pub(crate) fn scan_needs(specs: &[NeedSpec], rcfg: &RepoConfig, cwd: &Path, runner: &dyn ToolRunner) -> Vec<Gap> {
     let mut out = Vec::new();
     for spec in specs {
@@ -469,17 +459,17 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0100);
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW
+        opts.custom_flags(0x20000);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x10000); // O_NOFOLLOW
+        opts.custom_flags(0x10000);
     }
     opts.open(path)
 }
@@ -546,7 +536,6 @@ fn parse_tools_toml(cwd: &Path) -> Result<Option<Vec<DeclaredTool>>> {
     Ok(Some(parsed.tool))
 }
 
-/// Parse one `<tool> setup --json` invocation into structured [`Gap`] entries and whether every line parsed cleanly.
 pub(crate) fn parse_tool_output_checked(tool: &DeclaredTool, out: &ToolOutput, cfg: &Config) -> (Vec<Gap>, bool) {
     if out.exit_code != Some(0) {
         return (vec![parse_tool_failure(tool, out, cfg)], false);
@@ -761,8 +750,6 @@ fn is_old_pinned_gatekeeper_unknown_subcommand(
     if !cwd.join(needs::path(Need::GatekeeperRun)).is_file() {
         return false;
     }
-    // Pins with a semver < MIN_GATEKEEPER_SETUP_VERSION already returned early in `scan_tool`;
-    // any remaining `Version` (>= 1.14.0) or `Checkout` pin must not be misclassified as old.
     matches!(pin, Some(GatekeeperPin::Absent | GatekeeperPin::Invalid) | None)
 }
 
@@ -1087,7 +1074,6 @@ fn tool_error_gap(tool: &DeclaredTool, cfg: &Config, why: &str) -> Gap {
     }
 }
 
-/// Match a tool's `repo` (`owner/repo` or fleet name) or tool name against attached repos in `cfg`.
 pub(crate) fn resolve_tool_fleet(cfg: &Config, tool_name: &str, declared_repo: Option<&str>) -> Option<String> {
     if let Some(target) = declared_repo.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(found) = find_fleet(cfg, target) {
@@ -1130,7 +1116,6 @@ fn dedupe_gaps(gaps: Vec<Gap>) -> Vec<Gap> {
     out
 }
 
-/// Convert actionable (`required = true`) gaps into [`SetupItem`] entries for filing and `close_gone`.
 pub(crate) fn items_from_gaps(gaps: &[Gap]) -> Vec<SetupItem> {
     let mut out = Vec::new();
     for g in gaps {
@@ -1156,9 +1141,6 @@ pub(crate) fn items_from_gaps(gaps: &[Gap]) -> Vec<SetupItem> {
     out
 }
 
-/// Parse `{item, report, fleet?}` JSONL stdout from a generic `close_gone` command job.
-///
-/// Rejects malformed non-empty lines or empty `item` keys so a broken command never triggers false `close_gone` closures.
 pub(crate) fn parse_items_jsonl_checked(raw: &str) -> Result<Vec<SetupItem>> {
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -1176,7 +1158,6 @@ pub(crate) fn parse_items_jsonl_checked(raw: &str) -> Result<Vec<SetupItem>> {
     Ok(out)
 }
 
-/// Append one `setup-scanned` event holding the full gap list and tool-probe status for `scan.repo`.
 pub(crate) fn record_scan_result(store: &Store, scan: &ScanResult, actor: &str) -> Result<()> {
     let _ = store.append_event(
         &scan.repo,
@@ -1196,7 +1177,6 @@ pub(crate) fn record_scan_result(store: &Store, scan: &ScanResult, actor: &str) 
     Ok(())
 }
 
-/// Build the read-only setup snapshot purely from the latest stored `setup-scanned` event per repo.
 pub(crate) fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str>) -> Result<SetupSnapshot> {
     let targets = cfg.target_repos(repo)?;
     let events = store.latest_events_of_kind_per_repo(EVENT_SCANNED)?;
@@ -1224,8 +1204,6 @@ pub(crate) fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str
     Ok(SetupSnapshot { repos })
 }
 
-/// Run the daily built-in `setup` job on `repo`: scan checkout, record `setup-scanned`, file/dedupe in the backlog
-/// (never auto-queued), and auto-close resolved gaps.
 pub(crate) fn run_setup_job(
     svc: &DroverService,
     repo: &str,
@@ -1251,7 +1229,6 @@ pub(crate) fn run_setup_job(
     Ok(report)
 }
 
-/// Reconcile a set of `{item, report, fleet?}` items against open issues on each target fleet.
 pub(crate) fn reconcile_items(
     svc: &DroverService,
     repo: &str,
@@ -1389,7 +1366,6 @@ fn file_missing_items(
             let gap_marker = format_gap_marker(&it.item);
             format!("{}\n\n{gap_marker}\n{SCOPE_MARKER_REPO}", it.report)
         };
-        // Advisory setup/discovery gaps are filed into the forge backlog only — never auto-queued.
         match svc.create_issue(fleet, &title, &body, &label, false, actor) {
             Ok(iss) => report.filed.push(format!("{fleet}#{} {title}", iss.number)),
             Err(e) => report.errors.push(format!("{fleet}: filing `{title}` failed: {e}")),
@@ -1531,7 +1507,6 @@ fn collect_tool_fleet_state(store: &Store, cfg: &Config) -> Result<ToolFleetStat
                 known_fleets.insert(f.clone());
             }
         }
-        // Only configured repos contribute active gaps or tool verification state.
         if !cfg.repo.contains_key(&ev.repo) {
             continue;
         }

@@ -1,5 +1,3 @@
-//! Lenient base64 decoding shared by HAR body scrubbing and drover's Web Push keys.
-
 use anyhow::{bail, Result};
 
 /// Decodes base64url or standard base64, padded or not.

@@ -1,4 +1,3 @@
-//! Exercise the CLI with an isolated forge and a stub Actions service.
 #![cfg(unix)]
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};

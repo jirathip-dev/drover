@@ -1,13 +1,3 @@
-//! Reproducible bug filing for HAR findings (ADR `docs/architecture/ratchet-jobs`, §5 / S9).
-//!
-//! - On private trackers (`Anvil`, `Forgejo`), files each unique finding once as a `--repro` bug
-//!   queued at the front of the repo's queue, carrying the redacted HAR entry and `Proof: run`.
-//! - On public trackers (`GitHub`), holds security findings (`PUBLIC_FINDING`): nothing is posted
-//!   to the public issue tracker; drover logs `har-finding { held: "public" }` and opens a deduped
-//!   local owner ask.
-//! - Every filed text goes through `RepoConfig::scrub` (`private_names`) and `contains_secret_leak`
-//!   (`PUBLIC_LEAK`) before touching the host.
-
 use crate::config::{ProviderKind, RepoConfig};
 use crate::db::StoreAccess;
 use crate::host::RepoHost;
@@ -21,9 +11,7 @@ use drover_laws::public_guard::{may_file, must_hold, PeerFinding, PeerKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Event kind logged for each HAR finding handled (filed or held on a public tracker).
 pub(crate) const EVENT_HAR_FINDING: &str = "har-finding";
-/// Owner ask kind opened locally when a security finding is held off a public tracker.
 pub(crate) const PUBLIC_FINDING_ASK_KIND: &str = "security-finding";
 
 /// Outcome for one HAR finding after filing/dedupe/public-tracker handling.
@@ -111,11 +99,6 @@ fn build_repro_body(finding: &HarFinding, entry_json: &str, capture_cmd: Option<
     )
 }
 
-/// True when `finding` must be held off a public tracker (`PUBLIC_FINDING`): either it is itself a security
-/// finding, its redacted path would disclose a path secret, or its endpoint metadata would disclose a
-/// co-occurring `UnknownHost` or `MixedContent` finding. The decision is the Kani-verified
-/// `drover_laws::public_guard::must_hold`, evaluated lazily: security and redacted findings return before any
-/// peer is looked at, and peers are checked one at a time, stopping at the first that discloses.
 fn should_hold_public(finding: &HarFinding, batch: &[(HarFinding, Option<String>)]) -> bool {
     must_hold(finding.class().is_security(), finding.path.as_bytes(), &[])
         || batch
@@ -124,9 +107,6 @@ fn should_hold_public(finding: &HarFinding, batch: &[(HarFinding, Option<String>
             .any(|peer| must_hold(false, &[], &[peer]))
 }
 
-/// `other` as a [`PeerFinding`] of `finding`, or `None` when it is on another endpoint and so can never disclose
-/// anything (the law's `discloses` is false whenever `same_endpoint` is false). Path templates are only
-/// normalized for same-endpoint `MixedContent` peers whose raw path differs.
 fn peer_finding(finding: &HarFinding, other: &HarFinding) -> Option<PeerFinding> {
     #[cfg(test)]
     tests::PEER_EVALS.with(|n| n.set(n.get().saturating_add(1)));
@@ -146,8 +126,6 @@ fn peer_finding(finding: &HarFinding, other: &HarFinding) -> Option<PeerFinding>
     })
 }
 
-/// Whether `finding` may be posted to the repo's tracker: always on a private one (the hold check is skipped
-/// entirely), only unheld on a public one.
 fn may_file_finding(is_public: bool, finding: &HarFinding, batch: &[(HarFinding, Option<String>)]) -> bool {
     !is_public || may_file(is_public, should_hold_public(finding, batch))
 }
@@ -188,7 +166,6 @@ struct FileCtx<'a> {
     is_public: bool,
 }
 
-/// Core filing implementation usable from [`DroverService`] without holding the store mutex across host HTTP calls.
 pub(crate) fn file_findings_with_access(
     repo: &str,
     rcfg: &RepoConfig,
@@ -232,7 +209,6 @@ pub(crate) fn file_findings_with_access(
     Ok(out)
 }
 
-/// Result of a best-effort batch filing pass, including the dedupe keys of findings successfully delivered.
 pub(crate) struct BestEffortFiling {
     pub filed: Vec<FiledFinding>,
     pub delivered_keys: Vec<String>,
@@ -265,8 +241,6 @@ fn deliver_best_effort_finding(
     }
 }
 
-/// Best-effort batch filing for `drive` passes: one host error or `PUBLIC_LEAK` refusal logs an error and continues
-/// filing the remaining findings instead of aborting the whole drive pass.
 pub(crate) fn file_findings_best_effort_detailed(
     repo: &str,
     rcfg: &RepoConfig,
@@ -318,7 +292,6 @@ pub(crate) fn file_findings_best_effort_detailed(
     out
 }
 
-/// Convenience wrapper for tests returning `(filed, errors)`.
 #[cfg(test)]
 pub(crate) fn file_findings_best_effort(
     repo: &str,
@@ -494,7 +467,6 @@ mod tests {
     use std::cell::Cell;
 
     thread_local! {
-        /// Peer evaluations made by [`peer_finding`] on this thread, so tests can pin the hold check's cost.
         pub(super) static PEER_EVALS: Cell<usize> = const { Cell::new(0) };
     }
 

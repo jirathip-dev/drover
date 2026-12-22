@@ -1,5 +1,3 @@
-//! Unit tests for `GET /api/v1/jobs` read model and single-job triggering (#103).
-
 use super::DummyWorktree;
 use crate::config::{Config, ProviderKind, RepoConfig, ScheduledJobConfig};
 use crate::db::{JobHistory, Store};
@@ -39,26 +37,21 @@ fn next_job_run_handles_never_scheduled_overdue_and_ratchet_backoff() {
     let day = 86_400_u64;
     let week = 7 * day;
 
-    // Never run -> due now.
     assert_eq!(next_job_run(false, day, &JobHistory::default(), now), (true, now));
     assert_eq!(next_job_run(true, week, &JobHistory::default(), now), (true, now));
 
-    // Completed recently -> next_run_at = last_completed_ts + interval_secs, not due.
     assert_eq!(
         next_job_run(false, day, &hist(Some(now - 3600), None, 0), now),
         (false, now - 3600 + 86_400)
     );
-    // Completed >= interval ago -> due, next_run_at = now.
     assert_eq!(
         next_job_run(false, day, &hist(Some(now - 86_400), None, 0), now),
         (true, now)
     );
 
-    // Non-ratchet job that only errored retries immediately.
     let errored_once = hist(None, Some(now - 600), 1);
     assert_eq!(next_job_run(false, day, &errored_once, now), (true, now));
 
-    // Ratchet job backs off 1h after 1 error, 2h after 2 errors, capped at 1 day and interval.
     assert_eq!(
         next_job_run(true, week, &errored_once, now),
         (false, now - 600 + RATCHET_ERROR_BACKOFF_SECS)
@@ -71,7 +64,6 @@ fn next_job_run_handles_never_scheduled_overdue_and_ratchet_backoff() {
         next_job_run(true, week, &hist(None, Some(now - 600), 10), now),
         (false, now - 600 + RATCHET_ERROR_BACKOFF_MAX_SECS)
     );
-    // Past backoff -> due now.
     assert_eq!(
         next_job_run(true, week, &hist(None, Some(now - RATCHET_ERROR_BACKOFF_SECS), 1), now),
         (true, now)
@@ -83,7 +75,6 @@ fn next_job_run_keeps_later_of_completion_and_ratchet_backoff_deadlines() {
     let now = 1_800_000_000_i64;
     let day = 86_400_u64;
 
-    // Forced ratchet failure shortly before normal completion deadline extends next_run_at to the later deadline.
     let forced_failure_late = hist(Some(now - (86_400 - 300)), Some(now - 600), 1);
     let backoff_deadline = now - 600 + RATCHET_ERROR_BACKOFF_SECS;
     assert_eq!(
@@ -98,10 +89,8 @@ fn next_job_run_keeps_later_of_completion_and_ratchet_backoff_deadlines() {
         next_job_run(true, day, &forced_failure_late, backoff_deadline),
         (true, backoff_deadline)
     );
-    // Non-ratchet ignores error backoff and still uses the completion deadline.
     assert_eq!(next_job_run(false, day, &forced_failure_late, now), (false, now + 300));
 
-    // Forced ratchet failure well before normal completion deadline keeps the later completion deadline.
     let forced_failure_early = hist(Some(now - 1_000), Some(now - 600), 1);
     assert_eq!(
         next_job_run(true, day, &forced_failure_early, now),
@@ -218,8 +207,6 @@ fn seed_speed_app_ratchet_events(store: &Store, now: i64) -> Result<()> {
 }
 
 fn seed_other_ratchet_events(store: &Store, now: i64) -> Result<()> {
-    // Legacy seeded event without `better` (falls back to built-in recipe -> Better::Lower)
-    // plus a merged ratchet issue #19 (should NOT appear as open_issue).
     store.append_event_at(
         now - 20_000,
         "alpha",
@@ -496,7 +483,6 @@ fn begin_single_job_validates_dedupes_and_runs_only_named_job() -> Result<()> {
     Ok(())
 }
 
-/// Worktree manager that gates `prepare_job` for a chosen job name and tracks concurrent entries.
 struct GatedJobWorktree {
     target_job: String,
     entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -592,7 +578,6 @@ fn gated_non_ratchet_service(
 
 #[test]
 fn scheduled_and_manual_non_ratchet_jobs_share_reservation_without_concurrent_worktree_use() -> Result<()> {
-    // 1. Scheduled `nightly` blocks manual `begin_single_job` and a second scheduled tick.
     let (wt, entered_rx, release_tx) = GatedJobWorktree::new("nightly");
     let (svc, _) = gated_non_ratchet_service(wt.clone())?;
 
@@ -624,7 +609,6 @@ fn scheduled_and_manual_non_ratchet_jobs_share_reservation_without_concurrent_wo
     assert_eq!(wt.max_concurrent.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(wt.calls()?.iter().filter(|j| j.as_str() == "nightly").count(), 1);
 
-    // 2. Manual `begin_single_job` on a `cmd` job blocks scheduled `run_due_non_ratchet_jobs` from entering it.
     let (wt2, _, _) = GatedJobWorktree::new("never-gated");
     let (svc2, _) = gated_non_ratchet_service(wt2.clone())?;
     let manual_lint = svc2
@@ -670,7 +654,6 @@ fn forced_single_job_respects_max_job_lanes() -> Result<()> {
         ),
         "manual POST past max_job_lanes must reject up front with LaneCapReached: {cap_err:?}"
     );
-    // Non-agent jobs are not subject to max_job_lanes and still start cleanly.
     let nightly = svc
         .begin_single_job("demo", "nightly", true, "http")
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -705,8 +688,6 @@ fn concurrent_forced_single_jobs_serialize_on_max_job_lanes() -> Result<()> {
     let t1 = std::thread::spawn(move || p1.run());
     entered_rx.recv_timeout(std::time::Duration::from_secs(10))?;
 
-    // A concurrent scheduled tick must NOT stall behind `p1`'s slow worktree preparation, yet must still see
-    // `p1`'s agent slot reservation and defer `audit` instead of stealing the slot.
     let svc_sched = Arc::clone(&svc);
     let (sched_done_tx, sched_done_rx) = std::sync::mpsc::channel();
     let t_sched = std::thread::spawn(move || -> Result<_> {
@@ -737,7 +718,6 @@ fn external_lane_race_during_manual_run_records_error_instead_of_silently_deferr
     let permit = svc
         .begin_single_job("demo", "audit", true, "http")
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Simulate an external CLI process spawning a job lane after begin_single_job returned 202.
     lanes.with_state(|s| {
         s.lanes.insert(
             "drv-demo-job-advisory".into(),
@@ -764,7 +744,6 @@ fn external_lane_race_during_manual_run_records_error_instead_of_silently_deferr
     Ok(())
 }
 
-/// RAII temp directory so `housekeep` tests never touch the host `Config::default().work_dir`.
 struct TempWorkDir(std::path::PathBuf);
 
 impl TempWorkDir {
@@ -782,8 +761,6 @@ impl Drop for TempWorkDir {
     }
 }
 
-/// Wraps `FakeLaneRunner` and pauses the first `read_lane` call on `target_lane` (after `list_lanes`,
-/// right before `close_lane` in `harvest_job_lanes`) to expose stale-harvest races.
 struct GatedReadLaneRunner {
     inner: Arc<FakeLaneRunner>,
     target_lane: String,
@@ -938,7 +915,6 @@ fn start_paused_harvest(label: &str, entry: HarvestEntrypoint) -> Result<PausedH
     let (gated_lanes, entered_rx, release_tx) = GatedReadLaneRunner::new(Arc::clone(&fake_lanes), lane_name);
     let (svc, tmp) = harvest_race_service(label, gated_lanes)?;
 
-    // Initial run spawns `drv-demo-job-advisory`, which then finishes so the next harvest wants to close it.
     spawn_advisory_job(&svc, label)?;
     set_lane_state(&fake_lanes, lane_name, "done", Some(0), "first run finished")?;
 
@@ -952,7 +928,6 @@ fn assert_stale_harvest_keeps_new_lane(label: &str, entry: HarvestEntrypoint) ->
     let lane_name = "drv-demo-job-advisory";
     let (svc, fake_lanes, _tmp, release_tx, t_harvest) = start_paused_harvest(label, entry)?;
 
-    // While the harvester has listed the finished lane and is paused before closing it, start a manual run.
     let manual_permit = svc
         .begin_single_job("demo", "advisory", true, "http")
         .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
@@ -1173,7 +1148,6 @@ fn assert_older_failed_lane_ended_does_not_poison_newer_spawn() -> Result<()> {
     .clone();
     assert_eq!(done_adv.status, "ok", "{done_adv:?}");
 
-    // Without a live/finished lane in Shed or a correlated lane-ended event, an unconfirmed spawn must not claim ok.
     let missing_adv = find_job(
         &jobs_status_at(&store, &cfg, Some("alpha"), &[], &HashSet::new(), now)?,
         "alpha",
@@ -1338,7 +1312,6 @@ fn configured_nightly_job_is_rejected_and_unique_across_list_and_dispatch() -> R
     Ok(())
 }
 
-/// Wraps `FakeLaneRunner` so tests can fail `list_lanes` or pause right after a `list_lanes` snapshot.
 struct HookedListLaneRunner {
     inner: Arc<FakeLaneRunner>,
     fail_list: std::sync::atomic::AtomicBool,
@@ -1485,7 +1458,6 @@ fn agent_worktree_prepare_does_not_block_unrelated_drive_and_revalidates_before_
     let t_spawn = std::thread::spawn(move || permit.run());
     entered_rx.recv_timeout(std::time::Duration::from_secs(10))?;
 
-    // Unrelated repo drive and housekeeping must not stall while `alpha/advisory` is stuck in `prepare_job`.
     let svc_drive = Arc::clone(&svc);
     let (drive_done_tx, drive_done_rx) = std::sync::mpsc::channel();
     let t_drive = std::thread::spawn(move || -> Result<()> {
@@ -1499,7 +1471,6 @@ fn agent_worktree_prepare_does_not_block_unrelated_drive_and_revalidates_before_
         .map_err(|e| anyhow::anyhow!("unrelated drive_now/housekeep stalled on agent prepare_job: {e}"))?;
     t_drive.join().map_err(|_| anyhow::anyhow!("t_drive panicked"))??;
 
-    // While `alpha/advisory` is still in `prepare_job`, simulate an external process filling `alpha`'s cap.
     lanes.with_state(|s| {
         s.lanes.insert(
             "drv-alpha-job-external".into(),
@@ -1551,8 +1522,6 @@ fn list_jobs_status_retries_when_agent_spawn_commits_mid_read() -> Result<()> {
     let t_get = std::thread::spawn(move || svc_get.list_jobs_status(Some("demo")));
     entered_rx.recv_timeout(std::time::Duration::from_secs(10))?;
 
-    // `t_get` now holds a pre-spawn Shed snapshot `[]`. Complete the spawn and drop `permit` (releasing the
-    // `running_jobs` reservation and recording `job-advisory` with `status: "spawned"`) before `t_get` resumes.
     let rep = permit.run()?;
     assert_eq!(rep.status, "spawned");
     proceed_tx.send(())?;
@@ -1682,8 +1651,6 @@ fn unvalidated_colliding_jobs_cannot_reserve_concurrently() -> Result<()> {
     Ok(())
 }
 
-/// Worktree manager that creates and returns `<work_dir>/<repo>/job-<sanitized>` and optionally records
-/// whether an eviction-finished flag was set and the stale payload was already removed before `prepare_job` ran.
 struct WorkDirJobWorktrees {
     work_dir: std::path::PathBuf,
     eviction_done_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -2033,8 +2000,6 @@ fn independent_services_share_cross_process_job_reservations_and_housekeep_prote
     let svc_server = service_with_shared_db(&cfg, &tmp.0, &db_path)?;
     let svc_cli = service_with_shared_db(&cfg, &tmp.0, &db_path)?;
 
-    // Server holds the reservation for `lint`; an independent CLI service instance sharing `work_dir`
-    // must see it as running, refuse concurrent runs, and protect its worktree during housekeeping.
     let server_permit = svc_server
         .begin_single_job("demo", "lint", true, "http")
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2060,7 +2025,6 @@ fn independent_services_share_cross_process_job_reservations_and_housekeep_prote
     assert!(!idle_wt.exists(), "idle worktree should still be evicted");
     assert_eq!(hk_rep.removed_worktrees.len(), 1, "{hk_rep:?}");
 
-    // Once the server releases its permit, the CLI instance can run `lint` and later evict its worktree.
     drop(server_permit);
     assert_ne!(
         find_job(&svc_cli.list_jobs_status(Some("demo"))?, "demo", "lint")?.status,
@@ -2156,7 +2120,6 @@ fn config_validate_rejects_cross_repo_job_lane_collisions() -> Result<()> {
         r
     };
 
-    // Custom/custom collision: (a, b-job-c) and (a-job-b, c) both map to `drv-a-job-b-job-c`.
     let mut cfg = Config::default();
     cfg.repo
         .insert("a".into(), make_repo("a", &[("b-job-c", cmd_job("true"))]));
@@ -2172,7 +2135,6 @@ fn config_validate_rejects_cross_repo_job_lane_collisions() -> Result<()> {
         "{msg}"
     );
 
-    // Custom/built-in collision: (a, b-job-nightly) collides with repo `a-job-b`'s built-in `nightly`.
     let mut builtin_cfg = Config::default();
     builtin_cfg
         .repo
@@ -2188,7 +2150,6 @@ fn config_validate_rejects_cross_repo_job_lane_collisions() -> Result<()> {
         "{msg}"
     );
 
-    // Distinct non-colliding repos with the same job name remain valid.
     let mut ok_cfg = Config::default();
     ok_cfg
         .repo
@@ -2240,7 +2201,6 @@ fn lane_matches_job_distinguishes_cross_repo_colliding_lane_names() -> Result<()
     });
     let (svc, lanes) = test_service_with_cfg(cfg, wt)?;
 
-    // Seed a live lane for `(a-job-b, c)` whose lane name `drv-a-job-b-job-c` matches `(a, b-job-c)`.
     lanes.with_state(|s| {
         s.lanes.insert(
             "drv-a-job-b-job-c".into(),
@@ -2274,7 +2234,6 @@ fn lane_matches_job_distinguishes_cross_repo_colliding_lane_names() -> Result<()
         }) if repo == "a-job-b" && job == "c" && l == "drv-a-job-b-job-c"
     ));
 
-    // `(a, b-job-c)` must NOT get a spurious AlreadyRunning conflict from `(a-job-b, c)`'s lane.
     let permit = svc
         .begin_single_job("a", "b-job-c", true, "http")
         .map_err(|e| anyhow::anyhow!("{e}"))?;

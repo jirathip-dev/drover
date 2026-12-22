@@ -4,40 +4,24 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-/// Ask option that parks the issue, offered by drover's stuck-lane and conflict asks.
 pub(crate) const PARK_OPTION: &str = "Park issue";
-/// Ask option that parks the issue, offered by drover's failed-checks and failed-review escalations.
 pub(crate) const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
-/// Every answer that parks an issue (compared trimmed and case-insensitively). Each park option drover offers
-/// must be listed here, or picking it requeues the issue instead.
 pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
-/// Ask option that grants a fix round, offered by drover's failed-checks and failed-review escalations.
 pub(crate) const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
-/// Ask option that grants a fix round, offered by drover's conflict escalation.
 pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
-/// Every answer that gives a spent issue one more fix round (compared trimmed and case-insensitively). Any other
-/// non-park answer (free text, "Retry impl lane") requeues the issue without crediting a round.
 pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
-/// Stage approval ask option that marks a finished `design` / `architect` stage approved, so the next stage runs.
 pub(crate) const APPROVE_STAGE_OPTION: &str = "Approve and continue";
-/// Stage approval ask option that reruns the stage; free-text answers do the same, with the text as feedback.
 pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
-/// Lowercase phrases that mark an ask option as granting an extra fix round, whatever the rest of its wording.
 pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
-/// Ask option that retries a pre-PR `impl` lane after attempts end without opening a PR.
 pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
-/// Ask option prefix that adopts a specific PR number when multiple open PRs match an issue (drover#122).
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
-/// Ask option that declines all matching PRs and starts a fresh `drover/issue-<N>` impl lane.
 pub(crate) const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
 
-/// Format a multi-PR adoption ask option (`Adopt PR #<number> (<head_branch>)`).
 #[must_use]
 pub(crate) fn adopt_pr_option(number: u64, head_branch: &str) -> String {
     format!("{ADOPT_PR_OPTION_PREFIX}{number} ({head_branch})")
 }
 
-/// Parse `(pr_number, optional head_branch)` from an owner's answer to a multi-PR adoption ask.
 #[must_use]
 pub(crate) fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>)> {
     let trimmed = answer.trim();
@@ -62,7 +46,6 @@ pub(crate) fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>
     Some((num, branch))
 }
 
-/// Resolve a 1-based numeric choice index against `options`, falling back to `choice` verbatim.
 #[must_use]
 pub(crate) fn resolve_ask_choice(options: &[String], choice: &str) -> String {
     choice
@@ -74,15 +57,12 @@ pub(crate) fn resolve_ask_choice(options: &[String], choice: &str) -> String {
         .unwrap_or_else(|| choice.to_string())
 }
 
-/// Whether `answer` is one of the park options (compared trimmed and case-insensitively).
 #[must_use]
 pub(crate) fn is_park_answer(answer: &str) -> bool {
     let trimmed = answer.trim();
     PARK_ANSWERS.iter().any(|p| trimmed.eq_ignore_ascii_case(p))
 }
 
-/// Return the PR number selected by `answer` if it matches one of the `Adopt PR #<N> (<branch>)` options
-/// offered in `options` (either matching the exact offered branch or omitting the branch suffix).
 #[must_use]
 pub(crate) fn match_offered_adopt_pr(options: &[String], answer: &str) -> Option<u64> {
     let (num, answer_branch) = parse_adopt_pr_answer(answer)?;
@@ -97,7 +77,6 @@ pub(crate) fn match_offered_adopt_pr(options: &[String], answer: &str) -> Option
     }
 }
 
-/// All `(pr_number, optional head_branch)` pairs offered by a `pr-adopt` ask's options, deduplicated in option order.
 #[must_use]
 pub(crate) fn offered_adopt_prs(options: &[String]) -> Vec<(u64, Option<String>)> {
     let mut out: Vec<(u64, Option<String>)> = Vec::new();
@@ -111,7 +90,6 @@ pub(crate) fn offered_adopt_prs(options: &[String]) -> Vec<(u64, Option<String>)
     out
 }
 
-/// Allocate `drover/issue-<issue>` if unoccupied, otherwise `drover/issue-<issue>-fresh-<n>` (`n >= 2`).
 #[must_use]
 pub(crate) fn allocate_fresh_branch(issue: u64, is_occupied: impl Fn(&str) -> bool) -> String {
     let base = format!("drover/issue-{issue}");
@@ -131,7 +109,6 @@ pub(crate) fn allocate_fresh_branch(issue: u64, is_occupied: impl Fn(&str) -> bo
 #[serde(rename_all = "kebab-case")]
 pub enum IssueStage {
     Queued,
-    /// A time-boxed spike lane is researching the issue's question (drover#2): no PR, review or merge.
     Spike,
     Design,
     Architect,
@@ -359,9 +336,6 @@ pub struct FailedInput {
     pub body_digest: String,
     #[serde(default)]
     pub retried_unchanged: bool,
-    /// The fingerprint (body digest and file time) of each lane body file the host refused, or a stale one drive
-    /// held back, that drive could not spend for this input. That file stays in place, so a later run neither pushes
-    /// it again nor takes it for new evidence; a lane that writes it again gives a new fingerprint and is heard.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
 }
@@ -371,8 +345,6 @@ impl FailedInput {
         self.pr == pr.number && self.head == pr.head_sha && self.branch == pr.head_branch && self.base == pr.base_branch
     }
 
-    /// Whether a pending lane body with `digest`, in a file with `fingerprint`, was already tried for this input: it
-    /// is the body this input failed with, or that very file was refused or held back and is still in place.
     pub(crate) fn tried(&self, digest: &str, fingerprint: &str) -> bool {
         self.body_digest == digest || self.refused.iter().any(|f| f == fingerprint)
     }
@@ -396,8 +368,6 @@ pub struct WorkflowState {
     /// The PR input (head, branch, base, body digest) the last failed local check ran on (Anvil only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_input: Option<FailedInput>,
-    /// The PR input the last local check ran on, pass or fail (Anvil only). A head already checked with this input
-    /// is not rechecked for another failing check on the PR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_input: Option<FailedInput>,
     /// Pre-impl stages (`design`, `architect`) already run for this issue.
@@ -412,8 +382,7 @@ pub struct WorkflowState {
     /// The last update attempt conflicted at this head; the next round is a fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_conflict: Option<UpdateConflict>,
-    /// Set when the entry was queued as a spike (`queue add --spike`): it runs one time-boxed lane on a `wip/spike-*`
-    /// branch, never a PR, review or merge (drover#2, `docs/architecture/spike-lane.md`).
+    /// Set when the entry was queued as a spike (`queue add --spike`): it runs one time-boxed lane on a `wip/spike-*` branch, never a PR, review or merge (drover#2, `docs/architecture/spike-lane.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spike: Option<SpikeState>,
     /// Head branch of an adopted or matched PR, when tracked (drover#122).
@@ -439,8 +408,7 @@ pub struct WorkflowState {
     /// Unix timestamp (seconds) when the current or last `impl` lane was spawned, used to detect quick exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_started_at: Option<i64>,
-    /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item
-    /// (anti-starvation counter, drover#144). Reset to 0 once this item advances.
+    /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
 }
@@ -450,7 +418,6 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 impl WorkflowState {
-    /// Reset pre-PR `impl` retry counters and backoff once an open PR is observed or the owner retries impl.
     pub(crate) fn clear_impl_retry(&mut self) {
         self.impl_attempts = 0;
         self.impl_retry_after = None;
@@ -458,9 +425,7 @@ impl WorkflowState {
     }
 }
 
-/// Ask option that promotes a finished spike: its proposed issues are filed fresh.
 pub(crate) const SPIKE_PROMOTE_OPTION: &str = "Promote";
-/// Ask option that drops a finished spike: its branch is deleted.
 pub(crate) const SPIKE_DROP_OPTION: &str = "Drop";
 
 /// The owner's answer to a finished spike's promote-or-drop ask.
@@ -472,7 +437,6 @@ pub enum SpikeDecision {
 }
 
 impl SpikeDecision {
-    /// The decision an ask answer names: it starts with `promote` or `drop` (trimmed, case-insensitive).
     #[must_use]
     pub(crate) fn from_answer(answer: &str) -> Option<Self> {
         let a = answer.trim().to_ascii_lowercase();
@@ -540,8 +504,7 @@ pub struct AskRecord {
     pub answered_by: Option<String>,
     pub created_at: i64,
     pub answered_at: Option<i64>,
-    /// Image files attached to the ask (a stage approval ask's `docs/design/*.png` mockups), as absolute paths.
-    /// Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
+    /// Image files attached to the ask (a stage approval ask's `docs/design/*.png` mockups), as absolute paths. Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
     #[serde(default)]
     pub images: Vec<String>,
 }
@@ -560,8 +523,7 @@ pub struct EventRecord {
 /// The `drover land pause` scope that holds merges in every repo.
 pub const FLEET_SCOPE: &str = "*";
 
-/// A `drover land pause`: merges in `scope` (a repo, or [`FLEET_SCOPE`]) wait until it is resumed. Lanes keep
-/// working; only the final merge is held.
+/// A `drover land pause`: merges in `scope` (a repo, or [`FLEET_SCOPE`]) wait until it is resumed. Lanes keep working; only the final merge is held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandHold {
     pub scope: String,
@@ -577,8 +539,7 @@ pub struct AgentKeyInfo {
     pub revoked_at: Option<i64>,
 }
 
-/// An open PR on a repo's host not currently tracked by any active `queue_items` row
-/// (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).
+/// An open PR on a repo's host not currently tracked by any active `queue_items` row (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalPrInfo {
     pub number: u64,
@@ -639,9 +600,6 @@ pub struct RecentDoneItem {
 }
 
 /// Immutable, O(1)-cloneable slice backed by [`Arc<[T]>`], serialized and deserialized identically to `Vec<T>`.
-///
-/// Cloning increments one atomic reference count with zero heap allocations, allowing materialized read
-/// projections such as [`StatusSnapshot`] to be served without deep-cloning every element.
 #[derive(Debug)]
 pub struct SharedSlice<T>(Arc<[T]>);
 
@@ -834,8 +792,7 @@ impl From<RawQuotaWindow> for QuotaWindow {
     }
 }
 
-/// Normalizes a provider's quota windows: trims/canonicalizes ids, deduplicates by id (keeping the tighter
-/// reading), and sorts into canonical order (`5h`, `7d`, `7d-*`, `30d`, then others).
+/// Normalizes a provider's quota windows: trims/canonicalizes ids, deduplicates by id (keeping the tighter reading), and sorts into canonical order (`5h`, `7d`, `7d-*`, `30d`, then others).
 #[must_use]
 pub fn normalize_windows(windows: Vec<QuotaWindow>) -> Vec<QuotaWindow> {
     let mut merged: Vec<QuotaWindow> = Vec::with_capacity(windows.len());
@@ -853,8 +810,7 @@ pub fn normalize_windows(windows: Vec<QuotaWindow>) -> Vec<QuotaWindow> {
     merged
 }
 
-/// Picks the tightest (binding) quota window: highest `used_pct`, breaking ties by latest `resets_at`
-/// (a longer-lived window at the same saturation blocks longer), then first in normalized order.
+/// Picks the tightest (binding) quota window: highest `used_pct`, breaking ties by latest `resets_at` (a longer-lived window at the same saturation blocks longer), then first in normalized order.
 #[must_use]
 pub fn binding_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
     let mut best: Option<&QuotaWindow> = None;
@@ -903,13 +859,11 @@ pub struct AccountInfo {
 }
 
 impl AccountInfo {
-    /// Signed in (including `at_limit` and `switched`, which are signed in and waiting out a limit).
     #[must_use]
     pub(crate) fn is_signed_in(&self) -> bool {
         self.state != "signed_out" && self.state != "unknown"
     }
 
-    /// Tightest usage percentage across top-level fields and all reported windows.
     #[must_use]
     pub(crate) fn effective_used_pct(&self) -> Option<u32> {
         self.max_used_pct
@@ -919,7 +873,6 @@ impl AccountInfo {
             .max()
     }
 
-    /// Signed in, not at a limit that is still running at `now`, and not at 100% of any usage window.
     #[must_use]
     pub(crate) fn has_headroom(&self, now: u64) -> bool {
         self.state == "signed_in"

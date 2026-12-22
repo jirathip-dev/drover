@@ -1,5 +1,3 @@
-//! Cross-repo heavy build slot accounting and gating laws.
-
 /// Whether a flow action launches a building lane that consumes a heavy slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
@@ -49,13 +47,11 @@ impl HeavyCap {
     }
 }
 
-/// Whether `role` (ASCII case-insensitive) builds and therefore holds a heavy slot while live.
 #[must_use]
 pub(crate) fn role_holds_slot(role: &[u8]) -> bool {
     role.eq_ignore_ascii_case(b"impl") || role.eq_ignore_ascii_case(b"fix")
 }
 
-/// Whether a lane in `state` is actively building (`starting`, `running`, or `working`).
 #[must_use]
 pub(crate) fn state_holds_slot(state: &[u8]) -> bool {
     state == b"starting" || state == b"running" || state == b"working"

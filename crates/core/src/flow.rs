@@ -48,7 +48,6 @@ pub enum PreImplStage {
 impl PreImplStage {
     pub(crate) const ALL: [Self; 2] = [Self::Design, Self::Architect];
 
-    /// The stage a role name stands for (case-insensitive), if it is a pre-impl stage.
     #[must_use]
     pub(crate) fn from_role(role: &str) -> Option<Self> {
         Self::ALL
@@ -73,22 +72,14 @@ impl PreImplStage {
     }
 }
 
-/// Workflow note key holding the owner's revision feedback on `stage`'s last notes, for its rerun.
 #[must_use]
 pub(crate) fn stage_feedback_key(stage: PreImplStage) -> String {
     format!("{}-feedback", stage.as_str())
 }
 
-/// drover-laws check stage of the review lane's verdict.
 pub(crate) const REVIEW_STAGE: u8 = 0;
-/// drover-laws check stage of the verify lane's verdict.
 pub(crate) const VERIFY_STAGE: u8 = 1;
 
-/// The first pre-impl stage, in `roles` order, that is enabled, selected by the issue's labels, and not yet done.
-///
-/// `roles = ["architect", "design", ..]` runs architect before design; listing them the other way round runs
-/// design first. A role is selected when the issue carries one of its `role_labels` (default: the role's own
-/// name); the label `*` selects every issue. Matching is case-insensitive.
 #[must_use]
 pub(crate) fn next_pre_impl_stage(
     roles: &[String],
@@ -120,7 +111,6 @@ pub enum FlowAction {
         pr_number: u64,
         head_sha: String,
     },
-    /// Merge `origin/<integration>` into the PR branch before its review lane.
     Update {
         pr_number: u64,
         head_sha: String,
@@ -148,19 +138,13 @@ pub enum FlowAction {
         options: Vec<String>,
     },
     MarkMerged,
-    /// Spawn the time-boxed spike lane on its `wip/spike-*` branch.
     SpawnSpike,
-    /// The spike lane is gone without a harvested note: drover writes the findings note itself.
     FinishSpike,
-    /// The owner promoted the spike: file its proposed issues fresh and close it.
     PromoteSpike,
-    /// The owner dropped the spike: delete its branch and close it.
     DropSpike,
 }
 
-/// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues
-/// have failed at 2+ distinct heads, freeze new starts at the currently occupied count so
-/// existing work drains instead of piling on.
+/// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues have failed at 2+ distinct heads, freeze new starts at the currently occupied count so existing work drains instead of piling on.
 #[must_use]
 pub fn effective_in_flight_cap(
     configured_cap: usize,
@@ -248,7 +232,6 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
-    // A spike never looks at a PR: it can't reach checks, review, verify, fix or merge.
     if let Some(spike) = &e.workflow.spike {
         return decide_spike(facts, spike, can_start_new);
     }
@@ -270,7 +253,6 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
-    // A spike's prototype branch is reference only, never merged, whoever opened the PR.
     if is_spike_branch(pr.head_branch.as_bytes()) {
         return FlowAction::Wait {
             reason: format!(
@@ -289,7 +271,6 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
-    // A recorded conflict for this head names its files: keep its reason even when the host also reports one.
     if let Some(conflict) = e
         .workflow
         .update_conflict
@@ -362,7 +343,6 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         CheckState::Pass => {}
     }
 
-    // Checks are green — invoke drover-laws Kani-verified merge gate.
     let Ok(head) = Sha::from_str(&pr.head_sha) else {
         return FlowAction::Wait {
             reason: format!("PR #{} has invalid head sha `{}`", pr.number, pr.head_sha),
@@ -427,7 +407,6 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
     }
 }
 
-/// A fix round for `reason`, or an owner ask once `max_rounds` is spent. `problem` completes the ask's question.
 pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
     let e = &facts.entry;
     match round_outcome(e.round, facts.max_rounds) {
@@ -447,11 +426,6 @@ pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, p
     }
 }
 
-/// When the next verdict lane is a review: hold it behind an overlapping earlier PR, or first
-/// update a branch that is behind `origin/<integration>`, so the review lands on a current head.
-///
-/// Verify is never preceded by an update: drover-laws walks no pure update once a verdict sits at
-/// the head, so updating between review and verify would cost a second review round.
 fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     if !matches!(facts.checks, CheckState::None | CheckState::Pass) {
         return None;
@@ -468,7 +442,6 @@ fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     if !needs_review {
         return None;
     }
-    // A shared file can delay review, but the current branch still needs its own CI result.
     if let Some(o) = facts.overlap.as_ref().filter(|_| facts.checks == CheckState::Pass) {
         return Some(FlowAction::Wait {
             reason: overlap_wait_reason(o),
@@ -480,10 +453,8 @@ fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     })
 }
 
-/// Prefix of the `waiting` text when a PR's review is held behind an overlapping earlier PR.
 pub(crate) const OVERLAP_WAIT_PREFIX: &str = "held behind #";
 
-/// Human-readable wait reason when a PR's review is held behind an overlapping earlier PR.
 #[must_use]
 pub(crate) fn overlap_wait_reason(overlap: &Overlap) -> String {
     format!(
@@ -513,10 +484,6 @@ fn laws_facts<'a>(
     }
 }
 
-/// The earliest-queued other open PR that changes some of `me`'s files, if review should wait for it.
-///
-/// `touched` maps each issue with an open PR to the files it changes. A peer counts only while it can
-/// still land: not terminal, parked, waiting on an ask, or blocked on `me` (which would deadlock).
 #[must_use]
 pub(crate) fn find_overlap<S: BuildHasher>(
     me: &QueueEntry,
@@ -527,7 +494,6 @@ pub(crate) fn find_overlap<S: BuildHasher>(
     find_overlap_unless(me, entries, touched, asked, |_| false)
 }
 
-/// Keep looking past compatible peers. The heavy planner uses file overlap alone, without running Git.
 pub(crate) fn find_overlap_unless<S: BuildHasher>(
     me: &QueueEntry,
     entries: &[QueueEntry],
@@ -568,7 +534,6 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
     })
 }
 
-/// The next step of a spike entry: run the lane, write the note, ask promote-or-drop, then act on the answer.
 fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> FlowAction {
     let e = &facts.entry;
     match spike.decision {
@@ -596,7 +561,6 @@ fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> 
     FlowAction::SpawnSpike
 }
 
-/// Start (or restart) work on an issue without an open PR: pending pre-impl stage first, then impl.
 fn start_work(facts: &IssueFacts, can_start_new: bool) -> FlowAction {
     match start_work_gate(
         can_start_new,
@@ -628,7 +592,6 @@ fn parse_verdict(at: Option<&str>, verdict: Option<&str>, stage: u8) -> Option<V
     Some(Verdict { at, stage, pass })
 }
 
-/// Review verdict (stage 0) then, with `verify` enabled, the verify verdict (stage 1).
 fn stage_verdicts(facts: &IssueFacts) -> Vec<Verdict> {
     let e = &facts.entry;
     let review = parse_verdict(e.head_sha.as_deref(), e.last_verdict.as_deref(), REVIEW_STAGE);

@@ -1,6 +1,3 @@
-//! Outside-agent PR visibility in `/api/v1/status`, draft PR state/ready action,
-//! auto-adopt on `Closes #N`, `--from-pr`, and worktree checkout from `origin/<head_branch>` (drover#122).
-
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{
@@ -161,9 +158,7 @@ fn closing_issues_parses_keywords_case_insensitively_and_enforces_word_boundarie
         closing_issues("Work in progress.\nFixes #7, resolves #8 and FIXED #9.\nClose #10, resolved: #11"),
         vec![7, 8, 9, 10, 11]
     );
-    // Deduplicates repeated mentions.
     assert_eq!(closing_issues("Fixes #42\nCloses #42"), vec![42]);
-    // Word-boundary rejections and non-closing references.
     assert_eq!(closing_issues("Related #42 and See #7"), Vec::<u64>::new());
     assert_eq!(closing_issues("unfixes #42"), Vec::<u64>::new());
     assert_eq!(closing_issues("Fixes a#42"), Vec::<u64>::new());
@@ -356,7 +351,6 @@ fn auto_adopt_adopts_single_matching_pr_on_closes_and_prepares_head_branch() -> 
     let issue = host.create_issue("Add feature", "Details", &[])?;
     svc.queue_add("demo", issue.number, "owner")?;
 
-    // Outside agent opens PR on its own branch linking via `Closes #1` in body.
     let pr = host.create_pr("Implement feature", "Done by T3\n\nCloses #1", "t3/issue-1", "staging")?;
 
     let reports = svc.drive_now(Some("demo"), "test")?;
@@ -367,7 +361,6 @@ fn auto_adopt_adopts_single_matching_pr_on_closes_and_prepares_head_branch() -> 
             .any(|a| a.contains(&format!("adopted PR #{} (`t3/issue-1`)", pr.number))),
         "{actions:?}"
     );
-    // No duplicate impl lane was spawned.
     assert!(
         !lanes
             .list_lanes(Some("demo"))?
@@ -376,7 +369,6 @@ fn auto_adopt_adopts_single_matching_pr_on_closes_and_prepares_head_branch() -> 
         "{:?}",
         lanes.list_lanes(Some("demo"))?
     );
-    // Worktree was prepared using the adopted head_branch, not drover/issue-1.
     assert!(
         worktrees
             .prepared_branches()
@@ -399,7 +391,6 @@ fn auto_adopt_adopts_single_matching_pr_on_closes_and_prepares_head_branch() -> 
             && e.issue == Some(issue.number)
             && e.data.get("head_branch").and_then(|v| v.as_str()) == Some("t3/issue-1")
     }));
-    // Adopted PR is no longer reported as external.
     let snap = svc.status()?;
     assert!(snap.repos.first().is_some_and(|r| r.external_prs.is_empty()));
     Ok(())
@@ -418,7 +409,6 @@ fn auto_adopt_ignores_base_mismatch_pr_and_spawns_normal_impl() -> Result<()> {
     let issue = host.create_issue("Fix staging bug", "", &[])?;
     svc.queue_add("demo", issue.number, "owner")?;
 
-    // PR links #1 but targets `main` instead of `staging` -> must NOT be auto-adopted.
     let pr = host.create_pr("Wrong base", "Fixes #1", "ext/wrong-base", "main")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr.number) {
@@ -435,13 +425,11 @@ fn auto_adopt_ignores_base_mismatch_pr_and_spawns_normal_impl() -> Result<()> {
     assert_eq!(entry.pr_number, None);
     assert_eq!(entry.stage, IssueStage::Impl);
 
-    // Second drive tick after impl starts must STILL refuse the wrong-base PR.
     let _ = svc.drive_now(Some("demo"), "test")?;
     let entry2 = find_queue_entry(&svc, issue.number)?;
     assert_eq!(entry2.pr_number, None);
     assert_eq!(entry2.stage, IssueStage::Impl);
 
-    // The wrong-base PR remains visible in external_prs.
     let snap = svc.status()?;
     let ext = &snap.repos.first().ok_or_else(|| anyhow!("missing repo"))?.external_prs;
     assert_eq!(ext.len(), 1);
@@ -451,7 +439,6 @@ fn auto_adopt_ignores_base_mismatch_pr_and_spawns_normal_impl() -> Result<()> {
 
 #[test]
 fn auto_adopt_draft_pr_eligibility_respects_provider_and_author() -> Result<()> {
-    // 1. On GitHub, a draft PR by a stranger is NOT auto-adopted (even with pr.issue set, across ticks).
     let (svc_gh, host_gh, lanes_gh, _) = harness(ProviderKind::Github, "jirathip-dev/demo")?;
     let i1 = host_gh.create_issue("GitHub issue", "", &[])?;
     svc_gh.queue_add("demo", i1.number, "owner")?;
@@ -468,7 +455,6 @@ fn auto_adopt_draft_pr_eligibility_respects_provider_and_author() -> Result<()> 
         lanes_gh.list_lanes(Some("demo"))?.first().map(|l| l.name.as_str()),
         Some("drv-demo-1-impl")
     );
-    // Second tick after impl starts must still ignore the ineligible stranger draft.
     let _ = svc_gh.drive_now(Some("demo"), "test")?;
     assert_eq!(find_queue_entry(&svc_gh, i1.number)?.pr_number, None);
     let snap_gh = svc_gh.status()?;
@@ -481,7 +467,6 @@ fn auto_adopt_draft_pr_eligibility_respects_provider_and_author() -> Result<()> 
         Some(stranger_draft.number)
     );
 
-    // 2. On GitHub, a draft PR authored by the repo owner IS auto-adopted and waits as draft.
     let i2 = host_gh.create_issue("Owner draft issue", "", &[])?;
     svc_gh.queue_add("demo", i2.number, "owner")?;
     let owner_draft = host_gh.create_pr("Owner WIP", &format!("Closes #{}", i2.number), "owner/wip-2", "staging")?;
@@ -574,13 +559,11 @@ fn auto_adopt_multiple_matches_start_fresh_spawns_impl() -> Result<()> {
     assert_eq!(entry.stage, IssueStage::Impl);
     assert_eq!(entry.pr_number, None);
 
-    // Second drive tick after impl starts must NOT re-adopt either declined PR.
     let _ = svc.drive_now(Some("demo"), "test")?;
     let entry2 = find_queue_entry(&svc, issue.number)?;
     assert_eq!(entry2.pr_number, None);
     assert!(entry2.workflow.skip_auto_adopt);
 
-    // Once impl finishes and opens a fresh PR on `drover/issue-1`, drover tracks that new PR.
     let fresh_pr = host.create_pr("Fresh impl", "Fixes #1", "drover/issue-1", "staging")?;
     lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
@@ -595,7 +578,6 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
     let i1 = host.create_issue("Primary issue", "", &[])?;
     let i2 = host.create_issue("Second issue", "", &[])?;
 
-    // 1. Refuses BASE_MISMATCH.
     let pr_main = host.create_pr("Wrong base", "", "ext/main-pr", "main")?;
     let err = svc
         .queue_add_from_pr("demo", i1.number, pr_main.number, "cli")
@@ -603,7 +585,6 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
         .ok_or_else(|| anyhow!("expected BASE_MISMATCH"))?;
     assert!(err.to_string().contains("BASE_MISMATCH"), "{err:#}");
 
-    // 2. Refuses closed PR.
     let pr_closed = host.create_pr("Closed PR", "", "ext/closed", "staging")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_closed.number) {
@@ -614,7 +595,6 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
         .queue_add_from_pr("demo", i1.number, pr_closed.number, "cli")
         .is_err());
 
-    // 3. Refuses PR linked to a different issue.
     let pr_foreign = host.create_pr("Foreign PR", "", "ext/foreign", "staging")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_foreign.number) {
@@ -625,13 +605,11 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
         .queue_add_from_pr("demo", i1.number, pr_foreign.number, "cli")
         .is_err());
 
-    // 4. Refuses spike branch.
     let pr_spike = host.create_pr("Spike PR", "", "wip/spike-1-test", "staging")?;
     assert!(svc
         .queue_add_from_pr("demo", i1.number, pr_spike.number, "cli")
         .is_err());
 
-    // 5. Adopts valid open draft PR targeting staging.
     let pr_ok = host.create_pr("Claude PR", "Draft impl", "claude/feat-1", "staging")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_ok.number) {
@@ -647,7 +625,6 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
         Some(format!("PR #{} is draft", pr_ok.number).as_str())
     );
 
-    // 6. Refuses adopting the same PR for a second issue.
     assert!(svc.queue_add_from_pr("demo", i2.number, pr_ok.number, "cli").is_err());
     Ok(())
 }
@@ -724,7 +701,6 @@ fn init_bare_staging_origin(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf, 
 fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Result<()> {
     let (tmp, origin, seed, work) = init_bare_staging_origin("drover-adopt-wt")?;
 
-    // Outside agent creates & pushes `ext/agent-42` off staging.
     run_git(&seed, &["checkout", "-q", "-b", "ext/agent-42"])?;
     std::fs::write(seed.join("outside.txt"), "from outside agent\n")?;
     run_git(&seed, &["add", "outside.txt"])?;
@@ -740,7 +716,6 @@ fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Re
         ..RepoConfig::default()
     };
 
-    // Drover builds the issue-42 worktree directly from `origin/ext/agent-42`.
     let paths = crate::worktree::ensure_issue_worktree(&work, "demo", &cfg, 42, "ext/agent-42")?;
     assert_eq!(
         run_git(&paths.worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?,
@@ -752,7 +727,6 @@ fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Re
         "from outside agent\n"
     );
 
-    // Follow-up commit in Drover's worktree fast-forward pushes to `origin/ext/agent-42` cleanly (no --force).
     std::fs::write(paths.worktree.join("followup.txt"), "fix review\n")?;
     run_git(&paths.worktree, &["add", "followup.txt"])?;
     run_git(&paths.worktree, &["commit", "-q", "-m", "follow-up fix"])?;
@@ -763,7 +737,6 @@ fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Re
         followup_sha
     );
 
-    // Re-running ensure_issue_worktree stays on `ext/agent-42` at the pushed head.
     let paths2 = crate::worktree::ensure_issue_worktree(&work, "demo", &cfg, 42, "ext/agent-42")?;
     assert_eq!(run_git(&paths2.worktree, &["rev-parse", "HEAD"])?, followup_sha);
 
@@ -779,7 +752,6 @@ fn adoption_rejects_active_review_and_invalidates_prior_verdict_on_replacement_p
     let pr2 = host.create_pr("Replacement PR", "Fixes #1", "ext/pr-2", "staging")?;
     svc.queue_add_from_pr("demo", issue.number, pr1.number, "cli")?;
 
-    // Drive PR #1 through checks and start an active review lane.
     let _ = svc.drive_now(Some("demo"), "test")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert!(
@@ -791,7 +763,6 @@ fn adoption_rejects_active_review_and_invalidates_prior_verdict_on_replacement_p
         lanes.list_lanes(Some("demo"))?
     );
 
-    // Adopting a replacement PR while review is active MUST be refused.
     let active_err = svc
         .queue_add_from_pr("demo", issue.number, pr2.number, "cli")
         .err()
@@ -799,7 +770,6 @@ fn adoption_rejects_active_review_and_invalidates_prior_verdict_on_replacement_p
     assert!(active_err.to_string().contains("active review lane"), "{active_err:#}");
     assert_eq!(find_queue_entry(&svc, issue.number)?.pr_number, Some(pr1.number));
 
-    // Finish review with PASS while landing is paused so PR #1 stays reviewed at its old head.
     svc.land_set_paused(Some("demo"), true, "hold merge", "owner")?;
     lanes.finish_lane("drv-demo-1-review", 0, "VERDICT: PASS")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
@@ -809,18 +779,15 @@ fn adoption_rejects_active_review_and_invalidates_prior_verdict_on_replacement_p
     assert_eq!(reviewed.head_sha.as_deref(), Some(pr1.head_sha.as_str()));
     assert_eq!(reviewed.lane, None);
 
-    // Resume landing and pre-mark checks green on PR #2 so a leaked PASS would merge immediately.
     svc.land_set_paused(Some("demo"), false, "", "owner")?;
     host.post_commit_status(&pr2.head_sha, "success", "drover/checks", "green")?;
 
-    // Adopting replacement PR #2 invalidates the old PASS and resets stage out of Review.
     let adopted = svc.queue_add_from_pr("demo", issue.number, pr2.number, "cli")?;
     assert_eq!(adopted.pr_number, Some(pr2.number));
     assert_eq!(adopted.head_sha.as_deref(), Some(pr2.head_sha.as_str()));
     assert_eq!(adopted.last_verdict, None);
     assert_eq!(adopted.stage, IssueStage::Queued);
 
-    // Next drive tick MUST spawn a fresh review for PR #2 and MUST NOT merge it.
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(host.with_state(|s| s.merged_prs.clone())?, Vec::new());
     assert!(
@@ -845,14 +812,12 @@ fn fork_pr_is_rejected_by_adoption_auto_adopt_and_decide() -> Result<()> {
         }
     })?;
 
-    // Explicit --from-pr adoption refuses fork PRs.
     let err = svc
         .queue_add_from_pr("demo", issue.number, fork_pr.number, "cli")
         .err()
         .ok_or_else(|| anyhow!("expected fork PR refusal"))?;
     assert!(err.to_string().contains("fork or unverified"), "{err:#}");
 
-    // Auto-adopt ignores fork PRs on first tick AND on subsequent ticks after impl starts.
     svc.queue_add("demo", issue.number, "owner")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(
@@ -864,7 +829,6 @@ fn fork_pr_is_rejected_by_adoption_auto_adopt_and_decide() -> Result<()> {
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(find_queue_entry(&svc, issue.number)?.pr_number, None);
 
-    // Direct flow decision also refuses any tracked fork PR before checks/review/merge.
     let live_fork = host.get_pr(fork_pr.number)?;
     let entry = find_queue_entry(&svc, issue.number)?;
     let action = crate::flow::decide(
@@ -920,7 +884,6 @@ fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<(
         Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
     );
     let issue = host.create_issue("Missing remote branch", "", &[])?;
-    // Branch does not exist on `origin`, so worktree prep falls back to `origin/staging` with a different SHA.
     let pr = host.create_pr("Unpushed branch", "Fixes #1", "ext/missing-branch", "staging")?;
     svc.queue_add_from_pr("demo", issue.number, pr.number, "cli")?;
 
@@ -956,7 +919,6 @@ fn auto_adopt_assigns_shared_pr_to_at_most_one_issue_in_single_tick() -> Result<
     svc.queue_add("demo", i1.number, "owner")?;
     svc.queue_add("demo", i2.number, "owner")?;
 
-    // Single PR closes both #1 and #2 while two slots are available.
     let shared = host.create_pr("Shared fix", "Fixes #1\nCloses #2", "ext/shared-pr", "staging")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
 
@@ -974,7 +936,6 @@ fn auto_adopt_assigns_shared_pr_to_at_most_one_issue_in_single_tick() -> Result<
         lanes.list_lanes(Some("demo"))?
     );
 
-    // Second tick must keep issue #2 from stealing issue #1's PR.
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(find_queue_entry(&svc, i2.number)?.pr_number, None);
     Ok(())
@@ -1001,13 +962,11 @@ fn open_two_pr_adopt_ask() -> Result<(DroverService, FakeHost, u64, u64, u64, u6
 fn pr_adopt_ask_rejects_unoffered_and_invalid_live_prs() -> Result<()> {
     let (svc, host, i1, _i2, pr_a, _pr_b, ask_id) = open_two_pr_adopt_ask()?;
 
-    // Reject arbitrary unoffered PR number and spoofed branch suffix on an offered PR.
     assert!(svc.answer_ask(&ask_id, "Adopt PR #999 (fake/branch)", "owner").is_err());
     assert!(svc
         .answer_ask(&ask_id, &format!("Adopt PR #{pr_a} (spoofed/branch)"), "owner")
         .is_err());
 
-    // Reject when offered PR became closed.
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_a) {
             p.state = "closed".into();
@@ -1015,7 +974,6 @@ fn pr_adopt_ask_rejects_unoffered_and_invalid_live_prs() -> Result<()> {
     })?;
     assert!(svc.answer_ask(&ask_id, "1", "owner").is_err());
 
-    // Reject when offered PR retargeted away from integration branch (`BASE_MISMATCH`).
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_a) {
             p.state = "open".into();
@@ -1028,7 +986,6 @@ fn pr_adopt_ask_rejects_unoffered_and_invalid_live_prs() -> Result<()> {
         .ok_or_else(|| anyhow!("expected BASE_MISMATCH"))?;
     assert!(base_err.to_string().contains("BASE_MISMATCH"), "{base_err:#}");
 
-    // Reject when offered PR is from a fork (`same_repo == false`).
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_a) {
             p.base_branch = "staging".into();
@@ -1048,13 +1005,11 @@ fn pr_adopt_ask_rejects_unoffered_and_invalid_live_prs() -> Result<()> {
 fn pr_adopt_ask_rejects_claimed_pr_and_stores_live_host_fields() -> Result<()> {
     let (svc, host, i1, i2, pr_a, pr_b, ask_id) = open_two_pr_adopt_ask()?;
 
-    // Reject when offered PR was already adopted by another issue.
     svc.queue_add_from_pr("demo", i2, pr_a, "cli")?;
     assert!(svc.answer_ask(&ask_id, "1", "owner").is_err());
     assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 1);
     assert_eq!(find_queue_entry(&svc, i1)?.pr_number, None);
 
-    // Valid answer adopts PR #B using its live host head_sha and branch.
     let live_sha = "b".repeat(40);
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_b) {
@@ -1080,8 +1035,6 @@ fn older_adopted_pr_outside_list_page_is_fetched_by_number_and_waits_on_lookup_f
     svc.queue_add_from_pr("demo", i1.number, older_pr.number, "cli")?;
     svc.queue_add_from_pr("demo", i2.number, missing_pr.number, "cli")?;
 
-    // Push two newer closed PRs and bound `list_prs` to 2; `list_open_prs` still discovers `older_pr`,
-    // while marking `missing_pr` closed forces `get_pr` fallback and simulates a host lookup failure.
     let newer_a = host.create_pr("Newer A", "", "ext/newer-a", "staging")?;
     let newer_b = host.create_pr("Newer B", "", "ext/newer-b", "staging")?;
     host.with_state(|s| {
@@ -1096,7 +1049,6 @@ fn older_adopted_pr_outside_list_page_is_fetched_by_number_and_waits_on_lookup_f
 
     let reports = svc.drive_now(Some("demo"), "test")?;
     let actions: Vec<String> = reports.into_iter().flat_map(|r| r.actions).collect();
-    // Neither issue may spawn an impl lane!
     assert!(
         !lanes
             .list_lanes(Some("demo"))?
@@ -1105,14 +1057,12 @@ fn older_adopted_pr_outside_list_page_is_fetched_by_number_and_waits_on_lookup_f
         "{:?}",
         lanes.list_lanes(Some("demo"))?
     );
-    // Older open PR behind newer closed PRs was discovered via `list_open_prs` and passed checks.
     assert!(
         actions
             .iter()
             .any(|a| a.contains(&format!("PR #{} checks passed", older_pr.number))),
         "{actions:?}"
     );
-    // Missing non-open PR waited cleanly on `get_pr` lookup failure without clearing pr_number or spawning impl.
     let e2 = find_queue_entry(&svc, i2.number)?;
     assert_eq!(e2.pr_number, Some(missing_pr.number));
     assert_eq!(e2.stage, IssueStage::Queued);
@@ -1344,21 +1294,20 @@ fn assert_waiting_contains(svc: &DroverService, issue: u64, needles: &[&str]) ->
 
 fn verify_and_fix_checkout_refusal(h: &RealGitHarness, issue_num: u64, wt: &Path) -> Result<()> {
     std::fs::remove_file(wt.join("untracked.txt"))?;
-    let _ = h.svc.drive_now(Some("demo"), "test")?; // checks pass
-    let _ = h.svc.drive_now(Some("demo"), "test")?; // review spawns
+    let _ = h.svc.drive_now(Some("demo"), "test")?;
+    let _ = h.svc.drive_now(Some("demo"), "test")?;
     h.lanes.finish_lane("drv-demo-1-review", 0, "VERDICT: PASS")?;
     std::fs::write(wt.join("untracked.txt"), "dirty verify\n")?;
-    let _ = h.svc.drive_now(Some("demo"), "test")?; // harvests PASS, refuses verify
+    let _ = h.svc.drive_now(Some("demo"), "test")?;
     assert_eq!(h.lanes.list_lanes(Some("demo"))?, Vec::new());
     assert_waiting_contains(&h.svc, issue_num, &["refused verify:", "uncommitted changes"])?;
 
     std::fs::remove_file(wt.join("untracked.txt"))?;
-    let _ = h.svc.drive_now(Some("demo"), "test")?; // verify spawns
+    let _ = h.svc.drive_now(Some("demo"), "test")?;
     h.lanes.finish_lane("drv-demo-1-verify", 0, "VERDICT: FAIL")?;
     run_git(wt, &["checkout", "-q", "origin/staging"])?;
     std::fs::write(wt.join("README.md"), "dirty wrong head\n")?;
-    // Any fix against a dirty checkout passes the ownership guard first (#238), which refuses it.
-    let _ = h.svc.drive_now(Some("demo"), "test")?; // harvests FAIL, refuses fix
+    let _ = h.svc.drive_now(Some("demo"), "test")?;
     assert_eq!(h.lanes.list_lanes(Some("demo"))?, Vec::new());
     assert_waiting_contains(&h.svc, issue_num, &["update blocked by local edits", "not an idle fix"])
 }
@@ -1385,14 +1334,12 @@ fn review_verify_checks_and_fix_refuse_wrong_or_dirty_checkout() -> Result<()> {
     h.host.post_commit_status(&sha_a, "success", "drover/checks", "green")?;
     h.svc.queue_add_from_pr("demo", issue.number, pr.number, "cli")?;
 
-    // 1. Existing dirty worktree on `staging` prevents switching: review MUST be refused.
     let wt = crate::worktree::ensure_issue_worktree(&h.work, "demo", &h.rcfg, issue.number, "staging")?.worktree;
     std::fs::write(wt.join("README.md"), "dirty staging\n")?;
     let _ = h.svc.drive_now(Some("demo"), "test")?;
     assert_eq!(h.lanes.list_lanes(Some("demo"))?, Vec::new());
     assert_waiting_contains(&h.svc, issue.number, &["refused review: worktree HEAD"])?;
 
-    // 2. Dirty worktree at exact `sha_a` MUST still refuse review.
     run_git(&wt, &["checkout", "--", "README.md"])?;
     let _ = crate::worktree::ensure_issue_worktree(&h.work, "demo", &h.rcfg, issue.number, "ext/adopted-pr")?;
     std::fs::write(wt.join("untracked.txt"), "dirty\n")?;
@@ -1400,7 +1347,6 @@ fn review_verify_checks_and_fix_refuse_wrong_or_dirty_checkout() -> Result<()> {
     assert_eq!(h.lanes.list_lanes(Some("demo"))?, Vec::new());
     assert_waiting_contains(&h.svc, issue.number, &["refused review:", "uncommitted changes"])?;
 
-    // 3. Push commit B without checks; dirty worktree at exact `sha_b` MUST refuse local checks.
     let sha_b = push_commit(&h.seed, "ext/adopted-pr", None, "feature.txt", "v2\n", "v2")?;
     h.host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr.number) {
@@ -1445,7 +1391,6 @@ fn start_fresh_allocates_distinct_branch_when_default_is_declined() -> Result<()
     assert!(after_answer.workflow.declined_prs.contains(&pr_default.number));
     assert!(after_answer.workflow.declined_prs.contains(&pr_alt.number));
 
-    // Next tick spawns impl on the distinct fresh branch, never reusing `drover/issue-1`.
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(
         worktrees.prepared_branches(),
@@ -1457,7 +1402,6 @@ fn start_fresh_allocates_distinct_branch_when_default_is_declined() -> Result<()
         .find(|l| l.name == "drv-demo-1-impl")
         .ok_or_else(|| anyhow!("missing impl lane"))?;
     assert!(lanes.read_lane(&spawned.name, 50).is_ok(), "lane should be live");
-    // Declined PR on `drover/issue-1` remains visible as an external PR while impl works on `-fresh-2`.
     let snap = svc.status()?;
     let demo = snap
         .repos
@@ -1470,7 +1414,6 @@ fn start_fresh_allocates_distinct_branch_when_default_is_declined() -> Result<()
         demo.external_prs
     );
 
-    // Once impl opens a PR on `drover/issue-1-fresh-2`, subsequent drive matches and tracks it.
     let fresh_pr = host.create_pr("Fresh impl PR", "Fixes #1", "drover/issue-1-fresh-2", "staging")?;
     lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
@@ -1518,7 +1461,6 @@ fn auto_adopt_body_only_pr_enforces_update_before_review_and_serialize_overlaps(
     )?;
     let _ = push_commit(&h.seed, "staging", None, "staging.txt", "moved\n", "advance staging")?;
 
-    // Part A: Body-only auto-adopted PR behind staging triggers `Update` in the same tick instead of review.
     let (i1, pr1) = queue_green_body_only_issue(
         &h,
         "First body-only issue",
@@ -1548,7 +1490,6 @@ fn auto_adopt_body_only_pr_enforces_update_before_review_and_serialize_overlaps(
         }
     })?;
 
-    // Part B: Second body-only auto-adopted PR (up to date with staging) touches `shared.txt` -> waits on overlap.
     let sha2 = push_commit(
         &h.seed,
         "ext/body-only-2",
@@ -1596,7 +1537,6 @@ fn older_open_pr_behind_closed_prs_is_discovered_by_auto_adopt_and_status() -> R
         }
     })?;
 
-    // Status uses `list_open_prs` and surfaces both older open PRs despite the `list_prs` cap.
     let snap = svc.status()?;
     let demo = snap
         .repos
@@ -1607,7 +1547,6 @@ fn older_open_pr_behind_closed_prs_is_discovered_by_auto_adopt_and_status() -> R
     assert!(ext_nums.contains(&older_open.number), "{ext_nums:?}");
     assert!(ext_nums.contains(&older_unlinked.number), "{ext_nums:?}");
 
-    // Drive uses `list_open_prs` and automatically adopts `older_open` without spawning a duplicate impl lane.
     let _ = svc.drive_now(Some("demo"), "test")?;
     let entry = find_queue_entry(&svc, issue.number)?;
     assert_eq!(entry.pr_number, Some(older_open.number));
@@ -1628,14 +1567,12 @@ fn own_branch_draft_pr_by_non_owner_is_tracked_after_impl_harvest() -> Result<()
     let issue = host.create_issue("Org draft PR issue", "", &[])?;
     svc.queue_add("demo", issue.number, "owner")?;
 
-    // Tick 1: spawns impl lane on `drover/issue-1`.
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(
         lanes.list_lanes(Some("demo"))?.first().map(|l| l.name.as_str()),
         Some("drv-demo-1-impl")
     );
 
-    // Impl lane opens a draft PR on drover's own branch authored by a human org member (`guy`), then finishes.
     let pr = host.create_pr("Implement #1", "Fixes #1", "drover/issue-1", "staging")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr.number) {
@@ -1645,7 +1582,6 @@ fn own_branch_draft_pr_by_non_owner_is_tracked_after_impl_harvest() -> Result<()
     })?;
     lanes.finish_lane("drv-demo-1-impl", 0, "opened draft PR")?;
 
-    // Tick 2 & 3: harvest must recognize drover's own draft PR (no failed impl attempt or retry backoff).
     let _ = svc.drive_now(Some("demo"), "test")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     let entry = find_queue_entry(&svc, issue.number)?;
@@ -1662,7 +1598,6 @@ fn own_branch_draft_pr_by_non_owner_is_tracked_after_impl_harvest() -> Result<()
         lanes.list_lanes(Some("demo"))?
     );
 
-    // Once marked ready, the next drive tick advances normally.
     svc.mark_pr_ready("demo", pr.number, "owner")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     let ready = find_queue_entry(&svc, issue.number)?;
@@ -1687,7 +1622,6 @@ fn stored_fresh_impl_branch_draft_pr_by_non_owner_is_tracked_after_impl_harvest(
         .ok_or_else(|| anyhow!("missing pr-adopt ask"))?;
     let _ = svc.answer_ask(&ask.id, START_FRESH_PR_OPTION, "owner")?;
 
-    // Tick spawns impl on the persisted fresh branch `drover/issue-1-fresh-2`.
     let _ = svc.drive_now(Some("demo"), "test")?;
     let fresh_branch = find_queue_entry(&svc, issue.number)?
         .workflow
@@ -1695,7 +1629,6 @@ fn stored_fresh_impl_branch_draft_pr_by_non_owner_is_tracked_after_impl_harvest(
         .ok_or_else(|| anyhow!("missing persisted impl_branch"))?;
     assert_eq!(fresh_branch, "drover/issue-1-fresh-2");
 
-    // Fresh impl opens a draft PR authored by `guy` on `drover/issue-1-fresh-2` and finishes.
     let fresh_pr = host.create_pr("Fresh draft", "Fixes #1", &fresh_branch, "staging")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&fresh_pr.number) {
@@ -1727,14 +1660,12 @@ fn status_caches_open_prs_reuses_drive_snapshot_and_invalidates_on_mutation() ->
         }
     })?;
 
-    // Two consecutive status calls reuse the short-TTL cache (only 1 host `list_open_prs` call).
     let snap1 = svc.status()?;
     let snap2 = svc.status()?;
     assert_eq!(host.with_state(|s| s.list_open_prs_calls)?, 1);
     assert_eq!(snap1.repos.first().map(|r| r.external_prs.len()), Some(1));
     assert_eq!(snap2.repos.first().map(|r| r.external_prs.len()), Some(1));
 
-    // A drive tick refreshes the cache directly; subsequent `status()` reuses that snapshot with 0 extra calls.
     let pr2 = host.create_pr("Second external", "", "ext/ready-2", "staging")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(host.with_state(|s| s.list_open_prs_calls)?, 2);
@@ -1746,7 +1677,6 @@ fn status_caches_open_prs_reuses_drive_snapshot_and_invalidates_on_mutation() ->
         .map_or_default(|r| r.external_prs.iter().map(|p| p.number).collect());
     assert_eq!(ext_nums, vec![pr1.number, pr2.number]);
 
-    // Mutating a PR via service invalidates the cache so the next `status()` reflects the live state.
     svc.mark_pr_ready("demo", pr1.number, "owner")?;
     let snap4 = svc.status()?;
     assert_eq!(host.with_state(|s| s.list_open_prs_calls)?, 3);
@@ -1757,7 +1687,6 @@ fn status_caches_open_prs_reuses_drive_snapshot_and_invalidates_on_mutation() ->
         .ok_or_else(|| anyhow!("missing pr1 in status"))?;
     assert!(!pr1_after.draft);
 
-    // Zero TTL (expired cache) always re-fetches from the host.
     let svc_no_cache = svc.with_open_prs_cache_ttl_for_test(Duration::ZERO);
     let _ = svc_no_cache.status()?;
     let _ = svc_no_cache.status()?;
@@ -1818,7 +1747,6 @@ fn seed_tracked_pr_with_stale_workflow() -> Result<(DroverService, FakeHost, u64
 fn closed_tracked_pr_replaced_during_wait_clears_stale_failure_notes() -> Result<()> {
     let (svc, host, issue_num, old_pr) = seed_tracked_pr_with_stale_workflow()?;
 
-    // Close the old PR and open a replacement draft PR so the drive tick matches PR #2 and takes `FlowAction::Wait`.
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&old_pr.number) {
             p.state = "closed".into();
@@ -1940,7 +1868,6 @@ fn auto_adopt_draft_does_not_prepare_worktree_or_abort_other_issues() -> Result<
             p.author = Some("owner-org".into());
         }
     })?;
-    // Even if preparing i1's worktree would fail, adopting its draft PR must not call prepare or abort i2.
     worktrees.set_fail_prepare_issue(Some(i1.number));
 
     let _ = svc.drive_now(Some("demo"), "test")?;

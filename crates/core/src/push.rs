@@ -1,7 +1,3 @@
-//! Web Push (RFC 8030) with VAPID (RFC 8292) and `aes128gcm` payload encryption (RFC 8291), ported from v1.
-//!
-//! Subscriptions and the VAPID key live in `drover.db`; delivery shells out to `curl` like the host adapters.
-
 use crate::model::AskRecord;
 use aes_gcm::aead::{Aead, Generate, KeyInit};
 use aes_gcm::Aes128Gcm;
@@ -39,7 +35,6 @@ pub struct PushMessage {
 }
 
 impl PushMessage {
-    /// An owner ask just opened.
     #[must_use]
     pub(crate) fn for_ask(ask: &AskRecord) -> Self {
         let title = match ask.issue {
@@ -54,7 +49,6 @@ impl PushMessage {
         }
     }
 
-    /// `repo` entered rate-limit or repeated-failure recovery mode.
     #[must_use]
     pub(crate) fn for_escalation(repo: &str, kind: Escalation, detail: &str) -> Self {
         let (what, url) = match kind {
@@ -133,11 +127,9 @@ pub(crate) fn key_to_b64(k: &SecretKey) -> String {
     b64url_encode(&k.to_bytes())
 }
 
-/// Checks a subscription the browser handed us before it is stored.
 pub(crate) fn validate(sub: &PushSubscription) -> Result<()> {
     let _ = Target::parse(&sub.endpoint)?;
     let p256dh = b64url_decode(&sub.p256dh).map_err(|e| anyhow!("p256dh: {e}"))?;
-    // RFC 8291 §3.4 mixes the 65-byte uncompressed point into the key info; a compressed key would not decrypt.
     if p256dh.len() != 65 || PublicKey::from_sec1_bytes(&p256dh).is_err() {
         bail!("p256dh is not an uncompressed P-256 public key");
     }
@@ -147,10 +139,6 @@ pub(crate) fn validate(sub: &PushSubscription) -> Result<()> {
     Ok(())
 }
 
-/// Where a push endpoint points: an `https://` URL whose host is a public name or a public IP literal.
-///
-/// Endpoints come from API callers, so anything that could reach the daemon's own network (loopback, private,
-/// link-local, cloud metadata, …) is refused here and again, after DNS, in [`Target::resolve`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     /// Host as curl sees it in the URL (IPv6 without brackets).
@@ -179,9 +167,6 @@ impl Target {
             "" => 443,
             p => p.parse::<u16>().map_err(|_| bad())?,
         };
-        // curl is handed the endpoint as stored, so the host pinned with `--resolve` must be the same name
-        // curl sees. A trailing dot (`host.`) is a different name to curl, which would skip the pin and do
-        // its own lookup, so it is refused rather than stripped.
         if host.ends_with('.') {
             bail!("endpoint host must not end in a dot");
         }
@@ -196,8 +181,6 @@ impl Target {
         } else {
             let labels: Vec<&str> = host.split('.').collect();
             let tld = labels.last().copied().unwrap_or_default();
-            // A real push service is a dotted DNS name whose TLD starts with a letter. That also rules out the
-            // numeric shorthands curl and libc accept for IPs (`127.1`, `0x7f.1`, `2130706433`).
             let label_ok = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
             if labels.len() < 2
                 || !labels.iter().all(label_ok)
@@ -210,8 +193,6 @@ impl Target {
         Ok(Self { host, port })
     }
 
-    /// Resolves the host and returns one address to pin curl to, refusing it if any address is not public
-    /// (so a name that points at the daemon's own network, or flips there later, is never posted to).
     pub(crate) fn resolve(&self) -> Result<IpAddr> {
         let addrs: Vec<IpAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
@@ -228,7 +209,6 @@ impl Target {
     }
 }
 
-/// Globally routable unicast only (a stable stand-in for the unstable `IpAddr::is_global`).
 pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -269,11 +249,8 @@ fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
         .map_err(|_| anyhow!("hkdf expand"))
 }
 
-/// Largest plaintext one push can carry: RFC 8291 §4 caps the whole `aes128gcm` body at 4096 bytes, less the
-/// 86-byte header (salt, record size, key id), the 16-byte tag and the 1-byte padding delimiter.
 pub(crate) const MAX_PLAINTEXT: usize = 4096 - 86 - 16 - 1;
 
-/// The JSON `msg` sends, with `body` cut on a char boundary (ending in `…`) so it fits in [`MAX_PLAINTEXT`].
 pub(crate) fn payload(msg: &PushMessage) -> Result<Vec<u8>> {
     let mut out = serde_json::to_vec(msg)?;
     let mut body: Vec<char> = msg.body.chars().collect();
@@ -285,8 +262,6 @@ pub(crate) fn payload(msg: &PushMessage) -> Result<Vec<u8>> {
                 out.len()
             );
         }
-        // A char never serializes to fewer bytes than its UTF-8 length, so dropping chars worth `excess` raw
-        // bytes (plus room for the ellipsis) removes at least that much JSON.
         let mut excess = out.len() - MAX_PLAINTEXT + if cut { 0 } else { '…'.len_utf8() };
         cut = true;
         while excess > 0 {
@@ -304,7 +279,6 @@ pub(crate) fn payload(msg: &PushMessage) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// RFC 8291 `aes128gcm` body for one subscription: a single record with `salt` and `eph`'s public key in its header.
 pub(crate) fn encrypt(p256dh: &[u8], auth: &[u8], plain: &[u8], eph: &SecretKey, salt: &[u8; 16]) -> Result<Vec<u8>> {
     if plain.len() > MAX_PLAINTEXT {
         bail!(
@@ -327,7 +301,6 @@ pub(crate) fn encrypt(p256dh: &[u8], auth: &[u8], plain: &[u8], eph: &SecretKey,
     Ok([salt.as_slice(), &4096u32.to_be_bytes(), &[id_len], &as_pub, &ct].concat())
 }
 
-/// The ES256 VAPID JWT for `endpoint`'s origin, valid 12 h from `now`.
 #[must_use]
 pub(crate) fn jwt(k: &SecretKey, endpoint: &str, subject: &str, now: i64) -> String {
     let aud = endpoint.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
@@ -352,14 +325,11 @@ pub struct CurlTransport;
 impl PushTransport for CurlTransport {
     fn post(&self, endpoint: &str, headers: &[(String, String)], body: &[u8]) -> Result<u16> {
         let target = Target::parse(endpoint)?;
-        // An IP literal was already checked by `parse` and needs no DNS (and curl can't parse a `--resolve`
-        // entry for a bare IPv6 host); a name is resolved, checked, and pinned.
         let pin = if target.host.parse::<IpAddr>().is_ok() {
             None
         } else {
             Some(target.resolve()?)
         };
-        // Reap curl even when it exits before reading the whole body.
         let (out, written) = crate::process::run_with_stdin(
             Command::new("curl").args(curl_args(&target, pin, endpoint, headers)),
             body,
@@ -373,8 +343,6 @@ impl PushTransport for CurlTransport {
     }
 }
 
-/// curl's arguments for one push: HTTPS only, no proxy, URL globbing off (so `[1-9]` or `{a,b}` in a stored
-/// endpoint is sent literally, once), and the host pinned to `pin` when it is a resolved DNS name.
 pub(crate) fn curl_args(
     target: &Target,
     pin: Option<IpAddr>,
@@ -425,7 +393,6 @@ pub struct DeliveryReport {
     pub errors: Vec<String>,
 }
 
-/// Encrypts and sends `msg` to every subscription once (no retry).
 pub(crate) fn deliver(
     subs: &[PushSubscription],
     vapid: &SecretKey,
@@ -479,7 +446,6 @@ pub(crate) fn deliver(
     report
 }
 
-/// RFC 8030 `Topic`: at most 32 base64url characters, so a newer push replaces a pending one with the same tag.
 fn topic(tag: &str) -> String {
     tag.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

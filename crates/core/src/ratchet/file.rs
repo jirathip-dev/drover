@@ -1,9 +1,3 @@
-//! `drover ratchet file` (ADR §5 and §8):
-//!
-//! - `--kind idea --share <x>`: file an architect idea issue, queued by its share of the goal (every ratchet job).
-//! - `--kind removal`: file an unqueued `proposal:` issue and one owner ask `[queue it] [keep it]` (`shrink` only).
-//! - `--kind counterexample`: file a `bug`/`repro` issue queued on top (`bug-tests` and `invariants` only).
-
 use super::job::{BUG_TESTS, INVARIANTS, SHRINK};
 use super::share::{place, Goal, Share};
 use super::store;
@@ -13,11 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::json;
 
-/// Ask kind opened by `drover ratchet file --kind removal`.
 pub(crate) const REMOVAL_ASK_KIND: &str = "ratchet-removal";
-/// Owner ask option that enqueues the removal proposal issue.
 pub(crate) const REMOVAL_QUEUE_OPTION: &str = "queue it";
-/// Owner ask option that keeps the feature and closes the removal proposal issue.
 pub(crate) const REMOVAL_KEEP_OPTION: &str = "keep it";
 
 /// One filed idea.
@@ -57,7 +48,6 @@ pub struct RemovalFiled {
     pub ask_id: String,
 }
 
-/// Validate `from` belongs to an open ratchet job issue on `repo` (`RATCHET_LANE`).
 fn require_ratchet_job_issue(svc: &DroverService, repo: &str, from: u64) -> Result<String> {
     let (job, terminal) = svc.with_store_ro(|s| -> Result<(Option<String>, bool)> {
         let job = store::job_of_issue(s, repo, from)?.map(|(j, _)| j);
@@ -130,8 +120,7 @@ pub fn file_idea(
     })
 }
 
-/// File a broken-law or bug counterexample from an open `bug-tests` or `invariants` job issue on `repo`, queued on
-/// top with `bug` and `repro` labels (no owner card). Refused with `RATCHET_LANE` from any other issue or job.
+/// File a broken-law or bug counterexample from an open `bug-tests` or `invariants` job issue on `repo`, queued on top with `bug` and `repro` labels (no owner card). Refused with `RATCHET_LANE` from any other issue or job.
 pub fn file_counterexample(
     svc: &DroverService,
     repo: &str,
@@ -184,8 +173,7 @@ fn proposal_title(raw: &str) -> String {
     }
 }
 
-/// File a feature-removal proposal from `shrink` issue `from` on `repo`: an unqueued `proposal:` issue plus one
-/// owner ask (`[queue it] [keep it]`). Refused with `RATCHET_LANE` from any non-`shrink` job issue.
+/// File a feature-removal proposal from `shrink` issue `from` on `repo`: an unqueued `proposal:` issue plus one owner ask (`[queue it] [keep it]`). Refused with `RATCHET_LANE` from any non-`shrink` job issue.
 pub fn file_removal(
     svc: &DroverService,
     repo: &str,
@@ -227,8 +215,6 @@ pub fn file_removal(
     })
 }
 
-/// Act on an answered `kind = "ratchet-removal"` owner ask: `"queue it"` enqueues the proposal issue at the end of
-/// its repo's queue; `"keep it"` comments and closes the proposal issue on the host.
 pub(crate) fn apply_removal_ask_answer(svc: &DroverService, ask: &AskRecord, actor: &str) {
     let (Some(issue_n), Some(answer)) = (ask.issue, ask.answer.as_deref().map(str::trim)) else {
         return;

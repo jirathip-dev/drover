@@ -1,5 +1,3 @@
-//! Flow safety guard laws: retry-round cap, repeated-failure recovery cap, spike branch isolation, and start-work gate.
-
 /// Branch prefix for spike prototype branches; PRs from these branches are reference-only and never merged.
 pub const SPIKE_BRANCH_PREFIX: &str = "wip/spike-";
 
@@ -33,8 +31,7 @@ pub struct RecoveryCap {
     pub active: bool,
 }
 
-/// When `auto_recovery` is enabled, the repo is not paused, and at least 2 occupied issues have repeated
-/// failures across distinct heads, freeze new starts at `configured_cap.min(occupied)` so existing work drains.
+/// When `auto_recovery` is enabled, the repo is not paused, and at least 2 occupied issues have repeated failures across distinct heads, freeze new starts at `configured_cap.min(occupied)` so existing work drains.
 #[must_use]
 pub fn recovery_cap(
     configured_cap: usize,

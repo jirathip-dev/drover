@@ -1,6 +1,3 @@
-//! v1 operational parity (#19): `land pause|resume`, `amend`, `queue add` validation, `waiting`, and the
-//! triage verbs' safety refusals, end to end through the service.
-
 use super::{acted, demo_service, finish};
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
@@ -9,12 +6,10 @@ use crate::triage::CloseWhy;
 use crate::waiting::WaitKind;
 use anyhow::Result;
 
-/// The error text of `r`, or `""` when it succeeded.
 fn err_text<T>(r: Result<T>) -> String {
     r.err().map_or_else(String::new, |e| format!("{e:#}"))
 }
 
-/// `demo` with one issue driven to a reviewed, green PR: the next drive merges it.
 fn ready_to_merge() -> Result<(
     crate::service::DroverService,
     crate::host::fake::FakeHost,
@@ -47,7 +42,6 @@ fn land_pause_holds_only_the_merge_until_resumed() -> Result<()> {
     assert!(row.is_some_and(|r| r.why.contains("release freeze") && r.who == "owner"));
     assert_eq!(row.and_then(|r| r.next.clone()).as_deref(), Some("drover land resume"));
 
-    // A repo-scoped hold on another repo never holds `demo`; resuming the fleet hold lets it land.
     assert!(
         svc.land_set_paused(Some("nope"), true, "", "test").is_err(),
         "unknown repo"
@@ -110,7 +104,6 @@ fn amend_updates_the_issue_notes_the_live_lane_and_later_prompts() -> Result<()>
         "{body}"
     );
     assert!(body.contains("**: Use the v2 API"));
-    // A retry (say, after the local save failed) adds the line nowhere twice.
     let rep = svc.amend("demo", issue.number, "Use the v2 API", false, "owner")?;
     assert_eq!(host.get_issue(issue.number)?.body, body);
     assert_eq!(rep.notes.lines().count(), 1);
@@ -121,7 +114,6 @@ fn amend_updates_the_issue_notes_the_live_lane_and_later_prompts() -> Result<()>
     assert_eq!(rep.notes.lines().count(), 1, "replace keeps only the new note");
     assert!(svc.amend("demo", issue.number, "two\nlines", false, "owner").is_err());
 
-    // The next fix prompt carries the owner's note.
     host.create_pr("Widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
     svc.drive_now(Some("demo"), "test")?;
@@ -245,7 +237,6 @@ fn triage_digest_verbs_gather_promote_and_cap() -> Result<()> {
 fn queue_update_workflow_keeps_what_drive_wrote_after_an_earlier_read() -> Result<()> {
     let store = crate::db::Store::open_memory()?;
     store.queue_add("demo", 1, None, None, "test")?;
-    // amend's first read, then drive moves the entry on while amend waits on the host.
     let stale = store.queue_get("demo", 1)?.ok_or_else(|| anyhow::anyhow!("queued"))?;
     let mut moved = stale.clone();
     moved.stage = IssueStage::Review;

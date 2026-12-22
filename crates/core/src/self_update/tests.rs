@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 const OLD: &str = "1111111111111111111111111111111111111111";
 const NEW: &str = "2222222222222222222222222222222222222222";
 
-/// A host where a "binary" is a text file holding its `--version` line and a release is bytes in a map.
 struct Fake {
     heads: BTreeMap<String, String>,
     assets: RefCell<BTreeMap<(String, String), Vec<u8>>>,
@@ -30,7 +29,6 @@ impl Fake {
         }
     }
 
-    /// Publish `bytes` as `name` of `tag`, with a `SHA256SUMS` line (`sum` overrides its digest).
     fn publish(&self, tag: &str, name: &str, bytes: &[u8], sum: Option<&str>) {
         let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
         let line = format!("{}  {name}\n", sum.unwrap_or(&digest));

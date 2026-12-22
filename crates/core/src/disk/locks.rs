@@ -88,9 +88,6 @@ impl Held {
         Some(())
     }
 
-    // Cargo writes `target` next to the manifest it builds, so a standalone crate in `backend/` builds into
-    // `backend/target`. Find every such directory without following links and refuse a linked one. Cargo output
-    // itself is only inspected as profiles.
     fn outputs(&mut self, dir: &Path) -> Option<()> {
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
@@ -112,7 +109,6 @@ impl Held {
     }
 }
 
-/// Lock every Cargo output directory in the checkout, including nested ones, until the returned value drops.
 pub(crate) fn checkout_locks(wt: &Path) -> Option<Held> {
     let mut held = Held::default();
     match wt.symlink_metadata() {

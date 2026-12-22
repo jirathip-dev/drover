@@ -9,7 +9,6 @@ use anyhow::Result;
 use drover_laws::merge::MayMerge;
 use serde_json::Value;
 
-/// A refused or unconfirmed merge needs fresh host state, not a rebase lane.
 #[derive(Debug)]
 pub(crate) struct MergeDeferred(pub String);
 
@@ -21,7 +20,6 @@ impl std::fmt::Display for MergeDeferred {
 
 impl std::error::Error for MergeDeferred {}
 
-/// The host definitely refused a merge without landing anything: the saved merge intent is void.
 #[derive(Debug)]
 pub(crate) struct MergeRefused(pub String);
 
@@ -35,10 +33,7 @@ impl std::error::Error for MergeRefused {}
 
 pub trait RepoHost: Send + Sync {
     fn provider_name(&self) -> &'static str;
-    /// Recent issues, as one bounded host page: what the drive loop, asks and listings need every tick.
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>>;
-    /// Every issue of the repo, open and closed, however many pages that is. Costly on a big repo: only for
-    /// infrequent jobs (the daily `rethink`) that must see the whole history, never a per-tick path.
     fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
         self.list_issues(false)
     }
@@ -47,26 +42,19 @@ pub trait RepoHost: Send + Sync {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()>;
     fn edit_issue_body(&self, number: u64, body: &str) -> Result<()>;
     fn close_issue(&self, number: u64) -> Result<()>;
-    /// Add `labels` to the issue, keeping the ones it has.
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()>;
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>>;
-    /// Every open PR of the repo across all host pages. Used by drive adoption and external PR status so older
-    /// open PRs are never hidden behind newer closed PRs or a single-page listing cap.
     fn list_open_prs(&self) -> Result<Vec<HostPr>> {
         self.list_prs(true)
     }
     fn get_pr(&self, number: u64) -> Result<HostPr>;
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr>;
-    /// Edit PR `pr_number` in one request: its title when `title` is given, its body when `body` is. A field not
-    /// given is not sent, so the host keeps it as it is.
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()>;
-    /// Mark a draft PR ready for review on the host.
     fn mark_pr_ready(&self, pr_number: u64) -> Result<()>;
     fn pr_diff(&self, number: u64) -> Result<String>;
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;
-    /// Merge the reviewed `target` at the granted head. Success means the host confirmed that exact PR landed.
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()>;
 }
 
@@ -78,7 +66,6 @@ pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {
     }
 }
 
-/// The JSON a PR edit sends: only the fields given, so an edit never blanks (or races on) the other one.
 pub(crate) fn pr_edit_payload(title: Option<&str>, body: Option<&str>) -> Value {
     let mut obj = serde_json::Map::new();
     if let Some(b) = body {
@@ -90,11 +77,6 @@ pub(crate) fn pr_edit_payload(title: Option<&str>, body: Option<&str>) -> Value 
     Value::Object(obj)
 }
 
-/// Every item of a paged host listing: `fetch(page)` (1-based) until a page comes back empty.
-///
-/// Hosts cap one page (Forgejo at its `MAX_RESPONSE_ITEMS`, often below the asked `limit`), so a short page is not
-/// the end: only an empty one is. A page whose items (by `key`) were all seen already also ends it, so a host that
-/// ignores `page` can't loop forever.
 pub(crate) fn collect_pages<T>(
     key: impl Fn(&T) -> u64,
     mut fetch: impl FnMut(u32) -> Result<Vec<T>>,
@@ -115,14 +97,12 @@ pub(crate) fn collect_pages<T>(
     }
 }
 
-/// Read a host timestamp that is either unix seconds or an RFC 3339 string (0 when neither).
 pub(crate) fn parse_timestamp(v: &Value) -> i64 {
     v.as_i64().or_else(|| v.as_str().and_then(parse_rfc3339)).unwrap_or(0)
 }
 
 pub(crate) use drover_har::time::{days_from_civil, parse_rfc3339};
 
-/// `YYYY-MM-DD` (UTC) of unix time `ts`: the inverse of [`days_from_civil`] (Howard Hinnant's algorithm).
 pub(crate) fn civil_date(ts: i64) -> String {
     let z = ts.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
@@ -169,7 +149,6 @@ mod tests {
 
     #[test]
     fn collects_every_page_past_the_first_hundred() -> Result<()> {
-        // 50 per page, as a Forgejo capped below the asked limit serves them.
         let all: Vec<u32> = (1..=230).collect();
         let pages = |page: u32| -> Result<Vec<u32>> {
             let start = usize::try_from(page.saturating_sub(1))?.saturating_mul(50);
@@ -177,7 +156,6 @@ mod tests {
         };
         let key = |n: &u32| u64::from(*n);
         assert_eq!(collect_pages(key, pages)?, all);
-        // A host that ignores `page` ends after its one page instead of looping.
         assert_eq!(collect_pages(key, |_| Ok(vec![1, 2, 3]))?, vec![1, 2, 3]);
         assert!(collect_pages(key, |_| -> Result<Vec<u32>> { Err(anyhow::anyhow!("down")) }).is_err());
         Ok(())

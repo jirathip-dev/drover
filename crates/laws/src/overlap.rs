@@ -1,13 +1,6 @@
-//! Overlap serialization: which earlier open PR a later PR touching the same files waits for.
-//!
-//! Waiting follows the strict queue order `(position, issue)`, so the wait-for relation is irreflexive,
-//! antisymmetric and acyclic: two PRs can never wait on each other (no deadlock).
-
 use crate::stage::Stage;
 
-/// A queue entry's place: its queue position, ties broken by issue number.
-///
-/// The derived order compares `position` first, then `issue`.
+/// A queue entry's place: its queue position, ties broken by issue number. The derived order compares `position` first, then `issue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct QueueKey {
@@ -33,8 +26,7 @@ pub fn earlier(a: QueueKey, b: QueueKey) -> bool {
     a < b
 }
 
-/// Whether the PR at `me` should wait for an overlapping `peer`: the peer is queued strictly earlier and can still
-/// land (not terminal, parked, waiting on an ask, or blocked on `me`).
+/// Whether the PR at `me` should wait for an overlapping `peer`: the peer is queued strictly earlier and can still land (not terminal, parked, waiting on an ask, or blocked on `me`).
 #[must_use]
 pub fn may_wait_on(me: QueueKey, peer: Peer) -> bool {
     earlier(peer.key, me) && peer.stage.can_land() && !peer.asked && !peer.blocked_on_me

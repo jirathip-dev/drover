@@ -1,5 +1,3 @@
-//! Issue stage statechart classification: in-flight, terminal and held stages, and the fold's phase projection.
-
 use crate::issue::Phase;
 
 /// Where an issue stands in Drover's flow statechart (mirrors `drover_core::model::IssueStage` one to one).
@@ -64,13 +62,11 @@ impl Stage {
         matches!(self, Self::Merged | Self::Closed)
     }
 
-    /// Whether the issue is held by the owner (parked or waiting on an ask).
     #[must_use]
     pub(crate) fn is_held(self) -> bool {
         matches!(self, Self::Parked | Self::WaitingAsk)
     }
 
-    /// Whether an open PR in this stage can still land, so overlapping later PRs should wait for it.
     #[must_use]
     pub(crate) fn can_land(self) -> bool {
         !self.is_terminal() && !self.is_held()

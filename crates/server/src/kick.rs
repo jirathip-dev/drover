@@ -1,23 +1,15 @@
-//! Event-driven drive kicks: Shed lane events, Anvil webhooks and answered asks ask for a drive tick now; the
-//! daemon gathers them for a short debounce. A tick covers the named repos and any peers waiting for a shared
-//! resource that has become available. The periodic tick covers anything no event reported.
-
 use drover_core::DroverService;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{broadcast, Notify};
 
-/// What the kicks gathered since the last tick ask to drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
-    /// Every repo.
     All,
-    /// Only these repos.
     Repos(BTreeSet<String>),
 }
 
-/// Kicks gathered until the drive loop takes them. Cheap to call from any thread.
 #[derive(Default)]
 pub(crate) struct Kicks {
     pending: Mutex<Option<Target>>,
@@ -25,7 +17,6 @@ pub(crate) struct Kicks {
 }
 
 impl Kicks {
-    /// Ask for a drive tick of `repo` (every repo for `None`) and wake the drive loop.
     pub(crate) fn kick(&self, repo: Option<&str>) {
         {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -41,19 +32,15 @@ impl Kicks {
         self.notify.notify_one();
     }
 
-    /// Take what was gathered, leaving nothing pending.
     pub(crate) fn take(&self) -> Option<Target> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Wait for the next kick (returns at once when one came since the last wait).
     pub(crate) async fn notified(&self) {
         self.notify.notified().await;
     }
 }
 
-/// Run the drive loop: a tick for each batch of kicks (gathered for `debounce`), and when `fallback` is set, a
-/// full tick at that interval as a safety net. A full tick also clears the kicks it covers.
 pub(crate) async fn drive_loop(
     service: Arc<DroverService>,
     kicks: Arc<Kicks>,
@@ -81,9 +68,7 @@ pub(crate) async fn drive_loop(
     }
 }
 
-/// One drive tick of `target`. A repo that no longer exists is skipped.
 fn drive(svc: &Arc<DroverService>, target: &Target, actor: &str, automatic: bool) {
-    // Webhook-only mode has no completion hook or fallback tick. Finish that request synchronously.
     match target {
         Target::All if !automatic => drop(svc.drive_now(None, actor)),
         Target::Repos(repos) if !automatic => drop(svc.drive_kicked(repos, actor)),
@@ -92,8 +77,6 @@ fn drive(svc: &Arc<DroverService>, target: &Target, actor: &str, automatic: bool
     }
 }
 
-/// Follow Shed's event stream for drover's lanes on a thread of its own, kicking the lane's repo when a turn
-/// ends, a lane pushes, or a lane exits. Reconnects every `retry` while Shed is down.
 pub(crate) fn spawn_shed_follower(socket: std::path::PathBuf, kicks: Arc<Kicks>, retry: Duration) {
     std::thread::spawn(move || {
         drover_core::shed::follow_lane_events(&socket, retry, &|| true, &|repo, _reason| kicks.kick(repo));

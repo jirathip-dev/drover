@@ -1,5 +1,3 @@
-//! The one place a "worse" is decided (ADR §2–3). Pure: merge, the check part and the weekly run share it.
-
 use super::recipe::Better;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -26,7 +24,6 @@ pub(crate) enum Verdict {
     Worse,
 }
 
-/// `head` against `base` with a band of `band_pct` percent of `|base|`, for a metric improving `better`.
 pub(crate) fn compare(base: f64, head: f64, band_pct: f64, better: Better) -> Verdict {
     let dir = match better {
         Better::Lower => drover_laws::ratchet::Better::Lower,
@@ -39,17 +36,13 @@ pub(crate) fn compare(base: f64, head: f64, band_pct: f64, better: Better) -> Ve
     }
 }
 
-/// The verdict of one row.
 pub(crate) fn verdict(row: &Row) -> Verdict {
     compare(row.base, row.head, row.band_pct, row.better)
 }
 
-/// Why an `Idea: #N` link does not count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum BadLink {
-    /// `#N` was never filed by `drover ratchet file --kind idea` on this repo.
     NotAnIdea(u64),
-    /// `#N` is an idea of another repo.
     OtherFleet(u64),
 }
 
@@ -62,22 +55,16 @@ impl fmt::Display for BadLink {
     }
 }
 
-/// A red `ratchet` check part.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Refusal {
-    /// `RATCHET_WORSE`: a metric past its band in the wrong direction.
     Worse(Row),
-    /// `RATCHET_FLAT`: a ratchet job's PR moved no metric past its band and names no idea.
     Flat {
         job: String,
         rows: Vec<Row>,
         link: Option<BadLink>,
     },
-    /// `RATCHET_AIM`: the PR body's `Whole goal:` line is missing or does not reach the job's goal.
     Aim(String),
-    /// `NO_BASELINE`: a `playbook = perf` issue's PR has no ratchet row at its head.
     NoBaseline(String),
-    /// `OWNER_APPROVE`: a PR's `[law]` gate list change was rejected or lacks owner approval.
     OwnerApprove(String),
 }
 
@@ -149,8 +136,6 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// The refusals for one PR's rows. `job_pr`: a ratchet job's own PR, which must move a metric unless it is
-/// linked to an idea (`link`: `Ok(true)` a good `Idea: #N` link, `Ok(false)` none, `Err` a bad one).
 pub(crate) fn judge(rows: &[Row], job: Option<&str>, link: &Result<bool, BadLink>) -> Vec<Refusal> {
     let worse_rows: Vec<Refusal> = rows
         .iter()
@@ -206,7 +191,6 @@ mod tests {
         }
     }
 
-    /// Laws: the verdict is monotone in the head and symmetric in `Better`, over a grid of bases, heads and bands.
     #[test]
     fn verdict_is_monotone_in_head_and_symmetric_in_better() {
         let values: Vec<f64> = (-40..=40).map(|i| f64::from(i) * 0.5).collect();
@@ -238,7 +222,6 @@ mod tests {
             text,
             "REFUSED RATCHET_WORSE: idle-pass-mem 9.80 → 11.20 MB (+14.3%, band 3%)"
         );
-        // Within the band is flat, not worse.
         assert_eq!(judge(&[row(9.8, 10.0, 3.0, Better::Lower)], None, &Ok(false)), vec![]);
     }
 
@@ -256,12 +239,10 @@ mod tests {
                 .contains("#7 is not an idea"),
             "{bad:?}"
         );
-        // A better metric needs no link.
         assert_eq!(
             judge(&[row(100.0, 50.0, 3.0, Better::Lower)], Some("speed-app"), &Ok(false)),
             vec![]
         );
-        // A linked PR is still never allowed worse.
         let worse = judge(&[row(100.0, 150.0, 3.0, Better::Lower)], Some("speed-app"), &Ok(true));
         assert_eq!(worse.iter().map(Refusal::code).collect::<Vec<_>>(), ["RATCHET_WORSE"]);
     }

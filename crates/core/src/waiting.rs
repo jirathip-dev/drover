@@ -1,8 +1,3 @@
-//! `drover waiting`: why each queued or in-flight issue is not moving, who it waits on, and what moves it.
-//!
-//! [`explain`] is pure: it reads one queue entry and the repo's facts (asks, lanes, cap, recovery, holds), so
-//! the same rules answer the CLI, the API and tests.
-
 use crate::drive::LAND_HOLD_WAIT;
 use crate::flow::{is_repeated_failure, unresolved_blockers};
 use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
@@ -13,33 +8,19 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WaitKind {
-    /// The repo is paused: drive starts and advances nothing.
     RepoPaused,
-    /// Parked by an ask answer: only the owner brings it back.
     Parked,
-    /// An open ask on the issue waits for the owner's answer.
     OwnerAsk,
-    /// A blocker issue has not merged yet.
     Blocked,
-    /// A review or verify lane is judging the PR.
     ReviewInProgress,
-    /// An impl, fix or pre-impl lane is working.
     LaneWorking,
-    /// Ready to merge, held by `drover land pause`.
     LandPaused,
-    /// The PR's checks failed: drive starts a fix round (or asks once rounds run out).
     ChecksFailing,
-    /// The PR's checks are still running.
     ChecksPending,
-    /// The PR conflicts with the integration branch: drive starts a rebase round.
     Conflict,
-    /// Repeated failures cut the in-flight cap: new starts wait until a failing issue recovers.
     Recovery,
-    /// The in-flight cap is full: it starts when a slot frees.
     CapReached,
-    /// Nothing holds it: drive acts on its next tick.
     Ready,
-    /// Another reason drive recorded.
     Other,
 }
 
@@ -112,7 +93,6 @@ impl RepoFacts<'_> {
     }
 }
 
-/// Why `entry` waits; `None` for a merged or closed one (nothing to wait for).
 #[must_use]
 pub(crate) fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitRow> {
     if entry.stage.is_terminal() {
@@ -132,17 +112,14 @@ pub(crate) fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitR
     })
 }
 
-/// A row's kind, why, and the command that moves it.
 type Verdict = (WaitKind, String, Option<String>);
 
-/// The first stage that has a say wins: owner and dependency holds, then work in progress, then the start gate.
 fn classify(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     held(entry, facts)
         .or_else(|| in_progress(entry, facts))
         .unwrap_or_else(|| not_moving(entry, facts))
 }
 
-/// A paused repo, a parked issue, an open ask on it, or an unmerged blocker.
 fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     let repo = facts.repo;
     let n = entry.issue;
@@ -189,7 +166,6 @@ fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     })
 }
 
-/// A live lane, a land hold, or what drive last recorded of the PR (conflict, checks pending or failing).
 fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     if let Some(lane) = live_lane(entry, facts.lanes) {
         let stage = entry.stage.as_str();
@@ -209,7 +185,6 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     }
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
     let lower = waiting.to_ascii_lowercase();
-    // Only a hold in place now: drive's "landing paused" note outlives a resume until its next tick.
     let held = facts.land_hold.is_some();
     if held && (lower.starts_with(LAND_HOLD_WAIT) || entry.stage == IssueStage::ReadyToMerge) {
         let scope_arg = facts
@@ -244,7 +219,6 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     None
 }
 
-/// Nothing holds it: a not-yet-started issue waits on the (recovery-cut) cap or is next; else drive's own note.
 fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
     if crate::disk::is_disk_wait(waiting) {
@@ -278,7 +252,6 @@ fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
             None,
         );
     }
-    // A land-hold note with no hold left is stale (see `in_progress`): the merge goes on the next tick.
     if waiting.is_empty() || waiting.to_ascii_lowercase().starts_with(LAND_HOLD_WAIT) {
         return (
             WaitKind::Ready,
@@ -289,13 +262,11 @@ fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     (WaitKind::Other, waiting.to_string(), None)
 }
 
-/// The entry's lane, when shed lists it as live.
 fn live_lane<'a>(entry: &QueueEntry, lanes: &'a [LaneInfo]) -> Option<&'a LaneInfo> {
     let name = entry.lane.as_deref()?;
     lanes.iter().find(|l| l.name == name && l.is_live())
 }
 
-/// `word` quoted for a shell when it has anything but `[A-Za-z0-9._-]`.
 fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word

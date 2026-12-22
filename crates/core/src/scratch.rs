@@ -1,4 +1,3 @@
-//! Only remove scratch directories allocated by this invocation. In particular, a recycled PID is not ownership.
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,7 +11,6 @@ impl ScratchDir {
     }
 
     pub(crate) fn for_check() -> io::Result<Self> {
-        // Test servers append their own paths. Darwin limits a Unix socket path to 103 bytes.
         #[cfg(target_os = "macos")]
         if std::env::temp_dir().canonicalize()?.as_os_str().len() > 32 {
             return Self::in_dir(Path::new("/tmp"), "ci");

@@ -1,6 +1,3 @@
-//! Spike lanes (drover#2): one time-boxed lane on `wip/spike-*`, no PR, review or merge; a findings note and one
-//! promote-or-drop ask at the end.
-
 use super::{acted, demo_service_with, finish, green_pr, sample_entry};
 use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
@@ -20,7 +17,6 @@ use std::sync::{Arc, Mutex};
 
 const HEAD: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
-/// Worktrees that report [`HEAD`] for every remote branch and record deletes.
 #[derive(Default)]
 struct SpikeWorktree {
     prepared: Mutex<Vec<String>>,
@@ -85,7 +81,6 @@ fn roles_spawned(lanes: &FakeLaneRunner) -> Result<Vec<String>> {
     lanes.with_state(|s| s.spawned.iter().map(|l| l.role.clone()).collect())
 }
 
-/// Move the spike's start `secs` into the past, as if its lane had run that long.
 fn age_spike(svc: &DroverService, issue: u64, secs: i64) -> Result<()> {
     svc.with_store(|s| {
         s.queue_update_workflow("demo", issue, |_, wf| {
@@ -108,7 +103,6 @@ fn note(proposed: &[&str], adr: bool) -> String {
     )
 }
 
-/// Queue issue 1 as a spike, spawn its lane, finish it with `output`, and harvest it.
 fn run_spike_to_ask(r: &Rig, output: &str) -> Result<u64> {
     let issue = r
         .host
@@ -189,7 +183,6 @@ fn a_finished_spike_posts_its_note_and_never_checks_reviews_or_merges_a_pr() -> 
         .create_issue("Try gadget streaming", "Question: can gadgets stream?", &[])?;
     r.svc.queue_add_spike("demo", issue.number, None, "test")?;
     r.svc.drive_now(Some("demo"), "test")?;
-    // Even a green PR that names the issue never pulls the spike into checks, review or merge.
     r.host.create_pr(
         "Try gadget streaming",
         "Fixes #1",
@@ -211,7 +204,6 @@ fn a_finished_spike_posts_its_note_and_never_checks_reviews_or_merges_a_pr() -> 
     assert_eq!(roles_spawned(&r.lanes)?, ["spike"]);
     assert!(r.host.with_state(|s| s.merged_prs.is_empty())?);
 
-    // The note is on the issue with the prototype branch at its final sha.
     let comments = r.host.with_state(|s| s.comments.clone())?;
     let posted = comments
         .iter()
@@ -238,7 +230,6 @@ fn promote_files_the_first_five_proposed_issues_fresh_and_closes_the_spike() -> 
     let r = rig(RepoConfig::default())?;
     let titles = ["One", "Two", "Three", "Four", "Five", "Six"];
     let issue = run_spike_to_ask(&r, &note(&titles, true))?;
-    // The first filing fails: nothing is filed twice when it is retried.
     r.host.with_state(|s| s.fail_create_issue.insert("Two".into()))?;
     answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
     assert_eq!(
@@ -252,7 +243,6 @@ fn promote_files_the_first_five_proposed_issues_fresh_and_closes_the_spike() -> 
     let reports = r.svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&reports, "spike promoted, filed 5 issue(s)"), "{reports:?}");
 
-    // ADR issue first (architect-labelled), then the first four proposed; Five and Six are listed, not filed.
     let (issues, comments) = r.host.with_state(|s| (s.issues.clone(), s.comments.clone()))?;
     let filed: Vec<&str> = issues
         .values()
@@ -287,7 +277,6 @@ fn promote_files_the_first_five_proposed_issues_fresh_and_closes_the_spike() -> 
         summary.1
     );
 
-    // Filed issues are not queued; the spike issue is closed, its branch kept for reference.
     let queued: Vec<u64> = r.svc.queue_list(Some("demo"), true)?.iter().map(|e| e.issue).collect();
     assert_eq!(queued, [issue]);
     assert_eq!(entry(&r.svc, issue)?.stage, IssueStage::Closed);
@@ -317,7 +306,6 @@ fn drop_deletes_the_spike_branch_and_closes_the_issue() -> Result<()> {
         ["wip/spike-1-try-gadget-streaming"]
     );
     assert_eq!(entry(&r.svc, issue)?.stage, IssueStage::Closed);
-    // Nothing was filed.
     assert_eq!(r.host.with_state(|s| s.issues.len())?, 1);
     Ok(())
 }
@@ -334,12 +322,10 @@ fn time_box_sends_one_wrap_up_then_closes_the_lane_and_drover_writes_the_note() 
     r.svc.queue_add_spike("demo", issue.number, Some(600), "test")?;
     assert!(acted(&r.svc.drive_now(Some("demo"), "test")?, "(time box 10m)"));
 
-    // Still inside the box: nothing happens.
     age_spike(&r.svc, issue.number, 300)?;
     let reports = r.svc.drive_now(Some("demo"), "test")?;
     assert!(!acted(&reports, "spike time box"), "{reports:?}");
 
-    // At the box end: one wrap-up prompt, sent once.
     age_spike(&r.svc, issue.number, 301)?;
     assert!(acted(&r.svc.drive_now(Some("demo"), "test")?, "spike time box is up"));
     assert!(!acted(&r.svc.drive_now(Some("demo"), "test")?, "spike time box is up"));
@@ -351,7 +337,6 @@ fn time_box_sends_one_wrap_up_then_closes_the_lane_and_drover_writes_the_note() 
         "{sent:?}"
     );
 
-    // After the grace period: the lane is closed and drover writes the note from what it left.
     r.lanes.with_state(|s| {
         s.tails
             .insert("drv-demo-1-spike".into(), "tried a buffer, half done".into())
@@ -390,7 +375,6 @@ fn a_vanished_spike_lane_still_gets_a_note_and_an_ask() -> Result<()> {
     r.svc.queue_add_spike("demo", issue.number, None, "test")?;
     r.svc.drive_now(Some("demo"), "test")?;
     r.lanes.with_state(|s| s.lanes.clear())?;
-    // First tick notices the lane is gone; the decision then writes the note and asks.
     let mut all = Vec::new();
     for _ in 0..2 {
         all.extend(r.svc.drive_now(Some("demo"), "test")?);
@@ -419,7 +403,6 @@ fn a_normally_queued_issue_cannot_become_a_spike_and_spikes_respect_the_cap() ->
     let err = r.svc.queue_add_spike("demo", a.number, None, "test").err();
     assert!(err.is_some_and(|e| e.to_string().contains("already queued as a normal issue")));
     r.svc.queue_add_spike("demo", b.number, None, "test")?;
-    // Re-queueing a spike returns it unchanged.
     assert!(r
         .svc
         .queue_add_spike("demo", b.number, Some(60), "test")?
@@ -465,7 +448,6 @@ fn flow_never_merges_a_spike_or_a_spike_branch() {
         e.last_verdict = Some("PASS".into());
         e
     };
-    // A spike entry with a green, reviewed PR: never a merge, whatever its spike progress.
     let states = [
         SpikeState::default(),
         SpikeState {
@@ -495,14 +477,12 @@ fn flow_never_merges_a_spike_or_a_spike_branch() {
             "{spike:?} -> {action:?}"
         );
     }
-    // A normal issue whose PR comes from a spike branch is refused before review or merge.
     let e = reviewed(sample_entry(7, IssueStage::Review));
     let action = decide(&spike_facts(e, "wip/spike-7-x"), true, &HashSet::new());
     assert!(
         matches!(&action, FlowAction::Wait { reason } if reason.contains("never merged")),
         "{action:?}"
     );
-    // A spike takes no heavy build slot.
     assert!(!action_needs_slot(&FlowAction::SpawnSpike));
 }
 

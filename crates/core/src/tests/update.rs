@@ -1,5 +1,3 @@
-//! Pre-merge update lane and multi-PR file-overlap predictor (#8).
-
 use super::{acted, demo_service_with, finish, green_pr, sample_entry};
 use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
@@ -50,18 +48,14 @@ fn overlap_holds_only_behind_an_earlier_live_peer_sharing_files() {
             files: strings(&["src/a.rs", "src/b.rs"]),
         })
     );
-    // The earlier PR is never held by a later one.
     assert_eq!(find_overlap(&early, &entries, &files, &none), None);
-    // Disjoint files: no hold.
     let disjoint = touched(&[(5, &["src/a.rs"]), (2, &["src/z.rs"])]);
     assert_eq!(find_overlap(&me, &entries, &disjoint, &none), None);
-    // No open PR for `me`: nothing to predict.
     assert_eq!(
         find_overlap(&me, &entries, &touched(&[(2, &["src/a.rs"])]), &none),
         None
     );
 
-    // A peer that cannot land soon never holds anyone.
     for stage in [
         IssueStage::Merged,
         IssueStage::Closed,
@@ -78,7 +72,6 @@ fn overlap_holds_only_behind_an_earlier_live_peer_sharing_files() {
     }
     let asked: HashSet<u64> = [2].into_iter().collect();
     assert_eq!(find_overlap(&me, &entries, &files, &asked), None);
-    // A peer blocked on `me` would deadlock: ignore it.
     let mut blocked = early;
     blocked.blocked_by = vec![5];
     assert_eq!(find_overlap(&me, &[me.clone(), blocked], &files, &none), None);
@@ -154,7 +147,6 @@ fn stale_base_schedules_update_before_checks_and_review_lanes() {
         pr_number: 70,
         head_sha: head.clone(),
     };
-    // Behind and unreviewed: update first, whether checks have run yet or not.
     for checks in [CheckState::None, CheckState::Pass] {
         let case = Case {
             checks,
@@ -163,14 +155,12 @@ fn stale_base_schedules_update_before_checks_and_review_lanes() {
         };
         assert_eq!(case.decide(), update, "{checks:?}");
     }
-    // Up to date: the usual checks then review.
     let fresh = Case {
         checks: CheckState::None,
         ..Case::new('a')
     };
     assert!(matches!(fresh.decide(), FlowAction::RunChecks { .. }));
     assert!(matches!(Case::new('a').decide(), FlowAction::SpawnReview { .. }));
-    // Pending or failing checks keep their own handling.
     let pending = Case {
         checks: CheckState::Pending,
         behind: true,
@@ -183,14 +173,12 @@ fn stale_base_schedules_update_before_checks_and_review_lanes() {
         ..Case::new('a')
     };
     assert!(matches!(failing.decide(), FlowAction::SpawnFix { .. }));
-    // Reviewed and nothing left to verify: a stale base does not block the merge.
     let done = Case {
         behind: true,
         ..Case::new('a')
     }
     .reviewed(true);
     assert!(matches!(done.decide(), FlowAction::Merge { .. }));
-    // A failed review goes to fix, not update.
     let failed = Case {
         behind: true,
         ..Case::new('a')
@@ -253,7 +241,6 @@ fn overlap_holds_review_ahead_of_update() -> Result<()> {
         return Err(anyhow!("expected hold"));
     };
     assert!(reason.contains("#2") && reason.contains("src/a.rs"), "{reason}");
-    // A finished review is never held: overlap only orders review lanes.
     let reviewed = Case {
         overlap: held.overlap.clone(),
         ..Case::new('a')
@@ -277,7 +264,6 @@ fn update_conflict_at_head_becomes_a_fix_round_then_an_ask() -> Result<()> {
     assert_eq!(reason, "merging origin/staging conflicts in src/a.rs, Cargo.lock");
     case.entry.round = 3;
     assert!(matches!(case.decide(), FlowAction::EscalateAsk { .. }));
-    // A conflict recorded at an older head no longer applies.
     let mut moved = Case::new('b');
     moved.entry.workflow.update_conflict = case.entry.workflow.update_conflict.clone();
     assert!(matches!(moved.decide(), FlowAction::SpawnReview { .. }));
@@ -286,8 +272,6 @@ fn update_conflict_at_head_becomes_a_fix_round_then_an_ask() -> Result<()> {
 
 #[test]
 fn verify_runs_at_the_reviewed_head_without_an_update() -> Result<()> {
-    // drover-laws walks no pure update once a verdict sits at the head, so an update between
-    // review and verify would force a second review: verify the reviewed head as it is.
     let mut case = Case {
         behind: true,
         verify: true,
@@ -306,7 +290,6 @@ fn verify_runs_at_the_reviewed_head_without_an_update() -> Result<()> {
     Ok(())
 }
 
-/// Worktree manager whose branch facts and update result the test scripts.
 #[derive(Default)]
 struct ScriptedWorktree {
     facts: Mutex<HashMap<String, BranchFacts>>,
@@ -400,7 +383,6 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
     let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
 
-    // Behind staging: drover merges staging in before running checks or review.
     let new_head = sha('e');
     wt.set_behind(&pr.head_sha, true)?;
     wt.set_outcome(UpdateOutcome::Updated {
@@ -432,7 +414,6 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
         })
     );
 
-    // The host now reports the pushed merge as the PR head; it is current.
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr.number) {
             p.head_sha.clone_from(&new_head);
@@ -520,7 +501,6 @@ fn conflict_repair_stalls_reach_the_limit_across_later_drive_ticks() -> Result<(
         assert!(acted(&stopped, "update-conflict"), "{stopped:?}");
         assert!(!acted(&stopped, "spawned fix"), "{stopped:?}");
     }
-    // Here the independent limit on PR fix rounds trips before a third fix can start.
     let limited = tick()?;
     assert!(acted(&limited, "escalated ask"), "{limited:?}");
     assert!(!acted(&limited, "spawned fix"));
@@ -560,7 +540,6 @@ fn drive_holds_review_of_later_pr_overlapping_an_earlier_one() -> Result<()> {
     let waiting = entries.iter().find(|e| e.issue == 2).and_then(|e| e.waiting.clone());
     assert!(waiting.is_some_and(|w| w.contains("held behind #1")));
 
-    // Holding PR #2 emits one `conflict-predicted` event (deduplicated across repeat ticks) with its overlapping files.
     let predicted: Vec<_> = svc
         .recent_events(Some("demo"), 50)?
         .into_iter()
@@ -676,7 +655,6 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Commit `content` to `file` on `branch` (reset to `from`, unless empty) in `seed` and push it.
 fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str) -> Result<String> {
     if !from.is_empty() {
         git(seed, &["checkout", "-q", "-B", branch, from])?;
@@ -750,8 +728,6 @@ fn interrupt_fix(tag: &str) -> Result<Interrupted> {
     interrupt_fix_in(tag, &["file"], |_| {})
 }
 
-/// Interrupt round 1 mid-merge on a conflict in every one of `files`, after `tune` adjusts the
-/// repo config. Each file is left "half resolved" and unstaged.
 fn interrupt_fix_in(tag: &str, files: &[&str], tune: impl FnOnce(&mut RepoConfig)) -> Result<Interrupted> {
     use crate::drive::GitWorktreeManager;
     let (tmp, seed, work, mut cfg) = init_git_fixture(tag)?;
@@ -1223,7 +1199,6 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     assert_eq!(facts.get(&clash).cloned(), expect(true, &["a.txt"]));
     assert!(!facts.contains_key(&unknown));
 
-    // Disjoint clean merge: pushed, keeps the PR head as a parent, reports no shared files, and is no longer behind.
     let wt1 = ensure_issue_worktree(&work, "demo", &cfg, 1, "drover/issue-1")?.worktree;
     let UpdateOutcome::Updated { head, files } = update_branch(&cfg, &wt1, "drover/issue-1", &clean)? else {
         return Err(anyhow!("expected a pushed merge"));
@@ -1238,7 +1213,6 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
         UpdateOutcome::UpToDate
     );
 
-    // Conflicting merge: aborted, files named, worktree left clean, nothing pushed.
     let wt2 = ensure_issue_worktree(&work, "demo", &cfg, 2, "drover/issue-2")?.worktree;
     let got = update_branch(&cfg, &wt2, "drover/issue-2", &clash)?;
     assert_eq!(
@@ -1281,8 +1255,6 @@ fn git_update_merge_reports_shared_files_on_clean_three_way_merge() -> Result<()
     Ok(())
 }
 
-/// Point `repo`'s `core.excludesFile` at an empty file inside `tmp` so the host's global gitignore
-/// cannot mask missing `info/exclude` entries or prevent committing test fixtures at excluded paths.
 fn isolate_global_excludes(tmp: &Path, repo: &Path) -> Result<()> {
     let empty = tmp.join("empty-global-ignore");
     std::fs::write(&empty, "")?;
@@ -1302,7 +1274,6 @@ fn untracked_antigravity_skill_does_not_mark_worktree_dirty_or_block_update_bran
     let paths = ensure_issue_worktree(&work, "demo", &cfg, 102, "drover/issue-102")?;
     isolate_global_excludes(&tmp, &paths.worktree)?;
 
-    // Drop the untracked harness file `antigravity-acp` writes into every lane worktree's CWD.
     let skill = paths.worktree.join("skills/system/run-workflow/SKILL.md");
     if let Some(parent) = skill.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1320,8 +1291,6 @@ fn untracked_antigravity_skill_does_not_mark_worktree_dirty_or_block_update_bran
     assert!(files.is_empty(), "{files:?}");
     assert_eq!(git(&origin, &["rev-parse", "refs/heads/drover/issue-102"])?, head);
 
-    // Existing worktree upgrade path: even if `bare/info/exclude` lacked the entry previously,
-    // `ensure_issue_worktree` populates it before checking cleanliness and advances the worktree.
     std::fs::write(paths.bare.join("info/exclude"), "")?;
     assert!(
         is_dirty(&cfg, &paths.worktree)?,
@@ -1353,7 +1322,6 @@ fn tracked_antigravity_skill_path_remains_affected_by_dirty_check_and_update_bra
 
     assert!(!is_dirty(&cfg, &paths.worktree)?);
 
-    // Modifying a tracked file at the excluded path must still mark the worktree dirty and stop update_branch.
     std::fs::write(paths.worktree.join(skill_rel), "tracked local edit\n")?;
     assert!(is_dirty(&cfg, &paths.worktree)?);
     let err = update_branch(&cfg, &paths.worktree, "drover/issue-103", &pr_head)
@@ -1361,7 +1329,6 @@ fn tracked_antigravity_skill_path_remains_affected_by_dirty_check_and_update_bra
         .ok_or_else(|| anyhow!("expected update_branch to reject dirty tracked skill file"))?;
     assert!(err.to_string().contains("uncommitted changes"), "{err}");
 
-    // Reverting the tracked edit restores cleanliness so update_branch succeeds.
     git(&paths.worktree, &["checkout", "--", skill_rel])?;
     assert!(!is_dirty(&cfg, &paths.worktree)?);
     let UpdateOutcome::Updated { files, .. } = update_branch(&cfg, &paths.worktree, "drover/issue-103", &pr_head)?
@@ -1424,12 +1391,10 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
     let wm = GitWorktreeManager { work_dir: work.clone() };
     let wt = wm.prepare("demo", &cfg, 154, "drover/issue-154")?;
 
-    // Corrupt `.git` with unsaved dirty work: bare `prepare` (no live lane check) MUST refuse.
     std::fs::write(wt.join("a.txt"), "unsaved-local")?;
     std::fs::remove_file(wt.join(".git"))?;
     assert!(wm.prepare("demo", &cfg, 154, "drover/issue-154").is_err());
 
-    // Active lane on same issue or inside worktree MUST refuse repair.
     let lanes = FakeLaneRunner::new();
     lanes.with_state(|s| {
         s.lanes.insert(
@@ -1448,7 +1413,6 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
         .prepare_for_lane("demo", &cfg, 154, "drover/issue-154", &lanes)
         .is_err());
 
-    // Once idle (reapable), every corruption shape recovers cleanly and preserves the dirty checkout.
     lanes.with_state(|s| {
         if let Some(l) = s.lanes.get_mut("drv-demo-154-impl") {
             l.state = "done".into();
@@ -1789,12 +1753,10 @@ fn checkout_preparation_fast_forwards_an_ancestor_tip_but_keeps_unpushed_commits
     let wt = wm.prepare("demo", &cfg, 9, "drover/issue-9")?;
     assert!(!unpushed_commits(&cfg, &wt, "drover/issue-9")?);
     assert!(!unpushed_commits(&cfg, &wt, "drover/missing")?);
-    // The local tip is an ancestor of the published head: ordinary fast-forward.
     let second = push_change(&seed, "drover/issue-9", "", "b.txt", "two\n")?;
     assert_ne!(first, second);
     let wt = wm.prepare("demo", &cfg, 9, "drover/issue-9")?;
     assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, second);
-    // A clean local commit the remote lacks is never reset away, even after a new remote head.
     std::fs::write(wt.join("c.txt"), "local\n")?;
     git(&wt, &["add", "c.txt"])?;
     git(&wt, &["commit", "-q", "-m", "local work"])?;
@@ -1839,7 +1801,6 @@ fn live_editor_keeps_a_briefly_clean_checkout_or_a_detached_local_commit() -> Re
         let waiting = entries.first().and_then(|e| e.waiting.clone()).unwrap_or_default();
         assert!(waiting.starts_with("update blocked by local edits"), "{tag} {waiting}");
         if detached {
-            // The editor leaving does not release a detached commit no remote has.
             lanes.with_state(|s| s.lanes.remove("editor"))?;
             assert!(!acted(&tick()?, "spawned fix"), "{tag}");
             assert_eq!(state()?, before, "{tag}");
@@ -1885,7 +1846,6 @@ fn pending_operation_reports_each_marker_in_a_linked_worktree() -> Result<()> {
     Ok(())
 }
 
-/// Git state markers that block an update (see `PENDING_OPERATIONS` in the worktree module).
 const PENDING_MARKERS: [&str; 7] = [
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -1896,8 +1856,6 @@ const PENDING_MARKERS: [&str; 7] = [
     "index.lock",
 ];
 
-/// Create `marker` in the Git admin dir `admin` (a directory for rebase and sequencer state, else a file
-/// naming `head`), returning its path and whether it is a directory.
 fn plant_marker(admin: &Path, marker: &str, head: &str) -> Result<(PathBuf, bool)> {
     let token = admin.join(marker);
     let directory = marker.starts_with("rebase") || marker == "sequencer";
@@ -1909,7 +1867,6 @@ fn plant_marker(admin: &Path, marker: &str, head: &str) -> Result<(PathBuf, bool
     Ok((token, directory))
 }
 
-/// Remove a marker planted by [`plant_marker`], checking a file marker kept its contents.
 fn clear_marker(token: &Path, directory: bool, head: &str) -> Result<()> {
     if directory {
         std::fs::remove_dir(token)?;
@@ -1920,8 +1877,6 @@ fn clear_marker(token: &Path, directory: bool, head: &str) -> Result<()> {
     Ok(())
 }
 
-/// A registered linked worktree at the PR head of a PR that is behind `staging`, with no conflict.
-/// Dispatch checks pending Git operations before history or dirtiness, so no fix attempt is needed.
 fn stale_pr_checkout(tag: &str) -> Result<(PathBuf, PathBuf, crate::DroverService, String)> {
     use crate::drive::GitWorktreeManager;
     let (tmp, seed, work, cfg) = init_git_fixture(tag)?;
@@ -1953,7 +1908,6 @@ fn check_pending_operations(tag: &str, clean: bool) -> Result<()> {
     let admin = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"])?);
     let index = git(&wt, &["ls-files", "--stage"])?;
     let contents = std::fs::read(wt.join("file"))?;
-    // A blocked update leaves this checkout untouched, so it is reused for every marker.
     for marker in PENDING_MARKERS {
         let (token, directory) = plant_marker(&admin, marker, &head)?;
         let reports = svc.drive_now(Some("demo"), "test")?;
@@ -1981,7 +1935,6 @@ fn check_pending_operations(tag: &str, clean: bool) -> Result<()> {
 
 type Editor = Box<dyn Fn(&Path) -> Result<()> + Send + Sync>;
 
-/// Runs `.1` in the checkout right after preparation, as an editor racing the dispatch would.
 struct AfterPrepare(crate::drive::GitWorktreeManager, Editor);
 
 fn commit_late(wt: &Path) -> Result<()> {
@@ -2174,13 +2127,11 @@ fn rebuilding_a_removed_checkout_refuses_an_unpublished_branch_tip_but_repairs_k
     git(&wt, &["commit", "-q", "-m", "local work"])?;
     let local = git(&wt, &["rev-parse", "HEAD"])?;
     let tip = || git(&bare, &["rev-parse", "refs/heads/drover/issue-9"]);
-    // A broken registration still saves the checkout and pins the tip before rebuilding.
     std::fs::write(wt.join(".git"), "gitdir: ../missing\n")?;
     let (wt, saved) = wm.prepare_for_lane("demo", &cfg, 9, "drover/issue-9", &lanes)?;
     assert!(saved.is_some());
     assert_eq!(git(&bare, &["rev-parse", "refs/drover/recovered-9-1"])?, local);
     git(&wt, &["reset", "-q", "--hard", &local])?;
-    // A plainly removed checkout leaves only the branch, which no rebuild may reset.
     git(&bare, &["worktree", "remove", "--force", &wt.display().to_string()])?;
     let err = wm
         .prepare_for_lane("demo", &cfg, 9, "drover/issue-9", &lanes)
@@ -2206,14 +2157,12 @@ fn work_arriving_during_the_lane_lookup_is_rechecked_before_any_checkout_moves()
             .map(|(p, saved)| (p.worktree, saved))
     };
     let (wt, _) = prepare(&|_, _| Ok(()))?;
-    // An unpublished commit object for later races, then back to the published head.
     std::fs::write(wt.join("c.txt"), "local\n")?;
     git(&wt, &["add", "c.txt"])?;
     git(&wt, &["commit", "-q", "-m", "local work"])?;
     let local = git(&wt, &["rev-parse", "HEAD"])?;
     git(&wt, &["reset", "-q", "--hard", &first])?;
     push_change(&seed, branch, "", "b.txt", "two\n")?;
-    // Move: an editor commits, or starts a cherry-pick, while the owner lookup runs.
     let (wt, _) = prepare(&|wt, change| {
         if change == Change::Move {
             std::fs::write(wt.join("d.txt"), "editor\n")?;
@@ -2234,7 +2183,6 @@ fn work_arriving_during_the_lane_lookup_is_rechecked_before_any_checkout_moves()
     assert!(marker.exists());
     assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, first);
     std::fs::remove_file(&marker)?;
-    // Create: the local branch gains an unpublished tip during the lookup, with or without a repair.
     let set_tip = |_: &Path, change: Change| -> Result<()> {
         if change == Change::Create {
             git(&bare, &["update-ref", &format!("refs/heads/{branch}"), &local])?;
@@ -2357,7 +2305,6 @@ fn another_git_operation_next_to_an_interrupted_merge_blocks_recovery() -> Resul
             "{marker} {waiting}"
         );
         assert_eq!(blocked_events(&svc, 1)?.len(), 1, "{marker}");
-        // The manual path verifies the same merge and refuses it too.
         let err = svc
             .resume_conflict("demo", 1, true, "test")
             .err()
@@ -2378,7 +2325,6 @@ fn a_merge_left_by_an_in_place_recovery_waits_once_instead_of_failing_every_tick
     } = ended_dirty_fix("recovery-merge")?;
     let tick = || svc.drive_now(Some("demo"), "test");
     assert!(acted(&tick()?, "spawned fix round 2"));
-    // The recovery lane saves the edits, starts integrating staging and exits on the conflict.
     git(&wt, &["add", "-A"])?;
     git(&wt, &["commit", "-q", "-m", "keep recovered edits"])?;
     let local = git(&wt, &["rev-parse", "HEAD"])?;
@@ -2413,7 +2359,6 @@ fn a_removed_checkout_with_an_unpublished_branch_waits_without_stopping_other_is
     push_change(&seed, "staging", &base, "one", "theirs")?;
     push_change(&seed, "staging", "", "two", "theirs")?;
     let wm = GitWorktreeManager { work_dir: work.clone() };
-    // A local commit on issue-1 survives only on its branch once the checkout is removed.
     let wt = wm.prepare("demo", &cfg, 1, "issue-1")?;
     std::fs::write(wt.join("local"), "unpublished")?;
     git(&wt, &["add", "local"])?;
@@ -2432,7 +2377,6 @@ fn a_removed_checkout_with_an_unpublished_branch_waits_without_stopping_other_is
             }
         })?;
     }
-    // Issues and PRs share numbers: issue 1 has PR #2, issue 3 has PR #4.
     let mut other_updated = false;
     for _ in 0..3 {
         let reports = svc.drive_now(Some("demo"), "test")?;
@@ -2456,7 +2400,6 @@ fn a_removed_checkout_with_an_unpublished_branch_waits_without_stopping_other_is
 
 #[test]
 fn a_damaged_or_missing_pointer_after_an_in_place_recovery_is_saved_with_its_branch_tip() -> Result<()> {
-    // (after an ended in-place recovery round, pointer content or `None` to delete `.git`, commit locally)
     let cases = [
         (true, Some("invalid\n"), false),
         (true, None, true),

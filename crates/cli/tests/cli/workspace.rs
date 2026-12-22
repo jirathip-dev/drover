@@ -1,4 +1,3 @@
-//! Workspace-wide test-speed guards.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
@@ -9,7 +8,6 @@ use std::{
 };
 use toml::Table;
 
-/// Whether a `.gatekeeper/config.toml` lists `rust/doctest` in its `[off]` table.
 fn doctest_gate_off(config: &str) -> Result<bool> {
     let config: Table = config.parse()?;
     Ok(config
@@ -18,9 +16,6 @@ fn doctest_gate_off(config: &str) -> Result<bool> {
         .is_some_and(|off| off.contains_key("rust/doctest")))
 }
 
-/// Lib targets of the workspace in `root`, as Cargo resolves them: `(lib targets checked, crates with doctests on)`.
-/// Membership comes from `cargo metadata`, so implicit members (in-workspace path dependencies), globs, `exclude`
-/// and custom `[lib].path`s all count exactly as Cargo counts them.
 fn lib_doctest_report(root: &Path) -> Result<(u32, Vec<String>)> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let output = Command::new(cargo)
@@ -35,7 +30,6 @@ fn lib_doctest_report(root: &Path) -> Result<(u32, Vec<String>)> {
     doctest_report(&serde_json::from_slice(&output.stdout)?)
 }
 
-/// Reads `(lib targets checked, crates with doctests on)` from `cargo metadata` JSON, members only.
 fn doctest_report(metadata: &Value) -> Result<(u32, Vec<String>)> {
     let members: Vec<&str> = metadata["workspace_members"]
         .as_array()
@@ -61,7 +55,6 @@ fn doctest_report(metadata: &Value) -> Result<(u32, Vec<String>)> {
     Ok((checked, offenders))
 }
 
-/// Whether a `cargo metadata` target is a library (the only kind `cargo test` doctests).
 fn is_lib_target(target: &Value) -> bool {
     target["kind"]
         .as_array()
@@ -71,8 +64,6 @@ fn is_lib_target(target: &Value) -> bool {
         .any(|kind| kind.ends_with("lib") || kind == "proc-macro")
 }
 
-/// `.gatekeeper/config.toml` turns `rust/doctest` off, so no lib crate may pay for an empty `rustdoc --test` pass
-/// on every `cargo test --workspace` (#178).
 #[test]
 fn every_lib_crate_skips_doctests_while_the_doctest_gate_is_off() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -88,8 +79,6 @@ fn every_lib_crate_skips_doctests_while_the_doctest_gate_is_off() -> Result<()> 
     Ok(())
 }
 
-/// A fresh directory under the system temp dir, created exclusively (`create_dir` fails on any existing entry,
-/// symlinks included, and then the next name is tried), so stale contents or a planted link can't leak in.
 fn exclusive_temp_dir(tag: &str) -> Result<PathBuf> {
     let base = std::env::temp_dir();
     for attempt in 0..1000_u32 {
@@ -103,7 +92,6 @@ fn exclusive_temp_dir(tag: &str) -> Result<PathBuf> {
     anyhow::bail!("no free temp dir name for {tag}")
 }
 
-/// Writes a minimal lib crate at `root/name`, optionally with doctests off and a path dependency.
 fn write_lib_crate(root: &Path, name: &str, doctest_off: bool, dep: Option<&str>) -> Result<()> {
     let dir = root.join(name);
     fs::create_dir_all(dir.join("src"))?;
@@ -119,8 +107,6 @@ fn write_lib_crate(root: &Path, name: &str, doctest_off: bool, dep: Option<&str>
     Ok(())
 }
 
-/// Regression: a path dependency inside the workspace is an implicit member, so its doctests must be caught even
-/// though `workspace.members` never names it.
 #[test]
 fn lib_doctest_report_catches_implicit_members() -> Result<()> {
     let root = exclusive_temp_dir("ws-implicit")?;

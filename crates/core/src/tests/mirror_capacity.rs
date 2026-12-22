@@ -1,4 +1,3 @@
-//! Exercise the mirror watch with job and check evidence pinned to one run attempt.
 use super::{demo_mirror, demo_service};
 use crate::config::{MirrorConfig, RepoConfig};
 use crate::host::RepoHost;

@@ -1,5 +1,3 @@
-//! Pure `drive` helpers the `rust/mutants` gate found unchecked (#5).
-
 use super::{
     clear_findings, diff_excerpt, findings_section, follow_through_pending, land_hold_wait_reason, match_pr_for_issue,
     record_failed_head, record_findings,

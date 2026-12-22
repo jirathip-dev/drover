@@ -226,8 +226,6 @@ impl RepoHost for AnvilHost {
         Ok(())
     }
 
-    /// Anvil's API only replaces an issue's whole label list, so this reads then writes it: a label another writer
-    /// adds in between is lost. An add-only Anvil endpoint is what closes that gap.
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
         let mut all = self.get_issue(number)?.labels;
         for l in labels {
@@ -351,14 +349,12 @@ impl RepoHost for AnvilHost {
                 _ => "check PR state, required checks and Anvil availability",
             };
             let reason = format!("Anvil merge refused (HTTP {status}), {action}");
-            // A 4xx answer means Anvil refused before merging; anything else may hide a landed merge.
             return Err(if (400..500).contains(&status) {
                 MergeRefused(reason).into()
             } else {
                 MergeDeferred(reason).into()
             });
         }
-        // Confirmation names the exact reviewed target: repository, PR, branches and head.
         let confirmed = serde_json::from_str::<AnvilPr>(&body).is_ok_and(|pr| {
             pr.repo.as_deref() == Some(&self.repo)
                 && pr.number == pr_number
@@ -419,11 +415,8 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
-    /// What the one-shot server thread hands back: the request line and JSON body it got.
     type Served = std::thread::JoinHandle<Result<(String, Value)>>;
 
-    /// Serve one HTTP request on a free local port with `status` and `reply`; the thread hands back the request
-    /// line and JSON body it got.
     fn one_shot(status: &str, reply: &'static str) -> Result<(String, Served)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -596,7 +589,6 @@ mod tests {
             let (base, served) = one_shot(status, reply)?;
             let result = host_at(base).merge_pr(&target(), &reviewed_grant()?);
             let (line, _) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
-            // A 4xx answer is a definite refusal; everything else may hide a landed merge.
             let refused = status.starts_with('4');
             assert!(
                 result.is_err_and(
@@ -632,7 +624,6 @@ mod tests {
         Ok(())
     }
 
-    /// Anvil before PR edit answers 405: the edit fails loudly instead of passing for done.
     #[test]
     fn a_refused_pr_body_edit_is_an_error() -> Result<()> {
         let (base, served) = one_shot("405 Method Not Allowed", "")?;
@@ -643,8 +634,6 @@ mod tests {
         Ok(())
     }
 
-    /// Anvil serializes `Issue::created_at` as unix seconds under that name (anvil `crates/core/src/model.rs`); a
-    /// rename would zero it here, and the rethink window would then drop every issue.
     #[test]
     fn anvil_issue_json_keeps_created_at() -> Result<()> {
         let host = host_at("http://anvil.local/api".into());
@@ -672,7 +661,6 @@ mod tests {
         assert_eq!(draft_pr.author.as_deref(), Some("t3-code"));
         assert_eq!(draft_pr.updated_at, 1_797_674_900);
 
-        // Older Anvil JSON without `draft` defaults cleanly to `false`.
         let ready_pr = host.parse_pr(&json!({
             "repo": "demo", "number": 43, "title": "Ready", "body": "",
             "state": "open", "head_branch": "drover/issue-13", "head_sha": "b".repeat(40),

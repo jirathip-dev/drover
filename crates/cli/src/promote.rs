@@ -1,4 +1,3 @@
-//! Host-only release preparation. No queue locks, branch merges or automatic approvals.
 use super::{print_json, Config, ProviderKind};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -14,10 +13,10 @@ use std::{
 #[derive(clap::Args)]
 pub struct Args {
     repo: String,
-    /// Dispatch missing nightly workflows on an already mirrored commit.
+    #[arg(help = "Dispatch missing nightly workflows on an already mirrored commit")]
     #[arg(long, conflicts_with = "prepare")]
     request: Option<String>,
-    /// Refresh the short-lived local receipt for this full SHA.
+    #[arg(help = "Refresh the short-lived local receipt for this full SHA")]
     #[arg(long)]
     prepare: Option<String>,
 }
@@ -156,7 +155,6 @@ fn history(policy: &Policy, pending: &[String], target: &str) -> Result<History>
                 next.push((file, nightly));
             }
         }
-        // Stop once earlier pages cannot improve the recommendation or the requested SHA.
         let known = |sha: &str| {
             next.iter()
                 .all(|(file, _)| history.get(*file).is_some_and(|runs| runs.contains_key(sha)))

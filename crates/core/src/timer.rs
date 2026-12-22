@@ -1,8 +1,3 @@
-//! `drover timer install` / `drover timer status` (#17): drover's per-user jobs as `farrier-service` values,
-//! `dev.drover.serve` (kept alive) and, with `[backup]`, `dev.drover.backup`, rendered to launchd plists on macOS and
-//! `systemctl --user` units on Linux. Installing is idempotent; a job file someone else wrote is only replaced with
-//! `--force`.
-
 use crate::config::Config;
 use anyhow::{anyhow, Result};
 use farrier_service::{Env, Files, Job, Launchd, Log, ProcessType, Restart, Schedule, Service};
@@ -10,9 +5,7 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// `drover serve`, kept alive.
 pub(crate) const SERVE: &str = "dev.drover.serve";
-/// `drover backup stream` (Litestream), restarted when it fails.
 pub(crate) const BACKUP: &str = "dev.drover.backup";
 
 /// One job's state, as `timer status` and `timer install` print it.
@@ -37,14 +30,12 @@ impl JobRow {
     }
 }
 
-/// The directory holding `state_db`, where the jobs log.
 fn state_dir(cfg: &Config) -> PathBuf {
     cfg.state_db
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
-/// The jobs' `PATH`: `[service] path`, else the binary's folder, `~/.cargo/bin`, Homebrew and the system folders.
 fn job_path(cfg: &Config, exe: &Path) -> String {
     if let Some(p) = &cfg.service.path {
         return p.clone();
@@ -67,7 +58,6 @@ fn job_path(cfg: &Config, exe: &Path) -> String {
     dirs.join(":")
 }
 
-/// `exe` and, for a config outside the default path, `--config <path>`.
 fn base_argv(exe: &Path, cfg_path: &Path) -> Vec<OsString> {
     let mut argv = vec![exe.as_os_str().to_owned()];
     if cfg_path != Config::default_path() {
@@ -76,7 +66,6 @@ fn base_argv(exe: &Path, cfg_path: &Path) -> Vec<OsString> {
     argv
 }
 
-/// `dev.drover.serve`: `drover serve` (bind and `ui_dir` from the config), kept alive, logging to `serve.log`.
 fn serve_job(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Job> {
     let mut argv = base_argv(exe, cfg_path);
     argv.push("serve".into());
@@ -93,7 +82,6 @@ fn serve_job(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Job> {
     Ok(job)
 }
 
-/// `dev.drover.backup`: `drover backup stream`, restarted on failure; Litestream's own children outlive a stop.
 fn backup_job(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Job> {
     let mut argv = base_argv(exe, cfg_path);
     argv.extend(["backup".into(), "stream".into()]);
@@ -107,7 +95,6 @@ fn backup_job(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Job> {
     Ok(job)
 }
 
-/// Every job this config runs: serve, and backup when `[backup]` is set.
 pub(crate) fn jobs(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Vec<Job>> {
     if !exe.is_absolute() {
         return Err(anyhow!("{} is not an absolute path", exe.display()));
@@ -119,7 +106,6 @@ pub(crate) fn jobs(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Vec<Job>
     Ok(jobs)
 }
 
-/// The serve job on this host, for `self-update`'s restart.
 pub(crate) fn serve_service(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Service> {
     Ok(Service::new(serve_job(cfg, cfg_path, exe)?, &Env::host()?))
 }
@@ -156,7 +142,6 @@ fn row(svc: &Service, note: String) -> Result<JobRow> {
     })
 }
 
-/// Each job's state against this build, on host `env`.
 pub(crate) fn status_in(env: &Env, cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Vec<JobRow>> {
     jobs(cfg, cfg_path, exe)?
         .into_iter()
@@ -164,7 +149,6 @@ pub(crate) fn status_in(env: &Env, cfg: &Config, cfg_path: &Path, exe: &Path) ->
         .collect()
 }
 
-/// Write and load each job on host `env`; a job file with other contents is kept unless `force`.
 pub(crate) fn install_in(env: &Env, cfg: &Config, cfg_path: &Path, exe: &Path, force: bool) -> Result<Vec<JobRow>> {
     let mut rows = Vec::new();
     for job in jobs(cfg, cfg_path, exe)? {
@@ -210,7 +194,6 @@ mod tests {
         d
     }
 
-    /// A launchd host over `home` whose `launchctl` records calls and reports a job loaded once bootstrapped.
     fn launchd(home: &Path) -> (Env, Arc<Mutex<Vec<String>>>) {
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let loaded = Arc::new(Mutex::new(Vec::<String>::new()));

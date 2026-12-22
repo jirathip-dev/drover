@@ -45,7 +45,6 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
         let bare_s = bare.to_string_lossy().into_owned();
         git_with_auth(cfg, &["clone", "--bare", &url, &bare_s], None)?;
     }
-    // Always refresh refs/remotes/origin/* so `origin/<integration>` and pushed PR branches exist.
     drop(git_with_auth(
         cfg,
         &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
@@ -66,7 +65,6 @@ pub fn ensure_issue_worktree(
     prepare_issue(work_dir, repo_name, cfg, issue, branch, |_, _| Ok(())).map(|(paths, _)| paths)
 }
 
-/// Check the marker explicitly: otherwise git may happily answer for an enclosing repository.
 pub(crate) fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
     let meta = match wt.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -115,7 +113,6 @@ pub(crate) fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
     else {
         anyhow::bail!("refusing unrelated checkout at {}", wt.display());
     };
-    // A copied pointer can refer to a different issue's index in the same bare repository.
     let registered = std::fs::read_to_string(admin.join("gitdir"))?;
     if inside != Some("true")
         || git_common.map(Path::new) != Some(&common)
@@ -127,8 +124,6 @@ pub(crate) fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// The checkout can be missing its pointer while the bare repo still has a private index.
-/// Match by the backlink, never by the worktree name (Git can suffix it to avoid a collision).
 fn registered_index(bare: &Path, wt: &Path) -> Result<Option<PathBuf>> {
     let registrations = bare.join("worktrees");
     if !registrations.try_exists()? {
@@ -161,7 +156,6 @@ fn registered_index(bare: &Path, wt: &Path) -> Result<Option<PathBuf>> {
     Ok(found)
 }
 
-/// Keep the raw index even when it contains unmerged entries. Pin a writable tree against Git GC.
 fn save_index(cfg: &RepoConfig, bare: &Path, index: &Path, dir: &Path, name: &str) -> Result<()> {
     let copy = dir.join("index");
     std::fs::copy(index, &copy)?;
@@ -178,8 +172,6 @@ fn save_index(cfg: &RepoConfig, bare: &Path, index: &Path, dir: &Path, name: &st
     Ok(())
 }
 
-/// Reserve a new sibling directory for each repair. Keep untracked and modified files out of the
-/// housekeeping namespace and pin the local branch tip before `worktree add -B` could reset it.
 fn save_checkout(cfg: &RepoConfig, wt: &Path, bare: &Path, issue: u64, branch: &str) -> Result<PathBuf> {
     let index = registered_index(bare, wt)?;
     for n in 1_u64.. {
@@ -205,8 +197,6 @@ fn save_checkout(cfg: &RepoConfig, wt: &Path, bare: &Path, issue: u64, branch: &
     anyhow::bail!("no free recovery directory for {}", wt.display())
 }
 
-/// Whether the registered checkout `wt` may move to `remote`: no edit, pending operation or commit no
-/// remote has (on `HEAD` or `local`) would be lost, and the remote branch exists.
 fn movable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, remote: &str) -> bool {
     broken_checkout(wt, bare).is_ok_and(|broken| !broken)
         && is_dirty(cfg, wt).is_ok_and(|dirty| !dirty)
@@ -215,8 +205,6 @@ fn movable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, remote: &str) 
         && git_with_auth(cfg, &["rev-parse", "--verify", remote], Some(wt)).is_ok()
 }
 
-/// `worktree add -B` resets an existing local branch: refuse one holding commits that neither a remote
-/// nor the backup of a just-saved checkout (`saved`, see [`save_checkout`]) has, and a checkout that appeared.
 fn creatable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, saved: Option<&Path>) -> Result<()> {
     let backup = saved
         .and_then(Path::parent)
@@ -233,14 +221,10 @@ fn creatable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, saved: Optio
     Ok(())
 }
 
-/// A change [`prepare_issue`] is about to make to an existing checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Change {
-    /// Save a broken checkout aside and rebuild it.
     Repair,
-    /// Move a clean checkout to the published branch head.
     Move,
-    /// Create a missing checkout.
     Create,
 }
 
@@ -268,8 +252,6 @@ pub(crate) fn prepare_issue(
         saved = Some(save_checkout(cfg, &wt, &bare, issue, local_branch)?);
     }
     if wt.try_exists()? {
-        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head. The lane
-        // lookup takes time and an editor may commit or start an operation meanwhile, so check again after it.
         let movable = || movable(cfg, &wt, &bare, local_branch, &remote_branch);
         if movable() {
             before_change(&wt, Change::Move)?;
@@ -307,7 +289,6 @@ pub(crate) fn prepare_issue(
     Ok((WorktreePaths { bare, worktree: wt }, saved))
 }
 
-/// The commit remote branch `branch` of `repo_name` points at (`git ls-remote`), or `None` when it does not exist.
 pub(crate) fn remote_head(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let refname = format!("refs/heads/{branch}");
@@ -319,7 +300,6 @@ pub(crate) fn remote_head(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, br
         .map(|(sha, _)| sha.trim().to_string()))
 }
 
-/// Delete remote branch `branch` of `repo_name`; one that is already gone is left alone.
 pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
     if remote_head(work_dir, repo_name, cfg, branch)?.is_none() {
         return Ok(());
@@ -329,7 +309,6 @@ pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoC
     Ok(())
 }
 
-/// Directory name of scheduled job `job`'s worktree: `job-<job>`, with anything but `[A-Za-z0-9_-]` turned into `_`.
 #[must_use]
 pub(crate) fn job_worktree_dir(job: &str) -> String {
     let safe: String = job
@@ -345,10 +324,6 @@ pub(crate) fn job_worktree_dir(job: &str) -> String {
     format!("job-{safe}")
 }
 
-/// Scheduled job `job`'s own worktree, `<work_dir>/<repo>/job-<job>`, detached at `origin/<integration>`.
-///
-/// Each job gets its own directory, so jobs never share (or fight over) one checkout. A clean existing worktree is
-/// moved to the latest `origin/<integration>`; a dirty one is left as the last run left it.
 pub(crate) fn ensure_job_worktree(
     work_dir: &Path,
     repo_name: &str,
@@ -398,9 +373,6 @@ fn ensure_lane_excludes(bare: &Path) {
         drop(std::fs::create_dir_all(parent));
     }
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    // Lane-local files: a committed `.drover/pr-body.md` would reach every later lane's PR body, and
-    // harness-injected untracked files like `antigravity-acp`'s `skills/system/run-workflow/SKILL.md`
-    // must never stall `is_dirty` or `update_branch`.
     let missing: Vec<&str> = LANE_LOCAL_FILES
         .iter()
         .copied()
@@ -419,14 +391,12 @@ fn ensure_lane_excludes(bare: &Path) {
     }
 }
 
-/// Files and directories each lane worktree keeps to itself, never committed: listed in the bare repo's `info/exclude`.
 const LANE_LOCAL_FILES: [&str; 3] = [
     ".claude/settings.local.json",
     crate::drive::LANE_PR_BODY,
     "skills/system/run-workflow/",
 ];
 
-/// A fully staged resolution can even have the same tree as HEAD. Never check out over its merge state.
 pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
     let name = git_with_auth(cfg, &["rev-parse", "--git-path", "MERGE_HEAD"], Some(cwd))?;
     let path = cwd.join(name.trim_end());
@@ -437,8 +407,6 @@ pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String
     }
 }
 
-/// Whether worktree `cwd` has a pending merge, tracked or non-excluded untracked changes. Files drover itself
-/// writes into the worktree (the lane PR body and the gatekeeper body files) never count, even without an ignore rule.
 pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     let lane_body = format!(":(top,exclude){}", crate::drive::LANE_PR_BODY);
     let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
@@ -454,7 +422,6 @@ pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     Ok(!status.trim().is_empty() || merge_parent(cfg, cwd)?.is_some())
 }
 
-/// Git state, besides a merge, that moving `HEAD` would cancel or corrupt.
 const PENDING_OPERATIONS: [&str; 7] = [
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -465,7 +432,6 @@ const PENDING_OPERATIONS: [&str; 7] = [
     "index.lock",
 ];
 
-/// The first pending non-merge operation in worktree `cwd` (see [`merge_parent`] for merges), if any.
 pub(crate) fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
     let mut args = vec!["rev-parse"];
     for marker in PENDING_OPERATIONS {
@@ -485,20 +451,15 @@ pub(crate) fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&
     Ok(None)
 }
 
-/// Whether `HEAD` or local `branch` in `cwd` holds commits that no remote-tracking ref has, so
-/// moving the checkout would strand them. A tip that is an ancestor of a published ref is safe.
 pub(crate) fn unpushed_commits(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<bool> {
     let name = format!("refs/heads/{branch}");
     ahead_of_remotes(cfg, cwd, &["HEAD", &name], None)
 }
 
-/// Whether local `branch` in repository `dir` (a worktree or the bare mirror) holds commits no remote has.
 pub(crate) fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> Result<bool> {
     ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
 }
 
-/// Whether any existing ref in `refs` (in repository `dir`) holds commits that no remote-tracking ref,
-/// nor `also` when it exists, has. Missing refs are skipped; `HEAD` is always resolved.
 fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&str>) -> Result<bool> {
     let exists = |name: &str| -> Result<bool> {
         if name == "HEAD" {
@@ -524,14 +485,11 @@ fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&s
     Ok(ahead.trim() != "0")
 }
 
-/// Exact commit SHA currently checked out at `HEAD` in worktree `cwd`.
 pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
     let sha = git_with_auth(cfg, &["rev-parse", "--verify", "HEAD"], Some(cwd))?;
     Ok(sha.trim().to_string())
 }
 
-/// Run `cfg`'s check command `check_cmd` in `cwd` with the repo's [`RepoConfig::lane_env`]; the returned tail
-/// has the repo's private names scrubbed.
 pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
@@ -539,7 +497,6 @@ pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> R
     Ok((ok, cfg.scrub(&tail)))
 }
 
-/// Run a repo job command and return `(ok, full_stdout, scrubbed_tail)` so JSONL item jobs are never truncated.
 pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
@@ -547,33 +504,23 @@ pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -
     Ok((ok, stdout, cfg.scrub(&tail)))
 }
 
-/// The variable [`run_check_command`] hands the caller's `PATH` to its shell in.
 const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
 
-/// The `sh -lc` script for `check_cmd`: it first puts drover's own `PATH` (in [`CHECK_PATH_ENV`]) back in front.
-/// A login shell's profile can reorder `PATH` (macOS `path_helper` moves `/usr/bin` first, so `python3` is the
-/// system 3.9 without `tomllib` instead of Homebrew's), and the check must see the tools drover was started with.
 fn check_script(check_cmd: &str) -> String {
     format!("if [ -n \"${CHECK_PATH_ENV}\" ]; then PATH=\"${CHECK_PATH_ENV}:$PATH\"; export PATH; fi\n{check_cmd}")
 }
 
-/// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines.
-/// The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
+/// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines. The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
     run_check_command_leased(cwd, check_cmd, env, None)
 }
 
-/// [`run_check_command`] holding a heavy command lease: the check keeps a duplicate of the locked `lease` file (see
-/// [`crate::heavy::commands::leased_shell`]), so the reservation lasts as long as the check and its children run,
-/// even when drover itself exits first.
 pub(crate) fn run_check_command_leased(
     cwd: &Path,
     check_cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
 ) -> Result<(bool, String)> {
-    // Synchronous checks (including mutation tests) can leave large copies behind on failure. Keep an explicit
-    // repo TMPDIR caller-owned. Never sweep the system temp folder or change the parent process's environment.
     let mut check_env = env.clone();
     let _scratch = check_env::prepare(&mut check_env, cwd)?;
     let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease)?;
@@ -627,17 +574,11 @@ pub struct BranchFacts {
 /// Result of merging `origin/<integration>` into a PR branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    /// A merge commit was pushed; the PR's new head and the files modified on both the PR and integration since their
-    /// merge base (empty when the two sides changed disjoint files).
     Updated { head: String, files: Vec<String> },
-    /// The branch already contains `origin/<integration>`.
     UpToDate,
-    /// The merge conflicted in these files and was aborted.
     Conflict { files: Vec<String> },
 }
 
-/// Probe only the bare cache populated by [`branch_facts`]. Do not fetch, check out a branch or use
-/// a lane's index. A missing commit, conflict or unsupported Git leaves the review hold in place.
 pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &str, later: &str) -> bool {
     if [earlier, later]
         .iter()
@@ -658,7 +599,6 @@ pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &st
         .is_ok_and(|status| status.success())
 }
 
-/// Refresh `origin/*` once, then read [`BranchFacts`] for each head SHA. Heads git cannot resolve are left out.
 pub(crate) fn branch_facts(
     work_dir: &Path,
     repo_name: &str,
@@ -702,7 +642,6 @@ fn non_empty_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Files modified on both `base` and `head` since their merge base (sorted, deduplicated).
 pub(crate) fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) -> Vec<String> {
     let diff = |range: &str| {
         git_with_auth(
@@ -721,8 +660,6 @@ pub(crate) fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, hea
         .collect()
 }
 
-/// Checked right before an update resets `branch`: someone may have edited, committed or started a Git
-/// operation in `cwd` since routing. Any of those would be lost or cancelled by the reset.
 fn ensure_resettable(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<()> {
     ensure!(
         !is_dirty(cfg, cwd)?,
@@ -740,10 +677,6 @@ fn ensure_resettable(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Merge `origin/<integration>` into `branch` at `head` in the clean worktree `cwd` and push it.
-/// `cwd` must come from [`ensure_issue_worktree`], which has just refreshed `origin/*`.
-///
-/// A merge (not a rebase) never rewrites pushed history, so no force-push is needed.
 pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
     ensure_resettable(cfg, cwd, branch)?;
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
@@ -773,7 +706,6 @@ pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &s
         )
     };
     if let Err(err) = merged {
-        // NUL-delimited, so a non-ASCII name stays raw instead of Git's quoted form.
         let files =
             git_with_auth(cfg, &["diff", "--name-only", "-z", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
         drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
@@ -860,8 +792,6 @@ mod check_path_tests {
         Ok(())
     }
 
-    /// A `python3` first on the caller's `PATH` is the one the check runs, even after the login profile (macOS
-    /// `path_helper` puts `/usr/bin` first).
     #[test]
     fn a_check_runs_the_callers_path_first() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-check-path-{}", std::process::id()));
@@ -950,7 +880,6 @@ mod job_worktree_tests {
         assert_eq!(git(&a.worktree, &["rev-parse", "HEAD"])?, head);
         assert_eq!(git(&b.worktree, &["rev-parse", "HEAD"])?, head);
 
-        // A later run moves a clean job worktree to the new integration head.
         let next = commit(&src, "two")?;
         let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
         assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);

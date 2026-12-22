@@ -19,11 +19,11 @@ use std::sync::Arc;
     about = "Lean workflow lane orchestrator with MCP + Forgejo/GitHub integration"
 )]
 struct Cli {
-    /// Path to drover.toml (defaults to ~/.config/drover/drover.toml)
+    #[arg(help = "Path to drover.toml (defaults to ~/.config/drover/drover.toml)")]
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Output JSON instead of human-readable text
+    #[arg(help = "Output JSON instead of human-readable text")]
     #[arg(long, global = true)]
     json: bool,
 
@@ -72,11 +72,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: HeavyCmd,
     },
-    /// Inspect tested staging snapshots or explicitly request validation or prepare owner review.
+    #[command(about = "Inspect tested staging snapshots or explicitly request validation or prepare owner review")]
     Promote(promote::Args),
-    /// Initialize config file if it does not exist
+    #[command(about = "Initialize config file if it does not exist")]
     Init,
-    /// Attach or update a git repo hosted on Forgejo or GitHub
+    #[command(about = "Attach or update a git repo hosted on Forgejo or GitHub")]
     Attach {
         name: String,
         #[arg(long, value_enum)]
@@ -106,34 +106,36 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Show fleet status across all attached repos
+    #[command(about = "Show fleet status across all attached repos")]
     Status,
-    /// Manage the issue queue
+    #[command(about = "Manage the issue queue")]
     Queue {
         #[command(subcommand)]
         sub: QueueCmd,
     },
-    /// List or create issues on the attached repo host
+    #[command(about = "List or create issues on the attached repo host")]
     Issues {
         #[command(subcommand)]
         sub: IssuesCmd,
     },
-    /// List or inspect PRs on the attached repo host
+    #[command(about = "List or inspect PRs on the attached repo host")]
     Prs {
         #[command(subcommand)]
         sub: PrsCmd,
     },
-    /// Inspect active shed agent lanes
+    #[command(about = "Inspect active shed agent lanes")]
     Lanes {
         #[command(subcommand)]
         sub: LanesCmd,
     },
-    /// List, create, or answer owner asks (issue-level or fleet-wide)
+    #[command(about = "List, create, or answer owner asks (issue-level or fleet-wide)")]
     Asks {
         #[command(subcommand)]
         sub: AsksCmd,
     },
-    /// Record an inbound signal (Beacon Signals Hub): deduped issue + crash auto-queue or warning owner-ask
+    #[command(
+        about = "Record an inbound signal (Beacon Signals Hub): deduped issue + crash auto-queue or warning owner-ask"
+    )]
     Signal {
         repo: String,
         #[arg(long)]
@@ -142,24 +144,24 @@ enum Cmd {
         key: String,
         #[arg(long)]
         text: String,
-        /// File as an issue (auto-queues at the front when paired with `--severity crash`)
+        #[arg(help = "File as an issue (auto-queues at the front when paired with `--severity crash`)")]
         #[arg(long)]
         issue: bool,
-        /// Auto-queue the filed issue at the front of the repo's queue (when unpaused)
+        #[arg(help = "Auto-queue the filed issue at the front of the repo's queue (when unpaused)")]
         #[arg(long)]
         queue: bool,
-        /// Signal severity (`crash`, `error`, or `warn`)
+        #[arg(help = "Signal severity (`crash`, `error`, or `warn`)")]
         #[arg(long, value_enum, default_value_t = CliSignalSeverity::Warn)]
         severity: CliSignalSeverity,
     },
-    /// Show recent workflow events
+    #[command(about = "Show recent workflow events")]
     Events {
         #[arg(long)]
         repo: Option<String>,
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
-    /// Validate the detached integration snapshot locally for optional status mirroring.
+    #[command(about = "Validate the detached integration snapshot locally for optional status mirroring")]
     MirrorCheck {
         repo: String,
         #[arg(long)]
@@ -169,125 +171,137 @@ enum Cmd {
         #[arg(long)]
         pr_body: PathBuf,
     },
-    /// Push configured external git mirrors (with leak check)
+    #[command(about = "Push configured external git mirrors (with leak check)")]
     MirrorSync {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases
+    #[command(about = "Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases")]
     MirrorWatch {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Prune completed/idle worktrees and enforce `worktree_budget_gb`
+    #[command(about = "Prune completed/idle worktrees and enforce `worktree_budget_gb`")]
     Housekeep,
-    /// Check this host is ready: shed, accounts, Anvil, Gatekeeper, backup, worktrees (exit 1 on a failed row)
+    #[command(
+        about = "Check this host is ready: shed, accounts, Anvil, Gatekeeper, backup, worktrees (exit 1 on a failed row)"
+    )]
     Doctor,
-    /// Explain why each queued or in-flight issue is waiting, who it waits on, and what moves it
+    #[command(about = "Explain why each queued or in-flight issue is waiting, who it waits on, and what moves it")]
     Waiting {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Add an owner note to a queued or in-flight issue (issue body, later prompts, and its live lane)
+    #[command(
+        about = "Add an owner note to a queued or in-flight issue (issue body, later prompts, and its live lane)"
+    )]
     Amend {
         repo: String,
         issue: u64,
-        /// One line: the change to the spec
+        #[arg(help = "One line: the change to the spec")]
         text: String,
-        /// Replace the earlier notes instead of adding to them
+        #[arg(help = "Replace the earlier notes instead of adding to them")]
         #[arg(long)]
         replace: bool,
     },
-    /// Pause or resume PR merges (lanes keep working), per repo or fleet-wide
+    #[command(about = "Pause or resume PR merges (lanes keep working), per repo or fleet-wide")]
     Land {
         #[command(subcommand)]
         sub: LandCmd,
     },
-    /// Prune dead lanes, orphan worktrees, and stale `drover/issue-*` / `wip/` remote branches (dry run unless --yes)
+    #[command(
+        about = "Prune dead lanes, orphan worktrees, and stale `drover/issue-*` / `wip/` remote branches (dry run unless --yes)"
+    )]
     Clean {
         #[arg(long)]
         repo: Option<String>,
-        /// Remove what the dry run lists
+        #[arg(help = "Remove what the dry run lists")]
         #[arg(long)]
         yes: bool,
-        /// Days a `wip/` branch may sit untouched before it is pruned
+        #[arg(help = "Days a `wip/` branch may sit untouched before it is pruned")]
         #[arg(long, default_value_t = drover_core::clean::WIP_STALE_DAYS)]
         wip_days: u64,
     },
-    /// Safe issue and follow-up-digest hygiene; never touches an issue with a live lane, open PR, open ask or `keep`
+    #[command(
+        about = "Safe issue and follow-up-digest hygiene; never touches an issue with a live lane, open PR, open ask or `keep`"
+    )]
     Triage {
         #[command(subcommand)]
         sub: TriageCmd,
     },
-    /// Check `.drover/rules.md` and `.drover/lessons/*.md`
+    #[command(about = "Check `.drover/rules.md` and `.drover/lessons/*.md`")]
     Lessons {
         #[command(subcommand)]
         sub: LessonsCmd,
     },
-    /// Ratchet jobs: held values, a lane's own before/after, and filing ideas (`docs/ratchet.md`)
+    #[command(about = "Ratchet jobs: held values, a lane's own before/after, and filing ideas (`docs/ratchet.md`)")]
     Ratchet {
         #[command(subcommand)]
         sub: RatchetCmd,
     },
-    /// Run built-in runtime benchmarks (`status`, `idle-pass`) or wall-clock command timings (`wall`)
+    #[command(
+        about = "Run built-in runtime benchmarks (`status`, `idle-pass`) or wall-clock command timings (`wall`)"
+    )]
     Bench {
         #[command(subcommand)]
         sub: BenchCmd,
     },
-    /// Inspect or scan feature and tool setup gaps
+    #[command(about = "Inspect or scan feature and tool setup gaps")]
     Setup {
         #[command(subcommand)]
         sub: SetupCmd,
     },
-    /// Run due scheduled/nightly jobs
+    #[command(about = "Run due scheduled/nightly jobs")]
     Jobs {
         #[command(subcommand)]
         sub: JobsCmd,
     },
-    /// Encrypted R2 backup via Litestream (drover.db + anvil.db)
+    #[command(about = "Encrypted R2 backup via Litestream (drover.db + anvil.db)")]
     Backup {
         #[command(subcommand)]
         sub: BackupCmd,
     },
-    /// Run one workflow drive tick immediately
+    #[command(about = "Run one workflow drive tick immediately")]
     Drive {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Run HTTP /api/v1, SSE, Streamable HTTP /mcp, and 4-tab monitor UI
+    #[command(about = "Run HTTP /api/v1, SSE, Streamable HTTP /mcp, and 4-tab monitor UI")]
     Serve {
         #[arg(long)]
         bind: Option<String>,
-        /// Background drive interval in seconds (0 disables automatic ticks)
+        #[arg(help = "Background drive interval in seconds (0 disables automatic ticks)")]
         #[arg(long, default_value_t = 30)]
         drive_secs: u64,
-        /// External UI dist directory (e.g. drover-ui/dist); default: `ui_dir` in the config
+        #[arg(help = "External UI dist directory (e.g. drover-ui/dist); default: `ui_dir` in the config")]
         #[arg(long)]
         ui_dir: Option<PathBuf>,
     },
-    /// Run MCP JSON-RPC server over stdio
+    #[command(about = "Run MCP JSON-RPC server over stdio")]
     Mcp,
-    /// Install the release build of the channel's head (and the UI's), swap it in, restart `dev.drover.serve`
+    #[command(
+        about = "Install the release build of the channel's head (and the UI's), swap it in, restart `dev.drover.serve`"
+    )]
     SelfUpdate {
-        /// Say what would install; change nothing
+        #[arg(help = "Say what would install; change nothing")]
         #[arg(long)]
         dry_run: bool,
-        /// Branch to follow instead of `[self_update] channel` (`main` or `staging`)
+        #[arg(help = "Branch to follow instead of `[self_update] channel` (`main` or `staging`)")]
         #[arg(long)]
         channel: Option<String>,
-        /// Binary to replace (default: this one)
+        #[arg(help = "Binary to replace (default: this one)")]
         #[arg(long)]
         exe: Option<PathBuf>,
-        /// Swap the binary but do not restart `dev.drover.serve`
+        #[arg(help = "Swap the binary but do not restart `dev.drover.serve`")]
         #[arg(long)]
         no_restart: bool,
     },
-    /// Install or check drover's launchd/systemd jobs (`dev.drover.serve`, `dev.drover.backup`)
+    #[command(about = "Install or check drover's launchd/systemd jobs (`dev.drover.serve`, `dev.drover.backup`)")]
     Timer {
         #[command(subcommand)]
         sub: TimerCmd,
     },
-    /// Manage revocable Bearer agent keys for Streamable HTTP /mcp
+    #[command(about = "Manage revocable Bearer agent keys for Streamable HTTP /mcp")]
     Key {
         #[command(subcommand)]
         sub: KeyCmd,
@@ -311,15 +325,15 @@ enum LandCmd {
         #[arg(long, help = "Apply this single waiver, otherwise perform a read-only preflight")]
         apply: bool,
     },
-    /// Hold merges in REPO, or in every repo without one
+    #[command(about = "Hold merges in REPO, or in every repo without one")]
     Pause {
         repo: Option<String>,
         #[arg(long, default_value = "")]
         reason: String,
     },
-    /// Release the hold on REPO, or the fleet-wide hold without one
+    #[command(about = "Release the hold on REPO, or the fleet-wide hold without one")]
     Resume { repo: Option<String> },
-    /// List the holds in place
+    #[command(about = "List the holds in place")]
     Status,
 }
 
@@ -342,64 +356,64 @@ impl From<CliCloseWhy> for CloseWhy {
 
 #[derive(Subcommand)]
 enum TriageCmd {
-    /// Close an issue as done, a duplicate, or superseded, citing evidence
+    #[command(about = "Close an issue as done, a duplicate, or superseded, citing evidence")]
     Close {
         repo: String,
         issue: u64,
         #[arg(long, value_enum)]
         why: CliCloseWhy,
-        /// `#N`, an https URL, or (for done) a commit sha on the integration branch
+        #[arg(help = "`#N`, an https URL, or (for done) a commit sha on the integration branch")]
         #[arg(long)]
         evidence: String,
     },
-    /// Fold an issue's `## Amendments` into a new current spec read from FILE
+    #[command(about = "Fold an issue's `## Amendments` into a new current spec read from FILE")]
     Fold {
         repo: String,
         issue: u64,
         #[arg(long)]
         spec: PathBuf,
     },
-    /// Add labels to an issue
+    #[command(about = "Add labels to an issue")]
     Label {
         repo: String,
         issue: u64,
         #[arg(required = true)]
         labels: Vec<String>,
     },
-    /// Drop a duplicate follow-up digest line
+    #[command(about = "Drop a duplicate follow-up digest line")]
     Dedupe {
         repo: String,
-        /// The line to keep (or a unique part of it)
+        #[arg(help = "The line to keep (or a unique part of it)")]
         #[arg(long)]
         line: String,
-        /// The duplicate line to drop
+        #[arg(help = "The duplicate line to drop")]
         #[arg(long)]
         dup: String,
     },
-    /// Drop follow-up digest lines dated more than DAYS ago
+    #[command(about = "Drop follow-up digest lines dated more than DAYS ago")]
     Age {
         repo: String,
         #[arg(long, default_value_t = drover_core::triage::MAX_AGE_DAYS)]
         days: u64,
     },
-    /// File a bug-tagged digest line as its own issue and queue it
+    #[command(about = "File a bug-tagged digest line as its own issue and queue it")]
     Promote {
         repo: String,
         #[arg(long)]
         line: String,
     },
-    /// Gather stray `follow-up …` issues into the follow-ups digest
+    #[command(about = "Gather stray `follow-up …` issues into the follow-ups digest")]
     Gather { repo: String },
 }
 
 #[derive(Subcommand)]
 enum LessonsCmd {
-    /// Lint the rules and lessons (exit 1 on a problem); with --run, run their checks too
+    #[command(about = "Lint the rules and lessons (exit 1 on a problem); with --run, run their checks too")]
     Check {
-        /// Repo root
+        #[arg(help = "Repo root")]
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// Also run each rule's check command with `sh -c` at the root, as you: only on a repo you trust
+        #[arg(help = "Also run each rule's check command with `sh -c` at the root, as you: only on a repo you trust")]
         #[arg(long)]
         run: bool,
     },
@@ -407,30 +421,34 @@ enum LessonsCmd {
 
 #[derive(Subcommand)]
 enum TimerCmd {
-    /// Write and load each job; idempotent. A job file with other contents is kept unless `--force`
+    #[command(about = "Write and load each job; idempotent. A job file with other contents is kept unless `--force`")]
     Install {
         #[arg(long)]
         force: bool,
     },
-    /// Each job's files against this build, and whether it is loaded (exit 1 when one is not current)
+    #[command(
+        about = "Each job's files against this build, and whether it is loaded (exit 1 when one is not current)"
+    )]
     Status,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliFileKind {
-    /// An idea bigger than one PR: an architect issue queued by its share of the goal
+    #[value(help = "An idea bigger than one PR: an architect issue queued by its share of the goal")]
     Idea,
-    /// A feature removal proposal (`shrink` only): unqueued `proposal:` issue plus owner ask `[queue it] [keep it]`
+    #[value(
+        help = "A feature removal proposal (`shrink` only): unqueued `proposal:` issue plus owner ask `[queue it] [keep it]`"
+    )]
     Removal,
-    /// A failing repro / counterexample found by `bug-tests` or `invariants`, queued at the front
+    #[value(help = "A failing repro / counterexample found by `bug-tests` or `invariants`, queued at the front")]
     Counterexample,
 }
 
 #[derive(Subcommand)]
 enum RatchetCmd {
-    /// Each ratchet job of a repo: its skip line, or each metric's held value
+    #[command(about = "Each ratchet job of a repo: its skip line, or each metric's held value")]
     Ls { repo: String },
-    /// Measure a job's metrics in a checkout (default: this directory); records nothing
+    #[command(about = "Measure a job's metrics in a checkout (default: this directory); records nothing")]
     Measure {
         repo: String,
         #[arg(long)]
@@ -440,14 +458,14 @@ enum RatchetCmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// File from a ratchet job's issue (`--kind idea`, `--kind removal`, or `--kind counterexample`)
+    #[command(about = "File from a ratchet job's issue (`--kind idea`, `--kind removal`, or `--kind counterexample`)")]
     File {
         repo: String,
-        /// The ratchet job's issue this lane works
+        #[arg(help = "The ratchet job's issue this lane works")]
         from: u64,
         #[arg(long, value_enum)]
         kind: CliFileKind,
-        /// The idea's estimated share of the goal: `40x`, `50%` or `all` (required for `--kind idea`)
+        #[arg(help = "The idea's estimated share of the goal: `40x`, `50%` or `all` (required for `--kind idea`)")]
         #[arg(long)]
         share: Option<String>,
         #[arg(long)]
@@ -455,65 +473,67 @@ enum RatchetCmd {
         #[arg(long)]
         body_file: PathBuf,
     },
-    /// Measure bug-test coverage or surviving mutants in a checkout (default: `.`)
+    #[command(about = "Measure bug-test coverage or surviving mutants in a checkout (default: `.`)")]
     Bugs {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// Optional repo name: count only tests linked to merged bug/`repro` issues in drover's event log
+        #[arg(help = "Optional repo name: count only tests linked to merged bug/`repro` issues in drover's event log")]
         #[arg(long)]
         repo: Option<String>,
-        /// Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)
+        #[arg(help = "Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)")]
         #[arg(long)]
         lang: Option<String>,
-        /// Count surviving mutants in `.gatekeeper/baseline/rust-mutants.txt` instead of bug tests
+        #[arg(help = "Count surviving mutants in `.gatekeeper/baseline/rust-mutants.txt` instead of bug tests")]
         #[arg(long)]
         mutants: bool,
     },
-    /// Measure `[law]` gates, Kani proofs, or property tests in a checkout (default: `.`)
+    #[command(about = "Measure `[law]` gates, Kani proofs, or property tests in a checkout (default: `.`)")]
     Invariants {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// What to count: `laws`, `kani`, `proptest`, or `all`
+        #[arg(help = "What to count: `laws`, `kani`, `proptest`, or `all`")]
         #[arg(long, default_value = drover_core::ratchet::invariants::DEFAULT_KIND)]
         kind: String,
-        /// Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)
+        #[arg(help = "Language filter (`rust`, `ts`, `swift`, `python`, `go`, `any`)")]
         #[arg(long)]
         lang: Option<String>,
-        /// Audit law and Kani execution in a Gatekeeper report relative to the checkout
+        #[arg(help = "Audit law and Kani execution in a Gatekeeper report relative to the checkout")]
         #[arg(long, value_name = "REPORT", num_args = 0..=1, default_missing_value = drover_core::ratchet::evidence::DEFAULT_REPORT)]
         evidence: Option<PathBuf>,
     },
-    /// Show stored setup gaps (or run a live scan with `--scan` / `--items`)
+    #[command(about = "Show stored setup gaps (or run a live scan with `--scan` / `--items`)")]
     Setup {
         #[arg(long)]
         repo: Option<String>,
-        /// Run a live scan of the checkout and record a `setup-scanned` event
+        #[arg(help = "Run a live scan of the checkout and record a `setup-scanned` event")]
         #[arg(long)]
         scan: bool,
-        /// Run a live scan and print one JSON `{item, report, fleet?}` line per required gap
+        #[arg(help = "Run a live scan and print one JSON `{item, report, fleet?}` line per required gap")]
         #[arg(long)]
         items: bool,
-        /// Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)
+        #[arg(help = "Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)")]
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Scrub and analyze HAR captures in a directory (deletes raw HARs; optionally files repro bugs)
+    #[command(about = "Scrub and analyze HAR captures in a directory (deletes raw HARs; optionally files repro bugs)")]
     Har {
-        /// Configured repository name
+        #[arg(help = "Configured repository name")]
         repo: String,
-        /// Directory containing `<screen>.har` files
+        #[arg(help = "Directory containing `<screen>.har` files")]
         #[arg(long)]
         dir: PathBuf,
-        /// Slow request threshold in milliseconds (default: 800)
+        #[arg(help = "Slow request threshold in milliseconds (default: 800)")]
         #[arg(long)]
         slow_ms: Option<u64>,
-        /// Allowed host(s) for unknown-host checks (may be repeated)
+        #[arg(help = "Allowed host(s) for unknown-host checks (may be repeated)")]
         #[arg(long)]
         allow_host: Vec<String>,
-        /// File unsafe/N+1/unbounded findings as deduped `--repro` bugs on `repo` (security findings are held locally on public GitHub trackers)
+        #[arg(
+            help = "File unsafe/N+1/unbounded findings as deduped `--repro` bugs on `repo` (security findings are held locally on public GitHub trackers)"
+        )]
         #[arg(long)]
         file: bool,
-        /// Delete scrubbed `.har` files instead of keeping redacted copies on disk
+        #[arg(help = "Delete scrubbed `.har` files instead of keeping redacted copies on disk")]
         #[arg(long)]
         delete_after: bool,
     },
@@ -521,17 +541,19 @@ enum RatchetCmd {
 
 #[derive(Subcommand)]
 enum SetupCmd {
-    /// Scan a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned`
+    #[command(
+        about = "Scan a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned`"
+    )]
     Scan {
         repo: String,
-        /// Print one JSON `{item, report, fleet?}` line per required gap
+        #[arg(help = "Print one JSON `{item, report, fleet?}` line per required gap")]
         #[arg(long)]
         items: bool,
-        /// Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)
+        #[arg(help = "Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)")]
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Show stored setup gaps from the last `setup-scanned` event (read-only)
+    #[command(about = "Show stored setup gaps from the last `setup-scanned` event (read-only)")]
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -540,42 +562,46 @@ enum SetupCmd {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum BenchCmd {
-    /// Measure mean ms per `DroverService::status()` call over a deterministic in-memory fleet
+    #[command(about = "Measure mean ms per `DroverService::status()` call over a deterministic in-memory fleet")]
     Status {
-        /// Output milliseconds per call (default unit; accepted explicitly for recipe readability)
+        #[arg(help = "Output milliseconds per call (default unit; accepted explicitly for recipe readability)")]
         #[arg(long)]
         ms: bool,
-        /// Number of status iterations to average
+        #[arg(help = "Number of status iterations to average")]
         #[arg(long, default_value_t = drover_core::ratchet::bench::DEFAULT_STATUS_ITERS)]
         iters: u32,
     },
-    /// Run idle `drive_now` passes over a deterministic in-memory fleet and print peak RSS memory (MiB)
+    #[command(
+        about = "Run idle `drive_now` passes over a deterministic in-memory fleet and print peak RSS memory (MiB)"
+    )]
     IdlePass {
-        /// Output peak resident memory in MiB (default unit; accepted explicitly for recipe readability)
+        #[arg(help = "Output peak resident memory in MiB (default unit; accepted explicitly for recipe readability)")]
         #[arg(long)]
         peak_mb: bool,
-        /// Number of idle drive passes to run
+        #[arg(help = "Number of idle drive passes to run")]
         #[arg(long, default_value_t = drover_core::ratchet::bench::DEFAULT_IDLE_PASSES)]
         passes: u32,
-        /// Internal child mode invoked under `/usr/bin/time -l` on macOS to measure true peak RSS
+        #[arg(help = "Internal child mode invoked under `/usr/bin/time -l` on macOS to measure true peak RSS")]
         #[arg(long, hide = true)]
         inner: bool,
     },
-    /// Time a build or test command's wall-clock duration in milliseconds
+    #[command(about = "Time a build or test command's wall-clock duration in milliseconds")]
     Wall {
-        /// Untimed shell prep command run via `sh -c` before starting the timer
+        #[arg(help = "Untimed shell prep command run via `sh -c` before starting the timer")]
         #[arg(long)]
         prep: Option<String>,
-        /// Warm Cargo dependencies and clean only workspace packages before timing
+        #[arg(help = "Warm Cargo dependencies and clean only workspace packages before timing")]
         #[arg(long)]
         clean_rust_workspace: bool,
-        /// Install JS/TS dependencies with the detected package manager before timing (cached via `node_modules` stamp)
+        #[arg(
+            help = "Install JS/TS dependencies with the detected package manager before timing (cached via `node_modules` stamp)"
+        )]
         #[arg(long)]
         pm_install: bool,
-        /// Run `<detected package manager> run <script>` when defined in `package.json`
+        #[arg(help = "Run `<detected package manager> run <script>` when defined in `package.json`")]
         #[arg(long)]
         pm_script: Option<String>,
-        /// Command and arguments to time (after `--`)
+        #[arg(help = "Command and arguments to time (after `--`)")]
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -583,12 +609,14 @@ enum BenchCmd {
 
 #[derive(Subcommand)]
 enum JobsCmd {
-    /// List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`, then configured jobs)
+    #[command(
+        about = "List every job of one or all repos (built-in `nightly`, `rethink`, `hotspots`, `setup`, `speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`, then configured jobs)"
+    )]
     Ls {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Run due jobs now
+    #[command(about = "Run due jobs now")]
     Run {
         #[arg(long)]
         repo: Option<String>,
@@ -599,15 +627,15 @@ enum JobsCmd {
 
 #[derive(Subcommand)]
 enum BackupCmd {
-    /// Write ~/.config/drover/backup/litestream.yml
+    #[command(about = "Write ~/.config/drover/backup/litestream.yml")]
     Install,
-    /// Stream drover.db + `extra_dbs` to R2 with SSE-C encryption
+    #[command(about = "Stream drover.db + `extra_dbs` to R2 with SSE-C encryption")]
     Stream,
 }
 
 #[derive(Subcommand)]
 enum QueueCmd {
-    /// Inspect an interrupted integration merge. With --apply, restore the normal fix request.
+    #[command(about = "Inspect an interrupted integration merge. With --apply, restore the normal fix request")]
     ResumeConflict {
         repo: String,
         issue: u64,
@@ -623,14 +651,15 @@ enum QueueCmd {
     Add {
         repo: String,
         issue: u64,
-        /// Adopt an existing open same-repo PR targeting the repo's integration branch
+        #[arg(help = "Adopt an existing open same-repo PR targeting the repo's integration branch")]
         #[arg(long, conflicts_with = "spike")]
         from_pr: Option<u64>,
-        /// Run the issue as a spike: a time-boxed lane on `wip/spike-<slug>` with no gates, review or PR. It ends
-        /// with a findings note on the issue and one promote-or-drop ask; its code is never merged.
+        #[arg(
+            help = "Run the issue as a spike: a time-boxed lane on `wip/spike-<slug>` with no gates, review or PR. It ends with a findings note on the issue and one promote-or-drop ask; its code is never merged"
+        )]
         #[arg(long, conflicts_with = "from_pr")]
         spike: bool,
-        /// The spike's time box (`2h`, `90m`, or seconds); default: the repo's `spike_timebox_secs` (2h).
+        #[arg(help = "The spike's time box (`2h`, `90m`, or seconds); default: the repo's `spike_timebox_secs` (2h)")]
         #[arg(long, requires = "spike", value_parser = drover_core::spike::parse_timebox)]
         spike_timebox: Option<u64>,
     },
@@ -680,7 +709,7 @@ enum PrsCmd {
         repo: String,
         number: u64,
     },
-    /// Replace a pull request's body and/or title on the host
+    #[command(about = "Replace a pull request's body and/or title on the host")]
     Edit {
         repo: String,
         number: u64,
@@ -688,11 +717,11 @@ enum PrsCmd {
         title: Option<String>,
         #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
-        /// Read the new body from this file
+        #[arg(help = "Read the new body from this file")]
         #[arg(long)]
         body_file: Option<PathBuf>,
     },
-    /// Mark a draft pull request ready for review on the host
+    #[command(about = "Mark a draft pull request ready for review on the host")]
     Ready {
         repo: String,
         number: u64,
@@ -889,7 +918,6 @@ fn run_ratchet_invariants(
     )
 }
 
-/// `3h`, `2d`: a short age for `drover waiting`.
 fn age(secs: i64) -> String {
     match secs {
         s if s < 3600 => format!("{}m", s / 60),
@@ -963,7 +991,6 @@ fn print_clean(rep: &drover_core::clean::CleanReport) {
     }
 }
 
-/// This binary, resolved through symlinks: what the jobs run and `self-update` replaces.
 fn this_exe() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
 }
@@ -1364,8 +1391,6 @@ fn parse_fast_events(
     })
 }
 
-/// Lightweight argument parser for hot CLI commands that avoids constructing the full `clap` command AST.
-/// Returns `None` on `--help`, unknown subcommands/flags, or invalid syntax so `clap` handles them identically.
 fn parse_fast_path(args: &[String]) -> Option<FastCmd> {
     if args.is_empty()
         || args
@@ -1550,7 +1575,6 @@ fn execute_fast_cmd(cmd: FastCmd) -> Result<()> {
 #[cold]
 #[inline(never)]
 fn parse_clap_cli() -> Result<Cli> {
-    // `drover <version> (<sha>)`: `self-update` reads the commit back from a downloaded binary.
     let version: &'static str = drover_core::version_line().leak();
     Ok(Cli::from_arg_matches(&Cli::command().version(version).get_matches())?)
 }
@@ -1659,7 +1683,6 @@ fn main() -> Result<()> {
 
     let cfg = load_config(&cfg_path)?;
     let (bind_default, ui_dir_default) = (cfg.bind.clone(), cfg.ui_dir.clone());
-    // Neither opens the state DB: a self-update must not migrate it before the new build is checked.
     match cli.cmd {
         Cmd::Heavy { sub: HeavyCmd::Status } if cfg.heavy_commands => {
             return print_json(&drover_core::heavy::HeavySlots::snapshot(&cfg)?);
@@ -2470,7 +2493,6 @@ mod tests {
     fn ratchet_har_validates_repo_and_dir_before_scrubbing() -> anyhow::Result<()> {
         let fx = setup_har_fixture("val")?;
 
-        // Unknown repo must fail BEFORE touching any HAR files in --dir.
         let bad_repo = super::handle_ratchet_har(
             &fx.svc,
             &har_opts("unknown-repo", fx.har_dir.clone(), Vec::new(), true),
@@ -2483,7 +2505,6 @@ mod tests {
             "raw HAR must not be scrubbed/deleted when repo is invalid"
         );
 
-        // Missing --dir must fail instead of silently succeeding with 0 requests.
         let missing_dir = super::handle_ratchet_har(
             &fx.svc,
             &har_opts("demo", fx.root.join("does-not-exist"), Vec::new(), false),
@@ -2491,7 +2512,6 @@ mod tests {
         );
         assert!(missing_dir.is_err(), "missing --dir must be rejected");
 
-        // Regular file passed as --dir must fail and leave the file untouched.
         let file_as_dir =
             super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_file.clone(), Vec::new(), true), true);
         assert!(file_as_dir.is_err(), "non-directory --dir must be rejected");
@@ -2501,7 +2521,6 @@ mod tests {
             "file passed to --dir must not be mutated"
         );
 
-        // Valid configured repo + valid directory succeeds and scrubs secrets.
         let valid = har_opts("demo", fx.har_dir.clone(), vec!["app.example".into()], false);
         super::handle_ratchet_har(&fx.svc, &valid, true)?;
         let scrubbed = std::fs::read_to_string(&fx.har_file)?;
@@ -2719,7 +2738,6 @@ mod tests {
 
     const COMMANDS_DOC: &str = include_str!("../../../docs/commands.md");
 
-    /// Every subcommand path (`drover queue add`, `drover serve`, …) the CLI accepts.
     fn command_paths() -> Vec<String> {
         let mut paths = Vec::new();
         for cmd in Cli::command().get_subcommands() {
@@ -2837,7 +2855,6 @@ mod tests {
             if apply {
                 args.push("--apply");
             }
-            // The `queue ls` fast path must leave this subcommand to clap.
             let tail: Vec<String> = args.iter().skip(1).map(|s| (*s).to_string()).collect();
             assert_eq!(super::parse_fast_path(&tail), None);
             for global in [["--json", "queue"], ["--config=/tmp/d.toml", "queue"]] {

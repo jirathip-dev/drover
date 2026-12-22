@@ -29,16 +29,12 @@ mod ci;
 mod owner;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
-/// Short TTL for cached per-repo open PR lists read by `status`, avoiding repeated slow host calls (such as `gh`
-/// on GitHub) across UI/API polls while still picking up external PR changes quickly. Drive ticks refresh the cache
-/// directly and PR mutations invalidate it immediately.
 const OPEN_PRS_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct OpenPrsCache {
     gen: u64,
     entries: HashMap<String, (Instant, Arc<[HostPr]>)>,
-    /// `(config_gen, earliest_expiry)` when every active repo in `config_gen` is known fresh in `entries`.
     all_fresh_for_config_gen: Option<(u64, Instant)>,
 }
 
@@ -48,14 +44,13 @@ enum ListedAccounts {
 }
 
 enum OpenPrsFetch {
-    /// Every active (non-paused) repo's open PRs are fresh in `cached_open_prs` at generation `gen`.
-    CachedHit { gen: u64 },
-    /// Missing repos were fetched and stored into `cached_open_prs` at generation `gen`.
+    CachedHit {
+        gen: u64,
+    },
     CachedFresh {
         gen: u64,
         map: HashMap<String, Arc<[HostPr]>>,
     },
-    /// At least one repo was fetched uncached (e.g. TTL=0, concurrent invalidation, or partial host error).
     Uncached(HashMap<String, Arc<[HostPr]>>),
 }
 
@@ -72,7 +67,6 @@ enum OpenPrsCacheLookup {
 
 struct ConfigState {
     config: Arc<Config>,
-    /// Shared by scheduling snapshots, including across pause/resume config updates.
     schedule: Arc<Schedule>,
     configured_providers: Arc<[String]>,
     gen: u64,
@@ -99,14 +93,11 @@ struct StatusProjectionKey {
     done_hours: u64,
 }
 
-/// Materialized CQRS read projection for [`DroverService::status_with_done_hours`], shared across polls via `Arc`.
 struct StatusProjection {
     gen: u64,
     key: StatusProjectionKey,
-    /// Writer connection's `(total_changes, data_version)` at build/update time, enabling O(1) write-through.
     writer_version: Option<(u64, i64)>,
     built_at_now: i64,
-    /// Inclusive upper bound on `now` while `recent_done` remains exact (`None` when `recent_done` is empty).
     recent_done_valid_until: Option<i64>,
     repos: SharedSlice<RepoStatus>,
     queue_items: SharedSlice<QueueEntry>,
@@ -116,7 +107,6 @@ struct StatusProjection {
     active_accounts: BTreeMap<String, String>,
 }
 
-/// Single-row write-through delta applied incrementally to [`StatusProjection`] without re-scanning SQLite.
 enum ProjectionDelta {
     AppendEvent(EventRecord),
     QueueUpserted {
@@ -141,7 +131,6 @@ enum ProjectionDelta {
     },
 }
 
-/// Pre-encoded JSON payload for `/api/v1/status`, reused across polls with zero `serde_json` work.
 struct CachedStatusJson {
     proj_gen: u64,
     done_hours: u64,
@@ -150,7 +139,6 @@ struct CachedStatusJson {
     active_lanes: Vec<LaneInfo>,
     accounts: Vec<AccountSummary>,
     bytes: Arc<[u8]>,
-    /// Byte offset of `,"heavy":...` in `bytes` so a `now`-only tick splices `{"now":<ts>` without re-serializing.
     tail_offset: Option<usize>,
 }
 
@@ -169,15 +157,13 @@ fn configured_providers_of(cfg: &Config) -> Arc<[String]> {
     Arc::from(set.into_iter().collect::<Vec<_>>())
 }
 
-/// A bare file name: not empty, no path separator, NUL, or leading dot (so never `.` or `..`).
 fn is_plain_file_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
 }
 
 pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Send + Sync>;
 
-/// Asked to run a drive tick soon: `(repo, reason)`, `None` for every repo. The daemon installs one so a change
-/// made through the service (an answered ask, a new queue entry) is acted on without waiting for the next tick.
+/// Asked to run a drive tick soon: `(repo, reason)`, `None` for every repo. The daemon installs one so a change made through the service (an answered ask, a new queue entry) is acted on without waiting for the next tick.
 pub type KickHook = Arc<dyn Fn(Option<&str>, &str) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +174,6 @@ struct RatchetRequest {
 }
 
 impl RatchetRequest {
-    /// Whether `self` already subsumes `other` (same or fleet-wide repo scope, equal or stronger `force`).
     fn covers(&self, other: &Self) -> bool {
         let scope_ok = self.repo.is_none() || self.repo == other.repo;
         scope_ok && (self.force || !other.force)
@@ -204,9 +189,6 @@ struct RatchetWorker {
 }
 
 impl RatchetWorker {
-    /// Queue `req` deduplicated by `(repo, force)` ignoring `actor`:
-    /// skip if already covered by the in-flight request or a pending one, upgrade a matching `repo` entry's `force`,
-    /// and drop narrower pending entries covered by `None`.
     fn enqueue(&mut self, req: RatchetRequest) {
         if self.active_request.as_ref().is_some_and(|a| a.covers(&req)) {
             return;
@@ -243,13 +225,8 @@ fn job_worktree_repo_and_dir(work_dir: &Path, wt_path: &Path) -> Option<(String,
 
 #[derive(Debug, Default)]
 struct JobRuntimeState {
-    /// `(repo, job)` pairs currently executing in-process (manual single-job runs and scheduled job runs).
-    /// Value is `true` when the entry holds one of the repo's `max_job_lanes` agent-job slots.
     running: HashMap<(String, String), bool>,
-    /// Normalized `(repo, lowercase job_worktree_dir)` keys held by active non-job readers (e.g. `setup_scan`),
-    /// with their original `dir_name` and reference count.
     pinned_worktrees: HashMap<(String, String), (String, usize)>,
-    /// Normalized `(repo, lowercase job_worktree_dir)` keys currently being evicted by `housekeep`.
     evicting_worktrees: HashSet<(String, String)>,
 }
 
@@ -289,60 +266,32 @@ pub struct DroverService {
     config: RwLock<ConfigState>,
     config_path: Option<PathBuf>,
     store: Arc<Mutex<Store>>,
-    /// Path for lazily opening the query-only read connection on first read (`None` for `:memory:` stores).
     read_store_path: Option<PathBuf>,
-    /// Query-only connection for read-only endpoints so they never contend with `store` writes.
-    /// Opened lazily on first read so write-only CLI commands (e.g. `drover drive`) never allocate a second
-    /// SQLite connection or page cache.
     read_store: OnceLock<Option<Mutex<Store>>>,
     lanes: Arc<dyn LaneRunner>,
     worktrees: Arc<dyn WorktreeManager>,
     host_factory: HostFactory,
     cached_hosts: Mutex<HashMap<String, Arc<dyn RepoHost>>>,
-    /// Per-repo open PR snapshot cache shared between drive ticks and `status` polls.
     cached_open_prs: Mutex<OpenPrsCache>,
     open_prs_cache_ttl: Duration,
-    /// Materialized CQRS read projection for `status_with_done_hours`, invalidated by store/config/PR generations.
     status_projection: Mutex<Option<Arc<StatusProjection>>>,
-    /// Monotonic generation assigned to each materialized or incrementally updated `StatusProjection`.
     projection_gen: AtomicU64,
-    /// Count of full SQLite projection rebuilds (observable in tests to verify O(1) write-through).
     projection_rebuilds: AtomicU64,
-    /// Pre-serialized `/api/v1/status` JSON payload keyed by `(proj_gen, done_hours, live fields)`.
     status_json_cache: Mutex<Option<CachedStatusJson>>,
-    /// In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
-    /// takes the write lock once initialized.
     cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
-    /// Send pushes on the calling thread instead of a background one (tests).
     push_inline: bool,
-    /// Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
     drive_lock: Option<PathBuf>,
     ci: ci::Slot,
     kick_hook: RwLock<Option<KickHook>>,
-    /// Serializes ratchet measurement runs within one service instance so concurrent ticks or API calls never distort
-    /// timings (also covers in-memory test stores that have no lock file).
     ratchet_run_lock: Mutex<()>,
-    /// Advisory lock file serializing ratchet measurement runs across processes sharing `state_db` (CLI vs daemon).
-    /// `None` for in-memory stores.
     ratchet_lock: Option<PathBuf>,
-    /// Coordinates non-blocking background ratchet passes queued by HTTP/MCP `run_jobs`.
     ratchet_worker: Mutex<RatchetWorker>,
-    /// Notified whenever the active background ratchet worker clears `active_worker`.
     ratchet_worker_done: Condvar,
-    /// In-process running jobs, pinned job worktrees, and active housekeeping worktree evictions.
     job_state: Mutex<JobRuntimeState>,
-    /// Notified whenever `housekeep` finishes evicting a job worktree and clears `evicting_worktrees`.
     worktree_eviction_done: Condvar,
-    /// Serializes agent job-lane listing, harvesting, `max_job_lanes` checks, and spawning so concurrent manual
-    /// triggers and scheduled ticks cannot race past `max_job_lanes`.
     job_lane_lock: Mutex<()>,
-    /// Incremented after an agent job lane spawns (before recording its `spawned` event or dropping its
-    /// `running` slot) so concurrent `begin_single_job`, `list_jobs_status`, and `housekeep` calls re-list Shed
-    /// lanes instead of acting on an ABA stale snapshot.
     job_lane_gen: AtomicU64,
-    /// Directory holding cross-process advisory lock files for job reservations, worktree eviction coordination,
-    /// and job-lane serialization (`<work_dir>/.job-locks` in production and custom-`work_dir` tests).
     job_locks_root: Option<PathBuf>,
 }
 
@@ -460,8 +409,7 @@ impl DroverService {
         }
     }
 
-    /// Ask for a drive tick of `repo` (every repo for `None`) soon. Without a hook (CLI, tests) nothing happens:
-    /// the next tick picks the change up.
+    /// Ask for a drive tick of `repo` (every repo for `None`) soon. Without a hook (CLI, tests) nothing happens: the next tick picks the change up.
     pub fn kick(&self, repo: Option<&str>, reason: &str) {
         let hook = self.kick_hook.read().ok().and_then(|g| g.clone());
         if let Some(hook) = hook {
@@ -474,8 +422,6 @@ impl DroverService {
         f(&guard)
     }
 
-    /// Run a single-row mutation on `store` and incrementally update any warm [`StatusProjection`] without
-    /// re-scanning SQLite, falling back cleanly to a rebuild if an external writer intervened.
     fn with_store_projected<R>(&self, f: impl FnOnce(&Store) -> Result<(R, Option<ProjectionDelta>)>) -> Result<R> {
         let writer = self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         let has_proj = self
@@ -502,8 +448,6 @@ impl DroverService {
             .as_ref()
     }
 
-    /// [`Self::with_store`] for read-only work: on the query-only connection when there is one, so a drive
-    /// holding `store` through slow checks never stalls it.
     pub(crate) fn with_read_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         let Some(reader) = self.read_store() else {
             return self.with_store(f);
@@ -596,8 +540,6 @@ impl DroverService {
         Ok(arc)
     }
 
-    /// Every configured provider and every Shed provider with at least one signed-in account, read outside the store
-    /// lock; a configured provider Shed can't list shows none.
     fn list_accounts_with_providers(&self, configured: &Arc<[String]>) -> ListedAccounts {
         let all = self.lanes.all_accounts().unwrap_or_default();
         if all.is_empty() {
@@ -619,10 +561,6 @@ impl DroverService {
         self.status_with_done_hours(DEFAULT_DONE_HOURS)
     }
 
-    /// Pre-serialized JSON bytes for `/api/v1/status` with `recent_done` covering `done_hours`.
-    ///
-    /// Reuses cached bytes across polls when the materialized projection and live lane/account fields are
-    /// unchanged, splicing only the leading `"now":<ts>` prefix when the unix timestamp ticks.
     pub fn status_json_with_done_hours(&self, done_hours: u64) -> Result<Arc<[u8]>> {
         let (proj_gen, snap) = self.status_with_projection(done_hours)?;
         let Some(proj_gen) = proj_gen else {
@@ -941,7 +879,6 @@ impl DroverService {
         drop(reader_guard);
     }
 
-    /// Full daemon status snapshot, with `recent_done` populated for the past `done_hours` hours.
     pub(crate) fn status_with_done_hours(&self, done_hours: u64) -> Result<StatusSnapshot> {
         Ok(self.status_with_projection(done_hours)?.1)
     }
@@ -1033,8 +970,7 @@ impl DroverService {
         self.with_read_store(|s| s.recent_done(repo, done_hours))
     }
 
-    /// Queue `issue` of `repo`, after checking on the host that it is an issue that exists: a PR number or a
-    /// missing issue is refused, so a typo never becomes a lane.
+    /// Queue `issue` of `repo`, after checking on the host that it is an issue that exists: a PR number or a missing issue is refused, so a typo never becomes a lane.
     pub fn queue_add(&self, repo: &str, issue: u64, actor: &str) -> Result<QueueEntry> {
         let _ = self.read_cfg()?.repo(repo)?;
         let hi = self.verified_issue(repo, issue)?;
@@ -1052,8 +988,6 @@ impl DroverService {
         Ok(entry)
     }
 
-    /// Queue `issue` of `repo` at top priority (ahead of regular backlog items) using metadata already returned by
-    /// the host, emitting a `queued` event and kicking drive.
     pub(crate) fn queue_add_front_known(
         &self,
         repo: &str,
@@ -1076,9 +1010,7 @@ impl DroverService {
         Ok(entry)
     }
 
-    /// Queue `issue` of `repo` as a spike (drover#2): a time-boxed lane on `wip/spike-<slug>` that answers the
-    /// question in the issue body, with no gates, review or PR. `timebox_secs` overrides the repo's
-    /// `spike_timebox_secs` (default 2h).
+    /// Queue `issue` of `repo` as a spike (drover#2): a time-boxed lane on `wip/spike-<slug>` that answers the question in the issue body, with no gates, review or PR.
     pub fn queue_add_spike(
         &self,
         repo: &str,
@@ -1108,9 +1040,6 @@ impl DroverService {
     }
 
     /// Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
-    ///
-    /// Refuses closed/merged PRs, fork or unverified head-repository PRs, spike branches, PRs linked to a different
-    /// issue, and PRs whose `base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
     pub fn queue_add_from_pr(&self, repo: &str, issue: u64, pr_number: u64, actor: &str) -> Result<QueueEntry> {
         let cfg = self.read_cfg()?.repo(repo)?.clone();
         let hi = self.verified_issue(repo, issue)?;
@@ -1126,12 +1055,8 @@ impl DroverService {
         Ok(entry)
     }
 
-    /// `issue` as the host has it, refused when it is a PR (every host numbers issues and PRs in one sequence, so
-    /// a PR at that number means there is no issue there) or when the host has no such issue.
     pub(crate) fn verified_issue(&self, repo: &str, issue: u64) -> Result<HostIssue> {
         let host = self.host(repo)?;
-        // From the full PR list, not `get_pr`: a failed `get_pr` can't tell "no PR there" from a host blip, and
-        // a blip must refuse rather than let a PR number through.
         let prs = host
             .list_prs(false)
             .map_err(|e| anyhow!("{repo}#{issue}: can't list PRs to rule out a PR number ({e:#})"))?;
@@ -1145,8 +1070,7 @@ impl DroverService {
             .map_err(|e| anyhow!("{repo}#{issue}: no such issue on the host ({e:#})"))
     }
 
-    /// `drover land pause|resume`: hold or release PR merges for `repo`, or fleet-wide for `None`. Lanes (impl,
-    /// checks, review, fix) keep working; a ready PR waits at its merge. Returns the holds in place afterwards.
+    /// `drover land pause|resume`: hold or release PR merges for `repo`, or fleet-wide for `None`. Lanes (impl, checks, review, fix) keep working; a ready PR waits at its merge. Returns the holds in place afterwards.
     pub fn land_set_paused(
         &self,
         repo: Option<&str>,
@@ -1171,9 +1095,7 @@ impl DroverService {
         Ok(holds)
     }
 
-    /// `drover amend`: add (or with `replace`, set) an owner note on a queued or in-flight issue. The note goes
-    /// into the issue body's `## Amendments`, the entry's owner notes (every later impl/fix prompt), and the
-    /// issue's live lane when it has one.
+    /// `drover amend`: add (or with `replace`, set) an owner note on a queued or in-flight issue.
     pub fn amend(&self, repo: &str, issue: u64, text: &str, replace: bool, actor: &str) -> Result<AmendReport> {
         let _ = self.read_cfg()?.repo(repo)?;
         let text = text.trim();
@@ -1187,10 +1109,8 @@ impl DroverService {
         let line = amend::amendment_line(&civil_date(Store::now_ts()), text);
         let host = self.host(repo)?;
         let hi = host.get_issue(issue)?;
-        // Both edits skip a line already there, so a retry after a failed local save adds nothing twice.
         host.edit_issue_body(issue, &amend::amend_body(&hi.body, &line, replace))?;
 
-        // Re-read inside the write: drive may have moved the stage, lane or PR during the host calls above.
         let (notes, entry_lane) = self
             .with_store(|s| {
                 s.queue_update_workflow(repo, issue, |fresh, wf| {
@@ -1238,7 +1158,6 @@ impl DroverService {
     pub fn waiting(&self, repo: Option<&str>) -> Result<Vec<WaitRow>> {
         let cfg_all = self.read_cfg()?;
         let targets = cfg_all.target_repos(repo)?;
-        // An empty list would read every live lane as gone, so a shed outage is an error, not "Ready".
         let lanes = self
             .lanes
             .list_lanes(None)
@@ -1276,7 +1195,6 @@ impl DroverService {
     /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees, setup gaps).
     pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
         let cfg_all = self.read_cfg()?;
-        // Only the queue/setup read holds the read store: the checks take seconds and drive, the API and amend need it.
         let (entries, setup) = self.with_read_store(|s| {
             let entries = s.queue_list(None, true)?;
             let setup = crate::setup_scan::snapshot_from_store(s, &cfg_all, None)?;
@@ -1346,9 +1264,7 @@ impl DroverService {
         self.lanes.read_lane(name, lines)
     }
 
-    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a
-    /// partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a
-    /// `lane-stopped` workflow event.
+    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
@@ -1356,7 +1272,6 @@ impl DroverService {
             ));
         }
         let mut target = self.resolve_lane_target(name);
-        // Detach and park before Shed emits Reply/Exited so a woken drive tick never harvests or respawns the lane.
         let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
         if let Err(err) = self.lanes.stop_lane(name) {
             if let Some(ref snap) = stopped {
@@ -1384,9 +1299,7 @@ impl DroverService {
         })
     }
 
-    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, remove any raw HAR captures left behind, clear its
-    /// queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed`
-    /// workflow event.
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, remove any raw HAR captures left behind, clear its queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
@@ -1420,7 +1333,6 @@ impl DroverService {
         store_res
     }
 
-    /// Best-effort lookup of `(repo, issue, role, cwd)` for a lane from Shed labels or active queue rows.
     fn resolve_lane_target(&self, name: &str) -> LaneTarget {
         let mut target = LaneTarget::default();
         if let Ok(lanes) = self.lanes.list_lanes(None) {
@@ -1442,7 +1354,6 @@ impl DroverService {
         target
     }
 
-    /// Remove any raw HAR captures left by a manually stopped or killed lane so credentials never persist on disk.
     fn cleanup_terminated_lane_hars(&self, name: &str, target: &LaneTarget) {
         let is_verify = target.role.as_deref() == Some("verify") || name.ends_with("-verify");
         let fallback_cwd = if target.cwd.is_none() {
@@ -1486,9 +1397,7 @@ impl DroverService {
         self.with_read_store(|s| s.list_asks(repo, open_only))
     }
 
-    /// The bytes of image `name` attached to ask `id`, or `None` when the ask has no such image. Only a file the ask
-    /// lists is ever read, matched by exact file name, so `name` can never reach outside it (no `/`, `..` or
-    /// symlinks).
+    /// The bytes of image `name` attached to ask `id`, or `None` when the ask has no such image. Only a file the ask lists is ever read, matched by exact file name, so `name` can never reach outside it (no `/`, `..` or symlinks).
     pub fn ask_image(&self, id: &str, name: &str) -> Result<Option<Vec<u8>>> {
         if !is_plain_file_name(name) {
             return Ok(None);
@@ -1543,9 +1452,6 @@ impl DroverService {
         Ok(ask)
     }
 
-    /// For a drive-owned open `pr-adopt` ask, verify that a non-park / non-`Start fresh` answer matches one of
-    /// the ask's offered `Adopt PR #N (<branch>)` options and revalidate that PR against live host state using the
-    /// same constraints as `--from-pr`.
     fn validate_pr_adopt_ask_choice(&self, id: &str, choice: &str) -> Result<Option<HostPr>> {
         let maybe = self.with_read_store(|s| {
             Ok(match s.get_ask(id)? {
@@ -1743,9 +1649,7 @@ impl DroverService {
         self.host(repo)?.list_prs(open_only)
     }
 
-    /// Edit PR `pr_number`: `body` replaces its body (kept when `None`), `title` its title. Returns the PR as the
-    /// host has it afterwards (`None` when it could not be read back) and the warnings for what failed after the
-    /// edit: the edit itself is done by then, so a failed read-back or a lost `pr-edit` event is not an error.
+    /// Edit PR `pr_number`: `body` replaces its body (kept when `None`), `title` its title.
     pub fn edit_pr(
         &self,
         repo: &str,
@@ -1785,8 +1689,7 @@ impl DroverService {
         Ok((pr, warnings))
     }
 
-    /// Mark a draft PR ready for review on the host, verify it is no longer a draft, update any matching tracked
-    /// queue entry, and kick drive.
+    /// Mark a draft PR ready for review on the host, verify it is no longer a draft, update any matching tracked queue entry, and kick drive.
     pub fn mark_pr_ready(&self, repo: &str, pr_number: u64, actor: &str) -> Result<()> {
         let _ = self.read_cfg()?.repo(repo)?;
         let host = self.host(repo)?;
@@ -1860,8 +1763,6 @@ impl DroverService {
         Ok(conflict)
     }
 
-    /// Pausing and housekeeping must not race a drive reading the same verdict. A busy drive defers this
-    /// best-effort cleanup to the next tick. Only pass paused targets from the same config snapshot.
     fn harvest_paused(&self, only: Option<&str>, actor: &str) {
         let Ok(_guard) = self.maintenance_guard() else {
             return;
@@ -1899,8 +1800,6 @@ impl DroverService {
         let host = self.host(name)?;
         let mut opened = Vec::new();
         let mut open_prs_snapshot = None;
-        // `drive_repo_with_context` acquires `self.store` only around SQLite operations, never across checks, git,
-        // shed, or host HTTP calls, so concurrent API/MCP writes return immediately.
         let rep = drive_repo_with_context(
             name,
             cfg,
@@ -1926,7 +1825,6 @@ impl DroverService {
                 self.store_open_prs_cache(name, prs);
             }
         }
-        // Push what the drive opened even if it then failed: the next drive would count those asks as seen.
         for ask in &opened {
             self.push_notify(name, PushMessage::for_ask(ask));
         }
@@ -1937,8 +1835,7 @@ impl DroverService {
         self.drive_selected(repo, None, actor, None)
     }
 
-    /// Drive a debounced batch under one fleet lock and slot budget. Repos removed
-    /// since the kick was queued are skipped. Explicit single-repo drives stay strict.
+    /// Drive a debounced batch under one fleet lock and slot budget. Repos removed since the kick was queued are skipped. Explicit single-repo drives stay strict.
     pub fn drive_kicked(&self, names: &BTreeSet<String>, actor: &str) -> Result<Vec<DriveReport>> {
         self.drive_selected(None, Some(names), actor, None)
     }
@@ -1955,7 +1852,6 @@ impl DroverService {
         actor: &str,
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
-        // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
         let drive_guard = self.drive_guard()?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
@@ -2008,7 +1904,6 @@ impl DroverService {
                 Err(err) => self.record_drive_error(name, actor, &err),
             }
         }
-        // Also check on a harvest-only tick, after synchronous checks and completed build lanes.
         drop(disk_wait());
         Ok(reports)
     }
@@ -2018,7 +1913,6 @@ impl DroverService {
         drop(self.append_event(name, None, "drive-error", actor, &detail));
     }
 
-    /// Recheck free space at each admission. A failed sweep holds the rest of this tick only.
     fn drive_disk_gate<'a>(
         &'a self,
         cfg: &'a Config,
@@ -2034,8 +1928,6 @@ impl DroverService {
         }
     }
 
-    /// Account for each real grant before considering another repo, even if a
-    /// later entry in this turn failed. No scheduling lock spans external I/O.
     fn drive_turn(
         &self,
         cfg_all: &Config,
@@ -2081,7 +1973,6 @@ impl DroverService {
         let lane_guard = self.lock_job_lanes();
         let mut listed = self.lanes.list_lanes(None).ok();
         if let Some(all) = &mut listed {
-            // Job lanes belong to no queue entry, so no repo drive below would ever close them.
             match self.harvest_listed_job_lanes_locked(&lane_guard, all, actor) {
                 Ok(closed) if !closed.is_empty() => {
                     let closed_set: HashSet<String> = closed.into_iter().collect();
@@ -2110,7 +2001,6 @@ impl DroverService {
         listed_lanes: Option<&[LaneInfo]>,
         mut rep: DriveReport,
     ) -> DriveReport {
-        // `ui_sync_repo`: git runs outside the store lock, its outcome is logged under it.
         if let Some((dir, synced)) = crate::ui_sync::check(cfg_all, name) {
             match self.with_store(|s| crate::ui_sync::record(s, name, actor, &dir, &synced)) {
                 Ok(line) => rep.actions.extend(line),
@@ -2138,8 +2028,6 @@ impl DroverService {
         rep
     }
 
-    /// Pushes `repo` entering rate-limit or recovery mode, once per entry. `lanes` is `None` when shed couldn't be
-    /// listed: the rate-limit state is then kept as it was, so a hiccup doesn't re-alert an ongoing limit.
     pub(crate) fn push_escalation_alerts(&self, repo: &str, rep: &DriveReport, lanes: Option<&[LaneInfo]>) {
         let limited = lanes.map(|ls| {
             ls.iter()
@@ -2225,7 +2113,6 @@ impl DroverService {
         self.with_read_store(Store::push_subscriptions)
     }
 
-    /// Sends `msg` to every subscription in the background; a no-op when alerts are off or nobody subscribed.
     pub(crate) fn push_notify(&self, repo: &str, msg: PushMessage) {
         let Ok(cfg) = self.read_cfg() else { return };
         let Some(subject) = cfg.push.active_subject().map(str::to_string) else {
@@ -2313,15 +2200,11 @@ impl DroverService {
         crate::mirror_watch::watch_mirrors(self, &gh, repo, actor)
     }
 
-    /// Close finished or stalled scheduled job lanes, then remove orphaned worktrees (never a live lane's or an
-    /// active in-process job's). When shed cannot list lanes, subagent worktree pruning and budget eviction of
-    /// active/job worktrees are skipped so live lanes are never disrupted.
+    /// Close finished or stalled scheduled job lanes, then remove orphaned worktrees (never a live lane's or an active in-process job's).
     pub fn housekeep(&self, actor: &str) -> Result<crate::ops::HousekeepReport> {
         self.housekeep_with_budget_and_hook(actor, None, HousekeepPass::default(), &mut |_| {}, &mut |_| {})
     }
 
-    /// Resume the hourly schedule after a restart. Only the background worker can wait for up to a
-    /// minute across all lock acquisitions. The inventory walk still runs outside the drive lock.
     pub fn housekeep_if_due(&self) -> Result<()> {
         if self.with_store(|store| crate::ops::housekeep_due(store, Store::now_ts()))? {
             let pass = HousekeepPass {
@@ -2365,7 +2248,6 @@ impl DroverService {
         Ok((gen_at_list, Some(cwds), harvested))
     }
 
-    /// The background check's checkout. Its ratchet base counts as the same work.
     fn checking_paths(&self) -> Option<Vec<PathBuf>> {
         let claim = self.ci.current().ok()?;
         let work_dir = &self.read_cfg().ok()?.work_dir;
@@ -2396,7 +2278,6 @@ impl DroverService {
             live_shed_cwds = None;
             crate::disk::Pressure::default()
         };
-        // This snapshot is only a scan optimization. Recheck ownership at each mutation.
         let initial_live_cwds: Option<Vec<PathBuf>> = live_shed_cwds.as_ref().map(|shed_cwds| {
             let mut cwds = shed_cwds.clone();
             let state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2417,7 +2298,6 @@ impl DroverService {
                 return false;
             };
             on_during_evict(wt_path);
-            // A job may have started, committed and finished since the budget pass checked it.
             crate::clean::worktree_hold(wt_path, None).is_none() && crate::ops::evict_idle_worktree(base_clone, wt_path)
         };
         let mut rep = crate::ops::housekeep_with_access(
@@ -2464,7 +2344,6 @@ impl DroverService {
         }
     }
 
-    /// Only a drive holding the lock past `wait` is contention. Opening or locking failures are errors.
     fn housekeep_guard(&self, wait: &mut Duration) -> Result<Turn> {
         let Some(path) = self.drive_lock.as_deref() else {
             return Ok(Turn::Held(None));
@@ -2481,8 +2360,6 @@ impl DroverService {
         })
     }
 
-    /// The caller holds the drive lock. An unreadable reservation defers this candidate. Never hold
-    /// the dispatcher across the inventory walk, budget recounts or job-specific evictions.
     fn evict_checkout(&self, base: &Path, path: &Path, kind: crate::ops::Eviction) -> Result<bool> {
         use crate::ops::Eviction;
         let Some(root) = base.parent() else { return Ok(false) };
@@ -2581,9 +2458,6 @@ impl DroverService {
             };
             drop(state);
 
-            // Re-list Shed lanes after proving no cross-process job held `run.lock` and claiming `evict.lock`:
-            // any agent lane spawned by another process before our claim is guaranteed visible in Shed now, while
-            // any job starting after our claim will wait on `evict.lock` inside `prepare_job_worktree`.
             if self.job_locks_root.is_some() {
                 let Ok(listed) = self.lanes.list_lanes(None) else {
                     return None;
@@ -2602,13 +2476,10 @@ impl DroverService {
         }
     }
 
-    /// Raw Shed lane listing without store enrichment, used under `job_lane_lock` for harvesting and cap checks.
     pub(crate) fn list_raw_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
         self.lanes.list_lanes(repo)
     }
 
-    /// Close finished or stalled scheduled job lanes (`issue == 0`) in `listed`; callers must hold `job_lane_lock`
-    /// across both listing `listed` and calling this so a concurrent spawn cannot replace a finished lane mid-harvest.
     pub(crate) fn harvest_listed_job_lanes_locked(
         &self,
         _lane_guard: &JobLaneLockGuard<'_>,
@@ -2625,7 +2496,6 @@ impl DroverService {
         )
     }
 
-    /// Atomically list lanes and harvest finished or stalled job lanes under `job_lane_lock`.
     pub(crate) fn harvest_job_lanes_now(&self, actor: &str) -> Result<Vec<String>> {
         let lane_guard = self.lock_job_lanes();
         let Ok(listed) = self.lanes.list_lanes(None) else {
@@ -2634,7 +2504,6 @@ impl DroverService {
         self.harvest_listed_job_lanes_locked(&lane_guard, &listed, actor)
     }
 
-    /// Wait for any in-flight housekeeping eviction on `(repo, job)`'s worktree to finish, then prepare it.
     pub(crate) fn prepare_job_worktree(&self, repo: &str, rcfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         let dir_name = crate::worktree::job_worktree_dir(job);
         let key = worktree_key(repo, &dir_name);
@@ -2676,12 +2545,10 @@ impl DroverService {
         })
     }
 
-    /// Run the built-in `rethink` job for `repo` now (filing due rethink issues and blocking their children).
     pub(crate) fn run_rethink(&self, repo: &str, actor: &str) -> Result<crate::rethink::RethinkReport> {
         let cfg_all = self.read_cfg()?;
         let rcfg = cfg_all.repo(repo)?;
         let host = self.host(repo)?;
-        // `run` locks the store itself, only around store work, so paging the host's issues never stalls the API.
         crate::rethink::run(
             repo,
             rcfg,
@@ -2693,7 +2560,6 @@ impl DroverService {
         )
     }
 
-    /// Run the built-in `hotspots` job for `repo` now, over its `hotspots` job worktree at the integration tip.
     pub(crate) fn run_hotspots(&self, repo: &str) -> Result<crate::hotspots::HotspotsReport> {
         let cfg_all = self.read_cfg()?;
         let rcfg = cfg_all.repo(repo)?;
@@ -2709,8 +2575,7 @@ impl DroverService {
         self.with_read_store(|s| crate::setup_scan::snapshot_from_store(s, &cfg_all, repo))
     }
 
-    /// Scan `repo`'s job worktree and record one `setup-scanned` event; when `dir` is given, scan that ad-hoc
-    /// checkout without recording `setup-scanned` so feature branches cannot overwrite authoritative scan state.
+    /// Scan `repo`'s job worktree and record one `setup-scanned` event; when `dir` is given, scan that ad-hoc checkout without recording `setup-scanned` so feature branches cannot overwrite authoritative scan state.
     pub fn setup_scan(
         &self,
         repo: &str,
@@ -2736,7 +2601,6 @@ impl DroverService {
         Ok(scan)
     }
 
-    /// Run the built-in daily `setup` job for `repo`: scan checkout, record `setup-scanned`, file/dedupe, close gone.
     pub(crate) fn run_setup(
         &self,
         repo: &str,
@@ -2760,7 +2624,6 @@ impl DroverService {
         crate::ops::run_due_non_ratchet_jobs(self, force, repo, actor)
     }
 
-    /// Run all due ratchet jobs sequentially under the service's in-process and cross-process ratchet locks.
     pub(crate) fn run_due_ratchet_jobs(
         &self,
         force: bool,
@@ -2770,8 +2633,7 @@ impl DroverService {
         self.run_due_ratchet_jobs_notifying(force, repo, actor, || {})
     }
 
-    /// Run all due ratchet jobs, skipping lock acquisition when no ratchet jobs are due and invoking
-    /// `on_wait` once before blocking when another thread or process currently holds the ratchet lock.
+    /// Run all due ratchet jobs, skipping lock acquisition when no ratchet jobs are due and invoking `on_wait` once before blocking when another thread or process currently holds the ratchet lock.
     pub fn run_due_ratchet_jobs_notifying<F>(
         &self,
         force: bool,
@@ -2810,8 +2672,7 @@ impl DroverService {
         crate::ops::run_due_ratchet_jobs(self, force, repo, actor)
     }
 
-    /// Run due ratchet jobs only when no other ratchet pass (in this process or another sharing `state_db`) is
-    /// currently running (used by the daemon's periodic tick).
+    /// Run due ratchet jobs only when no other ratchet pass (in this process or another sharing `state_db`) is currently running (used by the daemon's periodic tick).
     pub fn run_due_ratchet_jobs_if_idle(
         &self,
         force: bool,
@@ -2833,8 +2694,7 @@ impl DroverService {
         crate::ops::run_due_ratchet_jobs(self, force, repo, actor)
     }
 
-    /// Run due non-ratchet jobs immediately and schedule any due ratchet jobs onto a serialized background worker
-    /// so HTTP/MCP `run_jobs` calls never hang on long build/test benchmarks.
+    /// Run due non-ratchet jobs immediately and schedule any due ratchet jobs onto a serialized background worker so HTTP/MCP `run_jobs` calls never hang on long build/test benchmarks.
     pub fn run_due_jobs_nonblocking(
         self: &Arc<Self>,
         force: bool,
@@ -2920,9 +2780,7 @@ impl DroverService {
         Ok(())
     }
 
-    /// Wait up to `timeout` for any in-flight background ratchet worker to finish draining its queue (used before
-    /// `drover mcp` exits). Returns `true` if the worker finished before `timeout`, or `false` if it is still
-    /// active (e.g. waiting behind a long benchmark or another process holding `ratchet.lock`).
+    /// Wait up to `timeout` for any in-flight background ratchet worker to finish draining its queue (used before `drover mcp` exits).
     pub fn wait_for_ratchet_worker(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut w = self.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2946,9 +2804,6 @@ impl DroverService {
     }
 
     /// Fast read-only status of every scheduled and ratchet job across one or all repos (`GET /api/v1/jobs`).
-    ///
-    /// Uses `with_read_store` so it never blocks behind a slow `drive()` holding `store`. Surfaces Shed lane-listing
-    /// failures rather than falling back to an empty list that would misreport live or unconfirmed agent jobs.
     pub fn list_jobs_status(
         &self,
         repo: Option<&str>,
@@ -2994,9 +2849,6 @@ impl DroverService {
     }
 
     /// Validate `(repo, job)` and reserve it for an asynchronous single-job run (`POST /api/v1/jobs/{repo}/{job}/run`).
-    ///
-    /// Surfaces Shed lane-listing failures and enforces `max_job_lanes` up front (returning
-    /// [`JobStartError::LaneCapReached`]) so manual runs never accept `202` and silently disappear as `deferred`.
     pub fn begin_single_job(
         self: &Arc<Self>,
         repo: &str,
@@ -3055,9 +2907,6 @@ impl DroverService {
         }
     }
 
-    /// Reserve `(repo, job)` across both this process and any other process sharing `work_dir`, returning `None`
-    /// if another scheduled or manual run already holds the reservation (or shares its sanitized job worktree
-    /// directory in an unvalidated config).
     pub(crate) fn try_reserve_running_job(&self, repo: &str, job: &str) -> Option<JobClaim<'_>> {
         let key = (repo.to_string(), job.to_string());
         let dir_name = crate::worktree::job_worktree_dir(job);
@@ -3081,8 +2930,6 @@ impl DroverService {
         })
     }
 
-    /// Atomically verify `max_job_lanes` against both Shed's live job lanes and other in-process agent slot
-    /// reservations, claiming the agent slot on `(repo, job)` when allowed.
     pub(crate) fn claim_agent_job_slot(
         &self,
         repo: &str,
@@ -3112,14 +2959,10 @@ impl DroverService {
         Ok(())
     }
 
-    /// Signal that an agent job lane just finished spawning so concurrent `begin_single_job`, `list_jobs_status`,
-    /// and `housekeep` calls re-list Shed lanes instead of acting on a pre-spawn snapshot.
     pub(crate) fn bump_job_lane_gen(&self) {
         self.job_lane_gen.fetch_add(1, Ordering::Release);
     }
 
-    /// Serialize agent job-lane listing, harvesting, `max_job_lanes` cap checking, and spawning across threads
-    /// and across processes sharing `work_dir`.
     pub(crate) fn lock_job_lanes(&self) -> JobLaneLockGuard<'_> {
         let in_proc = self.job_lane_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let cross_proc = self
@@ -3155,9 +2998,6 @@ impl DroverService {
     }
 
     /// Poll a spawned agent job lane for completion, harvesting it when it exits or stalls.
-    ///
-    /// Used by the HTTP server so agent jobs started via the API still emit SSE completion updates even when
-    /// automatic drive ticks and the Shed follower are disabled (`serve --drive-secs 0`).
     pub fn poll_spawned_job_lane(
         &self,
         repo: &str,
@@ -3392,19 +3232,13 @@ impl std::fmt::Display for JobStartError {
 
 impl std::error::Error for JobStartError {}
 
-/// Which in-process job-state claim a [`JobClaim`] releases on drop.
 #[derive(Clone, Copy)]
 enum ClaimKind {
-    /// One pin on a job worktree (counted; housekeeping skips pinned worktrees).
     Pin,
-    /// A housekeeping eviction of a job worktree; waiters are woken on release.
     Evict,
-    /// A running `(repo, job)` reservation.
     Run,
 }
 
-/// An in-process job-state claim on `key`, plus its cross-process lock, both released together on drop: the
-/// file lock first, while the state mutex is held, so no other thread sees the claim gone but the file still held.
 pub(crate) struct JobClaim<'a> {
     svc: &'a DroverService,
     key: (String, String),
@@ -3438,9 +3272,6 @@ impl Drop for JobClaim<'_> {
 }
 
 /// Reservation for an asynchronous single-job execution returned by [`DroverService::begin_single_job`].
-///
-/// Releases the in-process and cross-process running-job claim automatically on drop (whether [`Self::run`]
-/// completes, errors, panics, or is never called).
 pub struct SingleJobPermit {
     svc: Arc<DroverService>,
     repo: String,
@@ -3457,9 +3288,7 @@ impl SingleJobPermit {
         self.run_notifying(|_| {})
     }
 
-    /// Execute only the reserved `(repo, job)`, invoking `on_harvest` whenever finished or stalled job lanes
-    /// are harvested during dispatch (even if this job spawns asynchronously), and recording an error event if
-    /// execution fails or panics.
+    /// Execute only the reserved `(repo, job)`, invoking `on_harvest` whenever finished or stalled job lanes are harvested during dispatch (even if this job spawns asynchronously), and recording an error event if execution fails or panics.
     pub fn run_notifying(self, on_harvest: impl Fn(&[String])) -> Result<crate::ops::JobRunReport> {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.is_ratchet {
@@ -3586,7 +3415,6 @@ fn run_ratchet_worker_loop(svc: &Arc<DroverService>, id: u64) {
     }
 }
 
-/// Prunes endpoints the push service dropped and logs one `push-sent` event.
 fn record_delivery(store: &Store, repo: &str, msg: &PushMessage, report: &DeliveryReport) -> Result<()> {
     for endpoint in &report.gone {
         store.push_unsubscribe(endpoint)?;
@@ -3606,7 +3434,6 @@ fn record_delivery(store: &Store, repo: &str, msg: &PushMessage, report: &Delive
     Ok(())
 }
 
-/// `<state_dir>/drive.lock`, next to the state database.
 fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
     state_db
         .parent()
@@ -3614,11 +3441,6 @@ fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("drive.lock"), |d| d.join("drive.lock"))
 }
 
-/// Takes the exclusive advisory lock on `path`, waiting at most `wait` for another holder to release it; released
-/// when the guard drops. A still-held lock after `wait` is an error, so a slow drive never stalls the caller.
-/// The hourly timer can fire at exactly the same time as the periodic drive. Retry the drive lock
-/// briefly, sharing one wait budget across the pass, never across the inventory walk. Contention
-/// defers the pass. Any other lock failure is a fault that ends the pass with an error.
 struct HousekeepPass {
     wait: Duration,
     busy: bool,
@@ -3635,7 +3457,6 @@ impl Default for HousekeepPass {
     }
 }
 
-/// The housekeeping pass either holds the drive lock (or runs without one) or found it busy.
 enum Turn {
     Held(Option<LockGuard>),
     Busy,
@@ -3653,13 +3474,10 @@ fn acquire_drive_lock(path: &Path, wait: Duration) -> Result<LockGuard> {
     ))
 }
 
-/// `<state_db>.ratchet.lock` (replacing the DB extension), next to the state database.
 fn ratchet_lock_path(state_db: &Path) -> PathBuf {
     state_db.with_extension("ratchet.lock")
 }
 
-/// Try the exclusive advisory lock on `path` without blocking; if another process holds it, invoke `on_wait` and
-/// then block until the lock is released.
 fn acquire_ratchet_lock_notifying(path: &Path, on_wait: impl FnOnce()) -> Result<LockGuard> {
     if let Some(guard) = lockfile::try_acquire(path)? {
         return Ok(guard);
@@ -3668,13 +3486,10 @@ fn acquire_ratchet_lock_notifying(path: &Path, on_wait: impl FnOnce()) -> Result
     lockfile::acquire(path, Mode::Exclusive)
 }
 
-/// Directory under `work_dir` holding cross-process advisory lock files for job worktrees and lane operations.
 fn job_locks_dir(work_dir: &Path) -> PathBuf {
     work_dir.join(".job-locks")
 }
 
-/// Collision-free, case-insensitive-FS-safe lock file for `(repo, dir_name)` under `root`, with `suffix`
-/// (`coord`, `run` or `evict`).
 fn job_lock(root: &Path, repo: &str, dir_name: &str, suffix: &str) -> PathBuf {
     let mut h = Sha256::new();
     h.update(repo.as_bytes());
@@ -3684,26 +3499,19 @@ fn job_lock(root: &Path, repo: &str, dir_name: &str, suffix: &str) -> PathBuf {
     root.join(format!("{stem}.{suffix}.lock"))
 }
 
-/// The short-lived lock serialising run/evict claims on `(repo, dir_name)`.
 fn lock_job_coord(root: &Path, repo: &str, dir_name: &str) -> Result<LockGuard> {
     lockfile::acquire(&job_lock(root, repo, dir_name, "coord"), Mode::Exclusive)
 }
 
-/// Acquire the cross-process exclusive job reservation lock for `(repo, dir_name)` without blocking on another run.
 fn try_acquire_job_run_lock(root: &Path, repo: &str, dir_name: &str) -> Result<Option<LockGuard>> {
     let _coord = lock_job_coord(root, repo, dir_name)?;
     lockfile::try_acquire(&job_lock(root, repo, dir_name, "run"))
 }
 
-/// Acquire a shared cross-process pin lock on `(repo, dir_name)` (used by `setup_scan` so housekeeping skips it).
 fn acquire_job_pin_lock(root: &Path, repo: &str, dir_name: &str) -> Result<LockGuard> {
     lockfile::acquire(&job_lock(root, repo, dir_name, "run"), Mode::Shared)
 }
 
-/// Atomically verify no job or pin holds `run.lock` and claim exclusive `evict.lock` for `(repo, dir_name)`.
-///
-/// Drops `run.lock` immediately after claiming `evict.lock` so a new job starting during eviction is not falsely
-/// rejected as `AlreadyRunning` and instead waits on `evict.lock` inside `prepare_job_worktree`.
 fn try_claim_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<Option<LockGuard>> {
     let _coord = lock_job_coord(root, repo, dir_name)?;
     let Some(run_guard) = lockfile::try_acquire(&job_lock(root, repo, dir_name, "run"))? else {
@@ -3714,14 +3522,10 @@ fn try_claim_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<O
     Ok(evict)
 }
 
-/// Wait until any in-flight cross-process housekeeping eviction on `(repo, dir_name)` completes, returning a shared
-/// guard held while preparing the worktree.
 fn wait_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<LockGuard> {
     lockfile::acquire(&job_lock(root, repo, dir_name, "evict"), Mode::Shared)
 }
 
-/// Probe whether another process currently holds an exclusive job run lock on `(repo, dir_name)` without creating
-/// files or racing against `try_acquire_job_run_lock` / `try_claim_job_evict_lock`.
 fn is_job_run_locked_externally(root: &Path, repo: &str, dir_name: &str) -> bool {
     let Ok(run_file) = std::fs::OpenOptions::new()
         .read(true)
@@ -3742,12 +3546,10 @@ fn is_job_run_locked_externally(root: &Path, repo: &str, dir_name: &str) -> bool
     }
 }
 
-/// Cross-process mutex serializing job-lane listing, harvesting, `max_job_lanes` checks, and spawning.
 fn acquire_job_lanes_lock(root: &Path) -> Result<LockGuard> {
     lockfile::acquire(&root.join("job-lanes.lock"), Mode::Exclusive)
 }
 
-/// Exact phrases (word-bounded, excluding path segments) that identify a rate-limit wait state.
 const RATE_LIMIT_PHRASES: [&str; 10] = [
     "rate-limited",
     "rate-limiting",
@@ -3778,8 +3580,6 @@ fn is_before_phrase_boundary(b: u8) -> bool {
 fn is_after_phrase_boundary(bytes: &[u8], end: usize) -> bool {
     match bytes.get(end).copied() {
         None => true,
-        // Allow sentence-ending periods (e.g. "rate-limited." or "rate-limit..."), but reject extensions/identifiers
-        // such as "rate-limit.md" or "rate-limit.1".
         Some(b'.') => bytes
             .get(end + 1)
             .copied()
@@ -3808,8 +3608,6 @@ fn contains_bounded_phrase(haystack: &str, phrase: &str) -> bool {
     false
 }
 
-/// Whether a queue entry's `waiting` text explicitly describes a rate-limit wait, avoiding false positives on
-/// overlap/conflict file lists (e.g. `crates/`, `rate-limit.md`) or bare `"limit"`.
 #[must_use]
 pub(crate) fn is_rate_limit_waiting(waiting: &str) -> bool {
     let lower = waiting.trim().to_ascii_lowercase();
@@ -3840,8 +3638,6 @@ fn active_in_flight_cap(cfg: &Config) -> usize {
     cfg.repo.values().filter(|r| !r.paused).map(|r| r.max_in_flight).sum()
 }
 
-/// `/api/v1/status`'s `accounts`: per provider, the account new lanes start on (the last rotation's pick, else
-/// `default_account`), the rotation order and what Shed lists.
 fn account_summaries_from_map(
     active_accounts: &BTreeMap<String, String>,
     cfg: &Config,
@@ -3880,7 +3676,6 @@ fn account_summaries_from_map(
     }
 }
 
-/// Fill in `branch`, `pr_number`, and fallback `since` on each lane from its active queue row and spawn event(s).
 fn enrich_lanes(store: &Store, lanes: &mut [LaneInfo], repo_filter: Option<&str>) -> Result<()> {
     if lanes.is_empty() {
         return Ok(());
@@ -4324,7 +4119,6 @@ fn build_repo_statuses(
     let mut rest = all_queue;
     let mut repos = Vec::with_capacity(cfg_all.repo.len());
     for (name, rcfg) in &cfg_all.repo {
-        // `all_queue` is ordered by `repo ASC`, matching `BTreeMap` iteration order.
         let skip = rest.iter().take_while(|e| e.repo.as_str() < name.as_str()).count();
         let (_, after_skip) = rest.split_at_mut(skip);
         let len = after_skip.iter().take_while(|e| e.repo == *name).count();
@@ -4416,7 +4210,6 @@ fn refresh_repo_queue_entries(
     }
 }
 
-/// Validate a live host PR before adopting it for `issue` of `repo` (shared by `--from-pr` and `pr-adopt` asks).
 pub(crate) fn validate_pr_for_adoption(repo: &str, cfg: &RepoConfig, issue: u64, pr: &HostPr) -> Result<()> {
     if !pr.state.eq_ignore_ascii_case("open") {
         return Err(anyhow!(
@@ -4500,11 +4293,8 @@ fn fetch_hosts_open_prs(hosts: Vec<(String, Arc<dyn RepoHost>)>) -> Vec<(String,
     }
 }
 
-// Test-only helpers live at the end of the file: gatekeeper's test-sleeps and test-health gates treat every line
-// after a file's first `#[cfg(test)]` as test code.
 #[cfg(test)]
 impl DroverService {
-    /// Sends Web Push through `transport` on the calling thread, so tests see each post as it happens.
     #[must_use]
     pub(crate) fn with_inline_push(mut self, transport: Arc<dyn PushTransport>) -> Self {
         self.push_transport = transport;
@@ -4581,7 +4371,6 @@ impl DroverService {
         (w.active_worker.is_some(), w.pending.len())
     }
 
-    /// Run all due jobs (non-ratchet and ratchet) synchronously in tests.
     pub(crate) fn run_due_jobs(
         &self,
         force: bool,

@@ -1,4 +1,3 @@
-//! A runner shortage is only proven by the complete attempt and GitHub's own check annotations.
 use super::{GhRun, GhRunner};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -67,8 +66,6 @@ fn acquisition_error(gh: &dyn GhRunner, slug: &str, job: &Job) -> Option<bool> {
     Some(found && count == notes.len())
 }
 
-/// Limit lookups to a single jobs page and four cancelled jobs. More evidence than we can verify
-/// in a bounded watch pass, like an API error, keeps the normal red-run path.
 pub(super) fn confirmed(gh: &dyn GhRunner, slug: &str, run: &GhRun) -> bool {
     if run.conclusion != "failure"
         || run.database_id == 0

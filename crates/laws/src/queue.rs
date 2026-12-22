@@ -1,8 +1,3 @@
-//! Ratchet idea placement in a repo queue: ideas are re-sorted among the slots ideas already hold.
-//!
-//! Non-idea entries keep their slots, idea slots stay idea slots, the result is a permutation of the queue, ideas
-//! come ahead-first then biggest share first, and ties keep their queue order (a stable sort).
-
 use core::cmp::Ordering;
 
 /// How an idea ranks: queued ahead of the rest, then by its fraction of the whole goal.
@@ -21,8 +16,6 @@ pub struct Slot {
     pub rank: Option<Rank>,
 }
 
-/// Whether an idea ranked `a` goes strictly before one ranked `b`: ahead first, then the bigger fraction
-/// (`f64::total_cmp`, so every float including NaN has a place).
 #[must_use]
 pub(crate) fn goes_before(a: Rank, b: Rank) -> bool {
     match (a.ahead, b.ahead) {

@@ -42,8 +42,6 @@ fn ratchet_judge_never_accepts_worse_or_unlinked_flat_job() {
 
 #[kani::proof]
 fn ratchet_compare_fails_closed_and_is_symmetric_and_reflexive() {
-    // Representative grid plus IEEE-754 non-finite sentinels so CBMC proves fail-closed,
-    // reflexivity, monotonicity, and Better::Lower/Higher duality quickly without f64 blowup.
     let samples: [f64; 10] = [
         f64::NAN,
         f64::INFINITY,
@@ -74,15 +72,12 @@ fn ratchet_compare_fails_closed_and_is_symmetric_and_reflexive() {
         return;
     }
 
-    // Reflexivity: unchanged head is always Flat for finite inputs.
     assert!(compare_metric(base, base, band, better) == MetricVerdict::Flat);
 
-    // Exact duality between Lower and Higher.
     let lower = compare_metric(base, head, band, Better::Lower);
     let higher = compare_metric(base, head, band, Better::Higher);
     assert!(higher == flip(lower));
 
-    // Monotonicity: a larger head is never Better than a smaller head for Lower-is-better.
     let h2i: usize = kani::any_where(|i| *i < samples.len());
     let head2 = samples.get(h2i).copied().unwrap_or(0.0);
     if head2.is_finite() && head <= head2 {
@@ -110,7 +105,6 @@ fn ratchet_goal_reachability_is_unit_safe_and_ahead_consistent() {
     let shares = prefix(&raw);
     let goal: GoalKind = kani::any();
 
-    // Unit isolation: if no share fits `goal`, `reaches_goal` must be false.
     let mut any_fits = false;
     let mut any_all = false;
     let mut i = 0;
@@ -122,7 +116,6 @@ fn ratchet_goal_reachability_is_unit_safe_and_ahead_consistent() {
             if matches!(s, ShareKind::All) {
                 any_all = true;
             }
-            // Precedence law: `share_ahead` matches exact thresholds.
             match s {
                 ShareKind::Times(x) => assert!(share_ahead(s) == (x >= AHEAD_TIMES)),
                 ShareKind::Percent(p) => assert!(share_ahead(s) == (p >= WHOLE_PERCENT)),

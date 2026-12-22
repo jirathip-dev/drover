@@ -1,9 +1,6 @@
-//! HAR 1.2 serde shapes, URL parsing/normalization, timestamp parsing, and byte/timing math.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Top-level HAR 1.2 archive document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RawHar {
     pub log: RawLog,
@@ -163,7 +160,6 @@ pub(crate) struct RawTimings {
     pub receive: Option<f64>,
 }
 
-/// Parsed URL components without requiring external URL crates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub scheme: String,
@@ -175,7 +171,6 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
-    /// Parse an HTTP/HTTPS/WS URL into its components.
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         let (scheme_raw, rest) = trimmed.split_once("://")?;
@@ -218,7 +213,6 @@ impl ParsedUrl {
         })
     }
 
-    /// Reassemble the URL from its components.
     pub(crate) fn to_url_string(&self) -> String {
         let mut out = format!("{}://{}{}", self.scheme, self.authority, self.path);
         if let Some(q) = &self.query {
@@ -232,7 +226,6 @@ impl ParsedUrl {
         out
     }
 
-    /// Query parameters as `(name, value)` pairs in original order.
     pub(crate) fn query_pairs(&self) -> Vec<(String, String)> {
         let Some(q) = &self.query else {
             return Vec::new();
@@ -241,7 +234,6 @@ impl ParsedUrl {
     }
 }
 
-/// Extract lowercase hostname from authority (`user@host:port`, `[::1]:8080`, `api.example.dev:443`).
 fn extract_host(authority: &str) -> String {
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     if let Some(rest) = host_port.strip_prefix('[') {
@@ -255,7 +247,6 @@ fn extract_host(authority: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Parse `k=v&k2=v2` query strings into `(name, value)` pairs.
 pub(crate) fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
     query
         .split('&')
@@ -267,7 +258,6 @@ pub(crate) fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Reassemble `(name, value)` pairs back into a query string.
 pub(crate) fn format_query_pairs(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
@@ -276,12 +266,10 @@ pub(crate) fn format_query_pairs(pairs: &[(String, String)]) -> String {
         .join("&")
 }
 
-/// Decode `%XX` percent-escapes (and `+` as space) iteratively up to 4 passes for secret-name/value matching.
 pub(crate) fn percent_decode_query(raw: &str) -> String {
     percent_decode_iter(raw, true)
 }
 
-/// Decode `%XX` percent-escapes iteratively up to 4 passes for URL path segments (preserving `+`).
 pub(crate) fn percent_decode_path(raw: &str) -> String {
     percent_decode_iter(raw, false)
 }
@@ -331,7 +319,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Sanitize a HAR filename stem into a deterministic screen identifier (`[a-z0-9-]`).
 pub(crate) fn sanitize_screen_name(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -352,7 +339,6 @@ pub(crate) fn sanitize_screen_name(raw: &str) -> String {
     }
 }
 
-/// Normalize path segments that look like per-entity IDs (numeric, UUID, long hex) into `:id` for N+1 grouping.
 pub fn normalize_path_template(path: &str) -> String {
     if path.is_empty() || path == "/" {
         return "/".to_string();
@@ -398,7 +384,6 @@ fn is_uuid(s: &str) -> bool {
     })
 }
 
-/// Deterministic transfer bytes for one HAR entry (handling HAR's `-1` sentinel for unknown sizes).
 pub(crate) fn entry_bytes(entry: &RawEntry) -> u64 {
     let resp_bytes = if let Some(transfer) = entry.response.transfer_size.filter(|&v| v >= 0) {
         u64::try_from(transfer).unwrap_or(0)
@@ -416,7 +401,6 @@ pub(crate) fn entry_bytes(entry: &RawEntry) -> u64 {
     resp_bytes.saturating_add(req_headers).saturating_add(req_body)
 }
 
-/// Deterministic response payload size for unbounded-response detection.
 pub(crate) fn response_payload_bytes(entry: &RawEntry) -> u64 {
     let content = non_neg_u64(entry.response.content.size);
     let body = non_neg_u64(entry.response.body_size);
@@ -428,7 +412,6 @@ fn non_neg_u64(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
-/// Deterministic duration in milliseconds for one HAR entry.
 pub(crate) fn entry_time_ms(entry: &RawEntry) -> f64 {
     if let Some(time) = entry.time {
         if time.is_finite() && time > 0.0 {
@@ -449,7 +432,6 @@ fn sum_timings(timings: Option<&RawTimings>) -> f64 {
         .sum()
 }
 
-/// Parse an RFC 3339 timestamp with optional fractional seconds into unix milliseconds.
 pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let secs = crate::time::parse_rfc3339(s)?;
     let ms = parse_fractional_ms(s).unwrap_or(0);
@@ -470,14 +452,12 @@ fn parse_fractional_ms(s: &str) -> Option<i64> {
     padded.get(..3)?.parse::<i64>().ok()
 }
 
-/// Convert `u64` to `f64` without `as` casts (exact up to 2^53).
 pub(crate) fn u64_to_f64(v: u64) -> f64 {
     let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
     let lo = u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0);
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
-/// Convert a non-negative finite `f64` milliseconds value to rounded `u64` without `as` casts.
 pub(crate) fn f64_to_u64_rounded(v: f64) -> u64 {
     if !v.is_finite() || v <= 0.0 {
         return 0;
@@ -485,9 +465,7 @@ pub(crate) fn f64_to_u64_rounded(v: f64) -> u64 {
     format!("{:.0}", v.round()).parse::<u64>().unwrap_or(u64::MAX)
 }
 
-/// Maximum bytes retained for `request.postData.text` inside a repro issue's embedded HAR entry.
 const MAX_REPRO_POST_TEXT_BYTES: usize = 1024;
-/// Hard cap on the rendered HAR entry JSON embedded in a repro issue body (well below GitHub's 65,536-char limit).
 const MAX_REPRO_ENTRY_JSON_BYTES: usize = 16 * 1024;
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -512,10 +490,6 @@ fn render_bounded_entry(entry: &RawEntry) -> String {
     }
 }
 
-/// Render a scrubbed HAR entry as bounded deterministic JSON safe for repro issue bodies.
-///
-/// Omits `response.content.text` (preventing multi-MiB `UnboundedResponse` payloads from blowing up tracker
-/// body limits and avoiding posting response payloads to public trackers) and caps `request.postData.text`.
 pub(crate) fn entry_to_json(entry: &RawEntry) -> String {
     let mut trimmed = entry.clone();
     if let Some(text) = &trimmed.response.content.text {
@@ -596,9 +570,6 @@ fn strip_security_evidence_from_url(raw: &str) -> String {
     }
 }
 
-/// Render a scrubbed HAR entry for performance findings (`UnboundedResponse`, `NPlusOne`), stripping all
-/// security-sensitive evidence (CORS/cookie/auth/referrer headers, cookies, secret/redacted query params,
-/// URL userinfo/fragments, and request/response bodies) so public filing cannot disclose security findings.
 pub(crate) fn perf_entry_to_json(entry: &RawEntry) -> String {
     let mut trimmed = entry.clone();
     trimmed.request.url = strip_security_evidence_from_url(&trimmed.request.url);
@@ -627,7 +598,6 @@ pub(crate) fn perf_entry_to_json(entry: &RawEntry) -> String {
     render_bounded_entry(&trimmed)
 }
 
-/// Defense-in-depth sanitizer for performance finding entry JSON before filing on a public tracker.
 pub fn sanitize_perf_entry_json(raw_json: &str) -> String {
     match serde_json::from_str::<RawEntry>(raw_json) {
         Ok(entry) => perf_entry_to_json(&entry),
@@ -635,7 +605,6 @@ pub fn sanitize_perf_entry_json(raw_json: &str) -> String {
     }
 }
 
-/// Whether `path` points to a typical static asset (excluded from N+1 API fan-out heuristics).
 pub(crate) fn is_static_asset_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [

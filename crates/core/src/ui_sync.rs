@@ -1,7 +1,3 @@
-//! `ui_sync_repo` (#17): after each drive of that repo, fast-forward the git checkout holding `ui_dir` to the repo's
-//! integration branch, so a merged UI PR is served on the next page load (the server reads `ui_dir` per request).
-//! A merge done outside drover is picked up the same way. A failure is logged once per distinct error.
-
 use crate::config::Config;
 use crate::db::Store;
 use crate::process::run_capture;
@@ -14,17 +10,12 @@ use std::time::Duration;
 const SYNCED: &str = "ui-synced";
 const FAILED: &str = "ui-sync-failed";
 
-/// What one sync of `ui_dir`'s checkout found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Synced {
-    /// It was fast-forwarded `from` → `to` on `branch`.
     Moved { from: String, to: String, branch: String },
-    /// It could not be synced.
     Failed(String),
 }
 
-/// Pull `ui_dir`'s checkout when `repo` is the `ui_sync_repo`; `None` when that is not it or nothing changed. Runs
-/// git, so it is called without the store lock; [`record`] logs the result.
 pub(crate) fn check(cfg: &Config, repo: &str) -> Option<(String, Synced)> {
     if cfg.ui_sync_repo.as_deref() != Some(repo) {
         return None;
@@ -43,7 +34,6 @@ pub(crate) fn check(cfg: &Config, repo: &str) -> Option<(String, Synced)> {
     }
 }
 
-/// Log a sync of `dir` as an event of `repo`: the drive action line, or `None` for a failure already logged.
 pub(crate) fn record(store: &Store, repo: &str, actor: &str, dir: &str, synced: &Synced) -> Result<Option<String>> {
     match synced {
         Synced::Moved { from, to, branch } => {
@@ -80,7 +70,6 @@ fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Fast-forward the checkout holding `ui_dir` to `origin/<branch>`: `(from, to)` when it moved.
 fn pull(ui_dir: &Path, branch: &str, timeout: Duration) -> Result<Option<(String, String)>> {
     let top = git(ui_dir, &["rev-parse", "--show-toplevel"], timeout)?;
     let top = Path::new(&top);
@@ -128,7 +117,6 @@ mod tests {
         );
     }
 
-    /// A bare `origin` on `staging`, a writer clone and the served checkout, both on `staging`.
     fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("drover-ui-sync-{name}-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&root));

@@ -1,5 +1,3 @@
-//! Compare checkout declarations with a single Gatekeeper check. This never grants a merge or moves a ratchet.
-
 mod report;
 #[cfg(test)]
 mod tests;

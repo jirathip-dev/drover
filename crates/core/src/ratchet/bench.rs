@@ -1,11 +1,3 @@
-//! Built-in benchmark and wall-clock timing helpers for ratchet recipes (S4 `speed-app` and S5 `speed-build`).
-//!
-//! - [`status_ms`] and [`idle_pass_peak_mb`] exercise drover's own runtime paths against a deterministic in-memory
-//!   fleet so `.drover/ratchet/speed-app.toml` measures real changes without touching `~/.config/drover` or live
-//!   daemons.
-//! - [`wall_ms`] measures a build or test command's wall-clock duration in milliseconds with optional untimed prep
-//!   steps (`--prep`, `--clean-rust-workspace`, `--pm-script`), printing one finite number for `speed-build`.
-
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::WorktreeManager;
@@ -27,7 +19,6 @@ pub const DEFAULT_STATUS_ITERS: u32 = 50;
 /// Default idle drive pass benchmark iterations.
 pub const DEFAULT_IDLE_PASSES: u32 = 10;
 
-/// Minimal worktree manager for in-memory runtime benchmarks; never touches the filesystem.
 struct BenchWorktree;
 
 impl WorktreeManager for BenchWorktree {
@@ -44,7 +35,6 @@ impl WorktreeManager for BenchWorktree {
     }
 }
 
-/// Populate deterministic queue items, events, and asks for one benchmark repo.
 fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
     const STAGES: [IssueStage; 5] = [
         IssueStage::Queued,
@@ -108,8 +98,6 @@ fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
     Ok(())
 }
 
-/// Build a deterministic in-memory service seeded with realistic fleet state (5 repos, queue items, events, asks).
-/// When `idle` is true every queue item is terminal so `drive_now` executes a full idle pass without spawning lanes.
 fn seeded_service(idle: bool) -> Result<DroverService> {
     let repo_names = ["alpha", "beta", "gamma", "delta", "epsilon"];
     let mut repos = BTreeMap::new();
@@ -163,7 +151,6 @@ pub fn status_ms(iters: u32) -> Result<f64> {
     Ok(mean_ms_per_iter(start.elapsed(), iters))
 }
 
-/// Parse Linux `/proc/self/status` for `VmHWM: <kB>` (peak resident set size in KiB).
 pub(crate) fn parse_vm_hwm_kib(status_text: &str) -> Option<f64> {
     for line in status_text.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
@@ -174,7 +161,6 @@ pub(crate) fn parse_vm_hwm_kib(status_text: &str) -> Option<f64> {
     None
 }
 
-/// Parse macOS `/usr/bin/time -l` stderr for `<bytes>  maximum resident set size`.
 pub(crate) fn parse_time_l_max_rss_bytes(stderr: &str) -> Option<f64> {
     for line in stderr.lines().rev() {
         if let Some(num) = line.trim().strip_suffix("maximum resident set size") {
@@ -197,7 +183,6 @@ fn stderr_tail(bytes: &[u8]) -> String {
         .join("\n")
 }
 
-/// Measure a child process's kernel peak resident set size in MiB via macOS `/usr/bin/time -l` (no `unsafe`).
 pub(crate) fn measure_child_peak_rss_mib(exe: &Path, args: &[&str]) -> Result<f64> {
     let out = Command::new("/usr/bin/time")
         .arg("-l")
@@ -222,7 +207,6 @@ pub(crate) fn measure_child_peak_rss_mib(exe: &Path, args: &[&str]) -> Result<f6
     Ok(bytes / (1024.0 * 1024.0))
 }
 
-/// Current process true kernel peak resident memory (Linux `/proc/self/status` `VmHWM`) in MiB, without `unsafe`.
 fn self_peak_rss_mib() -> Result<f64> {
     let text = std::fs::read_to_string("/proc/self/status").context(
         "true peak RSS is unavailable on this platform (requires Linux `/proc/self/status` `VmHWM` or macOS `/usr/bin/time -l`)",
@@ -244,10 +228,6 @@ pub fn run_idle_passes(passes: u32) -> Result<()> {
 }
 
 /// Run `passes` idle `drive_now` passes over a seeded fleet and report kernel peak RSS in MiB.
-///
-/// On macOS, `inner_exe` (the current `drover` binary) is required so `bench idle-pass --inner` runs under
-/// `/usr/bin/time -l` and reports true `maximum resident set size` (`ru_maxrss`). On Linux, `/proc/self/status`
-/// `VmHWM` is read directly in-process. Never falls back to end-of-run `ps` RSS.
 pub fn idle_pass_peak_mb(passes: u32, inner_exe: Option<&Path>) -> Result<f64> {
     let passes = passes.max(1);
     if cfg!(target_os = "macos") {
@@ -269,7 +249,6 @@ pub fn idle_pass_peak_mb(passes: u32, inner_exe: Option<&Path>) -> Result<f64> {
     Ok(mib)
 }
 
-/// Package manager detected in a Node / TypeScript repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackageManager {
     Pnpm,
@@ -289,7 +268,6 @@ impl PackageManager {
     }
 }
 
-/// Detect the JS/TS package manager from lockfiles at `cwd`.
 pub(crate) fn detect_package_manager(cwd: &Path) -> PackageManager {
     if cwd.join("pnpm-lock.yaml").exists() {
         PackageManager::Pnpm
@@ -302,7 +280,6 @@ pub(crate) fn detect_package_manager(cwd: &Path) -> PackageManager {
     }
 }
 
-/// Whether `cwd` uses Yarn Berry (v2+), which takes `--immutable` instead of `--frozen-lockfile`.
 fn is_yarn_berry(cwd: &Path) -> bool {
     if cwd.join(".yarnrc.yml").exists() {
         return true;
@@ -325,7 +302,6 @@ fn is_yarn_berry(cwd: &Path) -> bool {
         .is_some_and(|major| major >= 2)
 }
 
-/// Lockfile-aware dependency install arguments for `pm` in `cwd`.
 pub(crate) fn pm_install_args(cwd: &Path, pm: PackageManager) -> &'static [&'static str] {
     match pm {
         PackageManager::Pnpm | PackageManager::Bun => &["install", "--frozen-lockfile"],
@@ -365,7 +341,6 @@ fn format_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Content fingerprint of the detected package manager, `package.json`, and lockfiles in `cwd`.
 pub(crate) fn pm_install_fingerprint(cwd: &Path, pm: PackageManager) -> String {
     let mut hasher = Sha256::new();
     hasher.update(pm.program().as_bytes());
@@ -381,13 +356,10 @@ pub(crate) fn pm_install_fingerprint(cwd: &Path, pm: PackageManager) -> String {
     format_hex(&hasher.finalize())
 }
 
-/// Whether JS/TS dependencies are installed in `cwd` (`node_modules/` or Yarn `PnP` `.pnp.{cjs,mjs}`).
 fn pm_deps_present(cwd: &Path) -> bool {
     cwd.join("node_modules").is_dir() || cwd.join(".pnp.cjs").is_file() || cwd.join(".pnp.mjs").is_file()
 }
 
-/// Stamp file location for `--pm-install`: inside `node_modules/` when present, or in the system temp dir
-/// (keyed by canonical `cwd`) for Yarn `PnP` so the working tree stays clean.
 fn pm_stamp_path(cwd: &Path) -> PathBuf {
     if cwd.join("node_modules").is_dir() {
         return cwd.join(PM_STAMP_REL);
@@ -398,9 +370,6 @@ fn pm_stamp_path(cwd: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("drover-pm-stamp-{}", format_hex(&hasher.finalize())))
 }
 
-/// Install JS/TS dependencies via `install_fn` when deps are missing or `package.json`/lockfiles changed.
-/// Recomputes the stamp *after* install so a newly created `package-lock.json` is reflected in the cache.
-/// Returns `true` when `install_fn` ran and `false` when the cached stamp skipped it.
 fn ensure_pm_installed_with<F>(cwd: &Path, pm: PackageManager, install_fn: F) -> Result<bool>
 where
     F: FnOnce(&Path, PackageManager, &[&str]) -> Result<()>,
@@ -418,7 +387,6 @@ where
     Ok(true)
 }
 
-/// Install JS/TS dependencies untimed when dependencies are missing or `package.json`/lockfiles changed.
 fn ensure_pm_installed(cwd: &Path, pm: PackageManager) -> Result<()> {
     let _ = ensure_pm_installed_with(cwd, pm, |dir, mgr, args| {
         let label = format!("`{} {}`", mgr.program(), args.join(" "));
@@ -427,7 +395,6 @@ fn ensure_pm_installed(cwd: &Path, pm: PackageManager) -> Result<()> {
     Ok(())
 }
 
-/// Whether `cmd` is npm's default `init` placeholder (`echo "Error: no test specified" && exit 1`).
 fn is_npm_placeholder_script(script: &str, cmd: &str) -> bool {
     if script != "test" {
         return false;
@@ -436,7 +403,6 @@ fn is_npm_placeholder_script(script: &str, cmd: &str) -> bool {
     lower.contains("error: no test specified") && lower.contains("exit 1")
 }
 
-/// Whether `package.json` text defines a usable (non-empty, non-npm-placeholder) `scripts.<script>` entry.
 pub(crate) fn package_has_script(package_json: &str, script: &str) -> Result<bool> {
     let val: serde_json::Value = serde_json::from_str(package_json).context("parsing package.json")?;
     Ok(val
@@ -446,7 +412,6 @@ pub(crate) fn package_has_script(package_json: &str, script: &str) -> Result<boo
         .is_some_and(|cmd| !cmd.trim().is_empty() && !is_npm_placeholder_script(script, cmd)))
 }
 
-/// Parsed subset of `cargo metadata --no-deps --format-version 1` needed for cached warmup and package cleaning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RustWorkspaceMeta {
     pub target_dir: PathBuf,
@@ -455,8 +420,6 @@ pub(crate) struct RustWorkspaceMeta {
     pub manifest_paths: Vec<PathBuf>,
 }
 
-/// Extract Cargo workspace `target_directory`, `name@version` package specs, and manifest paths from
-/// `cargo metadata --no-deps --format-version 1` JSON.
 pub(crate) fn parse_rust_workspace_meta(cwd: &Path, metadata_json: &str) -> Result<RustWorkspaceMeta> {
     let val: serde_json::Value = serde_json::from_str(metadata_json).context("parsing cargo metadata")?;
     let pkgs = val
@@ -551,8 +514,6 @@ fn run_checked(cwd: &Path, program: &str, args: &[&str], label: &str) -> Result<
     Ok(())
 }
 
-/// Warm third-party Cargo dependencies once per lockfile/manifest fingerprint (skipped on subsequent runs via a
-/// stamp in `target_dir`), then clean only workspace packages using unambiguous `name@version` specs.
 fn clean_rust_workspace_with<F>(
     cwd: &Path,
     meta: &RustWorkspaceMeta,
@@ -619,8 +580,6 @@ pub struct WallSpec {
     pub cmd: Vec<String>,
 }
 
-/// Derive `cargo` arguments for third-party dependency warmup: `cargo test ...` compiles test targets with `--no-run`
-/// (stripping any `-- <test-args>`) so warmup never executes the full test suite before timing.
 fn rust_warmup_args<'a>(program: &str, arg_refs: &[&'a str]) -> Vec<&'a str> {
     if program != "cargo" || arg_refs.is_empty() {
         return vec!["check", "--workspace", "--quiet"];
@@ -692,7 +651,6 @@ mod tests {
         let ms = status_ms(2)?;
         assert!(ms.is_finite() && ms > 0.0, "status_ms={ms}");
         run_idle_passes(2)?;
-        // On macOS, calling without `inner_exe` refuses instead of falling back to end-of-run `ps` RSS.
         #[cfg(target_os = "macos")]
         assert!(idle_pass_peak_mb(1, None).is_err());
         #[cfg(target_os = "linux")]
@@ -763,14 +721,12 @@ mod tests {
         assert!(!package_has_script(r#"{"scripts":{"build":"  "}}"#, "build")?);
         assert!(!package_has_script(r#"{"scripts":{"build":"tsc"}}"#, "test")?);
         assert!(!package_has_script("{}", "build")?);
-        // npm init default placeholder test script is treated as absent.
         assert!(!package_has_script(
             r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
             "test"
         )?);
         assert!(package_has_script(r#"{"scripts":{"test":"vitest run"}}"#, "test")?);
 
-        // Stamp fingerprint changes when package.json or lockfile changes.
         std::fs::write(dir.join("package.json"), r#"{"name":"a"}"#)?;
         let fp1 = pm_install_fingerprint(&dir, PackageManager::Pnpm);
         std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
@@ -783,8 +739,6 @@ mod tests {
 
     #[test]
     fn pm_install_stamps_post_install_lockfile_and_supports_yarn_pnp() -> Result<()> {
-        // 1. npm with no initial lockfile creates `package-lock.json` during install; the second run must reuse
-        //    the post-install stamp instead of running a full `npm ci`.
         let npm_dir = temp_dir("pm-post-stamp")?;
         std::fs::write(npm_dir.join("package.json"), r#"{"name":"demo"}"#)?;
         let ran_first = ensure_pm_installed_with(&npm_dir, PackageManager::Npm, |d, _, _| {
@@ -799,8 +753,6 @@ mod tests {
         assert!(!ran_second);
         drop(std::fs::remove_dir_all(&npm_dir));
 
-        // 2. Yarn PnP creates `.pnp.cjs` without `node_modules`; the second run must reuse its temp-dir stamp
-        //    without leaving untracked stamp files in the repo working tree.
         let pnp_dir = temp_dir("pm-yarn-pnp")?;
         std::fs::write(pnp_dir.join("package.json"), r#"{"name":"pnp"}"#)?;
         std::fs::write(pnp_dir.join("yarn.lock"), "# yarn lockfile v1\n")?;
@@ -873,7 +825,6 @@ mod tests {
             Ok(calls)
         };
 
-        // First call warms deps once and cleans workspace packages with `name@version`.
         let first = record(&dir)?;
         assert_eq!(
             first,
@@ -882,7 +833,6 @@ mod tests {
                 vec!["clean", "--quiet", "-p", "a@0.1.0", "-p", "b@2.3.4", "-p", "noversion"],
             ]
         );
-        // Second call hits the warmup stamp and skips redundant warmup; Cargo.lock change re-warms.
         let second = record(&dir)?;
         assert_eq!(second.len(), 1, "second run must skip warmup: {second:?}");
         assert_eq!(
@@ -908,7 +858,6 @@ mod tests {
         )?;
         assert!(ms.is_finite() && ms >= 0.0, "ms={ms}");
 
-        // A failing command fails the measurement instead of returning a bogus time.
         let err = wall_ms(
             &dir,
             &WallSpec {
@@ -918,7 +867,6 @@ mod tests {
         );
         assert!(err.is_err());
 
-        // Missing or placeholder script in package.json fails instead of returning 0.0.
         std::fs::write(
             dir.join("package.json"),
             r#"{"name":"demo","scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
@@ -942,7 +890,6 @@ mod tests {
         )
         .is_err());
 
-        // Matching node_modules stamp skips reinstalling on subsequent runs (even without npm invocation).
         std::fs::create_dir_all(dir.join("node_modules"))?;
         let fp = pm_install_fingerprint(&dir, PackageManager::Npm);
         std::fs::write(dir.join(PM_STAMP_REL), format!("{fp}\n"))?;
@@ -956,7 +903,6 @@ mod tests {
         )?;
         assert!(stamped_ms.is_finite() && stamped_ms >= 0.0, "stamped_ms={stamped_ms}");
 
-        // Missing cmd and pm_script is refused.
         assert!(wall_ms(&dir, &WallSpec::default()).is_err());
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
