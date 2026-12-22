@@ -62,6 +62,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A stopped fix lane can leave edits for the next registered repair when staging advances. Drive records
+  one actionable wait for an unverified checkout and keeps the edits intact. Pending Git operations, unpushed
+  local commits and late owners block the update, and damaged pointers use the normal checkout recovery.
+  Checkout preparation never moves an editor's checkout or rebuilds over an unpublished branch tip (#238).
+
 - The daemon runs local checks and their ratchet measurements on one worker, so it can collect finished
   lanes and dispatch other ready work while a build runs. Manual drives still run checks inline (#194).
 - Fix lanes now check the pushed commit and refresh PR evidence. Starting at round five, reviewers reserve

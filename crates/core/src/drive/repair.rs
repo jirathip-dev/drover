@@ -1,9 +1,11 @@
 //! A fix lane can exit in the middle of merging the integration branch. Reconstruct only a
 //! known, interrupted Drover attempt. The ordinary fix path still owns the checkout and the round.
+pub(super) mod dirty;
+
 use super::{record_findings, LaneRunner, RepoConfig, Store, StoreAccess};
 use crate::flow::FlowAction;
 use crate::model::{EventRecord, HostPr, IssueStage, QueueEntry, UpdateConflict};
-use crate::worktree::{broken_checkout, git_with_auth, merge_parent};
+use crate::worktree::{broken_checkout, git_with_auth, merge_parent, pending_operation};
 use anyhow::{anyhow, ensure, Result};
 use std::path::Path;
 
@@ -52,6 +54,10 @@ pub(super) fn update_or_resume(
     head: &str,
     actor: &str,
 ) -> Result<Option<super::UpdateOutcome>> {
+    // Preparation may move a clean checkout to the published head: check ownership and local work first.
+    if let Some(existing) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) {
+        dirty::settled(ctx, entry, branch, &existing, false)?;
+    }
     let cwd = ctx.prepare(worktrees, entry.issue, branch, actor)?;
     if entry.stage == IssueStage::Fix && cwd.join(".git").exists() && merge_parent(ctx.cfg, &cwd)?.is_some() {
         ensure!(
@@ -60,6 +66,10 @@ pub(super) fn update_or_resume(
         );
         resume(ctx.store, ctx.lanes, ctx.cfg, &cwd, entry, true, actor)?;
         return Ok(None);
+    }
+    // An editor may have taken the checkout since routing. The update resets the branch, so recheck.
+    if cwd.join(".git").exists() {
+        unowned(entry, ctx.lanes, &cwd)?;
     }
     worktrees
         .update_prepared(ctx.repo_name, ctx.cfg, entry.issue, &cwd, branch, head)
@@ -123,6 +133,11 @@ fn idle(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path, stages: &[IssueS
         stages.contains(&entry.stage) && entry.lane.is_none() && !entry.pr_draft,
         "not an idle fix"
     );
+    unowned(entry, lanes, cwd)
+}
+
+/// No live lane works on this issue or inside its checkout. An unavailable lane list fails closed.
+fn unowned(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path) -> Result<()> {
     for lane in lanes.list_lanes(None)? {
         let owned = lane.repo.as_deref() == Some(&entry.repo) && lane.issue == Some(entry.issue);
         let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), cwd);
@@ -159,8 +174,9 @@ fn verify_merge(cfg: &RepoConfig, cwd: &Path, branch: &str, conflict: &UpdateCon
         git(&["merge-base", "HEAD", &parent])?.trim() != parent,
         "already integrated merge parent"
     );
-    let index = git(&["rev-parse", "--git-path", "index.lock"])?;
-    ensure!(!cwd.join(index.trim_end()).try_exists()?, "busy index");
+    if let Some(marker) = pending_operation(cfg, cwd)? {
+        anyhow::bail!("pending Git operation ({marker}) besides the merge");
+    }
     ensure!(
         git(&["ls-files", "--others", "--exclude-standard", "-z"])?.is_empty(),
         "untracked files"

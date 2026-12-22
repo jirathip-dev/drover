@@ -1357,9 +1357,10 @@ fn verify_and_fix_checkout_refusal(h: &RealGitHarness, issue_num: u64, wt: &Path
     h.lanes.finish_lane("drv-demo-1-verify", 0, "VERDICT: FAIL")?;
     run_git(wt, &["checkout", "-q", "origin/staging"])?;
     std::fs::write(wt.join("README.md"), "dirty wrong head\n")?;
+    // Any fix against a dirty checkout passes the ownership guard first (#238), which refuses it.
     let _ = h.svc.drive_now(Some("demo"), "test")?; // harvests FAIL, refuses fix
     assert_eq!(h.lanes.list_lanes(Some("demo"))?, Vec::new());
-    assert_waiting_contains(&h.svc, issue_num, &["refused fix: worktree HEAD"])
+    assert_waiting_contains(&h.svc, issue_num, &["update blocked by local edits", "not an idle fix"])
 }
 
 #[test]

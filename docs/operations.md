@@ -116,6 +116,30 @@ the fix request. The command shares the drive lock and records a `conflict-resum
 untouched. The next available fix lane finishes the merge in place, subject to the normal round limit,
 checks and independent review. If the command refuses, inspect the reported mismatch before retrying.
 
+## Unfinished edits before an update
+
+When a fix lane stops with edits and no merge in progress, drive checks the registered checkout, branch,
+published head, last fix round and current lane owners before offering the same checkout to a new fix lane.
+The lane receives the prior findings and possible overlaps with the integration branch. Round limits,
+checks and independent review still apply. Drive never stashes, commits or resets the edits for recovery.
+
+When ownership or history is unclear, inspect the `update-blocked` event and `git status`. Drive checks
+again on the next tick without repeating the same event or attempting an update while the edits remain.
+When the checkout is clean the ordinary update path resumes. A pending merge uses the stricter procedure above.
+
+Drive validates the checkout before running `git status` in it, so an unrelated repository at the issue path
+never runs its own configuration. A damaged Git pointer goes to the recovery below. A pending cherry-pick,
+revert, rebase, sequencer, bisect or `index.lock` blocks the update whether or not the checkout looks clean.
+Drive also leaves a checkout alone while it holds commits no remote has, on its branch or a detached `HEAD`,
+and checks ownership and unpushed commits again right before the update resets the branch.
+
+An ordinary fix or update checks ownership, Git operations and unpushed commits before checkout preparation
+can move anything, and a fix checks again, with cleanliness, right before its lane starts. Preparation itself
+lists Shed lanes before it moves a clean checkout or creates a missing one, then repeats its own checks after
+that lookup. It refuses to rebuild a missing checkout while the local branch in `repo.git` holds commits no
+remote has; inspect or push that branch first. A damaged-pointer repair may rebuild only when its saved
+`refs/drover/recovered-*` backup still covers the branch tip.
+
 ## Recovering a damaged issue checkout
 
 If an issue directory has lost its Git pointer, drive first checks Shed for active users. It defers repair

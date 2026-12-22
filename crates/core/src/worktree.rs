@@ -1,7 +1,7 @@
 mod check_env;
 
 use crate::config::{ProviderKind, RepoConfig};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,7 +63,7 @@ pub fn ensure_issue_worktree(
     issue: u64,
     branch: &str,
 ) -> Result<WorktreePaths> {
-    prepare_issue(work_dir, repo_name, cfg, issue, branch, |_| Ok(())).map(|(paths, _)| paths)
+    prepare_issue(work_dir, repo_name, cfg, issue, branch, |_, _| Ok(())).map(|(paths, _)| paths)
 }
 
 /// Check the marker explicitly: otherwise git may happily answer for an enclosing repository.
@@ -205,13 +205,52 @@ fn save_checkout(cfg: &RepoConfig, wt: &Path, bare: &Path, issue: u64, branch: &
     anyhow::bail!("no free recovery directory for {}", wt.display())
 }
 
+/// Whether the registered checkout `wt` may move to `remote`: no edit, pending operation or commit no
+/// remote has (on `HEAD` or `local`) would be lost, and the remote branch exists.
+fn movable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, remote: &str) -> bool {
+    broken_checkout(wt, bare).is_ok_and(|broken| !broken)
+        && is_dirty(cfg, wt).is_ok_and(|dirty| !dirty)
+        && pending_operation(cfg, wt).is_ok_and(|marker| marker.is_none())
+        && unpushed_commits(cfg, wt, local).is_ok_and(|kept| !kept)
+        && git_with_auth(cfg, &["rev-parse", "--verify", remote], Some(wt)).is_ok()
+}
+
+/// `worktree add -B` resets an existing local branch: refuse one holding commits that neither a remote
+/// nor the backup of a just-saved checkout (`saved`, see [`save_checkout`]) has, and a checkout that appeared.
+fn creatable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, saved: Option<&Path>) -> Result<()> {
+    let backup = saved
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map(|name| format!("refs/drover/{}", name.to_string_lossy()));
+    let local_ref = format!("refs/heads/{local}");
+    ensure!(
+        !ahead_of_remotes(cfg, bare, &[&local_ref], backup.as_deref())?,
+        "local branch {local} in {} has commits no remote has; preserve them before rebuilding {}",
+        bare.display(),
+        wt.display()
+    );
+    ensure!(!wt.try_exists()?, "{} appeared during preparation", wt.display());
+    Ok(())
+}
+
+/// A change [`prepare_issue`] is about to make to an existing checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Save a broken checkout aside and rebuild it.
+    Repair,
+    /// Move a clean checkout to the published branch head.
+    Move,
+    /// Create a missing checkout.
+    Create,
+}
+
 pub(crate) fn prepare_issue(
     work_dir: &Path,
     repo_name: &str,
     cfg: &RepoConfig,
     issue: u64,
     branch: &str,
-    before_repair: impl FnOnce(&Path) -> Result<()>,
+    before_change: impl Fn(&Path, Change) -> Result<()>,
 ) -> Result<(WorktreePaths, Option<PathBuf>)> {
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let wt = work_dir.join(repo_name).join(format!("issue-{issue}"));
@@ -225,18 +264,22 @@ pub(crate) fn prepare_issue(
 
     let mut saved = None;
     if broken_checkout(&wt, &bare)? {
-        before_repair(&wt)?;
+        before_change(&wt, Change::Repair)?;
         saved = Some(save_checkout(cfg, &wt, &bare, issue, local_branch)?);
     }
     if wt.try_exists()? {
-        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head.
-        let clean = is_dirty(cfg, &wt).is_ok_and(|dirty| !dirty);
-        if clean && git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&wt)).is_ok() {
-            drop(git_with_auth(
-                cfg,
-                &["checkout", "-B", local_branch, &remote_branch],
-                Some(&wt),
-            ));
+        // If worktree is clean and origin/<branch> exists, advance it to the exact pushed head. The lane
+        // lookup takes time and an editor may commit or start an operation meanwhile, so check again after it.
+        let movable = || movable(cfg, &wt, &bare, local_branch, &remote_branch);
+        if movable() {
+            before_change(&wt, Change::Move)?;
+            if movable() {
+                drop(git_with_auth(
+                    cfg,
+                    &["checkout", "-B", local_branch, &remote_branch],
+                    Some(&wt),
+                ));
+            }
         }
     } else {
         let wt_s = wt.to_string_lossy().into_owned();
@@ -247,6 +290,10 @@ pub(crate) fn prepare_issue(
         } else {
             cfg.integration.clone()
         };
+        let creatable = || creatable(cfg, &wt, &bare, local_branch, saved.as_deref());
+        creatable()?;
+        before_change(&wt, Change::Create)?;
+        creatable()?;
         let add = git_with_auth(
             cfg,
             &["worktree", "add", "-B", local_branch, &wt_s, &start],
@@ -407,6 +454,76 @@ pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     Ok(!status.trim().is_empty() || merge_parent(cfg, cwd)?.is_some())
 }
 
+/// Git state, besides a merge, that moving `HEAD` would cancel or corrupt.
+const PENDING_OPERATIONS: [&str; 7] = [
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+    "BISECT_START",
+    "index.lock",
+];
+
+/// The first pending non-merge operation in worktree `cwd` (see [`merge_parent`] for merges), if any.
+pub(crate) fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
+    let mut args = vec!["rev-parse"];
+    for marker in PENDING_OPERATIONS {
+        args.extend(["--git-path", marker]);
+    }
+    let paths = git_with_auth(cfg, &args, Some(cwd))?;
+    let paths: Vec<&str> = paths.lines().collect();
+    ensure!(
+        paths.len() == PENDING_OPERATIONS.len(),
+        "cannot resolve Git operation markers"
+    );
+    for (marker, path) in PENDING_OPERATIONS.into_iter().zip(paths) {
+        if cwd.join(path).try_exists()? {
+            return Ok(Some(marker));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `HEAD` or local `branch` in `cwd` holds commits that no remote-tracking ref has, so
+/// moving the checkout would strand them. A tip that is an ancestor of a published ref is safe.
+pub(crate) fn unpushed_commits(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<bool> {
+    let name = format!("refs/heads/{branch}");
+    ahead_of_remotes(cfg, cwd, &["HEAD", &name], None)
+}
+
+/// Whether local `branch` in repository `dir` (a worktree or the bare mirror) holds commits no remote has.
+pub(crate) fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> Result<bool> {
+    ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
+}
+
+/// Whether any existing ref in `refs` (in repository `dir`) holds commits that no remote-tracking ref,
+/// nor `also` when it exists, has. Missing refs are skipped; `HEAD` is always resolved.
+fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&str>) -> Result<bool> {
+    let exists = |name: &str| -> Result<bool> {
+        if name == "HEAD" {
+            return Ok(true);
+        }
+        let tip = git_with_auth(cfg, &["for-each-ref", "--format=%(objectname)", name], Some(dir))?;
+        Ok(!tip.trim().is_empty())
+    };
+    let mut args = vec!["rev-list", "--count"];
+    for name in refs {
+        if exists(name)? {
+            args.push(name);
+        }
+    }
+    if args.len() == 2 {
+        return Ok(false);
+    }
+    args.extend(["--not", "--remotes"]);
+    if let Some(name) = also.filter(|name| exists(name).unwrap_or(false)) {
+        args.push(name);
+    }
+    let ahead = git_with_auth(cfg, &args, Some(dir))?;
+    Ok(ahead.trim() != "0")
+}
+
 /// Exact commit SHA currently checked out at `HEAD` in worktree `cwd`.
 pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
     let sha = git_with_auth(cfg, &["rev-parse", "--verify", "HEAD"], Some(cwd))?;
@@ -563,7 +680,7 @@ fn non_empty_lines(text: &str) -> Vec<String> {
 }
 
 /// Files modified on both `base` and `head` since their merge base (sorted, deduplicated).
-fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) -> Vec<String> {
+pub(crate) fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) -> Vec<String> {
     let diff = |range: &str| {
         git_with_auth(
             cfg,
@@ -581,14 +698,31 @@ fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) ->
         .collect()
 }
 
+/// Checked right before an update resets `branch`: someone may have edited, committed or started a Git
+/// operation in `cwd` since routing. Any of those would be lost or cancelled by the reset.
+fn ensure_resettable(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<()> {
+    ensure!(
+        !is_dirty(cfg, cwd)?,
+        "worktree {} has uncommitted changes",
+        cwd.display()
+    );
+    if let Some(marker) = pending_operation(cfg, cwd)? {
+        anyhow::bail!("worktree {} has a pending Git operation ({marker})", cwd.display());
+    }
+    ensure!(
+        !unpushed_commits(cfg, cwd, branch)?,
+        "worktree {} has local commits no remote has",
+        cwd.display()
+    );
+    Ok(())
+}
+
 /// Merge `origin/<integration>` into `branch` at `head` in the clean worktree `cwd` and push it.
 /// `cwd` must come from [`ensure_issue_worktree`], which has just refreshed `origin/*`.
 ///
 /// A merge (not a rebase) never rewrites pushed history, so no force-push is needed.
 pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
-    if is_dirty(cfg, cwd)? {
-        return Err(anyhow!("worktree {} has uncommitted changes", cwd.display()));
-    }
+    ensure_resettable(cfg, cwd, branch)?;
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
     let base = format!("origin/{}", cfg.integration);
     let shared_files = shared_changed_files(cfg, cwd, &base, head);
