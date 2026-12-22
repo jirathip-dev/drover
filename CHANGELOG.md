@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Keep the compiler cache usable after a check finishes and shorten macOS check paths for test sockets (#236).
+
 - Pin Anvil merges to the approved commit and defer unconfirmed merges without opening a fix lane (#201).
 - GitHub CI checks the entire staging push and shows the result of each gate in the run summary (#223).
 - Housekeeping protects dirty, unpushed and in-use checkouts, including ratchet bases, and skips worktree
