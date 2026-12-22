@@ -1,13 +1,3 @@
-//! Cross-repo heavy build slots and heavy-repo dispatch scheduling (#24, #144).
-//!
-//! Repos marked `heavy = true` (big Rust, Xcode or Swift builds) share `max_heavy_in_flight` slots across the whole
-//! fleet, so several of them never build at once and run the host out of memory. A slot is held by each impl or fix
-//! lane of a heavy repo while it is building. Heavy check runs use a free slot when available, or up to
-//! `max_heavy_checks` overflow check passes per drive tick while building slots are full (paused when
-//! `max_heavy_in_flight = 0`), so ready PRs can clear checks and advance into non-heavy `review` / `merge` stages.
-//! Lanes that do not build (design, architect, review, verify) never take a slot, nor do lanes stuck on the owner
-//! or a quota (`blocked`, `waiting-approval`, `rate-limited`).
-
 pub mod commands;
 
 use crate::config::Config;
@@ -16,14 +6,10 @@ use crate::model::LaneInfo;
 use drover_laws::heavy::{lane_holds_slot, HeavyCap, SlotAction, SlotDecision};
 use serde::{Deserialize, Serialize};
 
-/// The `waiting` reason of an issue whose next build step waits for a free heavy slot.
 pub(crate) const HEAVY_WAIT: &str = "heavy build slot busy";
 
-/// Minimum current fix `round` at which a `SpawnFix` retry is considered high-round and may yield to a fast-path PR.
 pub(crate) const HIGH_ROUND_FIX_THRESHOLD: u32 = 2;
 
-/// Whether `action` spawns a building lane, and so needs a free heavy slot in a heavy repo. Check runs are gated
-/// where drover runs them, once it knows a check command will actually run.
 #[must_use]
 pub(crate) fn action_needs_slot(action: &FlowAction) -> bool {
     matches!(action, FlowAction::SpawnImpl | FlowAction::SpawnFix { .. })
@@ -51,10 +37,8 @@ pub struct HeavySlots {
     pub command_mode: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<commands::Command>,
-    /// Per-tick overflow heavy check passes allowed while `active >= max` (0 when `max == 0`).
     #[serde(skip)]
     check_max: usize,
-    /// Overflow heavy check passes already consumed in this drive tick.
     #[serde(skip)]
     checks_used: usize,
 }
@@ -67,7 +51,6 @@ impl HeavySlots {
         }
     }
 
-    /// The slots held by the building impl/fix lanes of `cfg`'s heavy repos in `lanes`.
     #[must_use]
     pub(crate) fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
         let holders = lanes
@@ -120,35 +103,24 @@ impl HeavySlots {
         Ok(())
     }
 
-    /// Successful building-lane and overflow-check allocations in the current tick.
     pub(crate) fn grants(&self) -> (usize, usize) {
         (self.active, self.checks_used)
     }
 
-    /// With an overflow budget a ready check is guaranteed a turn even if
-    /// builders take every slot. Otherwise keep checks ahead of that repo's builds.
     pub(crate) fn allows_overflow(&self) -> bool {
         self.command_mode || (self.max > 0 && self.check_max > 0)
     }
 
-    /// Whether a building lane (`impl`/`fix`) slot is free.
     #[must_use]
     pub(crate) fn free(&self) -> bool {
         self.command_mode || self.cap().free()
     }
 
-    /// Whether a heavy repo's local check run may execute now.
-    ///
-    /// When `max == 0`, all heavy builds and checks are paused. When a building slot is free, checks run directly
-    /// without consuming an overflow pass. When building slots are full, up to `check_max` overflow check passes per
-    /// tick are allowed so ready PRs can advance to non-heavy `review` / `merge` stages.
     #[must_use]
     pub(crate) fn can_run_check(&self) -> bool {
         self.max > 0 && (self.free() || self.checks_used < self.check_max)
     }
 
-    /// Record that a heavy repo check command ran in this drive tick. Returns `true` if it consumed an overflow check
-    /// pass (i.e. all building slots were full).
     pub(crate) fn record_check_run(&mut self) -> bool {
         if self.free() {
             false
@@ -158,7 +130,6 @@ impl HeavySlots {
         }
     }
 
-    /// Record a lane that now holds a slot.
     pub(crate) fn take(&mut self, holder: HeavyHolder) {
         if self.command_mode {
             return;
@@ -172,7 +143,6 @@ impl HeavySlots {
         self.active = next.active;
     }
 
-    /// `action`, or a wait on [`HEAVY_WAIT`] when it builds and no slot is free.
     #[must_use]
     pub(crate) fn gate(&self, action: FlowAction) -> FlowAction {
         let slot_action = if !self.command_mode && action_needs_slot(&action) {
@@ -189,29 +159,20 @@ impl HeavySlots {
     }
 }
 
-/// Dispatch priority category for one entry in a `heavy = true` repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchClass {
-    /// These four classes are split out only when `finish_prs_first` is enabled.
     Landing,
     Review,
     Update,
     NewBuild,
-    /// Non-heavy draining/control action (`Merge`, `SpawnReview`, `SpawnVerify`, `Update`, `Wait`, etc.).
     NonHeavy,
-    /// `RunChecks` for a small, non-overlapping, `round == 0` ready PR.
     FastCheck,
-    /// `RunChecks` for any other PR (higher round, large diff, overlapping, or unknown file count).
     NormalCheck,
-    /// `SpawnFix` for a small, non-overlapping, `round == 0` ready PR.
     FastBuild,
-    /// `SpawnFix` with `round < HIGH_ROUND_FIX_THRESHOLD` that does not qualify for `FastBuild`.
     NormalBuild,
-    /// High-round `SpawnFix` (`round >= HIGH_ROUND_FIX_THRESHOLD`) or fresh `SpawnImpl` (no PR yet).
     DeferrableBuild,
 }
 
-/// Scheduling metadata for one queue entry in a `heavy = true` repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DispatchCandidate {
     pub index: usize,
@@ -221,7 +182,6 @@ pub(crate) struct DispatchCandidate {
     pub heavy_bypasses: u32,
 }
 
-/// Whether an open, non-draft PR qualifies as a fast-path small non-overlapping ready PR.
 #[must_use]
 pub(crate) fn is_fast_path_small_pr(
     round: u32,
@@ -232,7 +192,6 @@ pub(crate) fn is_fast_path_small_pr(
     round == 0 && !has_overlap && max_files > 0 && file_count.is_some_and(|n| n <= max_files)
 }
 
-/// Classify `action` into a heavy-repo [`DispatchClass`].
 #[must_use]
 pub(crate) fn classify_heavy_action(
     action: &FlowAction,
@@ -266,9 +225,6 @@ pub(crate) fn classify_heavy_action(
     }
 }
 
-/// Insert one eligible implementation after each bounded group of repairs. If the oldest
-/// implementation already yielded to a repair on a previous tick, its wait carries over.
-/// Exhaust either group and the other gets all spare turns.
 fn interleave_builds(
     out: &mut Vec<usize>,
     repairs: Vec<usize>,
@@ -284,17 +240,6 @@ fn interleave_builds(
     out.extend(repairs);
 }
 
-/// Order entry indices for a `heavy = true` repo drive tick. Opted-in repos first finish
-/// ready merges and send reviews, and leave slow branch updates until after lane admission.
-/// The usual pools keep their internal fast-path and starvation barriers.
-///
-/// 1. The `RunChecks` pool, preferring `FastCheck` ahead of `NormalCheck` unless a higher-position `NormalCheck`
-///    has reached `max_bypasses`. The drive keeps this pool first without overflow, or schedules it in a separate
-///    fleet pass when overflow guarantees a check can run after all building slots are taken.
-/// 2. `NonHeavy` draining/control actions in `(position, issue)` order.
-/// 3. Heavy building lanes (`SpawnFix` / `SpawnImpl`), preferring `FastBuild` ahead of `DeferrableBuild` (`round >= 2`
-///    fix or fresh `impl`) unless a higher-position `NormalBuild` or anti-starvation-protected `DeferrableBuild` sits
-///    ahead of it.
 #[must_use]
 pub(crate) fn order_heavy_dispatch(candidates: &[DispatchCandidate], max_bypasses: u32) -> Vec<usize> {
     let mut ordered = candidates.to_vec();
@@ -340,8 +285,6 @@ pub(crate) fn order_heavy_dispatch(candidates: &[DispatchCandidate], max_bypasse
     out
 }
 
-/// Order one competing pool (sorted by `(position, issue)`) so `is_fast` candidates run ahead of deferrable
-/// candidates without jumping past any earlier `is_barrier` candidate. `max_bypasses == 0` keeps strict position order.
 fn order_pool_with_barriers(
     pool: &[DispatchCandidate],
     max_bypasses: u32,
@@ -468,7 +411,6 @@ mod tests {
         for building in [FlowAction::SpawnImpl, fix.clone()] {
             assert_eq!(full.gate(building), wait);
         }
-        // Check runs are gated in drive, once it knows a check command will run.
         assert_eq!(full.gate(checks.clone()), checks);
         let review = FlowAction::SpawnReview {
             pr_number: 1,
@@ -503,7 +445,6 @@ mod tests {
         });
         assert_eq!(slots.active, 1);
         assert!(!slots.free());
-        // Default max_heavy_checks = 1 allows one overflow check pass while building slots are full.
         assert!(slots.can_run_check());
         assert!(slots.record_check_run());
         assert!(!slots.can_run_check());
@@ -550,14 +491,11 @@ mod tests {
             cand(3, 50, 50, DispatchClass::FastCheck, 0),
             cand(4, 60, 60, DispatchClass::FastBuild, 0),
         ];
-        // Checks first (FastCheck 50 ahead of NormalCheck 20), then NonHeavy 30,
-        // then Builds (FastBuild 60 ahead of DeferrableBuild 10).
         assert_eq!(order_heavy_dispatch(&items, 2), vec![3, 1, 2, 4, 0]);
     }
 
     #[test]
     fn order_heavy_dispatch_enforces_anti_starvation_and_normal_build_barriers() {
-        // Position 10 reached max_bypasses=2: FastBuild 50 and 60 cannot jump ahead of it.
         let starved_build = [
             cand(0, 10, 10, DispatchClass::DeferrableBuild, 2),
             cand(1, 50, 50, DispatchClass::FastBuild, 0),
@@ -565,8 +503,6 @@ mod tests {
         ];
         assert_eq!(order_heavy_dispatch(&starved_build, 2), vec![0, 1, 2]);
 
-        // Position 10 NormalCheck reached max_bypasses=2: FastCheck 50 cannot jump ahead of it,
-        // while FastCheck 5 (already ahead of 10) still runs before 10.
         let starved_check = [
             cand(0, 5, 5, DispatchClass::FastCheck, 0),
             cand(1, 10, 10, DispatchClass::NormalCheck, 2),
@@ -574,8 +510,6 @@ mod tests {
         ];
         assert_eq!(order_heavy_dispatch(&starved_check, 2), vec![0, 1, 2]);
 
-        // NormalBuild (round < 2) is a barrier: FastBuild behind it does not jump ahead,
-        // while FastBuild behind a later non-starved DeferrableBuild still jumps ahead of that DeferrableBuild.
         let with_normal_build = [
             cand(0, 10, 10, DispatchClass::NormalBuild, 0),
             cand(1, 20, 20, DispatchClass::DeferrableBuild, 0),
@@ -583,7 +517,6 @@ mod tests {
         ];
         assert_eq!(order_heavy_dispatch(&with_normal_build, 2), vec![0, 2, 1]);
 
-        // max_bypasses == 0 keeps strict position order inside checks and builds.
         let strict = [
             cand(0, 10, 10, DispatchClass::DeferrableBuild, 0),
             cand(1, 20, 20, DispatchClass::NormalCheck, 0),

@@ -1,6 +1,3 @@
-//! Lane stall-timeout statechart and wrap-around account rotation laws.
-
-/// Early startup silence timeout (seconds) for a live scheduled job lane (`issue == 0`) with an empty log.
 pub(crate) const JOB_EMPTY_LOG_TIMEOUT_SECS: u64 = 300;
 
 /// What a lane's stall watch calls for on this tick.
@@ -22,11 +19,6 @@ pub struct StallWatch {
     pub respawns: u32,
 }
 
-/// Silence timeout in seconds for a live scheduled job lane (`issue == 0`), or `0` when stall watching is off.
-///
-/// A job lane with an empty log uses the shorter startup timeout (`JOB_EMPTY_LOG_TIMEOUT_SECS`, capped by
-/// `stall_timeout_secs` when that is smaller); once it has output, unchanged output is reaped after
-/// `stall_timeout_secs`.
 #[must_use]
 pub(crate) fn job_stall_timeout_secs(stall_timeout_secs: u64, empty_log: bool) -> u64 {
     if stall_timeout_secs == 0 {
@@ -50,9 +42,7 @@ pub fn job_lane_stalled(changed_at: i64, now: i64, stall_timeout_secs: u64, empt
     (silent_secs >= timeout).then_some(silent_secs)
 }
 
-/// The step for a lane last changed at `watch.changed_at`, at `now`: nothing until `timeout_secs` of silence, then a
-/// nudge, then (silent a timeout after the nudge) a respawn while fewer than `max_rounds` were spent, then an
-/// owner ask. A `timeout_secs` of `0` turns the watch off.
+/// The step for a lane last changed at `watch.changed_at`, at `now`: nothing until `timeout_secs` of silence, then a nudge, then (silent a timeout after the nudge) a respawn while fewer than `max_rounds` were spent, then an owner ask. A `timeout_secs` of `0` turns the watch off.
 #[must_use]
 pub fn stall_step(watch: StallWatch, now: i64, timeout_secs: u64, max_rounds: u32) -> StallStep {
     if timeout_secs == 0 {

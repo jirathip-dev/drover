@@ -1,5 +1,3 @@
-//! A fix lane can exit in the middle of merging the integration branch. Reconstruct only a
-//! known, interrupted Drover attempt. The ordinary fix path still owns the checkout and the round.
 pub(super) mod dirty;
 
 use super::{record_findings, LaneRunner, RepoConfig, Store, StoreAccess};
@@ -9,8 +7,6 @@ use crate::worktree::{broken_checkout, git_with_auth, merge_parent, pending_oper
 use anyhow::{anyhow, ensure, Result};
 use std::path::Path;
 
-/// A fix lane that exited mid-merge must be recovered before any conflict fix or escalation is
-/// dispatched: otherwise dispatch refuses the unrecorded merge and the PR stays stuck.
 pub(super) fn route_interrupted(
     ctx: &super::LaneCtx<'_>,
     worktrees: &dyn super::WorktreeManager,
@@ -44,7 +40,6 @@ pub(super) fn route_interrupted(
     decided
 }
 
-/// Returning None means a recovery was saved. No new merge was attempted.
 pub(super) fn update_or_resume(
     ctx: &super::LaneCtx<'_>,
     worktrees: &dyn super::WorktreeManager,
@@ -54,7 +49,6 @@ pub(super) fn update_or_resume(
     head: &str,
     actor: &str,
 ) -> Result<Option<super::UpdateOutcome>> {
-    // Preparation may move a clean checkout to the published head: check ownership and local work first.
     if let Some(existing) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) {
         dirty::settled(ctx, entry, branch, &existing, false)?;
     }
@@ -67,7 +61,6 @@ pub(super) fn update_or_resume(
         resume(ctx.store, ctx.lanes, ctx.cfg, &cwd, entry, true, actor)?;
         return Ok(None);
     }
-    // An editor may have taken the checkout since routing. The update resets the branch, so recheck.
     if cwd.join(".git").exists() {
         unowned(entry, ctx.lanes, &cwd)?;
     }
@@ -126,8 +119,6 @@ fn original_conflict(entry: &QueueEntry, events: &[EventRecord], integration: &s
     })
 }
 
-/// `stages` lists where the entry may wait: a fresh recovery comes straight from a fix, while an
-/// owner-granted round requeues an already verified one.
 fn idle(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path, stages: &[IssueStage]) -> Result<()> {
     ensure!(
         stages.contains(&entry.stage) && entry.lane.is_none() && !entry.pr_draft,
@@ -136,7 +127,6 @@ fn idle(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path, stages: &[IssueS
     unowned(entry, lanes, cwd)
 }
 
-/// No live lane works on this issue or inside its checkout. An unavailable lane list fails closed.
 fn unowned(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path) -> Result<()> {
     for lane in lanes.list_lanes(None)? {
         let owned = lane.repo.as_deref() == Some(&entry.repo) && lane.issue == Some(entry.issue);
@@ -150,8 +140,6 @@ fn unowned(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path) -> Result<()>
     Ok(())
 }
 
-/// Compare both sides of the index with Git's original automatic merge, including changes
-/// staged after a partial resolution. Fail closed on Git versions without `AUTO_MERGE`.
 fn verify_merge(cfg: &RepoConfig, cwd: &Path, branch: &str, conflict: &UpdateConflict) -> Result<String> {
     let bare = cwd.parent().ok_or_else(|| anyhow!("missing repo"))?.join("repo.git");
     ensure!(!broken_checkout(cwd, &bare)?, "unregistered checkout");
@@ -247,7 +235,6 @@ pub(crate) fn resume(
     Ok(conflict)
 }
 
-/// A queued recovery can wait for a slot. Recheck before dispatch, even when a marker has disappeared.
 pub(super) fn verify_dispatch(
     store: StoreAccess<'_>,
     entry: &QueueEntry,

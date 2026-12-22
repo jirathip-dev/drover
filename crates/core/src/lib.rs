@@ -42,8 +42,7 @@ pub mod shed;
 pub mod spike;
 pub mod worktree;
 
-/// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or
-/// `unknown` for a local build, which `drover self-update` always replaces.
+/// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.
 pub const BUILD_SHA: &str = match option_env!("DROVER_BUILD_SHA") {
     Some(s) => s,
     None => "unknown",
@@ -95,12 +94,14 @@ mod tests {
     };
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
+    use crate::mirror_watch::watch_mirrors;
     use crate::model::{CheckState, HostPr, IssueStage, QueueEntry, StageVerdict, WorkflowState};
     use crate::service::DroverService;
     use crate::shed::{FakeLaneRunner, LaneRunner};
     use anyhow::Result;
     use std::collections::{BTreeMap, HashSet};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Arc;
 
     struct DummyWorktree {
@@ -164,7 +165,6 @@ mod tests {
         assert!(is_dependency_of_occupied(3, &entries));
         assert!(!is_dependency_of_occupied(99, &entries));
 
-        // Opt-out via auto_recovery=false keeps full configured cap.
         let (cap_off, active_off) = effective_in_flight_cap(4, false, false, &entries);
         assert!(!active_off);
         assert_eq!(cap_off, 4);
@@ -215,12 +215,10 @@ mod tests {
         assert!(matches!(action, FlowAction::Wait { .. }));
     }
 
-    /// A service with one Forgejo repo `demo` (green `cargo test` checks) on a fake host and fake lanes.
     fn demo_service(repo: RepoConfig) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
         demo_service_with(repo, Arc::new(DummyWorktree { checks_ok: true }))
     }
 
-    /// [`demo_service`] with a caller-supplied worktree manager.
     fn demo_service_with(
         repo: RepoConfig,
         worktrees: Arc<dyn WorktreeManager>,
@@ -260,29 +258,24 @@ mod tests {
         })?;
         let issue = fake_host.create_issue("Add widget", "Please add a widget", &[])?;
 
-        // 1. Enqueue issue -> drive spawns impl lane.
         svc.queue_add("demo", issue.number, "test")?;
         let r1 = svc.drive_now(Some("demo"), "test")?;
         assert_eq!(r1.len(), 1);
         assert_eq!(fake_lanes.list_lanes(Some("demo"))?.len(), 1);
 
-        // 2. Impl agent opens PR targeting staging & finishes lane.
         let pr = fake_host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
         fake_lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
 
-        // 3. Drive runs checks -> posts green status.
         let r2 = svc.drive_now(Some("demo"), "test")?;
         assert!(r2
             .first()
             .is_some_and(|r| r.actions.iter().any(|a| a.contains("checks passed"))));
 
-        // 4. Drive spawns review lane.
         let r3 = svc.drive_now(Some("demo"), "test")?;
         assert!(r3
             .first()
             .is_some_and(|r| r.actions.iter().any(|a| a.contains("spawned review"))));
 
-        // 5. Review finishes with VERDICT: PASS -> drive harvests verdict & merges with MayMerge proof!
         fake_lanes.finish_lane("drv-demo-1-review", 0, "Looks great!\nVERDICT: PASS")?;
         let r4 = svc.drive_now(Some("demo"), "test")?;
         assert!(r4
@@ -311,7 +304,6 @@ mod tests {
         host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
     }
 
-    /// A tracked PR merged on the host outside drover, with `fail_close` making the host refuse to close.
     fn drive_merged_elsewhere(fail_close: bool) -> Result<(Store, FakeHost, u64)> {
         let store = Store::open_memory()?;
         let fake_host = FakeHost::new();
@@ -400,7 +392,6 @@ mod tests {
         assert_eq!(entry.as_ref().map(|e| e.stage), Some(IssueStage::Parked));
         assert!(entry.and_then(|e| e.waiting).is_some_and(|w| w.contains(&parked.id)));
 
-        // The "Park issue" option picked by number parks too.
         let by_number = waiting_ask(&store, 6)?;
         store.answer_ask(&by_number.id, "2", "owner")?;
         assert_eq!(store.queue_get("demo", 6)?.map(|e| e.stage), Some(IssueStage::Parked));
@@ -409,14 +400,12 @@ mod tests {
         store.answer_ask(&retried.id, "Retry", "owner")?;
         assert_eq!(store.queue_get("demo", 8)?.map(|e| e.stage), Some(IssueStage::Queued));
 
-        // Free text that only starts with "park" is not a park answer.
         let free_text = waiting_ask(&store, 5)?;
         store.answer_ask(&free_text.id, "Parking lot is fine, use B", "owner")?;
         assert_eq!(store.queue_get("demo", 5)?.map(|e| e.stage), Some(IssueStage::Queued));
         Ok(())
     }
 
-    /// The options of a real failed-review escalation (round 3 of 3), as `decide` builds them.
     fn failed_review_escalation_options() -> Result<Vec<String>> {
         let sha = "7".repeat(40);
         let mut entry = sample_entry(7, IssueStage::Review);
@@ -472,8 +461,6 @@ mod tests {
         Ok(())
     }
 
-    /// Answering a drive escalation with "Give one more fix round" must grant that round: the next `decide`
-    /// spawns a fix instead of re-opening the same ask. A hand-made ask leaves `round` alone.
     #[test]
     fn one_more_round_answer_grants_a_fix_round() -> Result<()> {
         let sha = "7".repeat(40);
@@ -515,7 +502,6 @@ mod tests {
             "expected fix round 3, got {action:?}"
         );
 
-        // A hand-made ask (not drive's) requeues without touching `round`.
         let mut manual = sample_entry(8, IssueStage::WaitingAsk);
         manual.round = 3;
         store.queue_upsert(&manual)?;
@@ -525,8 +511,6 @@ mod tests {
         Ok(())
     }
 
-    /// Only an explicit round-granting option credits a round on a drive ask. Free text, a near-miss park typo,
-    /// "Retry impl lane" and a park answer all leave `round` where it was.
     #[test]
     fn only_round_grant_options_credit_a_round() -> Result<()> {
         let store = Store::open_memory()?;
@@ -582,7 +566,6 @@ mod tests {
         let mut entry = store
             .queue_get("demo", 4)?
             .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
-        // The issue moved on (a live impl lane) before the owner answered.
         entry.stage = IssueStage::Impl;
         store.queue_upsert(&entry)?;
         store.answer_ask(&ask.id, "Park issue", "owner")?;
@@ -599,14 +582,12 @@ mod tests {
         assert_eq!(again.question, first.question);
         assert_eq!(store.list_asks(Some("demo"), true)?.len(), 1);
 
-        // A different kind, or the same kind once the first is answered, opens a fresh ask.
         let other = store.open_or_reuse_ask("demo", Some(9), "design", "Pick a design", &[], "drover")?;
         assert_ne!(other.id, first.id);
         store.answer_ask(&first.id, "Retry", "owner")?;
         let fresh = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck a third time?", &[], "drover")?;
         assert_ne!(fresh.id, first.id);
 
-        // Fleet-wide asks (no issue) are never merged together.
         let a = store.open_or_reuse_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
         let b = store.open_or_reuse_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
         assert_ne!(a.id, b.id);
@@ -616,12 +597,10 @@ mod tests {
     #[test]
     fn drive_never_takes_over_an_ask_opened_by_hand() -> Result<()> {
         let store = Store::open_memory()?;
-        // A person opens an ask by hand (CLI, `/api/v1/asks` or MCP) with the same `(repo, issue, kind)` drive uses.
         let manual = store.create_ask("demo", Some(5), "escalate", "Should we split this issue?", &[], "cli")?;
         let drive = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review — proceed?", &[], "drover")?;
         assert_ne!(drive.id, manual.id, "drive must not reuse a hand-made ask");
         assert_eq!(drive.question, "Failed review — proceed?");
-        // Drive still dedups against its own card.
         let again = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review again?", &[], "drover")?;
         assert_eq!(again.id, drive.id);
         assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
@@ -643,7 +622,6 @@ mod tests {
             )?;
         }
         let store = Store::open(&path)?;
-        // Rows from before the column existed are treated as hand-made and never reused.
         let drive = store.open_or_reuse_ask("demo", Some(2), "escalate", "New card", &[], "drover")?;
         assert_ne!(drive.id, "q1");
         drop(store);
@@ -655,7 +633,6 @@ mod tests {
     fn explicit_asks_are_never_merged_into_an_open_ask() -> Result<()> {
         let store = Store::open_memory()?;
         let first = waiting_ask(&store, 3)?;
-        // CLI, `/api/v1/asks` and MCP call `create_ask`: a second question of the same kind keeps its own card.
         let second = store.create_ask("demo", Some(3), "recovery", "A different question", &[], "owner")?;
         assert_ne!(second.id, first.id);
         assert_eq!(second.question, "A different question");
@@ -673,14 +650,12 @@ mod tests {
     fn drive_now_waits_for_the_drive_lock() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-drive-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
-        // Opened the way the CLI and daemon open it: the lock lives next to the state db.
         let svc = Arc::new(DroverService::open(Config {
             state_db: dir.join("drover.db"),
             ..Config::default()
         })?);
         let lock_path = dir.join("drive.lock");
 
-        // Another holder (a separate open file description, as a second process would have) owns the lock.
         let holder = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -723,7 +698,6 @@ mod tests {
             .open(dir.join("drive.lock"))?;
         holder.lock()?;
 
-        // Returns (rather than blocking until the holder lets go) with an error naming the held lock.
         let Err(err) = svc.drive_now(None, "daemon") else {
             return Err(anyhow::anyhow!("drive ran while another drive held the lock"));
         };
@@ -732,7 +706,6 @@ mod tests {
             "{err:#}"
         );
 
-        // Free again: the next drive takes the lock at once.
         holder.unlock()?;
         assert_eq!(svc.drive_now(None, "daemon")?.len(), 0);
         drop(std::fs::remove_dir_all(&dir));
@@ -762,10 +735,8 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("corrupt {column} parsed as a default"))?;
             assert!(format!("{err:#}").contains("Conversion error"), "{column}: {err:#}");
             assert!(store.queue_list(Some("demo"), true).is_err(), "{column}");
-            // Restore the row so the next column is tested on its own.
             store.queue_upsert(&entry)?;
         }
-        // The stored workflow survived: nothing was reset to an empty default.
         let back = store.queue_get("demo", 9)?.ok_or_else(|| anyhow::anyhow!("row gone"))?;
         assert_eq!(back.workflow.done, vec!["design".to_string()]);
         drop(std::fs::remove_dir_all(&dir));
@@ -775,7 +746,6 @@ mod tests {
     #[test]
     fn fleet_wide_asks_and_agent_keys_work() -> Result<()> {
         let store = Store::open_memory()?;
-        // Fleet-wide ask (issue: None) like #3406!
         let ask = store.create_ask(
             "demo",
             None,
@@ -819,7 +789,6 @@ mod tests {
         };
 
         let prs = vec![
-            // Historical merged PR mentioning #4920 in body (must NOT match #4920)
             mk(
                 4922,
                 Some(4919),
@@ -828,7 +797,6 @@ mod tests {
                 "Other (#4919)",
                 "Related #4920",
             ),
-            // Closed PR mentioning #4901 in body (must NOT match #4901)
             mk(
                 5000,
                 Some(3791),
@@ -837,11 +805,8 @@ mod tests {
                 "Closed PR",
                 "Touches #4901 and #4887",
             ),
-            // Open PR belonging to #5007 that mentions #5009 in title (must NOT match #5009)
             mk(5010, Some(5007), "open", "issue-5007", "Work for #5007 (see #5009)", ""),
-            // Open PR with title #49010 (must NOT substring-match #4901)
             mk(6000, None, "open", "misc-branch", "Fix #49010", ""),
-            // Legitimate open PR owned by #4901 via `issue` field
             mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
         ];
 
@@ -941,14 +906,12 @@ mod tests {
         let none = BTreeMap::new();
         let labels = strings(&["Design", "architect"]);
 
-        // Role disabled or label missing -> no stage.
         assert_eq!(
             next_pre_impl_stage(&strings(&["impl", "rev"]), &none, &labels, &[]),
             None
         );
         assert_eq!(next_pre_impl_stage(&roles, &none, &strings(&["bug"]), &[]), None);
 
-        // design runs before architect; done stages are skipped.
         assert_eq!(
             next_pre_impl_stage(&roles, &none, &labels, &[]),
             Some(PreImplStage::Design)
@@ -962,7 +925,6 @@ mod tests {
             None
         );
 
-        // Configured labels replace the default, and `*` selects every issue.
         let mut custom = BTreeMap::new();
         custom.insert("design".to_string(), strings(&["needs-design"]));
         custom.insert("architect".to_string(), strings(&["*"]));
@@ -993,7 +955,6 @@ mod tests {
             next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
             None
         );
-        // A stage the issue isn't labelled for is skipped, whatever its position.
         assert_eq!(
             next_pre_impl_stage(&roles, &none, &strings(&["design"]), &[]),
             Some(PreImplStage::Design)
@@ -1051,11 +1012,8 @@ mod tests {
     #[test]
     fn verify_role_requires_second_laws_stage_before_merge() -> Result<()> {
         let sha = "7".repeat(40);
-        // Without the verify role, a passing review alone merges.
         assert!(matches!(decide_reviewed(false, None), FlowAction::Merge { .. }));
-        // With it, drover-laws refuses stage 1 as stale -> verify lane.
         assert!(matches!(decide_reviewed(true, None), FlowAction::SpawnVerify { .. }));
-        // A verify verdict at an older head does not count.
         let old = StageVerdict {
             sha: "8".repeat(40),
             pass: true,
@@ -1064,7 +1022,6 @@ mod tests {
             decide_reviewed(true, Some(old)),
             FlowAction::SpawnVerify { .. }
         ));
-        // Verify FAIL at head -> fix round.
         let fail = StageVerdict {
             sha: sha.clone(),
             pass: false,
@@ -1073,7 +1030,6 @@ mod tests {
             decide_reviewed(true, Some(fail)),
             FlowAction::SpawnFix { ref reason, .. } if reason == "verify failed"
         ));
-        // Verify PASS at head -> merge grant pinned to that head.
         let pass = StageVerdict {
             sha: sha.clone(),
             pass: true,
@@ -1085,7 +1041,6 @@ mod tests {
         Ok(())
     }
 
-    /// End fake lane `name` successfully with `output`.
     fn finish(lanes: &FakeLaneRunner, name: &str, output: &str) -> Result<()> {
         lanes.finish_lane(name, 0, output)
     }
@@ -1096,8 +1051,6 @@ mod tests {
             .is_some_and(|r| r.actions.iter().any(|a| a.contains(needle)))
     }
 
-    /// Design lane runs first; its notes are posted on the issue and handed to the impl lane.
-    /// The open stage approval ask `stage` opened for `issue`.
     pub(crate) fn stage_ask(svc: &DroverService, issue: u64, stage: &str) -> Result<crate::model::AskRecord> {
         svc.list_asks(Some("demo"), true)?
             .into_iter()
@@ -1105,7 +1058,6 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("no open {stage} ask for #{issue}"))
     }
 
-    /// Answer `issue`'s open `stage` approval ask with `answer`, then run one drive tick.
     pub(crate) fn answer_stage(
         svc: &DroverService,
         issue: u64,
@@ -1148,11 +1100,9 @@ mod tests {
             roles: strings(&["impl", "rev", "design", "architect", "verify"]),
             ..RepoConfig::default()
         })?;
-        // Labelled `design` only: architect is enabled but not selected.
         let issue = fake_host.create_issue("Add gadget", "AC: gadget works", &strings(&["design"]))?;
         run_design_then_impl(&svc, &fake_host, &fake_lanes, issue.number)?;
 
-        // PR + checks + review PASS -> verify lane instead of merge.
         let pr = fake_host.create_pr("Add gadget", "Fixes #1", "drover/issue-1", "staging")?;
         fake_lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
@@ -1162,7 +1112,6 @@ mod tests {
         assert!(acted(&reports, "spawned verify lane"));
         assert!(fake_host.with_state(|s| s.merged_prs.is_empty())?);
 
-        // Verify PASS -> two-stage drover-laws grant -> merge at the reviewed head.
         fake_lanes.finish_lane("drv-demo-1-verify", 0, "All AC met.\nVERDICT: PASS")?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "harvested verify verdict PASS"));
@@ -1187,10 +1136,8 @@ mod tests {
         svc.queue_add("demo", issue.number, "test")?;
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned design lane"));
 
-        // The lane ended but shed can't read its output.
         lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
         lanes.with_state(|s| s.fail_read = true)?;
-        // The same tick respawns the stage instead of starting impl without its notes.
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "design stage left undone (lane output unreadable"));
         assert!(acted(&reports, "spawned design lane"), "{reports:?}");
@@ -1202,7 +1149,6 @@ mod tests {
         assert!(e.workflow.done.is_empty(), "{:?}", e.workflow.done);
         lanes.with_state(|s| s.fail_read = false)?;
 
-        // This time the lane ends with no output at all.
         lanes.finish_lane("drv-demo-1-design", 0, "  \n")?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "design stage left undone (no notes emitted)"));
@@ -1210,7 +1156,6 @@ mod tests {
         assert!(!acted(&reports, "spawned impl lane"));
         assert!(entry(1)?.is_some_and(|e| e.workflow.done.is_empty()));
 
-        // A lane with notes finally completes the stage and, once approved, hands them to impl.
         lanes.finish_lane("drv-demo-1-design", 0, "Plan: add gadget module.")?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "harvested design stage"));
@@ -1241,8 +1186,6 @@ mod tests {
 
     #[test]
     fn rethink_files_nothing_without_the_architect_role() -> Result<()> {
-        // Default roles (`impl`, `rev`): the architect stage never runs, so a rethink issue would close its
-        // children on a design nobody wrote.
         let (svc, host, lanes) = demo_service(RepoConfig::default())?;
         seed_rethink(&host, &lanes)?;
         let report = svc.run_rethink("demo", "test")?;
@@ -1271,7 +1214,6 @@ mod tests {
             .first()
             .map(|f| f.0)
             .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
-        // The section sits far above the last 12,000 characters the notes keep.
         let filler = "Step: keep retries bounded by the round counter.\n".repeat(300);
         let notes = format!("## Not fixed\n- #2 a different cause\n\n## Plan\n{filler}");
         assert!(notes.len() > 12_000, "the notes are cut to 12,000 characters");
@@ -1369,7 +1311,6 @@ mod tests {
         Ok(())
     }
 
-    /// A repo with the `architect` role, which the `rethink` job needs.
     fn rethink_repo() -> RepoConfig {
         RepoConfig {
             roles: strings(&["impl", "rev", "architect"]),
@@ -1377,7 +1318,6 @@ mod tests {
         }
     }
 
-    /// Drive rethink issue `r` through its architect stage (lane output `notes`) until its impl lane is spawned.
     fn rethink_through_architect(svc: &DroverService, lanes: &FakeLaneRunner, r: u64, notes: &str) -> Result<()> {
         assert!(acted(
             &svc.drive_now(Some("demo"), "test")?,
@@ -1396,7 +1336,6 @@ mod tests {
         Ok(())
     }
 
-    /// Bugs #1-#3 and #5 plus one digest line in `core::drive`; #3 has a live lane, #4 an open PR, #5 is closed.
     fn seed_rethink(host: &FakeHost, lanes: &FakeLaneRunner) -> Result<()> {
         let bug = strings(&["bug"]);
         for n in 1..=5 {
@@ -1435,7 +1374,6 @@ mod tests {
         Ok(())
     }
 
-    /// Open rethink issue `r`'s PR with `body`, finish its impl lane, and pass checks and review: the next drive merges.
     fn pass_rethink_review(
         svc: &DroverService,
         host: &FakeHost,
@@ -1490,7 +1428,6 @@ mod tests {
         assert_eq!(blocked_by(4), None, "open PR: left alone");
         assert_eq!(blocked_by(5), None, "closed: listed only");
 
-        // Never a second while one is open, and its items never count again.
         let again = svc.run_rethink("demo", "test")?;
         assert_eq!(again.filed.len(), 0);
         assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 1);
@@ -1513,8 +1450,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rethink_merge_closes_blocked_children_ticks_lines_and_unblocks_not_fixed() -> Result<()> {
+    fn architected_rethink() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>, u64)> {
         let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
         let filed = svc.run_rethink("demo", "test")?;
@@ -1524,8 +1460,13 @@ mod tests {
             .map(|f| f.0)
             .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
 
-        // Only the rethink issue runs: its children wait on it.
         rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
+        Ok((svc, host, lanes, r))
+    }
+
+    #[test]
+    fn rethink_merge_closes_blocked_children_ticks_lines_and_unblocks_not_fixed() -> Result<()> {
+        let (svc, host, lanes, r) = architected_rethink()?;
         let pr = pass_rethink_review(
             &svc,
             &host,
@@ -1571,18 +1512,9 @@ mod tests {
 
     #[test]
     fn rethink_child_stays_blocked_and_open_when_the_host_lookup_fails_then_retries() -> Result<()> {
-        let (svc, host, lanes) = demo_service(rethink_repo())?;
-        seed_rethink(&host, &lanes)?;
-        let filed = svc.run_rethink("demo", "test")?;
-        let r = filed
-            .filed
-            .first()
-            .map(|f| f.0)
-            .ok_or_else(|| anyhow::anyhow!("nothing filed"))?;
-        rethink_through_architect(&svc, &lanes, r, "The invariant: retries are unbounded.")?;
+        let (svc, host, lanes, r) = architected_rethink()?;
         let _ = pass_rethink_review(&svc, &host, &lanes, r, &format!("Fixes #{r}"))?;
 
-        // The host can't fetch #1 when the rethink PR merges.
         host.with_state(|s| s.fail_get_issue.insert(1))?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "merged PR"));
@@ -1607,12 +1539,10 @@ mod tests {
             Some("rethink follow-through pending")
         );
 
-        // Still failing: #1 stays blocked on the merged rethink instead of running as a normal bug.
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(!acted(&reports, "spawned impl lane drv-demo-1-impl"));
         assert!(acted(&reports, "retrying next tick: demo#1"));
 
-        // The host recovers: the retry closes #1 and clears the pending mark.
         host.with_state(|s| s.fail_get_issue.clear())?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "demo#1: closed as superseded"));
@@ -1631,7 +1561,6 @@ mod tests {
     fn rethink_resumes_a_filing_cut_off_after_the_issue_was_created() -> Result<()> {
         let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
-        // A run created the issue and marked it drover's own, then failed before queueing it or blocking anything.
         let cut = host.create_issue(
             "rethink: demo core::drive",
             "## Items\n- #1 bug 1\n- #2 bug 2\n- #3 bug 3\n- #4 bug 4\n- #5 bug 5\n",
@@ -1656,7 +1585,6 @@ mod tests {
         assert_eq!(blocked_by(2), Some(vec![cut.number]));
         assert_eq!(blocked_by(3), None, "live lane: left alone");
 
-        // Settled once: the next run neither resumes it again nor stacks blockers.
         let again = svc.run_rethink("demo", "test")?;
         assert!(again.resumed.is_empty() && again.blocked.is_empty() && again.filed.is_empty());
         Ok(())
@@ -1666,7 +1594,6 @@ mod tests {
     fn rethink_resumes_a_filing_whose_created_mark_was_lost() -> Result<()> {
         let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
-        // A run wrote its filing intent and created the issue, then failed to write `rethink-created`.
         svc.append_event(
             "demo",
             None,
@@ -1722,7 +1649,6 @@ mod tests {
     fn rethink_never_resumes_an_issue_drover_did_not_file() -> Result<()> {
         let (svc, host, lanes) = demo_service(rethink_repo())?;
         seed_rethink(&host, &lanes)?;
-        // Written by a person (or filed before a state reset): no `rethink-created` mark.
         let human = host.create_issue(
             "rethink: demo core::drive",
             "## Items\n- #1 bug 1\n- #2 bug 2\n",
@@ -1765,7 +1691,6 @@ mod tests {
             "core::drive was still filed"
         );
 
-        // The errored run does not count as done: the next tick retries and files the failed subsystem.
         host.with_state(|s| s.fail_create_issue.clear())?;
         let reports = svc.run_due_jobs(false, Some("demo"), "test")?;
         let job = reports
@@ -1774,7 +1699,6 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("not retried"))?;
         assert_eq!(job.status, "pass", "{}", job.detail);
         assert_eq!(issue_by_title(&host, "rethink: ")?.len(), 2);
-        // A completed run is the last one for a day.
         assert!(svc
             .run_due_jobs(false, Some("demo"), "test")?
             .iter()
@@ -1790,7 +1714,6 @@ mod tests {
             .run_due_jobs(false, Some("demo"), "test")?
             .iter()
             .any(|r| r.job == "rethink"));
-        // Far more events than any recent-events window since the run.
         for n in 0..600 {
             svc.append_event("demo", Some(n), "noise", "test", &serde_json::json!({}))?;
         }
@@ -1801,7 +1724,6 @@ mod tests {
         Ok(())
     }
 
-    /// Seed, file the rethink issue and open its PR (body `pr_body`, `{r}` = rethink number). Returns `(r, pr)`.
     fn rethink_with_pr(
         host: &FakeHost,
         lanes: &FakeLaneRunner,
@@ -1843,7 +1765,6 @@ mod tests {
             "Fixes #{r}\n\n## Not fixed\n- #2 a different cause",
         )?;
 
-        // Without the PR body the `## Not fixed` list is unknown: closing would wrongly close #2.
         host.with_state(|s| s.fail_get_pr.insert(pr))?;
         assert!(follow_through(&svc, &host, r, pr).is_err());
         assert_eq!(host.get_issue(1)?.state, "open");
@@ -1899,7 +1820,6 @@ mod tests {
             retry.actions
         );
 
-        // A listed line gone from every digest is reported, not silently skipped.
         host.with_state(|s| {
             for i in s.issues.values_mut().filter(|i| i.title == "follow-ups: demo") {
                 i.body = String::new();
@@ -1918,7 +1838,6 @@ mod tests {
         let store = Store::open_memory()?;
         let lines = strings(&["a", "b"]);
         assert_eq!(store.followup_first_seen("demo", &lines, 100)?, vec![100, 100]);
-        // `a` is ticked (gone from the unticked list); `b` stays.
         assert_eq!(store.followup_first_seen("demo", &strings(&["b"]), 200)?, vec![100]);
         assert_eq!(store.followup_first_seen("demo", &lines, 300)?, vec![300, 100]);
         Ok(())
@@ -1958,7 +1877,6 @@ mod tests {
         Ok(())
     }
 
-    /// `demo` with alerts on (`[push] subject`), one device subscribed, and pushes recorded inline.
     fn push_service(
         lanes: Arc<FakeLaneRunner>,
         subject: Option<&str>,
@@ -1975,7 +1893,6 @@ mod tests {
         Ok((svc, fake))
     }
 
-    /// [`push_service_on`] with `repo` settings for `demo`, also returning its host.
     fn push_fixture(
         store: Store,
         lanes: Arc<dyn LaneRunner>,
@@ -2004,7 +1921,6 @@ mod tests {
         Ok(crate::push::tests::ua_subscription(&ua, endpoint))
     }
 
-    /// The decrypted titles of every push sent so far.
     fn pushed_titles(fake: &crate::push::tests::FakeTransport) -> Result<Vec<String>> {
         let ua = crate::push::key_from_b64(crate::push::tests::UA_PRIVATE)?;
         let auth = crate::push::b64url_decode(crate::push::tests::AUTH)?;
@@ -2029,7 +1945,6 @@ mod tests {
         assert_eq!(svc.push_vapid_public_key()?, key, "VAPID key is made once, then reused");
         assert_eq!(crate::push::b64url_decode(&key)?.len(), 65);
 
-        // No `[push] subject`: the device is kept but nothing is sent.
         assert!(!svc.push_enabled()?);
         let _ = svc.create_ask("demo", Some(3), "owner", "Ship it?", &[], "test")?;
         assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
@@ -2059,7 +1974,6 @@ mod tests {
         Ok(())
     }
 
-    /// Gives `demo` one rate-limited impl lane.
     fn add_rate_limited_lane(lanes: &FakeLaneRunner) -> Result<()> {
         lanes.with_state(|s| {
             s.lanes.insert(
@@ -2137,7 +2051,6 @@ mod tests {
         assert_eq!(pushed_titles(&fake)?, vec!["demo is in recovery mode"]);
         drop(svc);
 
-        // Same database, fresh daemon, repo still in recovery: no second alert.
         let (svc, fake) = push_service_on(
             Store::open(&path)?,
             Arc::new(FakeLaneRunner::new()),
@@ -2164,14 +2077,12 @@ mod tests {
         )?;
         let issue = host.create_issue("Add widget", "Please add a widget", &[])?;
 
-        // An impl lane that ends without a PR at the round cap makes the drive open an owner ask.
         svc.queue_add("demo", issue.number, "test")?;
         svc.drive_now(Some("demo"), "test")?;
         lanes.finish_lane("drv-demo-1-impl", 0, "done")?;
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you"]);
 
-        // An ask opened through the API is pushed by `create_ask` alone; later drives don't push it again.
         let _ = svc.create_ask("demo", Some(2), "owner", "Ship it?", &[], "test")?;
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(pushed_titles(&fake)?, vec!["demo#1 needs you", "demo#2 needs you"]);
@@ -2193,7 +2104,6 @@ mod tests {
         Ok(())
     }
 
-    /// Lanes whose listing can be made to fail, as when the shed socket hiccups.
     struct FlakyLanes {
         inner: FakeLaneRunner,
         fail: std::sync::atomic::AtomicBool,
@@ -2243,35 +2153,21 @@ mod tests {
         Ok(())
     }
 
-    /// Scripted `gh`: red `ci` push run on staging, red nightly on main, no releases yet; records every call.
     struct FakeGh {
         calls: std::sync::Mutex<Vec<Vec<String>>>,
         ci_run_id: std::sync::atomic::AtomicU64,
-        /// The mirror doesn't have any commit yet (`gh api repos/../commits/<sha>` fails).
         commit_missing: std::sync::atomic::AtomicBool,
-        /// `gh api repos/../commits/<sha>` fails for a reason other than a missing commit.
         commit_probe_fails: std::sync::atomic::AtomicBool,
-        /// `gh api repos/../commits/<sha>` answers HTTP 404.
         commit_404: std::sync::atomic::AtomicBool,
-        /// `gh api repos/o/r` answers HTTP 404 (wrong repo name or a token without access).
         repo_missing: std::sync::atomic::AtomicBool,
-        /// `gh release edit --draft=false` fails.
         edit_fails: std::sync::atomic::AtomicBool,
-        /// Assets uploaded per tag, as GitHub stores them: (name with spaces turned to dots, label).
         assets: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>>,
-        /// Creating a release fails before making anything.
         create_fails: std::sync::atomic::AtomicBool,
-        /// While a create fails, a maintainer drafts their own release for the same tag.
         maintainer_drafts_during_failed_create: std::sync::atomic::AtomicBool,
-        /// `gh release upload` fails (the draft keeps `notes.txt` only).
         upload_fails: std::sync::atomic::AtomicBool,
-        /// Staging also has a red `lint` push run.
         extra_red: std::sync::atomic::AtomicBool,
-        /// Releases on GitHub: tag -> release id (each a draft holding `notes.txt`).
         releases: std::sync::Mutex<BTreeMap<String, String>>,
-        /// Calls made through `gh_upload` (the long asset-transfer timeout).
         upload_calls: std::sync::Mutex<Vec<String>>,
-        /// The mirror has no `nightly.yml` workflow.
         no_nightly_workflow: std::sync::atomic::AtomicBool,
     }
 
@@ -2296,7 +2192,6 @@ mod tests {
             }
         }
 
-        /// `gh run list` for the branch and watch kind in `args`.
         fn run_list(&self, args: &[String]) -> String {
             let has = |a: &str| args.iter().any(|x| x == a);
             let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
@@ -2319,8 +2214,6 @@ mod tests {
             }
         }
 
-        /// `gh workflow list`.
-        /// A maintainer's hand-made draft release for `tag`.
         fn add_release(&self, tag: &str, id: &str) -> Result<()> {
             self.releases
                 .lock()
@@ -2352,7 +2245,6 @@ mod tests {
             .to_string())
         }
 
-        /// `gh release upload <tag> <path[#label]>... -R o/r`: GitHub stores each file with spaces turned to dots.
         fn release_upload(&self, args: &[String]) -> Result<String> {
             let tag = args.get(2).cloned().unwrap_or_default();
             let mut stored = self.assets.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
@@ -2369,9 +2261,7 @@ mod tests {
             Ok(String::new())
         }
 
-        /// `gh api -X POST repos/o/r/releases -f tag_name=<tag> ...`: makes an empty draft and returns its id.
         fn release_create(&self, args: &[String]) -> Result<String> {
-            use std::sync::atomic::Ordering::SeqCst;
             let tag = args
                 .iter()
                 .find_map(|a| a.strip_prefix("tag_name="))
@@ -2461,11 +2351,6 @@ mod tests {
         }
     }
 
-    /// Shared test gitconfig disabling fsync and background `gc`/`maintenance`/`receive.autogc`.
-    ///
-    /// `git push` strips `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT` before spawning `git-receive-pack`,
-    /// but preserves `GIT_CONFIG_GLOBAL`, so pointing `GIT_CONFIG_GLOBAL` here stops detached
-    /// `git maintenance run --auto` children from racing on `objects/maintenance.lock` during template copies.
     pub(crate) fn test_git_config() -> &'static Path {
         static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         CFG.get_or_init(|| {
@@ -2548,7 +2433,6 @@ mod tests {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// A bare repo with `v1.0` on `main` and `side-only` on an unmirrored branch; returns (tmp, bare, v1.0 sha).
     fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
         static TEMPLATE: std::sync::OnceLock<std::result::Result<(PathBuf, String), String>> =
             std::sync::OnceLock::new();
@@ -2592,7 +2476,6 @@ mod tests {
         Ok((tmp, bare, sha.clone()))
     }
 
-    /// Commit on `main` in the work tree, tag it (annotated, `notes` as message) and push both to `bare`; returns the sha.
     fn push_new_tag(tmp: &Path, bare: &Path, tag: &str, notes: &str) -> Result<String> {
         let work = tmp.join("work");
         git(&work, &["checkout", "-q", "main"])?;
@@ -2602,7 +2485,6 @@ mod tests {
         git(&work, &["rev-parse", "HEAD"])
     }
 
-    /// A GitHub mirror of `bare` pushing both staging and main, with default watches and release publishing.
     fn demo_mirror() -> crate::config::MirrorConfig {
         crate::config::MirrorConfig {
             remote_url: "https://github.com/o/r.git".into(),
@@ -2624,7 +2506,6 @@ mod tests {
         })
     }
 
-    /// The demo repo mirrored from `bare`, publishing releases with assets from `releases`, watching no CI runs.
     fn release_dir_service(bare: &Path, releases: &Path) -> Result<DroverService> {
         let (svc, _, _) = demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),
@@ -2636,6 +2517,13 @@ mod tests {
             ..RepoConfig::default()
         })?;
         Ok(svc)
+    }
+
+    fn watched_mirror(bare: &Path) -> Result<(DroverService, FakeHost, FakeGh)> {
+        let (svc, host, _) = demo_mirror_service(bare)?;
+        let gh = FakeGh::new();
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        Ok((svc, host, gh))
     }
 
     fn gh_calls(gh: &FakeGh) -> Result<Vec<String>> {
@@ -2657,7 +2545,6 @@ mod tests {
 
     #[test]
     fn mirror_watch_files_nightly_bugs_once_and_publishes_releases() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
         let gh = FakeGh::new();
@@ -2672,7 +2559,6 @@ mod tests {
             .iter()
             .any(|i| i.title == "nightly: demo `nightly` failed on main"));
         assert!(first.iter().any(|r| r.target == "ci@main" && r.status == "green"));
-        // Turning publishing on doesn't backfill: tags that already exist become the baseline.
         assert!(
             first
                 .iter()
@@ -2681,7 +2567,6 @@ mod tests {
         );
         assert_eq!(release_creates(&gh)?.len(), 0);
 
-        // A tag made after the baseline, on a mirrored branch, is published at its commit with its notes.
         let sha = push_new_tag(&tmp, &bare, "v1.1", "Second release")?;
         let second = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(second.iter().all(|r| r.status != "filed"), "{second:?}");
@@ -2701,7 +2586,6 @@ mod tests {
             "{create}"
         );
 
-        // Same runs again: nothing new filed or published.
         let third = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
             third.iter().all(|r| r.status != "filed" && r.kind != "release"),
@@ -2709,7 +2593,6 @@ mod tests {
         );
         assert_eq!(release_creates(&gh)?.len(), 1);
 
-        // A new red run while the issue is still open points at it instead of filing a duplicate.
         gh.ci_run_id.store(51, std::sync::atomic::Ordering::SeqCst);
         let fourth = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -2723,12 +2606,8 @@ mod tests {
 
     #[test]
     fn mirror_watch_waits_for_mirror_and_logs_release_failures_once() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
-        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, _, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        let (svc, _, gh) = watched_mirror(&bare)?;
         push_new_tag(&tmp, &bare, "v2.0", "Two")?;
         let failed_events = || -> Result<usize> {
             Ok(svc
@@ -2738,7 +2617,6 @@ mod tests {
                 .count())
         };
 
-        // The mirror doesn't have the commit yet: wait, without trying to create or logging a failure.
         gh.commit_missing.store(true, SeqCst);
         let pending = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -2748,7 +2626,6 @@ mod tests {
         assert_eq!(release_creates(&gh)?.len(), 0);
         assert_eq!(failed_events()?, 0);
 
-        // Create fails: retried every pass, but the failure is logged once.
         gh.commit_missing.store(false, SeqCst);
         gh.create_fails.store(true, SeqCst);
         for _ in 0..3 {
@@ -2758,7 +2635,6 @@ mod tests {
         assert_eq!(release_creates(&gh)?.len(), 3);
         assert_eq!(failed_events()?, 1);
 
-        // Once GitHub recovers, the tag is published and not tried again.
         gh.create_fails.store(false, SeqCst);
         let ok = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -2773,17 +2649,12 @@ mod tests {
 
     #[test]
     fn mirror_watch_state_outlives_the_recent_event_window() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, fake_host, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
+        let (svc, fake_host, gh) = watched_mirror(&bare)?;
         push_new_tag(&tmp, &bare, "v3.0", "Three")?;
         watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert_eq!(release_creates(&gh)?.len(), 1);
 
-        // Bury the watch's events under more than a recent-events window of unrelated ones,
-        // and close the filed issues so the open-title check can't catch a duplicate either.
         for i in 0..600 {
             svc.append_event("demo", None, "filler", "test", &serde_json::json!({ "i": i }))?;
         }
@@ -2804,7 +2675,6 @@ mod tests {
 
     #[test]
     fn mirror_watch_one_failed_filing_does_not_hide_other_workflows() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
         let gh = FakeGh::new();
@@ -2826,7 +2696,6 @@ mod tests {
             "{titles:?}"
         );
 
-        // The failed one isn't marked handled, so the next pass files it.
         fake_host.with_state(|s| s.fail_issue_title = None)?;
         let again = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -2837,7 +2706,6 @@ mod tests {
         Ok(())
     }
 
-    /// Only asset uploads went through the long upload timeout; the create and other quick calls didn't.
     fn assert_long_timeout_for_asset_transfers(gh: &FakeGh) -> Result<()> {
         let long = gh.upload_calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.clone();
         assert_eq!(long.len(), 2, "{long:?}");
@@ -2845,7 +2713,6 @@ mod tests {
         Ok(())
     }
 
-    /// A skipped release keeps a real `url` field (none) and says why in `reason`.
     fn assert_skipped_record(svc: &DroverService, tag: &str) -> Result<()> {
         let skipped = svc
             .recent_events(Some("demo"), 500)?
@@ -2863,8 +2730,6 @@ mod tests {
 
     #[test]
     fn mirror_watch_completes_only_its_own_half_published_release() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
-        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let releases = tmp.join("releases");
         for tag in ["v4.0", "v5.0"] {
@@ -2874,10 +2739,9 @@ mod tests {
         }
         let svc = release_dir_service(&bare, &releases)?;
         let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         push_new_tag(&tmp, &bare, "v4.0", "Four")?;
 
-        // Drover creates its draft, then the asset upload fails, leaving the draft behind.
         gh.upload_fails.store(true, SeqCst);
         let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -2886,7 +2750,6 @@ mod tests {
         );
         assert_eq!(release_creates(&gh)?.len(), 1);
 
-        // Meanwhile a maintainer drafts a release by hand for a new tag drover never tried.
         push_new_tag(&tmp, &bare, "v5.0", "Five")?;
         gh.upload_fails.store(false, SeqCst);
         gh.add_release("v5.0", "RE_maintainer")?;
@@ -2920,22 +2783,16 @@ mod tests {
 
     #[test]
     fn mirror_watch_never_completes_a_release_it_did_not_leave_behind() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
-        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, _, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        let (svc, _, gh) = watched_mirror(&bare)?;
         push_new_tag(&tmp, &bare, "v7.0", "Seven")?;
         push_new_tag(&tmp, &bare, "v8.0", "Eight")?;
 
-        // Both creates fail before making anything.
         gh.create_fails.store(true, SeqCst);
         watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert_eq!(release_creates(&gh)?.len(), 2);
         gh.create_fails.store(false, SeqCst);
 
-        // A maintainer then drafts v7.0 by hand, and replaces drover's v8.0 draft with their own.
         gh.add_release("v7.0", "RE_maintainer_7")?;
         gh.add_release("v8.0", "RE_maintainer_8")?;
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
@@ -2958,15 +2815,10 @@ mod tests {
         Ok(())
     }
 
-    /// A maintainer's draft that appears while drover's create fails is never recorded as drover's.
     #[test]
     fn mirror_watch_never_claims_a_release_made_during_its_failed_create() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
-        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, _, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        let (svc, _, gh) = watched_mirror(&bare)?;
         push_new_tag(&tmp, &bare, "v6.0", "Six")?;
 
         gh.create_fails.store(true, SeqCst);
@@ -3004,12 +2856,8 @@ mod tests {
 
     #[test]
     fn mirror_watch_publishes_a_tag_named_like_a_branch_without_its_signature() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, _, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
-                                                         // `v9` is both a tag and a branch, so `%(refname:short)` would print `tags/v9`.
+        let (svc, _, gh) = watched_mirror(&bare)?;
         let signed = "Nine\n\nBody text\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----";
         let sha = push_new_tag(&tmp, &bare, "v9", signed)?;
         git(
@@ -3030,11 +2878,8 @@ mod tests {
 
     #[test]
     fn mirror_watch_reports_a_failed_commit_probe_as_an_error() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, _, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        let (svc, _, gh) = watched_mirror(&bare)?;
         push_new_tag(&tmp, &bare, "v10", "Ten")?;
         gh.commit_probe_fails.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
@@ -3050,20 +2895,14 @@ mod tests {
 
     #[test]
     fn mirror_watch_waits_on_a_404_only_while_the_repo_is_reachable() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
-        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
-        let (svc, _, _) = demo_mirror_service(&bare)?;
-        let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        let (svc, _, gh) = watched_mirror(&bare)?;
         push_new_tag(&tmp, &bare, "v11", "Eleven")?;
         gh.commit_404.store(true, SeqCst);
 
-        // The repo is there, so a 404 for the commit means the mirror push hasn't landed yet.
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(r.iter().any(|r| r.target == "v11" && r.status == "pending"), "{r:?}");
 
-        // A wrong repo name or a lost token also 404s: that is an error, not a release waiting forever.
         gh.repo_missing.store(true, SeqCst);
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -3078,18 +2917,15 @@ mod tests {
 
     #[test]
     fn mirror_watch_finishes_a_release_whose_asset_github_renamed() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
-        use std::sync::atomic::Ordering::SeqCst;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let releases = tmp.join("releases");
         std::fs::create_dir_all(releases.join("v12"))?;
         std::fs::write(releases.join("v12").join("my app.tar.gz"), "bin")?;
         let svc = release_dir_service(&bare, &releases)?;
         let gh = FakeGh::new();
-        watch_mirrors(&svc, &gh, Some("demo"), "test")?; // baseline
+        watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         push_new_tag(&tmp, &bare, "v12", "Twelve")?;
 
-        // The upload lands (stored as `my.app.tar.gz`) but publishing fails, leaving drover's draft.
         gh.edit_fails.store(true, SeqCst);
         let first = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(
@@ -3097,7 +2933,6 @@ mod tests {
             "{first:?}"
         );
 
-        // The next pass sees the renamed asset as present: it only publishes, never re-uploads.
         gh.edit_fails.store(false, SeqCst);
         let r = watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert!(r.iter().any(|r| r.target == "v12" && r.status == "published"), "{r:?}");
@@ -3110,7 +2945,6 @@ mod tests {
 
     #[test]
     fn mirror_watch_skips_a_default_nightly_watch_without_its_workflow() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
         let gh = FakeGh::new();
@@ -3123,7 +2957,6 @@ mod tests {
             gh_calls(&gh)?.iter().all(|c| !c.contains("--workflow")),
             "no nightly run list without the workflow"
         );
-        // The push watch still files the red `ci` run.
         let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
         assert_eq!(titles, vec!["nightly: demo `ci` failed on staging".to_string()]);
         drop(std::fs::remove_dir_all(&tmp));
@@ -3132,7 +2965,6 @@ mod tests {
 
     #[test]
     fn mirror_watch_reads_only_the_branches_the_mirror_pushes() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),
@@ -3161,10 +2993,8 @@ mod tests {
 
     #[test]
     fn mirror_watch_auto_queues_nightly_bugs_at_front_of_queue() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
-        // Seed two regular backlog items first (positions 10 and 20).
         let backlog_a = fake_host.create_issue("backlog A", "", &[])?;
         let backlog_b = fake_host.create_issue("backlog B", "", &[])?;
         let qa = svc.queue_add("demo", backlog_a.number, "test")?;
@@ -3177,7 +3007,6 @@ mod tests {
 
         let queue = svc.queue_list(Some("demo"), false)?;
         assert_eq!(queue.len(), 4, "{queue:?}");
-        // Both newly filed nightly bugs sit ahead of the regular backlog items.
         let front_titles: Vec<&str> = queue.iter().take(2).filter_map(|e| e.title.as_deref()).collect();
         assert!(
             front_titles.contains(&"nightly: demo `ci` failed on staging")
@@ -3191,7 +3020,6 @@ mod tests {
             "nightly position must be strictly ahead of backlog: {queue:?}"
         );
 
-        // A `queued` event is emitted for each newly auto-queued nightly bug.
         let queued_events: Vec<u64> = svc
             .recent_events(Some("demo"), 100)?
             .into_iter()
@@ -3206,7 +3034,6 @@ mod tests {
             );
         }
 
-        // A second pass while open does not duplicate queue items or emit extra `queued` events.
         gh.ci_run_id.store(99, std::sync::atomic::Ordering::SeqCst);
         watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         let queued_events_after: usize = svc
@@ -3221,7 +3048,6 @@ mod tests {
 
     #[test]
     fn mirror_watch_does_not_auto_queue_when_repo_is_paused() -> Result<()> {
-        use crate::mirror_watch::watch_mirrors;
         let (tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),

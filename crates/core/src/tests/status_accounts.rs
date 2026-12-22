@@ -1,6 +1,3 @@
-//! `/api/v1/status` returns every signed-in Shed provider (including `antigravity-acp` & `codex`) with usage window
-//! and reset metadata (#86).
-
 use super::DummyWorktree;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -121,8 +118,6 @@ fn provider_of_normalizes_known_agents_and_preserves_antigravity_acp() {
 #[test]
 fn status_returns_all_signed_in_shed_providers_and_normalizes_antigravity_acp() -> Result<()> {
     let server = multi_provider_shed_server()?;
-    // Repo uses `antigravity` (without `-acp`): status normalizes to `antigravity-acp`, populates its accounts,
-    // includes signed-in `claude` and `codex`, and omits signed-out-only `gemini`.
     let svc = service_with_shed("antigravity", server.socket())?;
     let status = svc.status()?;
     let providers: Vec<&str> = status.accounts.iter().map(|s| s.provider.as_str()).collect();
@@ -236,18 +231,15 @@ fn status_serializes_window_and_reset_metadata_and_omits_absent_fields() -> Resu
 fn dual_window_shed_server() -> Result<Server> {
     let server = Server::start()?;
     server.answer(Method::Ls, json!([]));
-    // antigravity-acp: Shed emits 7d before 5h; 5h is tighter (72% vs 18%) -> normalized to [5h, 7d], binding = 5h.
     let ag_dual = json!([
         {"id": "7d", "used_pct": 18, "resets_at": 1_798_200_000_u64},
         {"id": "5h", "used_pct": 72, "resets_at": 1_797_770_000_u64}
     ]);
-    // claude: 5h, 7d, plus model-family 7d-sonnet; 7d is tighter (91% vs 30% & 45%) -> [5h, 7d, 7d-sonnet], binding = 7d.
     let claude_multi = json!([
         {"id": "7d-sonnet", "used_pct": 45, "resets_at": 1_798_174_800_u64},
         {"id": "5h", "used_pct": 30, "resets_at": 1_797_760_000_u64},
         {"id": "7d", "used_pct": 91, "resets_at": 1_798_174_800_u64}
     ]);
-    // codex: 5h and 7d tied at 64% -> normalized to [5h, 7d], binding breaks tie to later resets_at (7d).
     let codex_tied = json!([
         {"id": "5h", "used_pct": 64, "resets_at": 1_797_765_000_u64},
         {"id": "7d", "used_pct": 64, "resets_at": 1_798_330_355_u64}
@@ -360,11 +352,9 @@ fn normalize_windows_and_binding_window_handle_edge_cases() {
     assert_eq!(binding_window(&normalized), normalized.first());
     assert_eq!(binding_window(&[]), None);
 
-    // Equal used_pct: prefers Some(resets_at) over None, and later resets_at over earlier.
     let some_vs_none = vec![QuotaWindow::new("5h", 50, None), QuotaWindow::new("7d", 50, Some(900))];
     assert_eq!(binding_window(&some_vs_none).map(|w| w.id.as_str()), Some("7d"));
 
-    // Binding window without resets_at keeps None (does not steal another window's reset time).
     let no_reset_binding = vec![QuotaWindow::new("5h", 95, None), QuotaWindow::new("7d", 20, Some(900))];
     let picked = binding_window(&no_reset_binding);
     assert_eq!(picked.map(|w| (w.id.as_str(), w.resets_at)), Some(("5h", None)));

@@ -1,16 +1,3 @@
-//! `drover clean`: prune what drover's finished work leaves behind. Extends `housekeep`'s worktree pruning to:
-//!
-//! - shed lanes that are no longer live, whose queued issue is terminal or has moved on to another lane;
-//! - issue worktrees with no queued or in-flight issue, unless dirty, unpushed or a live lane's cwd;
-//! - orphaned subagent worktrees under `repo.git/.claude/worktrees/*`, unless dirty, unpushed or owned by a live lane;
-//! - remote `drover/issue-N` branches whose issue is merged, closed or dequeued-and-closed on the host, with no
-//!   open PR and no live lane (an open issue drover never queued keeps its branch: it may be someone's work;
-//!   a branch whose issue did not merge through drover is kept unless its tip is on the integration branch);
-//! - remote `wip/` branches untouched for `wip_days`, with no open PR.
-//!
-//! It is a dry run unless `apply` is set, and refuses to run when shed can't list lanes, so a live lane is never
-//! mistaken for none. Live lanes are never closed.
-
 use crate::config::RepoConfig;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::ops::{claude_worktree_is_live, claude_worktrees, is_live_cwd, prune_git_worktrees, remove_worktree_dir};
@@ -22,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-/// Prefix of drover's issue branches.
 pub(crate) const ISSUE_BRANCH_PREFIX: &str = "drover/issue-";
-/// Prefix of work-in-progress snapshot branches.
 pub(crate) const WIP_BRANCH_PREFIX: &str = "wip/";
 /// Default days a `wip/` branch may sit untouched before `clean` prunes it.
 pub const WIP_STALE_DAYS: u64 = 14;
@@ -51,11 +36,6 @@ pub struct CleanReport {
     pub held: Vec<CleanItem>,
 }
 
-/// Why lane `lane` may be closed, or `None` to keep it.
-///
-/// Only a lane drover can show it is done with is closed: one tied to a queued issue whose entry is terminal or has
-/// moved on to a different lane. A lane with no issue, an issue drover never queued, or an in-flight entry with no
-/// lane recorded yet (drive spawns the lane before saving its name) may still hold output nobody has read, so it stays.
 pub(crate) fn lane_prunable(lane: &LaneInfo, entries: &[QueueEntry]) -> Option<String> {
     if lane.is_live() {
         return None;
@@ -72,7 +52,6 @@ pub(crate) fn lane_prunable(lane: &LaneInfo, entries: &[QueueEntry]) -> Option<S
     }
 }
 
-/// Whether issue `n` of `repo` still has work: a non-terminal queue entry or a live lane.
 fn issue_active(repo: &str, n: u64, entries: &[QueueEntry], lanes: &[LaneInfo]) -> bool {
     entries
         .iter()
@@ -82,7 +61,6 @@ fn issue_active(repo: &str, n: u64, entries: &[QueueEntry], lanes: &[LaneInfo]) 
             .any(|l| l.is_live() && l.repo.as_deref() == Some(repo) && l.issue == Some(n))
 }
 
-/// Why remote branch `branch` (last commit at `commit_ts`) may be deleted, or `None` to keep it.
 pub(crate) fn branch_prunable(
     repo: &str,
     branch: &str,
@@ -118,12 +96,10 @@ pub(crate) fn branch_prunable(
     None
 }
 
-/// The issue number of a `drover/issue-N` branch.
 fn branch_issue(branch: &str) -> Option<u64> {
     branch.strip_prefix(ISSUE_BRANCH_PREFIX)?.parse::<u64>().ok()
 }
 
-/// The issue of a `drover/issue-N` branch that has no queue entry at all.
 fn unqueued_issue(repo: &str, branch: &str, entries: &[QueueEntry]) -> Option<u64> {
     let n = branch_issue(branch)?;
     (!entries.iter().any(|e| e.repo == repo && e.issue == n)).then_some(n)
@@ -133,11 +109,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     crate::git::raw(dir, args).ok()
 }
 
-/// Why worktree `wt` must be kept even though no issue needs it: uncommitted or unpushed work. `merged_head` is
-/// the PR head its issue merged at: a squash merge leaves those commits off every remote branch once the PR
-/// branch is pruned, but the host took them as the PR head and landed them, so that exact HEAD is not held.
 pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<String> {
-    // Read-only: refreshing the index would bump the gitdir mtime that marks a subagent worktree as active.
     let Some(status) = git(
         wt,
         &[
@@ -153,8 +125,6 @@ pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<Stri
     if !status.trim().is_empty() {
         return Some("uncommitted changes".into());
     }
-    // Status skips files marked assume-unchanged or skip-worktree, so edits to them stay hidden. `ls-files -v`
-    // tags those with a lowercase letter or `S`. Drover never sets either flag, so keep any checkout that has one.
     let Some(tagged) = git(wt, &["--no-optional-locks", "ls-files", "-v", "-z"]) else {
         return Some("unreadable index, so could not check hidden edits".into());
     };
@@ -165,7 +135,6 @@ pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<Stri
     {
         return Some("tracked files marked assume-unchanged or skip-worktree may hide uncommitted edits".into());
     }
-    // Fail closed: if what is on origin can't be read, the worktree may hold the only copy of its commits.
     if git(wt, &["remote", "get-url", "origin"]).is_none() {
         return Some("no `origin` remote, so could not check unpushed commits".into());
     }
@@ -184,8 +153,6 @@ pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<Stri
     Some(format!("{unpushed} commit(s) not on origin"))
 }
 
-/// Why a `drover/issue-N` branch whose issue did not merge through drover must be kept: its tip is not (or
-/// can't be shown to be) on `origin/<integration>`, so deleting it could lose the only copy of that work.
 fn unmerged_hold(bare: &Path, branch: &str, integration: &str) -> Option<String> {
     let tip = format!("refs/remotes/origin/{branch}");
     let target = format!("refs/remotes/origin/{integration}");
@@ -203,7 +170,6 @@ fn unmerged_hold(bare: &Path, branch: &str, integration: &str) -> Option<String>
     }
 }
 
-/// `(branch, last commit unix time)` of the bare clone's `origin/drover/issue-*` and `origin/wip/*` refs.
 fn remote_branches(bare: &Path) -> Vec<(String, i64)> {
     let out = git(
         bare,
@@ -234,7 +200,6 @@ fn item(repo: &str, target: impl Into<String>, why: impl Into<String>) -> CleanI
     }
 }
 
-/// Issue worktrees of `repo` under `repo_dir`: `(issue, path)`.
 fn issue_worktrees(repo_dir: &Path) -> Vec<(u64, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(repo_dir) else {
         return Vec::new();
@@ -470,7 +435,6 @@ impl DroverService {
             let Some(mut why) = branch_prunable(repo, &branch, ts, now, wip_days, &open_prs, entries, lanes) else {
                 continue;
             };
-            // An issue drover never queued may be someone's own work on it: only its closing frees the branch.
             if let Some(n) = unqueued_issue(repo, &branch, entries) {
                 match host.get_issue(n) {
                     Ok(i) if i.state.eq_ignore_ascii_case("open") => {
@@ -488,7 +452,6 @@ impl DroverService {
                     }
                 }
             }
-            // Only a drover merge proves the work landed; any other ending needs the tip on the integration branch.
             let merged = entries
                 .iter()
                 .any(|e| e.repo == repo && branch_issue(&branch) == Some(e.issue) && e.stage == IssueStage::Merged);

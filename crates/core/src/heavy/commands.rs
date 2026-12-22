@@ -101,11 +101,6 @@ impl Queue {
     }
 }
 
-/// A reserved heavy command slot. The lease is a plain owned [`File`], not a [`LockGuard`]: dropping it only closes
-/// drover's descriptor, so the `flock` stays held until the last duplicate closes. A command handed the lease (see
-/// [`leased_shell`]) keeps the slot while any of its descendants still has it open, even after the command itself
-/// exits normally and drover drops the permit. An explicit unlock would release the shared open file description for
-/// every holder at once.
 pub(crate) struct Permit {
     lease: File,
     nonce: String,
@@ -257,14 +252,8 @@ impl Pool {
     }
 }
 
-/// The descriptor a leased shell command keeps the heavy lease on, clear of stdin and common script descriptors.
 pub(crate) const LEASE_FD: u8 = 8;
 
-/// Stdin and `sh` script for a command that must hold `lease` until it and its children exit, even if drover dies.
-/// The lease reaches the shell as stdin (a per-child duplicate, so drover never clears close-on-exec on a descriptor
-/// its other threads could leak into concurrent children). The script first moves it to [`LEASE_FD`] and resets
-/// stdin to `/dev/null`, so `cmd </dev/null` or `exec 0</dev/null` in the command cannot drop the reservation.
-/// Without a lease the script is unchanged and stdin is `/dev/null`.
 pub(crate) fn leased_shell(script: &str, lease: Option<&File>) -> Result<(std::process::Stdio, String)> {
     Ok(match lease {
         Some(file) => (

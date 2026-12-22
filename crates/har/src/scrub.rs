@@ -1,8 +1,3 @@
-//! HAR secret scrubbing and the [`Scrubbed`] newtype (ADR `docs/architecture/ratchet-jobs`, §5).
-//!
-//! Nothing counts, attaches, or inspects a HAR except through [`Scrubbed`]. Raw HAR files on disk
-//! are deleted immediately upon ingestion so raw secrets never persist.
-
 use super::parse::{
     format_query_pairs, parse_query_pairs, percent_decode_path, percent_decode_query, sanitize_screen_name, ParsedUrl,
     RawCookie, RawEntry, RawHar, RawNameValue, RawPostData,
@@ -16,27 +11,21 @@ use std::path::Path;
 pub const REDACTED: &str = drover_laws::public_guard::REDACTED;
 const SECRET_QUERY_LABEL: &str = "query";
 
-/// A HAR archive whose secrets (auth headers, cookies, secret query values, URL-carrying headers,
-/// and matching body fields) have been redacted. Only [`scrub_json`] and [`scrub_file`] can construct one.
+/// A HAR archive whose secrets (auth headers, cookies, secret query values, URL-carrying headers, and matching body fields) have been redacted. Only [`scrub_json`] and [`scrub_file`] can construct one.
 #[derive(Debug, Clone)]
 pub struct Scrubbed {
     screen: String,
     har: RawHar,
-    /// Per-entry list of query parameter **names** (never values) whose values were redacted as secrets.
     secret_url_params: Vec<Vec<String>>,
-    /// Per-entry one-way SHA-256 fingerprint of raw `(method, url, post_data)` computed before redaction so
-    /// requests differing only by redacted secret values are not conflated in `net-dupes`. Never serialized.
     entry_fingerprints: Vec<[u8; 32]>,
 }
 
 impl Scrubbed {
-    /// Sanitized screen name (`[a-z0-9-]`).
     #[must_use]
     pub fn screen(&self) -> &str {
         &self.screen
     }
 
-    /// Serialize the scrubbed HAR back to JSON (safe to keep or attach).
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(&self.har).context("serializing scrubbed HAR")
     }
@@ -101,8 +90,6 @@ fn fingerprint_raw_entry(entry: &RawEntry) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Parse raw HAR JSON without forwarding `serde_json::Error` display text, which can quote raw field
-/// values (e.g. `invalid type: string "session=..."`) and leak credentials into stderr or drive logs.
 fn parse_raw_har(screen: &str, raw_json: &str) -> Result<RawHar> {
     serde_json::from_str(raw_json).map_err(|err| {
         let kind = match err.classify() {
@@ -120,7 +107,6 @@ fn parse_raw_har(screen: &str, raw_json: &str) -> Result<RawHar> {
     })
 }
 
-/// Parse and scrub a raw HAR JSON document in memory, returning [`Scrubbed`].
 pub fn scrub_json(screen: &str, raw_json: &str) -> Result<Scrubbed> {
     let mut har = parse_raw_har(screen, raw_json)?;
     for page in &mut har.log.pages {
@@ -144,11 +130,8 @@ pub fn scrub_json(screen: &str, raw_json: &str) -> Result<Scrubbed> {
     })
 }
 
-/// Read raw HAR `path`, delete the raw file immediately, scrub in memory, and optionally write back
-/// the scrubbed JSON when `keep_scrubbed` is true.
 pub(crate) fn scrub_file(path: &Path, keep_scrubbed: bool) -> Result<Scrubbed> {
     let read_res = std::fs::read_to_string(path).with_context(|| format!("reading raw HAR {}", path.display()));
-    // Delete the raw file immediately so an unparseable, non-UTF-8, or interrupted run never leaves raw secrets on disk.
     let remove_res = std::fs::remove_file(path).with_context(|| format!("deleting raw HAR {}", path.display()));
     let raw = read_res?;
     remove_res?;
@@ -161,8 +144,6 @@ pub(crate) fn scrub_file(path: &Path, keep_scrubbed: bool) -> Result<Scrubbed> {
     Ok(scrubbed)
 }
 
-/// Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file even if an
-/// earlier file fails to parse. Returns all successfully scrubbed archives alongside any per-file errors.
 pub fn scrub_dir_with_errors(dir: &Path, keep_scrubbed: bool) -> Result<(Vec<Scrubbed>, Vec<anyhow::Error>)> {
     let meta = std::fs::metadata(dir).with_context(|| format!("inspecting HAR dir {}", dir.display()))?;
     if !meta.is_dir() {
@@ -194,8 +175,6 @@ pub fn scrub_dir_with_errors(dir: &Path, keep_scrubbed: bool) -> Result<(Vec<Scr
 }
 
 /// Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file.
-/// When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON; otherwise raw files stay deleted.
-/// Always processes all files in `dir` before returning any error so no raw HAR is left behind.
 pub fn scrub_dir(dir: &Path, keep_scrubbed: bool) -> Result<Vec<Scrubbed>> {
     let (out, errors) = scrub_dir_with_errors(dir, keep_scrubbed)?;
     if let Some(err) = errors.into_iter().next() {
@@ -395,7 +374,6 @@ fn scrub_path_subpart(part: &str, collect_params: Option<&mut BTreeSet<String>>)
     part.to_string()
 }
 
-/// Scrub secret tokens and secret matrix/key-value parameters from a URL path (`/v1/ghp_.../export`).
 pub(crate) fn scrub_path_str(path: &str, mut collect_params: Option<&mut BTreeSet<String>>) -> String {
     path.split('/')
         .map(|seg| {
@@ -415,7 +393,6 @@ pub(crate) fn scrub_path_str(path: &str, mut collect_params: Option<&mut BTreeSe
         .join("/")
 }
 
-/// Scrub credentials from a full (`https://...`) or relative (`/cb?token=...#access_token=...`) URL.
 fn scrub_url_string(raw: &str, collect_params: Option<&mut BTreeSet<String>>) -> String {
     scrub_url_string_depth(raw, collect_params, 0)
 }
@@ -545,7 +522,6 @@ fn scrub_cookies(cookies: &mut [RawCookie]) {
     }
 }
 
-/// Scrub a request `Cookie` header (`a=1; b=2` -> `a=<redacted>; b=<redacted>`).
 fn scrub_cookie_header(raw: &str) -> String {
     raw.split([';', '\r', '\n'])
         .map(str::trim)
@@ -604,8 +580,6 @@ fn looks_like_next_cookie_pair(rest: &str) -> bool {
     is_rfc6265_cookie_name(name) && !is_known_set_cookie_attr(&name.to_ascii_lowercase())
 }
 
-/// Split a `Set-Cookie` header value that may contain multiple newline-separated (DevTools/Playwright HAR)
-/// or comma-joined cookies while preserving the weekday comma inside `Expires=Wed, 21 Oct ...`.
 pub(crate) fn split_set_cookie_values(raw: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for raw_line in raw.split('\n') {
@@ -686,7 +660,6 @@ fn scrub_one_set_cookie(cookie: &str) -> String {
                     out.push(trimmed.to_string());
                 }
             } else {
-                // Unknown key=value attribute inside Set-Cookie: fail closed so stray cookies cannot survive.
                 out.push(format!("{k_trim}={REDACTED}"));
             }
         } else if is_secret_value(trimmed) || contains_secret_leak(trimmed).is_some() {
@@ -698,8 +671,6 @@ fn scrub_one_set_cookie(cookie: &str) -> String {
     out.join("; ")
 }
 
-/// Scrub a response `Set-Cookie` header (single or multi-cookie), replacing every cookie value with
-/// `<redacted>` while preserving cookie names and security attributes (`Secure`, `HttpOnly`, `SameSite=...`, `Path=...`).
 fn scrub_set_cookie_header(raw: &str) -> String {
     let cookies = split_set_cookie_values(raw);
     if cookies.is_empty() {
@@ -751,10 +722,6 @@ fn decode_base64_lenient(raw: &str) -> Result<Vec<u8>> {
     crate::b64::b64url_decode(&compact)
 }
 
-/// Scrub a HAR body respecting its `encoding` (`base64`, plain UTF-8, or unknown).
-///
-/// Base64 bodies are decoded to UTF-8 and scrubbed before retention (`encoding` is cleared);
-/// non-UTF-8, malformed base64, or unknown encodings fail closed to `<redacted>`.
 fn scrub_encoded_body(text: &mut String, encoding: &mut Option<String>, mime_type: &str) {
     let enc = encoding
         .as_deref()
@@ -852,12 +819,6 @@ fn looks_like_markup(s: &str) -> bool {
     false
 }
 
-/// Scrub a body or field payload.
-///
-/// Only formats with dedicated field-level scrubbers (`multipart/*`, `*json*`, and
-/// `application/x-www-form-urlencoded`) retain non-secret fields; any other explicit MIME type
-/// (XML, HTML, YAML, GraphQL, scripts, plain text, binary) and any unrecognized top-level HTTP
-/// body (`strict_body == true`) fails closed to `<redacted>`.
 fn scrub_body_text_depth(text: &str, mime_type: &str, depth: usize, strict_body: bool) -> String {
     if depth >= 4 {
         return REDACTED.to_string();
@@ -1589,7 +1550,6 @@ fn matches_secret_param_name(name: &str) -> bool {
             .any(|part| !part.is_empty() && matches_simple_secret_param_name(part))
 }
 
-/// Whether a query parameter or JSON field name indicates a secret/credential (handling percent-encoding).
 pub(crate) fn is_secret_param_name(name: &str) -> bool {
     if matches_secret_param_name(name) {
         return true;
@@ -1597,7 +1557,6 @@ pub(crate) fn is_secret_param_name(name: &str) -> bool {
     (name.contains('%') || name.contains('+')) && matches_secret_param_name(&percent_decode_query(name))
 }
 
-/// Whether a string value matches known secret/token value patterns (excluding `<redacted>`).
 pub(crate) fn is_secret_value(val: &str) -> bool {
     let s = val.trim();
     if s.is_empty() || s == REDACTED {
@@ -1609,7 +1568,6 @@ pub(crate) fn is_secret_value(val: &str) -> bool {
     (s.contains('%') || s.contains('+')) && detect_secret_pattern(&percent_decode_query(s)).is_some()
 }
 
-/// Whether a `(name, value)` query parameter should be omitted from performance-only HAR entries.
 pub(crate) fn is_secret_or_redacted_pair(name: &str, value: &str) -> bool {
     let name_trimmed = name.trim();
     let val_trimmed = value.trim();
@@ -2561,7 +2519,6 @@ fn detect_segment_secret_leak(seg: &str) -> Option<&'static str> {
     None
 }
 
-/// Check if `text` still contains any unredacted secret token pattern or URL secret parameter (`PUBLIC_LEAK` guard).
 #[must_use]
 pub fn contains_secret_leak(text: &str) -> Option<&'static str> {
     const SEPS: [char; 9] = ['"', '\'', ',', ';', '(', ')', '{', '}', '`'];
@@ -2651,7 +2608,6 @@ fn is_jwt(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    // Keep the full synthetic credential in the test input without storing one in the source tree.
     const TEST_TOKEN: &str = concat!("ghp_", "1234567890abcdef1234");
 
     fn sample_secret_har() -> String {
@@ -2833,7 +2789,6 @@ mod tests {
         assert!(!bad.exists(), "bad HAR must be deleted");
         assert!(!good.exists(), "subsequent raw HAR must also be deleted");
 
-        // Also verify keep_scrubbed=true leaves b_valid.har scrubbed with no raw secrets.
         std::fs::write(&bad, "{still invalid")?;
         std::fs::write(&good, sample_secret_har())?;
         let (scrubbed, errs) = scrub_dir_with_errors(&dir, true)?;
@@ -2962,7 +2917,6 @@ mod tests {
         assert_eq!(scrubbed.secret_url_params_for(0), ["path", "token"]);
         assert_eq!(contains_secret_leak(&json), None);
 
-        // PUBLIC_LEAK guard must catch URL path tokens in full URLs, relative paths, and bare host/path titles.
         for url in [
             format!("https://api.example.dev/v1/{TEST_TOKEN}/export"),
             format!("network: unbounded-response in api.example.dev/v1/{TEST_TOKEN}/export"),
@@ -2981,11 +2935,8 @@ mod tests {
         Ok(())
     }
 
-    // {"password":"b64_password_canary","user":"alice"}
     const ENCODED_RESP_B64: &str = "eyJwYXNzd29yZCI6ImI2NF9wYXNzd29yZF9jYW5hcnkiLCJ1c2VyIjoiYWxpY2UifQ==";
-    // {"api_key":"b64_req_secret"}
     const ENCODED_REQ_B64: &str = "eyJhcGlfa2V5IjoiYjY0X3JlcV9zZWNyZXQifQ==";
-    // Invalid UTF-8 bytes (0x1f 0x8b 0x08 0x00)
     const ENCODED_BIN_B64: &str = "H4sIAA==";
     const ENCODED_BODIES_HAR: &str = r#"{
         "log": {
@@ -3271,7 +3222,6 @@ mod tests {
         );
         assert_eq!(contains_secret_leak(&json), None);
 
-        // Unredacted second cookie in Set-Cookie JSON must be caught by PUBLIC_LEAK guard.
         let leaked_json =
             r#"{"name": "Set-Cookie", "value": "sid=<redacted>; Path=/; HttpOnly\ncsrf=secondCookieSecret; Path=/"}"#;
         assert_eq!(contains_secret_leak(leaked_json), Some("cookie-header"));

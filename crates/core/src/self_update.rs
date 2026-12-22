@@ -1,9 +1,3 @@
-//! `drover self-update` (#17): install the release build of the channel's head. The binary is downloaded to
-//! `<exe>.new`, checked against the release's `SHA256SUMS`, made to name the expected commit in `--version`, then
-//! swapped in by one rename (the old binary kept as `<exe>.old`) and `dev.drover.serve` is restarted. A serve that
-//! does not answer `/api/v1/health` with the new build in time is rolled back to `<exe>.old`. With
-//! `[self_update.ui]` the `drover-ui` release tarball is installed into `ui_dir` the same way.
-
 use crate::config::{Config, ReleaseSource};
 use crate::release::{self, NotPublished, Origin, SUMS, UI_ASSET};
 use anyhow::{anyhow, Context, Result};
@@ -34,27 +28,17 @@ pub struct UpdateReport {
     pub ok: bool,
 }
 
-/// Everything `self-update` does outside the files it swaps; a test scripts it.
 pub(crate) trait World {
-    /// The head commit of `branch` in attached repo `repo`.
     fn head(&self, repo: &str, branch: &str) -> Result<String>;
-    /// Copy asset `name` of release `tag` of `src` to `dest`.
     fn fetch(&self, src: &ReleaseSource, tag: &str, name: &str, dest: &Path) -> Result<()>;
-    /// `<exe> --version`'s output.
     fn version_of(&self, exe: &Path) -> Result<String>;
-    /// Unpack gzip tarball `tarball` into directory `into`.
     fn untar(&self, tarball: &Path, into: &Path) -> Result<()>;
-    /// Whether `dir` is inside a git work tree.
     fn in_git(&self, dir: &Path) -> bool;
-    /// Whether the serve job is loaded.
     fn serve_loaded(&self) -> Result<bool>;
-    /// Restart the serve job on the binary now at `exe`.
     fn restart_serve(&self) -> Result<()>;
-    /// Wait until the serve answers `/api/v1/health` naming commit `sha`.
     fn wait_healthy(&self, sha: &str) -> Result<()>;
 }
 
-/// `path` with `suffix` appended to its file name (`drover` → `drover.new`).
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(suffix);
@@ -67,7 +51,6 @@ pub fn run(cfg: &Config, cfg_path: &Path, opts: &UpdateOpts) -> UpdateReport {
     update(&world, cfg, opts)
 }
 
-/// Update the UI (when configured), then the binary; each failure is a line and `ok = false`.
 pub(crate) fn update(world: &dyn World, cfg: &Config, opts: &UpdateOpts) -> UpdateReport {
     let mut rep = UpdateReport {
         lines: Vec::new(),
@@ -85,7 +68,6 @@ pub(crate) fn update(world: &dyn World, cfg: &Config, opts: &UpdateOpts) -> Upda
     rep
 }
 
-/// A not-yet-published release only waits; anything else fails the run.
 fn fail(rep: &mut UpdateReport, what: &str, e: &anyhow::Error) {
     if let Some(np) = e.downcast_ref::<NotPublished>() {
         rep.lines.push(format!("= {what}: waiting for the build: {np}"));
@@ -95,7 +77,6 @@ fn fail(rep: &mut UpdateReport, what: &str, e: &anyhow::Error) {
     }
 }
 
-/// Fetch `SHA256SUMS` and asset `name` of `tag` into `work` and verify the asset; returns its path there.
 fn fetch_verified(world: &dyn World, src: &ReleaseSource, tag: &str, name: &str, work: &Path) -> Result<PathBuf> {
     if work.exists() {
         std::fs::remove_dir_all(work).with_context(|| format!("clearing {}", work.display()))?;
@@ -169,7 +150,6 @@ fn update_binary(
     Ok(())
 }
 
-/// Restart the serve on the new binary and wait for its health; on failure put `old` back and restart again.
 fn restart_checked(world: &dyn World, head: &str, exe: &Path, old: &Path, rep: &mut UpdateReport) -> Result<()> {
     if !world.serve_loaded()? {
         rep.lines.push(format!(
@@ -197,7 +177,6 @@ fn restart_checked(world: &dyn World, head: &str, exe: &Path, old: &Path, rep: &
     )))
 }
 
-/// The marker `self-update` writes into an installed UI: the commit it came from.
 const UI_MARK: &str = ".drover-ui-build";
 
 fn update_ui(
@@ -266,7 +245,6 @@ fn set_executable(path: &Path) -> Result<()> {
         .with_context(|| format!("chmod 755 {}", path.display()))
 }
 
-/// This host: git, `gh`, `tar`, launchd/systemd and the serve's HTTP port.
 struct Host<'a> {
     cfg: &'a Config,
     cfg_path: &'a Path,
@@ -337,7 +315,6 @@ impl World for Host<'_> {
     }
 }
 
-/// The `sha` the serve at `bind` reports on `/api/v1/health` (a wildcard bind is asked on loopback).
 fn health_sha(bind: &str) -> Result<String> {
     let addr = bind
         .replacen("0.0.0.0:", "127.0.0.1:", 1)
@@ -357,7 +334,6 @@ fn health_sha(bind: &str) -> Result<String> {
     health_body_sha(&raw)
 }
 
-/// The `sha` field of a raw `/api/v1/health` HTTP response.
 fn health_body_sha(raw: &str) -> Result<String> {
     let body = raw.split_once("\r\n\r\n").map_or(raw, |(_, b)| b);
     let v: serde_json::Value = serde_json::from_str(body.trim()).context("health is not JSON")?;

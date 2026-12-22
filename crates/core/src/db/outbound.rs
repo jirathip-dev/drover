@@ -3,10 +3,8 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 
-/// Push receipts older than this are revalidated by the next mirror sync.
 pub(crate) const MIRROR_RECEIPT_TTL_SECS: i64 = 86_400;
 
-/// One mirrored branch whose last push receipt is looked up.
 pub(crate) struct MirrorTip<'a> {
     pub repo: &'a str,
     pub remote: &'a str,
@@ -43,7 +41,6 @@ impl Delivery {
 }
 
 impl Store {
-    /// Latest push receipt for a mirror branch, unless a later drift report or the receipt age invalidates it.
     pub(crate) fn last_mirror_tip(&self, tip: &MirrorTip<'_>, now: i64) -> Result<Option<String>> {
         let row = self
             .conn

@@ -1,6 +1,3 @@
-//! GitHub mirror watch (#9): read GitHub Actions runs on watched mirrors, file an Anvil `nightly` bug when a
-//! watched workflow goes red on the integration branch or `main`, and publish GitHub Releases for local tags.
-
 mod capacity;
 
 use crate::config::{Config, MirrorConfig, RepoConfig};
@@ -16,15 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Runs of each workflow read per branch and watch.
 const RUNS_PER_READ: &str = "30";
-/// GitHub run conclusions that count as a red run.
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
-/// Conclusions that say nothing about the code (a cancelled run is usually superseded): they never hide an older
-/// red or green run.
 const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
-/// Event kinds that hold the watch's durable state (handled red runs, release baselines, attempts, outcomes and
-/// failures).
 const STATE_KINDS: [&str; 6] = [
     "mirror-ci-capacity",
     "mirror-ci-red",
@@ -38,13 +29,11 @@ const STATE_KINDS: [&str; 6] = [
 pub trait GhRunner: Send + Sync {
     fn gh(&self, args: &[String]) -> Result<String>;
 
-    /// A call that sends release assets (`gh release upload`), which can take far longer.
     fn gh_upload(&self, args: &[String]) -> Result<String> {
         self.gh(args)
     }
 }
 
-/// The real `gh` binary on `PATH`; each call is killed after `timeout`, asset transfers after `upload_timeout`.
 pub(crate) struct GhCli {
     pub(crate) timeout: Duration,
     pub(crate) upload_timeout: Duration,
@@ -119,7 +108,6 @@ struct GhRun {
     url: String,
 }
 
-/// The newest completed run of each workflow that has a verdict (not cancelled or skipped), by workflow name.
 fn latest_completed(mut runs: Vec<GhRun>) -> BTreeMap<String, GhRun> {
     runs.sort_by_key(|r| std::cmp::Reverse(r.database_id));
     let mut out = BTreeMap::new();
@@ -161,7 +149,6 @@ struct GhWorkflow {
     path: String,
 }
 
-/// Whether the mirror has a workflow `wf` (a file name like `nightly.yml`, or a workflow name), enabled or not.
 fn has_workflow(gh: &dyn GhRunner, slug: &str, wf: &str) -> Result<bool> {
     let raw = gh.gh(&strs(&[
         "workflow",
@@ -185,15 +172,15 @@ fn issue_title(repo: &str, workflow: &str, branch: &str) -> String {
     format!("nightly: {repo} `{workflow}` failed on {branch}")
 }
 
-/// Reruns share the run ID, so a red event only covers its own attempt. Events written before attempts were
-/// recorded carry none and cover the first attempt, so an upgrade never refiles it but a rerun gets a fresh look.
 fn run_seen(events: &[EventRecord], slug: &str, run: &GhRun) -> bool {
     events.iter().any(|e| {
         e.kind == "mirror-ci-red"
             && e.data.get("mirror").and_then(|v| v.as_str()) == Some(slug)
             && e.data.get("run_id").and_then(serde_json::Value::as_u64) == Some(run.database_id)
-            // An unknown attempt (0) counts as the first, the same as a legacy event.
-            && e.data.get("attempt").map_or(Some(1), serde_json::Value::as_u64).map(|a| a.max(1))
+            && e.data
+                .get("attempt")
+                .map_or(Some(1), serde_json::Value::as_u64)
+                .map(|a| a.max(1))
                 == Some(run.attempt.max(1))
     })
 }
@@ -207,7 +194,6 @@ fn release_event(events: &[EventRecord], kind: &str, slug: &str, tag: &str, sha:
     })
 }
 
-/// Ids of the releases drover itself created for `tag` on `slug` (as GitHub returned them to its create call).
 fn drover_release_ids<'e>(events: &'e [EventRecord], slug: &str, tag: &str) -> BTreeSet<&'e str> {
     events
         .iter()
@@ -221,14 +207,10 @@ fn drover_release_ids<'e>(events: &'e [EventRecord], slug: &str, tag: &str) -> B
         .collect()
 }
 
-/// `gh api repos/<slug>/commits/<sha>` failed because GitHub doesn't have the commit (yet). A 404 is ambiguous: a
-/// wrong repo name or a token without access also gives one, so it is checked by [`Pass::repo_reachable`] first.
 fn commit_not_found(err: &str) -> bool {
     err.contains("HTTP 422") || err.contains("No commit found")
 }
 
-/// The name GitHub gives an uploaded asset: it swaps characters outside `[A-Za-z0-9._+-]` (spaces, for one) for
-/// dots. Used only as a fallback when an asset has no label to match on.
 fn github_asset_name(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -241,7 +223,6 @@ fn github_asset_name(name: &str) -> String {
         .collect()
 }
 
-/// `true` when `local` (a file name under the releases dir) is already among `assets`, however GitHub renamed it.
 fn asset_present(assets: &[GhAsset], local: &str) -> bool {
     let renamed = github_asset_name(local);
     assets
@@ -249,8 +230,6 @@ fn asset_present(assets: &[GhAsset], local: &str) -> bool {
         .any(|a| a.label == local || a.name == local || a.name == renamed)
 }
 
-/// `gh release upload` argument for `path`: `path#<file name>`, so the asset's label keeps the local name even when
-/// GitHub renames the asset. gh splits at the first `#`, so a path holding one is passed bare.
 fn upload_arg(path: &str) -> String {
     match Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()) {
         Some(name) if !path.contains('#') => format!("{path}#{name}"),
@@ -258,7 +237,6 @@ fn upload_arg(path: &str) -> String {
     }
 }
 
-/// Tags that existed when `publish_releases` was first seen on `slug`; those are never published.
 fn release_baseline(events: &[EventRecord], slug: &str) -> Option<BTreeSet<String>> {
     events
         .iter()
@@ -281,9 +259,7 @@ struct Pass<'a> {
     paused: bool,
     actor: &'a str,
     events: Vec<EventRecord>,
-    /// Limit for each `git` call.
     timeout: Duration,
-    /// Open issue titles on the repo's own host, read once per pass when a red run needs them.
     open_titles: Option<BTreeMap<String, u64>>,
     reports: Vec<MirrorWatchReport>,
 }
@@ -354,7 +330,6 @@ impl Pass<'_> {
             self.report(slug, kind, &target, "seen", run.url.clone());
             return Ok(());
         }
-        // Reruns share the run ID. A capacity event must never mask a subsequent failed attempt.
         let shortage = self.events.iter().any(|event| {
             event.kind == "mirror-ci-capacity"
                 && event.data.get("mirror").and_then(serde_json::Value::as_str) == Some(slug)
@@ -390,7 +365,6 @@ impl Pass<'_> {
         });
         self.svc
             .append_event(self.repo, Some(number), "mirror-ci-red", self.actor, &data)?;
-        // Later runs of the same pass must see this one as handled.
         self.events.push(EventRecord {
             seq: 0,
             ts: 0,
@@ -404,10 +378,8 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// `false` when the default-on `nightly` watch has no workflow to read on this mirror (reported as skipped).
     fn nightly_present(&mut self, m: &MirrorConfig, slug: &str) -> bool {
         if !m.nightly_is_implicit() {
-            // Named explicitly: a missing workflow is a config error and is reported as one.
             return true;
         }
         let wf = m.nightly_workflow();
@@ -435,7 +407,6 @@ impl Pass<'_> {
             if kind == "nightly" && !self.nightly_present(m, slug) {
                 continue;
             }
-            // Only the branches this mirror pushes have runs on GitHub.
             for branch in resolve_mirror_branches(rcfg, &m.branch) {
                 let runs = match read_runs(self.gh, slug, &branch, kind, m) {
                     Ok(runs) => runs,
@@ -444,7 +415,6 @@ impl Pass<'_> {
                         continue;
                     }
                 };
-                // Each workflow is handled on its own: one failing filing must not hide the others.
                 for (wf, run) in latest_completed(runs) {
                     let target = format!("{wf}@{branch}");
                     if !RED.contains(&run.conclusion.as_str()) {
@@ -484,7 +454,6 @@ impl Pass<'_> {
             return Ok(());
         }
         let tags = local_tags(&bare, self.timeout)?;
-        // First pass with publishing on: remember the tags that already exist so only later tags are published.
         let Some(baseline) = release_baseline(&self.events, slug) else {
             self.append_state("release-baseline", json!({ "mirror": slug, "tags": tags }))?;
             self.report(
@@ -529,7 +498,6 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Publish one candidate tag unless GitHub already has its release or doesn't have its commit yet.
     fn publish_one(
         &mut self,
         bare: &str,
@@ -544,24 +512,19 @@ impl Pass<'_> {
                 Err(e) => return self.release_failed(slug, tag, sha, &e),
             };
             if !drover_release_ids(&self.events, slug, tag).contains(view.id.as_str()) {
-                // Made by someone else (e.g. a maintainer's draft): never touched.
                 return self.record_release(slug, tag, sha, None, "release already on GitHub, not made by drover");
             }
-            // Our draft whose asset upload or publish failed on an earlier pass.
             return match self.complete_release(m, slug, tag, &view) {
                 Ok(true) => self.record_release(slug, tag, sha, Some(view.url), "completed"),
                 Ok(false) => self.record_release(slug, tag, sha, None, "release already complete on GitHub"),
                 Err(e) => self.release_failed(slug, tag, sha, &e),
             };
         }
-        // `target_commitish` needs the commit on GitHub; until the mirror push lands, wait for a later pass.
         if let Err(e) = self
             .gh
             .gh(&strs(&["api", &format!("repos/{slug}/commits/{sha}"), "--jq", ".sha"]))
         {
             let msg = format!("{e:#}");
-            // Only GitHub saying it lacks the commit means "wait"; an auth, rate-limit or network failure is an error,
-            // and so is a 404 for a repo GitHub won't show us (wrong name, lost token).
             let pending = commit_not_found(&msg) || (msg.contains("HTTP 404") && self.repo_reachable(slug));
             if !pending {
                 let e = if msg.contains("HTTP 404") {
@@ -586,7 +549,6 @@ impl Pass<'_> {
         }
     }
 
-    /// GitHub shows `slug` to this token, so a 404 for one of its commits means the commit isn't there yet.
     fn repo_reachable(&self, slug: &str) -> bool {
         self.gh
             .gh(&strs(&["api", &format!("repos/{slug}"), "--jq", ".full_name"]))
@@ -606,7 +568,6 @@ impl Pass<'_> {
         serde_json::from_str(&raw).with_context(|| format!("parsing `gh release view {tag}` for {slug}"))
     }
 
-    /// Retried every pass, but logged once per tag and commit so the event log doesn't fill up.
     fn release_failed(&mut self, slug: &str, tag: &str, sha: &str, e: &anyhow::Error) -> Result<()> {
         let msg = format!("{e:#}");
         if !release_event(&self.events, "release-publish-failed", slug, tag, Some(sha)) {
@@ -619,8 +580,6 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Finish drover's release `view`, already on GitHub: upload local assets it lacks and publish it if still a
-    /// draft. `true` when something was completed, `false` when there was nothing to do.
     fn complete_release(&self, m: &MirrorConfig, slug: &str, tag: &str, view: &GhReleaseView) -> Result<bool> {
         let assets = release_assets(m.releases_dir.as_deref(), tag);
         let missing: Vec<String> = assets
@@ -647,7 +606,6 @@ impl Pass<'_> {
         Ok(true)
     }
 
-    /// Mark `tag` done: `published` with its `url`, else `skipped` for `reason`.
     fn record_release(&mut self, slug: &str, tag: &str, sha: &str, url: Option<String>, reason: &str) -> Result<()> {
         let status = if url.is_some() { "published" } else { "skipped" };
         self.append_state(
@@ -658,12 +616,7 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Create the release as an empty draft, remember the id GitHub returns for it, then upload its assets and
-    /// publish it. Ownership comes only from this create call's own response, never from looking the tag up after
-    /// a failure, so a release someone else makes for the tag is never taken for drover's. A draft whose upload or
-    /// publish fails is finished by a later pass.
     fn create_release(&mut self, bare: &str, m: &MirrorConfig, slug: &str, (tag, sha): (&str, &str)) -> Result<String> {
-        // Subject and body only: `%(contents)` would also carry a signed tag's PGP signature block.
         let notes = git_out(
             bare,
             &["tag", "-l", "--format=%(contents:subject)%0a%0a%(contents:body)", tag],
@@ -724,7 +677,6 @@ struct GhReleaseView {
     url: String,
 }
 
-/// `POST repos/<slug>/releases` response; `node_id` is what `gh release view --json id` reports.
 #[derive(Deserialize)]
 struct GhCreatedRelease {
     #[serde(default)]
@@ -734,7 +686,6 @@ struct GhCreatedRelease {
 #[derive(Deserialize)]
 struct GhAsset {
     name: String,
-    /// Set by drover's uploads to the local file name, which GitHub may have changed in `name`.
     #[serde(default)]
     label: String,
 }
@@ -772,7 +723,6 @@ fn local_tags(git_dir: &str, timeout: Duration) -> Result<Vec<String>> {
     Ok(raw.lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
-/// Files under `<dir>/<tag>/` (not hidden, sorted), uploaded as release assets.
 fn release_assets(dir: Option<&Path>, tag: &str) -> Vec<String> {
     let Some(root) = dir else {
         return Vec::new();
@@ -790,20 +740,16 @@ fn release_assets(dir: Option<&Path>, tag: &str) -> Vec<String> {
     files.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
-/// Lock file that serialises watch passes across processes (daemon, CLI, HTTP and MCP), next to the state db.
 #[must_use]
 pub(crate) fn lock_path(cfg: &Config) -> PathBuf {
     cfg.state_db.with_extension("mirror-watch.lock")
 }
 
-/// Block until no other watch pass holds `path`; the lock is released when the returned guard is dropped.
-/// Held for the whole pass so a second pass reads the first one's state and never files the same bug twice.
 pub(crate) fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
     crate::lockfile::acquire(path, crate::lockfile::Mode::Exclusive)
 }
 
-/// One watch pass over every GitHub mirror of one or all repos: CI watches, then release publishing.
-/// Callers outside tests hold [`pass_lock`] for the duration.
+/// One watch pass over every GitHub mirror of one or all repos: CI watches, then release publishing. Callers outside tests hold [`pass_lock`] for the duration.
 pub fn watch_mirrors(
     svc: &DroverService,
     gh: &dyn GhRunner,
@@ -833,7 +779,6 @@ pub fn watch_mirrors(
             let Some(slug) = github_slug(&m.remote_url) else {
                 continue;
             };
-            // Config edited in memory (not via `Config::load`) is checked here too.
             if let Err(e) = m.validate(&name) {
                 pass.report(&slug, "config", "", "error", format!("{e:#}"));
                 continue;
@@ -905,7 +850,6 @@ mod tests {
 
     #[test]
     fn run_capture_kills_a_hung_command() {
-        // `tail -f` never exits on its own, so this returns only if the timeout kills it.
         let res = run_capture(
             Command::new("tail").args(["-f", "/dev/null"]),
             Duration::from_millis(30),
@@ -931,7 +875,6 @@ mod tests {
             run(3, "ci", "in_progress", ""),
             run(2, "ci", "completed", "success"),
             run(5, "nightly", "completed", "failure"),
-            // A newer cancelled or skipped run doesn't hide the red one before it.
             run(6, "nightly", "completed", "cancelled"),
             run(7, "nightly", "completed", "skipped"),
         ]);
@@ -945,7 +888,6 @@ mod tests {
             name: name.into(),
             label: label.into(),
         };
-        // Labelled by drover's upload, or (no label) matched by GitHub's renaming of spaces to dots.
         assert!(asset_present(
             &[asset("my.app.tar.gz", "my app.tar.gz")],
             "my app.tar.gz"

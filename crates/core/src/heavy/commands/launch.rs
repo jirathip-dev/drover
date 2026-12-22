@@ -121,8 +121,6 @@ impl RepoConfig {
 }
 
 impl Permit {
-    /// The locked lease file. A command handed a duplicate (see [`crate::worktree::run_check_command_leased`])
-    /// shares the lock, so the reservation lasts until that command and its children exit, even if drover dies.
     pub(crate) fn lease(&self) -> &std::fs::File {
         &self.lease
     }

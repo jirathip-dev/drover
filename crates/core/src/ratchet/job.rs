@@ -1,10 +1,3 @@
-//! A ratchet job's weekly run (`ratchet = true` on a `[repo.<r>.job.<name>]`), `drover ratchet ls` and
-//! `drover ratchet measure`.
-//!
-//! The run resolves the recipe at the integration head first; no recipe is a quiet skip (`job-skipped`, nothing
-//! filed). Otherwise it measures the head, seeds or slips each held value, and files one issue for the week,
-//! queued at the end with the job's prompt behind the shared ratchet head.
-
 use super::lab::{drover_exe, head_sha, host_name, ShellRunner};
 use super::measure::{band_pct, median, sample, sample_network, Runner};
 use super::prompt::HEAD;
@@ -20,21 +13,14 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Default run interval for built-in weekly ratchet jobs: 7 days.
 pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
 
-/// Built-in job name for runtime speed and memory ratchets (S4).
 pub(crate) const SPEED_APP: &str = "speed-app";
-/// Built-in job name for build and test wall-clock ratchets (S5).
 pub(crate) const SPEED_BUILD: &str = "speed-build";
-/// Built-in job name for weekly non-test source-line shrink ratchets (S6, absorbs `prune`).
 pub(crate) const SHRINK: &str = "shrink";
-/// Built-in job name for weekly bug-test & mutation-survivor ratchets (S7).
 pub(crate) const BUG_TESTS: &str = "bug-tests";
-/// Built-in job name for weekly formal invariants & property-test ratchets (S8).
 pub(crate) const INVARIANTS: &str = "invariants";
 
-/// Specification of one built-in weekly ratchet job.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinJob {
     pub name: &'static str,
@@ -43,8 +29,6 @@ pub(crate) struct BuiltinJob {
     pub prompt: &'static str,
 }
 
-/// Built-in weekly ratchet jobs enabled by default on every repo (overridable key by key under
-/// `[repo.<r>.job.<name>]`; `enabled = false` switches one off).
 pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
     BuiltinJob {
         name: SPEED_APP,
@@ -78,14 +62,11 @@ pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
     },
 ];
 
-/// Whether `name` is one of the built-in ratchet jobs.
 #[must_use]
 pub(crate) fn is_builtin(name: &str) -> bool {
     BUILTIN_JOBS.iter().any(|b| b.name == name)
 }
 
-/// Effective configuration of built-in ratchet job `spec` on `rcfg`: weekly and on by default, overridden key by
-/// key by `[repo.<r>.job.<name>]`.
 #[must_use]
 pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJobConfig {
     let mut job = rcfg.job.get(spec.name).cloned().unwrap_or_default();
@@ -97,8 +78,6 @@ pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJ
     job
 }
 
-/// Every ratchet job of `rcfg`: the built-ins (with any `[repo.<r>.job.<name>]` override applied) plus any other
-/// configured `ratchet = true` job, in deterministic name order.
 #[must_use]
 pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobConfig)> {
     let mut jobs: BTreeMap<String, ScheduledJobConfig> = BUILTIN_JOBS
@@ -115,14 +94,11 @@ pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobCo
     jobs.into_iter().collect()
 }
 
-/// The Monday (UTC) of the week holding unix time `ts`, as `YYYY-MM-DD`.
 pub(crate) fn monday(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
-    // 1970-01-01 was a Thursday: (days + 3) mod 7 is days since Monday.
     civil_date((days - (days + 3).rem_euclid(7)) * 86_400)
 }
 
-/// The label that marks a ratchet job's issue with its playbook.
 pub(crate) fn playbook_label(p: Playbook) -> String {
     format!("playbook:{}", p.as_str())
 }
@@ -146,7 +122,6 @@ fn ratchet_block(rows: &[(Measured, Step, Option<store::Held>)]) -> String {
     out
 }
 
-/// The issue body of one weekly run.
 fn body(
     job: &str,
     goal: Goal,
@@ -179,7 +154,6 @@ fn body(
     out
 }
 
-/// One weekly run of ratchet job `job` on `repo`: `(status, detail)` for the job report.
 pub(crate) fn run(
     svc: &DroverService,
     repo: &str,
@@ -475,14 +449,12 @@ fn measure_with_runner(
     Ok(lines)
 }
 
-/// Measure `job`'s metrics (or just `metric`) in checkout `dir` without a repo store. Records nothing.
 #[cfg(test)]
 pub(crate) fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
     measure_with_runner(&ShellRunner::default(), dir, job, metric, max_minutes)
 }
 
-/// Measure `job`'s metrics (or just `metric`) for `repo` in checkout `dir`: the lane's own before/after,
-/// filtering `bug-tests` against merged bug/`repro` issues in drover's event log. Records nothing.
+/// Measure `job`'s metrics (or just `metric`) for `repo` in checkout `dir`: the lane's own before/after, filtering `bug-tests` against merged bug/`repro` issues in drover's event log. Records nothing.
 pub fn measure_for_repo(
     svc: &DroverService,
     repo: &str,

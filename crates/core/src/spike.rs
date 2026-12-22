@@ -1,12 +1,3 @@
-//! Spike lanes (drover#2, `docs/architecture/spike-lane.md`).
-//!
-//! A spike is throwaway, time-boxed research: `queue add <repo> N --spike` runs one lane on `wip/spike-<slug>` with
-//! no gates, review, CI, PR or merge. It always ends with a `## Spike findings` note on the issue (drover writes one
-//! when the lane did not) and one promote-or-drop ask. Promote files the proposed issues fresh; drop deletes the
-//! branch. The spike's code is never merged.
-//!
-//! This module holds the text and parsing rules; drive runs the lane (`drive.rs`).
-
 use crate::db::Store;
 use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, SpawnRequest, WorktreeManager};
 use crate::host::RepoHost;
@@ -15,24 +6,15 @@ use anyhow::Result;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
-/// Prefix of every spike branch; [`crate::flow::decide`] refuses to merge a PR whose head starts with it.
 pub(crate) use drover_laws::flow_guard::SPIKE_BRANCH_PREFIX;
-/// The lane role (and lane-name suffix) of a spike lane.
 pub(crate) const SPIKE_ROLE: &str = "spike";
-/// The heading that opens a findings note.
 pub(crate) const FINDINGS_HEADING: &str = "## Spike findings";
-/// Promote files at most this many proposed issues; the rest are listed in the note (owner amendment 2026-12-03).
 pub(crate) const MAX_PROMOTED_ISSUES: usize = 5;
-/// The label of the ADR issue a promote files when the findings say an ADR is needed.
 pub(crate) const ADR_LABEL: &str = "architect";
-/// Longest findings note kept and posted, in characters.
 const FINDINGS_MAX_CHARS: usize = 8000;
-/// Lines of a spike lane's output read for its findings note.
 pub(crate) const FINDINGS_TAIL_LINES: usize = 400;
-/// Longest slug part of a spike branch name.
 const SLUG_MAX_CHARS: usize = 40;
 
-/// `wip/spike-<issue>-<slug of title>`: the issue number keeps it unique, the slug keeps it readable.
 #[must_use]
 pub(crate) fn branch_name(issue: u64, title: &str) -> String {
     let mut slug = String::new();
@@ -52,7 +34,6 @@ pub(crate) fn branch_name(issue: u64, title: &str) -> String {
     }
 }
 
-/// Human form of a time box: `2h`, `90m`, `45s`.
 #[must_use]
 pub(crate) fn format_secs(secs: u64) -> String {
     if secs > 0 && secs.is_multiple_of(3600) {
@@ -89,7 +70,6 @@ pub fn parse_timebox(raw: &str) -> Result<u64> {
     Ok(secs)
 }
 
-/// The spike lane's prompt.
 #[must_use]
 pub(crate) fn prompt(
     entry: &QueueEntry,
@@ -121,7 +101,6 @@ ADR needed: yes|no\n"
     )
 }
 
-/// The prompt sent to a spike lane whose time box is up.
 #[must_use]
 pub(crate) fn wrapup_text(branch: &str) -> String {
     format!(
@@ -130,7 +109,6 @@ as your final message and stop."
     )
 }
 
-/// The findings note in a lane's output: from the last `## Spike findings` heading to the end, capped.
 #[must_use]
 pub(crate) fn extract_findings(out: &str) -> Option<String> {
     let at = out.rmatch_indices(FINDINGS_HEADING).map(|(i, _)| i).find(|&i| {
@@ -141,7 +119,6 @@ pub(crate) fn extract_findings(out: &str) -> Option<String> {
     (note.trim() != FINDINGS_HEADING).then_some(note)
 }
 
-/// The note drover writes when a spike lane ended without one. It still answers every section.
 #[must_use]
 pub(crate) fn fallback_findings(question: &str, why: &str, last_output: &str) -> String {
     let q: String = question.trim().chars().take(1500).collect();
@@ -166,7 +143,6 @@ pub(crate) fn fallback_findings(question: &str, why: &str, last_output: &str) ->
     )
 }
 
-/// The drover-written prototype line appended to every findings note: the branch at its final sha.
 #[must_use]
 pub(crate) fn prototype_line(web_base: &str, branch: &str, head: Option<&str>) -> String {
     match head {
@@ -177,14 +153,12 @@ pub(crate) fn prototype_line(web_base: &str, branch: &str, head: Option<&str>) -
     }
 }
 
-/// One issue a findings note proposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Proposed {
     pub title: String,
     pub spec: String,
 }
 
-/// A heading line's text, lowercased, without `#`, `*` and a trailing `:`.
 fn heading_text(line: &str) -> Option<String> {
     let t = line.trim();
     let is_heading = t.starts_with('#') || (t.starts_with("**") && t.ends_with("**") && t.len() > 4);
@@ -196,7 +170,6 @@ fn heading_text(line: &str) -> Option<String> {
     })
 }
 
-/// The bullets under the note's `Proposed issues` heading: `- title :: spec` (or `title — spec`).
 #[must_use]
 pub(crate) fn proposed_issues(note: &str) -> Vec<Proposed> {
     let mut out = Vec::new();
@@ -236,7 +209,6 @@ pub(crate) fn proposed_issues(note: &str) -> Vec<Proposed> {
     out
 }
 
-/// Whether the note says `ADR needed: yes`.
 #[must_use]
 pub(crate) fn adr_needed(note: &str) -> bool {
     note.lines().any(|l| {
@@ -247,7 +219,6 @@ pub(crate) fn adr_needed(note: &str) -> bool {
     })
 }
 
-/// What a promote files, in order: the ADR issue first when one is needed, then the proposed issues.
 #[must_use]
 pub(crate) fn promote_plan(note: &str, spike_title: &str) -> Vec<(Proposed, Vec<String>)> {
     let adr = adr_needed(note).then(|| {
@@ -264,7 +235,6 @@ pub(crate) fn promote_plan(note: &str, spike_title: &str) -> Vec<(Proposed, Vec<
         .collect()
 }
 
-/// The body of an issue a promote files: its spec and where it came from. It starts fresh.
 #[must_use]
 pub(crate) fn promoted_body(
     spec: &str,
@@ -285,7 +255,6 @@ fresh from `{integration}`; the spike's code is never merged."
     )
 }
 
-/// The comment a promote leaves on the spike issue: what it filed, what it listed but did not file, and the branch.
 fn promoted_comment(filed: &[u64], rest: &[(Proposed, Vec<String>)], branch: &str) -> String {
     let mut comment = String::from("**Spike promoted.**");
     if filed.is_empty() {
@@ -314,16 +283,12 @@ fn promoted_comment(filed: &[u64], rest: &[(Proposed, Vec<String>)], branch: &st
     comment
 }
 
-/// Keep the last `max` characters of `text`, trimmed.
 fn tail_chars(text: &str, max: usize) -> String {
     let trimmed = text.trim();
     let skip = trimmed.chars().count().saturating_sub(max);
     trimmed.chars().skip(skip).collect()
 }
 
-// ---- Drive steps ----------------------------------------------------------------------------------------------
-
-/// What every spike step in a drive tick shares.
 pub(crate) struct SpikeCtx<'a, 'b> {
     pub lane: &'a LaneCtx<'b>,
     pub host: &'a dyn RepoHost,
@@ -344,8 +309,6 @@ impl SpikeCtx<'_, '_> {
         self.lane.store.with(|s| s.queue_save_drive(entry)).map(|_| ())
     }
 
-    /// Spawn `entry`'s spike lane on its `wip/spike-*` branch and start its time box. Returns whether the lane
-    /// was claimed, spawned, and committed.
     pub(crate) fn spawn<S: std::hash::BuildHasher>(
         &self,
         entry: &mut QueueEntry,
@@ -409,8 +372,6 @@ impl SpikeCtx<'_, '_> {
         Ok(true)
     }
 
-    /// The spike lane is over: post its findings note on the issue, or one drover writes when it left none.
-    /// The note is always kept, so the next decision opens the promote-or-drop ask.
     pub(crate) fn finish(
         &self,
         entry: &mut QueueEntry,
@@ -457,8 +418,6 @@ impl SpikeCtx<'_, '_> {
         Ok(())
     }
 
-    /// Enforce each live spike lane's time box: at its end send one wrap-up prompt; after the grace period close
-    /// the lane and write the note from what it left.
     pub(crate) fn enforce_timeboxes(
         &self,
         entries: &mut [QueueEntry],
@@ -519,8 +478,6 @@ impl SpikeCtx<'_, '_> {
         Ok(())
     }
 
-    /// Promote: file the first [`MAX_PROMOTED_ISSUES`] proposed issues fresh (never queued), list the rest, and close
-    /// the spike. A failed filing waits for the next tick; issues already filed are never filed twice.
     pub(crate) fn promote(&self, entry: &mut QueueEntry, report: &mut DriveReport) -> Result<()> {
         let Some(spike) = entry.workflow.spike.clone() else {
             return Ok(());
@@ -576,7 +533,6 @@ impl SpikeCtx<'_, '_> {
         Ok(())
     }
 
-    /// Close the spike issue on the host and end its queue entry as `closed`, with `why` as its last word.
     fn close(&self, entry: &mut QueueEntry, why: &str, report: &mut DriveReport) -> Result<()> {
         close_issue_best_effort(self.host, self.lane.store, self.actor, entry, report)?;
         entry.stage = IssueStage::Closed;
@@ -585,7 +541,6 @@ impl SpikeCtx<'_, '_> {
         self.save(entry)
     }
 
-    /// Drop: delete the spike branch and close the spike. A failed delete waits for the next tick.
     pub(crate) fn drop_spike(&self, entry: &mut QueueEntry, report: &mut DriveReport) -> Result<()> {
         let Some(branch) = entry.workflow.spike.as_ref().map(|s| s.branch.clone()) else {
             return Ok(());
@@ -652,7 +607,6 @@ mod tests {
         assert_eq!(extract_findings(&out).as_deref(), Some(NOTE.trim()));
         assert_eq!(extract_findings("no note here"), None);
         assert_eq!(extract_findings(&format!("x\n{FINDINGS_HEADING}\n")), None);
-        // A heading quoted mid-line is not a note.
         assert_eq!(extract_findings(&format!("write the `{FINDINGS_HEADING}` note")), None);
     }
 

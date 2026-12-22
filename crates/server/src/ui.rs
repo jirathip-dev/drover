@@ -73,7 +73,6 @@ async fn index(State(st): State<AppState>) -> Response {
     }
 }
 
-/// Served from the site root so its scope covers the whole UI; `--ui-dir`'s own `sw.js` wins.
 async fn sw_js(State(st): State<AppState>) -> Response {
     let bytes = read_ui_file(st.ui_dir.as_deref(), "sw.js").unwrap_or_else(|| SW_JS.as_bytes().to_vec());
     ok_response(bytes, "application/javascript; charset=utf-8", "no-cache")

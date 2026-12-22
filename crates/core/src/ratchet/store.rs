@@ -1,18 +1,3 @@
-//! The ratchet's state in drover's event log (ADR §1): per repo, job and metric, written only here.
-//!
-//! | Event | Written by |
-//! |---|---|
-//! | `ratchet-seeded` (`why: first \| host`) | the job's weekly run, or a merge with no held value on this host |
-//! | `ratchet-moved` | a merge that improved its base without weakening the held value |
-//! | `ratchet-slipped` | a weekly run or a partial recovery still outside the held band |
-//! | `ratchet-run` | the job's weekly run, naming the issue it filed |
-//! | `ratchet-row` | the `ratchet` check part, one per metric at a PR head |
-//! | `ratchet-network-breach` | the `ratchet` check part, hard `[network]` budget breaches and findings at a PR head |
-//! | `ratchet-network-finding-delivered` | `drive`, recording HAR findings delivered for a PR `(head_sha, base_sha)` |
-//! | `ratchet-filed` | `drover ratchet file` |
-//! | `ratchet-slice` | a merge of a PR naming `Idea: #N` |
-//! | `job-skipped` | a ratchet job with no recipe, once per changed reason |
-
 use super::link::{self, Idea, Ideas};
 use super::recipe::Better;
 use super::share::Share;
@@ -37,7 +22,6 @@ pub(crate) const JOB_SKIPPED: &str = "job-skipped";
 pub(crate) const LAW_CHANGE: &str = "law-list-change";
 pub(crate) const LAW_DECISION: &str = "law-list-decision";
 
-/// A metric's held value: the latest `ratchet-seeded` or `ratchet-moved`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Held {
     pub value: f64,
@@ -58,7 +42,6 @@ fn f(d: &Value, k: &str) -> Option<f64> {
     d.get(k).and_then(Value::as_f64)
 }
 
-/// [`Held`] of `job`'s `metric` from `events` (oldest first).
 pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option<Held> {
     let mut held: Option<Held> = None;
     for e in events
@@ -89,7 +72,6 @@ pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option
     held
 }
 
-/// The held value of `job`'s `metric` on `repo`.
 pub(crate) fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result<Option<Held>> {
     Ok(held_in(
         &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED])?,
@@ -98,18 +80,13 @@ pub(crate) fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result
     ))
 }
 
-/// What a weekly run's head measurement means against the held value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// No held value (`first`), or one from another host (`host`): seed.
     Seed(&'static str),
-    /// Worse than held past the band.
     Slip,
-    /// Within the band, or better (only a merge moves the held value).
     Hold,
 }
 
-/// Pure: a weekly run measured `value` on `host`; what to record against `held`.
 pub(crate) fn assess(held: Option<&Held>, value: f64, band_pct: f64, better: Better, host: &str) -> Step {
     match held {
         None => Step::Seed("first"),
@@ -119,7 +96,6 @@ pub(crate) fn assess(held: Option<&Held>, value: f64, band_pct: f64, better: Bet
     }
 }
 
-/// One metric's weekly measurement, for [`record_run`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Measured {
     pub metric: String,
@@ -129,8 +105,6 @@ pub(crate) struct Measured {
     pub band_pct: f64,
 }
 
-/// Record a weekly run of `job` at integration `sha` on `host`: seed or slip each metric. Returns each metric's
-/// step and the value it was held at before.
 pub(crate) fn record_run(
     store: &Store,
     repo: &str,
@@ -173,7 +147,6 @@ pub(crate) fn record_run(
     Ok(out)
 }
 
-/// PR numbers merged on `repo` since unix time `ts`.
 pub(crate) fn merged_prs_since(store: &Store, repo: &str, ts: i64) -> Result<Vec<u64>> {
     Ok(store
         .events_of_kinds(repo, &["merged"])?
@@ -183,7 +156,6 @@ pub(crate) fn merged_prs_since(store: &Store, repo: &str, ts: i64) -> Result<Vec
         .collect())
 }
 
-/// Record that `job`'s weekly run filed `issue`.
 pub(crate) fn record_job_issue(
     store: &Store,
     repo: &str,
@@ -202,7 +174,6 @@ pub(crate) fn record_job_issue(
     Ok(())
 }
 
-/// The ratchet job whose weekly run filed `issue`, and its playbook mark.
 pub(crate) fn job_of_issue(store: &Store, repo: &str, issue: u64) -> Result<Option<(String, Option<String>)>> {
     Ok(store
         .events_of_kinds(repo, &[RUN])?
@@ -217,7 +188,6 @@ pub(crate) fn job_of_issue(store: &Store, repo: &str, issue: u64) -> Result<Opti
         }))
 }
 
-/// The last issue `job`'s weekly run filed on `repo`.
 pub(crate) fn last_job_issue(store: &Store, repo: &str, job: &str) -> Result<Option<u64>> {
     Ok(store
         .events_of_kinds(repo, &[RUN])?
@@ -227,7 +197,6 @@ pub(crate) fn last_job_issue(store: &Store, repo: &str, job: &str) -> Result<Opt
         .and_then(|e| e.issue))
 }
 
-/// Log `job-skipped` for `job` unless its last one gave the same `why`. Returns whether it logged.
 pub(crate) fn record_skip(store: &Store, repo: &str, job: &str, why: &str, actor: &str) -> Result<bool> {
     let last = store
         .events_of_kinds(repo, &[JOB_SKIPPED])?
@@ -241,7 +210,6 @@ pub(crate) fn record_skip(store: &Store, repo: &str, job: &str, why: &str, actor
     Ok(true)
 }
 
-/// The last `job-skipped` reason of `job`, if the job has skipped since it last filed an issue.
 pub(crate) fn skip_reason(store: &Store, repo: &str, job: &str) -> Result<Option<String>> {
     let last = store
         .events_of_kinds(repo, &[JOB_SKIPPED, RUN])?
@@ -253,7 +221,6 @@ pub(crate) fn skip_reason(store: &Store, repo: &str, job: &str) -> Result<Option
         .map(|e| s(&e.data, "why").to_string()))
 }
 
-/// One check-part row as recorded: the row and the trees and host it was measured at.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowAt {
     pub row: Row,
@@ -262,7 +229,6 @@ pub(crate) struct RowAt {
     pub host: String,
 }
 
-/// Record a check-part row for `issue`.
 pub(crate) fn record_row(store: &Store, repo: &str, issue: u64, at: &RowAt, actor: &str) -> Result<()> {
     let mut data = serde_json::to_value(&at.row)?;
     if let Some(obj) = data.as_object_mut() {
@@ -274,7 +240,6 @@ pub(crate) fn record_row(store: &Store, repo: &str, issue: u64, at: &RowAt, acto
     Ok(())
 }
 
-/// The latest row per metric of `issue` at `head_sha` (and `base_sha`, when given), oldest metric first.
 pub(crate) fn rows_at(
     store: &Store,
     repo: &str,
@@ -311,7 +276,6 @@ pub(crate) fn rows_at(
     Ok(out)
 }
 
-/// Key identifying one PR's `[network]` measurement at exact `(head_sha, base_sha)` trees.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NetworkBreachKey<'a> {
     pub repo: &'a str,
@@ -321,7 +285,6 @@ pub(crate) struct NetworkBreachKey<'a> {
     pub base_sha: &'a str,
 }
 
-/// Complete cached `[network]` budget verdict, recorded metric names, and scrubbed findings at one `(head_sha, base_sha)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetworkCache {
     pub breaches: Vec<String>,
@@ -329,8 +292,6 @@ pub(crate) struct NetworkCache {
     pub findings: Vec<crate::har::HarFinding>,
 }
 
-/// Atomically record a `[network]` capture's rows, budget breaches (including empty), and scrubbed findings in one
-/// SQLite transaction so an interrupted write can never leave partial `net-*` rows without their verdict or findings.
 pub(crate) fn record_network_measurement(
     store: &Store,
     key: &NetworkBreachKey<'_>,
@@ -362,7 +323,6 @@ pub(crate) fn record_network_measurement(
     })
 }
 
-/// Stored complete `[network]` cache record for `key` (`None` if no complete breach record exists).
 pub(crate) fn network_breaches_at(store: &Store, key: &NetworkBreachKey<'_>) -> Result<Option<NetworkCache>> {
     let latest = store
         .events_of_kinds(key.repo, &[NETWORK_BREACH])?
@@ -408,8 +368,6 @@ pub(crate) fn network_breaches_at(store: &Store, key: &NetworkBreachKey<'_>) -> 
     }
 }
 
-/// Record that the HAR findings identified by `dedupe_keys` were delivered (filed, deduped, or held locally)
-/// for `(repo, issue, head_sha, base_sha)`.
 pub(crate) fn record_network_findings_delivered(
     store: &Store,
     repo: &str,
@@ -436,7 +394,6 @@ pub(crate) fn record_network_findings_delivered(
     Ok(())
 }
 
-/// Dedupe keys of HAR findings already delivered for `(repo, issue, head_sha, base_sha)`.
 pub(crate) fn delivered_network_findings_at(
     store: &Store,
     repo: &str,
@@ -458,7 +415,6 @@ pub(crate) fn delivered_network_findings_at(
     Ok(out)
 }
 
-/// Record an idea `drover ratchet file` filed.
 pub(crate) fn record_idea(
     store: &Store,
     repo: &str,
@@ -480,7 +436,6 @@ pub(crate) fn record_idea(
     Ok(())
 }
 
-/// Record a counterexample bug `drover ratchet file --kind counterexample` filed.
 pub(crate) fn record_counterexample(
     store: &Store,
     repo: &str,
@@ -500,7 +455,6 @@ pub(crate) fn record_counterexample(
     Ok(())
 }
 
-/// Record a feature removal proposal `drover ratchet file --kind removal` filed.
 pub(crate) fn record_removal(
     store: &Store,
     repo: &str,
@@ -521,7 +475,6 @@ pub(crate) fn record_removal(
     Ok(())
 }
 
-/// Owner decision state for one `(repo, issue, law-list digest)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LawApproval {
     None,
@@ -529,7 +482,6 @@ pub(crate) enum LawApproval {
     Rejected(String),
 }
 
-/// Record that `issue` at `head_sha` introduces or rewords `[law]` gates with `digest`.
 pub(crate) fn record_law_change(
     store: &Store,
     repo: &str,
@@ -549,7 +501,6 @@ pub(crate) fn record_law_change(
     Ok(())
 }
 
-/// Record the owner's approve/reject decision for `(repo, issue, digest)`.
 pub(crate) fn record_law_decision(
     store: &Store,
     repo: &str,
@@ -571,7 +522,6 @@ pub(crate) fn record_law_decision(
     Ok(())
 }
 
-/// Latest owner decision for `(repo, issue, digest)`.
 pub(crate) fn law_approval(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<LawApproval> {
     let latest = store
         .events_of_kinds(repo, &[LAW_DECISION])?
@@ -585,7 +535,6 @@ pub(crate) fn law_approval(store: &Store, repo: &str, issue: u64, digest: &str) 
     })
 }
 
-/// Latest `[law]` list digest recorded for `(repo, issue, head_sha)`, if any.
 pub(crate) fn latest_law_digest_at_head(
     store: &Store,
     repo: &str,
@@ -601,7 +550,6 @@ pub(crate) fn latest_law_digest_at_head(
         .filter(|d| !d.is_empty()))
 }
 
-/// Open `law-list` owner ask ID for `(repo, issue, digest)`, if one is already waiting.
 pub(crate) fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<Option<String>> {
     Ok(store
         .list_asks(Some(repo), true)?
@@ -629,8 +577,6 @@ fn event_marks_bug(e: &EventRecord) -> bool {
     has_bug_label || is_repro || is_counterexample
 }
 
-/// Pure projection of fixed bugs in `events`: issues that have a `"merged"` event and were queued `--repro`,
-/// filed as a counterexample, or labelled `bug`/`repro` on any logged event.
 pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
     let mut merged = BTreeSet::new();
     let mut bugs = BTreeSet::new();
@@ -646,8 +592,6 @@ pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
     merged.intersection(&bugs).copied().collect()
 }
 
-/// Merged issues on `repo` that were queued `--repro`, filed as a counterexample, or labelled `bug`/`repro`
-/// in drover's event log (ADR S7).
 pub(crate) fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
     Ok(fixed_bug_issues_in(
         &store.events_of_kinds(repo, &["merged", "queued", FILED])?,
@@ -672,19 +616,16 @@ fn ideas_in(events: &[EventRecord]) -> Ideas {
         .collect()
 }
 
-/// The ideas filed on `repo`.
 pub(crate) fn ideas(store: &Store, repo: &str) -> Result<Ideas> {
     Ok(ideas_in(&store.events_of_kinds(repo, &[FILED])?))
 }
 
-/// Whether issue `n` is an idea filed on a repo other than `repo`.
 pub(crate) fn idea_elsewhere(store: &Store, repo: &str, n: u64) -> Result<bool> {
     Ok(store.events_of_kind_all_repos(FILED)?.iter().any(|e| {
         e.repo != repo && s(&e.data, "kind") == "idea" && e.data.get("issue").and_then(Value::as_u64) == Some(n)
     }))
 }
 
-/// Whether idea `n` is started: a lane ran for it, it merged, or a slice naming it merged.
 pub(crate) fn started(store: &Store, repo: &str, n: u64) -> Result<bool> {
     let events = store.events_of_kinds(repo, &[SLICE, "merged", "spawn-impl", "spawn-fix", "spawn-architect"])?;
     Ok(events.iter().any(|e| {
@@ -693,9 +634,6 @@ pub(crate) fn started(store: &Store, repo: &str, n: u64) -> Result<bool> {
     }))
 }
 
-/// A PR may improve on a regressed base while still missing the held value. Keep the original
-/// anchor and attribution window in that case. Noise controls the slip warning only, so repeated
-/// changes inside the band cannot accumulate into a weaker target.
 fn leaves_drift(store: &Store, repo: &str, issue: u64, pr: u64, at: &RowAt, h: &Held, actor: &str) -> Result<bool> {
     let r = &at.row;
     if compare(h.value, r.head, 0.0, r.better) != Verdict::Worse {
@@ -718,8 +656,6 @@ fn leaves_drift(store: &Store, repo: &str, issue: u64, pr: u64, at: &RowAt, h: &
     Ok(true)
 }
 
-/// Move improved rows that meet the held target, seed a first measurement on this host and
-/// record any linked idea slice. Returns the moved metrics.
 pub(crate) fn on_merge(
     store: &Store,
     repo: &str,
@@ -801,7 +737,6 @@ mod tests {
         };
         assert_eq!(steps(10.0, "mini")?, Step::Seed("first"));
         assert_eq!(steps(10.2, "mini")?, Step::Hold);
-        // A better head does not move the held value: only a merge does.
         assert_eq!(steps(5.0, "mini")?, Step::Hold);
         assert_eq!(
             held(&store, "demo", "speed-app", "idle-pass-mem")?.map(|h| h.value),
@@ -857,7 +792,6 @@ mod tests {
             run(100.0)?;
             store.append_event("demo", Some(4), "merged", "test", &json!({"pr": 40}))?;
             if better == Better::Higher {
-                // The landing event may already be present when the merge hook runs.
                 store.append_event("demo", Some(5), "merged", "test", &json!({"pr": 50}))?;
             }
             let current = || held(&store, "demo", "speed-app", &metric.metric);

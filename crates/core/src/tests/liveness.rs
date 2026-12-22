@@ -1,5 +1,3 @@
-//! Silent lanes are nudged, respawned and escalated; rate-limited lanes move to an account with headroom (#23).
-
 use super::{acted, demo_service, DummyWorktree};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -15,13 +13,10 @@ use std::sync::Arc;
 
 const LANE: &str = "drv-demo-1-impl";
 
-/// Moves the impl lane's last output, and its nudge or spawn, `secs` into the past, as if it had been silent that
-/// long.
 fn backdate(svc: &DroverService, secs: i64) -> Result<()> {
     svc.with_store_ro(|s| s.lane_watch_backdate(LANE, secs))?
 }
 
-/// Gives the impl lane new output.
 fn progress(lanes: &FakeLaneRunner, tail: &str) -> Result<()> {
     lanes.with_state(|s| {
         s.tails.insert(LANE.into(), tail.into());
@@ -57,7 +52,6 @@ fn acct(name: &str, state: &str) -> AccountInfo {
     }
 }
 
-/// Marks the impl lane rate-limited on `account`.
 fn rate_limit(lanes: &FakeLaneRunner, account: &str) -> Result<()> {
     lanes.with_state(|s| {
         if let Some(l) = s.lanes.get_mut(LANE) {
@@ -77,7 +71,6 @@ fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
     svc.queue_add("demo", issue.number, "test")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
-    // Output within the timeout: nothing happens.
     let quiet = svc.drive_now(Some("demo"), "test")?;
     assert!(!acted(&quiet, "silent"), "{quiet:?}");
 
@@ -87,14 +80,12 @@ fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
     assert_eq!(lanes.with_state(|s| s.sent.len())?, 1);
     assert_eq!(spawned(&lanes)?, 1);
 
-    // Still silent a timeout after the nudge: closed and respawned in the same tick.
     backdate(&svc, 1300)?;
     let respawned = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&respawned, "closed for respawn 1/1"), "{respawned:?}");
     assert!(acted(&respawned, "spawned impl lane"), "{respawned:?}");
     assert_eq!(spawned(&lanes)?, 2);
 
-    // The respawned lane gets its own nudge, then max_rounds is spent: an owner ask.
     svc.drive_now(Some("demo"), "test")?;
     backdate(&svc, 1300)?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
@@ -173,7 +164,6 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
     assert_eq!(event.data.get("from").and_then(|v| v.as_str()), Some("alice"));
     assert_eq!(event.data.get("to").and_then(|v| v.as_str()), Some("bob"));
 
-    // Status shows the active account and every account's quota for drover-ui.
     let status = svc.status()?;
     let claude = status
         .accounts
@@ -191,7 +181,6 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
     Ok(())
 }
 
-/// `demo` with `default_account = "alice"` and `accounts = ["alice", "bob", "work"]`.
 fn rotating_service() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
     let host = FakeHost::new();
     let lanes = Arc::new(FakeLaneRunner::new());
@@ -244,13 +233,11 @@ fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom(
         "default_account first"
     );
     rate_limit(&lanes, "alice")?;
-    // `bob` is next in the configured order but at 100%: `work` it is.
     assert!(acted(
         &svc.drive_now(Some("demo"), "test")?,
         "rotated claude to account work"
     ));
 
-    // Every other account full: the lane waits on its limit, neither rotated nor counted as stalled.
     lanes.with_state(|s| {
         s.accounts.insert(
             "claude".into(),
@@ -276,10 +263,8 @@ fn a_lane_that_answers_its_nudge_is_nudged_again_before_any_respawn() -> Result<
     backdate(&svc, 1300)?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
 
-    // Output right after the nudge may be its echo: no recovery yet, so silence after it still respawns...
     progress(&lanes, "drover: no output from this lane")?;
     svc.drive_now(Some("demo"), "test")?;
-    // ...but output a timeout after the nudge is the lane working again.
     backdate(&svc, 1300)?;
     progress(&lanes, "compiling...")?;
     let working = svc.drive_now(Some("demo"), "test")?;
@@ -304,7 +289,6 @@ fn output_that_only_echoes_the_nudge_does_not_save_a_silent_lane() -> Result<()>
     svc.drive_now(Some("demo"), "test")?;
     progress(&lanes, "drover: no output from this lane")?;
     svc.drive_now(Some("demo"), "test")?;
-    // Shift only the silence since the echo, not the nudge: the echo came within a timeout of it.
     svc.with_store_ro(|s| s.lane_watch_backdate_silence(LANE, 1300))??;
     let respawned = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&respawned, "closed for respawn"), "{respawned:?}");
@@ -330,7 +314,6 @@ fn a_respawned_lane_that_recovers_gets_its_respawn_budget_back() -> Result<()> {
             acted(&respawned, "closed for respawn 1/1"),
             "round {round}: {respawned:?}"
         );
-        // The new lane works for longer than a timeout before its next quiet spell.
         svc.drive_now(Some("demo"), "test")?;
         backdate(&svc, 1300)?;
         progress(&lanes, &format!("round {round} done"))?;
@@ -409,7 +392,6 @@ fn a_stall_retry_only_transfers_to_the_matching_replacement() -> Result<()> {
             respawns: 2,
         });
         assert!(store.queue_save_drive_expected(&entry, &original)?);
-        // The previous watch can still exist if both attempts happen in one tick.
         store.lane_watch_resume(FIX, entry.updated_at, 1)?;
         store.lane_watch_set(FIX, entry.updated_at, true)?;
         entry.lane = Some(lane.into());
@@ -455,7 +437,6 @@ fn a_lane_name_let_go_of_any_other_way_starts_a_fresh_watch() -> Result<()> {
     store.lane_watch_set(LANE, now, true)?;
     store.lane_watch_resume(LANE, now, 1)?;
     store.lane_watch_set(LANE, now, true)?;
-    // No queue entry holds the lane (parked, merged, cleared by a CLI verb): its watch goes.
     store.lane_watch_prune()?;
     let fresh = store.lane_watch_observe(LANE, &fingerprint("running", ""), now, 1200)?;
     assert!(!fresh.nudged);
@@ -544,7 +525,6 @@ fn run_antigravity_rotation(configured_agent: &str) -> Result<()> {
     assert_eq!(last_spawn()?.effort.as_deref(), Some("high"));
     assert_antigravity_rotated_event_and_status(&svc)?;
 
-    // When `work-syn` fills up and `work` has headroom again, rotation wraps back to `work`.
     set_accounts(vec![
         acct("default", "signed_out"),
         acct_used("work", "signed_in", Some(5)),

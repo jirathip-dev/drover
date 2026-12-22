@@ -1,5 +1,3 @@
-//! Scheduled agent job lanes: staggered per repo, each in its own worktree, harvested when they end (#27).
-
 use super::{acted, demo_service, finish, DummyWorktree};
 use crate::config::{Config, ProviderKind, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
@@ -21,7 +19,6 @@ fn agent_job() -> ScheduledJobConfig {
     }
 }
 
-/// A repo with agent jobs `audit`, `docs` and `triage`, all due.
 fn three_jobs(max_job_lanes: usize) -> RepoConfig {
     let job: BTreeMap<String, ScheduledJobConfig> = ["audit", "docs", "triage"]
         .iter()
@@ -34,7 +31,6 @@ fn three_jobs(max_job_lanes: usize) -> RepoConfig {
     }
 }
 
-/// `job`'s status in `reports`, if it ran (or was deferred) this pass.
 fn status(reports: &[JobRunReport], job: &str) -> Option<String> {
     reports.iter().find(|r| r.job == job).map(|r| r.status.clone())
 }
@@ -95,13 +91,11 @@ fn due_agent_jobs_take_turns_one_lane_per_repo() -> Result<()> {
     assert_eq!(status(&first, "triage").as_deref(), Some("deferred"), "{first:?}");
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
 
-    // While `audit` runs, nothing else starts and `audit` is not run again.
     let busy = svc.run_due_jobs(false, Some("demo"), "test")?;
     assert_eq!(status(&busy, "audit"), None, "{busy:?}");
     assert_eq!(status(&busy, "docs").as_deref(), Some("deferred"));
     assert_eq!(lanes.with_state(|s| s.spawned.len())?, 1);
 
-    // Once it ends, the next pass harvests it and starts the next due job.
     finish(&lanes, "drv-demo-job-audit", "Filed #12.")?;
     let next = svc.run_due_jobs(false, Some("demo"), "test")?;
     assert_eq!(status(&next, "docs").as_deref(), Some("spawned"), "{next:?}");
@@ -170,7 +164,6 @@ fn a_drive_tick_closes_finished_job_lanes() -> Result<()> {
     );
     assert_eq!(lane_ended_events(&svc)?.len(), 1);
 
-    // A live job lane is left alone.
     let _ = svc.run_due_jobs(false, Some("demo"), "test")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
@@ -302,14 +295,12 @@ fn stalled_empty_log_running_job_lane_is_reaped_and_unblocks_next_job() -> Resul
     assert_eq!(status(&first, "audit").as_deref(), Some("spawned"));
     assert_eq!(status(&first, "docs").as_deref(), Some("deferred"));
 
-    // A normal drive tick (which also prunes issue watches) keeps a fresh job lane and its watch intact.
     let _ = svc.drive_now(Some("demo"), "test")?;
     backdate_job(&svc, "drv-demo-job-audit", 250)?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1, "under 300s empty-log timeout");
     assert_no_lane_ended(&svc)?;
 
-    // Past the 300s empty-log startup timeout, the running ghost lane is reaped and the deferred job starts.
     backdate_job(&svc, "drv-demo-job-audit", 100)?;
     let next = svc.run_due_jobs(false, Some("demo"), "test")?;
     assert_eq!(status(&next, "docs").as_deref(), Some("spawned"), "{next:?}");
@@ -343,13 +334,11 @@ fn stalled_unchanged_output_job_lane_is_reaped_after_stall_timeout_and_scrubbed(
     })?;
     let _ = svc.drive_now(Some("demo"), "test")?;
 
-    // Non-empty output uses stall_timeout_secs (1200s), not the 300s empty-log startup timeout.
     backdate_job(&svc, "drv-demo-job-audit", 400)?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
     assert_no_lane_ended(&svc)?;
 
-    // Once unchanged output exceeds stall_timeout_secs, harvest_job_lanes closes it and logs a scrubbed event.
     backdate_job(&svc, "drv-demo-job-audit", 900)?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.list_lanes(Some("demo"))?, Vec::new(), "stalled job lane closed");
@@ -372,14 +361,12 @@ fn actively_producing_job_lane_is_preserved_past_stall_timeout() -> Result<()> {
     lanes.with_state(|s| s.tails.insert("drv-demo-job-audit".into(), "step 1".into()))?;
     let _ = svc.drive_now(Some("demo"), "test")?;
 
-    // Even past stall_timeout_secs, fresh output resets the silence clock and keeps the job lane alive.
     backdate_job(&svc, "drv-demo-job-audit", 1300)?;
     lanes.with_state(|s| s.tails.insert("drv-demo-job-audit".into(), "step 1\nstep 2".into()))?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
     assert_no_lane_ended(&svc)?;
 
-    // Still within stall_timeout_secs after the new output: stays alive.
     backdate_job(&svc, "drv-demo-job-audit", 600)?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1);
@@ -399,7 +386,6 @@ fn stall_timeout_zero_and_read_error_preserve_running_job_lane() -> Result<()> {
     assert_eq!(lanes.list_lanes(Some("demo"))?.len(), 1, "0 disables stall reaping");
     assert_no_lane_ended(&svc)?;
 
-    // A transient read_lane failure must not be mistaken for an empty log.
     let (svc2, _host2, lanes2) = demo_service(three_jobs(1))?;
     let _ = svc2.run_due_jobs(false, Some("demo"), "test")?;
     backdate_job(&svc2, "drv-demo-job-audit", 2000)?;
@@ -513,12 +499,10 @@ fn bug_153_paused_repo_harvests_finished_lanes_without_spawning_or_merging() -> 
         svc.set_repo_paused("demo", true, "test")?;
         finish(&lanes, "drv-demo-1-review", &format!("VERDICT: {verdict}"))?;
 
-        // Transient read failure while paused must keep the lane intact instead of dropping the verdict.
         lanes.with_state(|s| s.fail_read = true)?;
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(lanes.list_lanes(None)?.len(), 1);
 
-        // Once readable, the verdict is harvested and the lane closed, with zero merges or new spawns while paused.
         lanes.with_state(|s| s.fail_read = false)?;
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(lanes.list_lanes(None)?.len(), 0);
@@ -528,7 +512,6 @@ fn bug_153_paused_repo_harvests_finished_lanes_without_spawning_or_merging() -> 
         assert_eq!(q.first().and_then(|e| e.last_verdict.as_deref()), Some(verdict));
         assert!(q.iter().all(|e| e.lane.is_none()));
 
-        // Resuming acts directly on the harvested verdict without re-running review.
         svc.set_repo_paused("demo", false, "test")?;
         let resumed = svc.drive_now(Some("demo"), "test")?;
         if verdict == "PASS" {

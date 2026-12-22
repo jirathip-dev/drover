@@ -1,8 +1,3 @@
-//! A check owns its scratch space. The compiler cache server can outlive many checks.
-//!
-//! Drover never changes which compiler wrapper Cargo selects, so a nested project keeps its own. It only intercepts
-//! `sccache` where Cargo already runs it: by name through `PATH`, or as an absolute path in a wrapper variable, which
-//! Cargo applies over every project's configuration anyway.
 use crate::scratch::ScratchDir;
 use std::collections::BTreeMap;
 use std::io;
@@ -14,12 +9,9 @@ type Env = BTreeMap<String, String>;
 
 #[cfg(unix)]
 const CACHE: &str = "sccache";
-/// In Cargo's order: the first one set decides, and an empty value turns the wrapper off.
 #[cfg(unix)]
 const WRAPPER_VARS: [&str; 2] = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
 
-/// Directories a check owns for its lifetime. `TMPDIR` is the check's alone: generated executables live in `tools`,
-/// so a check may create or clean anything under its temporary directory without touching them.
 pub(super) struct CheckDirs {
     _tmp: ScratchDir,
     _tools: Option<ScratchDir>,
@@ -40,9 +32,6 @@ impl CheckDirs {
     }
 }
 
-/// Restore the launcher's temporary directory on every cache invocation. Merely warming the
-/// server before the check leaves a race when it times out or restarts during a long build.
-/// `cwd` is where the check starts, which is what a relative `PATH` entry resolves against.
 pub(super) fn prepare(env: &mut Env, cwd: &Path) -> io::Result<Option<CheckDirs>> {
     prepare_with(env, cwd, &|key| std::env::var(key).ok())
 }
@@ -71,14 +60,8 @@ fn intercept_cache(
 ) -> io::Result<Option<ScratchDir>> {
     let lookup = |key: &str| env.get(key).cloned().or_else(|| ambient(key));
     let parent_tmp = std::env::temp_dir();
-    // An unset or empty `PATH` leaves the shell's own default search, which has nothing to shadow.
     let search = lookup("PATH").filter(|p| !p.is_empty());
     let mut dirs: Vec<PathBuf> = search.iter().flat_map(std::env::split_paths).collect();
-    // Mode bits cannot tell whether this user may run a candidate, so this only finds the earliest one that might run.
-    // A relative or empty entry resolves against whatever directory the check is in when it runs the cache, so the
-    // shim must come before it too. The shim drops only itself from the `PATH` it is called with and lets the shell
-    // search the rest, which skips any candidate the kernel refuses and keeps directories the check added since.
-    // Without any candidate there is no shim, so a check probing for an optional cache still sees it missing.
     let found = dirs.iter().any(|d| may_execute(&cwd.join(d).join(CACHE)));
     let on_path = dirs
         .iter()
@@ -93,8 +76,6 @@ fn intercept_cache(
     }
     let tools = ScratchDir::new("ci-tools")?;
     if let Some(at) = on_path {
-        // Every other entry, relative or empty, keeps its place, so earlier entries still win and later tools stay
-        // reachable.
         let bin = tools.join("bin");
         dirs.insert(at, bin.clone());
         let joined = std::env::join_paths(dirs);
@@ -122,11 +103,6 @@ fn may_execute(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// Shell that removes every entry whose `sccache` is this shim (`$0`) from the current `PATH`, keeping the others,
-/// empty ones included, in order. It compares files, not spellings, so an entry that reaches the shim through a
-/// directory alias, a canonicalized path (macOS `/tmp` is `/private/tmp`), a direct symlink, or an empty entry while
-/// in the shim's directory cannot make the shim run itself forever. Its own names are unset again so the cache sees
-/// the caller's environment.
 #[cfg(unix)]
 const DROP_SHIM_DIR: &str = r#"_drover_rest="$PATH:"
 _drover_kept=
@@ -171,7 +147,6 @@ mod tests {
         Ok(())
     }
 
-    /// Every variable the check reads is set here, so the launcher's own wrapper cannot change the outcome.
     #[test]
     fn cache_restarts_keep_a_live_temp_root_after_failed_and_successful_checks() -> Result<()> {
         let owner = ScratchDir::new("cache-owner")?;
@@ -203,7 +178,6 @@ mod tests {
         Ok(())
     }
 
-    /// The host configures `sccache` for every project, and a nested project picks its own wrapper.
     #[test]
     fn nested_project_keeps_its_own_cargo_wrapper() -> Result<()> {
         let root = ScratchDir::new("nested-wrapper")?;
@@ -245,8 +219,6 @@ mod tests {
         Ok(())
     }
 
-    /// A cache found through a relative entry still gets the launcher's temporary directory, and a directory the check
-    /// prepends after preparation stays on the `PATH` the cache passes to the compiler.
     #[test]
     fn shim_covers_relative_entries_and_keeps_runtime_path_changes() -> Result<()> {
         let owner = ScratchDir::new("runtime-path")?;
@@ -272,7 +244,6 @@ mod tests {
         Ok(())
     }
 
-    /// Relative and empty `PATH` entries keep their place, and an earlier `sccache` still wins over the shim.
     #[test]
     fn shim_keeps_every_path_entry_and_its_precedence() -> Result<()> {
         let owner = ScratchDir::new("path-order")?;
@@ -307,7 +278,6 @@ mod tests {
         Ok(())
     }
 
-    /// The shell skips a candidate this user cannot run, even when another user's execute bit is set. So does the shim.
     #[test]
     fn shim_skips_a_cache_this_user_cannot_execute() -> Result<()> {
         let owner = ScratchDir::new("unrunnable")?;
@@ -326,7 +296,6 @@ mod tests {
         Ok(())
     }
 
-    /// Generated executables live outside the check's temporary directory, which the check may fill or wipe.
     #[test]
     fn check_scratch_stays_free_for_the_check() -> Result<()> {
         let owner = ScratchDir::new("free-scratch")?;
@@ -359,8 +328,6 @@ mod tests {
         Ok(())
     }
 
-    /// A tool that rewrites `PATH` entries, as canonicalizing does to macOS `/tmp`, or links to the shim directly,
-    /// still lets the shim find the real cache instead of running itself forever.
     #[test]
     fn shim_drops_itself_when_reached_through_another_path() -> Result<()> {
         let owner = ScratchDir::new("alias-path")?;
@@ -388,7 +355,6 @@ mod tests {
             .env("PATH", &aliased)
             .stdout(std::process::Stdio::piped())
             .spawn()?;
-        // `exec` keeps the process id, so a looping shim is still this child.
         let pid = child.id().to_string();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(child.wait_with_output()));
@@ -401,8 +367,6 @@ mod tests {
         Ok(())
     }
 
-    /// With no cache anywhere on `PATH`, a relative entry does not add a shim, so an optional-tool probe still falls
-    /// back. A cache the relative entry does reach from the check's directory still gets one.
     #[test]
     fn relative_entry_without_a_cache_adds_no_shim() -> Result<()> {
         let owner = ScratchDir::new("absent-cache")?;

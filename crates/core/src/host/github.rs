@@ -6,13 +6,11 @@ use drover_laws::merge::MayMerge;
 use serde::Deserialize;
 use std::process::Command;
 
-/// A failed `gh` run: the full error, and its stderr alone.
 struct GhFailure {
     error: anyhow::Error,
     stderr: String,
 }
 
-/// Whether `gh issue create` failed because a `--label` doesn't exist (`could not add label: 'x' not found`).
 fn is_missing_label(stderr: &str) -> bool {
     let s = stderr.to_ascii_lowercase();
     s.contains("label") && s.contains("not found")
@@ -35,7 +33,6 @@ impl GithubHost {
         Self::gh_output(args)?.map_err(|e| e.error)
     }
 
-    /// Run `gh`: `Ok(stdout)`, or the failure with its bare stderr (kept apart from the args, which may echo it).
     fn gh_output(args: &[&str]) -> Result<std::result::Result<String, GhFailure>> {
         let out = Command::new("gh").args(args).output().context("running gh CLI")?;
         if !out.status.success() {
@@ -102,13 +99,9 @@ impl GithubHost {
     }
 }
 
-/// `--json` fields requested from `gh pr list` and `gh pr view`.
 const GH_PR_JSON_FIELDS: &str = "number,title,body,state,headRefName,headRefOid,baseRefName,mergeable,isDraft,isCrossRepository,headRepository,headRepositoryOwner,url,author,updatedAt";
 
-/// `--limit` of a bounded `gh issue/pr list`: one page, for the per-tick callers.
 const GH_PAGE_LIMIT: &str = "100";
-/// `--limit` of [`RepoHost::list_all_issues`]: gh pages through the API itself up to this many, so it is set far
-/// past any real repo to list the whole history (a listing cut at 100 drops old issues the rethink job must see).
 const GH_ALL_LIMIT: &str = "1000000";
 
 impl GithubHost {
@@ -183,10 +176,8 @@ impl RepoHost for GithubHost {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let url = match Self::gh_output(&arg_refs)? {
             Ok(url) => url,
-            // `gh issue create --label` refuses a label the repo lacks: create the missing ones once, then retry.
             Err(f) if !labels.is_empty() && is_missing_label(&f.stderr) => {
                 for l in labels {
-                    // An existing label fails here harmlessly; any real fault resurfaces on the retry.
                     drop(Self::gh(&["label", "create", l, "-R", &self.slug]));
                 }
                 Self::gh(&arg_refs)?
@@ -411,9 +402,6 @@ struct GhCheck {
     state: Option<String>,
 }
 
-/// `gh` args adding `labels` to issue `number`. The REST labels endpoint adds without replacing (so a concurrent
-/// writer's labels survive), and each label is its own `labels[]` field: `gh issue edit --add-label` splits its value
-/// on commas, which breaks a label whose name has one.
 fn add_labels_args(slug: &str, number: u64, labels: &[String]) -> Vec<String> {
     let mut args = vec![
         "api".to_string(),
@@ -428,7 +416,6 @@ fn add_labels_args(slug: &str, number: u64, labels: &[String]) -> Vec<String> {
     args
 }
 
-/// `gh pr edit` args setting PR `number`'s body and title, each only when given.
 fn pr_edit_args(slug: &str, number: u64, title: Option<&str>, body: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "pr".to_string(),
@@ -448,7 +435,6 @@ fn pr_edit_args(slug: &str, number: u64, title: Option<&str>, body: Option<&str>
     args
 }
 
-/// `gh pr list` args for `slug`, `state` (`"open"` / `"all"`), and `--limit`.
 fn pr_list_args<'a>(slug: &'a str, state: &'a str, limit: &'a str) -> [&'a str; 10] {
     [
         "pr",
@@ -464,7 +450,6 @@ fn pr_list_args<'a>(slug: &'a str, state: &'a str, limit: &'a str) -> [&'a str; 
     ]
 }
 
-/// Extract canonical `owner/repo` from a GitHub pull request URL (`https://<host>/<owner>/<repo>/pull/<n>`).
 fn slug_from_pr_url(url: &str) -> Option<String> {
     let (_, rest) = url.split_once("://")?;
     let mut parts = rest.split('/').filter(|s| !s.is_empty());
@@ -542,7 +527,6 @@ mod tests {
 
     #[test]
     fn gh_issue_json_keeps_created_at() -> Result<()> {
-        // Shape of `gh issue list --json number,title,body,state,labels,url,createdAt`.
         let raw = r#"[{"number":7,"title":"t","body":"b","state":"OPEN","labels":[{"name":"bug"}],
             "url":"https://github.com/o/r/issues/7","createdAt":"2026-12-01T10:00:00Z"}]"#;
         let items: Vec<GhIssue> = serde_json::from_str(raw)?;

@@ -201,7 +201,6 @@ impl RepoHost for ForgejoHost {
     }
 
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
-        // Forgejo takes label names here (ids too); a name the repo lacks is an error, not a new label.
         let payload = json!({ "labels": labels });
         let _: Value = self.request_json("POST", &format!("/issues/{number}/labels"), Some(&payload))?;
         Ok(())
@@ -391,13 +390,11 @@ struct FjCombinedStatus {
     statuses: Vec<Value>,
 }
 
-/// Strip a leading ASCII prefix case-insensitively without unchecked indexing.
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then(|| s.get(prefix.len()..))?
 }
 
-/// Strip leading Forgejo WIP title prefixes (`WIP:` / `[WIP]`, ASCII case-insensitive) and following spaces.
 fn strip_wip_prefix(title: &str) -> Option<String> {
     let mut rest = title.trim_start();
     let mut stripped = false;
@@ -630,7 +627,6 @@ mod tests {
             } else {
                 let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
                 let new_title = parsed.get("title").and_then(Value::as_str).unwrap_or("");
-                // Simulate Forgejo still reporting `draft: true` even after PATCH.
                 pr_json(num, new_title, true)
             }
         })?;

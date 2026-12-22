@@ -1,6 +1,3 @@
-//! Housekeeping tests (#90): orphaned `repo.git/.claude/worktrees/*` pruning, worktree budget accounting,
-//! mtime-gated Xcode `DerivedData` cleanup, and `disk-warning` emission.
-
 use super::DummyWorktree;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -82,7 +79,6 @@ fn init_bare_with_commit(_root: &Path, bare: &Path) -> Result<()> {
     super::copy_dir_all(tpl_bare, bare)
 }
 
-/// Seed a real registered, clean and pushed worktree so destructive housekeeping tests exercise ownership.
 pub(super) fn managed_worktree(work: &Path, repo: &str, name: &str) -> Result<PathBuf> {
     let bare = work.join(repo).join("repo.git");
     if !bare.exists() {
@@ -247,8 +243,6 @@ fn housekeep_runs_standalone_git_worktree_prune_when_no_dirs_are_removed() -> Re
     std::fs::create_dir_all(work.join("demo"))?;
     init_bare_with_commit(&tmp, &bare)?;
 
-    // Register a subagent worktree and delete its directory manually so housekeep removes 0 directories,
-    // exercising the standalone `git worktree prune` call.
     let dangling = add_claude_worktree(&bare, "agent-dangling")?;
     std::fs::remove_dir_all(&dangling)?;
     let before_list = sh_git(&bare, &["worktree", "list", "--porcelain"])?;
@@ -325,7 +319,6 @@ fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
     assert_eq!(outage_rep.removed_worktrees, Vec::<String>::new());
     assert!(completed_issue.exists(), "no issue eviction without the Shed inventory");
 
-    // Once shed recovers with no live lanes, the orphaned subagent worktree is pruned normally.
     lanes.with_state(|s| s.fail_list = false)?;
     let recovered_rep = svc.housekeep("test")?;
     assert_eq!(
@@ -356,7 +349,6 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
     let fresh = add_claude_worktree(&bare, "agent-fresh")?;
     let deep = add_claude_worktree(&bare, "agent-deep")?;
     let stale = add_claude_worktree(&bare, "agent-stale")?;
-    // Use a gitignored path so `worktree_hold` would NOT hold `deep`; only the full-tree mtime check protects it.
     std::fs::create_dir_all(deep.join("target/a/b/c/d"))?;
     std::fs::write(deep.join("target/a/b/c/d/edit.o"), b"obj")?;
     let five_mins_ago = now
@@ -366,7 +358,6 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
         .checked_sub(Duration::from_hours(3))
         .ok_or_else(|| anyhow!("clock underflow"))?;
     set_tree_mtime(&fresh, five_mins_ago)?;
-    // Deeply nested artifact is recent, while every ancestor directory and its gitdir look 3h old.
     set_tree_mtime(&deep, three_hours_ago)?;
     set_tree_mtime(&bare.join("worktrees/agent-deep"), three_hours_ago)?;
     set_mtime(&deep.join("target/a/b/c/d/edit.o"), five_mins_ago)?;
@@ -404,7 +395,6 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
     Ok(())
 }
 
-/// A service over `work` whose only live lane runs in `lane_cwd`.
 fn service_with_live_lane(work: PathBuf, lane_cwd: &Path) -> Result<DroverService> {
     let host = FakeHost::new();
     let lanes = Arc::new(FakeLaneRunner::new());
@@ -442,8 +432,6 @@ fn service_with_live_lane(work: PathBuf, lane_cwd: &Path) -> Result<DroverServic
     ))
 }
 
-/// The service rechecks ownership at eviction with the same activity-grace policy as the scan, so a live lane
-/// elsewhere in the repository does not keep a stale subagent worktree forever.
 #[test]
 fn service_housekeep_prunes_stale_claude_worktree_while_parent_lane_is_live() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("drover-hk-svc-parent-{}", std::process::id()));
@@ -455,7 +443,6 @@ fn service_housekeep_prunes_stale_claude_worktree_while_parent_lane_is_live() ->
     init_bare_with_commit(&tmp, &bare)?;
     let fresh = add_claude_worktree(&bare, "agent-fresh")?;
     let stale = add_claude_worktree(&bare, "agent-stale")?;
-    // Long before any real clock: stale whenever the test runs. `fresh` keeps its creation time.
     set_tree_mtime(&stale, fake_now())?;
     set_tree_mtime(&bare.join("worktrees/agent-stale"), fake_now())?;
 
@@ -527,7 +514,6 @@ fn housekeep_prunes_stale_derived_data_and_keeps_recent_dirs() -> Result<()> {
     set_mtime(&old_app.join("Build"), old_time)?;
     set_mtime(&old_app, old_time)?;
 
-    // Top-level dir is old, but a Build subdir was touched 10 minutes ago -> active build, must stay.
     let active_app = dd.join("ActiveBuild-bbb");
     std::fs::create_dir_all(active_app.join("Build"))?;
     set_mtime(&active_app.join("Build"), active_time)?;
@@ -592,7 +578,6 @@ fn derived_data_pruning_checks_deeply_nested_file_mtimes() -> Result<()> {
     let stale_app = dd.join("DeepOldApp-aaa");
     write_deep_file_with_mtimes(&stale_app, deep_rel, old_time, old_time)?;
 
-    // Every ancestor directory looks 48h old, while an incremental build wrote a deep object file 10m ago.
     let active_app = dd.join("DeepActiveBuild-bbb");
     write_deep_file_with_mtimes(&active_app, deep_rel, active_time, old_time)?;
 
@@ -630,11 +615,9 @@ fn derived_data_pruning_respects_disable_and_one_hour_floor() -> Result<()> {
     set_mtime(&under_hour, thirty_mins_ago)?;
     set_mtime(&over_hour, two_hours_ago)?;
 
-    // 0 disables pruning completely.
     assert_eq!(ops::prune_derived_data(&dd, 0, now), Vec::<String>::new());
     assert!(over_hour.exists());
 
-    // 1-hour threshold removes 2h-old dir, never touching <1h-old dir.
     let removed = ops::prune_derived_data(&dd, 1, now);
     assert_eq!(removed, vec!["OverHour-2".to_string()]);
     assert!(
@@ -675,7 +658,6 @@ fn disk_warning_parses_df_and_emits_only_above_85_percent() -> Result<()> {
     let store = Store::open_memory()?;
     let work = Path::new("/tmp/work");
 
-    // 85% does not exceed 85%.
     let at_threshold = DiskUsage {
         used_pct: 85,
         total_bytes: 1000,
@@ -684,7 +666,6 @@ fn disk_warning_parses_df_and_emits_only_above_85_percent() -> Result<()> {
     assert!(!ops::maybe_emit_disk_warning(&store, work, at_threshold, "test"));
     assert_eq!(store.recent_events(None, 10)?.len(), 0);
 
-    // 86% exceeds 85% and emits `disk-warning`.
     let above = DiskUsage {
         used_pct: 86,
         total_bytes: 1000,
@@ -706,8 +687,6 @@ fn disk_warning_parses_df_and_emits_only_above_85_percent() -> Result<()> {
     Ok(())
 }
 
-// A fixture owns its own Cargo paths, even when the test binary uses a shared target: a private empty HOME and
-// none of the host's Cargo variables.
 fn reclaim_fixture(
     cfg: &Config,
     store: crate::db::StoreAccess<'_>,
@@ -921,8 +900,6 @@ fn disk_pressure_keeps_busy_or_unverified_outputs() -> Result<()> {
     Ok(())
 }
 
-// A tracked `Target/` differs from `target/` only in case. On a case-insensitive volume it is the very directory
-// the cache lives in, and Git reports a clean checkout, so the tracked check must ignore case on every volume.
 #[test]
 fn pressure_keeps_a_target_tracked_under_another_case() -> Result<()> {
     let tmp = crate::scratch::ScratchDir::new("disk-icase")?;
@@ -1243,7 +1220,6 @@ fn housekeeping_reports_the_disk_wait_from_the_final_free_space() -> Result<()> 
         ..Config::default()
     };
     let store = Store::open_memory()?;
-    // Only DerivedData cleanup frees space here: the cache pass finds nothing and reports a wait.
     for (last, expect) in [
         (Some(space(100)), None),
         (
@@ -1317,8 +1293,6 @@ fn host_cargo_overrides_protect_idle_libraries() -> Result<()> {
     Ok(())
 }
 
-// TOML lets a key be quoted, escaped, dotted or inlined. Each spelling below makes Cargo redirect its outputs or
-// load more configuration, and unparseable configuration is ambiguous. Plain settings are a positive control.
 #[test]
 fn every_toml_spelling_of_a_cargo_redirect_protects_libraries() -> Result<()> {
     for (name, config, kept) in [
@@ -1349,7 +1323,6 @@ fn every_toml_spelling_of_a_cargo_redirect_protects_libraries() -> Result<()> {
 }
 
 const UNIT: &str = "0123456789abcdef";
-// The installed Cargo keeps each unit in `build/<package>/<hash>/` with `out/` and `fingerprint/`.
 fn build_layout_fixture(cfg: &Config, name: &str) -> Result<PathBuf> {
     let wt = managed_worktree(&cfg.work_dir, "demo", name)?;
     let profile = wt.join("target/debug");
@@ -1457,7 +1430,6 @@ fn dep_info_must_name_this_exact_output() -> Result<()> {
         format!("src/lib.rs: target/debug/deps/{LIBRARY}\n"),
         format!("debug/deps/{LIBRARY}: src/lib.rs\n"),
         format!("{}x: src/lib.rs\n", deps.join(LIBRARY).display()),
-        // rustc writes an empty rule for every file it read, such as an `include_bytes!` input.
         format!("{}:\n", deps.join(LIBRARY).display()),
         format!("{}:   \n", deps.join(LIBRARY).display()),
         format!("{0}: src/lib.rs\n{0}:\n", deps.join(LIBRARY).display()),
@@ -1624,7 +1596,6 @@ fn repeated_housekeeping_reports_distinguish_busy_skipped_held_low_disk_and_empt
     Ok(())
 }
 
-// A held pass hides `low-disk` in the outcome, so newly unresolved disk pressure must still be recorded.
 #[test]
 fn a_held_pass_that_gains_a_disk_wait_is_not_coalesced() -> Result<()> {
     let store = Store::open_memory()?;
@@ -1802,8 +1773,6 @@ fn one_cleanup_limit_covers_both_cargo_layouts() -> Result<()> {
     Ok(())
 }
 
-// Checks and lanes run with `[repo.<name>.env]` over the host environment, so a repository Cargo home or HOME
-// with a shared-directory redirect, or a relative or empty home, keeps every library.
 #[test]
 fn repository_cargo_homes_protect_idle_libraries() -> Result<()> {
     for (n, (key, value)) in [
@@ -1832,7 +1801,6 @@ fn repository_cargo_homes_protect_idle_libraries() -> Result<()> {
         } else {
             home.clone()
         };
-        // An empty home has no config of its own and is refused by itself.
         if !value.is_empty() {
             std::fs::create_dir_all(&cargo)?;
             std::fs::write(cargo.join("config.toml"), "[build]\ntarget-dir = 'shared'\n")?;
@@ -1862,7 +1830,6 @@ fn repository_cargo_homes_protect_idle_libraries() -> Result<()> {
     Ok(())
 }
 
-// A binary and a path dependency library, the smallest project with a reusable rlib.
 fn consumer_project(project: &Path) -> Result<()> {
     use std::fs;
     fs::create_dir_all(project.join("src"))?;
@@ -1883,8 +1850,6 @@ fn consumer_project(project: &Path) -> Result<()> {
     Ok(())
 }
 
-// A real offline build reuses nothing it should not: reclaimed libraries are rebuilt identically and unrelated
-// files in the profile and the checkout stay untouched.
 #[test]
 fn private_cargo_can_rebuild_after_reclamation() -> Result<()> {
     use std::fs;

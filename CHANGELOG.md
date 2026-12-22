@@ -73,6 +73,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Enforce the strict Rust and TypeScript comment policy in source and tests.
+  Keep CLI help and document how lane reservations and asks stay consistent. See [API contracts](docs/public-contracts.md).
+
 - HAR parsing, scrubbing and network analysis moved into the `drover-har` crate, allowing Cargo to cache them
   independently of `drover-core` (#179).
 

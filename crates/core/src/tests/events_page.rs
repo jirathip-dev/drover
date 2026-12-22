@@ -1,5 +1,3 @@
-//! `Store::list_events` pages back by `before_seq` and filters by kind (#31).
-
 use crate::db::Store;
 use anyhow::Result;
 use serde_json::json;
@@ -28,10 +26,8 @@ fn before_seq_pages_back_through_every_event_newest_first() -> Result<()> {
         paged.extend(seqs(&page));
         cursor = page.last().map(|e| e.seq);
     }
-    // Every demo event exactly once, in descending seq order, and nothing from the other repo.
     assert_eq!(paged, all);
 
-    // Without a repo the cursor still applies across the whole fleet.
     let fleet = store.list_events(None, all.first().copied(), &[], 500)?;
     assert_eq!(seqs(&fleet), all.get(1..).unwrap_or_default());
     Ok(())

@@ -1,6 +1,3 @@
-//! Flow transitions the `rust/mutants` gate found unchecked (#5): terminal stages, round limits, the in-flight cap and
-//! the repeated-failure recovery cap.
-
 use super::{green_pr, sample_entry};
 use crate::flow::FlowAction;
 use crate::flow::{decide, effective_in_flight_cap, is_repeated_failure, stage_feedback_key, IssueFacts, PreImplStage};

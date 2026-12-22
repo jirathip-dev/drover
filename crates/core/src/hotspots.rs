@@ -1,16 +1,3 @@
-//! Built-in `hotspots` job: bundle qualifying high-churn or conflict-prone source files into at most one weekly
-//! summary issue per repo (`hotspots: <repo> week of YYYY-MM-DD`).
-//!
-//! Each run reads the first-parent log of `origin/<integration>` over the last [`WINDOW_SECS`]. Merges touching more
-//! than [`SWEEP_FILES`] files (formatting passes, renames) are skipped, and non-refactorable churn files (lockfiles,
-//! manifests, docs, Gatekeeper baselines, `dist/**`) are ignored by default. A source file that still exists at the
-//! tip qualifies when it was touched by at least [`MIN_TOUCHES`] merges and at least 25% of counted merges, or when
-//! it had merge conflicts or update rounds in the window.
-//!
-//! Deduplication: at most one open `hotspots: <repo> ...` issue exists at a time. Duplicate runs update the open
-//! summary's body when the table changes, or skip when it is unchanged (or when this week's summary was already
-//! closed). Hotspots summaries are never auto-queued.
-
 use crate::config::{RepoConfig, ScheduledJobConfig};
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
@@ -21,25 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Job name (and `[repo.<r>.job.hotspots]` override key).
 pub(crate) const JOB_NAME: &str = "hotspots";
-/// How far back merges and conflict events count: 14 days.
 pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
-/// The fewest counted merges that make a file hot by churn alone.
 pub(crate) const MIN_TOUCHES: usize = 5;
-/// Churn share denominator: a file must also be touched in at least 1/4 (25%) of counted merges.
 pub(crate) const MIN_SHARE_DIVISOR: usize = 4;
-/// A merge touching more files than this is a sweep and is not counted.
 pub(crate) const SWEEP_FILES: usize = 40;
-/// Title prefix of weekly hotspot summary issues.
 pub(crate) const TITLE_PREFIX: &str = "hotspots: ";
-/// Event kinds consulted for per-file conflict and update-round signals.
 pub(crate) const SIGNAL_EVENT_KINDS: &[&str] = &["update-conflict", "conflict-predicted", "pure-update"];
 
-/// Default run interval: weekly.
 pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
 
-/// Non-refactorable lockfile and manifest basenames ignored by default.
 const IGNORED_BASENAMES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
@@ -49,7 +27,6 @@ const IGNORED_BASENAMES: &[&str] = &[
     "package.json",
 ];
 
-/// The built-in `hotspots` job config of a repo: weekly and on, overridden key by key by `[repo.<r>.job.hotspots]`.
 #[must_use]
 pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
@@ -61,28 +38,21 @@ pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     job
 }
 
-/// Prefix shared by every weekly hotspot summary issue of `repo` (trailing space avoids prefix collisions like
-/// `drover` vs `drover-ui`).
 #[must_use]
 pub(crate) fn repo_title_prefix(repo: &str) -> String {
     format!("{TITLE_PREFIX}{repo} ")
 }
 
-/// Weekly summary issue title for `repo` at unix time `now`: `hotspots: <repo> week of YYYY-MM-DD`.
 #[must_use]
 pub(crate) fn weekly_title(repo: &str, now: i64) -> String {
     format!("{TITLE_PREFIX}{repo} week of {}", monday(now))
 }
 
-/// How many touches make a file hot by churn among `counted` merges: at least [`MIN_TOUCHES`] and at least 25% of
-/// `counted` merges.
 #[must_use]
 pub(crate) fn bar(counted: usize) -> usize {
     MIN_TOUCHES.max(counted.div_ceil(MIN_SHARE_DIVISOR))
 }
 
-/// `true` for non-refactorable churn files excluded from hotspot summaries by default: lockfiles, manifests, docs,
-/// Gatekeeper baselines, and `dist/**` build outputs.
 #[must_use]
 pub(crate) fn is_ignored(path: &str) -> bool {
     let p = path.strip_prefix("./").unwrap_or(path);
@@ -97,20 +67,16 @@ pub(crate) fn is_ignored(path: &str) -> bool {
     p.starts_with("docs/") || p.starts_with(&baseline) || p.starts_with("dist/") || p.contains("/dist/")
 }
 
-/// One first-parent merge (or direct commit) on the integration branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Merge {
     pub(crate) sha: String,
-    /// Commit time, unix seconds.
     pub(crate) at: i64,
     pub(crate) subject: String,
     pub(crate) files: Vec<String>,
 }
 
-/// The `git log` format [`parse_log`] reads: a NUL-led `sha<TAB>time<TAB>subject` header, then the file names.
 const LOG_FORMAT: &str = "--format=%x00%H%x09%ct%x09%s";
 
-/// Parse `git log --name-only` output in [`LOG_FORMAT`] into merges, newest first as git prints them.
 #[must_use]
 pub(crate) fn parse_log(log: &str) -> Vec<Merge> {
     let mut merges: Vec<Merge> = Vec::new();
@@ -135,18 +101,12 @@ pub(crate) fn parse_log(log: &str) -> Vec<Merge> {
     merges
 }
 
-/// Per-file conflict and update-round signals gathered from drover's event log within the window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileSignals {
     pub(crate) conflict_predicted: usize,
     pub(crate) update_rounds: usize,
 }
 
-/// Extract per-file conflict-prediction and update-round counts from `events` at or after `cutoff`.
-///
-/// - `conflict-predicted` increments `conflict_predicted` (drover held an overlapping PR before review).
-/// - `pure-update` and `update-conflict` increment `update_rounds` (an update merge touched the file cleanly or with
-///   conflicts).
 #[must_use]
 pub(crate) fn signals_from_events(events: &[EventRecord], cutoff: i64) -> BTreeMap<String, FileSignals> {
     let mut out: BTreeMap<String, FileSignals> = BTreeMap::new();
@@ -175,32 +135,21 @@ pub(crate) fn signals_from_events(events: &[EventRecord], cutoff: i64) -> BTreeM
     out
 }
 
-/// One qualifying source file row for the weekly hotspot summary table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Hot {
     pub(crate) file: String,
-    /// Counted merges in the window that touched this file.
     pub(crate) merged_prs: usize,
     pub(crate) conflict_predicted: usize,
     pub(crate) update_rounds: usize,
 }
 
-/// What the window held.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Window {
-    /// Merges counted (sweeps excluded).
     pub(crate) counted: usize,
-    /// Sweeps skipped (over [`SWEEP_FILES`] files).
     pub(crate) sweeps: usize,
-    /// Minimum touches to qualify by churn alone (`max(MIN_TOUCHES, ceil(counted / 4))`).
     pub(crate) bar: usize,
 }
 
-/// Qualifying source files in the window, sorted most-touched (then most-conflicted) first.
-///
-/// `merges` is the window's log; `tip` the files at the integration tip (deleted/renamed files are excluded);
-/// `signals` per-file conflict and update-round counts from drover's event log. Ignored churn files are always
-/// skipped, even when they have conflict signals.
 #[must_use]
 pub(crate) fn find_hot(
     merges: &[Merge],
@@ -256,7 +205,6 @@ pub(crate) fn find_hot(
     (window, hot)
 }
 
-/// The weekly hotspot summary issue body containing a single Markdown table of qualifying source files.
 #[must_use]
 pub(crate) fn summary_body(integration: &str, window: &Window, hot: &[Hot]) -> String {
     let mut out = format!(
@@ -279,27 +227,20 @@ pub(crate) fn summary_body(integration: &str, window: &Window, hot: &[Hot]) -> S
     out
 }
 
-/// What one weekly `hotspots` run did with the repo's summary issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum HotspotsAction {
-    /// No qualifying source files in the window.
     #[default]
     None,
-    /// Filed a new weekly summary issue `(issue number, title)`.
     Filed(u64, String),
-    /// Updated the existing open weekly summary issue `(issue number, title)`.
     Updated(u64, String),
-    /// Skipped because an existing issue already covers this week's summary `(issue number, title)`.
     Skipped(u64, String),
 }
 
-/// What one `hotspots` run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HotspotsReport {
     pub(crate) window: Window,
     pub(crate) files: usize,
     pub(crate) action: HotspotsAction,
-    /// Filing/update error, if any; non-empty marks the run errored so the next tick retries it.
     pub(crate) errors: Vec<String>,
 }
 
@@ -331,7 +272,6 @@ impl HotspotsReport {
     }
 }
 
-/// The ref the job reads: `origin/<integration>`, else the local branch (as [`crate::worktree`] starts job worktrees).
 fn integration_ref(cfg: &RepoConfig, cwd: &Path) -> String {
     let remote = format!("origin/{}", cfg.integration);
     if git_with_auth(cfg, &["rev-parse", "--verify", "--quiet", &remote], Some(cwd)).is_ok() {
@@ -341,7 +281,6 @@ fn integration_ref(cfg: &RepoConfig, cwd: &Path) -> String {
     }
 }
 
-/// The window's merges and the tip's files, read with git in `cwd` (a checkout of the repo).
 pub(crate) fn scan(cfg: &RepoConfig, cwd: &Path, now: i64) -> Result<(Vec<Merge>, BTreeSet<String>)> {
     let range = integration_ref(cfg, cwd);
     let since = format!("--since=@{}", now.saturating_sub(WINDOW_SECS));
@@ -368,7 +307,6 @@ pub(crate) fn scan(cfg: &RepoConfig, cwd: &Path, now: i64) -> Result<(Vec<Merge>
     Ok((parse_log(&log), tip.lines().map(ToString::to_string).collect()))
 }
 
-/// Find the newest open `hotspots: <repo> ...` issue, if any.
 fn find_open_summary<'a>(repo: &str, issues: &'a [HostIssue]) -> Option<&'a HostIssue> {
     let prefix = repo_title_prefix(repo);
     issues
@@ -377,7 +315,6 @@ fn find_open_summary<'a>(repo: &str, issues: &'a [HostIssue]) -> Option<&'a Host
         .max_by_key(|i| i.number)
 }
 
-/// Find a closed summary issue with the exact current week's title, if any.
 fn find_closed_week<'a>(title: &str, issues: &'a [HostIssue]) -> Option<&'a HostIssue> {
     issues
         .iter()
@@ -385,8 +322,6 @@ fn find_closed_week<'a>(title: &str, issues: &'a [HostIssue]) -> Option<&'a Host
         .max_by_key(|i| i.number)
 }
 
-/// Run the `hotspots` job for `repo` at `now` over the checkout at `cwd`, filing or updating at most one weekly
-/// summary issue (never auto-queued).
 pub(crate) fn run(
     repo: &str,
     cfg: &RepoConfig,
@@ -443,7 +378,6 @@ mod tests {
     use serde_json::json;
     use std::process::Command;
 
-    // 2026-12-20 (Sunday) -> week of 2026-12-14 (Monday).
     const NOW: i64 = 1_797_760_800;
     const DAY: i64 = 86_400;
 
@@ -472,7 +406,6 @@ mod tests {
         }
     }
 
-    /// Five merges touching `big.rs` within the window, one also `small.rs`.
     fn five_on_big() -> Vec<Merge> {
         let mut out: Vec<Merge> = (1..=5).map(|n| merge(n, NOW - DAY, &["src/big.rs"])).collect();
         out.push(merge(6, NOW - DAY, &["src/small.rs"]));
@@ -540,7 +473,6 @@ mod tests {
         let files = tip(&["src/big.rs", "src/small.rs", "src/conflicted.rs", "Cargo.lock"]);
         let none = BTreeMap::new();
 
-        // 5 of 6 merges (83% >= 25% and >= 5): qualifies.
         let (window, hot) = find_hot(&merges, &files, &none, NOW);
         assert_eq!(
             window,
@@ -560,14 +492,12 @@ mod tests {
             }]
         );
 
-        // Add 15 unrelated merges -> 5 of 21 merges (23.8% < 25%): no longer qualifies by churn alone.
         let mut busy = merges;
         busy.extend((7..=21).map(|n| merge(n, NOW - DAY, &["src/other.rs"])));
         let (window, hot) = find_hot(&busy, &files, &none, NOW);
         assert_eq!((window.counted, window.bar), (21, 6));
         assert!(hot.is_empty(), "{hot:?}");
 
-        // A conflict or update round qualifies a source file even below the churn bar, while ignored files stay out.
         let mut sigs = BTreeMap::new();
         sigs.insert(
             "src/conflicted.rs".into(),
@@ -618,7 +548,6 @@ mod tests {
             event(NOW - DAY, "update-conflict", &["src/a.rs", "src/a.rs", "src/b.rs"]),
             event(NOW - 2 * DAY, "conflict-predicted", &["src/a.rs"]),
             event(NOW - 2 * DAY, "pure-update", &["src/b.rs", "src/c.rs"]),
-            // Outside window: ignored.
             event(cutoff - 1, "update-conflict", &["src/old.rs"]),
         ];
         let sigs = signals_from_events(&events, cutoff);
@@ -777,7 +706,6 @@ mod tests {
     fn run_bundles_into_one_weekly_summary_and_skips_ignored_files() -> Result<()> {
         let (root, cfg) = setup_hotspots_repo("bundle")?;
         let host = FakeHost::new();
-        // Another repo's open summary must not deduplicate against `demo`.
         let _other = host.create_issue("hotspots: demo-ui week of 2026-12-14", "other", &[])?;
         let events = vec![
             event(NOW - DAY, "conflict-predicted", &["src/small.rs", "Cargo.lock"]),
@@ -819,7 +747,6 @@ mod tests {
         let HotspotsAction::Filed(issue_num, _) = first.action else {
             anyhow::bail!("expected Filed, got {:?}", first.action);
         };
-        // Duplicate run with identical findings skips without opening a second issue.
         let dup = run("demo", &cfg, &host, &root, &events, NOW)?;
         assert_eq!(
             dup.action,
@@ -827,7 +754,6 @@ mod tests {
         );
         assert_eq!(host.list_all_issues()?.len(), 1);
 
-        // Next week while still open: updates the existing open issue instead of opening a second one.
         commit_files(&root, &["src/big.rs"], 7, NOW + DAY)?;
         let updated = run("demo", &cfg, &host, &root, &events, NOW + 7 * DAY)?;
         assert_eq!(
@@ -837,7 +763,6 @@ mod tests {
         assert!(host.get_issue(issue_num)?.body.contains("| `src/big.rs` | 6 | 0 | 0 |"));
         assert_eq!(host.list_all_issues()?.len(), 1);
 
-        // Once closed, a duplicate run in the same week skips; next week files a fresh weekly summary.
         host.close_issue(issue_num)?;
         let same_week = run("demo", &cfg, &host, &root, &events, NOW)?;
         assert_eq!(

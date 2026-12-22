@@ -1,9 +1,3 @@
-//! Speed-app network leg (ADR `docs/architecture/ratchet-jobs`, S9 / `#3214`): HAR directory resolution for
-//! `verify` lanes and reproducible bug filing for unsafe or pathological requests.
-//!
-//! Parsing, scrubbing, and analysis live in the leaf crate `drover-har` (re-exported here), which Cargo caches
-//! independently of `drover-core`. Invariant: nothing reads, counts, or attaches a HAR except through [`Scrubbed`].
-
 mod file;
 
 pub use drover_har::analyze::{
@@ -25,20 +19,16 @@ pub(crate) use file::{file_findings_best_effort, EVENT_HAR_FINDING};
 use crate::needs::{self, Need};
 use std::path::{Component, Path, PathBuf};
 
-/// Environment variable passed to `[network] capture` commands and `verify` lanes naming the HAR directory.
 pub(crate) const HAR_DIR_ENV: &str = "DROVER_HAR_DIR";
 
-/// True when `dir` exists as a real directory and is not a symlink.
 pub(crate) fn is_non_symlink_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
 
-/// True when `dir` contains a `.git` file, directory, or symlink (identifying a git repository/worktree).
 pub(crate) fn has_git_metadata(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(".git")).is_ok()
 }
 
-/// Parse the issue number `<N>` from a drover issue worktree name (`issue-<N>`).
 pub(crate) fn is_issue_worktree_dir(dir: &Path) -> bool {
     dir.file_name()
         .and_then(|n| n.to_str())
@@ -47,15 +37,12 @@ pub(crate) fn is_issue_worktree_dir(dir: &Path) -> bool {
         .is_some()
 }
 
-/// Parse the issue number `<N>` from a sibling issue HAR capture directory name (`issue-<N>-har`).
 pub(crate) fn issue_har_owner_number(name: &str) -> Option<u64> {
     name.strip_prefix("issue-")
         .and_then(|rest| rest.strip_suffix("-har"))
         .and_then(|num| num.parse::<u64>().ok())
 }
 
-/// True when `dir` is a verified drover sibling issue HAR capture directory (`issue-<N>-har`, real non-symlink
-/// directory, and not a git worktree). Scheduled job worktrees such as `job-audit-har` always return `false`.
 pub(crate) fn is_verified_issue_har_dir(dir: &Path) -> bool {
     let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -69,8 +56,6 @@ fn is_job_worktree_dir(dir: &Path) -> bool {
         .is_some_and(|s| s.starts_with("job-"))
 }
 
-/// Resolve a lexically safe relative path `rel` inside `worktree`, rejecting any symlink along `rel`
-/// and verifying canonical containment inside `worktree`.
 fn resolve_contained_dir(worktree: &Path, rel: &Path) -> Option<PathBuf> {
     let mut cur = worktree.to_path_buf();
     let mut deepest_existing = worktree.to_path_buf();
@@ -100,8 +85,6 @@ fn resolve_contained_dir(worktree: &Path, rel: &Path) -> Option<PathBuf> {
     Some(worktree.join(rel))
 }
 
-/// Resolve the HAR folder for a `verify` lane on `worktree`: an explicit `HAR dir:` / `har_dir:` /
-/// `DROVER_HAR_DIR=` declaration in `.drover/verify.md` (outside `## Explore`), else `<worktree>-har`.
 #[must_use]
 pub(crate) fn resolve_verify_har_dir(worktree: &Path) -> PathBuf {
     if let Some(dir) = read_verify_recipe_har_dir(worktree, false).and_then(|rel| resolve_contained_dir(worktree, &rel))
@@ -111,13 +94,11 @@ pub(crate) fn resolve_verify_har_dir(worktree: &Path) -> PathBuf {
     default_har_dir(worktree)
 }
 
-/// Resolve an optional `## Explore` HAR folder declared inside `.drover/verify.md`.
 #[must_use]
 fn resolve_explore_har_dir(worktree: &Path) -> Option<PathBuf> {
     read_verify_recipe_har_dir(worktree, true).and_then(|rel| resolve_contained_dir(worktree, &rel))
 }
 
-/// All distinct HAR directories (`verify` + optional `## Explore`) to scan after a verify/explore run.
 #[must_use]
 pub(crate) fn har_dirs_for_worktree(worktree: &Path) -> Vec<PathBuf> {
     let verify_dir = resolve_verify_har_dir(worktree);
@@ -130,11 +111,6 @@ pub(crate) fn har_dirs_for_worktree(worktree: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Remove stale or raw `*.har` files from `worktree`'s verify/explore HAR directories (before spawning a fresh
-/// verify lane or after manually stopping/killing a lane).
-///
-/// Never follows directory or file symlinks, never touches git worktrees or `job-*-har` siblings, and never cleans
-/// directories outside `worktree` (except a non-git `<worktree>-har` capture dir).
 pub(crate) fn clear_har_files(worktree: &Path) {
     let default_dir = default_har_dir(worktree);
     let canon_wt = std::fs::canonicalize(worktree).ok();
@@ -178,7 +154,6 @@ pub(crate) fn clear_har_files(worktree: &Path) {
     }
 }
 
-/// Default sibling HAR directory beside `worktree` (`<worktree>-har`) so captures never dirty `git status`.
 pub(crate) fn default_har_dir(worktree: &Path) -> PathBuf {
     let name = worktree
         .file_name()
@@ -237,7 +212,6 @@ fn extract_har_dir_value(line: &str) -> Option<String> {
     None
 }
 
-/// Ensure a recipe-declared HAR path stays inside the worktree (no absolute paths or `..` escapes).
 fn safe_relative_dir(raw: &str) -> Option<PathBuf> {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -303,7 +277,6 @@ mod tests {
         std::fs::write(&outside_har, "{}")?;
         std::fs::write(&outside_sub_har, "{}")?;
 
-        // Direct symlinked verify dir + intermediate symlinked explore dir.
         symlink(&outside, wt.join("tmp/escape"))?;
         symlink(&outside, wt.join("link-parent"))?;
         std::fs::write(
@@ -314,13 +287,11 @@ mod tests {
         assert_eq!(resolve_verify_har_dir(&wt), default_har_dir(&wt));
         assert_eq!(resolve_explore_har_dir(&wt), None);
 
-        // Also symlink <worktree>-har -> outside and verify clear_har_files refuses it.
         symlink(&outside, default_har_dir(&wt))?;
         clear_har_files(&wt);
         assert!(outside_har.exists(), "outside HAR must never be deleted via symlink");
         assert!(outside_sub_har.exists(), "nested outside HAR must never be deleted");
 
-        // Replace <worktree>-har with a real dir containing one real HAR and one symlinked HAR.
         std::fs::remove_file(default_har_dir(&wt))?;
         std::fs::create_dir_all(default_har_dir(&wt))?;
         let real_har = default_har_dir(&wt).join("stale.har");

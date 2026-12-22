@@ -1,10 +1,3 @@
-//! Formal invariants scanner and law-list digest approval card (`drover ratchet invariants`, ADR S8).
-//!
-//! Scans a checkout for:
-//! - `[law]` gates declared in `.gatekeeper/gates/*.toml` (and their sorted-`about` sha256 digest),
-//! - Kani formal proof harnesses (`#[kani::proof]` / `#[cfg_attr(kani, kani::proof)]`), and
-//! - property-based tests (`proptest!` / `#[proptest]` / `#[quickcheck]` in Rust, `fc.assert(...)` in TS/JS).
-
 use super::bugs::{
     extract_rust_fn_name, is_ts_ext, step_proptest_block, strip_js_comments, strip_rust_literals_and_comments,
     walk_files,
@@ -21,16 +14,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Ask kind opened when a PR adds or rewords any `[law]` gate's `about` line.
 pub(crate) const LAW_ASK_KIND: &str = "law-list";
-/// Owner ask option that approves the law-list digest.
 pub(crate) const LAW_APPROVE_OPTION: &str = "approve";
-/// Owner ask option that rejects the law-list digest.
 pub(crate) const LAW_REJECT_OPTION: &str = "reject";
 /// Default `--kind` for `drover ratchet invariants` (shared by CLI and in-process scanner).
 pub const DEFAULT_KIND: &str = "laws";
 
-/// Relative directory holding Gatekeeper local gate files.
 pub(crate) fn gates_dir() -> &'static str {
     crate::needs::path(crate::needs::Need::GatekeeperGates)
 }
@@ -76,12 +65,10 @@ pub struct LawListChange {
     pub(crate) diff: String,
 }
 
-/// Short 12-char prefix of a sha256 hex digest for human messages.
 pub(crate) fn short_digest(digest: &str) -> &str {
     digest.get(..12).unwrap_or(digest)
 }
 
-/// Parse one gate TOML file; returns `Some` iff it declares a `[law]` table.
 pub(crate) fn parse_law_gate(name: &str, path: &str, text: &str) -> Option<LawGate> {
     let val: toml::Value = toml::from_str(text).ok()?;
     let law_tbl = val.get("law")?.as_table()?;
@@ -102,7 +89,6 @@ pub(crate) fn parse_law_gate(name: &str, path: &str, text: &str) -> Option<LawGa
     })
 }
 
-/// Scan `.gatekeeper/gates/**/*.toml` under `root` for `[law]` gates, in sorted path order.
 pub(crate) fn scan_law_gates_dir(root: &Path) -> Result<Vec<LawGate>> {
     let gates = gates_dir();
     let dir = root.join(gates);
@@ -132,7 +118,6 @@ pub(crate) fn scan_law_gates_dir(root: &Path) -> Result<Vec<LawGate>> {
     Ok(out)
 }
 
-/// SHA-256 hex digest of the sorted `about` lines (independent of filenames, formatting, or head SHA).
 pub(crate) fn law_list_digest(abouts: &[String]) -> String {
     let mut sorted = abouts.to_vec();
     sorted.sort();
@@ -167,7 +152,6 @@ fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>)
     (added, removed)
 }
 
-/// Compare base and head `[law]` gates. Returns `Some` when any `[law]` gate's `about` was added or reworded.
 pub(crate) fn diff_law_lists(base: &[LawGate], head: &[LawGate]) -> Option<LawListChange> {
     let base_abouts: Vec<String> = base.iter().map(|g| g.about.clone()).collect();
     let head_abouts: Vec<String> = head.iter().map(|g| g.about.clone()).collect();
@@ -177,7 +161,6 @@ pub(crate) fn diff_law_lists(base: &[LawGate], head: &[LawGate]) -> Option<LawLi
         return None;
     }
     let (added, removed) = multiset_diff(&base_abouts, &head_abouts);
-    // Pure removals without any added/reworded `about` are already refused by `RATCHET_WORSE` on the `laws` metric.
     if added.is_empty() {
         return None;
     }
@@ -197,7 +180,6 @@ pub(crate) fn diff_law_lists(base: &[LawGate], head: &[LawGate]) -> Option<LawLi
     })
 }
 
-/// Format the owner ask question for a `[law]` list change, embedding its digest marker.
 pub(crate) fn law_ask_question(repo: &str, issue: u64, change: &LawListChange) -> String {
     format!(
         "{repo}#{issue} changes the `[law]` gate list (digest `{}`). Approve or reject these laws?\n\n```diff\n{}\n```\n\n<!-- law-digest: {} -->",
@@ -207,7 +189,6 @@ pub(crate) fn law_ask_question(repo: &str, issue: u64, change: &LawListChange) -
     )
 }
 
-/// Extract the law-list digest from an ask question stamped by [`law_ask_question`].
 pub(crate) fn extract_ask_digest(question: &str) -> Option<String> {
     let start = question.find("<!-- law-digest:")?;
     let rest = question.get(start + "<!-- law-digest:".len()..)?;
@@ -312,8 +293,6 @@ pub fn scan_invariants(root: &Path, lang: Option<Lang>) -> Result<InvariantRepor
     })
 }
 
-/// Record a PR's law-list change after checks run, opening one owner ask `[approve] [reject]` when needed.
-/// Returns `true` when an owner ask for this law-list digest is open and waiting.
 pub(crate) fn handle_check_law_change(
     store: StoreAccess<'_>,
     part: &crate::ratchet::check::Pr<'_>,
@@ -363,7 +342,6 @@ pub(crate) fn handle_check_law_change(
     Ok(opened_id.is_some())
 }
 
-/// Return `Some(refusal)` when `issue` at `head_sha` carries an unapproved `[law]` gate list change (`OWNER_APPROVE`).
 pub(crate) fn merge_law_refusal(store: &Store, repo: &str, issue: u64, head_sha: &str) -> Result<Option<String>> {
     let Some(digest) = store::latest_law_digest_at_head(store, repo, issue, head_sha)? else {
         return Ok(None);
@@ -451,9 +429,6 @@ fn record_law_ask_decision(
     Ok(head)
 }
 
-/// Act on an answered `kind = "law-list"` owner ask: only explicit `approve` / `reject` answers record a decision
-/// keyed by digest (with rejection failing the current head so the next drive tick spawns a fix round). Any other
-/// free-text answer leaves the digest undecided and re-opens the owner ask so the PR stays cleanly waiting.
 pub(crate) fn apply_law_ask_answer(svc: &DroverService, ask: &AskRecord, actor: &str) {
     let (Some(issue), Some(answer), Some(digest)) = (
         ask.issue,
@@ -568,7 +543,6 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
         );
         drop(std::fs::remove_dir_all(&dir));
 
-        // Scanning drover itself finds its real [law] gates and Kani proofs (and no self-matches).
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = scan_invariants(&repo_root, Some(Lang::Rust))?;
         assert_eq!(own.laws_count, 3, "{own:?}");
@@ -588,7 +562,6 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
         let same_reordered = vec![g("a", "L1: target"), g("b", "L2: head")];
         assert_eq!(diff_law_lists(&base, &same_reordered), None);
 
-        // Adding a law produces a diff and new digest.
         let added = vec![g("a", "L1: target"), g("b", "L2: head"), g("c", "L3: stays")];
         let change = diff_law_lists(&base, &added);
         assert!(change.is_some());
@@ -600,7 +573,6 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
             assert_eq!(extract_ask_digest(&q).as_deref(), Some(ch.head_digest.as_str()));
         }
 
-        // Rewording an about line produces both - and + lines.
         let reworded = vec![g("a", "L1: target staging only"), g("b", "L2: head")];
         let change = diff_law_lists(&base, &reworded);
         assert!(change.is_some());
@@ -609,7 +581,6 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
             assert_eq!(ch.added, ["L1: target staging only"]);
         }
 
-        // Pure removal is handled by RATCHET_WORSE on the `laws` metric, not an owner approval card.
         let removed_only = vec![g("a", "L1: target")];
         assert_eq!(diff_law_lists(&base, &removed_only), None);
     }

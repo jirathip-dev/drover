@@ -22,10 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
 
-/// Schema version recorded in SQLite `PRAGMA user_version` once additive column migrations have been applied.
 const SCHEMA_VERSION: i64 = 1;
 
-/// Every table and index of the state store (idempotent).
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -166,8 +164,6 @@ pub struct Store {
     is_memory: bool,
 }
 
-/// Short-lived access to a [`Store`]: either directly (unit tests passing `&Store`) or by locking a shared
-/// [`Mutex<Store>`] only for the duration of one SQLite call, never across git, shed, check or host I/O.
 #[derive(Clone, Copy)]
 pub(crate) enum StoreAccess<'a> {
     Direct(&'a Store),
@@ -186,14 +182,11 @@ impl StoreAccess<'_> {
     }
 }
 
-/// Ask to open atomically alongside a drive queue-entry save so `answer_ask` can never observe the open ask
-/// before `queue_items` reflects `WaitingAsk` and the updated stage/workflow state.
 pub(crate) enum PendingDriveAsk<'a> {
     Standard {
         kind: &'a str,
         question: &'a str,
         options: &'a [String],
-        /// Explicit `waiting` text, or `None` to use `format!("ask {}", ask.id)`.
         waiting: Option<&'a str>,
     },
     StageApproval {
@@ -203,13 +196,10 @@ pub(crate) enum PendingDriveAsk<'a> {
     },
 }
 
-/// Snapshot captured when [`Store::queue_claim_spawn`] claims an entry so a failed Shed spawn can restore it.
 pub(crate) struct SpawnClaim {
     pub(crate) prev_waiting: Option<String>,
 }
 
-/// PR identity and head captured when drive loaded a queue entry, compared inside transactional writes and spawn
-/// claims so a concurrent PR adoption or replacement is never silently overwritten.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpectedPrState {
     pub pr_number: Option<u64>,
@@ -233,8 +223,6 @@ impl ExpectedPrState {
     }
 }
 
-/// Snapshot captured when [`Store::queue_stop_lane`] detaches and parks a lane's queue entry before Shed
-/// stops it, so a failed Shed stop can restore the row cleanly.
 pub(crate) struct StoppedLane {
     pub(crate) repo: String,
     pub(crate) issue: u64,
@@ -243,7 +231,6 @@ pub(crate) struct StoppedLane {
     prev_waiting: Option<String>,
 }
 
-/// What drover has seen of one live lane's output (#23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneWatch {
     /// When its output fingerprint last changed (or it was nudged), unix seconds.
@@ -254,7 +241,6 @@ pub(crate) struct LaneWatch {
     pub respawns: u32,
 }
 
-/// Metadata extracted from a lane's spawn event(s) for enriching [`crate::model::LaneInfo`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LaneSpawnMeta {
     pub branch: Option<String>,
@@ -276,12 +262,10 @@ impl Store {
         Self::init(conn, true)
     }
 
-    /// On-disk database path for this store, or `None` for an in-memory store.
     pub(crate) fn path(&self) -> Option<PathBuf> {
         self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
-    /// External database change counter (`PRAGMA data_version` on file-backed DBs, `0` on `:memory:`).
     pub(crate) fn data_version(&self) -> Result<i64> {
         if self.is_memory {
             return Ok(0);
@@ -293,17 +277,12 @@ impl Store {
         Ok(external)
     }
 
-    /// Monotonic database state token for read-projection invalidation.
-    ///
-    /// Combines `Connection::total_changes()` (catches every write on this connection in O(1)) with
-    /// `PRAGMA data_version` on file-backed databases (catches writes from any other connection or process).
     pub(crate) fn state_version(&self) -> Result<(u64, i64)> {
         let local = self.conn.total_changes();
         let external = self.data_version()?;
         Ok((local, external))
     }
 
-    /// Open a query-only reader connection to an existing database file so reads never queue behind a writer.
     pub(crate) fn open_reader(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening sqlite reader {}", path.display()))?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -319,8 +298,6 @@ impl Store {
             conn.pragma_update(None, "synchronous", "OFF")?;
             conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         } else {
-            // Set busy_timeout first so WAL mode and schema DDL wait instead of returning SQLITE_BUSY when
-            // another connection is writing concurrently.
             conn.pragma_update(None, "busy_timeout", 5000)?;
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "cache_size", -128)?;
@@ -348,10 +325,6 @@ impl Store {
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
     }
 
-    /// When each follow-up digest line of `repo` was first seen, recording `now` for lines not seen before.
-    ///
-    /// `lines` is the digest's whole unticked list: a line no longer in it (ticked or removed) is forgotten, so if
-    /// it comes back with the same text it counts as new instead of reusing a first-seen time outside the window.
     pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
         let known: Vec<String> = {
             let mut stmt = self.conn.prepare("SELECT line FROM followup_seen WHERE repo = ?1")?;
@@ -422,7 +395,6 @@ impl Store {
         })
     }
 
-    /// The last attempt, including older attempts whose spawn predates the current event page.
     pub(crate) fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, ts, repo, issue, kind, actor, data FROM events
@@ -434,7 +406,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Restore only the inspected conflict, never an old snapshot over a new lane, ask or adoption.
     pub(crate) fn restore_conflict(
         &self,
         before: &QueueEntry,
@@ -456,7 +427,6 @@ impl Store {
         })
     }
 
-    /// Whether `repo` has an event of `kind` on `issue`.
     pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
@@ -466,15 +436,10 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// When `repo`'s job event `kind` (`job-<name>`) last recorded a completed run, over the whole event log.
-    ///
-    /// A run that errored (`"status": "error"` or an `"error"` key) is not a completed run: it is skipped, so the
-    /// job is retried instead of waiting out its interval. A run that completed with findings still counts.
     pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
         Ok(self.job_history(repo, kind)?.last_completed_ts)
     }
 
-    /// Summary of a job's recent event history for scheduling/backoff decisions (ignoring `deferred` runs).
     pub(crate) fn job_history(&self, repo: &str, kind: &str) -> Result<JobHistory> {
         let mut stmt = self
             .conn
@@ -561,7 +526,6 @@ impl Store {
         self.recent_done_at(repo, done_hours, Self::now_ts())
     }
 
-    /// [`Self::recent_done`] evaluated against an explicit `now` timestamp (unix seconds).
     pub(crate) fn recent_done_at(&self, repo: Option<&str>, done_hours: u64, now: i64) -> Result<Vec<RecentDoneItem>> {
         if done_hours == 0 {
             return Ok(Vec::new());
@@ -606,7 +570,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Latest spawn metadata (`branch`, `pr_number`, `since`) for `lane` from `spawn-*` / `spike-started` events.
     pub(crate) fn lane_spawn_meta(&self, lane: &str, repo: Option<&str>, issue: Option<u64>) -> Result<LaneSpawnMeta> {
         let mut meta = LaneSpawnMeta::default();
         let mut args: Vec<rusqlite::types::Value> = vec![lane.to_string().into()];
@@ -640,7 +603,6 @@ impl Store {
                 meta.pr_number = v.get("pr").or_else(|| v.get("pr_number")).and_then(Value::as_u64);
             }
         }
-        // Older `spawn-review`/`spawn-fix` events may omit `branch`; fall back to the issue's latest spawn event with one.
         if meta.branch.is_none() {
             if let (Some(r), Some(num)) = (repo, issue.and_then(|n| i64::try_from(n).ok())) {
                 let branch: Option<String> = self
@@ -661,16 +623,12 @@ impl Store {
         Ok(meta)
     }
 
-    /// The latest `limit` events (at most 500), newest first. Shorthand for [`Self::list_events`] with no cursor or
-    /// kind filter.
+    /// The latest `limit` events (at most 500), newest first. Shorthand for [`Self::list_events`] with no cursor or kind filter.
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<EventRecord>> {
         self.list_events(repo, None, &[], limit)
     }
 
-    /// Up to `limit` events (at most 500), newest `seq` first. Ordering is by `seq` alone (it used to be `ts`, then
-    /// `seq`); `seq` is assigned on insert, so this is append order even if a clock steps back. `before_seq` pages back: only events with a `seq`
-    /// strictly below it are returned, so passing the last `seq` of one page fetches the next. A non-empty `kinds`
-    /// keeps only events of those kinds.
+    /// Up to `limit` events (at most 500), newest `seq` first.
     pub fn list_events(
         &self,
         repo: Option<&str>,
@@ -702,7 +660,6 @@ impl Store {
         }
         let mut clauses: Vec<&str> = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        // Clauses are added only when set so SQLite can use the (repo, seq) index.
         if let Some(r) = repo {
             clauses.push("repo = ?");
             args.push(r.to_string().into());
@@ -732,8 +689,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Every event of `repo` whose kind is one of `kinds`, oldest first. Unlike [`Self::recent_events`] there is no
-    /// window, so state kept as events (handled runs, published releases) never ages out.
     pub(crate) fn events_of_kinds(&self, repo: &str, kinds: &[&str]) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, ts, repo, issue, kind, actor, data
@@ -748,7 +703,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Every event of `kind` on any repo, oldest first.
     pub(crate) fn events_of_kind_all_repos(&self, kind: &str) -> Result<Vec<EventRecord>> {
         let mut stmt = self
             .conn
@@ -761,7 +715,6 @@ impl Store {
         Ok(out)
     }
 
-    /// The single newest event of `kind` per repo (by `seq`), oldest first.
     pub(crate) fn latest_events_of_kind_per_repo(&self, kind: &str) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.seq, e.ts, e.repo, e.issue, e.kind, e.actor, e.data
@@ -876,8 +829,6 @@ impl Store {
         self.queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, false)
     }
 
-    /// Queue `issue` at the front of `repo`'s active queue (ahead of regular backlog items) and emit a `queued`
-    /// event. Idempotent if `issue` is already present in `queue_items`.
     pub(crate) fn queue_add_front_labeled(
         &self,
         repo: &str,
@@ -904,9 +855,7 @@ impl Store {
         self.queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, true)
     }
 
-    /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
-    /// state is written with the row, so no drive tick can see it as a normal issue first. An issue already queued
-    /// as a spike is returned as it is; one queued normally is refused, as its lanes may already be running.
+    /// Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge.
     pub fn queue_add_spike(
         &self,
         repo: &str,
@@ -973,9 +922,6 @@ impl Store {
     }
 
     /// Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
-    ///
-    /// Refuses if another active queue item already tracks the PR or its `head_branch`, or if `issue` is already
-    /// terminal (`merged` / `closed`). Emits `queued` (for a new row) and `pr-adopted`.
     pub fn queue_add_from_pr(
         &self,
         repo: &str,
@@ -1029,8 +975,6 @@ impl Store {
         })
     }
 
-    /// Atomically adopt `pr` for `entry` during a drive tick if `entry` is still eligible (`queued`, untracked,
-    /// no lane, no open ask, not skipped/declined) and no other active queue item tracks `pr` or `pr.head_branch`.
     pub(crate) fn queue_adopt_pr_drive(&self, entry: &mut QueueEntry, pr: &HostPr, actor: &str) -> Result<bool> {
         if !pr.same_repo {
             return Ok(false);
@@ -1188,7 +1132,6 @@ impl Store {
         Ok(())
     }
 
-    /// Clear `pr_draft` on any active queue entry tracking `(repo, pr_number)` and record `pr-ready`.
     pub(crate) fn queue_mark_pr_ready(&self, repo: &str, pr_number: u64, actor: &str) -> Result<Option<u64>> {
         let now = Self::now_ts();
         let pr_i64 = i64::try_from(pr_number).unwrap_or(0);
@@ -1292,8 +1235,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Queue entries of `repo` that can require drive action: all non-terminal entries, any entry still holding a
-    /// lane, and any merged entry with rethink follow-through still pending.
     pub(crate) fn queue_list_drive_candidates(
         &self,
         repo: &str,
@@ -1315,8 +1256,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Issue numbers in terminal stages (`merged`/`closed`) for `repo`, excluding merged entries with pending rethink
-    /// follow-through. Resolves `blocked_by` without hydrating full `QueueEntry` rows.
     pub(crate) fn queue_done_issue_numbers(&self, repo: &str, follow_through_waiting: &str) -> Result<HashSet<u64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT issue FROM queue_items
@@ -1333,7 +1272,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Find the `(repo, issue)` of an active queue row currently pointing at `lane`, if any.
     pub(crate) fn queue_find_by_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
         let row: Option<(String, i64)> = self
             .conn
@@ -1343,7 +1281,6 @@ impl Store {
         Ok(row.and_then(|(repo, issue)| u64::try_from(issue).ok().map(|n| (repo, n))))
     }
 
-    /// Clear `lane` from any queue row pointing at it, returning the matched `(repo, issue)` if one existed.
     pub(crate) fn queue_clear_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
         self.in_immediate_tx(|s| {
             let found = s.queue_find_by_lane(lane)?;
@@ -1357,9 +1294,6 @@ impl Store {
         })
     }
 
-    /// Detach `lane` from any queue row pointing at it and park non-terminal rows (without changing `round`) so
-    /// drive neither harvests the stopped lane nor respawns it. Returns the previous row state for rollback if
-    /// Shed fails to stop the terminal.
     pub(crate) fn queue_stop_lane(&self, lane: &str, actor: &str) -> Result<Option<StoppedLane>> {
         self.in_immediate_tx(|s| {
             let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
@@ -1395,8 +1329,6 @@ impl Store {
         })
     }
 
-    /// Roll back [`Self::queue_stop_lane`] when Shed refuses or fails to stop `lane`, restoring its previous
-    /// `lane`, `stage`, and `waiting` only if no other change has already reattached a lane or unparked it.
     pub(crate) fn queue_restore_stopped_lane(&self, lane: &str, stopped: &StoppedLane) -> Result<()> {
         self.in_immediate_tx(|s| {
             let Some(fresh) = s.queue_get(&stopped.repo, stopped.issue)? else {
@@ -1473,9 +1405,6 @@ impl Store {
         Ok(())
     }
 
-    /// Run `f` inside one `BEGIN IMMEDIATE` transaction so read-modify-write steps are atomic across connections
-    /// and honor `busy_timeout` instead of failing immediately with `SQLITE_BUSY`. If the caller already holds
-    /// an active transaction on this connection, `f` runs inside it and leaves commit/rollback to the outer frame.
     pub(crate) fn in_immediate_tx<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
         if !self.conn.is_autocommit() {
             return f(self);
@@ -1493,8 +1422,6 @@ impl Store {
         }
     }
 
-    /// Read `repo#issue` and whether it currently has an open ask from one SQLite snapshot so a concurrent
-    /// `answer_ask` (in-process or from another CLI process) can never land between the two reads.
     pub(crate) fn queue_get_with_open_ask(&self, repo: &str, issue: u64) -> Result<Option<(QueueEntry, bool)>> {
         self.conn.execute_batch("BEGIN")?;
         let res = (|| {
@@ -1516,17 +1443,11 @@ impl Store {
         }
     }
 
-    /// Persist drive's changes to an existing queue entry without clobbering concurrent API/CLI updates
-    /// (`position`, `blocked_by`, `owner` amendment notes, concurrent ask answers, park/unpark, or concurrent PR
-    /// adoption/replacement) or resurrecting a dequeued entry.
-    ///
-    /// Runs inside one `BEGIN IMMEDIATE` transaction. Returns whether the row was updated.
     pub(crate) fn queue_save_drive(&self, entry: &QueueEntry) -> Result<bool> {
         let expected_pr = ExpectedPrState::from_entry(entry);
         self.queue_save_drive_expected(entry, &expected_pr)
     }
 
-    /// Like [`Self::queue_save_drive`], verifying the live row still holds `expected_pr` before saving.
     pub(crate) fn queue_save_drive_expected(&self, entry: &QueueEntry, expected_pr: &ExpectedPrState) -> Result<bool> {
         self.in_immediate_tx(|s| {
             let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
@@ -1536,8 +1457,6 @@ impl Store {
         })
     }
 
-    /// Replace wait reason `from` with `to` on a lane-less checking entry that still holds `expected_pr`.
-    /// Every other field keeps its live value. Returns whether the row was updated.
     pub(crate) fn queue_replace_check_wait(
         &self,
         repo: &str,
@@ -1567,12 +1486,9 @@ impl Store {
         expected_pr: &ExpectedPrState,
         allow_enter_waiting_ask: bool,
     ) -> Result<bool> {
-        // Never overwrite a concurrent PR adoption or head replacement with a stale drive snapshot.
         if !expected_pr.matches(fresh) {
             return Ok(false);
         }
-        // Never clobber a concurrent `answer_ask` (`WaitingAsk -> Queued | Parked`), `park` (`Queued -> Parked`),
-        // or `unpark` (`Parked -> Queued`) with a stale drive snapshot.
         if !allow_enter_waiting_ask && entry.stage == IssueStage::WaitingAsk && fresh.stage != IssueStage::WaitingAsk {
             return Ok(false);
         }
@@ -1663,13 +1579,6 @@ impl Store {
         Ok(updated > 0)
     }
 
-    /// Atomically verify that `repo#issue` is still eligible to start a lane (`fresh.stage == expected_stage`,
-    /// unchanged `expected_pr`, no lane attached, no open ask, and no unresolved blockers) and transition it to
-    /// `target_stage` before calling Shed.
-    ///
-    /// Moving `stage` to an in-flight `target_stage` before Shed runs blocks a concurrent `queue_set_parked(..., true)`
-    /// (which only accepts `queued`), eliminating the race where a live lane runs on a parked issue and escapes
-    /// `max_in_flight`. Returns `Ok(Some(SpawnClaim))` on claim or `Ok(None)` when ineligible.
     pub(crate) fn queue_claim_spawn<S: BuildHasher>(
         &self,
         repo: &str,
@@ -1708,8 +1617,6 @@ impl Store {
         })
     }
 
-    /// Roll back an uncommitted [`Self::queue_claim_spawn`] when Shed fails to spawn the lane, restoring
-    /// `expected_stage` and `prev_waiting` only if the row still holds `target_stage` with no lane attached.
     pub(crate) fn queue_release_spawn(
         &self,
         repo: &str,
@@ -1734,9 +1641,6 @@ impl Store {
         })
     }
 
-    /// Commit a claimed lane spawn (`entry` with `entry.lane = Some(...)`) and its optional event in one
-    /// `BEGIN IMMEDIATE` transaction. Returns `Ok(false)` without emitting the event if the row was concurrently
-    /// deleted, moved away from `entry.stage`, or changed PR identity/head from `expected_pr`.
     pub(crate) fn queue_commit_spawn(
         &self,
         entry: &QueueEntry,
@@ -1761,7 +1665,6 @@ impl Store {
                     {
                         s.lane_watch_resume(name, entry.updated_at, retry.respawns)?;
                     } else {
-                        // A different head can reuse a lane name before the next prune.
                         s.lane_watch_forget(name)?;
                     }
                 }
@@ -1773,15 +1676,6 @@ impl Store {
         })
     }
 
-    /// Persist `FlowAction::Wait`'s waiting reason (and matched PR metadata) without touching `stage`, `round`,
-    /// `lane`, `workflow`, `position`, or `blocked_by`, and aborting if the row was concurrently deleted, changed
-    /// stage (e.g. `answer_ask` or park/unpark), changed PR identity/head, or had its open ask answered.
-    ///
-    /// When `reset_for_new_pr` is true and the row's `pr_number` is changing (an open PR was just observed), also
-    /// reset `round = 0` and clear pre-PR impl retry state inside `fresh.workflow` while preserving concurrent notes.
-    /// Any PR-scoped workflow fields cleared by the drive tick (`pr_head_branch`, `verify`, `update_conflict`,
-    /// `last_failure` / `last_failure_head`) are also synced into `fresh.workflow` so stale evidence from a closed
-    /// or updated PR never carries over to a newly matched PR.
     pub(crate) fn queue_save_drive_wait(
         &self,
         entry: &QueueEntry,
@@ -1870,11 +1764,6 @@ impl Store {
         }
     }
 
-    /// Atomically forget any finished lane watch, optionally open/reuse a drive ask, persist `entry` (moving it to
-    /// `WaitingAsk` when an ask is opened), and append any accompanying events in one `BEGIN IMMEDIATE` transaction.
-    ///
-    /// Because the ask insert and the `WaitingAsk` queue update commit together, a concurrent `answer_ask` can never
-    /// observe the ask before `queue_items` reflects `WaitingAsk` and the updated `workflow` / `round`.
     pub(crate) fn queue_save_drive_with_ask(
         &self,
         entry: &mut QueueEntry,
@@ -1887,8 +1776,6 @@ impl Store {
         self.queue_save_drive_with_ask_expected(entry, &expected_pr, ask, forget_lane, events, actor)
     }
 
-    /// Like [`Self::queue_save_drive_with_ask`], verifying the live row still holds `expected_pr` before opening
-    /// any ask, appending events, or saving.
     pub(crate) fn queue_save_drive_with_ask_expected(
         &self,
         entry: &mut QueueEntry,
@@ -1946,9 +1833,6 @@ impl Store {
         })
     }
 
-    /// Remove `blocker` from `repo#issue`'s fresh `blocked_by` list inside one `BEGIN IMMEDIATE` transaction without
-    /// touching any other column (`position`, `stage`, `waiting`, `workflow`, etc.) or resurrecting a dequeued row.
-    /// Returns `true` when the row existed and had `blocker` removed (emitting `rethink-unblocked`).
     pub(crate) fn queue_unblock_rethink_child(
         &self,
         repo: &str,
@@ -1986,9 +1870,6 @@ impl Store {
         })
     }
 
-    /// Mark `repo#issue` closed as superseded by rethink `blocker` inside one `BEGIN IMMEDIATE` transaction,
-    /// removing `blocker` from its fresh `blocked_by` list without clobbering `position`, other blockers, or
-    /// `workflow` notes and without resurrecting a concurrently dequeued entry.
     pub(crate) fn queue_close_rethink_child(
         &self,
         repo: &str,
@@ -2029,10 +1910,6 @@ impl Store {
         })
     }
 
-    /// Re-read entry `repo#issue` and let `f` change its `workflow`, then write back only `workflow` and
-    /// `updated_at`, all inside one `BEGIN IMMEDIATE` transaction. A caller that read the entry earlier (and
-    /// then made slow host calls) can't revert the stage, lane or PR that drive set in between. `None` when the
-    /// entry is gone; an `Err` from `f` rolls back.
     pub(crate) fn queue_update_workflow<R>(
         &self,
         repo: &str,
@@ -2142,9 +2019,7 @@ impl Store {
         })
     }
 
-    /// Park (`parked`) a `queued` issue so drive skips it, or return a `parked` one to `queued`. Returns whether
-    /// the stage changed: asking for the stage it already has is a no-op. Any other stage (in flight, waiting on
-    /// an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
+    /// Park (`parked`) a `queued` issue so drive skips it, or return a `parked` one to `queued`.
     pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
         Ok(self.queue_set_parked_with_event(repo, issue, parked, actor)?.0)
     }
@@ -2203,8 +2078,6 @@ impl Store {
         })
     }
 
-    /// Hold (`held`) or release PR merges for `scope`: a repo name, or [`FLEET_SCOPE`] for every repo. Returns
-    /// whether anything changed; a hold already in place keeps its first reason and time.
     pub(crate) fn land_hold_set(&self, scope: &str, held: bool, reason: &str, actor: &str) -> Result<bool> {
         let n = if held {
             self.conn.execute(
@@ -2245,7 +2118,6 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
-    /// The hold stopping `repo`'s merges, if any: the fleet-wide one wins over the repo's own.
     pub(crate) fn land_hold_for(&self, repo: &str) -> Result<Option<LandHold>> {
         Ok(self
             .land_holds()?
@@ -2279,8 +2151,6 @@ impl Store {
         self.in_immediate_tx(|s| s.insert_ask_with_event(repo, issue, kind, question, options, &[], actor, false))
     }
 
-    /// Inserts an open ask. `drive_owned` is set in the same statement, so a drive card can never be left
-    /// unmarked (and so never reused) by a crash between two writes. Caller must hold an immediate transaction.
     #[allow(clippy::too_many_arguments, reason = "one column per argument of the asks row")]
     fn insert_ask(
         &self,
@@ -2362,9 +2232,6 @@ impl Store {
         ))
     }
 
-    /// Drive's own asks: reuses the oldest open drive-owned ask for the same `(repo, issue, kind)` so repeated
-    /// drive ticks keep one card instead of stacking duplicates, else opens a new drive-owned one. Caller must
-    /// hold an immediate transaction. Also returns `true` when a brand-new ask was inserted (not reused).
     fn open_or_reuse_ask_in_tx(
         &self,
         repo: &str,
@@ -2377,16 +2244,13 @@ impl Store {
         if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
             return Ok((existing, false));
         }
-        // Only cards drive opened itself are reused; hand-made asks keep `drive_owned = 0`.
         Ok((
             self.insert_ask(repo, issue, kind, question, options, &[], actor, true)?,
             true,
         ))
     }
 
-    /// Drive's owner approval ask for a finished `design` / `architect` stage (`kind` is the stage name), with
-    /// its mockup `images` attached. An open card for the same stage is reused; the boolean is `true` when a
-    /// brand-new ask was inserted.
+    /// Drive's owner approval ask for a finished `design` / `architect` stage (`kind` is the stage name), with its mockup `images` attached.
     pub fn open_stage_approval_ask(
         &self,
         repo: &str,
@@ -2409,7 +2273,6 @@ impl Store {
         })
     }
 
-    /// Whether `repo#issue` currently has an open ask.
     pub(crate) fn has_open_ask(&self, repo: &str, issue: u64) -> Result<bool> {
         let issue_i = i64::try_from(issue).map_err(|e| anyhow!("issue number {issue} out of range: {e}"))?;
         let found: Option<i64> = self
@@ -2423,7 +2286,6 @@ impl Store {
         Ok(found.is_some())
     }
 
-    /// Ask `id`, open or answered.
     pub(crate) fn get_ask(&self, id: &str) -> Result<Option<AskRecord>> {
         self.conn
             .query_row(
@@ -2436,8 +2298,6 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// The oldest open drive-owned ask for `(repo, issue, kind)`. Fleet-wide asks (`issue: None`) never match: several
-    /// distinct fleet questions of one kind can be open at once.
     fn find_open_ask(&self, repo: &str, issue: Option<u64>, kind: &str) -> Result<Option<AskRecord>> {
         let Some(issue_n) = issue else {
             return Ok(None);
@@ -2455,8 +2315,7 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Returns all open asks — BOTH per-issue and fleet-wide (`issue: None`) — consistently across
-    /// CLI, `/api/v1/asks`, MCP, and UI (fixes v1's `#3406` hidden thread-ask bug by design).
+    /// Returns all open asks — BOTH per-issue and fleet-wide (`issue: None`) — consistently across CLI, `/api/v1/asks`, MCP, and UI (fixes v1's `#3406` hidden thread-ask bug by design).
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
         let mut out = Vec::new();
         match (repo, open_only) {
@@ -2567,14 +2426,6 @@ impl Store {
         })
     }
 
-    /// Moves a `WaitingAsk` issue on after its ask is answered: a park answer parks it, any other answer
-    /// requeues it. Issues in any other stage (e.g. a live impl or review lane) are left alone.
-    ///
-    /// Drive opens its escalations once `max_rounds` is spent, so picking one of their round-granting options
-    /// ([`ROUND_GRANT_ANSWERS`]) on one of drive's own asks gives exactly one round back. Without that, the
-    /// requeued issue is still out of rounds and the next tick opens the same ask again. Any other answer (free
-    /// text, "Retry impl lane", a hand-made ask) requeues without crediting a round, so an issue only runs past
-    /// `max_rounds` when the owner explicitly grants a round.
     fn apply_answer_to_queue(
         &self,
         ask: &AskRecord,
@@ -2595,8 +2446,6 @@ impl Store {
             return Ok(None);
         }
         if let Some(spike) = entry.workflow.spike.as_mut().filter(|sp| sp.findings.is_some()) {
-            // A finished spike's promote-or-drop ask: record the decision; drive files or deletes next tick.
-            // Any other answer re-asks, as a spike has no other way on.
             if let Some(decision) = SpikeDecision::from_answer(resolved) {
                 spike.decision = Some(decision);
                 events.push(self.append_event(
@@ -2649,9 +2498,6 @@ impl Store {
         Ok(Some(entry))
     }
 
-    /// Apply the owner's validated answer to a multi-match `pr-adopt` ask: either skip auto-adopt and remember
-    /// all declined PR numbers to start fresh, or atomically attach the host-validated PR to `entry`.
-    /// Returns whether `entry.waiting` was explicitly set (e.g. for a draft PR) and should be preserved.
     fn apply_pr_adopt_answer(
         &self,
         entry: &mut QueueEntry,
@@ -2709,8 +2555,6 @@ impl Store {
         Ok(entry.waiting.is_some())
     }
 
-    /// A stage approval answer: approval keeps the stage done, so the next stage (or impl) runs. Any other non-park
-    /// answer reopens the stage and keeps the owner's feedback (`<stage>-feedback` note) for the rerun's prompt.
     fn apply_stage_approval(
         &self,
         entry: &mut QueueEntry,
@@ -2749,8 +2593,6 @@ impl Store {
         Ok(())
     }
 
-    /// Whether drive opened ask `id`. A missing row or NULL flag counts as hand-made, never an error, so an
-    /// answer can always move the issue out of `WaitingAsk`.
     pub(crate) fn is_drive_owned(&self, id: &str) -> Result<bool> {
         let owned: Option<Option<i64>> = self
             .conn
@@ -2854,7 +2696,6 @@ impl Store {
         Ok(out)
     }
 
-    /// The stored VAPID private key (base64url scalar), storing `fresh` first if none exists yet.
     pub(crate) fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
         self.conn.execute(
             "INSERT OR IGNORE INTO push_vapid (id, private_key, created_at) VALUES (1, ?1, ?2)",
@@ -2864,9 +2705,6 @@ impl Store {
             .ok_or_else(|| anyhow!("VAPID key missing after insert"))
     }
 
-    /// Stores `repo`'s (rate-limited, recovery) state and returns `(previous, stored)`; the previous state is
-    /// `(false, false)` if none, so an escalation push fires once on entry even across daemon restarts. A
-    /// `rate_limited` of `None` (unknown this tick) keeps the previous value.
     pub(crate) fn push_escalation_swap(
         &self,
         repo: &str,
@@ -2893,12 +2731,6 @@ impl Store {
         Ok((before, now))
     }
 
-    /// Records lane `lane`'s output `fingerprint` at `now` and returns its watch: `changed_at` moves to `now` when the
-    /// fingerprint differs from the last one (or the lane is new).
-    ///
-    /// New output at least `recover_secs` after the lane was nudged or (re)spawned shows it working again past any
-    /// echo of the nudge itself: its nudge flag and respawn count reset, so a later silence starts over with a nudge
-    /// and a long-lived lane's quiet spells don't add up to an escalation.
     pub(crate) fn lane_watch_observe(
         &self,
         lane: &str,
@@ -2906,7 +2738,6 @@ impl Store {
         now: i64,
         recover_secs: i64,
     ) -> Result<LaneWatch> {
-        // SQLite evaluates every SET expression against the row as it was before the update.
         self.conn.execute(
             "INSERT INTO lane_watch (lane, fingerprint, changed_at, since) VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(lane) DO UPDATE SET
@@ -2934,8 +2765,6 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Sets `lane`'s last change and nudge flag, and counts its recovery from `changed_at`: a nudge at `now` makes its
-    /// silence, and the wait before new output counts as recovery, start from the nudge.
     pub(crate) fn lane_watch_set(&self, lane: &str, changed_at: i64, nudged: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_watch SET nudged = ?3, changed_at = ?2, since = ?2 WHERE lane = ?1",
@@ -2944,8 +2773,6 @@ impl Store {
         Ok(())
     }
 
-    /// Start a replacement lane with the previous stall count. Its first observation starts the
-    /// recovery clock, so waiting for admission or a drive tick cannot look like progress.
     pub(crate) fn lane_watch_resume(&self, lane: &str, now: i64, respawns: u32) -> Result<()> {
         self.conn.execute(
             "INSERT INTO lane_watch (lane, fingerprint, changed_at, nudged, respawns, since) VALUES (?1, '', ?2, 0, ?3, ?2)
@@ -2956,8 +2783,6 @@ impl Store {
         Ok(())
     }
 
-    /// Records scheduled job lane `lane`'s output `fingerprint` at `now` and returns its watch: `changed_at`
-    /// moves to `now` when the fingerprint differs from the last one (or the lane is new).
     pub(crate) fn lane_watch_observe_job(&self, lane: &str, fingerprint: &str, now: i64) -> Result<LaneWatch> {
         self.conn.execute(
             "INSERT INTO lane_watch (lane, fingerprint, changed_at, since, is_job) VALUES (?1, ?2, ?3, ?3, 1)
@@ -2982,16 +2807,12 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Forgets `lane`'s watch: it ended, was escalated, or moved account.
     pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM lane_watch WHERE lane = ?1", params![lane])?;
         Ok(())
     }
 
-    /// Forgets every issue-lane watch whose lane no queue entry holds any more, however the entry let go of it
-    /// (harvest, park, merge, a CLI verb), so a later lane under the same name starts with no nudge and no
-    /// respawns. Scheduled job lane watches (`is_job = 1`) are pruned separately by [`Self::lane_watch_prune_jobs`].
     pub(crate) fn lane_watch_prune(&self) -> Result<()> {
         self.conn
             .prepare_cached(
@@ -3001,8 +2822,6 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets every scheduled job lane watch whose lane is no longer live in Shed, so the next run of that job
-    /// starts with a fresh silence clock.
     pub(crate) fn lane_watch_prune_jobs(&self, live_job_lanes: &[&str]) -> Result<()> {
         if live_job_lanes.is_empty() {
             self.conn
@@ -3019,7 +2838,6 @@ impl Store {
         Ok(())
     }
 
-    /// The account the last rotation picked for `provider`, if any.
     pub(crate) fn active_account(&self, provider: &str) -> Result<Option<String>> {
         self.conn
             .prepare_cached("SELECT account FROM active_accounts WHERE provider = ?1")?
@@ -3028,7 +2846,6 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Every provider's active account in one query (used by the materialized status projection).
     pub(crate) fn all_active_accounts(&self) -> Result<BTreeMap<String, String>> {
         let mut stmt = self
             .conn
@@ -3042,7 +2859,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Makes `account` the one new `provider` lanes start on.
     pub(crate) fn set_active_account(&self, provider: &str, account: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO active_accounts (provider, account, updated_at) VALUES (?1, ?2, ?3)
@@ -3156,9 +2972,6 @@ fn ensure_entry_adoptable(entry: &QueueEntry, pr: &HostPr) -> Result<()> {
     Ok(())
 }
 
-/// Apply a validated same-repo PR onto an existing queue entry, rejecting terminal rows, spikes, and active/starting
-/// lanes. Whenever the PR number or head SHA changes, invalidates prior review/verify verdicts and failure findings
-/// so an earlier PASS can never transfer to a new or unreviewed head.
 fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> Result<()> {
     ensure_entry_adoptable(entry, pr)?;
     let pr_changed = entry.pr_number != Some(pr.number);
@@ -3194,9 +3007,6 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
     Ok(())
 }
 
-/// Sync PR-scoped workflow fields cleared or updated during a `FlowAction::Wait` drive tick into `fresh`, while
-/// preserving any concurrent unrelated fields (such as stage notes, `done`, or `spike`). Returns `true` when
-/// `fresh` was modified and must be written back to `queue_items.workflow`.
 fn sync_drive_wait_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, reset_round: bool) -> bool {
     let mut changed = reset_round;
     if reset_round {
@@ -3226,7 +3036,6 @@ fn sync_drive_wait_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, re
     changed
 }
 
-/// Validate the resolved answer to a drive-owned `pr-adopt` ask against its offered options and host-validated PR.
 fn validate_pr_adopt_resolution<'a>(
     ask: &AskRecord,
     resolved: &str,
@@ -3256,10 +3065,6 @@ fn validate_pr_adopt_resolution<'a>(
     Ok(Some(pr))
 }
 
-/// An ask answer that grants one more fix round (compared trimmed and case-insensitively): one of
-/// [`ROUND_GRANT_ANSWERS`], or one of the ask's own `options` that offers an extra round (it names a "more fix
-/// round" or "another fix round", as reworded or older drive cards do). Free text is never a grant, even when it
-/// mentions a round, so an issue only runs past `max_rounds` when the owner picks a round-granting option.
 pub(crate) fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
     let a = answer.trim();
     if ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g)) {
@@ -3274,7 +3079,6 @@ pub(crate) fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
         .any(|o| o.trim().eq_ignore_ascii_case(a) && offers_round(o))
 }
 
-/// An ask answer that explicitly retries a pre-PR `impl` lane (trimmed, case-insensitive).
 fn is_retry_impl_answer(answer: &str) -> bool {
     answer.trim().eq_ignore_ascii_case(RETRY_IMPL_OPTION)
 }
@@ -3330,7 +3134,6 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     })
 }
 
-/// Additive schema migration for databases created before a column existed.
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -3386,8 +3189,6 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     })
 }
 
-/// Decode queue row column `idx`, stored as JSON. A corrupt value is an error, never an empty default: the next
-/// upsert of a defaulted entry would overwrite the stored state (workflow notes, blockers, failed heads).
 fn json_column<T: serde::de::DeserializeOwned>(idx: usize, raw: &str) -> rusqlite::Result<T> {
     serde_json::from_str(raw)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e)))
@@ -3421,11 +3222,8 @@ fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
     })
 }
 
-// Test-only helpers live at the end of the file: gatekeeper's test-sleeps gate treats every line after a file's
-// first `#[cfg(test)]` as test code.
 #[cfg(any(test, feature = "test-support"))]
 impl Store {
-    /// Moves `lane`'s last change and its nudge or (re)spawn `secs` into the past.
     pub(crate) fn lane_watch_backdate(&self, lane: &str, secs: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_watch SET changed_at = changed_at - ?2, since = since - ?2 WHERE lane = ?1",
@@ -3437,7 +3235,6 @@ impl Store {
 
 #[cfg(test)]
 impl Store {
-    /// Moves only `lane`'s last change `secs` into the past.
     pub(crate) fn lane_watch_backdate_silence(&self, lane: &str, secs: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_watch SET changed_at = changed_at - ?2 WHERE lane = ?1",
@@ -3466,7 +3263,6 @@ impl Store {
         Ok(())
     }
 
-    /// Open a query-only reader connection to the same database file, or `None` for `:memory:` stores.
     pub(crate) fn reader(&self) -> Result<Option<Self>> {
         let Some(path) = self.path() else {
             return Ok(None);

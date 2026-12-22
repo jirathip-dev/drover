@@ -19,11 +19,8 @@ fn stage_in_flight_and_terminal_are_disjoint() {
 fn stage_phase_projection_matches_the_fold() {
     let s: Stage = kani::any();
     let event: Class = kani::any();
-    // Only merged and closed stages leave the open phase.
     assert!((s.phase() == Phase::Open) == !s.is_terminal());
-    // `decide` waits on exactly the terminal stages.
     assert!(admits(s.phase(), Class::Other) == !s.is_terminal());
-    // A merged issue is only ever touched by an unland, never respawned.
     if s == Stage::Merged {
         assert!(admits(s.phase(), event) == (event == Class::Unland));
     }

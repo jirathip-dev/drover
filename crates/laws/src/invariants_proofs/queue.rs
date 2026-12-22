@@ -32,13 +32,11 @@ fn place_keeps_slots_and_permutes_the_queue() {
     place(&mut after);
 
     for (b, a) in before.iter().zip(after.iter()) {
-        // Idea slots stay idea slots; every other entry keeps its slot.
         assert!(b.rank.is_some() == a.rank.is_some());
         if b.rank.is_none() {
             assert!(a.id == b.id);
         }
     }
-    // Every original entry appears exactly once, carrying its own rank.
     for b in &before {
         let mut seen = 0;
         for a in &after {
@@ -62,9 +60,7 @@ fn place_sorts_ideas_stably() {
         if let Some(rank) = s.rank {
             if let Some(prev) = last {
                 if let Some(prank) = prev.rank {
-                    // No idea is placed after one it goes before.
                     assert!(!goes_before(rank, prank));
-                    // Ties keep queue order (ids are original positions).
                     if !goes_before(prank, rank) {
                         assert!(prev.id < s.id);
                     }

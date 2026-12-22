@@ -40,7 +40,6 @@ pub struct DriveReport {
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
 
-    /// A drive must check for live users before recovering a broken checkout. Return any recovery path.
     fn prepare_for_lane(
         &self,
         repo_name: &str,
@@ -51,11 +50,8 @@ pub trait WorktreeManager: Send + Sync {
     ) -> Result<(PathBuf, Option<PathBuf>)> {
         self.prepare(repo_name, cfg, issue, branch).map(|cwd| (cwd, None))
     }
-    /// Run `check_cmd` in `cwd` with `env` added; whether it passed, and its output tail.
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
 
-    /// [`Self::run_checks`] holding the heavy command `lease` file: a real check inherits it so the reservation
-    /// outlives drover until the check exits. Default: ignore the lease, for managers that start no process.
     fn run_checks_leased(
         &self,
         cwd: &Path,
@@ -66,10 +62,8 @@ pub trait WorktreeManager: Send + Sync {
         self.run_checks(cwd, check_cmd, env)
     }
 
-    /// The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
 
-    /// [`BranchFacts`] for each open PR head, keyed by head SHA. Default: none known.
     fn branch_facts(
         &self,
         _repo_name: &str,
@@ -79,13 +73,10 @@ pub trait WorktreeManager: Send + Sync {
         Ok(HashMap::new())
     }
 
-    /// Return true only when these exact commits are known to merge cleanly without touching a checkout.
     fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
         false
     }
 
-    /// The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
-    /// Default: none, so the part applies its rules to no measured rows.
     fn ratchet_lab(
         &self,
         _cfg: &RepoConfig,
@@ -95,7 +86,6 @@ pub trait WorktreeManager: Send + Sync {
         None
     }
 
-    /// Merge `origin/<integration>` into the PR branch at `head` and push it. Default: nothing to do.
     fn update(
         &self,
         _repo_name: &str,
@@ -107,7 +97,6 @@ pub trait WorktreeManager: Send + Sync {
         Ok(UpdateOutcome::UpToDate)
     }
 
-    /// Update a checkout that drive already prepared, with the original hook for custom managers.
     fn update_prepared(
         &self,
         repo_name: &str,
@@ -120,32 +109,26 @@ pub trait WorktreeManager: Send + Sync {
         self.update(repo_name, cfg, issue, branch, head)
     }
 
-    /// The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
     fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
         Ok(None)
     }
 
-    /// Existing local worktree path for `issue`, if known, without running git or network commands.
     fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
         None
     }
 
-    /// Delete remote branch `branch`; a branch that is already gone is fine. Default: nothing to do.
     fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
         Ok(())
     }
 
-    /// Current `HEAD` commit SHA in `cwd`, if verifiable. Default: `None` for non-git test managers.
     fn checked_out_head(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<String>> {
         Ok(None)
     }
 
-    /// Local branch at publication time. A detached Git HEAD has an empty branch name.
     fn checked_out_branch(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<String>> {
         Ok(None)
     }
 
-    /// Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
     fn is_dirty(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<bool>> {
         Ok(None)
     }
@@ -163,7 +146,6 @@ fn lane_blocks_worktree_repair(lane: &LaneInfo, repo_name: &str, issue: u64, wt:
 
 impl WorktreeManager for GitWorktreeManager {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
-        // Callers without a LaneRunner may prepare a healthy checkout but cannot establish idleness.
         let (paths, _) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |_, change| {
             anyhow::ensure!(change != Change::Repair, "worktree repair requires a live lane check");
             Ok(())
@@ -180,7 +162,6 @@ impl WorktreeManager for GitWorktreeManager {
         lanes: &dyn LaneRunner,
     ) -> Result<(PathBuf, Option<PathBuf>)> {
         let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt, change| {
-            // Re-list right before moving anything. An unavailable Shed is not evidence of idleness.
             let what = match change {
                 Change::Repair => "repair",
                 Change::Move => "move",
@@ -304,11 +285,7 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
     false
 }
 
-/// Strictly match an OPEN same-repo PR to an issue:
-/// 1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
-/// 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
-/// 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
-/// 4. Exact `#<N>` token in title (word-bounded; never arbitrary PR body mentions).
+/// Strictly match an OPEN same-repo PR to an issue: 1.
 #[must_use]
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
     let open_prs: Vec<&HostPr> = prs
@@ -341,12 +318,10 @@ pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
         .map(|p| (*p).clone())
 }
 
-/// Closing keywords that link a PR to an issue (case-insensitive, word-bounded).
 const CLOSING_KEYWORDS: [&str; 9] = [
     "closes", "closed", "close", "fixes", "fixed", "fix", "resolves", "resolved", "resolve",
 ];
 
-/// Extract issue numbers linked by `Closes/Fixes/Resolves #N` (and past/base tenses) in `text`.
 #[must_use]
 pub(crate) fn closing_issues(text: &str) -> Vec<u64> {
     let bytes = text.as_bytes();
@@ -396,15 +371,11 @@ pub(crate) fn closing_issues(text: &str) -> Vec<u64> {
     out
 }
 
-/// Best-effort issue number linked to `pr`: authoritative `pr.issue`, else the first `Closes/Fixes/Resolves #N`
-/// in `pr.body`.
 #[must_use]
 pub(crate) fn pr_linked_issue(pr: &HostPr) -> Option<u64> {
     pr.issue.or_else(|| closing_issues(&pr.body).into_iter().next())
 }
 
-/// Whether `pr` explicitly links `issue` via `pr.issue == Some(issue)` or `Closes/Fixes/Resolves #<issue>` in body.
-/// Rejects any PR explicitly owned by a different issue (`pr.issue == Some(other)`).
 #[must_use]
 pub(crate) fn pr_links_issue(pr: &HostPr, issue: u64) -> bool {
     if let Some(linked) = pr.issue {
@@ -421,15 +392,10 @@ fn is_pr_tracked_by_other(issue: u64, pr: &HostPr, entries: &[QueueEntry]) -> bo
     })
 }
 
-/// Whether `pr` is on `entry`'s own implementation branch (`entry.workflow.impl_branch` or `drover/issue-<N>`).
 fn is_own_impl_branch(entry: &QueueEntry, pr: &HostPr) -> bool {
     pr.head_branch == default_impl_branch(entry)
 }
 
-/// Consistent PR eligibility guard applied on first adoption and on every subsequent tick:
-/// open, verified same-repo, targeting `cfg.integration`, non-spike, draft-eligible (for external branches;
-/// PRs on the issue's own impl branch are always eligible even as drafts), not declined by the owner,
-/// and not already tracked by another active queue item.
 fn is_pr_eligible_for_entry(entry: &QueueEntry, cfg: &RepoConfig, pr: &HostPr, entries: &[QueueEntry]) -> bool {
     pr.state.eq_ignore_ascii_case("open")
         && pr.same_repo
@@ -440,8 +406,6 @@ fn is_pr_eligible_for_entry(entry: &QueueEntry, cfg: &RepoConfig, pr: &HostPr, e
         && !is_pr_tracked_by_other(entry.issue, pr, entries)
 }
 
-/// Open eligible same-repo PRs targeting `cfg.integration` that link `entry.issue` (`pr.issue == Some(issue)` or
-/// `Closes/Fixes/Resolves #N`), excluding spike branches, declined PRs, and PRs tracked by another active queue item.
 #[must_use]
 pub(crate) fn auto_adopt_candidates<'a>(
     entry: &QueueEntry,
@@ -457,9 +421,6 @@ pub(crate) fn auto_adopt_candidates<'a>(
     out
 }
 
-/// Match an eligible open PR for `entry` outside the first-adoption ask path.
-/// When `entry.workflow.skip_auto_adopt` is set (owner chose "Start fresh"), only a new non-declined PR on
-/// `default_impl_branch(entry)` (the persisted fresh branch or `drover/issue-<N>`) can match.
 fn match_eligible_pr_for_entry(
     entry: &QueueEntry,
     cfg: &RepoConfig,
@@ -505,9 +466,6 @@ const DEFAULT_AUTO_ADOPT_DRAFT_AUTHORS: &[&str] = &[
     "antigravity-acp",
 ];
 
-/// Whether a single matched PR is eligible for automatic adoption on first `impl` spawn:
-/// ready PRs are always eligible; draft PRs are eligible only when owned by the owner, the repo's configured
-/// `agent`, or an author in `cfg.auto_adopt_draft_authors` (defaulting to [`DEFAULT_AUTO_ADOPT_DRAFT_AUTHORS`]).
 #[must_use]
 pub(crate) fn is_auto_adopt_eligible(pr: &HostPr, cfg: &RepoConfig) -> bool {
     if !pr.draft {
@@ -557,23 +515,16 @@ fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
     }
 }
 
-/// Max characters of a pre-impl stage's notes kept for the issue comment and impl prompt.
 const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 
-/// `workflow.notes` key holding the `## Not fixed` refs of the architect lane's whole output, parsed before its notes
-/// are cut to [`STAGE_NOTES_MAX_CHARS`]: a section near the top of a long note must still keep those children open.
 pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
 
-/// `workflow.notes` key holding the findings of the last failed review, verify or check run, for the next fix prompt.
 pub(crate) const LAST_FAILURE_NOTE: &str = "last_failure";
 
-/// `workflow.notes` key holding the head SHA [`LAST_FAILURE_NOTE`] was found at.
 pub(crate) const LAST_FAILURE_HEAD_NOTE: &str = "last_failure_head";
 
-/// Max characters of a failed review's output kept as its findings.
 const FINDINGS_MAX_CHARS: usize = 3000;
 
-/// Keep `findings` (what failed at `head`) for the next fix round.
 pub(crate) fn record_findings(entry: &mut QueueEntry, head: Option<&str>, findings: &str) {
     if findings.trim().is_empty() {
         return;
@@ -596,8 +547,6 @@ fn clear_findings(entry: &mut QueueEntry) {
     entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
 }
 
-/// The fix-prompt section quoting the findings recorded at `head`. Findings from another head are stale (a later
-/// push was already checked or reviewed again), so they are left out.
 pub(crate) fn findings_section(entry: &QueueEntry, head: &str) -> String {
     let Some(findings) = entry.workflow.notes.get(LAST_FAILURE_NOTE) else {
         return String::new();
@@ -616,7 +565,6 @@ pub(crate) fn findings_section(entry: &QueueEntry, head: &str) -> String {
     )
 }
 
-/// What every lane spawned for one repo shares.
 pub(crate) struct LaneCtx<'a> {
     pub(crate) repo_name: &'a str,
     pub(crate) cfg: &'a RepoConfig,
@@ -627,7 +575,6 @@ pub(crate) struct LaneCtx<'a> {
     accounts: LaneAccounts<'a>,
 }
 
-/// Parameters for [`LaneCtx::claim_and_spawn`].
 pub(crate) struct SpawnRequest<'a> {
     pub(crate) expected_stage: IssueStage,
     pub(crate) target_stage: IssueStage,
@@ -662,7 +609,6 @@ impl LaneCtx<'_> {
         Ok(cwd)
     }
 
-    /// Repo conventions, host tools for `role`, and fleet policy, as a prompt section.
     pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
         format!(
             "{}{}{}",
@@ -672,7 +618,6 @@ impl LaneCtx<'_> {
         )
     }
 
-    /// Spawn the `role` lane for `issue`; reviewer roles use the review agent/model/effort. Returns the lane name.
     fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
         let cfg = self.cfg;
         let (agent, model, effort) = if reviewer {
@@ -712,13 +657,6 @@ impl LaneCtx<'_> {
         Ok(name)
     }
 
-    /// Atomically claim `entry` (`expected_stage -> target_stage`), spawn its Shed lane, and commit `entry` +
-    /// optional event in one transaction.
-    ///
-    /// - Returns `Ok(None)` without calling Shed if `entry` was concurrently parked, removed, changed stage, changed
-    ///   PR identity/head, given an open ask, given an unresolved blocker, or already has a lane.
-    /// - Rolls back the claim to `expected_stage` if spawning fails.
-    /// - Closes the newly spawned lane if the row was concurrently removed while Shed was spawning it (or on DB error).
     pub(crate) fn claim_and_spawn<S: std::hash::BuildHasher>(
         &self,
         entry: &mut QueueEntry,
@@ -758,7 +696,6 @@ impl LaneCtx<'_> {
         };
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
-        // The spawn transaction transfers the saved retry count into the new watch.
         entry.workflow.stall_retry = None;
         entry.updated_at = Store::now_ts();
         prepare_commit(entry);
@@ -787,8 +724,6 @@ impl LaneCtx<'_> {
     }
 }
 
-/// The impl prompt's Anvil PR step: `anvil prs create`, or the same fields sent by `POST`
-/// to `/api/v1/repos/{repo}/prs`, with `"issue": <N>` so Anvil links the PR to its issue.
 pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue: u64) -> String {
     let base = cfg
         .api_url
@@ -811,7 +746,6 @@ pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue:
     )
 }
 
-/// How a lane changes its PR's body: drive pushes the file before the next check run.
 fn pr_body_howto() -> String {
     format!(
         "To set or refresh the PR body (for example a new head sha after a push), write the whole \
@@ -823,7 +757,6 @@ fn pr_body_howto() -> String {
     )
 }
 
-/// Both ordinary fixes and merge-conflict repairs must leave evidence for the final push.
 fn fix_handoff(branch: &str, integration: &str) -> String {
     let body = pr_body::LANE_BODY;
     let check = crate::needs::gatekeeper_check_cmd();
@@ -853,7 +786,6 @@ fn review_guidance(round: u32, max_rounds: u32) -> String {
     )
 }
 
-/// The default implementation branch for `entry`: its persisted fresh branch if allocated, else `drover/issue-<N>`.
 pub(crate) fn default_impl_branch(entry: &QueueEntry) -> String {
     entry
         .workflow
@@ -869,10 +801,6 @@ fn pr_branch(matched_pr: Option<&HostPr>, entry: &QueueEntry) -> String {
         .unwrap_or_else(|| default_impl_branch(entry))
 }
 
-/// Resolve the branch for an `impl` lane. If a PR is already tracked or matched, reuse its branch.
-/// Otherwise prefer `default_impl_branch(entry)`, allocating a distinct `drover/issue-<N>-fresh-<k>`
-/// branch when the candidate is occupied by an existing open/declined PR, another active queue entry,
-/// or an existing remote branch on a first fresh spawn (so "Start fresh" never pushes over a declined PR).
 fn resolve_impl_branch(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -929,17 +857,14 @@ fn diff_excerpt(host: &dyn RepoHost, pr_number: u64) -> String {
         .collect()
 }
 
-/// Keep the last `max` characters of `text`, trimmed.
 fn tail_chars(text: &str, max: usize) -> String {
     let trimmed = text.trim();
     let skip = trimmed.chars().count().saturating_sub(max);
     trimmed.chars().skip(skip).collect()
 }
 
-/// Prefix of the `waiting` text of an issue whose merge a `drover land pause` holds.
 pub(crate) const LAND_HOLD_WAIT: &str = "landing paused";
 
-/// The `waiting` text of an issue ready to merge while `hold` stands.
 pub(crate) fn land_hold_wait_reason(hold: &LandHold) -> String {
     let scope = if hold.scope == FLEET_SCOPE {
         "fleet-wide"
@@ -953,7 +878,6 @@ pub(crate) fn land_hold_wait_reason(hold: &LandHold) -> String {
     }
 }
 
-/// Notes from finished pre-impl stages, as an impl-prompt section.
 fn stage_notes_section(entry: &QueueEntry) -> String {
     let mut out = String::new();
     for stage in PreImplStage::ALL {
@@ -965,7 +889,6 @@ fn stage_notes_section(entry: &QueueEntry) -> String {
     out
 }
 
-/// The owner's `drover amend` notes, as a prompt section; they override the issue text where the two disagree.
 pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
     entry
         .workflow
@@ -976,8 +899,6 @@ pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
         .map_or_default(|n| format!("\n## Owner amendments (these override the issue text)\n{n}\n"))
 }
 
-/// Close a merged issue on the host. A failure does not stop the merge bookkeeping, but it is logged as a
-/// `close-issue-failed` event and a report line so the still-open issue is visible.
 pub(crate) fn close_issue_best_effort(
     host: &dyn RepoHost,
     store: StoreAccess<'_>,
@@ -1003,8 +924,6 @@ pub(crate) fn close_issue_best_effort(
     Ok(())
 }
 
-/// Best-effort attach the host issue's labels onto a `"merged"` event payload so drover's event log
-/// can identify fixed bug/`repro` issues without calling the host later.
 fn attach_issue_labels(host: &dyn RepoHost, issue: u64, data: &mut serde_json::Value) {
     if let Ok(hi) = host.get_issue(issue) {
         if !hi.labels.is_empty() {
@@ -1015,7 +934,6 @@ fn attach_issue_labels(host: &dyn RepoHost, issue: u64, data: &mut serde_json::V
     }
 }
 
-/// Record a finished review (stage 0) or verify (stage 1) lane's verdict.
 fn record_fail_verdict(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str, findings: &str) {
     let head = entry.head_sha.clone();
     if let Some(sha) = &head {
@@ -1094,10 +1012,6 @@ fn harvest_verdict(
     Ok(())
 }
 
-/// Count a stage lane (design, architect, review, verify) that ended without its result as a failed round.
-///
-/// The stage stays where it is, so the next tick spawns the lane again; once `max_rounds` attempts are spent the
-/// issue waits on an owner ask instead of respawning forever. Retrying from that ask allows one more attempt.
 #[allow(
     clippy::too_many_arguments,
     reason = "escalation helper updates store, entry, report, and newly opened asks"
@@ -1148,14 +1062,6 @@ fn count_failed_lane_round(
     Ok(())
 }
 
-/// Record a finished design/architect lane: mark the stage done, keep its notes, and post them on the issue.
-///
-/// With `approve` (`approve_pre_impl`), the issue then waits on an owner approval ask carrying the stage's notes and
-/// the `docs/design/*.png` mockups found in the lane's worktree `cwd`; the next stage only runs once it is approved.
-///
-/// A lane whose output could not be read, or was empty, leaves the stage undone (a `stage-empty` event) and counts
-/// as a failed round (see [`count_failed_lane_round`]): an impl lane must never start without the notes, and a
-/// rethink issue's children must never be closed on a design nobody wrote.
 fn apply_pre_impl_notes(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str, out: &str) -> String {
     if entry.stage == IssueStage::Architect {
         let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out]).into_iter().collect();
@@ -1251,10 +1157,8 @@ fn harvest_pre_impl(
     Ok(())
 }
 
-/// Most characters of a stage's notes quoted on its approval ask; the full notes are on the issue.
 const APPROVAL_SUMMARY_MAX_CHARS: usize = 2_000;
 
-/// Atomically persist `entry`'s finished `stage` and pause it on the owner approval ask with mockups attached.
 #[allow(
     clippy::too_many_arguments,
     reason = "approval ask helper updates store, entry, report, and newly opened asks"
@@ -1306,15 +1210,10 @@ fn open_stage_approval(
     Ok(())
 }
 
-/// An `impl` lane exiting in fewer than this many seconds without opening a PR is treated as a quick crash and
-/// backed off before respawning so transient infra failures do not burn all attempts immediately.
 pub(crate) const IMPL_FAST_EXIT_SECS: i64 = 120;
 
-/// Exponential backoff delays (seconds) for quick pre-PR `impl` exits: 30s -> 1m -> 2m -> 5m (capped).
 pub(crate) const IMPL_RETRY_BACKOFF_SECS: [i64; 4] = [30, 60, 120, 300];
 
-/// Backoff delay (seconds) for `attempts` quick pre-PR `impl` exits, or `None` when the lane ran at least
-/// [`IMPL_FAST_EXIT_SECS`] (not a quick crash).
 #[must_use]
 pub(crate) fn impl_retry_backoff_secs(attempts: u32, elapsed_secs: Option<i64>) -> Option<i64> {
     if attempts == 0 || elapsed_secs.is_some_and(|e| e >= IMPL_FAST_EXIT_SECS) {
@@ -1325,9 +1224,6 @@ pub(crate) fn impl_retry_backoff_secs(attempts: u32, elapsed_secs: Option<i64>) 
     IMPL_RETRY_BACKOFF_SECS.get(idx).copied()
 }
 
-/// Reliable terminal-state timestamp (unix seconds) for a finished lane, or `None` when the exit time is unknown or
-/// unreliable (for example a lost process reaped after a Shed restart without an exit status, or an `asleep` session
-/// whose `since` records hibernation rather than turn completion).
 #[must_use]
 fn impl_terminal_ts(lane: &LaneInfo) -> Option<i64> {
     match lane.state.as_str() {
@@ -1337,9 +1233,6 @@ fn impl_terminal_ts(lane: &LaneInfo) -> Option<i64> {
     }
 }
 
-/// Host PR snapshot for a single drive tick, refreshed once after Shed's lane listing before any pre-PR `impl`
-/// failure or escalation is recorded against potentially stale PR data. Also caches direct `get_pr` lookups for
-/// tracked PRs outside the host's bounded `list_prs` page.
 struct PrSnapshot<'a> {
     host: &'a dyn RepoHost,
     cfg: &'a RepoConfig,
@@ -1349,8 +1242,6 @@ struct PrSnapshot<'a> {
 }
 
 impl PrSnapshot<'_> {
-    /// Return PR `pr_number` from the snapshot, fetching it directly via `host.get_pr` if it was outside the
-    /// bounded `list_prs` page. Caches both hits and failures for the remainder of the tick.
     fn lookup_tracked_pr(&mut self, pr_number: u64) -> std::result::Result<HostPr, String> {
         if let Some(pr) = self.prs.iter().find(|p| p.number == pr_number) {
             return Ok(pr.clone());
@@ -1358,7 +1249,6 @@ impl PrSnapshot<'_> {
         if let Some(err) = self.failed_lookups.get(&pr_number) {
             return Err(err.clone());
         }
-        // A host answer naming another PR is not the tracked PR: never adopt its number, state or merge.
         let found = self.host.get_pr(pr_number).and_then(|pr| {
             if pr.number == pr_number {
                 Ok(pr)
@@ -1393,8 +1283,6 @@ impl PrSnapshot<'_> {
         Ok(match_eligible_pr_for_entry(entry, self.cfg, &self.prs, entries).is_some())
     }
 
-    /// Check whether `entry` has an open PR, refreshing from the host once after `list_lanes` before treating an
-    /// `impl` lane as having ended without opening a PR.
     fn has_open_pr_for_impl_harvest(&mut self, entry: &QueueEntry, entries: &[QueueEntry]) -> Result<bool> {
         if self.has_open_pr(entry, entries)? {
             return Ok(true);
@@ -1409,10 +1297,6 @@ impl PrSnapshot<'_> {
     }
 }
 
-/// Update pre-PR `impl` retry counters and backoff when an `impl` lane finishes without opening a PR.
-/// Uses `ended_at` (a reliable terminal-state timestamp) rather than harvest time so delayed harvests never bypass
-/// quick-crash backoff; unknown exit times (`None`) are handled conservatively with backoff.
-/// Returns `(escalation_prompt, backoff_secs)`.
 fn record_impl_no_pr(
     repo_name: &str,
     entry: &mut QueueEntry,
@@ -1451,8 +1335,6 @@ fn record_impl_no_pr(
     (None, backoff)
 }
 
-/// Record a finished `impl` or `fix` lane, escalating atomically with the queue update once `max_rounds` pre-PR
-/// impl attempts end without opening a PR.
 #[allow(
     clippy::too_many_arguments,
     reason = "harvest helper updates store, entry, PR snapshot, report, and newly opened asks"
@@ -1511,8 +1393,6 @@ fn harvest_impl_or_fix(
     Ok(())
 }
 
-/// Handle a tracked lane confirmed missing from Shed: scrub verify HARs if needed, clear the stale lane reference,
-/// and route `impl`/`fix` lanes through [`harvest_impl_or_fix`] so missing impl lanes obey retry limits and backoff.
 #[allow(
     clippy::too_many_arguments,
     reason = "missing-lane harvest helper threads context, store, host, worktrees, entry, PRs, and report"
@@ -1531,7 +1411,6 @@ fn harvest_missing_lane(
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
-    // Lane disappeared from shed — scrub/harvest any verify HARs before clearing stale reference so flow can recover.
     if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
         if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
             harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report);
@@ -1540,7 +1419,6 @@ fn harvest_missing_lane(
     entry.lane = None;
     entry.updated_at = Store::now_ts();
     if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
-        // Exit time is unknown for a vanished lane, so pass `None` to apply crash backoff conservatively.
         harvest_impl_or_fix(
             store,
             repo_name,
@@ -1560,8 +1438,6 @@ fn harvest_missing_lane(
     Ok(())
 }
 
-/// The `docs/design/*.png` files in worktree `cwd`, as sorted absolute paths. Symlinks are skipped, so a lane can
-/// never attach a file from outside its worktree. A lane with no (absolute) worktree path has none.
 fn design_images(cwd: &Path) -> Vec<String> {
     if !cwd.is_absolute() {
         return Vec::new();
@@ -1580,12 +1456,8 @@ fn design_images(cwd: &Path) -> Vec<String> {
     images
 }
 
-/// Where design and architect lanes leave mockup images for the stage approval ask, relative to the worktree.
 const DESIGN_IMAGES_DIR: &str = "docs/design";
 
-/// After `entry`'s PR merged: close or unblock a rethink issue's children (see [`crate::rethink::on_merged`]).
-/// A failure is reported, never fatal to the drive tick: the merge already happened. It marks `entry`
-/// [`crate::rethink::FOLLOW_THROUGH_PENDING`] instead, so the next tick retries it and its children stay blocked.
 #[allow(
     clippy::too_many_arguments,
     reason = "drive-loop helper threads the store, host and report it updates"
@@ -1654,8 +1526,6 @@ fn needs_branch_facts(cfg: &RepoConfig) -> bool {
         || (cfg.heavy && cfg.fast_path_max_bypasses > 0 && cfg.fast_path_max_files > 0)
 }
 
-/// [`BranchFacts`] per issue (paired with the `head_sha` they were computed for) for every queued issue with an
-/// open PR, when an update, overlap, or heavy fast-path rule is on.
 fn open_pr_facts(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -1688,8 +1558,6 @@ fn open_pr_facts(
         .collect()
 }
 
-/// Ensure `pr_facts` and `pr_files` reflect `matched_pr`'s current `head_sha` when update/overlap/fast-path rules
-/// are on, covering freshly auto-adopted PRs (e.g. body-only `Closes #N` matches) and PRs reloaded mid-tick.
 #[allow(
     clippy::too_many_arguments,
     reason = "branch-facts refresh helper updates per-issue facts and touched-file maps"
@@ -1730,7 +1598,6 @@ fn ensure_entry_branch_facts(
     }
 }
 
-/// Run a [`FlowAction::Update`]: move the entry to the pushed merge, or record the conflict the next fix round resolves.
 #[allow(
     clippy::too_many_arguments,
     reason = "update helper threads lane context, store, worktrees, entry, expected PR state, and report"
@@ -1827,10 +1694,6 @@ struct CheckoutSpec<'a> {
     require_clean: bool,
 }
 
-/// Verify that `cwd` checked out the exact PR `head_sha` (and is clean when `spec.require_clean` is set)
-/// before running checks or spawning review, verification, or fix lanes. Returns `Ok(true)` when verified (or
-/// when the test worktree manager has no git checkout), and `Ok(false)` after recording a wait reason when the
-/// checkout mismatches, is dirty, or cannot be verified.
 #[allow(
     clippy::too_many_arguments,
     reason = "checkout verification records wait state and report action on mismatch or dirty worktree"
@@ -1882,7 +1745,6 @@ fn verify_checkout(
     Ok(false)
 }
 
-/// Persist `reason` as the entry's wait reason (once) and report it.
 fn record_refusal(
     repo_name: &str,
     store: StoreAccess<'_>,
@@ -1991,11 +1853,6 @@ fn open_pr_adopt_ask(
     Ok(())
 }
 
-/// Resolve automatic PR adoption on an untracked `queued` issue's first `impl` candidate tick:
-/// - exact default-branch single match passes straight through,
-/// - multiple eligible matches open a `pr-adopt` owner ask,
-/// - a single eligible match atomically adopts the PR via [`Store::queue_adopt_pr_drive`],
-/// - otherwise falls back to an eligible open PR on `default_impl_branch(entry)`.
 #[allow(
     clippy::too_many_arguments,
     reason = "adoption helper coordinates lane context, snapshot, cap counter, and asks"
@@ -2102,7 +1959,6 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
     entry.pr_draft = pr.draft;
     entry.workflow.pr_head_branch = Some(pr.head_branch.clone());
     if pr_changed || ((head_changed || entry.head_sha.is_none()) && !lane_live) {
-        // PR or head moved — invalidate old review/verify evidence so a prior PASS never transfers.
         entry.last_verdict = None;
         entry.workflow.verify = None;
     }
@@ -2274,7 +2130,6 @@ fn pre_merge_aborted(
         || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
 }
 
-/// Record that `lane` of `repo` now holds a heavy slot (a no-op outside heavy repos).
 fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str, issue: u64) {
     if let Some(slots) = heavy {
         slots.take(HeavyHolder {
@@ -2286,9 +2141,6 @@ fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str,
     }
 }
 
-/// Tracks fast-path PRs that took a scarce heavy resource (a building slot, the overflow check pass or the
-/// daemon's check worker) in this tick so deferred higher-position items increment their anti-starvation counter
-/// only when actually bypassed.
 #[derive(Default)]
 struct HeavyTickTracker {
     fast_checks: Vec<(i64, u64)>,
@@ -2317,8 +2169,6 @@ impl HeavyTickTracker {
             .any(|&(pos, iss)| (pos, iss) > (entry.position, entry.issue))
     }
 
-    /// Only an actual repair grant counts. Credit just the first eligible implementation
-    /// that missed a slot, so one grant cannot turn the whole backlog into priority work.
     fn missed_builds(&mut self, entry: &QueueEntry, share_with_repairs: bool) -> u32 {
         if share_with_repairs {
             std::mem::take(&mut self.repairs_since_impl)
@@ -2436,9 +2286,6 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
     classify_heavy_action(&decided, planned_entry.round, fast_path_pr, plan.cfg.prefer_open_prs())
 }
 
-/// Use the existing fast-path and anti-starvation order within each pool. When
-/// overflow is enabled, start ready lanes across the fleet before a synchronous
-/// check ties up the drive lock. Keep only issue IDs across turn boundaries.
 fn plan_heavy_entries(
     entries: &[QueueEntry],
     plan: &HeavyPlanCtx<'_>,
@@ -2515,7 +2362,6 @@ fn record_open_prs_snapshot(out: Option<&mut Option<Vec<HostPr>>>, prs: Vec<Host
     }
 }
 
-/// Keep only tracked, finished lanes for normal harvesting. Orphans have no queue row to consume their result.
 fn paused_entries(
     repo: &str,
     cfg: &RepoConfig,
@@ -2556,14 +2402,10 @@ fn paused_entries(
     Ok(())
 }
 
-/// One repo's place in the fleet round robin. A successful spawn is recorded even
-/// if a later entry fails, so the next repo still sees any serial lock it took.
 #[derive(Default)]
 pub(crate) struct DriveTurn {
     pub(crate) background: bool,
     pub(crate) checking: Option<checks::Reservation>,
-    /// This repo's most recently retried errored check, so retries rotate past it instead of restarting in queue
-    /// order. Kept per repository by the worker, so fresh or other repos' checks in between do not reset it.
     pub(crate) retry_cursor: Option<u64>,
     pub(crate) request: Option<checks::Check>,
     check_pass: bool,
@@ -2585,8 +2427,6 @@ impl DriveTurn {
         !self.deferred_checks.is_empty() || !self.retry_checks.is_empty()
     }
 
-    /// Ready checks first, then those whose worker errored, so one broken check cannot starve the rest.
-    /// Errored checks start after the last one the worker tried, so each gets its turn.
     fn next_check_pass(&mut self) -> VecDeque<u64> {
         self.check_pass = true;
         if self.deferred_checks.is_empty() {
@@ -2630,9 +2470,6 @@ impl DriveTurn {
 
 const SERIAL_WAIT: &str = "serial lock busy";
 
-/// Everything that must survive a turn boundary. Harvest, host lookups and local
-/// priority planning happen once per tick. Each remaining issue is reloaded just
-/// before its decision, as it is on a single-repo drive.
 struct PendingDrive {
     remaining: VecDeque<u64>,
     prs: Vec<HostPr>,
@@ -2648,10 +2485,6 @@ struct PendingDrive {
     report: DriveReport,
 }
 
-/// Drive `repo_name`, acquiring `store` only around SQLite operations so slow checks, git, shed, and host HTTP calls
-/// never block concurrent API writes. Newly opened asks are appended to `opened_asks` so the caller can push them
-/// without diffing `list_asks` across concurrent writes. A `None` report means this repo
-/// yielded for a peer or the check pass. Resume with the same `turn` and fleet budget.
 #[allow(
     clippy::too_many_arguments,
     reason = "orchestration core threads store access, host, lanes, worktrees, and context"
@@ -2752,14 +2585,11 @@ pub(crate) fn drive_repo_with_context(
         }
 
         let harvest_entries = entries.clone();
-        // Harvest finished lanes (review, impl, fix) before making new decisions.
         for entry in &mut entries {
             let Some(lane_name) = entry.lane.clone() else {
                 continue;
             };
             let Some(lane) = lane_by_name.get(&lane_name) else {
-                // Only clear/account for a missing lane when Shed actually answered; a listing failure leaves tracked
-                // lanes untouched so an outage never counts as disappearance or triggers a duplicate respawn.
                 if lanes_known {
                     harvest_missing_lane(
                         repo_name,
@@ -2782,22 +2612,16 @@ pub(crate) fn drive_repo_with_context(
                 continue;
             }
             let tail_lines = harvest_tail_lines(entry.stage);
-            // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
             let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
             let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
                 design_images(&PathBuf::from(&lane.cwd))
             } else {
                 Vec::new()
             };
-            // Refresh PRs before closing a finished `impl` lane so a host outage leaves the Shed lane and its terminal
-            // timestamp intact for the next tick.
             if entry.stage == IssueStage::Impl {
                 pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
             }
-            // Close the lane before opening any ask or saving the queue entry so Shed I/O never sits between an
-            // opened ask and its `WaitingAsk` queue update.
             if cfg.paused {
-                // A transient read failure must not consume a verdict or stage note that is still available.
                 if read.is_err() && lane.state != "gone" && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix) {
                     continue;
                 }
@@ -2894,12 +2718,10 @@ pub(crate) fn drive_repo_with_context(
             }
         }
 
-        // Keep completed verdicts and stage notes, but never nudge, spawn, check or land while paused.
         if cfg.paused {
             return Ok(Some(report));
         }
 
-        // Live lanes: move rate-limited ones to an account with headroom, nudge or respawn silent ones (#23).
         let watch = Watch {
             repo_name,
             cfg,
@@ -2912,17 +2734,14 @@ pub(crate) fn drive_repo_with_context(
         };
         watch_lanes(&watch, &mut entries, &lane_by_name, &mut report, opened_asks)?;
         spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
-        // Read after harvest and watch, so an ask either opened this tick holds its issue in this tick's decision.
         let open_asks = store.with(|s| s.list_asks(Some(repo_name), true))?;
 
-        // Retry rethink follow-through that failed on an earlier tick.
         for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
             if let Some(pr_number) = entry.pr_number {
                 close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
             }
         }
 
-        // A merged rethink issue with follow-through still pending is not done yet: its children stay blocked.
         let done_issues: HashSet<u64> = if entries.iter().any(|e| !e.blocked_by.is_empty()) {
             store.with(|s| s.queue_done_issue_numbers(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?
         } else {
@@ -2937,7 +2756,6 @@ pub(crate) fn drive_repo_with_context(
         let in_flight = count_in_flight(&entries);
 
         let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
-        // Hydrate any tracked PRs that aren't in the open-PR list (e.g. merged/closed) before computing branch facts.
         for entry in &entries {
             if let Some(n) = tracked_pr_to_hydrate(entry, &asked) {
                 drop(pr_snapshot.lookup_tracked_pr(n));
@@ -3041,9 +2859,6 @@ pub(crate) fn drive_repo_with_context(
         {
             continue;
         }
-        // Reload fresh entry and open-ask flag from one SQLite snapshot so a concurrent `answer_ask` can never
-        // split the two reads (stale `entry` with `open_ask = false`), and concurrent edits or rethink
-        // follow-through on earlier entries are never clobbered.
         let Some((mut fresh, open_ask)) = store.with(|s| s.queue_get_with_open_ask(repo_name, issue))? else {
             continue;
         };
@@ -3067,7 +2882,6 @@ pub(crate) fn drive_repo_with_context(
 
         let first_impl_candidate = is_first_impl_candidate(entry);
 
-        // A spike never has a PR: one that mentions the issue is not its own, and must not move it on.
         let mut matched_pr = if is_spike {
             None
         } else if let Some(n) = entry.pr_number {
@@ -3098,7 +2912,6 @@ pub(crate) fn drive_repo_with_context(
         };
 
         let pre_impl = if !hold_wait && pre_impl_enabled && !is_spike && matched_pr.is_none() && !lane_live {
-            // Without the labels drover can't tell whether a stage applies: wait, never skip it and start impl.
             match host.get_issue(entry.issue) {
                 Ok(issue) => next_pre_impl_stage(&cfg.roles, &cfg.role_labels, &issue.labels, &entry.workflow.done),
                 Err(e) => {
@@ -3180,8 +2993,6 @@ pub(crate) fn drive_repo_with_context(
             &mut pr_files,
         );
 
-        // Parked issues and issues with an open ask always resolve to `FlowAction::Wait`; skip host lookups so we
-        // don't hold a stale snapshot across network I/O.
         let checks = match &matched_pr {
             Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
                 pr_body::status(cfg, host, worktrees, entry, pr, lane_live || !lanes_known)
@@ -3204,8 +3015,6 @@ pub(crate) fn drive_repo_with_context(
             now: Store::now_ts(),
         };
 
-        // Only probe when a green PR would otherwise advance to review or its preparatory update.
-        // Keep heavy priority based on files, and let the same decision rules report the actual blocker.
         if cfg.serialize_overlaps
             && checks == CheckState::Pass
             && matches!(
@@ -3223,7 +3032,6 @@ pub(crate) fn drive_repo_with_context(
             });
         }
 
-        // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
         let fast_path_pr = is_heavy_fast_path_pr(
             heavy.as_deref(),
             matched_pr.as_ref(),
@@ -3450,18 +3258,14 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
-                // A check whose worker errored goes after every other ready check in this repo.
                 if turn.background && !turn.retry_pass && checks::is_errored(entry) {
                     turn.retry_checks.push_back(entry.issue);
                     continue;
                 }
-                // Publication would reject a result against another base, so never spend the worker on it.
                 if let Some(reason) = checks::base_refusal(cfg, pr_number, matched_pr.as_ref()) {
                     record_refusal(repo_name, store, entry, &expected_pr, &reason, &mut report)?;
                     continue;
                 }
-                // Share the daemon's one local worker across all repos. Revisit waiting checks in
-                // scheduler order after giving every ready non-check action a chance.
                 if turn.checking.is_some() && cfg.check_cmd.is_some() {
                     checks::wait(store, entry, &expected_pr, checks::WORKER_WAIT, &heavy_tracker)?;
                     continue;
@@ -3490,7 +3294,6 @@ pub(crate) fn drive_repo_with_context(
                 else {
                     continue;
                 };
-                // Publication compares the local branch, so a detached or foreign checkout must wait here.
                 if let Some(reason) = checks::branch_refusal(cfg, worktrees, &cwd, pr_number, &branch) {
                     record_refusal(repo_name, store, entry, &expected_pr, &reason, &mut report)?;
                     continue;
@@ -3503,7 +3306,6 @@ pub(crate) fn drive_repo_with_context(
                         record_refusal(repo_name, store, entry, &expected_pr, reason, &mut report)?;
                         continue;
                     }
-                    // No local check_cmd configured — mark status pass so review can proceed.
                     drop(host.post_commit_status(&head_sha, "success", "drover/checks", "no check_cmd configured"));
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
@@ -3538,8 +3340,6 @@ pub(crate) fn drive_repo_with_context(
                 }
                 yield_after_check = heavy.as_deref().is_some_and(HeavySlots::allows_overflow);
                 let consumed_overflow_check = heavy.as_deref_mut().is_some_and(HeavySlots::record_check_run);
-                // A fast-path check bypasses older checks whether it took a free slot or the overflow pass: either
-                // way it holds the daemon's one worker ahead of them.
                 record_heavy_fast_check(&mut heavy_tracker, fast_path_pr, entry);
                 let Some(pr) = matched_pr.as_ref() else {
                     continue;
@@ -3615,7 +3415,6 @@ pub(crate) fn drive_repo_with_context(
                     (pr_number, head_sha),
                     &mut report,
                 )?;
-                // Keep this tick's shared-file prediction, but never clear a hold using an old head.
                 pr_facts.remove(&entry.issue);
             }
             FlowAction::SpawnReview { pr_number, head_sha } => {
@@ -3867,8 +3666,6 @@ pub(crate) fn drive_repo_with_context(
                 })?;
                 let merge = match pre_merge {
                     PreMerge::Hold(hold) => {
-                        // `drover land pause`: the PR is ready, only the merge waits. The grant is re-earned at the
-                        // then-current head once landing resumes.
                         let reason = land_hold_wait_reason(&hold);
                         if entry.waiting.as_deref() != Some(reason.as_str()) {
                             entry.waiting = Some(reason);
@@ -3885,8 +3682,6 @@ pub(crate) fn drive_repo_with_context(
                     }
                 };
                 if let Err(err) = merge {
-                    // Only an uncertain outcome keeps the merge intent, so a lost response can still be
-                    // confirmed. A definite refusal voids it: a later manual merge is not Drover's landing.
                     let uncertain = err.downcast_ref::<MergeDeferred>().map(|d| d.0.clone());
                     let cleared = uncertain.is_none() && entry.workflow.pending_merge.take().is_some();
                     let deferred = uncertain.or_else(|| err.downcast_ref::<MergeRefused>().map(|r| r.0.clone()));
@@ -3918,8 +3713,6 @@ pub(crate) fn drive_repo_with_context(
                     if cleared {
                         store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                     }
-                    // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
-                    // logs nothing until the issue moves on.
                     let wait = if turn.serial_busy {
                         turn.waiting.serial = true;
                         Some(SERIAL_WAIT.to_string())
@@ -3947,7 +3740,6 @@ pub(crate) fn drive_repo_with_context(
                         })?;
                     }
                     if let Some(wait) = wait {
-                        // The merge is retried next tick; the rebase lane waits for a slot like any fix lane.
                         if entry.waiting.as_ref() != Some(&wait) {
                             entry.waiting = Some(wait.clone());
                             entry.updated_at = Store::now_ts();
@@ -4058,8 +3850,6 @@ pub(crate) fn drive_repo_with_context(
     Ok(Some(report))
 }
 
-/// Scrub verify and explore HAR folders for `cwd`, run HAR safety/pathology analysis, and file deduped findings.
-/// Errors are logged to `report.actions` so one bad HAR or host failure never aborts a drive pass.
 pub(crate) fn harvest_verify_hars(
     repo_name: &str,
     cfg: &RepoConfig,
@@ -4104,8 +3894,6 @@ pub(crate) fn harvest_verify_hars(
     }
 }
 
-/// File deduped HAR findings, record human-readable action notes (and any errors) in `report`, and return
-/// the dedupe keys of findings that were successfully delivered (filed, deduped, or held locally).
 fn file_har_findings_for_drive(
     repo_name: &str,
     cfg: &RepoConfig,

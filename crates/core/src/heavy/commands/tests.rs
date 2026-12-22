@@ -47,9 +47,6 @@ fn pool<'a>(cfg: &'a Config, name: &str) -> Result<&'a Pool> {
     cfg.repo(name)?.command_pool.as_ref().context("pool expected")
 }
 
-/// Waits up to five seconds for `pool` to list exactly `count` entries, then returns its last snapshot. A dropped
-/// permit only closes its lease, and a child another thread is forking inherits even close-on-exec descriptors
-/// until it execs, so cleanup of a released entry is eventual. Capacity and admission assertions stay immediate.
 fn settle(pool: &Pool, count: usize) -> Result<Vec<Command>> {
     let settled = crate::lockfile::wait_within(Duration::from_secs(5), || -> Result<Option<Vec<Command>>> {
         let now = pool.snapshot()?;
@@ -182,9 +179,6 @@ fn all_lanes_receive_guarded_paths_and_preserve_existing_environment() -> Result
     Ok(())
 }
 
-/// Every drover-run heavy command (check and its retries, scheduled job, ratchet measure) keeps its own duplicate
-/// of the locked lease on a fixed descriptor, even after resetting stdin, with `/dev/null` as its normal stdin.
-/// Writing through that descriptor lands in the lease file, which proves it is the locked open file itself.
 #[test]
 fn checks_jobs_and_measures_keep_the_lease_after_resetting_stdin() -> Result<()> {
     use crate::ratchet::measure::Runner;
@@ -229,8 +223,6 @@ fn checks_jobs_and_measures_keep_the_lease_after_resetting_stdin() -> Result<()>
     Ok(())
 }
 
-/// A scheduled job or check that exits normally while a detached child still holds the lease (with or without
-/// resetting that child's stdin) keeps its slot busy until the child exits; only then can another repo start.
 #[test]
 fn a_normal_exit_keeps_the_slot_while_a_detached_child_holds_the_lease() -> Result<()> {
     let dir = Fixture::make()?;

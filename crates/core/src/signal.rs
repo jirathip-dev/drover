@@ -1,25 +1,13 @@
-//! `drover signal` (drover#89): lean inbound signal ingestion for Beacon Signals Hub.
-//!
-//! Signals are deduplicated against open issues via `<!-- drover-signal: <source>/<key> -->`.
-//! Crashes / `--queue` auto-queue at the front of the repo's queue (when unpaused); warnings and
-//! paused-repo signals file an unqueued issue and open an owner ask (`kind = "signal"`) so the
-//! owner decides before spawning a lane.
-
 use crate::model::{AskRecord, HostIssue};
 use crate::service::DroverService;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Ask kind opened for unqueued signals awaiting owner triage.
 pub(crate) const SIGNAL_ASK_KIND: &str = "signal";
-/// Workflow event emitted whenever `drover signal` handles a signal.
 pub(crate) const SIGNAL_EVENT_KIND: &str = "signal-received";
-/// Signal ask option that enqueues the issue at the front of the queue immediately.
 pub(crate) const SIGNAL_QUEUE_NOW_OPTION: &str = "Queue now";
-/// Signal ask option that leaves the issue open and unqueued for manual triage.
 pub(crate) const SIGNAL_KEEP_UNQUEUED_OPTION: &str = "Keep unqueued for triage";
-/// Signal ask option that closes the issue on the host as noise.
 pub(crate) const SIGNAL_CLOSE_AS_NOISE_OPTION: &str = "Close as noise";
 
 const MAX_TITLE_CHARS: usize = 120;
@@ -79,13 +67,11 @@ pub struct SignalReport {
     pub reference: String,
 }
 
-/// HTML comment stamped in signal issue bodies for deduplication.
 #[must_use]
 pub(crate) fn signal_marker(source: &str, key: &str) -> String {
     format!("<!-- drover-signal: {source}/{key} -->")
 }
 
-/// Whether `body` carries the dedupe marker for `source`/`key` (exact match, no prefix collisions).
 #[must_use]
 pub(crate) fn body_matches_signal(body: &str, source: &str, key: &str) -> bool {
     let exact = signal_marker(source, key);
@@ -189,8 +175,7 @@ fn validate_inputs(req: &SignalRequest) -> Result<(&str, &str, &str, &str)> {
 }
 
 impl DroverService {
-    /// Handle an inbound signal (`drover signal`): deduplicate against open issues, then either
-    /// auto-queue at the front (crashes / `--queue` on an unpaused repo) or open an owner ask.
+    /// Handle an inbound signal (`drover signal`): deduplicate against open issues, then either auto-queue at the front (crashes / `--queue` on an unpaused repo) or open an owner ask.
     pub fn signal(&self, req: &SignalRequest, actor: &str) -> Result<SignalReport> {
         let (repo, source, key, text) = validate_inputs(req)?;
         let paused = self.read_cfg()?.repo(repo)?.paused;
@@ -320,9 +305,6 @@ impl DroverService {
         })
     }
 
-    /// Acts on an answered `kind = "signal"` owner ask: `"Queue now"` enqueues the linked issue at the
-    /// front of its repo's queue, `"Close as noise"` closes it on the host, and anything else leaves it
-    /// open and unqueued for manual triage.
     pub(crate) fn apply_signal_ask_answer(&self, ask: &AskRecord, actor: &str) {
         let (Some(issue_n), Some(answer)) = (ask.issue, ask.answer.as_deref().map(str::trim)) else {
             return;

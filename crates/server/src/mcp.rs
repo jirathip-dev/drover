@@ -110,8 +110,6 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
     }
 }
 
-/// Bound how long `drover mcp` over stdio waits for a queued background ratchet pass on EOF so closing stdin never
-/// hangs a lane for hours while another process (e.g. `drover serve`) holds `drover.ratchet.lock`.
 const STDIO_RATCHET_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run the MCP server over newline-delimited JSON-RPC on stdin/stdout.
@@ -121,8 +119,6 @@ pub fn serve_stdio(svc: &Arc<DroverService>) -> Result<()> {
     serve_stdio_io_with_timeout(svc, stdin.lock(), &mut stdout, STDIO_RATCHET_DRAIN_TIMEOUT)
 }
 
-/// Run the MCP server over `reader`/`writer`, waiting up to `drain_timeout` for any queued background ratchet pass
-/// before returning so short one-shot runs finish cleanly without hanging if another process holds `ratchet.lock`.
 fn serve_stdio_io_with_timeout<R: BufRead, W: Write>(
     svc: &Arc<DroverService>,
     reader: R,
@@ -667,7 +663,6 @@ mod tests {
             res
         });
 
-        // Response is flushed while the background ratchet worker is still gated, and stdio has not exited yet.
         GatedStdioWorktree::wait(&out.flushed);
         GatedStdioWorktree::wait(&wt.entered);
         let written = String::from_utf8(out.buf.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
@@ -719,15 +714,12 @@ mod tests {
             Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
         ));
 
-        // Hold the shared `drover.ratchet.lock` in a simulated daemon thread.
         let daemon_handle = {
             let s = Arc::clone(&svc_daemon);
             std::thread::spawn(move || s.run_due_ratchet_jobs_if_idle(true, Some("demo"), "daemon"))
         };
         GatedStdioWorktree::wait(&daemon_wt.entered);
 
-        // Stdio session queues a ratchet pass and immediately hits EOF; drain must time out promptly instead of
-        // hanging until the daemon's long benchmark releases `drover.ratchet.lock`.
         let req_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drover_jobs_run","arguments":{"repo":"demo","force":true}}}"#;
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let svc_t = Arc::clone(&svc_stdio);
@@ -752,7 +744,6 @@ mod tests {
         )?;
         assert!(written.contains("queued"), "expected queued reply: {written}");
 
-        // Release the daemon lock and wait for background cleanup before removing the temp directory.
         GatedStdioWorktree::signal(&daemon_wt.release);
         daemon_handle
             .join()

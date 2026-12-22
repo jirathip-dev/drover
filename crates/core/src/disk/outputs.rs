@@ -1,7 +1,3 @@
-//! The reserve fallback only accepts individually identifiable rustc library outputs, in the flat
-//! `<profile>/deps/` layout and in the `<profile>/build/<package>/<hash>/out/` layout.
-//! Keep the dep-info, fingerprints, binaries, links, diagnostics, build script products, every `out/`
-//! directory itself and every unrecognized file.
 use super::{disposable, real_dir, Held};
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
@@ -10,11 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 pub(super) const LIMIT: usize = 3;
-/// Output directories under a profile, after `incremental` is exhausted.
 pub(super) const KINDS: [&str; 2] = ["deps", "build"];
 
-/// What one batch did: how many libraries it removed, and whether a directory or removal that could not be proven
-/// safe aborted it. An abort keeps the count of earlier removals and ends the batch and the pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Batch {
     pub(crate) removed: usize,
@@ -30,14 +23,11 @@ fn unit_hash(hash: &str) -> bool {
     hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-// Dep-info escapes spaces, colons and a few other characters. Never guess at an escaped target.
 fn plain(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     (!text.is_empty() && !text.contains([' ', '\t', '\n', '\\', ':', '#', '$'])).then(|| text.to_owned())
 }
 
-/// The only accepted dep-info targets: this file by its absolute path as walked or canonicalized,
-/// or relative to the checkout root, which is where Cargo runs rustc.
 fn targets(path: &Path, wt: &Path) -> Option<Vec<String>> {
     let canonical = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
     [path, canonical.as_path(), path.strip_prefix(wt).ok()?]
@@ -46,9 +36,6 @@ fn targets(path: &Path, wt: &Path) -> Option<Vec<String>> {
         .collect()
 }
 
-/// A dep-info line names `target: inputs`. The file is an output only when a rule's whole left side equals an
-/// accepted target and lists inputs. rustc also writes an empty rule for every input it read, such as an
-/// `include_bytes!` file, so an empty rule or any mention among the inputs marks a compiler input instead.
 fn names_target(text: &str, targets: &[String]) -> bool {
     let mut produced = false;
     for (left, rest) in text.lines().filter_map(|line| line.split_once(':')) {
@@ -69,7 +56,6 @@ fn names_target(text: &str, targets: &[String]) -> bool {
     produced
 }
 
-/// A recognized library, still open, with the metadata it had when it was judged and the header it must carry.
 struct Verified {
     file: File,
     snapshot: Metadata,
@@ -77,8 +63,6 @@ struct Verified {
 }
 
 impl Verified {
-    /// `meta` is the same unchanged file: same identity, single link, length and modification time, and the open
-    /// file still starts with the library header. An in-place rewrite keeps the identity but not the rest.
     fn unchanged(&self, meta: &Metadata) -> bool {
         let mut header = [0u8; 8];
         meta.is_file()
@@ -92,7 +76,6 @@ impl Verified {
     }
 }
 
-/// Returns the verified library still open, so removal can prove it deletes this file and no replacement.
 fn recognizable(path: &Path, unit: Option<&str>, wt: &Path, volume: &Metadata, now: SystemTime) -> Option<Verified> {
     let magic: &'static [u8] = match path.extension()?.to_str()? {
         "rlib" => b"!<arch>\n",
@@ -129,8 +112,6 @@ fn recognizable(path: &Path, unit: Option<&str>, wt: &Path, volume: &Metadata, n
     })
 }
 
-/// Library directories with the unit hash they must carry. In the `build` layout only
-/// `<package>/<hash>/out` with a sibling `fingerprint/` qualifies; build script units have no libraries.
 fn units(cache: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
     if cache.ends_with("deps") {
         return Some(vec![(cache.to_path_buf(), None)]);
@@ -158,7 +139,6 @@ fn units(cache: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
     Some(found)
 }
 
-/// Where a test hook runs: right before a removal is checked, or right after the private name was unlinked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Remove,
@@ -173,15 +153,10 @@ struct Claim<'a> {
     lock: PathBuf,
     held: &'a Held,
     now: SystemTime,
-    /// Production passes a no-op; tests swap files or block cleanup here.
     hook: &'a dyn Fn(Stage, &Path),
 }
 
 impl Claim<'_> {
-    // Every directory from the file up to the work root, including the checkout and its repository directory, is
-    // still a real directory on the work volume, owned by the work root's owner, and the profile lock is still held.
-    // The work root itself is still the very directory pinned when the batch began. A mount, a foreign directory or
-    // a checkout or work root replaced by a symlink never qualifies.
     fn intact(&self, dir: &Path) -> bool {
         self.held.verify(&self.lock).is_some()
             && dir.starts_with(self.profile)
@@ -199,7 +174,6 @@ impl Claim<'_> {
             })
     }
 
-    // The directory is still the one swept, below intact ancestors, and `path` still names the verified file.
     fn settled(&self, dir: &Path, pinned: &Metadata, path: &Path, verified: &Verified) -> bool {
         self.intact(dir)
             && dir.symlink_metadata().is_ok_and(|here| same_file(&here, pinned))
@@ -214,11 +188,6 @@ impl Claim<'_> {
         self.dispose(path, verified)
     }
 
-    // A name can be swapped between any check and the unlink. Move the candidate atomically into a fresh private
-    // directory on the work volume outside the checkout, prove the moved object is the unchanged verified file, and
-    // unlink only that private name. The real checkout and every ancestor through the work root are validated again
-    // right before and right after the move. Anything else is preserved and put back without replacing a file that
-    // took its original name meanwhile.
     fn dispose(&self, path: &Path, verified: &Verified) -> Option<()> {
         let dir = path.parent()?;
         let private = private_dir(self.root)?;
@@ -234,13 +203,10 @@ impl Claim<'_> {
             return None;
         }
         (self.hook)(Stage::Unlinked, &moved);
-        // The library is gone. An empty private directory left behind must not hide the removal from the count.
         drop(fs::remove_dir(&private));
         Some(())
     }
 
-    /// Sweep one directory. A directory with links or unreadable entries is skipped; a removal that cannot be
-    /// proven safe aborts.
     fn sweep(&self, dir: &Path, unit: Option<&str>, batch: &mut Batch) {
         let Ok(pinned) = dir.symlink_metadata() else { return };
         let Ok(entries) = fs::read_dir(dir) else { return };
@@ -268,7 +234,6 @@ impl Claim<'_> {
     }
 }
 
-/// A fresh directory only this pass can name, owner-only, directly under the work root.
 fn private_dir(root: &Path) -> Option<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -280,8 +245,6 @@ fn private_dir(root: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Return a moved object to its name. A hard link never replaces an existing file, so a file created at `path` in
-/// the meantime wins and the moved one stays in its private directory for a person to inspect.
 fn restore(moved: &Path, path: &Path) {
     if fs::hard_link(moved, path).is_ok() {
         drop(fs::remove_file(moved));
@@ -321,9 +284,6 @@ fn links(_meta: &Metadata) -> u64 {
     u64::MAX
 }
 
-/// Remove recognized libraries in one checkout's `deps` or `build` directory. One call is one batch. Every file
-/// and directory is judged against the work directory `root`, never against a directory found inside the cache.
-/// The first directory or removal that cannot be proven safe aborts the whole batch.
 pub(super) fn reclaim(cache: &Path, wt: &Path, root: &Path, now: SystemTime, held: &Held) -> Batch {
     reclaim_with(cache, wt, root, now, held, &|_, _| {})
 }
@@ -379,7 +339,6 @@ mod tests {
         held: Held,
     }
 
-    /// One `build/<package>/<hash>/` unit with a library and the dep-info naming it. Returns the library.
     fn unit(profile: &Path, package: &str, hash: &str) -> anyhow::Result<PathBuf> {
         let unit = profile.join("build").join(package).join(hash);
         let out = unit.join("out");
@@ -394,7 +353,6 @@ mod tests {
         Ok(lib)
     }
 
-    // The checkout sits in a repository directory under the work root, as managed worktrees do.
     fn fixture(name: &str) -> anyhow::Result<Fixture> {
         let tmp = crate::scratch::ScratchDir::new(name)?;
         let wt = tmp.join("demo/issue-1");
@@ -430,9 +388,6 @@ mod tests {
         })
     }
 
-    // The checkout, its repository directory and the work root itself are ancestors too. Any of them replaced by a
-    // symlink to the very same locked tree after the batch began keeps every library: in the batch and on the move
-    // path, where the work root identity was pinned before the replacement.
     #[test]
     fn a_replaced_checkout_repository_directory_or_work_root_keeps_libraries() -> anyhow::Result<()> {
         let f = fixture("outputs-replaced")?;
@@ -486,8 +441,6 @@ mod tests {
         Ok(())
     }
 
-    // Once the private name is unlinked the library is gone. A private directory that cannot be removed afterwards
-    // must not turn that removal into an abort or drop it from the count.
     #[test]
     fn a_stuck_private_directory_still_counts_the_removal() -> anyhow::Result<()> {
         let f = fixture("outputs-stuck")?;
@@ -513,8 +466,6 @@ mod tests {
         Ok(())
     }
 
-    // A replacement on the n-th removal, whatever the directory order, aborts the whole batch: every later build
-    // unit survives and the count of earlier removals is kept.
     #[test]
     fn a_replacement_aborts_the_batch_and_keeps_earlier_counts() -> anyhow::Result<()> {
         for swap_at in [1, 2] {
@@ -555,8 +506,6 @@ mod tests {
         Ok(())
     }
 
-    // A nested `out/` on another volume or owner must not become its own reference. `/dev` stands in for a
-    // foreign work root: a different device and owner from the scratch checkout, which is not below it either.
     #[test]
     fn every_ancestor_is_judged_against_the_work_root() -> anyhow::Result<()> {
         let Fixture {
@@ -575,8 +524,6 @@ mod tests {
         Ok(())
     }
 
-    // A file or directory swapped in after recognition was never verified, so it must survive. Only the very file
-    // that was recognized may be unlinked.
     #[test]
     fn replacement_after_recognition_is_kept() -> anyhow::Result<()> {
         let f = fixture("outputs-swap")?;
@@ -605,8 +552,6 @@ mod tests {
         fs::remove_dir_all(&f.out)?;
         fs::rename(&moved, &f.out)?;
 
-        // Rewritten in place: same identity, different bytes. Neither a new length nor, with the time put back,
-        // a lost header may be deleted.
         let verified = recognize()?;
         fs::write(&f.lib, b"replacement")?;
         assert!(claim.remove(&f.out, &pinned, &f.lib, &verified).is_none());
@@ -629,8 +574,6 @@ mod tests {
         Ok(())
     }
 
-    // A swap right before the move: the moved object is not the verified file, so it returns to its name. A file
-    // that took the original name in the meantime is never overwritten, and the moved object is kept.
     #[test]
     fn a_swap_before_the_move_is_put_back_without_overwriting() -> anyhow::Result<()> {
         let f = fixture("outputs-park")?;

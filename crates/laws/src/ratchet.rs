@@ -1,8 +1,5 @@
-//! Ratchet verdict comparison, refusal judgment, and whole-goal share reachability laws.
-
 /// The whole speed goal: 100x.
 pub const WHOLE_TIMES: f64 = 100.0;
-/// A speed idea at or past this is queued ahead of the rest (not the whole goal alone).
 pub(crate) const AHEAD_TIMES: f64 = 10.0;
 /// The whole shrink goal: half the code (50%).
 pub const WHOLE_PERCENT: f64 = 50.0;
@@ -24,9 +21,7 @@ pub enum MetricVerdict {
     Worse,
 }
 
-/// Compare `head` against `base` with a band of `band_pct` percent of `|base|`, for a metric improving `better`.
-///
-/// Non-finite inputs or overflowed tolerance/delta fail closed to [`MetricVerdict::Worse`].
+/// Compare `head` against `base` with a band of `band_pct` percent of `|base|`, for a metric improving `better`.  Non-finite inputs or overflowed tolerance/delta fail closed to [`MetricVerdict::Worse`].
 #[must_use]
 pub fn compare_metric(base: f64, head: f64, band_pct: f64, better: Better) -> MetricVerdict {
     if ![base, head, band_pct].into_iter().all(f64::is_finite) {
@@ -76,9 +71,6 @@ pub struct JudgeInput {
 }
 
 /// Decide whether a PR triggers `RATCHET_WORSE` and/or `RATCHET_FLAT`.
-///
-/// A worse metric is never overridden by an idea link or another improved metric; a ratchet job's PR with no
-/// improvement is refused `RATCHET_FLAT` unless linked to a valid filed idea.
 #[must_use]
 pub fn judge_summary(input: JudgeInput) -> JudgeOutcome {
     JudgeOutcome {
@@ -125,8 +117,7 @@ pub fn share_ahead(share: ShareKind) -> bool {
     }
 }
 
-/// Whether `shares` together reach `goal`'s whole goal: speedups multiply to 100x, shrink percentages add to 50%,
-/// and any `all` reaches all. Shares in another unit count for nothing.
+/// Whether `shares` together reach `goal`'s whole goal: speedups multiply to 100x, shrink percentages add to 50%, and any `all` reaches all. Shares in another unit count for nothing.
 #[must_use]
 pub fn reaches_goal(goal: GoalKind, shares: &[ShareKind]) -> bool {
     match goal {
@@ -175,10 +166,8 @@ mod tests {
         assert_eq!(compare_metric(100.0, 95.0, 5.0, Better::Higher), MetricVerdict::Flat);
         assert_eq!(compare_metric(100.0, 105.1, 5.0, Better::Higher), MetricVerdict::Better);
         assert_eq!(compare_metric(100.0, 94.9, 5.0, Better::Higher), MetricVerdict::Worse);
-        // Negative band_pct clamps to 0.
         assert_eq!(compare_metric(10.0, 10.1, -5.0, Better::Lower), MetricVerdict::Worse);
         assert_eq!(compare_metric(10.0, 10.0, -5.0, Better::Lower), MetricVerdict::Flat);
-        // Non-finite inputs and overflowed intermediates fail closed to Worse.
         assert_eq!(compare_metric(f64::NAN, 10.0, 0.0, Better::Lower), MetricVerdict::Worse);
         assert_eq!(compare_metric(10.0, f64::NAN, 0.0, Better::Lower), MetricVerdict::Worse);
         assert_eq!(compare_metric(0.0, 0.0, f64::NAN, Better::Lower), MetricVerdict::Worse);

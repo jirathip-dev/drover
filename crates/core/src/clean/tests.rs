@@ -197,9 +197,6 @@ fn build_origin_template() -> Result<PathBuf> {
     Ok(origin)
 }
 
-/// An origin with `staging`, `drover/issue-{1,2,3,6,7}` at `staging`, `drover/issue-8` one commit past it, an
-/// old and a new `wip/` branch; drover's bare clone of
-/// it; and worktrees for issues 1 (clean), 2 (in flight) and 4 (dirty).
 fn fixture(root: &Path) -> Result<(PathBuf, PathBuf)> {
     static ORIGIN_TPL: std::sync::OnceLock<std::result::Result<PathBuf, String>> = std::sync::OnceLock::new();
     let tpl_origin = ORIGIN_TPL
@@ -248,9 +245,6 @@ fn fixture(root: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((origin, work))
 }
 
-/// A service over [`fixture`]'s repo: fake host (PR #30 on `drover/issue-3`; unqueued issues 6 open, 7 closed),
-/// fake lanes (1 and 2 exited, 5 running), and queue entries 1 (merged), 2 (fix, still owning its lane) and 8
-/// (closed without merging).
 fn clean_service(origin: &Path, work: &Path) -> Result<(DroverService, Arc<FakeLaneRunner>)> {
     let work = work.to_path_buf();
 
@@ -317,7 +311,6 @@ fn names(items: &[super::CleanItem]) -> Vec<String> {
     items.iter().map(|i| i.target.clone()).collect()
 }
 
-/// [`clean_service`]'s dry run lists exactly what `--yes` would prune, and the holds, and removes nothing.
 fn assert_dry_run(dry: &super::CleanReport, work: &Path) {
     assert!(dry.dry_run);
     assert_eq!(names(&dry.lanes), vec!["drv-demo-1-impl".to_string()]);
@@ -439,7 +432,6 @@ fn worktree_hold_releases_a_squash_merged_head_once_its_branch_is_pruned() -> Re
     sh_git(&wt, &["remote", "add", "origin", &origin.to_string_lossy()], &[])?;
     sh_git(&wt, &["commit", "--allow-empty", "-m", "base"], &[])?;
     sh_git(&wt, &["push", "origin", "staging"], &[])?;
-    // The PR's commit, squash-merged on the host and its branch since pruned: on no origin ref.
     sh_git(&wt, &["commit", "--allow-empty", "-m", "the fix"], &[])?;
     let head = sh_git(&wt, &["rev-parse", "HEAD"], &[])?.trim().to_string();
 

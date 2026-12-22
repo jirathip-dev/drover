@@ -1,5 +1,3 @@
-//! One local CI worker per state DB. Only admission and result publication take the drive lock.
-//! The sidecar lock lives for the work itself. Unlocked metadata never represents a running check.
 use super::{acquire_drive_lock, DriveReport, DroverService, PushMessage, RepoConfig};
 use crate::db::ExpectedPrState;
 use crate::drive::checks::{Check, Reservation};
@@ -16,8 +14,6 @@ use std::time::Duration;
 pub(super) struct Slot {
     path: Option<PathBuf>,
     running: Mutex<Option<Reservation>>,
-    /// Each repository's most recently retried errored check, so its retries rotate fairly across ticks even
-    /// when fresh checks or other repositories' checks run in between.
     retried: Mutex<HashMap<String, u64>>,
     shutting_down: AtomicBool,
     idle: Condvar,
@@ -34,7 +30,6 @@ impl Slot {
         }
     }
 
-    /// A different process driving this fleet must keep its hands off the same worktree too.
     pub(super) fn current(&self) -> Result<Option<Reservation>> {
         let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if local.is_some() {
@@ -83,7 +78,6 @@ impl Slot {
             .insert(repo.to_string(), issue);
     }
 
-    /// The errored check this repository retried last, if any.
     pub(super) fn retry_cursor(&self, repo: &str) -> Option<u64> {
         self.retried
             .lock()
@@ -93,7 +87,6 @@ impl Slot {
     }
 }
 
-/// The worker and its checkout stay reserved until publication or any early exit, including unwind.
 struct Lease {
     svc: Arc<DroverService>,
     file: Option<LockGuard>,
@@ -131,7 +124,6 @@ impl DroverService {
         self.wait_idle(local);
     }
 
-    /// Wait for the local worker to release its slot without stopping new dispatch.
     #[cfg(test)]
     pub(crate) fn wait_check_worker(&self) {
         self.wait_idle(self.ci.running.lock().unwrap_or_else(PoisonError::into_inner));
@@ -196,8 +188,6 @@ impl DroverService {
             match svc.complete_check(check, &cfg, &actor) {
                 Ok(wake) => lease.wake = wake,
                 Err(err) => {
-                    // A persistent infrastructure failure must not generate an unbounded self-kick loop. Leave a
-                    // retryable state so the next drive tries the repository's other ready checks first.
                     let error = cfg.scrub(&format!("{err:#}"));
                     drop(marker.record_error(svc.store_access(), &error));
                     drop(svc.append_event(&repo, Some(issue), "checks-error", &actor, &json!({"error": error})));
@@ -215,8 +205,6 @@ impl DroverService {
             check.defer_capacity(store)?;
             return Ok(false);
         };
-        // The dispatcher's remaining repositories can outlast a CLI drive timeout. Queue for
-        // publication without holding a store lock so a finished build is not run all over again.
         let _guard = self
             .drive_lock
             .as_deref()

@@ -300,7 +300,6 @@ fn refuse_holds_in_progress_work_and_findings_before_any_call() -> Result<()> {
 fn refuse_missing_verification_whatever_the_role_case() -> Result<()> {
     for role in ["verify", "Verify", "VERIFY"] {
         let roles = vec!["impl".to_owned(), "rev".to_owned(), role.to_owned()];
-        // Port 1 has no listener, so a refusal here proves nothing was posted.
         let svc = service_with_roles("http://127.0.0.1:1", roles, |_| {})?;
         assert!(svc
             .owner_merge_checked(&request(), true, false)

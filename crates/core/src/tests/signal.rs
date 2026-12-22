@@ -1,6 +1,3 @@
-//! Tests for `drover signal` (drover#89): deduplication, crash auto-queue at front,
-//! warning owner-ask triage, paused-repo handling, and signal ask answers.
-
 use super::demo_service;
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
@@ -33,14 +30,12 @@ fn warning_signal_files_unqueued_issue_opens_owner_ask_and_emits_event() -> Resu
     assert!(!rep.paused);
     let ask_id = rep.ask_id.clone().ok_or_else(|| anyhow::anyhow!("expected ask_id"))?;
 
-    // Filed on host with `signal` label and dedupe marker; NOT queued.
     let filed = host.get_issue(rep.issue)?;
     assert_eq!(filed.title, "API p99 latency spike");
     assert_eq!(filed.labels, vec!["signal"]);
     assert!(filed.body.contains(&signal_marker("beacon", "lat-1")));
     assert_eq!(svc.queue_list(Some("demo"), false)?, Vec::new());
 
-    // Owner ask created with kind="signal" and the three triage options.
     let asks = svc.list_asks(Some("demo"), true)?;
     assert_eq!(asks.len(), 1);
     let ask = asks.first().ok_or_else(|| anyhow::anyhow!("missing ask"))?;
@@ -56,7 +51,6 @@ fn warning_signal_files_unqueued_issue_opens_owner_ask_and_emits_event() -> Resu
         ]
     );
 
-    // `signal-received` workflow event recorded in drover.db.
     let events = svc.recent_events(Some("demo"), 20)?;
     assert!(events
         .iter()
@@ -86,7 +80,6 @@ fn queue_flag_and_crash_issue_auto_queue_at_front_without_owner_ask() -> Result<
     let existing = host.create_issue("Normal backlog item", "Do later", &[])?;
     svc.queue_add("demo", existing.number, "test")?;
 
-    // 1. `--issue --queue` (default severity): labeled ["signal"], queued at front.
     let mut q_req = req("urgent-1", "Queue backlog growing");
     q_req.issue = true;
     q_req.queue = true;
@@ -96,7 +89,6 @@ fn queue_flag_and_crash_issue_auto_queue_at_front_without_owner_ask() -> Result<
     assert!(first.ask_id.is_none());
     assert_eq!(host.get_issue(first.issue)?.labels, vec!["signal"]);
 
-    // 2. `--issue --severity crash` (without explicit `--queue`): labeled ["signal", "crash"], queued ahead of all.
     let mut crash_req = req("crash-1", "Worker panic in parser");
     crash_req.issue = true;
     crash_req.severity = SignalSeverity::Crash;
@@ -106,7 +98,6 @@ fn queue_flag_and_crash_issue_auto_queue_at_front_without_owner_ask() -> Result<
     assert!(second.ask_id.is_none());
     assert_eq!(host.get_issue(second.issue)?.labels, vec!["signal", "crash"]);
 
-    // Queue order: crash-1 (front) -> urgent-1 -> normal backlog item.
     let queued_order: Vec<u64> = svc.queue_list(Some("demo"), false)?.iter().map(|e| e.issue).collect();
     assert_eq!(queued_order, vec![second.issue, first.issue, existing.number]);
     assert_eq!(svc.list_asks(Some("demo"), true)?, Vec::new());
@@ -119,7 +110,6 @@ fn repeated_signal_while_open_posts_comment_instead_of_duplicate_and_reopens_aft
     let first = svc.signal(&req("dup-1", "First occurrence"), "cli")?;
     assert!(!first.deduped);
 
-    // Repeating same source/key while open posts an occurrence comment and keeps one issue + one ask.
     let second = svc.signal(&req("dup-1", "Second occurrence details"), "cli")?;
     assert!(second.deduped);
     assert!(!second.queued);
@@ -136,7 +126,6 @@ fn repeated_signal_while_open_posts_comment_instead_of_duplicate_and_reopens_aft
         .first()
         .is_some_and(|c| c.1.contains("Second occurrence details")));
 
-    // Closing the issue allows a fresh recurrence to open a new issue.
     host.close_issue(first.issue)?;
     let third = svc.signal(&req("dup-1", "Recurred after fix"), "cli")?;
     assert!(!third.deduped);
@@ -176,21 +165,18 @@ fn answering_signal_ask_queues_keeps_or_closes_the_filed_issue() -> Result<()> {
     let backlog = host.create_issue("Existing work", "", &[])?;
     svc.queue_add("demo", backlog.number, "test")?;
 
-    // 1. "Queue now" (option 1) puts the signal issue at the front of the queue.
     let r1 = svc.signal(&req("triage-q", "Needs immediate fix"), "cli")?;
     let a1 = r1.ask_id.ok_or_else(|| anyhow::anyhow!("missing ask 1"))?;
     svc.answer_ask(&a1, "1", "owner")?;
     let order: Vec<u64> = svc.queue_list(Some("demo"), false)?.iter().map(|e| e.issue).collect();
     assert_eq!(order, vec![r1.issue, backlog.number]);
 
-    // 2. "Keep unqueued for triage" (option 2) leaves the issue open and unqueued.
     let r2 = svc.signal(&req("triage-keep", "Low priority warning"), "cli")?;
     let a2 = r2.ask_id.ok_or_else(|| anyhow::anyhow!("missing ask 2"))?;
     svc.answer_ask(&a2, "2", "owner")?;
     assert_eq!(host.get_issue(r2.issue)?.state, "open");
     assert!(!svc.queue_list(Some("demo"), false)?.iter().any(|e| e.issue == r2.issue));
 
-    // 3. "Close as noise" (option 3) closes the issue on the host.
     let r3 = svc.signal(&req("triage-noise", "Transient blip"), "cli")?;
     let a3 = r3.ask_id.ok_or_else(|| anyhow::anyhow!("missing ask 3"))?;
     svc.answer_ask(&a3, "3", "owner")?;

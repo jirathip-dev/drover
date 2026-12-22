@@ -11,11 +11,7 @@ pub struct Sha {
     lo: u32,
 }
 
-/// Under Kani proof builds (`not(test)`), `grant` only compares `Sha` for equality (`==`). By the
-/// small-model property of equality logic, a domain at least as large as the number of `Sha`
-/// values in the harness (6 in fast mode, 13 in deep mode) is complete and sound while avoiding
-/// 256-bit struct bloat. Test builds (`--tests`) keep the production layout with `FromStr` and
-/// `Display` so unit tests compile under Kani too.
+/// Under Kani proof builds (`not(test)`), `grant` only compares `Sha` for equality (`==`).
 #[cfg(all(kani, not(test)))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sha(u8);

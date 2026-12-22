@@ -73,7 +73,6 @@ impl Worker<'_> {
         Ok(receipt.filter(|s| s == &head))
     }
 
-    /// Invalidate the push receipt after the forge confirmed a different tip, so the next sync repairs the mirror.
     fn drifted(&self, sha: &str) -> Result<()> {
         let url = self.remote.route.remote(self.cfg)?;
         self.svc.append_event(

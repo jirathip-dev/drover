@@ -1,5 +1,3 @@
-//! A failed review's or check's findings reach the issue, the verdict event and the next fix prompt (#27).
-
 use super::{acted, demo_service, demo_service_with, finish, sample_entry, DummyWorktree};
 use crate::config::RepoConfig;
 use crate::drive::{findings_section, record_findings};
@@ -138,7 +136,6 @@ fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result
     assert!(acted(&reports, "harvested review verdict FAIL"), "{reports:?}");
     assert!(acted(&reports, "spawned fix round 1"), "{reports:?}");
 
-    // The issue gets the findings, naming the PR and head they were found at.
     let comments = host.with_state(|s| s.comments.clone())?;
     let comment = comments
         .iter()
@@ -151,7 +148,6 @@ fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result
     );
     assert!(comment.contains(FINDINGS), "{comment}");
 
-    // The verdict event keeps a summary of them.
     let event = svc
         .recent_events(Some("demo"), 50)?
         .into_iter()
@@ -164,7 +160,6 @@ fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result
         .and_then(|v| v.as_str())
         .is_some_and(|t| t.contains("parse_row")));
 
-    // The fix lane is told the exact points to fix.
     let prompt = last_fix_prompt(&lanes)?;
     assert!(prompt.contains("## Findings to fix"), "{prompt}");
     assert!(prompt.contains(FINDINGS), "{prompt}");
@@ -203,11 +198,9 @@ fn findings_from_an_older_head_are_left_out() {
         "a later head was already re-checked"
     );
 
-    // Empty output never wipes earlier findings.
     record_findings(&mut entry, Some("bbb"), "  \n");
     assert!(findings_section(&entry, "aaa").contains(FINDINGS));
 
-    // Findings recorded before heads were tracked are still passed on.
     let mut legacy = sample_entry(5, IssueStage::Fix);
     let _ = legacy.workflow.notes.insert("last_failure".into(), FINDINGS.into());
     assert!(findings_section(&legacy, "ccc").contains(FINDINGS));
@@ -347,7 +340,6 @@ fn unrelated_merged_pr_never_inherits_pending_merge_evidence() -> Result<()> {
                     "head" => p.head_sha = "ab".repeat(20),
                     "branch" => p.head_branch = "other".to_owned(),
                     "base" => p.base_branch = "elsewhere".to_owned(),
-                    // The host answers the tracked lookup with a different PR number.
                     "number" => p.number += 100,
                     _ => p.same_repo = false,
                 }
@@ -364,7 +356,6 @@ fn unrelated_merged_pr_never_inherits_pending_merge_evidence() -> Result<()> {
         );
         assert_eq!(host.with_state(|s| s.merged_prs.len())?, 1);
         if matches!(mismatch, "repo" | "number") {
-            // A foreign PR never finalizes the issue: no merged event, the issue and queue entry stay open.
             assert!(!events.iter().any(|e| e.kind == "merged"));
             let open = host.with_state(|s| s.issues.get(&n).is_some_and(|i| i.state == "open"))?;
             assert!(open, "foreign merge closed the issue");
@@ -399,7 +390,6 @@ fn a_manual_merge_after_a_definite_refusal_gets_no_drover_credit() -> Result<()>
     let refused = svc.recent_events(Some("demo"), 40)?;
     assert_eq!(refused.iter().filter(|e| e.kind == "merge-refused").count(), 1);
 
-    // The owner merges the same commit by hand: Drover records it as an external merge only.
     host.with_state(|s| {
         s.refuse_merge = None;
         if let Some(p) = s.prs.get_mut(&pr.number) {

@@ -1,5 +1,3 @@
-//! Lane telemetry enrichment, lane stop/kill guards + events, and `recent_done` filtering (#96).
-
 use super::DummyWorktree;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -381,7 +379,6 @@ fn stop_lane_parks_issue_across_drive_tick_without_burning_round_and_resumes_on_
     );
     assert_eq!(svc.list_asks(Some("demo"), true)?, Vec::new());
 
-    // Unparking resumes cleanly without having spent a round.
     assert!(svc.queue_set_parked("demo", issue.number, false, "owner")?);
     svc.drive_now(Some("demo"), "test")?;
     let resumed = svc
@@ -481,7 +478,6 @@ fn kill_lane_clears_link_and_lets_next_drive_tick_respawn_without_burning_round(
     assert_eq!(after_kill.round, 0);
     assert!(lanes.with_state(|s| !s.lanes.contains_key(&lane_name))?);
 
-    // Next drive tick respawns the killed lane cleanly without spending a round.
     svc.drive_now(Some("demo"), "test")?;
     let after_drive = svc
         .queue_list(Some("demo"), false)?

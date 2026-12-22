@@ -1,4 +1,3 @@
-//! Disk pressure is independent of the worktree budget. Only discard reproducible, idle compiler state.
 use crate::config::Config;
 use crate::db::StoreAccess;
 use crate::model::{IssueStage, LaneInfo};
@@ -39,8 +38,6 @@ pub(crate) fn issue_number(name: &str) -> Option<u64> {
     (issue.to_string() == number).then_some(issue)
 }
 
-/// A sleeping or just-finished lane can still own its checkout until harvest. Its cwd may be a subdirectory,
-/// or missing entirely. Also protect the sibling base checkout used by a PR ratchet.
 pub(crate) fn lane_paths<'a>(root: &Path, lanes: impl Iterator<Item = &'a LaneInfo>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for lane in lanes {
@@ -178,7 +175,6 @@ pub(crate) fn reclaim(
     'sweep: for kind in ["incremental", outputs::KINDS[0], outputs::KINDS[1]] {
         for (wt, profile, repo_env) in candidates(cfg, &known, kind, env) {
             let cache = wt.join(profile).join(kind);
-            // Checks and lanes run with the repo's overrides over the host environment.
             let effective = |key: &str| repo_env.get(key).map(OsString::from).or_else(|| env(key));
             let Some(batch) = clear(&cfg.work_dir, &known, &wt, &cache, now, &effective) else {
                 continue;
@@ -208,9 +204,6 @@ pub(crate) fn reclaim(
 const CHANGED: &str = "a library changed during cleanup; the rest was kept";
 const LIMIT_REACHED: &str = "idle output cleanup limit reached";
 
-/// Claim one idle cache, then clear it: an `incremental` cache goes whole; `deps` and `build` lose only verified
-/// libraries, one batch per call. An aborted batch still counts what it removed before the abort. `None` when the
-/// cache cannot be claimed.
 fn clear(
     root: &Path,
     inventory: &Inventory,
@@ -246,8 +239,6 @@ fn low(usage: &DiskUsage, reserve: u64, why: &str) -> String {
     )
 }
 
-/// Worktree and `DerivedData` cleanup run after cache reclamation and can restore the reserve. Judge a pending
-/// wait against `last`, which measures the volume once all cleanup finished. Never clear a wait without a reading.
 pub(crate) fn settle(cfg: &Config, wait: Option<String>, last: impl FnOnce() -> Option<DiskUsage>) -> Option<String> {
     let wait = wait?;
     if cfg.min_free_disk_gb == Some(0) {
@@ -324,8 +315,6 @@ fn disposable(meta: &Metadata, volume: &Metadata, now: SystemTime) -> bool {
         .is_some_and(|age| age > IDLE)
 }
 
-// Reject links, special files, nested mounts and unknown content. A cache has crate directories, then
-// rustc session locks and session directories, then the compiler's object files and serialized queries.
 fn rustc_cache(dir: &Path, volume: &Metadata, now: SystemTime, depth: u8, held: &Held) -> Option<()> {
     for entry in fs::read_dir(dir).ok()? {
         let path = entry.ok()?.path();
@@ -375,7 +364,6 @@ fn claim_cache(
         .ok()?;
     let tracked = Command::new("git")
         .current_dir(wt)
-        // Case-insensitive volumes let a tracked `Target/` share the on-disk `target/`, which a plain pathspec misses.
         .args(["ls-files", "--", ":(icase)target/"])
         .output()
         .ok()?;
@@ -387,13 +375,10 @@ fn claim_cache(
     } else if !outputs::KINDS.iter().any(|kind| cache.ends_with(kind)) || !local_outputs(wt, env) {
         return None;
     }
-    // A parent may have been replaced between candidate discovery and taking the lock.
     let expected = root.canonicalize().ok()?.join(cache.strip_prefix(root).ok()?);
     (cache.canonicalize().ok()? == expected).then_some(held)
 }
 
-// A checkout can redirect Cargo to a shared directory. Refuse ambiguous configuration, including unparseable TOML
-// and a relative or empty home, which Cargo would resolve against whatever directory a check happens to run in.
 fn local_outputs(wt: &Path, env: Env<'_>) -> bool {
     let home = match (env("CARGO_HOME"), env("HOME")) {
         (Some(cargo), _) => PathBuf::from(cargo),
@@ -420,8 +405,6 @@ fn local_outputs(wt: &Path, env: Env<'_>) -> bool {
     })
 }
 
-/// Judge the decoded configuration, never its raw text: TOML lets a key be quoted, escaped or dotted. Any key or
-/// string that names an output directory, in either case and with `-` or `_`, and any `include` counts.
 fn redirects(value: &toml::Value) -> bool {
     let names = |text: &str| {
         let folded = text.to_ascii_lowercase().replace('_', "-");

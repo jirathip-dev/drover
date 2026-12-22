@@ -1,5 +1,3 @@
-//! Interleaved runs, medians and the noise band (ADR §2). Processes go through a [`Runner`].
-
 use super::recipe::{Better, Metric, Network};
 use super::verdict::Row;
 use crate::har::{self, Scrubbed, HAR_DIR_ENV};
@@ -8,7 +6,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The process door: run `cmd` under `sh` in `cwd` within `budget_secs`; its stdout.
 pub(crate) trait Runner {
     fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String>;
 
@@ -18,7 +15,6 @@ pub(crate) trait Runner {
     }
 }
 
-/// The last non-empty stdout line as one finite number (`_` and `,` digit separators allowed).
 pub(crate) fn parse_value(stdout: &str) -> Result<f64> {
     let line = stdout
         .lines()
@@ -38,7 +34,6 @@ fn sorted(values: &[f64]) -> Vec<f64> {
     v
 }
 
-/// The median of sorted `v` (NaN when empty).
 fn median_sorted(v: &[f64]) -> f64 {
     let n = v.len();
     let mid = n / 2;
@@ -53,8 +48,6 @@ pub(crate) fn median(values: &[f64]) -> f64 {
     median_sorted(&sorted(values))
 }
 
-/// The interquartile range (Tukey's hinges: the medians of the lower and upper halves) over the median, in
-/// percent; 0 for fewer than two runs or a zero median.
 pub(crate) fn iqr_pct(values: &[f64]) -> f64 {
     let v = sorted(values);
     let med = median_sorted(&v);
@@ -67,22 +60,18 @@ pub(crate) fn iqr_pct(values: &[f64]) -> f64 {
     (median_sorted(upper) - median_sorted(lower)) / med.abs() * 100.0
 }
 
-/// `max(noise_pct, observed)`, where observed is the base runs' IQR over their median.
 pub(crate) fn band_pct(noise_pct: f64, base_runs: &[f64]) -> f64 {
     noise_pct.max(iqr_pct(base_runs))
 }
 
-/// The per-run budget of `m`: its own `budget_secs`, capped by `max_secs`.
 pub(crate) fn budget(m: &Metric, max_secs: u64) -> u64 {
     m.budget_secs.map_or(max_secs, |b| b.min(max_secs))
 }
 
-/// The per-capture budget of `net`: its own `budget_secs`, capped by `max_secs`.
 pub(crate) fn network_budget(net: &Network, max_secs: u64) -> u64 {
     net.budget_secs.map_or(max_secs, |b| b.min(max_secs))
 }
 
-/// Quote `s` for POSIX `sh -c` when it is empty or contains spaces or shell metacharacters.
 pub(crate) fn shell_quote(s: &str) -> String {
     let plain = !s.is_empty()
         && s.bytes()
@@ -94,12 +83,10 @@ pub(crate) fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Escape `s` for placement inside a POSIX single-quoted string (`'...'`).
 fn escape_single_quoted(s: &str) -> String {
     s.replace('\'', "'\\''")
 }
 
-/// Escape `s` for placement inside a POSIX double-quoted string (`"..."`).
 fn escape_double_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -111,10 +98,6 @@ fn escape_double_quoted(s: &str) -> String {
     out
 }
 
-/// Replace `{drover}` in `template` safely for its POSIX shell quote context:
-/// unquoted occurrences are shell-quoted, while occurrences inside `'...'` or `"..."` are escaped for that quote
-/// context so recipes using `"{drover}"`, `'{drover}'`, or double-quoted strings keep working on paths with spaces
-/// or shell metacharacters.
 pub(crate) fn substitute_drover(template: &str, drover: &str) -> String {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
@@ -158,12 +141,10 @@ pub(crate) fn substitute_drover(template: &str, drover: &str) -> String {
     out
 }
 
-/// `m.measure` with `{drover}` replaced safely for its POSIX shell quote context.
 pub(crate) fn command(m: &Metric, drover: &str) -> String {
     substitute_drover(&m.measure, drover)
 }
 
-/// Run `m` `runs` times in `cwd`; the values.
 pub(crate) fn sample(runner: &dyn Runner, cwd: &Path, m: &Metric, drover: &str, max_secs: u64) -> Result<Vec<f64>> {
     let cmd = command(m, drover);
     (0..m.runs)
@@ -171,7 +152,6 @@ pub(crate) fn sample(runner: &dyn Runner, cwd: &Path, m: &Metric, drover: &str, 
         .collect()
 }
 
-/// How long the check part's runs may take: each one, and all of them together.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits<'a> {
     /// One run's cap (`ratchet_measure_max_minutes`).
@@ -180,8 +160,6 @@ pub(crate) struct Limits<'a> {
     pub left_secs: &'a dyn Fn() -> u64,
 }
 
-/// Base and head values of `m`, run interleaved (base, head, base, head…) so drift hits both alike. Each run gets
-/// its budget or what `limits.left_secs` says is left, whichever is less.
 pub(crate) fn interleaved(
     runner: &dyn Runner,
     base: &Path,
@@ -211,7 +189,6 @@ pub(crate) fn interleaved(
     Ok((b, h))
 }
 
-/// The check part's row for `m` of `job` from its base and head values.
 pub(crate) fn row(job: &str, m: &Metric, base: &[f64], head: &[f64]) -> Row {
     Row {
         job: job.to_string(),
@@ -225,7 +202,6 @@ pub(crate) fn row(job: &str, m: &Metric, base: &[f64], head: &[f64]) -> Row {
     }
 }
 
-/// One network metric's sampled values across runs.
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkSeries {
     pub metric: String,
@@ -233,7 +209,6 @@ pub(crate) struct NetworkSeries {
     pub values: Vec<f64>,
 }
 
-/// Result of sampling `[network]` in one checkout (weekly run or `drover ratchet measure`).
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkSample {
     pub series: Vec<NetworkSeries>,
@@ -253,7 +228,6 @@ pub struct NetworkAb {
 
 static HAR_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Temp directory for `$DROVER_HAR_DIR` that removes itself on drop so raw HAR artifacts never linger.
 struct TempHarDir(PathBuf);
 
 impl TempHarDir {
@@ -276,7 +250,6 @@ impl Drop for TempHarDir {
     }
 }
 
-/// Run `net.capture` once in `cwd`, scrubbing and deleting all raw HAR files immediately.
 fn capture_once(runner: &dyn Runner, cwd: &Path, cmd: &str, budget_secs: u64, tag: &str) -> Result<Vec<Scrubbed>> {
     let tmp = TempHarDir::create(tag)?;
     let dir_str = tmp.path().display().to_string();
@@ -298,7 +271,6 @@ fn capture_once(runner: &dyn Runner, cwd: &Path, cmd: &str, budget_secs: u64, ta
     Ok(hars)
 }
 
-/// Sorted screen names captured in one run, rejecting duplicate sanitized screen names within a run.
 fn run_screens(hars: &[Scrubbed], context: &str) -> Result<Vec<String>> {
     let mut screens: Vec<String> = hars.iter().map(|h| h.screen().to_string()).collect();
     screens.sort();
@@ -312,7 +284,6 @@ fn run_screens(hars: &[Scrubbed], context: &str) -> Result<Vec<String>> {
     Ok(screens)
 }
 
-/// Verify that `actual` captured the exact same set of screens as `expected`.
 fn check_screen_coverage(
     expected: &[String],
     actual: &[String],
@@ -347,8 +318,6 @@ fn check_screen_coverage(
     );
 }
 
-/// Run `[network]` capture `net.runs` times in `cwd`, returning every network metric's series plus every run's
-/// scrubbed HAR archives.
 pub(crate) fn sample_network(
     runner: &dyn Runner,
     cwd: &Path,
@@ -449,7 +418,6 @@ fn build_network_ab_rows(
     Ok(rows)
 }
 
-/// Run `[network]` capture `net.runs` times interleaved (base, head, base, head…) for the `ratchet` check part.
 pub(crate) fn interleaved_network(
     runner: &dyn Runner,
     base: &Path,
@@ -581,7 +549,6 @@ mod tests {
             budgets: RefCell::new(vec![]),
         };
         let (base, head) = (Path::new("/x/base"), Path::new("/x/head"));
-        // Less left than one run's budget: the run gets what is left, then nothing more starts.
         let clock = std::cell::Cell::new(20);
         let left = || clock.replace(0);
         let spent = interleaved(&script, base, head, &metric(3), "d", limits(60, &left));
@@ -595,9 +562,7 @@ mod tests {
     fn medians_bands_and_values() -> Result<()> {
         assert!((median(&[5.0, 1.0, 3.0]) - 3.0).abs() < f64::EPSILON);
         assert!((median(&[1.0, 2.0, 3.0, 4.0]) - 2.5).abs() < f64::EPSILON);
-        // A count has no spread: the band is the noise floor.
         assert!(band_pct(0.0, &[42.0]).abs() < f64::EPSILON);
-        // Noisy base runs widen the band past noise_pct.
         assert!(band_pct(3.0, &[90.0, 100.0, 100.0, 100.0, 110.0]) > 3.0);
         assert!((parse_value("warming up\n96,412\n\n")? - 96_412.0).abs() < f64::EPSILON);
         assert!(parse_value("").is_err());
@@ -622,7 +587,6 @@ mod tests {
         );
         assert_eq!(shell_quote(""), "''");
 
-        // Double-quoted placeholder escapes `$`, `"`, `\`, `` ` `` without injecting literal single quotes.
         m.measure = "\"{drover}\" bench status".into();
         assert_eq!(
             command(&m, "/tmp/my $dir/drover"),
@@ -633,14 +597,12 @@ mod tests {
             "\"/tmp/it's a dir/drover\" bench status"
         );
 
-        // Single-quoted placeholder escapes embedded single quotes without double-wrapping.
         m.measure = "'{drover}' bench status".into();
         assert_eq!(
             command(&m, "/tmp/it's a dir/drover"),
             "'/tmp/it'\\''s a dir/drover' bench status"
         );
 
-        // Larger double-quoted string does not get literal single quotes injected.
         m.measure = "echo \"bin={drover}\" && sh -c \"exec \\\"{drover}\\\" bench\"".into();
         assert_eq!(
             command(&m, "/tmp/my dir/drover"),

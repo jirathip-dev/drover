@@ -1,8 +1,3 @@
-//! Each job's whole goal and an idea's share of it (ADR §5 "aim for the moon", amendment 2026-12-16).
-//!
-//! The whole goal of a speed job is 100x, reached by one idea alone or with the companion ideas it names (their
-//! speedups multiply). 10x is only the threshold for queuing an idea ahead of the rest.
-
 use anyhow::{bail, Result};
 use drover_laws::queue::{place as laws_place, Rank, Slot};
 use drover_laws::ratchet::{
@@ -12,18 +7,13 @@ use drover_laws::ratchet::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The ratchet jobs drover knows. Each job's slice (S4–S8) adds its job file and prompt.
 pub(crate) const RATCHET_JOBS: [&str; 5] = ["speed-app", "speed-build", "shrink", "bug-tests", "invariants"];
 
-/// What a job's goal is measured in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Goal {
-    /// 100x faster (speed-app, speed-build).
     Times,
-    /// Half the code (shrink).
     Percent,
-    /// Every fixed bug covered, every invariant proven (bug-tests, invariants).
     All,
 }
 
@@ -36,7 +26,6 @@ impl Goal {
         }
     }
 
-    /// The goal of ratchet job `job`, or `None` for a job that is not one.
     pub(crate) fn of(job: &str) -> Option<Self> {
         match job {
             "speed-app" | "speed-build" => Some(Self::Times),
@@ -46,7 +35,6 @@ impl Goal {
         }
     }
 
-    /// The whole goal in words, as prompts and refusals say it.
     pub(crate) fn whole(self) -> &'static str {
         match self {
             Self::Times => "100x",
@@ -56,15 +44,11 @@ impl Goal {
     }
 }
 
-/// `--share`: an idea's estimated share of its job's goal.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Share {
-    /// Speed: `40x`.
     Times(f64),
-    /// Shrink: `50%` of src lines.
     Percent(f64),
-    /// Bug-tests, invariants: every bug / every invariant.
     All,
 }
 
@@ -77,7 +61,6 @@ impl Share {
         }
     }
 
-    /// Parse `40x`, `1.5x`, `50%` or `all`.
     pub(crate) fn parse(s: &str) -> Result<Self> {
         let t = s.trim().to_ascii_lowercase();
         let num = |n: &str| -> Result<f64> {
@@ -101,12 +84,10 @@ impl Share {
         }
     }
 
-    /// Whether this share is in `goal`'s unit.
     pub(crate) fn fits(self, goal: Goal) -> bool {
         laws_share_fits(self.kind(), goal.kind())
     }
 
-    /// The fraction of the whole goal (1.0 reaches it): `ln x / ln 100`, `p / 50`, or 1.
     pub(crate) fn fraction(self) -> f64 {
         match self {
             Self::Times(x) => (x.ln() / WHOLE_TIMES.ln()).max(0.0),
@@ -115,7 +96,6 @@ impl Share {
         }
     }
 
-    /// Whether an idea of this share is queued ahead of every other idea: 10x or more, half the code, or all.
     pub(crate) fn ahead(self) -> bool {
         laws_share_ahead(self.kind())
     }
@@ -131,16 +111,11 @@ impl fmt::Display for Share {
     }
 }
 
-/// Whether `shares` together reach `goal`'s whole goal: speedups multiply to 100x, shrink percentages add to 50%,
-/// and any `all` reaches all. A share in another unit counts for nothing.
 pub(crate) fn reaches_goal(goal: Goal, shares: &[Share]) -> bool {
     let kinds: Vec<ShareKind> = shares.iter().copied().map(Share::kind).collect();
     laws_reaches_goal(goal.kind(), &kinds)
 }
 
-/// The queue order after placing ideas: the queue's idea entries (`share_of` returns their share) are re-sorted
-/// among the places ideas hold, ahead ideas first, then the rest, each biggest share first (ties keep their
-/// order). Other entries keep their places.
 pub(crate) fn place(order: &[u64], share_of: impl Fn(u64) -> Option<Share>) -> Vec<u64> {
     let mut slots: Vec<Slot> = order
         .iter()
@@ -167,7 +142,6 @@ mod tests {
         assert!(reaches_goal(Goal::Times, &[forty, Share::parse("3x")?]));
         assert!(!reaches_goal(Goal::Times, &[forty, Share::parse("2x")?]));
         assert!(reaches_goal(Goal::Times, &[Share::parse("100x")?]));
-        // 10x queues ahead but is not the whole goal (RATCHET_AIM checks 100x, not 10x).
         assert!(Share::parse("10x")?.ahead() && !reaches_goal(Goal::Times, &[Share::parse("10x")?]));
         assert!(reaches_goal(
             Goal::Percent,
@@ -175,7 +149,6 @@ mod tests {
         ));
         assert!(!reaches_goal(Goal::Percent, &[Share::parse("49%")?]));
         assert!(reaches_goal(Goal::All, &[Share::All]));
-        // A share in another unit counts for nothing.
         assert!(!reaches_goal(Goal::Times, &[Share::parse("90%")?]));
         Ok(())
     }
@@ -196,8 +169,6 @@ mod tests {
 
     #[test]
     fn whole_goal_and_10x_ideas_queue_ahead_of_other_ideas_biggest_first() {
-        // Queue: #1 (not an idea), #2 3x idea, #3 (not an idea), #4 1.5x idea, then new ideas #5 (40x) and #6 (all
-        // of another job's goal) and #7 (200x).
         let share = |n: u64| match n {
             2 => Some(Share::Times(3.0)),
             4 => Some(Share::Times(1.5)),
@@ -208,7 +179,6 @@ mod tests {
         };
         let placed = place(&[1, 2, 3, 4, 5, 6, 7], share);
         assert_eq!(placed, vec![1, 7, 3, 6, 5, 2, 4]);
-        // Small ideas alone keep share order and leave other entries alone.
         assert_eq!(place(&[1, 4, 2], share), vec![1, 2, 4]);
     }
 }

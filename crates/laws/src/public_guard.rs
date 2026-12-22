@@ -1,5 +1,3 @@
-//! Public-tracker isolation (`PUBLIC_FINDING`): which HAR findings must never be filed to a public tracker.
-
 /// The marker the HAR scrubber writes in place of a secret.
 pub const REDACTED: &str = "<redacted>";
 
@@ -7,11 +5,8 @@ pub const REDACTED: &str = "<redacted>";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum PeerKind {
-    /// Requests to an unknown host: the endpoint itself is sensitive.
     UnknownHost,
-    /// Mixed content; `same_path` when its path (or path template) is the finding's path.
     MixedContent { same_path: bool },
-    /// Any other kind discloses nothing about the finding's endpoint.
     Other,
 }
 
@@ -24,7 +19,6 @@ pub struct PeerFinding {
     pub kind: PeerKind,
 }
 
-/// Whether filing the finding publicly would disclose `peer` through the shared endpoint metadata.
 #[must_use]
 pub(crate) fn discloses(peer: PeerFinding) -> bool {
     peer.same_endpoint
@@ -35,14 +29,12 @@ pub(crate) fn discloses(peer: PeerFinding) -> bool {
         }
 }
 
-/// Whether `path` carries the scrubber's [`REDACTED`] marker anywhere.
 #[must_use]
 pub(crate) fn contains_redacted(path: &[u8]) -> bool {
     path.windows(REDACTED.len()).any(|w| w == REDACTED.as_bytes())
 }
 
-/// Whether a finding must be held off a public tracker: it is a security finding, its path was redacted, or its
-/// endpoint would disclose a co-occurring finding in `peers`.
+/// Whether a finding must be held off a public tracker: it is a security finding, its path was redacted, or its endpoint would disclose a co-occurring finding in `peers`.
 #[must_use]
 pub fn must_hold(security: bool, path: &[u8], peers: &[PeerFinding]) -> bool {
     security || contains_redacted(path) || peers.iter().any(|p| discloses(*p))

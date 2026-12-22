@@ -57,8 +57,6 @@ pub async fn serve(
     let router = router_with_state(state);
     let cfg = service.config_snapshot()?;
 
-    // Anvil webhooks (`/api/v1/hooks/{repo}`) always kick. With automatic ticks on, so do Shed lane events and
-    // changes made through the service (answered asks, queued issues); the periodic tick is then only a fallback.
     if drive_interval_secs > 0 {
         let k = Arc::clone(&kicks);
         service.set_kick_hook(Arc::new(move |repo, _reason| k.kick(repo)));
@@ -169,7 +167,7 @@ fn spawn_periodic(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await; // skip immediate boot burst
+        interval.tick().await;
         loop {
             interval.tick().await;
             let s = Arc::clone(&svc);
@@ -241,8 +239,6 @@ mod tests {
         )))
     }
 
-    /// An Anvil delivery kicks a drive of its repo; an unknown repo is a 404, and a repo with a `hook_secret`
-    /// takes only a delivery signed with it.
     #[tokio::test]
     async fn anvil_webhook_kicks_its_repo_and_checks_the_signature() -> Result<()> {
         let mut cfg = Config::default();
@@ -371,7 +367,6 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1024).await?;
         assert_eq!(&bytes[..], b"\x89PNG home");
 
-        // Only attached files, by exact name: no traversal, no other ask, no other file.
         for uri in [
             format!("/api/v1/asks/{}/images/secret.png", ask.id),
             format!("/api/v1/asks/{}/images/..%2F..%2Fsecret.png", ask.id),
@@ -425,7 +420,6 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir)?;
 
-        // Without a ui_dir the assets are absent rather than a server error.
         let (bare, _) = build_router(test_service()?);
         let resp = bare
             .oneshot(Request::builder().uri("/manifest.webmanifest").body(Body::empty())?)
@@ -447,7 +441,6 @@ mod tests {
             "params": { "name": "drover_status", "arguments": {} }
         });
 
-        // Missing auth -> 401
         let unauth = app
             .clone()
             .oneshot(
@@ -460,7 +453,6 @@ mod tests {
             .await?;
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Valid Bearer -> 200
         let authed = app
             .clone()
             .oneshot(
@@ -477,7 +469,6 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(body.pointer("/result/isError").and_then(Value::as_bool), Some(false));
 
-        // Revoked key -> 401
         assert!(svc.revoke_agent_key("t3-code")?);
         let revoked = app
             .oneshot(
@@ -508,7 +499,6 @@ mod tests {
         Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
-    /// `GET /api/v1/events` pages back with `before_seq` and keeps only the comma-separated `kind`s (#31).
     #[tokio::test]
     async fn events_endpoint_pages_by_before_seq_and_filters_kinds() -> Result<()> {
         let svc = test_service()?;
@@ -561,7 +551,6 @@ mod tests {
         Ok(())
     }
 
-    /// Without `limit`, `GET /api/v1/events` returns the latest 150 events, as before #31.
     #[tokio::test]
     async fn events_endpoint_defaults_to_150_events() -> Result<()> {
         let svc = test_service()?;
@@ -622,7 +611,6 @@ mod tests {
         Ok(())
     }
 
-    /// A `demo` service with one issue in flight (`running`) and one still `queued`, for the park tests (#21).
     fn park_fixture() -> Result<(Arc<DroverService>, Router, u64, u64)> {
         let mut cfg = Config::default();
         cfg.repo.insert(
@@ -665,8 +653,6 @@ mod tests {
         call(app, "POST", &format!("/api/v1/queue/demo/{issue}/park"), Some(body)).await
     }
 
-    /// `POST /api/v1/queue/{repo}/{issue}/park` parks a queued issue so drive skips it, and unparks it back to
-    /// `queued` so drive picks it up, logging `parked` then `unparked` (#21).
     #[tokio::test]
     async fn queue_park_endpoint_parks_and_unparks_a_queued_issue() -> Result<()> {
         let (svc, app, queued, _) = park_fixture()?;
@@ -678,7 +664,6 @@ mod tests {
         assert_eq!(queue_stage(&svc, queued)?.as_deref(), Some("parked"));
         svc.drive_now(Some("demo"), "test")?;
         assert_eq!(queue_stage(&svc, queued)?.as_deref(), Some("parked"));
-        // Parking again is a no-op, not an error.
         let (code, body) = park(&app, queued, true).await?;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body.get("changed").and_then(Value::as_bool), Some(false));
@@ -698,7 +683,6 @@ mod tests {
         Ok(())
     }
 
-    /// Parking or unparking an issue that isn't in the queue, or is in flight, is a 400 and changes nothing (#21).
     #[tokio::test]
     async fn queue_park_endpoint_refuses_an_issue_that_is_not_queued() -> Result<()> {
         let (svc, app, _, running) = park_fixture()?;
@@ -714,7 +698,6 @@ mod tests {
         Ok(())
     }
 
-    /// Parks the first `run_checks` call until released, like a minutes-long Gatekeeper, Kani or Xcode check.
     struct GatedChecks {
         entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -750,7 +733,6 @@ mod tests {
         std::sync::mpsc::Sender<()>,
     );
 
-    /// A file-backed service whose drive is parked inside `run_checks` until the returned sender fires.
     fn parked_drive(db: &std::path::Path) -> Result<ParkedDrive> {
         let mut cfg = Config::default();
         cfg.repo.insert(
@@ -779,7 +761,6 @@ mod tests {
             gate.clone(),
             Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
         ));
-        // An issue whose impl lane finished with a PR: the next drive runs its checks.
         let issue = fake_host.create_issue("Add widget", "Please add a widget", &[])?;
         svc.queue_add("demo", issue.number, "test")?;
         svc.drive_now(Some("demo"), "test")?;
@@ -792,7 +773,6 @@ mod tests {
         Ok((svc, fake_host, drive, release_tx))
     }
 
-    /// While a drive runs a slow check, the dashboard reads still answer at once (#43).
     #[tokio::test]
     async fn read_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-slow-drive-reads-{}", std::process::id()));
@@ -914,8 +894,6 @@ mod tests {
         Ok(())
     }
 
-    /// While a drive is parked inside a slow check command, write and push endpoints persist to WAL and return in
-    /// <100 ms without waiting for the check to finish (#95).
     #[tokio::test]
     async fn write_and_push_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-slow-drive-writes-{}", std::process::id()));
@@ -1094,14 +1072,12 @@ mod tests {
         let svc = test_service()?;
         let (app, _) = build_router(Arc::clone(&svc));
 
-        // Before any scan: returns configured repo with empty gaps and no scanned_at.
         let (code, body) = call(&app, "GET", "/api/v1/setup", None).await?;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body.pointer("/repos/0/repo"), Some(&json!("demo")));
         assert_eq!(body.pointer("/repos/0/gaps"), Some(&json!([])));
         assert!(body.pointer("/repos/0/scanned_at").is_none());
 
-        // After a stored `setup-scanned` event: GET /api/v1/setup?repo=demo returns its gaps read-only.
         svc.append_event(
             "demo",
             None,
@@ -1124,7 +1100,6 @@ mod tests {
         assert_eq!(body.pointer("/repos/0/gaps/0/required"), Some(&json!(true)));
         assert!(body.pointer("/repos/0/scanned_at").and_then(Value::as_i64).is_some());
 
-        // Unknown repo -> 400.
         let (code, _) = call(&app, "GET", "/api/v1/setup?repo=nope", None).await?;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         Ok(())
@@ -1513,7 +1488,6 @@ mod tests {
         }
     }
 
-    /// Parks the first `prepare_job` call until released so tests can observe an in-flight job deterministically.
     struct GatedJobWorktree {
         entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -1718,7 +1692,6 @@ mod tests {
         Ok(())
     }
 
-    /// Wraps `FakeLaneRunner` with deterministic spawn notifications and toggleable Shed failures for HTTP/SSE tests.
     struct TestJobLanes {
         inner: Arc<FakeLaneRunner>,
         fail_list: std::sync::atomic::AtomicBool,
@@ -2031,7 +2004,6 @@ mod tests {
         let path = format!("/api/v1/jobs/demo/{job}/run");
         let (code, body) = call(app, "POST", &path, None).await?;
         assert_eq!(code, StatusCode::ACCEPTED, "{label}: {body}");
-        // SSE #1: POST accepted. SSE #2: harvested job completion despite the new agent spawning cleanly.
         tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await??;
         let lane = tokio::time::timeout(Duration::from_secs(5), spawned_rx.recv())
             .await?
@@ -2055,7 +2027,6 @@ mod tests {
         let (app, events_tx) = build_router(Arc::clone(&svc));
         let mut events_rx = events_tx.subscribe();
 
-        // 1. Finished job harvested during manual dispatch of another agent job that spawns cleanly.
         spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
         fake_lanes.with_state(|s| {
             if let Some(l) = s.lanes.get_mut("drv-demo-job-advisory") {
@@ -2074,7 +2045,6 @@ mod tests {
             Some(&json!("running"))
         );
 
-        // 2. Stalled job harvested during manual dispatch of another agent job that spawns cleanly.
         fake_lanes.with_state(|s| {
             s.tails.insert("drv-demo-job-audit".into(), String::new());
         })?;
@@ -2100,7 +2070,6 @@ mod tests {
     #[tokio::test]
     async fn agent_job_notifies_sse_without_drive_ticks_or_follower() -> Result<()> {
         let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(jobs_test_config())?;
-        // No `drive_loop`, no `kicks.kick(...)`, and no Shed follower — matching `serve --drive-secs 0`.
         let mut state = app_state(Arc::clone(&svc), None);
         state.job_watch_poll = Duration::from_millis(5);
         let mut events_rx = state.events_tx.subscribe();
@@ -2108,7 +2077,6 @@ mod tests {
         let lane_name = "drv-demo-job-advisory";
         let wait = Duration::from_secs(3);
 
-        // 1. Clean exit without any manual drive/kick.
         spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
         fake_lanes.with_state(|s| {
             if let Some(l) = s.lanes.get_mut(lane_name) {
@@ -2120,7 +2088,6 @@ mod tests {
         let adv = await_advisory_status(&app, &mut events_rx, wait, "ok", &[]).await?;
         assert_eq!(adv.get("active_lane"), Some(&Value::Null), "{adv}");
 
-        // 2. Non-zero exit without any manual drive/kick.
         spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
         fake_lanes.with_state(|s| {
             if let Some(l) = s.lanes.get_mut(lane_name) {
@@ -2131,7 +2098,6 @@ mod tests {
         })?;
         await_advisory_status(&app, &mut events_rx, wait, "error", &["exit 1", "failed without drive"]).await?;
 
-        // 3. Stalled lane reaped automatically without any manual drive/kick.
         fake_lanes.with_state(|s| {
             s.tails.insert(lane_name.into(), String::new());
         })?;
@@ -2139,7 +2105,6 @@ mod tests {
         svc.backdate_lane_watch_for_test(lane_name, 400)?;
         await_advisory_status(&app, &mut events_rx, wait, "error", &["stalled"]).await?;
 
-        // 4. Unconfirmed disappearance (lane removed externally) still notifies SSE subscribers.
         spawn_advisory_and_assert_no_premature_sse(&app, &mut events_rx, &mut spawned_rx).await?;
         fake_lanes.with_state(|s| {
             s.lanes.remove(lane_name);
@@ -2163,7 +2128,6 @@ mod tests {
             }
         }
         let (svc, _, fake_lanes, mut spawned_rx) = job_lane_test_service(cfg)?;
-        // Verify production `app_state` wires `DEFAULT_JOB_WATCH_POLL`, then poll at 5ms so the test doesn't sleep 1s.
         let mut state = app_state(Arc::clone(&svc), None);
         assert_eq!(state.job_watch_poll, api::DEFAULT_JOB_WATCH_POLL);
         state.job_watch_poll = Duration::from_millis(5);

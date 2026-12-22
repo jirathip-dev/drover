@@ -1,14 +1,6 @@
-//! `drover amend`: owner notes on a queued or in-flight issue.
-//!
-//! A note lands in three places: the issue body's `## Amendments` section (what `drover triage fold` later
-//! folds into the spec), the queue entry's `owner` notes (handed to every later impl and fix prompt), and the
-//! issue's live lane, if it has one, as a new prompt.
-
 use serde::{Deserialize, Serialize};
 
-/// Heading of the issue-body section `amend` appends to.
 pub(crate) const AMENDMENTS_HEADING: &str = "## Amendments";
-/// Key of the owner's notes in [`crate::model::WorkflowState::notes`].
 pub(crate) const OWNER_NOTES_KEY: &str = "owner";
 
 /// What one `drover amend` did.
@@ -24,17 +16,10 @@ pub struct AmendReport {
     pub lane_error: Option<String>,
 }
 
-/// One amendment line, as the issue body and the owner notes both list it.
 pub(crate) fn amendment_line(day: &str, text: &str) -> String {
     format!("- **Amendment ({day})**: {}", text.trim())
 }
 
-/// For each line of `lines`, whether it is outside every `<details>` block. `triage fold` keeps the old body,
-/// `## Amendments` and all, in a closed `<details>`, and those folded lines are history, not the live section.
-///
-/// Only block-level tags count: a line that starts with `<details` opens a block, and a line that is just
-/// `</details>` (or an opening line that also ends with it) closes one. A `<details>` quoted inside a line, as in an
-/// amendment such as `handle the <details> element`, is text, not a block.
 pub(crate) fn outside_details(lines: &[&str]) -> Vec<bool> {
     let mut depth = 0usize;
     lines
@@ -57,9 +42,6 @@ pub(crate) fn outside_details(lines: &[&str]) -> Vec<bool> {
         .collect()
 }
 
-/// `body` with `line` added under its live `## Amendments` section (made at the end once), or with that
-/// section's lines replaced by `line` when `replace` is set. A section folded into `<details>` is ignored, and a
-/// `line` already in the section is not added again, so a retried amend leaves the body as it was.
 pub(crate) fn amend_body(body: &str, line: &str, replace: bool) -> String {
     let lines: Vec<&str> = body.lines().collect();
     let visible = outside_details(&lines);
@@ -93,8 +75,6 @@ pub(crate) fn amend_body(body: &str, line: &str, replace: bool) -> String {
     format!("{}\n", out.join("\n"))
 }
 
-/// The owner notes after adding `line`: appended to `existing`, or replacing them when `replace` is set.
-/// A `line` already among the notes is not added again, so a retried amend leaves them as they were.
 pub(crate) fn amend_notes(existing: Option<&str>, line: &str, replace: bool) -> String {
     match existing.map(str::trim).filter(|e| !e.is_empty() && !replace) {
         Some(e) if e.lines().any(|l| l.trim() == line.trim()) => e.to_string(),
@@ -103,7 +83,6 @@ pub(crate) fn amend_notes(existing: Option<&str>, line: &str, replace: bool) -> 
     }
 }
 
-/// The prompt a live lane gets when its issue is amended.
 pub(crate) fn lane_message(repo: &str, issue: u64, text: &str) -> String {
     format!(
         "Owner amendment for {repo}#{issue}: {}\nThis changes the spec: adjust your work to it now. The issue's `{AMENDMENTS_HEADING}` section lists every amendment.",

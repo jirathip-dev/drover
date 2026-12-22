@@ -1,19 +1,15 @@
-//! Advisory file locks: open-or-create, blocking, non-blocking and bounded-wait acquisition, and an unlocking guard.
-
 use anyhow::{anyhow, Result};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Exclusive (one holder) or shared (many readers, no exclusive holder).
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Exclusive,
     Shared,
 }
 
-/// Opens (creating it and its parent directory) the lock file at `path` without truncating it.
 pub(crate) fn open(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -27,7 +23,6 @@ pub(crate) fn open(path: &Path) -> Result<File> {
         .map_err(|e| anyhow!("open lock {}: {e}", path.display()))
 }
 
-/// Blocks until `path` is locked in `mode`; released when the guard drops.
 pub(crate) fn acquire(path: &Path, mode: Mode) -> Result<LockGuard> {
     let file = open(path)?;
     match mode {
@@ -38,12 +33,10 @@ pub(crate) fn acquire(path: &Path, mode: Mode) -> Result<LockGuard> {
     Ok(LockGuard::new(file))
 }
 
-/// Takes the exclusive lock on `path` without blocking; `Ok(None)` when another holder has it.
 pub(crate) fn try_acquire(path: &Path) -> Result<Option<LockGuard>> {
     try_lock(open(path)?, path)
 }
 
-/// Takes the exclusive lock on the already open `file` without blocking; `Ok(None)` when another holder has it.
 pub(crate) fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(LockGuard::new(file))),
@@ -52,11 +45,8 @@ pub(crate) fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
     }
 }
 
-/// Longest pause between two lock attempts.
 const MAX_PAUSE: Duration = Duration::from_millis(250);
 
-/// Takes the exclusive advisory lock on `file`, polling until it is free or `wait` has passed. `Ok(false)` means
-/// another holder still had it at the deadline; `wait` of zero tries exactly once.
 pub(crate) fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
     wait_within(wait, || match file.try_lock() {
         Ok(()) => Ok(Some(())),
@@ -85,10 +75,6 @@ pub(crate) fn wait_within<T, E>(
     }
 }
 
-/// Guard holding a locked advisory lock file that explicitly calls [`File::unlock`] on drop.
-///
-/// Relying on `close(fd)` alone leaves BSD/POSIX `flock` locks held if another thread concurrently
-/// forks a subprocess before `execve` closes `O_CLOEXEC` descriptors.
 pub(crate) struct LockGuard(File);
 
 impl LockGuard {
@@ -107,8 +93,6 @@ impl Drop for LockGuard {
     }
 }
 
-/// A duplicate has the same open file description as a descriptor inherited between fork and exec.
-/// Keep it open while an independent file attempts to take the lock, with no timing dependence.
 #[cfg(all(test, unix))]
 #[test]
 fn dropping_guard_unlocks_with_an_inherited_descriptor_still_open() -> io::Result<()> {

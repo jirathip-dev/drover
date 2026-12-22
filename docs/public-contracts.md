@@ -1,0 +1,720 @@
+# Public API contracts
+
+## Scheduling and state changes
+
+- Before launching a lane, atomically recheck the stage, PR, lane, asks and
+  blockers, then reserve the issue. A second drive can otherwise see the
+  same eligible work while the first launch is still in progress.
+- Save an open ask, its waiting state and the accompanying events together.
+  A partial transition can leave the owner with an answer that resumes
+  nothing or leave an issue waiting without a question.
+- Keep network and subprocess waits outside database transactions. Readers
+  use a separate connection when available. Cache invalidation has to cover
+  writes through that connection's peers and writes by the service itself.
+- Keep raw HAR parse errors private. An error can echo a credential from
+  the input even when the normal report has been sanitized.
+- A lane launch transfers the saved retry count to the new watch in the
+  spawn transaction. The previous watch can still exist when both attempts
+  happen in one tick. PR fix rounds have a separate limit.
+- The first observation of a replacement lane starts its recovery clock.
+  Waiting for admission or a drive tick cannot look like progress.
+- A PR can improve on a regressed base and still miss the held ratchet value.
+  Keep the original target and attribution window then. The noise band only
+  controls the slip warning, so repeated changes inside it cannot add up to
+  a weaker target.
+- If the check worker fails to produce a result, the wait reason starts
+  with `checks error, retrying after other ready checks`. Give ready work
+  its turn before retrying that check.
+
+## Merges, recovery and cleanup
+
+- Merge only the reviewed target at the granted head. Success means the host
+  confirmed that exact PR, repository, branches and head landed. A host
+  answer naming another PR is never adopted, and a merged PR that is not the
+  tracked one leaves the issue open and waiting for the owner.
+- An Anvil 4xx answer is a definite refusal and voids the saved merge
+  intent. Any other failure may hide a landed merge, so the intent is kept
+  and the next tick confirms it with fresh host state instead of a rebase
+  lane.
+- A fix lane that exits mid-merge is recovered before any conflict fix or
+  escalation is dispatched. Recovery compares the index with Git's original
+  automatic merge and fails closed on Git versions without `AUTO_MERGE`. A
+  staged resolution is never checked out over, even when its tree equals
+  `HEAD`.
+- A PR body file the host refused, or a stale one drive held back, keeps its
+  fingerprint so it is neither pushed again nor taken as new evidence. A
+  lane writing the same body again produces a new fingerprint and is heard.
+- Cleanup only discards reproducible, idle state that Drover owns. Keep any
+  worktree with a pending merge, uncommitted, unpushed or hidden
+  (assume-unchanged or skip-worktree) edits, or a live or sleeping lane.
+  Never follow links, sweep the system temp folder, or treat a recycled PID
+  as ownership. Re-measure free space after cleanup before clearing a disk
+  wait.
+- Subprocesses run through one deadline-bound runner. A grandchild holding
+  a pipe open never stretches the deadline, and a process group started
+  for a build or measure is killed with its child. Output nobody reads goes
+  to `/dev/null`, a failed pipe read is an error rather than empty output,
+  and structured output is decoded strictly.
+- One local CI worker runs per state database. Only admission and result
+  publication take the drive lock, and a check counts as running only while
+  its sidecar lock is held.
+
+## [`crates/cli/tests/cli/workspace.rs`](../crates/cli/tests/cli/workspace.rs)
+
+- `.gatekeeper/config.toml` turns `rust/doctest` off, so no lib crate may pay for an empty `rustdoc --test`
+  pass on every `cargo test --workspace` (#178). Membership comes from `cargo metadata`, so implicit members
+  (in-workspace path dependencies), globs, `exclude` and custom `[lib].path`s count exactly as Cargo counts
+  them.
+- Fixture directories are created exclusively under the system temp dir. `create_dir` fails on any existing
+  entry, symlinks included, so stale contents or a planted link can't leak in.
+
+## [`crates/core/src/db.rs`](../crates/core/src/db.rs)
+
+**`list_events`**
+
+Up to `limit` events (at most 500), newest `seq` first. Ordering is by `seq` alone (it used to be `ts`, then
+`seq`). `seq` is assigned on insert, so this is append order even if a clock steps back. `before_seq` pages back: only events with a `seq`
+strictly below it are returned, so passing the last `seq` of one page fetches the next. A non-empty `kinds`
+keeps only events of those kinds.
+
+**`queue_add_spike`**
+
+Queue `issue` as a spike (drover#2): one time-boxed lane on `spike.branch`, never a PR or merge. The spike
+state is written with the row, so no drive tick can see it as a normal issue first. An issue already queued
+as a spike is returned as it is. One queued normally is refused, as its lanes may already be running.
+
+**`queue_add_from_pr`**
+
+Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
+
+Refuses if another active queue item already tracks the PR or its `head_branch`, or if `issue` is already
+terminal (`merged` / `closed`). Emits `queued` (for a new row) and `pr-adopted`.
+
+**`queue_set_parked`**
+
+Park (`parked`) a `queued` issue so drive skips it, or return a `parked` one to `queued`. Returns whether
+the stage changed: asking for the stage it already has is a no-op. Any other stage (in flight, waiting on
+an ask, terminal) or a missing entry is an error, so this never yanks a running lane.
+
+**`open_stage_approval_ask`**
+
+Drive's owner approval ask for a finished `design` / `architect` stage (`kind` is the stage name), with
+its mockup `images` attached. An open card for the same stage is reused. The boolean is `true` when a
+brand-new ask was inserted.
+
+## [`crates/core/src/disk.rs`](../crates/core/src/disk.rs)
+
+- Disk reclaim claims one idle cache, then clears it. An `incremental` cache goes whole. `deps` and `build`
+  lose only verified libraries, one batch per call. An aborted batch still counts what it removed before the
+  abort. A cache that cannot be claimed is left alone.
+- Checks and lanes run with `[repo.<name>.env]` over the host environment, so reclaim judges Cargo
+  configuration under the same overrides.
+- A checkout can redirect Cargo outputs to a shared directory. Reclaim refuses ambiguous configuration,
+  including unparseable TOML and a relative or empty Cargo home or `HOME`, which Cargo would resolve against
+  whatever directory a check runs in. An empty home has no configuration and is refused by itself.
+- Configuration is judged decoded, never as raw text, because TOML lets a key be quoted, escaped, dotted or
+  inlined. Any key or string naming an output directory, in either case and with `-` or `_`, and any `include`
+  counts as a redirect.
+- Case-insensitive volumes let a tracked `Target/` share the on-disk `target/`. Git reports such a checkout
+  clean, so the tracked-output check ignores case on every volume.
+- A cache's parent may be replaced between discovery and taking the lock, so it is resolved again under the
+  lock.
+
+## [`crates/core/src/disk/outputs.rs`](../crates/core/src/disk/outputs.rs)
+
+- The reserve fallback runs only after `incremental` is exhausted. It accepts only individually identifiable
+  rustc library outputs, in the flat `<profile>/deps/` layout and in `<profile>/build/<package>/<hash>/out/`
+  with a sibling `fingerprint/`. Build script units have no libraries. Dep-info, fingerprints, binaries, links,
+  diagnostics, build script products, every `out/` directory itself and every unrecognized file are kept.
+- A dep-info line names `target: inputs`. A file is an output only when a rule's whole left side equals an
+  accepted target and lists inputs. Accepted targets are the file's absolute path, as walked or canonicalized,
+  or its path relative to the checkout root, where Cargo runs rustc. rustc writes an empty rule for every
+  input it read, such as an `include_bytes!` file, so an empty rule or any mention among inputs marks a
+  compiler input. Dep-info escapes spaces, colons and other characters, and an escaped target is never
+  guessed at.
+- A recognized library stays open with the metadata it had when judged. It counts as unchanged only with the
+  same identity, a single link, the same length and modification time, and the library header still at the
+  start of the open file. An in-place rewrite keeps the identity but not the rest, so it is kept.
+- Every file and directory is judged against the work directory, never a directory found inside the cache.
+  Every directory from the file up to the work root must still be a real directory on the work volume, owned
+  by the work root's owner, with the profile lock held, and the work root must be the very directory pinned
+  when the batch began. A mount, a foreign directory, or a checkout, repository directory or work root replaced
+  by a symlink, even one to the same locked tree, never qualifies. A nested `out/` on another volume or owner
+  never becomes its own reference.
+- A name can be swapped between any check and the unlink. Removal moves the candidate atomically into a fresh
+  owner-only private directory directly under the work root, proves the moved object is the unchanged
+  verified file and unlinks only that private name. The checkout and every ancestor through the work root are
+  validated right before and right after the move. Anything else is put back with a hard link, which never
+  replaces a file that took the original name meanwhile. In that case the moved object stays in the private
+  directory for a person to inspect.
+- Once the private name is unlinked the library is gone. A private directory that cannot be removed
+  afterwards neither aborts the batch nor drops the removal from the count.
+- A directory with links or unreadable entries is skipped. The first directory or removal that cannot be
+  proven safe aborts the whole batch and the pass, whatever the directory order, and the count of earlier
+  removals is kept.
+
+## [`crates/core/src/drive.rs`](../crates/core/src/drive.rs)
+
+- `WorktreeManager::prepare_for_lane` — A drive must check for live users before recovering a broken checkout. Return any recovery path.
+
+- `WorktreeManager::run_checks` — Run `check_cmd` in `cwd` with `env` added. Whether it passed, and its output tail.
+
+- `WorktreeManager::prepare_job` — The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
+
+- `WorktreeManager::branch_facts` — `BranchFacts` for each open PR head, keyed by head SHA. Default: none known.
+
+- `WorktreeManager::heads_merge_cleanly` — Return true only when these exact commits are known to merge cleanly without touching a checkout.
+
+**`WorktreeManager::ratchet_lab`**
+
+The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
+Default: none, so the part applies its rules to no measured rows.
+
+- `WorktreeManager::update` — Merge `origin/<integration>` into the PR branch at `head` and push it. Default: nothing to do.
+
+- `WorktreeManager::update_prepared` — Update a checkout that drive already prepared, with the original hook for custom managers.
+
+- `WorktreeManager::remote_head` — The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
+
+- `WorktreeManager::issue_worktree` — Existing local worktree path for `issue`, if known, without running git or network commands.
+
+- `WorktreeManager::delete_branch` — Delete remote branch `branch`. A branch that is already gone is fine. Default: nothing to do.
+
+- `WorktreeManager::checked_out_head` — Current `HEAD` commit SHA in `cwd`, if verifiable. Default: `None` for non-git test managers.
+
+- `WorktreeManager::checked_out_branch` — Local branch at publication time. A detached Git HEAD has an empty branch name.
+
+- `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
+
+**`match_pr_for_issue`**
+
+Strictly match an OPEN same-repo PR to an issue:
+1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
+2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
+3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
+4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
+
+## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
+
+- A fix lane can exit in the middle of merging the integration branch. Only a known, interrupted Drover
+  attempt is reconstructed. The ordinary fix path still owns the checkout and the round.
+- Preparation may move a clean checkout to the published head, so ownership and local work are checked
+  first. An editor may take the checkout after routing, and an update resets the branch, so it is checked
+  again right before the update.
+- No live lane may work on the issue or inside its checkout. An unavailable lane list fails closed.
+
+## [`crates/core/src/drive/repair/dirty.rs`](../crates/core/src/drive/repair/dirty.rs)
+
+- A published fix may have local edits but no merge in progress. Only a registered, ended attempt at this
+  exact head can return to a fix lane, and the checkout is never edited here.
+- Older spawn events have no head. They are accepted only while the queue still records this head as failed
+  and the last findings or the original conflict identify the same head.
+- The checkout is validated before any Git command that can run repository configuration (`git status` runs
+  `core.fsmonitor`). A missing `.git` in an existing directory is a broken checkout, and nothing at all at the
+  path is a missing one. No Git command runs in a broken checkout.
+- A recognized broken pointer goes to the save-and-rebuild repair, which backs up the checkout, pins the tip
+  and waits for the checkout to be idle. A lone pending merge goes to interrupted-merge recovery. Any other
+  pending operation (cherry-pick, revert, rebase, sequencer, bisect or index lock) blocks, also alongside a
+  merge, since merge recovery would carry it along.
+- Interrupted-merge recovery rebuilds a merge only from a recorded conflict. An in-place recovery lane starts
+  from local edits instead, so a merge it leaves behind cannot be verified and the issue waits.
+- A checkout that is gone entirely is rebuilt from local `branch` in the bare mirror, which resets it, so that
+  branch must not hold commits no remote has.
+- A clean checkout may still have a live editor or local commits, on its branch or a detached `HEAD`. Normal
+  preparation would move it to the published head, so it waits.
+- Every fix or update dispatch against the checkout passes the same ownership checks, whatever stage queued
+  it and whatever host signal (behind, unmergeable) triggered it. The checks run before preparation and again
+  right before the update or fix uses the checkout: no live editor, pending Git operation, or commit no remote
+  has (on `branch` or a detached `HEAD`), and, for a clean checkout, no uncommitted edit. An editor leaving
+  does not release a detached commit no remote has.
+
+## [`crates/core/src/flow.rs`](../crates/core/src/flow.rs)
+
+- `FlowAction::Update` — Merge `origin/<integration>` into the PR branch before its review lane.
+
+- `FlowAction::SpawnSpike` — Spawn the time-boxed spike lane on its `wip/spike-*` branch.
+
+- `FlowAction::FinishSpike` — The spike lane is gone without a harvested note: drover writes the findings note itself.
+
+- `FlowAction::PromoteSpike` — The owner promoted the spike: file its proposed issues fresh and close it.
+
+- `FlowAction::DropSpike` — The owner dropped the spike: delete its branch and close it.
+
+## [`crates/har/src/lib.rs`](../crates/har/src/lib.rs)
+
+- `drover-har` is a leaf crate for HAR parsing, secret scrubbing and network metrics, budgets and findings. It
+  depends only on `drover-laws`, so Cargo caches it apart from `drover-core`, which re-exports it through
+  `drover_core::har`. Filing findings and locating a worktree's HAR directories stay in `drover_core::har`.
+- Nothing reads, counts or attaches a HAR except through `Scrubbed`. Raw HAR serde types are crate-private and
+  raw HAR files are deleted as soon as they are ingested.
+
+## [`crates/har/src/analyze.rs`](../crates/har/src/analyze.rs)
+
+- `Unsafe::SecretInUrl` — A token, key, or session ID appeared in a URL query string. Carries only the parameter name, never its value.
+
+- `Unsafe::LooseCookie` — A `Set-Cookie` header lacked one or more of `Secure`, `HttpOnly`, `SameSite`.
+
+- `Unsafe::WildcardCorsWithCredentials` — Response sent `Access-Control-Allow-Origin: *` together with `Access-Control-Allow-Credentials: true`.
+
+- `Unsafe::MixedContent` — An `http://` request made from an `https://` page or referrer.
+
+- `Unsafe::UnknownHost` — A request contacted a host outside `allow_hosts` (or outside the inferred app origin when `allow_hosts` is empty).
+
+- `Unsafe::NPlusOne` — Repeated parameterized calls to the same endpoint template within one screen load (N+1 fan-out).
+
+- `Unsafe::UnboundedResponse` — A single response exceeded the configured `unbounded_bytes` limit.
+
+## [`crates/core/src/har/file.rs`](../crates/core/src/har/file.rs)
+
+- A finding is held off a public tracker (`PUBLIC_FINDING`) when it is a security finding, its redacted path
+  would disclose a path secret, or its endpoint metadata would disclose a co-occurring `UnknownHost` or
+  `MixedContent` finding. The decision is the Kani-verified `drover_laws::public_guard::must_hold`, evaluated
+  lazily: security and redacted findings return before any peer is looked at, and peers are checked one at a
+  time, stopping at the first that discloses.
+- A peer on another endpoint can never disclose anything, so it is not evaluated. Path templates are only
+  normalized for same-endpoint `MixedContent` peers whose raw path differs.
+- A private tracker always receives the redacted finding, and the hold check is skipped entirely.
+
+## [`crates/har/src/scrub.rs`](../crates/har/src/scrub.rs)
+
+- `Scrubbed::secret_url_params` — Per-entry list of query parameter **names** (never values) whose values were redacted as secrets.
+
+**`Scrubbed::entry_fingerprints`**
+
+Per-entry one-way SHA-256 fingerprint of raw `(method, url, post_data)` computed before redaction so
+requests differing only by redacted secret values are not conflated in `net-dupes`. Never serialized.
+
+**`scrub_dir`**
+
+Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file.
+When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
+Always processes all files in `dir` before returning any error so no raw HAR is left behind.
+
+## [`crates/core/src/heavy.rs`](../crates/core/src/heavy.rs)
+
+- `HeavySlots::check_max` — Per-tick overflow heavy check passes allowed while `active >= max` (0 when `max == 0`).
+
+- `HeavySlots::checks_used` — Overflow heavy check passes already consumed in this drive tick.
+
+- A heavy command lease follows the process that builds. `WorktreeManager::run_checks_leased`,
+  `run_check_command_leased` and `Lab::hold_lease` hand a duplicate of the locked lease file to the check or each
+  ratchet measure, so the reservation lasts while it and its children run, even when drover exits first. A
+  manager or lab that starts no process ignores the lease. `process::run_group_stdout` gives its child the stdin
+  it is handed: `/dev/null` or a lease the child must hold.
+- A check deferred for command capacity keeps its retry and still counts any fast-path bypass.
+
+### Command leases
+
+Each check, retry, scheduled job and ratchet measure inherits a duplicate
+of the locked file. The permit owns a plain `File`. Dropping it closes just
+that descriptor. An explicit unlock would release the shared lock for every
+holder, including detached children still building after the runner exits.
+
+The shell receives its own duplicate on standard input, moves it to file
+descriptor 8 and reopens standard input on `/dev/null`. Resetting standard
+input again leaves the reservation intact. This avoids clearing close-on-exec
+on a descriptor that concurrent launches could inherit. Without a lease the
+script runs unchanged with standard input on `/dev/null`.
+
+Tests cover a killed runner and a normal return with a detached child.
+They verify the inherited file with a write through descriptor 8 and stop
+stray builds on failure. A concurrent fork can hold a duplicate until exec.
+Only the cleanup assertion waits for the final close, for up to five seconds.
+Capacity and admission checks stay immediate.
+
+## [`crates/core/src/host/mod.rs`](../crates/core/src/host/mod.rs)
+
+- `RepoHost::list_issues` — Recent issues, as one bounded host page: what the drive loop, asks and listings need every tick.
+
+**`RepoHost::list_all_issues`**
+
+Every issue of the repo, open and closed, however many pages that is. Costly on a big repo: only for
+infrequent jobs (the daily `rethink`) that must see the whole history, never a per-tick path.
+
+- `RepoHost::add_labels` — Add `labels` to the issue, keeping the ones it has.
+
+**`RepoHost::list_open_prs`**
+
+Every open PR of the repo across all host pages. Used by drive adoption and external PR status so older
+open PRs are never hidden behind newer closed PRs or a single-page listing cap.
+
+**`RepoHost::edit_pr`**
+
+Edit PR `pr_number` in one request: its title when `title` is given, its body when `body` is. A field not
+given is not sent, so the host keeps it as it is.
+
+- `RepoHost::mark_pr_ready` — Mark a draft PR ready for review on the host.
+
+## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
+
+- `GhRunner::gh_upload` — A call that sends release assets (`gh release upload`), which can take far longer.
+
+- Reruns share the run ID, so a red event only covers its own attempt. Events written before attempts were
+  recorded, and an unknown attempt (0), count as the first attempt. An upgrade never refiles a handled run,
+  but a rerun gets a fresh look. A capacity event never masks a later failed attempt.
+- A hosted runner shortage is proven only by the complete attempt and GitHub's own check annotations.
+  Lookups stop at one jobs page and four cancelled jobs. More evidence than a bounded pass can verify, or an
+  API error, keeps the normal red-run path.
+
+## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
+
+- `IssueStage::Spike` — A time-boxed spike lane is researching the issue's question (drover#2): no PR, review or merge.
+
+**`SharedSlice`**
+
+Immutable, O(1)-cloneable slice backed by `Arc<[T]>`, serialized and deserialized identically to `Vec<T>`.
+
+Cloning increments one atomic reference count with zero heap allocations, allowing materialized read
+projections such as `StatusSnapshot` to be served without deep-cloning every element.
+
+## [`crates/core/src/ops.rs`](../crates/core/src/ops.rs)
+
+- Housekeeping records one summary per periodic pass, never one event per held checkout. Repeated empty
+  passes, including retries from separate clients, are coalesced. Actual removals are always recorded, and so
+  is any pass whose disk pressure became unresolved or resolved since the last summary, even when a held pass
+  hides `low-disk` in its outcome.
+- Protect a recently modified `.claude/worktrees/*` checkout for one hour
+  while another lane is running in the same repository.
+- Resume the hourly schedule from the last recorded pass after a restart.
+  Retry a busy or unavailable inventory after five minutes. Only the
+  background pass can spend up to a minute waiting across lock acquisitions.
+  The inventory walk runs outside the drive lock.
+
+### Mirror sync and outbound dispatch
+
+- A batched mirror requires a readable bare source repository. Report an
+  unreadable source as a failure. An empty bare repository with no local
+  branch needs no push or network request.
+- Match the last push receipt by mirror branch and commit. Recheck after
+  24 hours or after the forge confirms a different tip. A route that
+  requires a leak scan can only reuse a scanned receipt.
+- Before dispatch, complete the provider's read-only preflight checks.
+  GitHub owner and repository names compare case-insensitively. Check the
+  index for assume-unchanged, skip-worktree and unmerged entries because
+  a clean status can conceal edits.
+- Linux routes require a persistent database. In-memory fixtures can
+  validate their configuration without dispatching work.
+
+## [`crates/core/src/ratchet/bench.rs`](../crates/core/src/ratchet/bench.rs)
+
+**`idle_pass_peak_mb`**
+
+Run `passes` idle `drive_now` passes over a seeded fleet and report kernel peak RSS in MiB.
+
+On macOS, `inner_exe` (the current `drover` binary) is required so `bench idle-pass --inner` runs under
+`/usr/bin/time -l` and reports true `maximum resident set size` (`ru_maxrss`). On Linux, `/proc/self/status`
+`VmHWM` is read directly in-process. Never falls back to end-of-run `ps` RSS.
+
+## [`crates/core/src/ratchet/bugs.rs`](../crates/core/src/ratchet/bugs.rs)
+
+**`scan_bugs`**
+
+Scan `root` for linked bug tests (`bug_<n>_*`) and simulation seeds (`bug-<n>.toml`).
+When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs` (merged `--repro`
+or `bug`-labelled issues from drover's event log) are counted.
+
+## [`crates/core/src/ratchet/check.rs`](../crates/core/src/ratchet/check.rs)
+
+- `Lab::base_sha` — The PR's merge base with the integration branch.
+
+- `Lab::host` — The machine measuring.
+
+- `Lab::resolve` — `job`'s recipe at the base, so a PR can't loosen the recipe it is judged by.
+
+- `Lab::changed_files` — Files the PR changes since its base.
+
+- `Lab::ab` — Base and head values of `metric`, interleaved.
+
+- `Lab::ab_network` — Base and head rows + scrubbed base and head HARs for a `[network]` table, interleaved.
+
+- `Lab::law_list_change` — Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
+
+## [`crates/core/src/ratchet/recipe.rs`](../crates/core/src/ratchet/recipe.rs)
+
+- `Lang::Any` — A built-in that applies whatever the language (`<job>/any.toml`). Never detected.
+
+- `Resolved::Skip` — Why the job skips quietly: no issue, no lane, one `job-skipped` line.
+
+## [`crates/core/src/scratch.rs`](../crates/core/src/scratch.rs)
+
+- Scratch paths stay short on macOS: test servers append their own paths, and Darwin limits a Unix socket
+  path to 103 bytes.
+
+## [`crates/core/src/service.rs`](../crates/core/src/service.rs)
+
+**`DroverService::read_store`**
+
+Query-only connection for read-only endpoints so they never contend with `store` writes.
+`None` (in-memory store) reads through `store`.
+
+- `DroverService::cached_open_prs` — Per-repo open PR snapshot cache shared between drive ticks and `status` polls.
+
+- `DroverService::status_projection` — Materialized CQRS read projection for `status_with_done_hours`, invalidated by store/config/PR generations.
+
+**`DroverService::cached_vapid_key`**
+
+In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
+takes the write lock once initialized.
+
+- `DroverService::push_inline` — Send pushes on the calling thread instead of a background one (tests).
+
+- `DroverService::drive_lock` — Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
+
+**`DroverService::ratchet_run_lock`**
+
+Serializes ratchet measurement runs within one service instance so concurrent ticks or API calls never distort
+timings (also covers in-memory test stores that have no lock file).
+
+**`DroverService::ratchet_lock`**
+
+Advisory lock file serializing ratchet measurement runs across processes sharing `state_db` (CLI vs daemon).
+`None` for in-memory stores.
+
+- `DroverService::ratchet_worker` — Coordinates non-blocking background ratchet passes queued by HTTP/MCP `run_jobs`.
+
+- `DroverService::ratchet_worker_done` — Notified whenever the active background ratchet worker clears `active_worker`.
+
+- `DroverService::job_state` — In-process running jobs, pinned job worktrees, and active housekeeping worktree evictions.
+
+- `DroverService::worktree_eviction_done` — Notified whenever `housekeep` finishes evicting a job worktree and clears `evicting_worktrees`.
+
+**`DroverService::job_lane_lock`**
+
+Serializes agent job-lane listing, harvesting, `max_job_lanes` checks, and spawning so concurrent manual
+triggers and scheduled ticks cannot race past `max_job_lanes`.
+
+**`DroverService::job_lane_gen`**
+
+Incremented after an agent job lane spawns (before recording its `spawned` event or dropping its
+`running` slot) so concurrent `begin_single_job`, `list_jobs_status`, and `housekeep` calls re-list Shed
+lanes instead of acting on an ABA stale snapshot.
+
+**`DroverService::job_locks_root`**
+
+Directory holding cross-process advisory lock files for job reservations, worktree eviction coordination,
+and job-lane serialization (`<work_dir>/.job-locks` in production and custom-`work_dir` tests).
+
+**`queue_add_spike`**
+
+Queue `issue` of `repo` as a spike (drover#2): a time-boxed lane on `wip/spike-<slug>` that answers the
+question in the issue body, with no gates, review or PR. `timebox_secs` overrides the repo's
+`spike_timebox_secs` (default 2h).
+
+**`queue_add_from_pr`**
+
+Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
+
+Refuses closed/merged PRs, fork or unverified head-repository PRs, spike branches, PRs linked to a different
+issue, and PRs whose `base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
+
+**`amend`**
+
+`drover amend`: add (or with `replace`, set) an owner note on a queued or in-flight issue. The note goes
+into the issue body's `## Amendments`, the entry's owner notes (every later impl/fix prompt), and the
+issue's live lane when it has one.
+
+**`edit_pr`**
+
+Edit PR `pr_number`: `body` replaces its body (kept when `None`), `title` its title. Returns the PR as the
+host has it afterwards (`None` when it could not be read back) and the warnings for what failed after the
+edit: the edit itself is done by then, so a failed read-back or a lost `pr-edit` event is not an error.
+
+**`housekeep`**
+
+Close finished or stalled scheduled job lanes, then remove orphaned worktrees (never a live lane's or an
+active in-process job's). When shed cannot list lanes, subagent worktree pruning and budget eviction of
+active/job worktrees are skipped so live lanes are never disrupted.
+
+**`wait_for_ratchet_worker`**
+
+Wait up to `timeout` for any in-flight background ratchet worker to finish draining its queue (used before
+`drover mcp` exits). Returns `true` if the worker finished before `timeout`, or `false` if it is still
+active (e.g. waiting behind a long benchmark or another process holding `ratchet.lock`).
+
+**`list_jobs_status`**
+
+Fast read-only status of every scheduled and ratchet job across one or all repos (`GET /api/v1/jobs`).
+
+Uses `with_read_store` so it never blocks behind a slow `drive()` holding `store`. Surfaces Shed lane-listing
+failures rather than falling back to an empty list that would misreport live or unconfirmed agent jobs.
+
+**`begin_single_job`**
+
+Validate `(repo, job)` and reserve it for an asynchronous single-job run (`POST /api/v1/jobs/{repo}/{job}/run`).
+
+Surfaces Shed lane-listing failures and enforces `max_job_lanes` up front (returning
+`JobStartError::LaneCapReached`) so manual runs never accept `202` and silently disappear as `deferred`.
+
+**`poll_spawned_job_lane`**
+
+Poll a spawned agent job lane for completion, harvesting it when it exits or stalls.
+
+Used by the HTTP server so agent jobs started via the API still emit SSE completion updates even when
+automatic drive ticks and the Shed follower are disabled (`serve --drive-secs 0`).
+
+**`SingleJobPermit`**
+
+Reservation for an asynchronous single-job execution returned by `DroverService::begin_single_job`.
+
+Releases the in-process and cross-process running-job claim automatically on drop (whether `Self::run`
+completes, errors, panics, or is never called).
+
+- The hourly housekeeping timer can fire at the same time as the periodic drive. A pass retries the drive
+  lock briefly, sharing one wait budget across the whole pass and never across the inventory walk. Only a
+  drive holding the lock past that budget is contention, which defers the pass. Any other opening or locking
+  failure ends the pass with an error.
+- An eviction runs under the drive lock. An unreadable reservation defers that candidate. The dispatcher is
+  never held across the inventory walk, budget recounts or job-specific evictions.
+
+## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
+
+- `LaneRunner::stop_lane` — Gracefully stop a drover-owned lane (cancel the active ACP turn, or signal a non-ACP process).
+
+- `LaneRunner::kill_lane` — Forcibly terminate and remove a drover-owned lane.
+
+- `LaneRunner::send_lane` — Type `text` into lane `name` as a new prompt (owner notes, the stall nudge).
+
+- `LaneRunner::accounts` — `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
+
+**`LaneRunner::all_accounts`**
+
+Every account Shed lists across all providers (`shed account ls`), grouped by normalized provider in Shed's
+order.
+
+**`follow_lane_events`**
+
+Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for each event `kick_reason`
+names, `repo` being the lane's `repo` label. Reconnects after `retry` when the stream ends or Shed is down,
+resuming after the last event seen. Runs until `keep_going` returns false (checked at least every `retry`).
+
+## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
+
+- `WaitKind::RepoPaused` — The repo is paused: drive starts and advances nothing.
+
+- `WaitKind::Parked` — Parked by an ask answer: only the owner brings it back.
+
+- `WaitKind::OwnerAsk` — An open ask on the issue waits for the owner's answer.
+
+- `WaitKind::Blocked` — A blocker issue has not merged yet.
+
+- `WaitKind::ReviewInProgress` — A review or verify lane is judging the PR.
+
+- `WaitKind::LaneWorking` — An impl, fix or pre-impl lane is working.
+
+- `WaitKind::LandPaused` — Ready to merge, held by `drover land pause`.
+
+- `WaitKind::ChecksFailing` — The PR's checks failed: drive starts a fix round (or asks once rounds run out).
+
+- `WaitKind::ChecksPending` — The PR's checks are still running.
+
+- `WaitKind::Conflict` — The PR conflicts with the integration branch: drive starts a rebase round.
+
+- `WaitKind::Recovery` — Repeated failures cut the in-flight cap: new starts wait until a failing issue recovers.
+
+- `WaitKind::CapReached` — The in-flight cap is full: it starts when a slot frees.
+
+- `WaitKind::Ready` — Nothing holds it: drive acts on its next tick.
+
+- `WaitKind::Other` — Another reason drive recorded.
+
+## [`crates/core/src/worktree.rs`](../crates/core/src/worktree.rs)
+
+**`UpdateOutcome::Updated`**
+
+A merge commit was pushed. The PR's new head and the files modified on both the PR and integration since their
+merge base (empty when the two sides changed disjoint files).
+
+- `UpdateOutcome::UpToDate` — The branch already contains `origin/<integration>`.
+
+- `UpdateOutcome::Conflict` — The merge conflicted in these files and was aborted.
+
+- Preparation re-lists lanes right before moving, repairing or creating a checkout. An unavailable Shed is
+  not evidence of idleness, and a caller without a lane runner may prepare a healthy checkout but never
+  repair one.
+- A registered checkout moves to the published head only when it is clean, has no pending operation and has
+  no commit that no remote has (on `HEAD` or the local branch), and the remote branch exists. The lane lookup
+  takes time and an editor may commit or start an operation meanwhile, so this is checked again after it.
+- `worktree add -B` resets an existing local branch. It is refused when the branch holds commits that neither
+  a remote nor the backup of a just-saved checkout has, or when a checkout appeared meanwhile.
+- Moving `HEAD` would cancel or corrupt a pending cherry-pick, revert, rebase, sequencer, bisect or index
+  lock. A local tip that is an ancestor of a published ref is safe.
+- Right before an update resets the branch, the checkout must have no uncommitted change, pending operation
+  or local commit no remote has: someone may have edited, committed or started an operation since routing.
+## [`crates/core/src/worktree/check_env.rs`](../crates/core/src/worktree/check_env.rs)
+
+- A check owns its scratch space, while the compiler cache server can outlive many checks. Its `TMPDIR` is
+  the check's alone, and generated executables live in a separate `tools` directory, so a check may fill or
+  wipe its temporary directory.
+- Drover never changes which compiler wrapper Cargo selects, so a nested project keeps its own. It only
+  intercepts `sccache` where Cargo already runs it: by name through `PATH`, or as an absolute path in a
+  wrapper variable, which Cargo applies over every project's configuration. In Cargo's order the first wrapper
+  variable set decides, and an empty value turns the wrapper off.
+- The launcher's temporary directory is restored on every cache invocation. Warming the server before the
+  check would race with a timeout or restart during a long build.
+- An unset or empty `PATH` keeps the shell's default search, with nothing to shadow. Mode bits cannot tell
+  whether this user may run a candidate, so only the earliest candidate that might run is found. A relative
+  or empty entry resolves against whatever directory the check is in when it runs the cache, so the shim goes
+  before it too, and a relative entry is first looked up from where the check starts. Every other entry keeps
+  its place, so earlier entries still win and later tools stay reachable. Without any candidate there is no
+  shim, so a probe for an optional cache still sees it missing.
+- The shim removes every `PATH` entry whose `sccache` is the shim itself, comparing files rather than
+  spellings, and lets the shell search the rest. A directory alias, a canonicalized path (macOS `/tmp` is
+  `/private/tmp`), a direct symlink or an empty entry can't make the shim run itself forever. Its own
+  variables are unset again so the cache sees the caller's environment.
+
+## [`crates/laws/src/merge.rs`](../crates/laws/src/merge.rs)
+
+**`Sha`**
+
+Under Kani proof builds (`not(test)`), `grant` only compares `Sha` for equality (`==`). By the
+small-model property of equality logic, a domain at least as large as the number of `Sha`
+values in the harness (6 in fast mode, 13 in deep mode) is complete and sound while avoiding
+256-bit struct bloat. Test builds (`--tests`) keep the production layout with `FromStr` and
+`Display` so unit tests compile under Kani too.
+
+## [`crates/laws/src/overlap.rs`](../crates/laws/src/overlap.rs)
+
+- Overlap serialization decides which earlier open PR a later PR touching the same files waits for.
+  Waiting follows the strict queue order `(position, issue)`, so the wait-for relation is irreflexive,
+  antisymmetric and acyclic. A PR never waits on itself, two PRs never wait on each other, and every wait
+  chain strictly descends (no deadlock).
+- A PR waits only for a peer queued strictly earlier that can still land: not terminal, parked, waiting on an
+  ask, or blocked on the waiting PR.
+
+## [`crates/laws/src/public_guard.rs`](../crates/laws/src/public_guard.rs)
+
+- Public-tracker isolation (`PUBLIC_FINDING`) decides which HAR findings are never filed to a public tracker.
+  A finding is held exactly when it is a security finding, its path carries the scrubber's `REDACTED` marker
+  anywhere, or it would disclose a co-occurring finding through shared endpoint metadata.
+- Only a same-endpoint peer discloses: an `UnknownHost` peer always (the endpoint itself is sensitive), a
+  `MixedContent` peer when its path or path template is the finding's path, and no other kind.
+
+## [`crates/laws/src/queue.rs`](../crates/laws/src/queue.rs)
+
+- Ratchet ideas are re-sorted only among the slots ideas already hold. Non-idea entries keep their slots,
+  idea slots stay idea slots, and the result is a permutation of the queue in which every entry appears once
+  with its own rank. Ideas go ahead-first, then biggest share first (`f64::total_cmp`, so every float
+  including NaN has a place), and ties keep queue order (a stable sort).
+
+## [`crates/laws/src/ratchet.rs`](../crates/laws/src/ratchet.rs)
+
+**`judge_summary`**
+
+Decide whether a PR triggers `RATCHET_WORSE` and/or `RATCHET_FLAT`.
+
+A worse metric is never overridden by an idea link or another improved metric. A ratchet job's PR with no
+improvement is refused `RATCHET_FLAT` unless linked to a valid filed idea.
+
+## [`crates/laws/src/stage.rs`](../crates/laws/src/stage.rs)
+
+- The issue stage statechart classifies in-flight, terminal and held stages and projects the fold's phase.
+  Only merged and closed stages leave the open phase, and `decide` waits on exactly those.
+- An issue is held when it is parked or waiting on an ask. An open PR can still land when its stage is
+  neither terminal nor held, so overlapping later PRs wait for it.
+- A merged issue is only ever touched by an unland, never respawned.
+
+## [`crates/server/src/api.rs`](../crates/server/src/api.rs)
+
+- `AppState::kicks` — Drive kicks the daemon's drive loop acts on.
+
+- `AppState::job_watch_poll` — Poll cadence for watching spawned agent job lanes so SSE completion updates fire even when `--drive-secs 0`.

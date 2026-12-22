@@ -89,7 +89,6 @@ pub(crate) fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str
     }
 }
 
-/// Whether the configured clone path is a readable bare repository (not missing, not a working tree).
 fn is_bare_repo(repo_cfg: &RepoConfig) -> bool {
     Command::new("git")
         .args([
@@ -139,7 +138,6 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
         let ah = AnvilHost::from_config(rcfg)?;
-        // Batched mirrors have no inline push to fall back on, so an unreadable source must surface as a failure.
         let unreadable = rcfg.batch_mirrors && !is_bare_repo(rcfg);
         for m in &rcfg.mirror {
             for br in resolve_mirror_branches(rcfg, &m.branch) {
@@ -169,7 +167,6 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
     Ok(results)
 }
 
-/// Push one mirror branch, or `None` when there is nothing to push (no local ref yet, or a current receipt).
 fn push_branch(
     svc: &DroverService,
     name: &str,
@@ -211,18 +208,12 @@ fn push_branch(
     )))
 }
 
-/// Grace window (1 hour) protecting a recently-modified `.claude/worktrees/*` directory while another live lane
-/// is running in the same repo.
 pub(crate) const CLAUDE_WORKTREE_ACTIVE_GRACE_SECS: u64 = 3600;
 
-/// Minimum age (1 hour) before a `DerivedData` subdirectory may ever be pruned, to avoid colliding with active
-/// Xcode builds.
 pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;
 
-/// Emit a `disk-warning` event when the filesystem holding `work_dir` exceeds this capacity percentage.
 pub(crate) const DISK_WARNING_THRESHOLD_PCT: u8 = 85;
 
-/// Filesystem capacity reading from `df -Pk`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiskUsage {
     pub used_pct: u8,
@@ -259,9 +250,6 @@ fn mtime_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Whether `path` or any non-symlink descendant was modified within `window_secs` of `now` (or has an mtime
-/// newer than `now`). Short-circuits on the first recent entry; returns `None` if `path` or any descendant
-/// cannot be read so callers fail closed.
 fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
     let window = Duration::from_secs(window_secs);
     let is_recent = |m: SystemTime| match now.duration_since(m) {
@@ -293,7 +281,6 @@ fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bo
     Some(false)
 }
 
-/// If `wt_path/.git` is a git worktree link file (`gitdir: <path>`), return the resolved gitdir path.
 pub(crate) fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).ok()?;
@@ -323,7 +310,6 @@ pub(crate) fn is_live_cwd(live_cwds: &[PathBuf], wt: &Path) -> bool {
     live_cwds.iter().any(|cwd| path_eq_or_inside(cwd, wt))
 }
 
-/// Subagent worktree directories under `<base_clone>/.claude/worktrees/*`, sorted by name.
 pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
     let parent = base_clone.join(".claude");
     let root = parent.join("worktrees");
@@ -345,12 +331,6 @@ pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Whether a subagent worktree under `repo.git/.claude/worktrees/*` should be protected from pruning.
-///
-/// Always protected if a live lane's `cwd` is inside it. Also protected while another live lane is running in the
-/// same repo (outside `.claude/worktrees`) and any file in the subagent worktree (or its gitdir) was modified
-/// within [`CLAUDE_WORKTREE_ACTIVE_GRACE_SECS`], so an active Claude subagent's worktree is never removed out
-/// from under it.
 pub(crate) fn claude_worktree_is_live(
     repo_path: &Path,
     base_clone: &Path,
@@ -412,8 +392,6 @@ fn resolved_derived_data_dir(cfg: &Config) -> Option<PathBuf> {
     cfg.derived_data_dir.clone().or_else(default_derived_data_dir)
 }
 
-/// Remove subdirectories of `dir` with no entry modified within `max_age_hours` (with a hard 1-hour floor so
-/// active builds are never touched). Returns the removed subdirectory names, sorted.
 pub(crate) fn prune_derived_data(dir: &Path, max_age_hours: u64, now: SystemTime) -> Vec<String> {
     if max_age_hours == 0 || !dir.is_dir() {
         return Vec::new();
@@ -445,7 +423,6 @@ pub(crate) fn prune_derived_data(dir: &Path, max_age_hours: u64, now: SystemTime
     removed
 }
 
-/// Parse POSIX `df -Pk <path>` output into [`DiskUsage`]. Handles spaces in filesystem names and mount paths.
 pub(crate) fn parse_df_pk(output: &str) -> Option<DiskUsage> {
     let line = output.lines().nth(1)?;
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -569,7 +546,6 @@ fn prune_orphan_har_dir(
     };
     let owner = format!("issue-{issue_num}");
     let path = har_path.with_file_name(&owner);
-    // An existing owner's captures are removed with it, never while that worktree is held.
     if matches!(path.try_exists(), Ok(false))
         && !inventory.in_use(&path, &owner)
         && evict(&path.with_file_name("repo.git"), har_path, Eviction::Har(issue_num))
@@ -578,7 +554,6 @@ fn prune_orphan_har_dir(
     }
 }
 
-/// Unlike an explicitly requested clean, automatic eviction must also respect Git's last-minute refusal.
 pub(crate) fn evict_idle_worktree(bare: &Path, wt: &Path) -> bool {
     let Some(_locks) = crate::disk::checkout_locks(wt) else {
         return false;
@@ -680,12 +655,7 @@ fn housekeep_work_dir(
     Ok(())
 }
 
-/// Remove completed/orphaned issue worktrees, clean orphaned `repo.git/.claude/worktrees/*` subagent worktrees
-/// (holding any with uncommitted or unpushed work in `held`), stale Xcode `DerivedData`, enforce
-/// `worktree_budget_gb`, and emit a `disk-warning` event if `work_dir`'s filesystem exceeds 85% capacity.
-///
-/// `live_cwds` are the working directories of live lanes and active in-process jobs: they are never removed.
-/// Scheduled job worktrees (`job-<name>`) are reused run to run, so only the budget removes them.
+/// Remove completed/orphaned issue worktrees, clean orphaned `repo.git/.claude/worktrees/*` subagent worktrees (holding any with uncommitted or unpushed work in `held`), stale Xcode `DerivedData`, enforce `worktree_budget_gb`, and emit a `disk-warning` event if `work_dir`'s filesystem exceeds 85% capacity.  `live_cwds` are the working directories of live lanes and active in-process jobs: they are never removed. Scheduled job worktrees (`job-<name>`) are reused run to run, so only the budget removes them.
 pub fn housekeep(cfg: &Config, store: &Store, live_cwds: &[PathBuf], actor: &str) -> Result<HousekeepReport> {
     housekeep_at(cfg, store, Some(live_cwds), actor, SystemTime::now())
 }
@@ -781,7 +751,6 @@ fn housekeep_at_with_access(
     Ok(rep)
 }
 
-/// The last recorded pass survives a service restart. A deferred pass has a shorter cooldown.
 pub(crate) fn housekeep_due(store: &Store, now: i64) -> Result<bool> {
     let events = store.list_events(Some("drover"), None, &["housekeep".into()], 1)?;
     let Some(last) = events.first() else {
@@ -794,9 +763,6 @@ pub(crate) fn housekeep_due(store: &Store, now: i64) -> Result<bool> {
     Ok(last.ts > now || now.saturating_sub(last.ts) >= interval)
 }
 
-/// One summary per periodic pass, never one event per held checkout. Coalesce repeated empty
-/// passes (including retries from separate clients) while always recording actual removals and
-/// any pass whose disk pressure became unresolved or resolved since the last summary.
 pub(crate) fn record_housekeep(
     store: StoreAccess<'_>,
     actor: &str,
@@ -873,7 +839,6 @@ fn trim_worktrees_to_budget(
             rep.held.push(HeldWorktree { target, why });
             continue;
         }
-        // Eviction also drops sibling HAR captures and Git admin files, so measure what is actually left.
         if evict(base_clone, wt_path, Eviction::Budget) {
             rep.removed_worktrees.push(wt_path.display().to_string());
             rep.bytes_after = dir_size_bytes(work_dir);
@@ -955,29 +920,23 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
     Ok(out)
 }
 
-/// Reserved built-in name for the repo-level `local_nightly` check job.
 pub(crate) const NIGHTLY_JOB_NAME: &str = "nightly";
 
-/// Job names reserved because `job-<name>` is an internal drover event kind rather than a per-job run log.
 pub(crate) const RESERVED_EVENT_JOB_NAMES: &[&str] = &["skipped", "ratchet", "harvest-failed"];
 
-/// Whether `name` is reserved for an internal `job-<name>` drover event kind.
 #[must_use]
 pub(crate) fn is_reserved_event_job_name(name: &str) -> bool {
     RESERVED_EVENT_JOB_NAMES.contains(&name)
 }
 
-/// Whether `name` is one of the built-in non-ratchet jobs (`nightly`, `rethink`, `hotspots`, `setup`).
 pub(crate) fn is_builtin_non_ratchet_job(name: &str) -> bool {
     name == NIGHTLY_JOB_NAME || name == rethink::JOB_NAME || name == hotspots::JOB_NAME || name == setup_scan::JOB_NAME
 }
 
-/// Whether `name` is any reserved built-in job name (non-ratchet or ratchet).
 pub(crate) fn is_builtin_job(name: &str) -> bool {
     is_builtin_non_ratchet_job(name) || crate::ratchet::job::is_builtin(name)
 }
 
-/// All built-in job names present on every repo (non-ratchet and ratchet).
 pub(crate) fn builtin_job_names() -> Vec<&'static str> {
     let mut names = vec![
         NIGHTLY_JOB_NAME,
@@ -989,8 +948,6 @@ pub(crate) fn builtin_job_names() -> Vec<&'static str> {
     names
 }
 
-/// Whether an event is a ratchet quiet-skip record (`job-skipped` with `{"job": ..., "why": ...}`) rather than
-/// a completed run event of a job named `skipped`.
 #[must_use]
 pub(crate) fn is_ratchet_job_skipped_event(kind: &str, data: &Value) -> bool {
     kind == crate::ratchet::store::JOB_SKIPPED
@@ -1034,7 +991,6 @@ pub struct JobStatus {
     pub metrics: Vec<RatchetMetricStatus>,
 }
 
-/// Concrete dispatch target for a single named `(repo, job)`.
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedJob {
     Nightly,
@@ -1055,7 +1011,6 @@ impl ResolvedJob {
     }
 }
 
-/// Resolve one named job on `rcfg` (matching [`list_jobs`] 1-to-1).
 pub(crate) fn resolve_job(rcfg: &RepoConfig, job: &str) -> Option<ResolvedJob> {
     if job == NIGHTLY_JOB_NAME {
         return Some(ResolvedJob::Nightly);
@@ -1080,7 +1035,6 @@ pub(crate) fn resolve_job(rcfg: &RepoConfig, job: &str) -> Option<ResolvedJob> {
     }
 }
 
-/// Shed lane name for scheduled job `(repo, job)`.
 #[must_use]
 pub(crate) fn job_lane_name(repo: &str, job: &str) -> String {
     format!("drv-{repo}-job-{job}")
@@ -1108,8 +1062,6 @@ fn matching_job_lane<'a>(lanes: &'a [LaneInfo], repo: &str, job: &str) -> Option
         .or_else(|| lanes.iter().find(|l| lane_matches_job(l, &expected, repo, job)))
 }
 
-/// Name of the currently live Shed job lane for `(repo, job)` (or one sharing its sanitized job worktree
-/// directory in an unvalidated in-memory config), if any.
 pub(crate) fn matching_live_job_lane(lanes: &[LaneInfo], repo: &str, job: &str) -> Option<String> {
     if let Some(exact) = matching_job_lane(lanes, repo, job)
         .filter(|l| l.is_live())
@@ -1136,10 +1088,6 @@ pub(crate) fn matching_live_job_lane(lanes: &[LaneInfo], repo: &str, job: &str) 
         .map(|l| l.name.clone())
 }
 
-/// Pure schedule calculation: returns `(schedule_due, next_run_at)` for a job at `now`.
-///
-/// When the job is due (never completed, past `interval_secs`, and past ratchet error backoff), `next_run_at` is `now`.
-/// When both a completion deadline and a ratchet error backoff deadline are in the future, returns the later deadline.
 pub(crate) fn next_job_run(ratchet: bool, interval_secs: u64, hist: &JobHistory, now: i64) -> (bool, i64) {
     let interval = i64::try_from(interval_secs).unwrap_or(86_400);
     let mut next_at: Option<i64> = None;
@@ -1173,7 +1121,6 @@ struct LatestJobRun {
     status: &'static str,
     summary: Option<String>,
     skip_reason: Option<String>,
-    /// True when the latest `job-<name>` event is a `spawned` agent lane with no correlated `lane-ended` yet.
     awaiting_lane_end: bool,
 }
 
@@ -1671,7 +1618,6 @@ fn build_job_status(
     }
 }
 
-/// Build the full read-only [`JobStatus`] list for one or all repos at timestamp `now`.
 pub(crate) fn jobs_status_at(
     store: &Store,
     cfg: &Config,
@@ -1738,8 +1684,6 @@ pub(crate) fn jobs_status_at(
     Ok(out)
 }
 
-/// Run one ratchet job (`speed-app`, `speed-build`, `shrink`, `bug-tests`, `invariants`, or configured
-/// `ratchet = true`) and record its `job-<name>` event. Callers must hold the `(repo, jname)` running-job reservation.
 fn run_ratchet_job(
     svc: &DroverService,
     repo: &str,
@@ -1765,7 +1709,6 @@ fn run_ratchet_job(
     }
 }
 
-/// Log and report one built-in job run: a run with failed steps is `error`, so it is retried rather than waiting.
 fn builtin_report(
     svc: &DroverService,
     repo: &str,
@@ -1805,14 +1748,9 @@ fn job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, for
     }
 }
 
-/// Initial backoff before automatically retrying a failed ratchet job (1 hour).
 pub(crate) const RATCHET_ERROR_BACKOFF_SECS: i64 = 3_600;
-/// Maximum automatic retry backoff across consecutive failed ratchet runs (1 day).
 pub(crate) const RATCHET_ERROR_BACKOFF_MAX_SECS: i64 = 86_400;
 
-/// Whether ratchet job `job_name` is due: completed runs wait out `interval_secs`; failed attempts back off
-/// starting at 1 hour (doubling on consecutive errors up to 1 day, capped at `interval_secs`) so broken builds
-/// do not hammer every 15-minute tick yet transient failures retry without waiting a full week.
 fn ratchet_job_is_due(store: &Store, repo: &str, job_name: &str, interval_secs: u64, force: bool) -> bool {
     ratchet_job_is_due_at(store, repo, job_name, interval_secs, force, Store::now_ts())
 }
@@ -1835,12 +1773,10 @@ pub(crate) fn ratchet_job_is_due_at(
     next_job_run(true, interval_secs, &hist, now).0
 }
 
-/// Whether `lane` is a scheduled job lane: drover spawns those with issue `0`.
 pub(crate) fn is_job_lane(lane: &LaneInfo) -> bool {
     lane.issue == Some(0)
 }
 
-/// Scrub and trim the end of a job lane's output for its `lane-ended` event.
 fn format_job_tail(cfg: Option<&RepoConfig>, raw_tail: &str) -> String {
     let scrubbed = cfg.map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
     let trimmed = scrubbed.trim();
@@ -1848,8 +1784,6 @@ fn format_job_tail(cfg: Option<&RepoConfig>, raw_tail: &str) -> String {
     trimmed.chars().skip(skip).collect()
 }
 
-/// Reap `lane` if it has been silent past its empty-log startup timeout or `stall_timeout_secs`, returning `true`
-/// when it was closed and logged.
 fn reap_stalled_job_lane(
     cfg: &Config,
     lanes: &dyn LaneRunner,
@@ -1866,7 +1800,6 @@ fn reap_stalled_job_lane(
     if stall_timeout_secs == 0 {
         return Ok(false);
     }
-    // Output that can't be read this tick says nothing about progress.
     let Ok(raw_tail) = lanes.read_lane(&lane.name, 120) else {
         return Ok(false);
     };
@@ -1902,7 +1835,6 @@ fn reap_stalled_job_lane(
     Ok(true)
 }
 
-/// Keep the scrubbed job result even when pausing the repo closes the lane.
 pub(crate) fn finish_job_lane(
     cfg: Option<&RepoConfig>,
     lanes: &dyn LaneRunner,
@@ -1938,13 +1870,6 @@ pub(crate) fn finish_job_lane(
     Ok(true)
 }
 
-/// Close every finished or stalled scheduled job lane (`issue == 0`) in `listed`, logging a `lane-ended` event
-/// with the end of its output (scrubbed of the repo's private names).
-///
-/// Live job lanes are fingerprinted on every pass: a lane with an empty log past the startup timeout or unchanged
-/// output past `stall_timeout_secs` is closed and logged with `reason: "stalled"`. `stall_timeout_secs = 0` turns
-/// stall reaping off for that repo. Returns the closed lanes' names. A lane that fails to close is left for the
-/// next pass, without an event.
 pub(crate) fn harvest_job_lanes(
     cfg: &Config,
     lanes: &dyn LaneRunner,
@@ -1980,7 +1905,6 @@ pub(crate) fn harvest_job_lanes(
     Ok(closed)
 }
 
-/// Run a configured `cmd` job; when `close_gone = true`, reconcile `{item, report, fleet?}` JSONL lines on stdout.
 fn run_cmd_job(
     svc: &DroverService,
     name: &str,
@@ -2019,8 +1943,6 @@ fn run_cmd_job(
     }
 }
 
-/// List `(repo, job)` pairs for every enabled ratchet job currently due on unpaused repos.
-/// This preflight is read-only. Only the runner holding the ratchet lock advances the cursor.
 pub(crate) fn list_due_ratchet_jobs(
     svc: &DroverService,
     force: bool,
@@ -2052,10 +1974,6 @@ fn deferred_already_running(repo: &str, job: &str) -> JobRunReport {
     }
 }
 
-/// Run all due built-in and configured ratchet jobs on unpaused repos.
-///
-/// Kept separate from [`run_due_non_ratchet_jobs`] so long build/test benchmarks never delay `nightly`, `setup`,
-/// `rethink`, `hotspots`, or agent jobs on other repos.
 pub(crate) fn run_due_ratchet_jobs(
     svc: &DroverService,
     force: bool,
@@ -2085,12 +2003,6 @@ pub(crate) fn run_due_ratchet_jobs(
     Ok(reports)
 }
 
-/// Run any due non-ratchet jobs (`local_nightly`, `rethink`, `hotspots`, `setup`, and custom non-ratchet jobs)
-/// on unpaused repos.
-///
-/// Finished and stalled job lanes are harvested first. Agent jobs (a `prompt`, no `cmd`) then spawn at most
-/// `max_job_lanes` live job lanes per repo: a due job past the cap reports `deferred` and stays due, so the next
-/// tick starts it once a slot frees up.
 pub(crate) fn run_due_non_ratchet_jobs(
     svc: &DroverService,
     force: bool,
@@ -2100,7 +2012,6 @@ pub(crate) fn run_due_non_ratchet_jobs(
     let (cfg_all, schedule) = svc.scheduling_snapshot()?;
     let targets = schedule.jobs.targets(&cfg_all, repo, |rcfg| !rcfg.paused || force)?;
 
-    // Always harvest finished/stalled job lanes on every tick even when no agent job is due.
     drop(svc.harvest_job_lanes_now(actor));
 
     let mut reports = Vec::new();
@@ -2120,7 +2031,6 @@ pub(crate) fn run_due_non_ratchet_jobs(
     Ok(reports)
 }
 
-/// Run only the named single ratchet job `(repo, job)` (caller must hold the ratchet locks and reservation).
 pub(crate) fn run_single_ratchet_job(
     svc: &DroverService,
     repo: &str,
@@ -2148,7 +2058,6 @@ pub(crate) fn run_single_ratchet_job(
     Ok(run_ratchet_job(svc, repo, rcfg, job, &jcfg, actor))
 }
 
-/// Run only the named single non-ratchet job `(repo, job)` (caller must hold the `(repo, job)` reservation).
 pub(crate) fn run_single_non_ratchet_job(
     svc: &DroverService,
     repo: &str,
@@ -2292,8 +2201,6 @@ fn run_custom_job(
         return record_custom_job_report(ctx, jname, jcfg, status, detail);
     }
 
-    // Claim the agent slot under `job_lane_lock` first, then drop the lock before worktree preparation (which may
-    // run slow `git fetch` I/O) so unrelated repos' drives and harvests never stall behind one repo's fetch.
     let (pre_claim, harvested) = {
         let lane_guard = ctx.svc.lock_job_lanes();
         let (repo_job_lanes, harvested) = live_repo_job_lanes(ctx, &lane_guard);
@@ -2314,8 +2221,6 @@ fn run_custom_job(
         Err(err) => return record_custom_job_report(ctx, jname, jcfg, "error".into(), format!("{err:#}")),
     };
 
-    // Reacquire `job_lane_lock` and revalidate immediately before spawning so any external lane spawned during
-    // worktree preparation (or Shed failure) is observed atomically with `spawn_job_lane`.
     let lane_name = job_lane_name(ctx.name, jname);
     let (outcome, harvested) = {
         let lane_guard = ctx.svc.lock_job_lanes();
@@ -2325,8 +2230,6 @@ fn run_custom_job(
             .claim_agent_job_slot(ctx.name, jname, repo_job_lanes.as_deref(), ctx.rcfg.max_job_lanes)
             .map(|()| {
                 let (status, detail) = spawn_prepared_agent_job(ctx, jname, &lane_name, prepared);
-                // Bump before recording the `spawned` event so concurrent `list_jobs_status` / `begin_single_job`
-                // cannot observe the SQLite event with a pre-spawn Shed snapshot and a released reservation.
                 ctx.svc.bump_job_lane_gen();
                 record_custom_job_report(ctx, jname, jcfg, status, detail)
             });
@@ -2550,9 +2453,6 @@ fn spawn_prepared_agent_job(
     }
 }
 
-/// Agent, model and effort for a scheduled job lane: uses the repo's configured `agent` / `model` / `effort`
-/// unless the job explicitly overrides them. When a job overrides `agent` to a different agent without setting
-/// `model`, the repo's `model` is not carried over so an incompatible model is never passed to the override agent.
 fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, Option<String>, Option<String>) {
     let job_agent = jcfg.agent.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let (agent, model) = match job_agent {
@@ -2564,9 +2464,6 @@ fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, O
     (agent, model, effort)
 }
 
-/// Why agent job lane `lane_name` must wait, or `None` when it may spawn now. `running` lists the repo's live job
-/// lanes (`None`: unknown, as when shed can't list them). A job whose previous lane is still live always waits:
-/// spawning it again would replace that lane mid-run.
 pub(crate) fn job_lane_wait(running: Option<&[String]>, lane_name: &str, max_job_lanes: usize) -> Option<String> {
     let Some(running) = running else {
         return Some("shed lane listing failed; not spawning job lanes blind".into());

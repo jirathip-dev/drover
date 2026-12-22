@@ -1,6 +1,3 @@
-//! Ratchet jobs S1 end to end: the weekly run's quiet skip and filing, `drover ratchet file`'s queue place, and the
-//! `ratchet` check part in a drive tick (ADR `docs/architecture/ratchet-jobs`).
-
 use super::{acted, demo_service_with, finish, DummyWorktree};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::drive::WorktreeManager;
@@ -14,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Job worktrees in a fresh directory per test; PR checks pass and the ratchet part measures `lab`'s values.
 struct RatchetWorktree {
     root: crate::scratch::ScratchDir,
     values: BTreeMap<String, (f64, f64)>,
@@ -151,7 +147,6 @@ fn a_ratchet_job_with_no_recipe_logs_job_skipped_and_files_nothing() -> Result<(
     );
     assert_eq!(host.list_issues(false)?.len(), 0, "a skip files nothing");
     assert_eq!(lanes.with_state(|s| s.spawned.len())?, 0, "a skip spawns no lane");
-    // Once per reason per job: a second run logs no extra `job-skipped` events.
     let before_skips = events(&svc, "job-skipped")?.len();
     assert_eq!(before_skips, crate::ratchet::job::BUILTIN_JOBS.len());
     svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -208,7 +203,6 @@ fn a_ratchet_job_with_a_recipe_seeds_and_files_one_issue_a_week() -> Result<()> 
     let held = svc.with_store_ro(|s| store::held(s, "demo", "speed-app", "status-ms"))??;
     assert_eq!(held.map(|h| h.value), Some(42.0));
 
-    // While its issue is open the job files nothing more.
     let again = svc.run_due_jobs(true, Some("demo"), "test")?;
     let detail = again
         .iter()
@@ -263,13 +257,11 @@ fn filed_ideas_queue_whole_goal_and_10x_ideas_ahead_of_the_rest() -> Result<()> 
         idea.body
     );
 
-    // A share in another unit, or filing from an issue no ratchet job filed, is refused.
     assert!(file::file_idea(&svc, "demo", job_issue.number, "50%", "x", "", "test").is_err());
     assert!(file::file_idea(&svc, "demo", 999, "40x", "x", "", "test").is_err());
     Ok(())
 }
 
-/// Queue a ratchet job issue, spawn its impl lane and open its PR with `body`.
 fn open_job_pr(svc: &DroverService, host: &dyn RepoHost, job: &str, body: &str) -> Result<()> {
     let issue = host.create_issue(&format!("{job}: demo week of 2026-12-14"), "", &[])?;
     svc.with_store(|s| store::record_job_issue(s, "demo", job, issue.number, Some("perf"), "test"))?;
@@ -284,7 +276,6 @@ fn open_job_pr(svc: &DroverService, host: &dyn RepoHost, job: &str, body: &str) 
     Ok(())
 }
 
-/// Open a job PR with a valid `Whole goal:` body, finish its impl lane, assert checks fail, and return the tail.
 fn run_worse_job_pr(
     svc: &DroverService,
     host: &dyn RepoHost,
@@ -344,7 +335,6 @@ fn a_better_job_pr_merges_and_moves_the_held_value() -> Result<()> {
     })?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
-    // A green part's rows are `ratchet-row` events, not a longer `checks-pass` tail.
     let pass = events(&svc, "checks-pass")?;
     assert!(
         pass.iter()
@@ -377,8 +367,6 @@ fn sh(dir: &Path, cmd: &str) -> Result<()> {
     }
 }
 
-/// The real lab: the recipe is read at the merge base, the base is checked out beside the head, and the measure
-/// runs in both; a measure past its budget is killed.
 #[test]
 fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     use crate::ratchet::lab::{GitLab, ShellRunner};
@@ -397,13 +385,11 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
          echo 1 > café.rs && git add -A && git -c user.email=t@t -c user.name=t commit -qm head",
     )?;
     let mut lab = GitLab::new(&head, "staging", 1, 10);
-    // The head deleted the recipe; the part still judges it by the base's.
     let crate::ratchet::recipe::Resolved::Recipe { metrics, .. } = lab.resolve("shrink")? else {
         return Err(anyhow!("no recipe at the base"));
     };
     let mut changed = lab.changed_files()?;
     changed.sort();
-    // A non-ASCII path comes back as itself, not C-quoted, so globs match it.
     assert_eq!(changed, [".drover/ratchet/shrink.toml", "café.rs", "n.txt"]);
     assert!(changed.iter().any(|f| crate::ratchet::check::glob("*.rs", f)));
     let metric = metrics.first().ok_or_else(|| anyhow!("no metric"))?;
@@ -415,8 +401,6 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     Ok(())
 }
 
-/// A measure's background child that redirects its stdout away is still killed when the measure exits: closing
-/// stdout early must not let it skip the process-group cleanup.
 #[test]
 fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
@@ -432,8 +416,6 @@ fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
         let stat = String::from_utf8_lossy(&ps.stdout);
         Ok(ps.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z'))
     };
-    // No clock: `kill -KILL` has already been sent, so the child only has to be reaped; a bounded number of `ps` runs
-    // (each a process spawn, seconds in all) paces the poll, far short of the child's own 30s.
     let mut still_alive = alive(&pid)?;
     for _ in 0..1000 {
         if !still_alive {
@@ -449,8 +431,6 @@ fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
     Ok(())
 }
 
-/// A measure that leaves a child holding its stdout ends when it exits: the child is killed, not waited for (left
-/// running, it would print `late` 30s on).
 #[test]
 fn a_measure_leaving_a_child_running_still_returns() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
@@ -463,7 +443,6 @@ fn a_measure_leaving_a_child_running_still_returns() -> Result<()> {
     Ok(())
 }
 
-/// Without `origin/<integration>` the base is an error naming the missing ref, not a bare git failure.
 #[test]
 fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
     use crate::ratchet::lab::GitLab;
@@ -510,7 +489,6 @@ fn counterexample_files_bug_repro_at_queue_front_and_enforces_lane() -> Result<(
     assert_eq!(cx2.queue.get(1).copied(), Some(cx1.issue));
     assert!(svc.list_asks(Some("demo"), true)?.is_empty(), "no owner card");
 
-    // Refused from non-bug-tests/invariants jobs, non-ratchet issues, or closed ratchet issues.
     let wrong_job = file::file_counterexample(&svc, "demo", speed.number, "x", "y", "test");
     assert!(wrong_job.is_err_and(|e| e.to_string().contains("REFUSED RATCHET_LANE")));
     let non_ratchet = file::file_counterexample(&svc, "demo", existing.number, "x", "y", "test");
@@ -556,7 +534,6 @@ fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<
     )?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
 
-    // Checks pass and open one `law-list` owner ask; while open, drive waits and refuses merge.
     let r1 = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r1, "opened law-list owner ask"), "{r1:?}");
     let asks = svc.list_asks(Some("demo"), true)?;
@@ -569,7 +546,6 @@ fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<
         .iter()
         .all(|r| r.actions.is_empty()));
 
-    // Approving the digest lets the PR pass review and merge cleanly.
     svc.answer_ask(&ask.id, "approve", "owner")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
     finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
@@ -603,7 +579,6 @@ fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
         .ok_or_else(|| anyhow!("no ask"))?;
     svc.answer_ask(&ask.id, "reject", "owner")?;
 
-    // Merge guard refuses OWNER_APPROVE and the next drive tick spawns a fix round.
     let refusal =
         svc.with_store_ro(|s| crate::ratchet::invariants::merge_law_refusal(s, "demo", 1, &pr.head_sha))??;
     assert!(refusal.as_deref().is_some_and(|r| r.contains("REFUSED OWNER_APPROVE")));
@@ -639,13 +614,11 @@ fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result
     let digest =
         crate::ratchet::invariants::extract_ask_digest(&ask1.question).ok_or_else(|| anyhow!("missing digest"))?;
 
-    // Free-text answers like `yes` / `lgtm` must NOT permanently reject the law list or spawn a fix round.
     svc.answer_ask(&ask1.id, "yes", "owner")?;
     let approval = svc.with_store_ro(|s| store::law_approval(s, "demo", 1, &digest))??;
     assert_eq!(approval, store::LawApproval::None);
     assert_eq!(events(&svc, "checks-fail")?.len(), 0);
 
-    // A fresh open `law-list` ask is re-opened so the PR stays cleanly waiting (not stranded with no card).
     let open = svc.list_asks(Some("demo"), true)?;
     assert_eq!(open.len(), 1);
     let ask2 = open.first().ok_or_else(|| anyhow!("expected reopened ask"))?;
@@ -657,7 +630,6 @@ fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result
         .iter()
         .all(|r| r.actions.is_empty()));
 
-    // Answering the re-opened ask with explicit `approve` lets the PR pass review and merge cleanly.
     svc.answer_ask(&ask2.id, "approve", "owner")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
     finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
@@ -685,7 +657,6 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
     )?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
 
-    // First head opens one law-list ask; owner approves its digest.
     svc.drive_now(Some("demo"), "test")?;
     let ask = svc
         .list_asks(Some("demo"), true)?
@@ -694,7 +665,6 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
         .ok_or_else(|| anyhow!("no ask"))?;
     svc.answer_ask(&ask.id, "approve", "owner")?;
 
-    // Branch advances to a new head (e.g. merging `staging`) with the exact same law-list digest.
     let new_sha = "b".repeat(40);
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr.number) {
@@ -702,7 +672,6 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
         }
     })?;
 
-    // Checks run on the new head without opening a second ask; merge guard allows the new head cleanly.
     let r_check = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r_check, "checks passed"), "{r_check:?}");
     assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);
@@ -790,10 +759,8 @@ fn bug_tests_counts_only_merged_bug_or_repro_issues_from_drover_log() -> Result<
         .iter()
         .find(|m| m.name == "bugs-covered-rust")
         .ok_or_else(|| anyhow!("missing bugs-covered-rust metric"))?;
-    // Adding bug_99999 / feature / unmerged bug tests does NOT raise the metric (1 -> 1: flat).
     assert_eq!(lab.ab(bugs_metric)?, (vec![1.0], vec![1.0]));
 
-    // Covering the real merged counterexample bug DOES raise the metric (1 -> 2).
     std::fs::write(
         head.join("src/lib.rs"),
         format!(
@@ -880,8 +847,6 @@ fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Re
     };
     assert_eq!(bug_m.len(), 2);
     assert_eq!(inv_m.len(), 3);
-    // Both base (ls-tree -r) and head (recursive walk) see `.gatekeeper/gates/nested/law-sub.toml`,
-    // so only the newly added `L2: new law` appears in the diff (nothing falsely removed).
     let change = lab
         .law_list_change()?
         .ok_or_else(|| anyhow!("expected law list change"))?;
@@ -892,7 +857,6 @@ fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Re
     assert_eq!(count_mutant_survivors(&head)?.survivors, 1);
     let inv = scan_invariants(&head, Some(Lang::Rust))?;
     assert_eq!((inv.laws_count, inv.kani_count), (3, 2));
-    // Omitting `--kind` in the in-process scanner matches the CLI default (`laws`), not `all`.
     let default_inv =
         ShellRunner::default().run(&head, &format!("{} ratchet invariants --root .", drover_exe()), 10)?;
     assert_eq!(default_inv.trim(), "3");
@@ -900,7 +864,6 @@ fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Re
     Ok(())
 }
 
-/// Write `files` into `dir` and initialize a git repository with one commit on `staging`.
 fn init_git_repo(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
     drop(std::fs::remove_dir_all(dir));
     std::fs::create_dir_all(dir)?;
@@ -1013,9 +976,6 @@ const SHRINK_LANG_CASES: &[ShrinkLangCase] = &[
     },
 ];
 
-/// Built-in `shrink` recipes count non-test source lines accurately for Rust, TypeScript, Swift, Python, and Go,
-/// excluding test/vendor/build files, counting lines without trailing newlines, and returning 0 when no source files
-/// remain.
 #[test]
 fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() -> Result<()> {
     for case in SHRINK_LANG_CASES {
@@ -1040,8 +1000,6 @@ fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() ->
     Ok(())
 }
 
-/// Built-in `shrink` runs weekly on a default repo without explicit config, seeds language src-line counts, and files
-/// a `playbook:refactor` issue with `roles/shrink.md`.
 #[test]
 fn weekly_invariants_reports_execution_separately_from_held_counts() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("proof-evidence", &[])?);
@@ -1139,7 +1097,6 @@ fn builtin_shrink_runs_weekly_and_seeds_held_counts() -> Result<()> {
     Ok(())
 }
 
-/// Setting `enabled = false` on `[repo.<r>.job.shrink]` suppresses the built-in weekly run.
 #[test]
 fn builtin_shrink_honors_enabled_false() -> Result<()> {
     let mut cfg = RepoConfig::default();
@@ -1176,8 +1133,6 @@ fn setup_shrink_branch(name: &str) -> Result<(PathBuf, PathBuf)> {
     Ok((root, head))
 }
 
-/// `guard = "run"` on built-in `shrink` recipes skips unrelated feature PRs; any slip is flagged on the next weekly
-/// run.
 #[test]
 fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
     use crate::ratchet::check::{self, Pr};
@@ -1217,7 +1172,6 @@ fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
     Ok(())
 }
 
-/// `shrink`'s own PRs refuse regressions (`RATCHET_WORSE`) while accepting cuts and moving the held count on merge.
 #[test]
 fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
     use crate::ratchet::check::{self, Pr};
@@ -1266,7 +1220,6 @@ fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
     Ok(())
 }
 
-/// `drover ratchet file --kind removal` enforces `RATCHET_LANE` so only open `shrink` job issues may file removals.
 #[test]
 fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
@@ -1286,8 +1239,6 @@ fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
     Ok(())
 }
 
-/// `drover ratchet file --kind removal` files an unqueued `proposal:` issue with owner ask `[queue it] [keep it]` and
-/// queues or closes the proposal when the owner answers.
 #[test]
 fn shrink_removal_files_unqueued_proposal_and_acts_on_owner_answer() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
@@ -1343,8 +1294,6 @@ fn shrink_removal_files_unqueued_proposal_and_acts_on_owner_answer() -> Result<(
     Ok(())
 }
 
-/// Built-in `speed-app` and `speed-build` run weekly on a default repo without any `[repo.<r>.job.*]` config,
-/// carry their built-in prompts and `playbook:perf` labels, and respect `enabled = false`.
 #[test]
 fn builtin_speed_app_and_speed_build_run_by_default_and_honor_disable() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("builtins", &[])?);
@@ -1383,7 +1332,6 @@ fn builtin_speed_app_and_speed_build_run_by_default_and_honor_disable() -> Resul
         build_issue.body
     );
 
-    // Turning `speed-build` off skips it completely while `speed-app` still runs.
     let mut cfg = RepoConfig::default();
     cfg.job.insert(
         "speed-build".into(),
@@ -1400,7 +1348,6 @@ fn builtin_speed_app_and_speed_build_run_by_default_and_honor_disable() -> Resul
     Ok(())
 }
 
-/// `speed-build` PR A/B interleaved measurement rejects regressions past the 5% noise band and records `ratchet-row`.
 #[test]
 fn speed_build_pr_ab_rejects_regression_past_noise_band_and_records_ratchet_row() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("build-worse", &[("build-rust-ms", 100.0, 115.0)])?);
@@ -1420,9 +1367,6 @@ fn speed_build_pr_ab_rejects_regression_past_noise_band_and_records_ratchet_row(
 const BROKEN_SPEED: &str =
     "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"false\"\nruns = 1\nnoise_pct = 0\n";
 
-/// Finding #1: a ratchet job that errors backs off briefly (1h, doubling on consecutive errors up to 1d) so it
-/// does not hammer every 15-minute tick yet retries automatically without stalling for a full week; `force = true`
-/// still retries immediately, and a completed run still waits out its full weekly interval.
 #[test]
 fn a_failing_ratchet_job_backs_off_briefly_then_retries_without_waiting_a_week() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::new("err-backoff", &[])?);
@@ -1433,23 +1377,19 @@ fn a_failing_ratchet_job_backs_off_briefly_then_retries_without_waiting_a_week()
 
     let run = |force: bool| svc.run_due_jobs(force, Some("demo"), "test");
     assert!(run(false)?.iter().any(|r| r.job == "speed-app" && r.status == "error"));
-    // Immediate tick and 30m later remain backed off.
     assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
     svc.with_store(|s| s.shift_event_timestamps_for_test(-1_800))?;
     assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
 
-    // Past the 1h initial backoff (well short of a week), it retries automatically.
     svc.with_store(|s| s.shift_event_timestamps_for_test(-1_860))?;
     assert!(run(false)?.iter().any(|r| r.job == "speed-app" && r.status == "error"));
 
-    // Second consecutive error doubles backoff to 2h; fixing the recipe recovers once 2h elapses.
     svc.with_store(|s| s.shift_event_timestamps_for_test(-3_600))?;
     assert!(run(false)?.iter().all(|r| r.job != "speed-app"));
     std::fs::write(&recipe_path, SPEED)?;
     svc.with_store(|s| s.shift_event_timestamps_for_test(-3_660))?;
     assert!(run(false)?.iter().any(|r| r.job == "speed-app" && r.status == "filed"));
 
-    // A completed run keeps its full weekly interval even if a manual `--force` run later errors.
     for issue in host.list_issues(false)? {
         svc.queue_remove("demo", issue.number, "test")?;
     }
@@ -1503,8 +1443,6 @@ impl WorktreeManager for GatedRatchetWorktree {
     }
 }
 
-/// Finding #2: `run_due_non_ratchet_jobs` never blocks on ratchet jobs, and `run_due_jobs_nonblocking` returns
-/// immediately with `queued` reports while a serialized background thread executes the ratchet run.
 #[test]
 fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result<()> {
     use std::sync::{Condvar, Mutex};
@@ -1526,18 +1464,15 @@ fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result
     let (svc, _host, _lanes) = demo_service_with(cfg, wt.clone())?;
     let svc = Arc::new(svc);
 
-    // Non-ratchet pass must not touch `speed-app` at all (would deadlock on the gate if it did).
     let fast = svc.run_due_non_ratchet_jobs(true, Some("demo"), "daemon")?;
     assert!(fast.iter().all(|r| r.job != "speed-app"), "{fast:?}");
 
-    // Non-blocking call returns immediately with `status = "queued"` while the gate is still closed.
     let reports = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
     assert!(
         reports.iter().any(|r| r.job == "speed-app" && r.status == "queued"),
         "{reports:?}"
     );
 
-    // Wait for the background worker to reach `prepare_job("speed-app")`, release it, and wait for completion.
     GatedRatchetWorktree::wait(&wt.entered);
     GatedRatchetWorktree::signal(&wt.release);
     GatedRatchetWorktree::wait(&wt.finished);
@@ -1549,9 +1484,6 @@ fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result
     Ok(())
 }
 
-/// Finding #4: `{drover}` installed under a path with spaces/quotes executes cleanly under `ShellRunner` (`sh -c`)
-/// whether a recipe writes `{drover}` unquoted, double-quoted (`"{drover}"`), single-quoted (`'{drover}'`), or
-/// inside a larger double-quoted string.
 #[test]
 fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
@@ -1590,8 +1522,6 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
     Ok(())
 }
 
-/// Finding #6: configuring a custom `cmd` on built-in ratchet job names (`speed-app`, `speed-build`, `shrink`) is
-/// refused at config validation time and in the ratchet runner so the custom `cmd` is never silently ignored.
 #[test]
 fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<()> {
     for job in ["speed-app", "speed-build", "shrink", "bug-tests", "invariants"] {
@@ -1613,7 +1543,6 @@ fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<
         );
     }
 
-    // Even if a config bypasses `Config::load`, the ratchet job runner refuses `cmd` instead of ignoring it.
     let wt = Arc::new(RatchetWorktree::new("builtin-cmd-run", &[])?);
     let mut cfg = RepoConfig::default();
     cfg.job.insert(
@@ -1754,11 +1683,6 @@ impl Drop for SharedRatchetFixture {
     }
 }
 
-/// Two separate `DroverService` instances sharing one on-disk `state_db` (e.g. `drover serve` and CLI
-/// `drover jobs run`) share the advisory `ratchet.lock` file:
-/// - `run_due_ratchet_jobs_if_idle` (daemon) skips immediately without blocking while the other service holds it.
-/// - `run_due_jobs` (CLI) waits for the holder to finish, then reads the shared DB and skips instead of re-measuring
-///   or filing a duplicate weekly issue.
 #[test]
 fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()> {
     use std::sync::atomic::Ordering;
@@ -1771,14 +1695,12 @@ fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()
     };
     GatedRatchetWorktree::wait(&fx.daemon_wt.entered);
 
-    // Non-blocking daemon tick on the second service skips immediately while `drover.ratchet.lock` is held.
     let skipped = fx
         .svc_cli
         .run_due_ratchet_jobs_if_idle(false, Some("demo"), "daemon-2")?;
     assert!(skipped.is_empty(), "daemon tick must skip: {skipped:?}");
     assert_eq!(fx.cli_calls.load(Ordering::SeqCst), 0);
 
-    // Blocking CLI `drover jobs run` on the second service waits until the daemon releases the lock.
     let (cli_tx, cli_rx) = std::sync::mpsc::channel();
     let cli_handle = {
         let svc = Arc::clone(&fx.svc_cli);
@@ -1791,7 +1713,6 @@ fn ratchet_file_lock_serializes_two_services_sharing_one_state_db() -> Result<()
     assert!(cli_rx.recv_timeout(Duration::from_millis(30)).is_err());
     assert_eq!(fx.cli_calls.load(Ordering::SeqCst), 0);
 
-    // Release the daemon; CLI then acquires the lock, reads `job-speed-app` from the shared DB, and does not re-run.
     GatedRatchetWorktree::signal(&fx.daemon_wt.release);
     let daemon_reports = daemon_handle
         .join()
@@ -1851,8 +1772,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
-    // Part 1: Calling `drover_jobs_run { force: true }` twice while the first is already active must NOT queue a
-    // second identical pass (otherwise a multi-hour benchmark runs twice in a row).
     let wt_dup = Arc::new(GatedRatchetWorktree {
         inner: RatchetWorktree::new("worker-dedupe-active", &[])?,
         entered: (Mutex::new(false), Condvar::new()),
@@ -1867,7 +1786,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     assert!(first.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     GatedRatchetWorktree::wait(&wt_dup.entered);
 
-    // Same `(repo, force=true)` and weaker `(repo, force=false)` requests are covered by the active request.
     svc_dup.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
     assert_eq!(svc_dup.ratchet_worker_snapshot(), (true, 0));
     svc_dup.run_due_jobs_nonblocking(true, Some("demo"), "mcp:alice")?;
@@ -1885,8 +1803,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     );
     drop(std::fs::remove_dir_all(&wt_dup.inner.root));
 
-    // Part 2: A stronger (`force=true`) or broader (`repo=None`) request arriving while a narrower pass is active
-    // queues once and coalesces any subsequent duplicates in `pending`.
     let wt = Arc::new(GatedRatchetWorktree {
         inner: RatchetWorktree::new("worker-dedupe", &[])?,
         entered: (Mutex::new(false), Condvar::new()),
@@ -1901,12 +1817,10 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     assert!(first.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     GatedRatchetWorktree::wait(&wt.entered);
 
-    // Covered by active `(Some("demo"), false)`: stays at 0 pending.
     svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
     assert_eq!(svc.ratchet_worker_snapshot(), (true, 0));
     svc.run_due_jobs_nonblocking(false, Some("demo"), "mcp:alice")?;
     assert_eq!(svc.ratchet_worker_snapshot(), (true, 0));
-    // Stronger `force=true` queues once, then broader fleet-wide `None` coalesces it in place.
     svc.run_due_jobs_nonblocking(true, Some("demo"), "mcp:bob")?;
     assert_eq!(svc.ratchet_worker_snapshot(), (true, 1));
     svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
@@ -1919,7 +1833,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     GatedRatchetWorktree::signal(&wt.release);
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
-    // Initial pass + single coalesced stronger pending pass.
     assert_eq!(events(&svc, "job-speed-app")?.len(), 2);
     drop(std::fs::remove_dir_all(&wt.inner.root));
     Ok(())
@@ -1964,9 +1877,6 @@ fn ratchet_worker_recovers_after_panic_and_clears_running_and_poisoned_lock() ->
     let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
     let svc = Arc::new(svc);
 
-    // Queue a stronger follow-up pass while the first (`force=false`) is about to panic: the panic poisons
-    // `ratchet_run_lock`, yet the worker must log a `job-ratchet` error event, still drain the queued second pass
-    // instead of stranding it in `pending`, and then clear `running`.
     let queued = svc.run_due_jobs_nonblocking(false, Some("demo"), "http")?;
     assert!(queued.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     GatedRatchetWorktree::wait(&wt.entered);
@@ -1988,18 +1898,15 @@ fn ratchet_worker_recovers_after_panic_and_clears_running_and_poisoned_lock() ->
         "panic in background ratchet worker must record a job-ratchet error event: {err_evs:?}"
     );
 
-    // Even an uncaught worker unwind clears `active_worker` via `RatchetWorkerGuard::drop`.
     svc.run_panicking_ratchet_worker_guard_for_test();
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
 
-    // `run_due_ratchet_jobs_if_idle` recovers `TryLockError::Poisoned` instead of skipping forever.
     let daemon_reports = svc.run_due_ratchet_jobs_if_idle(true, Some("demo"), "daemon")?;
     assert!(
         daemon_reports.iter().any(|r| r.job == "speed-app"),
         "{daemon_reports:?}"
     );
 
-    // A subsequent background call still spawns a fresh worker and completes cleanly.
     let again = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
     assert!(again.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
@@ -2044,7 +1951,6 @@ fn run_due_ratchet_jobs_notifying_invokes_callback_when_locked_and_skips_when_no
     };
     GatedRatchetWorktree::wait(&fx.daemon_wt.entered);
 
-    // While `drover.ratchet.lock` is held and `speed-app` is still due, `on_wait` fires before blocking.
     let wait_calls = Arc::new(AtomicUsize::new(0));
     let (wait_tx, wait_rx) = std::sync::mpsc::channel();
     let cli_handle = {
@@ -2065,11 +1971,7 @@ fn run_due_ratchet_jobs_notifying_invokes_callback_when_locked_and_skips_when_no
     let cli_reports = cli_handle.join().map_err(|_| anyhow!("cli thread panicked"))??;
     assert!(cli_reports.is_empty(), "daemon already completed it: {cli_reports:?}");
 
-    // Now that `speed-app` is no longer due, a non-forced call must return immediately without waiting on a
-    // forced daemon pass holding the lock (and without firing `on_wait`).
     let fx2 = SharedRatchetFixture::new("skip-callback")?;
-    // First complete `speed-app` on `svc_cli` so it is not due, then dequeue the filed issue so a forced daemon pass
-    // enters `prepare_job` and holds `drover.ratchet.lock`.
     let done = fx2.svc_cli.run_due_ratchet_jobs(false, Some("demo"), "cli")?;
     assert!(done.iter().any(|r| r.job == "speed-app" && r.status == "filed"));
     for issue in fx2.host.list_issues(false)? {
@@ -2125,7 +2027,6 @@ fn ratchet_worker_spawn_failure_does_not_strand_pending_or_report_queued() -> Re
     );
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
 
-    // A later normal call still spawns and runs cleanly.
     let ok_reports = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
     assert!(ok_reports.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));

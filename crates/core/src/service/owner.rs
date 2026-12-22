@@ -314,7 +314,6 @@ impl DroverService {
                 merged.head_branch == ready.pr.head_branch,
                 "branch mismatch in Anvil receipt"
             );
-            // A merge changes recent_done, which status deltas cannot express, so this write forces a rebuild.
             let entry = self.with_store(|s| r.commit_result(s, ready, data.clone(), &merged, reconciled))?;
             Ok((entry, merged.merge_sha, reconciled))
         });

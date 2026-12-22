@@ -1,10 +1,3 @@
-//! Ratchet S9 (`speed-app` network leg) end-to-end tests:
-//! - Weekly `speed-app` run with `[network]` HAR capture, metric seeding, budget reporting, and repro bug filing
-//! - PR `ratchet` check part with `[network]` A/B, hard budget breaches, finding dedupe, and held-value advance on merge
-//! - Verify lane `$DROVER_HAR_DIR` injection and post-verify scrubbing + filing for verify & `## Explore` HAR dirs
-//! - `PUBLIC_FINDING` guard on GitHub repos and `private_names` scrubbing
-//! - Real `GitLab::ab_network` against a two-commit git checkout
-
 use super::{acted, demo_service_with, finish};
 use crate::config::{Config, Playbook, ProviderKind, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
@@ -319,17 +312,14 @@ fn pr_ratchet_check_enforces_network_budgets_dedupes_findings_and_moves_held_on_
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, &fail_msg));
     assert_eq!(repro_count()?, 1);
 
-    // Re-running checks at the exact same breached head SHA must stay red (cached breach preserved).
     host.with_state(|s| s.checks.clear())?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, &fail_msg));
     assert_eq!(repro_count()?, 1);
 
-    // Second head with same finding dedupes against the already-open repro bug.
     set_head("b")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, &fail_msg));
     assert_eq!(repro_count()?, 1);
 
-    // Clean head within budget passes, merges, and moves held net-requests to 1.
     let clean_har = har_doc(&[har_entry("https://app.example/a", 40.0, 50, &[], &[])]);
     wt.set_network_ab(Some(NetworkAb {
         rows: vec![net_row(5.0, 1.0)],
@@ -539,8 +529,6 @@ fn public_tracker_security_alert_dedupe_requires_exact_key_match() -> Result<()>
         )
     };
 
-    // File `/users/123` first, then prefix-overlapping `/users/12`, plus `token2` before `token`
-    // and a path containing `): ` before its prefix. None may suppress a distinct alert.
     let first_batch = vec![
         mk_unknown("home", "/users/123"),
         mk_unknown("home", "/users/12"),
@@ -557,7 +545,6 @@ fn public_tracker_security_alert_dedupe_requires_exact_key_match() -> Result<()>
     assert_eq!(svc.list_asks(Some("pub"), true)?.len(), 5);
     assert_eq!(fake_host.list_issues(true)?.len(), 0);
 
-    // Re-filing the exact same keys (including from a different screen) must dedupe all 5.
     let repeat_batch = vec![
         mk_unknown("profile", "/users/123"),
         mk_unknown("profile", "/users/12"),
@@ -667,7 +654,6 @@ fn distinct_findings_on_same_endpoint_are_all_filed_and_deduped_independently() 
         .into_iter()
         .map(|f| (f, Some("./cap.sh".into())))
         .collect();
-    // Expect 5 distinct findings on /login: 2 SecretInUrl (api_key, token) + 2 LooseCookie (a, b) + 1 WildcardCors.
     assert_eq!(findings.len(), 5, "{findings:?}");
 
     let first = har::file_findings(&svc, "demo", &findings, "test")?;
@@ -763,7 +749,6 @@ fn second_verify_round_clears_old_hars_so_closed_findings_are_not_refiled() -> R
         )]),
     )?;
 
-    // Round 1 verify fails and files the finding; close the repro bug as fixed before round 2.
     finish(&lanes, "drv-demo-1-verify", "VERDICT: FAIL")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "filed HAR finding"));
     let repro_num = host
@@ -774,8 +759,7 @@ fn second_verify_round_clears_old_hars_so_closed_findings_are_not_refiled() -> R
         .number;
     host.close_issue(repro_num)?;
 
-    // Advance PR to a new head, pass review, and spawn round 2 verify.
-    svc.drive_now(Some("demo"), "test")?; // spawns fix lane
+    svc.drive_now(Some("demo"), "test")?;
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&1) {
             p.head_sha = "d".repeat(40);
@@ -788,7 +772,6 @@ fn second_verify_round_clears_old_hars_so_closed_findings_are_not_refiled() -> R
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned verify"));
     assert!(!stale_har.exists(), "stale HAR from round 1 must be cleared on round 2");
 
-    // Round 2 verify writes no new bad HAR -> closed finding must NOT be re-filed.
     finish(&lanes, "drv-demo-1-verify", "VERDICT: PASS")?;
     svc.drive_now(Some("demo"), "test")?;
     let reopened = host
@@ -841,7 +824,6 @@ fn housekeep_prunes_completed_and_orphaned_har_dirs() -> Result<()> {
 fn public_github_filing_never_discloses_security_findings_through_performance_entries() -> Result<()> {
     let (svc, fake_host) = public_github_service()?;
     let raw = har_doc(&[
-        // Same entry has SecretInUrl (%74oken), WildcardCorsWithCredentials, LooseCookie, AND UnboundedResponse.
         har_entry(
             "https://app.example/api/export?%74oken=query-canary",
             100.0,
@@ -853,9 +835,7 @@ fn public_github_filing_never_discloses_security_findings_through_performance_en
                 ("Set-Cookie", "sid=cookie-canary; Path=/"),
             ],
         ),
-        // Same entry has UnknownHost AND UnboundedResponse -> must be held on public tracker.
         har_entry("https://secret-vendor.test/blob", 50.0, 3_000_000, &[], &[]),
-        // Same entry has MixedContent AND UnboundedResponse -> must be held on public tracker.
         har_entry("http://app.example/plain-blob", 50.0, 3_000_000, &[], &[]),
     ]);
     let scrubbed = har::scrub_json("home", &raw)?;
@@ -940,7 +920,6 @@ fn url_path_token_is_scrubbed_held_on_public_tracker_and_blocked_by_public_leak(
     );
     assert!(results.iter().all(|r| r.held_public), "{results:?}");
 
-    // Even if a raw unscrubbed performance finding reaches the filing layer, PUBLIC_LEAK must refuse it.
     let raw_perf = har::HarFinding {
         kind: har::Unsafe::UnboundedResponse {
             bytes: 3_000_000,
@@ -1320,12 +1299,10 @@ fn cached_ratchet_rerun_retries_undelivered_findings_after_filing_failure() -> R
             .count())
     };
 
-    // First run measures and caches, but host rejects filing the network repro bug.
     host.with_state(|s| s.fail_issue_title = Some("tracker.evil".into()))?;
     svc.drive_now(Some("demo"), "test")?;
     assert_eq!(repro_count()?, 0, "initial filing failure must leave 0 repro issues");
 
-    // Disable network_ab so any re-measurement would fail; clear checks & outage and rerun same head.
     wt.set_network_ab(None)?;
     host.with_state(|s| {
         s.fail_issue_title = None;
@@ -1338,7 +1315,6 @@ fn cached_ratchet_rerun_retries_undelivered_findings_after_filing_failure() -> R
         "cached rerun at same head/base must restore and deliver the pending finding"
     );
 
-    // Subsequent cached rerun at the same head/base must not re-file once delivered.
     host.with_state(|s| s.checks.clear())?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
     assert_eq!(repro_count()?, 1);
@@ -1528,7 +1504,6 @@ fn disappeared_verify_lane_scrubs_raw_hars_before_clearing_lane() -> Result<()> 
         )]),
     )?;
 
-    // Lane vanishes from shed while PR is closed so verify does not respawn and hide in-place scrubbing.
     lanes.with_state(|s| s.lanes.remove("drv-demo-1-verify"))?;
     host.with_state(|s| s.prs.values_mut().for_each(|pr| pr.state = "closed".into()))?;
 
@@ -1580,7 +1555,6 @@ fn stalled_verify_lane_scrubs_raw_hars_when_escalated() -> Result<()> {
         )]),
     )?;
 
-    // First tick records liveness baseline; backdate -> nudge; backdate again -> escalate & close without respawn.
     svc.drive_now(Some("demo"), "test")?;
     svc.with_store_ro(|s| s.lane_watch_backdate("drv-demo-1-verify", 1300))??;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
@@ -2032,7 +2006,6 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
     drop(std::fs::remove_dir_all(&work_dir));
     let repo_dir = work_dir.join("demo");
 
-    // Legitimate scheduled job worktrees ending in `-har` with no `job-audit` / `job-scan` sibling.
     let job_audit_har = repo_dir.join("job-audit-har");
     std::fs::create_dir_all(&job_audit_har)?;
     std::fs::write(
@@ -2044,7 +2017,6 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
     std::fs::create_dir_all(&job_scan_har)?;
     std::fs::write(job_scan_har.join("keep.txt"), "keep me too")?;
 
-    // A git-marked `issue-13-har` directory must not be treated as capture storage.
     let git_issue_har = repo_dir.join("issue-13-har");
     std::fs::create_dir_all(&git_issue_har)?;
     std::fs::write(
@@ -2052,7 +2024,6 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
         "gitdir: ../repo.git/worktrees/issue-13-har\n",
     )?;
 
-    // Genuine orphaned issue capture dir should still be pruned.
     let orphan_issue_har = repo_dir.join("issue-11-har");
     std::fs::create_dir_all(&orphan_issue_har)?;
     std::fs::write(orphan_issue_har.join("orphan.har"), "{}")?;
@@ -2080,7 +2051,6 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
         "verified orphan issue-11-har capture dir must still be pruned: {hk:?}"
     );
 
-    // Also verify removing `job-audit` (e.g., budget eviction) never removes sibling `job-audit-har`.
     let job_audit = repo_dir.join("job-audit");
     std::fs::create_dir_all(&job_audit)?;
     assert!(crate::ops::remove_worktree_dir(&repo_dir.join("repo.git"), &job_audit));
@@ -2096,7 +2066,6 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
 
 #[test]
 fn bug_162_source_tree_has_no_raw_secret_tokens_and_scrubs_all_synthetic_prefixes() -> Result<()> {
-    // 1. Structural repo invariant: no Rust source file may embed a raw 20+ char GitHub PAT token literal.
     let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let ghp_prefix = concat!("gh", "p_");
     let mut stack = vec![crates_dir];
@@ -2124,7 +2093,6 @@ fn bug_162_source_tree_has_no_raw_secret_tokens_and_scrubs_all_synthetic_prefixe
         }
     }
 
-    // 2. Every synthetic token prefix class constructed at runtime must be scrubbed from HAR URLs and bodies.
     let tokens = [
         format!("{}{}", concat!("gh", "p_"), "1234567890abcdef1234"),
         format!("{}{}", concat!("gh", "o_"), "1234567890abcdef1234"),

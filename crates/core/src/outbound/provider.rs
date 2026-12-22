@@ -25,7 +25,6 @@ pub(super) trait Adapter {
     fn workflow(&self, name: &str) -> bool;
     fn command(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Command>;
     fn verify(&self, remote: &Remote<'_>, sha: &str) -> Result<bool>;
-    /// Read-only checks that must pass before any dispatch request is sent.
     fn preflight(&self, _remote: &Remote<'_>, _linux: &Linux) -> Result<()> {
         Ok(())
     }

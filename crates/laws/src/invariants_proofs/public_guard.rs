@@ -20,12 +20,10 @@ fn public_tracker_never_receives_held_findings() {
 
     let held = must_hold(security, path, peers);
     let disclosing = peers.iter().any(|p| discloses(*p));
-    // Held exactly when security, redacted, or disclosing a co-occurring finding.
     assert!(held == (security || contains_redacted(path) || disclosing));
     if is_public && (security || contains_redacted(path) || disclosing) {
         assert!(!may_file(is_public, held));
     }
-    // A private tracker always receives the (redacted) finding.
     assert!(may_file(false, held));
 }
 

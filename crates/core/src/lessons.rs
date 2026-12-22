@@ -1,29 +1,12 @@
-//! `drover lessons check`: the repo's `.drover/rules.md` and `.drover/lessons/*.md` stay short and enforced.
-//!
-//! Each rule is one dash-led list line that names its enforcer, `(enforced by: <check>)` or `(enforced by: none)`; a file
-//! is at most [`MAX_LINES`] lines. A rule may carry a runnable check:
-//! `- don't X (enforced by: <name> 'cmd', shadow since YYYY-MM-DD)` (or `active since`), with the command
-//! between backticks where the quotes are here. With `run`, each
-//! check runs with `sh -c` at the repo root: a failing `active` check fails the report, a failing `shadow` one
-//! is only reported as would-fail. Those commands come from the repo itself and run as the caller, so `run` is only
-//! for a checkout whose `.drover/` you trust.
-//!
-//! Lane prompts get the lesson text too, at most [`MAX_PROMPT_BYTES`] of it in all.
-
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Lines a rules or lesson file may have: past it, delete the rules a check now enforces.
 pub(crate) const MAX_LINES: usize = 30;
-/// The lessons folder, relative to the repo root.
 pub(crate) const LESSONS_DIR: &str = crate::needs::path(crate::needs::Need::LessonsDir);
-/// The rules file, relative to the repo root.
 pub(crate) const RULES_FILE: &str = crate::needs::path(crate::needs::Need::RulesMd);
-/// Lesson text, in bytes across all files, that goes into one lane prompt; past it the text is cut with a note.
 pub(crate) const MAX_PROMPT_BYTES: usize = 8 * 1024;
-/// Output kept of a failing check.
 const OUTPUT_TAIL: usize = 2000;
 
 /// A runnable check a rule line carries.
@@ -76,7 +59,6 @@ pub fn checks(text: &str) -> Vec<LessonCheck> {
     text.lines()
         .enumerate()
         .filter_map(|(i, l)| {
-            // Everything comes from the enforcer clause only, so backticks in the rule's prose don't count.
             let clause = l.split_once("enforced by: ")?.1;
             let (active, rest) = clause
                 .split_once("shadow since ")
@@ -96,7 +78,6 @@ pub fn checks(text: &str) -> Vec<LessonCheck> {
         .collect()
 }
 
-/// Format problems of one rules or lesson file; `lesson` adds the lesson-only rule that it has a rule line.
 #[must_use]
 pub(crate) fn lint(text: &str, lesson: bool) -> Vec<String> {
     let unenforced = |l: &str| {
@@ -132,7 +113,6 @@ pub(crate) fn lint(text: &str, lesson: bool) -> Vec<String> {
     bad
 }
 
-/// Whether `name` is a lesson file name: `[a-z0-9-]+.md`.
 fn lesson_name_ok(name: &str) -> bool {
     name.strip_suffix(".md").is_some_and(|stem| {
         !stem.is_empty()
@@ -142,8 +122,6 @@ fn lesson_name_ok(name: &str) -> bool {
     })
 }
 
-/// The rules file and every lesson file of the repo at `root`, in order, with whether each is a lesson.
-/// The rules and lesson files found (each with whether it is a lesson), and reports for misnamed lesson files.
 type Found = (Vec<(PathBuf, bool)>, Vec<FileReport>);
 
 fn lesson_files(root: &Path) -> Result<Found> {
@@ -239,8 +217,7 @@ pub fn check_repo(root: &Path, run: bool) -> Result<LessonReport> {
     Ok(report)
 }
 
-/// Every lesson file's text, by file stem, for lane prompts: at most [`MAX_PROMPT_BYTES`] in all, the file that
-/// crosses it cut with a note and later files dropped (named in that note), so a repo can't bloat every prompt.
+/// Every lesson file's text, by file stem, for lane prompts: at most [`MAX_PROMPT_BYTES`] in all, the file that crosses it cut with a note and later files dropped (named in that note), so a repo can't bloat every prompt.
 #[must_use]
 pub fn load(root: &Path) -> Vec<(String, String)> {
     let Ok((files, _)) = lesson_files(root) else {
@@ -258,7 +235,6 @@ pub fn load(root: &Path) -> Vec<(String, String)> {
     cap_lessons(all, MAX_PROMPT_BYTES)
 }
 
-/// `lessons` cut to `budget` bytes of text in all.
 fn cap_lessons(lessons: Vec<(String, String)>, budget: usize) -> Vec<(String, String)> {
     let mut left = budget;
     let mut out = Vec::new();

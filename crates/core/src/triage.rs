@@ -1,9 +1,3 @@
-//! `drover triage <verb>`: safe queue-hygiene verbs for the owner and triage lanes.
-//!
-//! Issue verbs (`close`, `fold`, `label`) refuse any issue drover is working on: a live lane, an open PR, an
-//! open ask, or the `keep` label ([`protection`]). Digest verbs (`dedupe`, `age`, `promote`, `gather`) edit the
-//! repo's `follow-ups: <repo>` digest issue, the same one the `rethink` job reads.
-
 use crate::drive::match_pr_for_issue;
 use crate::host::{civil_date, days_from_civil, RepoHost};
 use crate::model::{AskRecord, HostIssue, HostPr, LaneInfo, QueueEntry};
@@ -14,13 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 
-/// The label that keeps an issue out of every triage verb.
 pub(crate) const KEEP_LABEL: &str = "keep";
 /// Default age, in days, past which `age` drops a digest line.
 pub const MAX_AGE_DAYS: u64 = 30;
-/// Issues `promote` may file per repo per day.
 pub(crate) const PROMOTE_CAP: usize = 2;
-/// Digest-line tags `promote` accepts: a follow-up worth its own issue is a bug, not a wish.
 pub(crate) const PROMOTE_TAGS: [&str; 7] = [
     "safety",
     "robustness",
@@ -30,9 +21,7 @@ pub(crate) const PROMOTE_TAGS: [&str; 7] = [
     "reliability",
     "crash",
 ];
-/// Title prefix of a stray follow-up issue that `gather` folds into the digest.
 pub(crate) const FOLLOW_UP_PREFIX: &str = "follow-up";
-/// Line of the digest body counting what `age` dropped.
 const DROPPED_PREFIX: &str = "Dropped: ";
 
 /// Why an issue is closed by `drover triage close`.
@@ -66,7 +55,6 @@ pub struct TriageReport {
     pub left: Vec<String>,
 }
 
-/// Everything [`protection`] judges an issue against.
 pub(crate) struct Live<'a> {
     pub(crate) lanes: &'a [LaneInfo],
     pub(crate) entries: &'a [QueueEntry],
@@ -74,7 +62,6 @@ pub(crate) struct Live<'a> {
     pub(crate) open_asks: &'a [AskRecord],
 }
 
-/// The owned facts behind a [`Live`].
 pub(crate) struct LiveFacts {
     lanes: Vec<LaneInfo>,
     entries: Vec<QueueEntry>,
@@ -93,7 +80,6 @@ impl LiveFacts {
     }
 }
 
-/// Why triage must not touch `issue`, or `None` when it may.
 pub(crate) fn protection(issue: &HostIssue, live: &Live<'_>) -> Option<String> {
     let n = issue.number;
     if issue.labels.iter().any(|l| l.eq_ignore_ascii_case(KEEP_LABEL)) {
@@ -127,7 +113,6 @@ pub(crate) fn protection(issue: &HostIssue, live: &Live<'_>) -> Option<String> {
     None
 }
 
-/// Checked `close --evidence`: `#N`, an `https://` URL, or (only for `done`) a commit sha.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Evidence {
     Ref(u64),
@@ -165,7 +150,6 @@ impl Evidence {
     }
 }
 
-/// `body` folded under a new `## Spec (current)`, with the old text kept in a closed `<details>`.
 pub(crate) fn fold_body(body: &str, spec: &str, day: &str) -> String {
     format!(
         "## Spec (current)\n{}\n\n<details><summary>Earlier text, folded by triage {day}</summary>\n\n{}\n</details>\n",
@@ -174,7 +158,6 @@ pub(crate) fn fold_body(body: &str, spec: &str, day: &str) -> String {
     )
 }
 
-/// Amendment lines under the body's live `## Amendments` heading (not ones already folded into `<details>`).
 pub(crate) fn amendment_count(body: &str) -> usize {
     let lines: Vec<&str> = body.lines().collect();
     let live = crate::amend::outside_details(&lines);
@@ -194,7 +177,6 @@ pub(crate) fn amendment_count(body: &str) -> usize {
     n
 }
 
-/// Index in `lines` of the one unticked digest line containing `needle`.
 fn find_line(lines: &[&str], needle: &str) -> Result<usize> {
     let needle = needle.trim();
     if needle.is_empty() {
@@ -216,7 +198,6 @@ fn find_line(lines: &[&str], needle: &str) -> Result<usize> {
     }
 }
 
-/// `body` without the digest line matching `dup`, which must be a different line from the one matching `keep`.
 pub(crate) fn dedupe_body(body: &str, keep: &str, dup: &str) -> Result<(String, String)> {
     let lines: Vec<&str> = body.lines().collect();
     let k = find_line(&lines, keep)?;
@@ -234,7 +215,6 @@ pub(crate) fn dedupe_body(body: &str, keep: &str, dup: &str) -> Result<(String, 
     Ok((format!("{}\n", kept.join("\n")), gone))
 }
 
-/// The trailing `, YYYY-MM-DD` of a digest line, as unix seconds.
 fn line_date(line: &str) -> Option<i64> {
     let (_, tail) = line.trim_end().rsplit_once(", ")?;
     let mut parts = tail.splitn(3, '-').map(str::parse::<i64>);
@@ -243,8 +223,6 @@ fn line_date(line: &str) -> Option<i64> {
     days_from_civil(y, m, d).map(|days| days * 86_400)
 }
 
-/// `body` without unticked digest lines dated more than `max_days` before `now`, and the `Dropped: N` count
-/// raised by how many went. Returns the new body and the dropped lines.
 pub(crate) fn age_body(body: &str, max_days: u64, now: i64) -> (String, Vec<String>) {
     let cutoff = now.saturating_sub(i64::try_from(max_days.saturating_mul(86_400)).unwrap_or(i64::MAX));
     let mut kept: Vec<String> = Vec::new();
@@ -272,14 +250,12 @@ pub(crate) fn age_body(body: &str, max_days: u64, now: i64) -> (String, Vec<Stri
     (format!("{}\n", kept.join("\n")), dropped)
 }
 
-/// The `[tag]` of a digest line (`[bug] cache misses …`), lowercased.
 fn line_tag(text: &str) -> Option<String> {
     let rest = text.trim().strip_prefix('[')?;
     let (tag, _) = rest.split_once(']')?;
     Some(tag.trim().to_ascii_lowercase())
 }
 
-/// The issue title for a promoted digest line: the line without its tag and trailing date, at most 120 chars.
 fn promoted_title(text: &str) -> String {
     let no_tag = text
         .trim()
@@ -293,7 +269,6 @@ fn promoted_title(text: &str) -> String {
     no_date.chars().take(120).collect()
 }
 
-/// `body` with the digest line at `idx` ticked: `- [x] <line> (<note>)`.
 fn tick_line(body: &str, idx: usize, note: &str) -> String {
     let lines: Vec<String> = body
         .lines()
@@ -306,7 +281,6 @@ fn tick_line(body: &str, idx: usize, note: &str) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-/// The open digest issue of `repo`.
 fn find_digest(issues: &[HostIssue], repo: &str) -> Option<HostIssue> {
     let title = digest_title(repo);
     issues
@@ -315,7 +289,6 @@ fn find_digest(issues: &[HostIssue], repo: &str) -> Option<HostIssue> {
         .cloned()
 }
 
-/// Whether `sha` is on `origin/<integration>` of the repo's bare clone under `work_dir`.
 fn on_integration(work_dir: &Path, repo: &str, integration: &str, sha: &str) -> Result<bool> {
     let bare = work_dir.join(repo).join("repo.git");
     if !bare.exists() {
@@ -330,8 +303,6 @@ fn on_integration(work_dir: &Path, repo: &str, integration: &str, sha: &str) -> 
 }
 
 impl DroverService {
-    /// The facts [`protection`] needs for `repo`. Refuses when shed can't list lanes: a live lane must never be
-    /// mistaken for none.
     fn triage_live_facts(&self, repo: &str, host: &dyn RepoHost) -> Result<LiveFacts> {
         let lanes = self
             .lane_runner()
@@ -348,7 +319,6 @@ impl DroverService {
         })
     }
 
-    /// `issue`, refused with why when triage must leave it alone.
     fn unprotected(&self, repo: &str, issue: u64) -> Result<(std::sync::Arc<dyn RepoHost>, HostIssue)> {
         let host = self.host(repo)?;
         let hi = self.verified_issue(repo, issue)?;
@@ -399,13 +369,11 @@ impl DroverService {
             if n == issue {
                 bail!("evidence `#{n}` is {repo}#{issue} itself: cite the issue, PR or commit that proves it");
             }
-            // Fails closed: when the host can't show either, the cite is refused rather than trusted.
             if host.get_issue(n).is_err() && host.get_pr(n).is_err() {
                 bail!("evidence `#{n}`: {repo} has no issue or PR #{n}");
             }
         }
         let cite = ev.render(&rcfg.web_base());
-        // Close first: a failed close must not leave a "closed" note on an issue that is still open.
         host.close_issue(issue)?;
         let note = host.comment_issue(
             issue,
@@ -545,10 +513,6 @@ impl DroverService {
         })
     }
 
-    /// The issue promoting digest line `text` files: the one an earlier run already filed for it, open or not (so a
-    /// retry after a partial failure never files twice or spends a second daily slot), else a new one within the
-    /// daily cap. The event is written
-    /// right after the filing, so the cap counts the issue whatever fails later.
     fn promoted_issue(
         &self,
         repo: &str,
@@ -591,8 +555,6 @@ impl DroverService {
         Ok(issue)
     }
 
-    /// Fold one unprotected `stray` into `digest`: add its dated line (unless a failed earlier run already did),
-    /// comment, close it, and drop it from the queue.
     fn gather_one(
         &self,
         repo: &str,
@@ -647,9 +609,7 @@ impl DroverService {
             );
         }
         let issue = self.promoted_issue(repo, host.as_ref(), digest.number, &text, actor)?;
-        // An earlier run's issue that has since been closed is not queued again: only the tick is left to do.
         let open = issue.state.eq_ignore_ascii_case("open");
-        // Queued before the tick: a ticked line is no longer found, so the tick is the step that ends retries.
         if open {
             self.with_store(|s| s.queue_add(repo, issue.number, Some(&issue.title), Some(&issue.url), actor))?;
         }
@@ -674,8 +634,7 @@ impl DroverService {
         })
     }
 
-    /// `drover triage gather`: fold every open `follow-up …` issue into the digest (made if missing) as a dated
-    /// line, closing it. Protected issues are listed and left alone.
+    /// `drover triage gather`: fold every open `follow-up …` issue into the digest (made if missing) as a dated line, closing it. Protected issues are listed and left alone.
     pub fn triage_gather(&self, repo: &str, actor: &str) -> Result<TriageReport> {
         let _ = self.read_cfg()?.repo(repo)?;
         let host = self.host(repo)?;
@@ -702,7 +661,6 @@ impl DroverService {
                 None => todo.push(stray),
             }
         }
-        // Every stray protected: nothing to gather, so no digest is made for it.
         if todo.is_empty() {
             return Ok(report);
         }
@@ -717,7 +675,6 @@ impl DroverService {
         let today = civil_date(crate::db::Store::now_ts());
         for stray in todo {
             if let Err(e) = self.gather_one(repo, host.as_ref(), &mut digest, stray, &today, actor) {
-                // Keep what already happened in the error: those issues are closed now and a rerun skips them.
                 let done = if report.changed.is_empty() {
                     "nothing yet".to_string()
                 } else {

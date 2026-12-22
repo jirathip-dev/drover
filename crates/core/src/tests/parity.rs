@@ -1,6 +1,3 @@
-//! v1 parity (#18): event-driven drive kicks, `private_names`, scoped lane MCP, extra-round answers, and the
-//! Anvil PR prompt.
-
 use super::{acted, demo_service_with, finish, sample_entry};
 use crate::config::{scrub_names, ProviderKind, RepoConfig, PRIVATE_NAMES_ENV};
 use crate::db::{is_round_grant_answer, Store};
@@ -21,7 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-/// Worktrees in one real folder; check runs fail, print a private name, and record the env they got.
 struct RecordingWorktree {
     dir: crate::scratch::ScratchDir,
     check_env: Mutex<Vec<BTreeMap<String, String>>>,
@@ -69,7 +65,6 @@ fn private_names_env_joins_trimmed_names_and_wins_over_env() {
         Some("Acme Corp\nInitech")
     );
     assert_eq!(env.get("EXTRA").map(String::as_str), Some("1"));
-    // No names: no variable at all.
     assert!(!RepoConfig::default().lane_env().contains_key(PRIVATE_NAMES_ENV));
 }
 
@@ -102,14 +97,12 @@ FOO = "bar"
     assert_eq!(repo.env.get("FOO").map(String::as_str), Some("bar"));
     assert_eq!(repo.mcp, vec!["docs".to_string()]);
     assert_eq!(repo.hook_secret.as_deref(), Some("s3cret"));
-    // `Config::save` (pause/resume) must not drop them.
     let back: crate::config::Config = toml::from_str(&toml::to_string_pretty(&cfg)?)?;
     assert_eq!(back.repo("demo")?.private_names, repo.private_names);
     assert_eq!(back.repo("demo")?.env, repo.env);
     Ok(())
 }
 
-/// Put `issue` in review with a finished review lane that printed `out`, for the next drive tick to harvest.
 fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, out: &str) -> Result<()> {
     let mut entry = svc
         .with_store_ro(|s| s.queue_get("demo", issue))??
@@ -134,8 +127,6 @@ fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, o
     finish(lanes, "drv-demo-1-review", out)
 }
 
-/// Checks and lanes get `$DROVER_PRIVATE_NAMES`; the stored check tail, verdict tail, failure notes and the
-/// issue comment drive posts never carry a private name.
 #[test]
 fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
     let dir = crate::scratch::ScratchDir::new("private")?;
@@ -215,16 +206,12 @@ fn lane_mcp_servers_copy_only_named_servers_in_acp_shape() -> Result<()> {
             json!({"type": "http", "name": "web", "url": "http://x", "headers": [{"name": "H", "value": "h"}]}),
         ]
     );
-    // No names: nothing, and the file is not needed.
     assert_eq!(lane_mcp_servers(Path::new("/nonexistent"), &[])?, Vec::<Value>::new());
-    // A configured name the file lacks is an error, not a silently MCP-less lane.
     let missing = lane_mcp_servers(&dir, &["nope".into()]).map_err(|e| e.to_string());
     assert!(missing.is_err_and(|e| e.contains("`nope`")));
     Ok(())
 }
 
-/// Shed is asked for exactly the lane's MCP servers, and a Claude lane is told to load no others
-/// (`strictMcpConfig`), so the user's global stdio servers are never started for it.
 #[test]
 fn shed_runner_passes_scoped_mcp_and_strict_config() -> Result<()> {
     let server = Server::start()?;
@@ -360,7 +347,6 @@ fn kick_reason_reacts_to_turn_end_push_and_exit_only() -> Result<()> {
     Ok(())
 }
 
-/// The follower sees a live lane's turn end on Shed's event stream and kicks that lane's repo.
 #[test]
 fn follower_kicks_the_lane_repo_on_a_shed_reply() -> Result<()> {
     let server = Server::start()?;
@@ -387,7 +373,6 @@ fn follower_kicks_the_lane_repo_on_a_shed_reply() -> Result<()> {
             &|repo, reason| drop(tx.send((repo.map(ToString::to_string), reason.to_string()))),
         );
     });
-    // The follower subscribes on its own thread: emit until it hears one.
     let mut got = None;
     for _ in 0..100 {
         server.with(|w| {
@@ -441,19 +426,16 @@ fn service_kicks_on_answered_ask_and_queued_issue() -> Result<()> {
 #[test]
 fn extra_round_options_grant_a_round_however_worded() -> Result<()> {
     let opts = |o: &[&str]| o.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    // drover's own options, and reworded or older cards offering a round.
     assert!(is_round_grant_answer("Give one more fix round", &[]));
     assert!(is_round_grant_answer("Rebase in another fix round", &[]));
     let v1 = opts(&["Give one more fix round (round 4 of 3)", "Park"]);
     assert!(is_round_grant_answer("give one more fix round (round 4 of 3)", &v1));
     let other = opts(&["Try another fix round with a rebase", "Park issue"]);
     assert!(is_round_grant_answer("Try another fix round with a rebase", &other));
-    // Free text that is not one of the ask's options never grants, even when it mentions a round.
     assert!(!is_round_grant_answer("sure, one more fix round I guess", &v1));
     assert!(!is_round_grant_answer("Park", &v1));
     assert!(!is_round_grant_answer("Retry impl lane", &opts(&["Retry impl lane"])));
 
-    // End to end: a drive card worded differently still gets its round back.
     let store = Store::open_memory()?;
     let mut entry = sample_entry(30, IssueStage::WaitingAsk);
     entry.round = 3;
@@ -485,6 +467,5 @@ fn anvil_pr_prompt_posts_to_the_prs_api_with_the_issue() {
     assert!(howto.contains(r#""issue":18"#), "{howto}");
     assert!(howto.contains(r#""base_branch":"staging""#), "{howto}");
     assert!(howto.contains(r#""head_branch":"drover/issue-18""#), "{howto}");
-    // The title's single quote is closed and reopened, so the shell sees one `-d` argument.
     assert!(howto.contains(r#"Don'\''t break \"quotes\""#), "{howto}");
 }

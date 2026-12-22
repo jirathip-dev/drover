@@ -25,7 +25,7 @@ fn bounded_repairs_carry_across_real_build_grants_only() -> Result<()> {
     for (skip, repair) in (1..=2).zip(fixes.iter().take(2)) {
         fleet.drive()?;
         assert_eq!(fleet.entry("app", *repair)?.stage, IssueStage::Fix);
-        fleet.drive()?; // no available slot, no additional bypass
+        fleet.drive()?;
         assert_eq!(fleet.entry("app", first)?.workflow.heavy_bypasses, skip);
         assert_eq!(fleet.entry("app", second)?.workflow.heavy_bypasses, 0);
         retire_merged_lane(&fleet, "app", *repair, &format!("drv-app-{repair}-fix"))?;
@@ -138,8 +138,6 @@ fn accumulated_credit_does_not_override_recovery_or_overlap() -> Result<()> {
     assert!(reports.iter().any(|r| r.recovery_active));
     assert_eq!(fleet.events("spawn-impl")?, 0);
     assert_eq!(fleet.events("spawn-fix")?, 2);
-    // An early check may finish in the first pass. The overlap must still prevent the review
-    // in the next pass, regardless of how much bypass credit the waiting implementation has.
     assert_eq!(fleet.events("spawn-review")?, 0);
     fleet.svc.drive_now(Some("app"), "test")?;
     assert_eq!(fleet.events("spawn-review")?, 0);

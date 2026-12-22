@@ -1,5 +1,3 @@
-//! #50: a PR body the lane writes in its worktree reaches the host before the check run reads it.
-
 use super::{acted, finish};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -16,7 +14,6 @@ use std::sync::{Arc, Mutex};
 
 const GATE: &str = "target/gatekeeper/pr-body.md";
 
-/// What one check run saw: its command, the PR's host body, and the body file the command names.
 #[derive(Debug, Clone)]
 struct Seen {
     cmd: String,
@@ -24,13 +21,11 @@ struct Seen {
     gate_body: String,
 }
 
-/// One real worktree folder; each check run passes and records what it saw.
 struct BodyWorktree {
     dir: crate::scratch::ScratchDir,
     host: FakeHost,
     seen: Mutex<Vec<Seen>>,
     pass: AtomicBool,
-    /// The next check run errors before it reads anything, as a lost worker would.
     error: AtomicBool,
 }
 
@@ -62,8 +57,6 @@ impl WorktreeManager for BodyWorktree {
     }
 }
 
-/// A demo repo checked by `./.gatekeeper/run check`: issue #1's PR #2 is open with body `Fixes #1`, its impl lane
-/// done.
 fn setup(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<FakeLaneRunner>)> {
     let dir = crate::scratch::ScratchDir::new(name)?;
     std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
@@ -154,7 +147,6 @@ fn a_drover_body_file_is_pushed_too() -> Result<()> {
     Ok(())
 }
 
-/// No lane body: nothing is pushed, and the gate reads the live body as before.
 #[test]
 fn without_a_lane_body_the_live_body_stands() -> Result<()> {
     let (svc, host, worktrees, _lanes) = setup("none")?;
@@ -166,8 +158,6 @@ fn without_a_lane_body_the_live_body_stands() -> Result<()> {
     Ok(())
 }
 
-/// A host that can't edit PRs (Anvil before PR edit): checks still run on the live body, the failure is
-/// recorded, and the lane's file survives for the next try.
 #[test]
 fn a_refused_push_keeps_the_lane_file_and_checks_the_live_body() -> Result<()> {
     let (svc, host, worktrees, _lanes) = setup("refused")?;
@@ -195,15 +185,12 @@ fn a_refused_push_keeps_the_lane_file_and_checks_the_live_body() -> Result<()> {
     );
     assert_eq!(event_kinds(&svc)?, vec!["pr-body-sync-failed".to_string()]);
 
-    // The next run does not retry the same file, so no event piles up and no later host edit is overwritten.
     svc.drive_now(Some("demo"), "test")?;
     assert_eq!(event_kinds(&svc)?, vec!["pr-body-sync-failed".to_string()]);
     assert_eq!(host.with_state(|s| s.pr_edits.len())?, 0);
     Ok(())
 }
 
-/// The host edit went through but the `pr-edit` event can't be stored (a query-only store): the edit is reported
-/// as done, with a warning, not as an error.
 #[test]
 fn an_unstored_edit_event_is_a_warning() -> Result<()> {
     let dir = crate::scratch::ScratchDir::new("unstored")?;
@@ -249,7 +236,6 @@ fn an_unstored_edit_event_is_a_warning() -> Result<()> {
     Ok(())
 }
 
-/// `drover prs edit`: a body, a title alone (keeping the body), or nothing (refused).
 #[test]
 fn edit_pr_replaces_the_body_or_the_title() -> Result<()> {
     let (svc, host, _worktrees, _lanes) = setup("edit")?;
@@ -279,8 +265,6 @@ fn edit_pr_replaces_the_body_or_the_title() -> Result<()> {
     Ok(())
 }
 
-/// The host edit went through but reading the PR back fails: the edit is reported as done, with a warning, and the
-/// `pr-edit` event is still stored.
 #[test]
 fn a_failed_read_back_after_an_edit_is_a_warning() -> Result<()> {
     let (svc, host, _worktrees, _lanes) = setup("readback")?;
@@ -522,7 +506,6 @@ fn legacy_failure_rechecks_a_pending_body_without_the_head_sha_once() -> Result<
 fn a_refused_body_that_cannot_be_spent_is_not_new_evidence_every_tick() -> Result<()> {
     let (svc, host, worktrees, _) = failed_anvil("refused-unspent")?;
     host.with_state(|s| s.fail_update_pr.insert(2))?;
-    // The refused body can't be saved, so the lane's file can't be spent and stays pending.
     std::fs::create_dir_all(worktrees.dir.join("target/gatekeeper/pr-body.failed.md"))?;
     let lane = worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody));
     std::fs::write(&lane, "Fixes #1\n\n## For humans\nRefused description")?;
@@ -565,7 +548,6 @@ fn legacy_failure_rechecks_a_direct_host_edit_without_the_head_sha_once() -> Res
 #[test]
 fn a_stale_lane_body_that_cannot_be_spent_never_replaces_a_later_host_edit() -> Result<()> {
     let (svc, host, worktrees, _) = failed_anvil("stale-unspent")?;
-    // The lane file still holds the body the check failed with, and its folder is read-only so it can't be spent.
     let lane_dir = worktrees.dir.join(".drover");
     std::fs::write(
         worktrees.dir.join(crate::needs::path(crate::needs::Need::PrBody)),
@@ -613,8 +595,6 @@ fn a_head_the_pr_returns_to_still_publishes_its_corrected_body() -> Result<()> {
     Ok(())
 }
 
-/// Review finding 1 (round 7): a body the host refused once, whose file drive spent, is pushed when the lane writes
-/// it again after the host accepts edits.
 #[test]
 fn a_refused_body_written_again_is_pushed_once_the_host_accepts_edits() -> Result<()> {
     let (svc, host, worktrees, _) = failed_anvil("refused-rewrite")?;
@@ -635,8 +615,6 @@ fn a_refused_body_written_again_is_pushed_once_the_host_accepts_edits() -> Resul
     Ok(())
 }
 
-/// Review finding 2 (round 7): a recheck after an unchanged fix that errors in the worker, or while publishing its
-/// status, is still owed: it runs again instead of starting another fix.
 #[test]
 fn an_errored_recheck_after_a_fix_runs_again() -> Result<()> {
     let (svc, host, worktrees, lanes) = failed_anvil("worker-error")?;
@@ -684,7 +662,6 @@ fn an_errored_recheck_after_a_fix_runs_again() -> Result<()> {
     Ok(())
 }
 
-/// Review finding 3 (round 7): a stale lane file does not hide a correction the lane wrote to the gate file.
 #[test]
 fn a_stale_lane_file_does_not_hide_a_gate_file_correction() -> Result<()> {
     let (svc, host, worktrees, _) = failed_anvil("stale-lane-gate")?;

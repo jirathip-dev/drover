@@ -1,5 +1,3 @@
-//! Tests for the shared subprocess, git and lock-file foundation (`process`, `git`, `lockfile`) of drover#173.
-
 use crate::lockfile::{self, Mode};
 use crate::process::{feed_stdin, is_timeout, read_pipe, run_capture, run_group, run_group_stdout, run_with_stdin};
 use anyhow::Result;
@@ -37,7 +35,6 @@ fn a_timeout_is_typed_so_callers_can_word_it() {
     assert!(err.is_some_and(|e| e.to_string() == "timed out after 0s"));
 }
 
-/// A background grandchild holding stdout open must neither outlive the run nor hold it past the child's exit.
 #[test]
 fn run_group_kills_background_children_when_the_child_exits() -> Result<()> {
     let dir = scratch("group")?;
@@ -58,7 +55,6 @@ fn run_with_stdin_feeds_input_and_reaps_early_exits() -> Result<()> {
     let (out, written) = run_with_stdin(&mut Command::new("cat"), b"hello")?;
     written?;
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello");
-    // `true` never reads its stdin: the child is still reaped and its status returned.
     let big = vec![b'x'; 1 << 20];
     let (out, _written) = run_with_stdin(&mut Command::new("true"), &big)?;
     assert!(out.status.success());
@@ -100,7 +96,6 @@ fn lock_modes_exclude_each_other_and_release_on_drop() -> Result<()> {
     Ok(())
 }
 
-/// A failed pipe read is an error, never empty output that a caller could take for "nothing to report".
 #[test]
 fn a_failed_pipe_read_is_an_error_not_empty_output() {
     struct Broken;
@@ -114,7 +109,6 @@ fn a_failed_pipe_read_is_an_error_not_empty_output() {
     assert!(read_pipe(None::<Broken>).is_ok_and(|b| b.is_empty()));
 }
 
-/// stderr nobody reads goes to /dev/null: a noisy child can't grow it in memory.
 #[test]
 fn run_group_stdout_discards_stderr() -> Result<()> {
     let out = run_group_stdout(
@@ -128,7 +122,6 @@ fn run_group_stdout_discards_stderr() -> Result<()> {
     Ok(())
 }
 
-/// `feed_stdin` writes the input and reaps the child without buffering whatever it prints.
 #[test]
 fn feed_stdin_writes_input_and_discards_output() -> Result<()> {
     let dir = scratch("feed")?;
@@ -145,7 +138,6 @@ fn feed_stdin_writes_input_and_discards_output() -> Result<()> {
     Ok(())
 }
 
-/// Structured setup output is decoded strictly: invalid UTF-8 fails instead of parsing as lossy text.
 #[test]
 fn setup_json_rejects_invalid_utf8_output() -> Result<()> {
     use crate::setup_runner::{SystemToolRunner, ToolRunner};
@@ -163,7 +155,6 @@ fn setup_json_rejects_invalid_utf8_output() -> Result<()> {
     Ok(())
 }
 
-/// A ratchet measure's stdout is decoded strictly too, as it was before the shared runner.
 #[test]
 fn ratchet_measure_rejects_invalid_utf8_output() -> Result<()> {
     use crate::ratchet::measure::Runner;

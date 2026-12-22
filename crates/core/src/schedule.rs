@@ -1,4 +1,3 @@
-//! Scheduling order belongs to the running service. Config iteration stays sorted for queries.
 use crate::config::{Config, RepoConfig};
 use crate::heavy::HeavySlots;
 use crate::model::LaneInfo;
@@ -6,8 +5,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-/// Independent cursors: jobs and mirror passes run on different intervals and must not
-/// advance one another's starting point. A named run never consumes a fleet turn.
 #[derive(Default)]
 pub(crate) struct Schedule {
     pub(crate) jobs: Rotation,
@@ -43,7 +40,6 @@ impl Rotation {
     }
 }
 
-/// One set of available resources for the entire tick, including all resumed turns.
 pub(crate) struct DriveBudget {
     pub(crate) heavy: HeavySlots,
     pub(crate) held_serial: HashSet<String>,
@@ -84,8 +80,6 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
-    /// A lane completion often kicks only its own repo. Give actual waiters for
-    /// the released resource a turn, without waking the rest of the fleet.
     fn competes(self, repo: &RepoConfig, peer: &RepoConfig, budget: &DriveBudget) -> bool {
         (self.heavy && repo.heavy && peer.heavy && budget.heavy.free())
             || (self.serial
@@ -95,8 +89,6 @@ impl Waiting {
 }
 
 impl Schedule {
-    /// Rotate ties, but only a successful allocation moves a contender to the back.
-    /// Otherwise a slot freed every N ticks could always land on the same repo.
     pub(crate) fn drive_order<'a>(
         &self,
         cfg: &'a Config,
@@ -126,8 +118,6 @@ impl Schedule {
         targets
     }
 
-    /// A check and a builder consume different resources. A newly granted
-    /// building slot must not also give up a repo's place in the check queue.
     pub(crate) fn order_checks<T>(&self, turns: &mut VecDeque<(&str, T)>) {
         let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
         turns

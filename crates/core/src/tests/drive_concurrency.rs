@@ -1,5 +1,3 @@
-//! Concurrency guarantees when `drive` runs slow checks/subprocesses alongside API/MCP/CLI writes (#95).
-
 use super::finish;
 use crate::amend::OWNER_NOTES_KEY;
 use crate::config::{Config, ProviderKind, PushConfig, RepoConfig, WebhookConfig};
@@ -20,16 +18,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Parks `run_checks` on a channel barrier so tests can deterministically interleave concurrent writes without sleeps.
 struct GatedChecks {
     calls: AtomicUsize,
     fail: std::sync::atomic::AtomicBool,
     error: std::sync::atomic::AtomicBool,
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<mpsc::Receiver<()>>,
-    /// Checks for these issues' checkouts always fail with an infrastructure error.
     error_issues: Mutex<Vec<u64>>,
-    /// A real Git checkout returned by `prepare`, whose head, branch and cleanliness are read with Git.
     git: Mutex<Option<PathBuf>>,
 }
 
@@ -50,7 +45,6 @@ impl GatedChecks {
         }
     }
 
-    /// From now on only these issues' checks hit a runner error.
     fn break_only(&self, issues: &[u64]) -> Result<()> {
         *self.error_issues.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = issues.to_vec();
         Ok(())
@@ -165,7 +159,6 @@ impl GatedHarness {
         })
     }
 
-    /// Create issue #1, advance it through impl + PR creation, and leave it ready for `RunChecks`.
     fn ready_issue_one_for_checks(&self) -> Result<u64> {
         let i1 = self.host.create_issue("First", "Body 1", &[])?;
         self.svc.queue_add("demo", i1.number, "test")?;
@@ -176,7 +169,6 @@ impl GatedHarness {
         Ok(i1.number)
     }
 
-    /// Spawn `drive_now("demo")` on a background thread and wait until it enters `run_checks`.
     fn park_drive_in_checks(&self) -> Result<JoinHandle<Result<Vec<DriveReport>>>> {
         let (entered_tx, entered_rx) = mpsc::channel();
         *self.gate.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some(entered_tx);
@@ -206,7 +198,6 @@ impl GatedHarness {
         Ok(())
     }
 
-    /// Like [`Self::ready_issue_one_for_checks`] for two issues, in queue order.
     fn ready_two_issues_for_checks(&self) -> Result<[u64; 2]> {
         let first = self.host.create_issue("First", "Body 1", &[])?.number;
         let second = self.host.create_issue("Second", "Body 2", &[])?.number;
@@ -225,21 +216,18 @@ impl GatedHarness {
         Ok([first, second])
     }
 
-    /// Run one daemon drive and wait until any check it dispatched has released the worker.
     fn daemon_tick(&self) -> Result<()> {
         self.svc.drive_daemon(None, "tick")?;
         self.svc.wait_check_worker();
         Ok(())
     }
 
-    /// Like [`Self::daemon_tick`] for a kick that names only `repo`.
     fn kick_tick(&self, repo: &str) -> Result<()> {
         self.svc.drive_daemon(Some(&[repo.to_string()].into()), "kick")?;
         self.svc.wait_check_worker();
         Ok(())
     }
 
-    /// Queue a new issue in `repo` and take it through impl and PR creation, ready for `RunChecks`.
     fn ready_in(&self, repo: &str) -> Result<u64> {
         let issue = self.host.create_issue("Other", "body", &[])?.number;
         self.svc.queue_add(repo, issue, "test")?;
@@ -441,8 +429,6 @@ fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// A real Git worktree for `issue`'s check, checked out detached (as `prepare_issue` falls back to when
-/// `worktree add -B` fails) or on the PR branch, with the PR head pointed at it: `(worktree, head)`.
 fn real_check_worktree(h: &GatedHarness, issue: u64, detach: bool) -> Result<(PathBuf, String)> {
     let repo = h.dir.join("repo");
     std::fs::create_dir_all(&repo)?;
@@ -475,7 +461,6 @@ fn daemon_check_refuses_a_detached_checkout_before_dispatch() -> Result<()> {
     }
     assert_eq!(h.gate.calls.load(Ordering::SeqCst), 0);
     assert!(h.waiting(issue)?.contains("worktree is detached"));
-    // Once the PR branch is checked out, the same head is admitted and its result is published.
     sh_git(&wt, &["checkout", &format!("drover/issue-{issue}")])?;
     h.daemon_tick()?;
     assert_eq!(h.gate.calls.load(Ordering::SeqCst), 1);
@@ -486,8 +471,6 @@ fn daemon_check_refuses_a_detached_checkout_before_dispatch() -> Result<()> {
     Ok(())
 }
 
-/// The gatekeeper PR body files drive writes into the worktree before a run are drover's own, so a checkout
-/// without an ignore rule for them stays clean and the passing result is published.
 #[test]
 fn daemon_gatekeeper_check_publishes_despite_drovers_own_body_files() -> Result<()> {
     let mut cfg = Config::default();
@@ -504,7 +487,6 @@ fn daemon_gatekeeper_check_publishes_despite_drovers_own_body_files() -> Result<
         h.host.with_state(|s| s.checks.get(&head).copied())?,
         Some(crate::model::CheckState::Pass)
     );
-    // An untracked file of the lane's own still makes the checkout dirty.
     std::fs::write(wt.join("stray.txt"), "x")?;
     assert_eq!(h.gate.is_dirty(&test_repo_cfg(), &wt)?, Some(true));
     Ok(())
@@ -526,7 +508,6 @@ fn daemon_check_error_lets_other_ready_checks_run_before_retrying() -> Result<()
     Ok(())
 }
 
-/// A host that rejects the status post must not leave the check ready to run again ahead of the others.
 #[test]
 fn daemon_check_status_post_failure_lets_other_ready_checks_run() -> Result<()> {
     let h = GatedHarness::new("status-fail-ci", Config::default(), None)?;
@@ -546,7 +527,6 @@ fn daemon_check_status_post_failure_lets_other_ready_checks_run() -> Result<()> 
     Ok(())
 }
 
-/// Errored checks take turns: a permanently broken one cannot keep a recovered one from its retry.
 #[test]
 fn daemon_check_errors_rotate_so_a_recovered_check_is_retried() -> Result<()> {
     let h = GatedHarness::new("error-rotate-ci", Config::default(), None)?;
@@ -567,8 +547,6 @@ fn daemon_check_errors_rotate_so_a_recovered_check_is_retried() -> Result<()> {
     Ok(())
 }
 
-/// Kicks that name one repository at a time keep each repository's retry turn, so a check that has recovered
-/// is retried even when the other repository's errored check runs between every pair of `demo` retries.
 #[test]
 fn daemon_check_retries_rotate_per_repo_across_alternating_kicks() -> Result<()> {
     let mut cfg = Config::default();
@@ -580,12 +558,10 @@ fn daemon_check_retries_rotate_per_repo_across_alternating_kicks() -> Result<()>
     h.kick_tick("demo")?;
     h.kick_tick("demo")?;
     assert_eq!((h.started(first)?, h.started(second)?), (1, 1));
-    // Consecutive `demo` kicks with no other repository in between: the first retry goes to the head of the queue.
     h.gate.error.store(false, Ordering::SeqCst);
     h.gate.break_only(&[first, third])?;
     h.kick_tick("demo")?;
     assert_eq!((h.started(first)?, h.started(second)?), (2, 1));
-    // Fresh and retried checks in `other` run between `demo` retries without resetting its turn.
     for round in 1..=4 {
         h.kick_tick("other")?;
         assert_eq!(h.started_in("other", third)?, round);
@@ -793,8 +769,6 @@ fn assert_concurrent_mutations_survived(svc: &DroverService, issues: [u64; 4], p
     assert_queue_save_drive_guards(svc, n4, n3)
 }
 
-/// While `drive` is parked in `run_checks` on issue #1, concurrent `amend`, `reorder`, `set_blockers`, `park`,
-/// `queue_remove`, and `answer_ask` mutations are all preserved when `drive` finishes the tick.
 #[test]
 fn drive_preserves_concurrent_amend_reorder_blockers_remove_park_and_answer() -> Result<()> {
     let h = GatedHarness::new("preserve", Config::default(), None)?;
@@ -842,8 +816,6 @@ fn drive_preserves_concurrent_amend_reorder_blockers_remove_park_and_answer() ->
     assert_concurrent_mutations_survived(&h.svc, [n1, n2, n3, n4], pos_before)
 }
 
-/// Concurrent writes from the service AND a second WAL SQLite connection while `drive` runs produce zero `SQLITE_BUSY`
-/// errors.
 #[test]
 fn concurrent_drive_and_wal_writers_have_zero_sqlite_busy() -> Result<()> {
     let h = GatedHarness::new("wal-busy", Config::default(), None)?;
@@ -883,8 +855,6 @@ fn concurrent_drive_and_wal_writers_have_zero_sqlite_busy() -> Result<()> {
     Ok(())
 }
 
-/// An ask opened via `create_ask` while `drive` is parked in `run_checks` is pushed once (by `create_ask`), never
-/// double-pushed when `drive` completes.
 #[test]
 fn concurrent_create_ask_during_drive_is_not_double_pushed() -> Result<()> {
     let cfg = Config {
@@ -917,8 +887,6 @@ fn concurrent_create_ask_during_drive_is_not_double_pushed() -> Result<()> {
     Ok(())
 }
 
-/// Once initialized in SQLite, `push_vapid_public_key` reads via the query-only reader and caches in memory without
-/// touching the write mutex.
 #[test]
 fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
     let dir = temp_dir("vapid-cache")?;
@@ -973,7 +941,6 @@ fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
     Ok(())
 }
 
-/// A slow/unresponsive webhook receiver never delays `answer_ask` because webhook delivery runs in a background thread.
 #[test]
 fn answer_ask_webhook_dispatch_is_non_blocking() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -1016,7 +983,6 @@ fn answer_ask_webhook_dispatch_is_non_blocking() -> Result<()> {
     Ok(())
 }
 
-/// One-shot channel barrier for synchronizing a background `drive_now` thread with a test thread.
 struct Gate {
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<mpsc::Receiver<()>>,
@@ -1066,7 +1032,6 @@ impl Gate {
     }
 }
 
-/// Wraps `FakeLaneRunner`, optionally gating `spawn_lane`/`close_lane` on a `Gate` or failing `spawn_lane`.
 struct GatedLanes {
     inner: Arc<FakeLaneRunner>,
     spawn_gate: Option<(u64, Gate)>,
@@ -1189,9 +1154,6 @@ fn assert_stale_wait_and_unpark_guards(svc: &DroverService, issue: u64) -> Resul
     })?
 }
 
-/// While a finished `design` lane is being harvested, no stage-approval ask is visible until `close_lane` finishes
-/// and commits atomically with `WaitingAsk` + `workflow.done`. And once an owner answers (requesting revisions) or
-/// unparks an entry, stale drive saves cannot revert it or skip stage approval.
 #[test]
 fn stage_approval_answer_during_harvest_close_and_wait_is_never_dropped() -> Result<()> {
     let h = design_approval_harness("stage-approval-race")?;
@@ -1214,7 +1176,6 @@ fn stage_approval_answer_during_harvest_close_and_wait_is_never_dropped() -> Res
     let handle = std::thread::spawn(move || driver.drive_now(Some("demo"), "test"));
     entered_rx.recv_timeout(Duration::from_secs(10))?;
 
-    // During `close_lane`, the approval ask must not exist yet (would race `answer_ask` against `stage = Design`).
     assert_eq!(h.svc.list_asks(Some("demo"), true)?.len(), 0);
 
     h.release_tx.send(())?;
@@ -1222,7 +1183,6 @@ fn stage_approval_answer_during_harvest_close_and_wait_is_never_dropped() -> Res
 
     assert_stale_wait_and_unpark_guards(&h.svc, issue.number)?;
 
-    // Next drive must rerun `design` (never skip straight to `impl`).
     h.svc.drive_now(Some("demo"), "test")?;
     let rerun = h
         .svc
@@ -1233,7 +1193,6 @@ fn stage_approval_answer_during_harvest_close_and_wait_is_never_dropped() -> Res
     Ok(())
 }
 
-/// Wraps `FakeHost` and parks `close_issue` for a specific issue number so tests can mutate SQLite mid-rethink.
 struct GatedCloseHost {
     inner: FakeHost,
     gate_issue: u64,
@@ -1360,9 +1319,6 @@ fn assert_rethink_children_preserved(store: &Mutex<Store>, children: [u64; 4]) -
     Ok(())
 }
 
-/// While `rethink::on_merged_with_access` is mid-flight closing one child on the host, concurrent edits
-/// (`reorder`, `amend`, `set_blockers`, `park`) and `queue_remove` on both closed and unblocked children are
-/// preserved, and removed children are never resurrected.
 #[test]
 fn rethink_on_merged_preserves_concurrent_child_edits_and_removals() -> Result<()> {
     let dir = temp_dir("rethink-race")?;
@@ -1429,7 +1385,6 @@ fn rethink_on_merged_preserves_concurrent_child_edits_and_removals() -> Result<(
     Ok(())
 }
 
-/// Parks `prepare` for a single issue number on a `Gate` so tests can park/mutate mid-prepare.
 struct GatedPrepare {
     gate_issue: u64,
     gate: Gate,
@@ -1590,8 +1545,6 @@ impl SpawnRaceHarness {
     }
 }
 
-/// Parking an issue while drive is in `worktrees.prepare` aborts before Shed is called: no lane runs on the parked
-/// issue, and the next queued issue respects `max_in_flight = 1`.
 #[test]
 fn park_during_worktree_prepare_aborts_spawn_and_respects_max_in_flight() -> Result<()> {
     let h = SpawnRaceHarness::new("park-prepare", 2, SpawnGate::PrepareFirst)?;
@@ -1610,8 +1563,6 @@ fn park_during_worktree_prepare_aborts_spawn_and_respects_max_in_flight() -> Res
     Ok(())
 }
 
-/// Because drive claims `Queued -> Impl` before calling Shed, parking an issue while `spawn_lane` is running is
-/// rejected (`not queued`), no lane ever runs on a parked issue, and `max_in_flight = 1` holds across ticks.
 #[test]
 fn park_during_spawn_lane_is_rejected_and_max_in_flight_holds() -> Result<()> {
     let h = SpawnRaceHarness::new("park-spawn", 2, SpawnGate::SpawnFirst)?;
@@ -1625,7 +1576,6 @@ fn park_during_spawn_lane_is_rejected_and_max_in_flight_holds() -> Result<()> {
         Ok(())
     })?;
 
-    // A second tick must still see #1 in flight and hold #2 at `max_in_flight = 1`.
     h.svc.drive_now(Some("demo"), "test")?;
     let e1 = h.entry(i1)?;
     assert_eq!(e1.stage, IssueStage::Impl);
@@ -1636,7 +1586,6 @@ fn park_during_spawn_lane_is_rejected_and_max_in_flight_holds() -> Result<()> {
     Ok(())
 }
 
-/// Dequeuing an issue while `spawn_lane` is running never resurrects the row and immediately closes the orphaned lane.
 #[test]
 fn dequeue_during_spawn_lane_closes_orphan_lane_and_does_not_resurrect() -> Result<()> {
     let h = SpawnRaceHarness::new("dequeue-spawn", 1, SpawnGate::SpawnFirst)?;
@@ -1657,7 +1606,6 @@ fn dequeue_during_spawn_lane_closes_orphan_lane_and_does_not_resurrect() -> Resu
     Ok(())
 }
 
-/// If Shed fails to spawn a claimed lane, the claim rolls back to `Queued` so the issue can still be parked or retried.
 #[test]
 fn spawn_failure_releases_claim_back_to_queued() -> Result<()> {
     let h = SpawnRaceHarness::new("spawn-fail-rollback", 1, SpawnGate::FailSpawn)?;

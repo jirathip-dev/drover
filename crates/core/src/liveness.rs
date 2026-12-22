@@ -1,11 +1,3 @@
-//! Silent-lane stall timeout/respawn and Shed account rotation (#23).
-//!
-//! Each drive tick fingerprints every live lane's recent output. A lane whose fingerprint has not changed for
-//! `stall_timeout_secs` is nudged once; still silent a timeout after the nudge, it is closed so drive respawns its
-//! stage, at most `max_rounds` times before an owner ask. A lane that reports `rate-limited` moves drover to the
-//! next account with headroom (the configured `accounts` order, else Shed's signed-in accounts) and is closed so
-//! drive respawns it there. Every step is a `lane-stalled` or `account-rotated` event.
-
 use crate::db::{LaneWatch, PendingDriveAsk, StoreAccess};
 use crate::drive::DriveReport;
 use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, StallRetry, PARK_OPTION};
@@ -15,14 +7,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
-/// What the stall nudge says to a silent lane.
 pub(crate) const NUDGE_TEXT: &str = "drover: no output from this lane for a while. If you are stuck, say what blocks \
      you; otherwise carry on with the task and finish it.";
 
-/// The option of a stall escalation that respawns the lane.
 pub(crate) const RETRY_LANE_OPTION: &str = "Retry lane";
 
-/// Lines of a lane's output its fingerprint covers.
 const TAIL_LINES: usize = 40;
 
 /// The accounts new lanes start on: `default_account`, and the rotation order (`accounts`).
@@ -33,8 +22,6 @@ pub struct LaneAccounts<'a> {
 }
 
 impl LaneAccounts<'_> {
-    /// The account a new lane of `agent` starts on: the last rotation's pick, else the repo's `account`, else
-    /// `default_account`.
     pub(crate) fn for_spawn(
         &self,
         store: StoreAccess<'_>,
@@ -49,18 +36,13 @@ impl LaneAccounts<'_> {
     }
 }
 
-/// What a lane's watch calls for this tick.
 pub(crate) use drover_laws::liveness::StallStep;
 
-/// Whether a live scheduled job lane has been silent long enough to reap, returning its silence duration in seconds.
 #[must_use]
 pub(crate) fn job_lane_stalled(watch: &LaneWatch, now: i64, stall_timeout_secs: u64, empty_log: bool) -> Option<i64> {
     drover_laws::liveness::job_lane_stalled(watch.changed_at, now, stall_timeout_secs, empty_log)
 }
 
-/// The step for a lane last changed at `watch.changed_at`, at `now`: nothing until `timeout_secs` of silence, then a
-/// nudge, then (silent a timeout after the nudge) a respawn while fewer than `max_rounds` were spent, then an
-/// owner ask. A `timeout_secs` of `0` turns the watch off.
 pub(crate) fn stall_step(watch: &LaneWatch, now: i64, timeout_secs: u64, max_rounds: u32) -> StallStep {
     drover_laws::liveness::stall_step(
         drover_laws::liveness::StallWatch {
@@ -74,7 +56,6 @@ pub(crate) fn stall_step(watch: &LaneWatch, now: i64, timeout_secs: u64, max_rou
     )
 }
 
-/// A lane's progress fingerprint: its reported state and the tail of its output.
 pub(crate) fn fingerprint(state: &str, tail: &str) -> String {
     let mut h = Sha256::new();
     h.update(state.as_bytes());
@@ -86,7 +67,6 @@ pub(crate) fn fingerprint(state: &str, tail: &str) -> String {
     })
 }
 
-/// The rotation order: `configured` when set, else the accounts Shed lists that are signed in.
 pub(crate) fn rotation_order(configured: &[String], listed: &[AccountInfo]) -> Vec<String> {
     if configured.is_empty() {
         listed
@@ -99,8 +79,6 @@ pub(crate) fn rotation_order(configured: &[String], listed: &[AccountInfo]) -> V
     }
 }
 
-/// The first account after `current` in `order` (wrapping round, never `current` itself) that Shed lists with
-/// headroom at `now`. An account Shed does not list is never picked.
 pub(crate) fn next_account(
     order: &[String],
     current: Option<&str>,
@@ -116,7 +94,6 @@ pub(crate) fn next_account(
     order.get(pick).cloned()
 }
 
-/// What [`watch_lanes`] works with.
 pub(crate) struct Watch<'a> {
     pub repo_name: &'a str,
     pub cfg: &'a crate::config::RepoConfig,
@@ -151,7 +128,6 @@ impl Watch<'_> {
         }
     }
 
-    /// Closes `lane` and clears it from `entry`, so this tick's decision respawns the stage.
     fn release(&self, entry: &mut QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> Result<()> {
         drop(self.lanes.close_lane(&lane.name));
         self.harvest_verify_if_needed(entry, lane, report);
@@ -161,7 +137,6 @@ impl Watch<'_> {
         self.store.with(|s| s.queue_save_drive(entry)).map(|_| ())
     }
 
-    /// Moves a rate-limited lane to the next account with headroom. Returns whether it moved.
     fn rotate(
         &self,
         entry: &mut QueueEntry,
@@ -175,7 +150,6 @@ impl Watch<'_> {
             &self.cfg.agent
         };
         let provider = provider_of(lane.acp.as_deref().unwrap_or(fallback_agent));
-        // Listed once per provider per tick; a failed listing rotates nothing, as headroom can't be known.
         let Some(accounts) = listed
             .entry(provider.clone())
             .or_insert_with(|| self.lanes.accounts(&provider).ok())
@@ -218,7 +192,6 @@ impl Watch<'_> {
         Ok(true)
     }
 
-    /// Closes a lane that stalled again after `respawns` respawns and asks the owner what to do.
     fn escalate(
         &self,
         entry: &mut QueueEntry,
@@ -258,7 +231,6 @@ impl Watch<'_> {
         Ok(())
     }
 
-    /// Nudges, respawns or escalates a lane whose output has not changed for `stall_timeout_secs`.
     fn check_stall(
         &self,
         entry: &mut QueueEntry,
@@ -269,7 +241,6 @@ impl Watch<'_> {
         if self.cfg.stall_timeout_secs == 0 {
             return Ok(());
         }
-        // Output that can't be read this tick says nothing about progress.
         let Ok(tail) = self.lanes.read_lane(&lane.name, TAIL_LINES) else {
             return Ok(());
         };
@@ -320,7 +291,6 @@ impl Watch<'_> {
     }
 }
 
-/// Rotates rate-limited lanes' accounts and nudges or respawns silent lanes, for every entry whose lane is live.
 pub(crate) fn watch_lanes(
     w: &Watch<'_>,
     entries: &mut [QueueEntry],
@@ -331,7 +301,6 @@ pub(crate) fn watch_lanes(
     w.store.with(crate::db::Store::lane_watch_prune)?;
     let mut listed: BTreeMap<String, Option<Vec<AccountInfo>>> = BTreeMap::new();
     for entry in entries.iter_mut() {
-        // A spike lane is never respawned on a stall or a quota stop: its time box ends it (drive.rs).
         if entry.workflow.spike.is_some() {
             continue;
         }
@@ -345,7 +314,6 @@ pub(crate) fn watch_lanes(
             continue;
         };
         if lane.state == "rate-limited" {
-            // With no account to move to, the lane waits for its limit; it is not silent by its own doing.
             w.rotate(entry, &lane, &mut listed, report)?;
             continue;
         }

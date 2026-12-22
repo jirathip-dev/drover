@@ -1,11 +1,3 @@
-//! Built-in `rethink` job: a run of bugs in one subsystem becomes one architect issue.
-//!
-//! Over the last [`WINDOW_SECS`] of a repo, every bug issue (labelled `bug` or `repro`) and every new line
-//! on the repo's `follow-ups: <repo>` digest issue is one item. Each item belongs to the subsystems of the repo
-//! paths it names ([`subsystem_of`]). A subsystem with [`THRESHOLD`] or more items gets one
-//! `rethink: <repo> <subsystem>` issue, queued for the architect stage; the open issues it lists are blocked on it.
-//! When the rethink issue's PR merges, [`on_merged`] closes those children and ticks the digest lines.
-
 use crate::config::{RepoConfig, ScheduledJobConfig};
 use crate::db::{Store, StoreAccess};
 use crate::drive::match_pr_for_issue;
@@ -18,25 +10,15 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
-/// Job name (and `[repo.<r>.job.rethink]` override key).
 pub(crate) const JOB_NAME: &str = "rethink";
-/// How far back items count: 14 days.
 pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
-/// Items in one subsystem that make it due.
 pub(crate) const THRESHOLD: usize = 3;
-/// Issue labels that mark a bug issue.
 pub(crate) const BUG_LABELS: [&str; 2] = ["bug", "repro"];
-/// Title prefix of rethink issues.
 pub(crate) const TITLE_PREFIX: &str = "rethink: ";
-/// Title prefix of a repo's follow-up digest issue.
 pub(crate) const DIGEST_PREFIX: &str = "follow-ups: ";
-/// Title of the architect/PR section naming children the design does not fix (any heading level, case-insensitive).
 const NOT_FIXED_TITLE: &str = "not fixed";
-/// `waiting` of a merged rethink entry whose follow-through failed part-way; drive retries it every tick and keeps
-/// its children blocked until it succeeds.
 pub(crate) const FOLLOW_THROUGH_PENDING: &str = "rethink follow-through pending";
 
-/// The built-in `rethink` job config of a repo: daily and on, overridden key by key by `[repo.<r>.job.rethink]`.
 #[must_use]
 pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
@@ -59,7 +41,6 @@ pub(crate) fn digest_title(repo: &str) -> String {
     format!("{DIGEST_PREFIX}{repo}")
 }
 
-/// Repo-relative file paths a text names (`crates/core/src/drive.rs`, `roles/jobs/x.toml:12`), without `:line`.
 #[must_use]
 pub(crate) fn repo_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -77,7 +58,6 @@ pub(crate) fn repo_paths(text: &str) -> Vec<String> {
     out
 }
 
-/// Drop a trailing `:12`, `:12:4` or `#L12` from a path token.
 fn strip_line_suffix(token: &str) -> &str {
     let token = token.split_once("#L").map_or(token, |(p, _)| p);
     let mut path = token;
@@ -120,10 +100,6 @@ fn is_test_path(rest: &[&str]) -> bool {
     }
 }
 
-/// The subsystem a repo path belongs to.
-///
-/// `crates/<c>/src/<m>…` → `<c>::<m>` (extension dropped); test files (`crates/<c>/tests/…`, `…/tests.rs`,
-/// `…_test.rs`) → `<c>::tests`; anything else → its first two path segments (`roles/jobs/x.toml` → `roles/jobs`).
 #[must_use]
 pub(crate) fn subsystem_of(path: &str) -> String {
     let segments: Vec<&str> = path.split('/').collect();
@@ -146,14 +122,10 @@ fn subsystems_of(text: &str) -> BTreeSet<String> {
     repo_paths(text).iter().map(|p| subsystem_of(p)).collect()
 }
 
-/// One bug issue or digest line the job counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Item {
-    /// Issue number, or `None` for a digest line.
     pub(crate) issue: Option<u64>,
-    /// `#N title` for an issue; the digest line verbatim for a follow-up.
     pub(crate) text: String,
-    /// Whether the issue is open (always false for digest lines).
     pub(crate) open: bool,
     pub(crate) subsystems: BTreeSet<String>,
 }
@@ -176,14 +148,12 @@ fn digest_link(digest_url: &str) -> String {
     format!(" ([follow-ups]({digest_url}))")
 }
 
-/// A subsystem with enough items for a rethink issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Due {
     pub(crate) subsystem: String,
     pub(crate) items: Vec<Item>,
 }
 
-/// An unticked digest line (`- [ ] …` or `- …`), without its list marker and checkbox.
 pub(crate) fn digest_line(line: &str) -> Option<&str> {
     let rest = line
         .trim()
@@ -196,7 +166,6 @@ pub(crate) fn digest_line(line: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
-/// Unticked lines of a follow-up digest body.
 #[must_use]
 pub(crate) fn digest_lines(body: &str) -> Vec<String> {
     body.lines().filter_map(digest_line).map(ToString::to_string).collect()
@@ -213,8 +182,6 @@ fn is_open(issue: &HostIssue) -> bool {
     issue.state.eq_ignore_ascii_case("open")
 }
 
-/// Issue numbers listed (`- #N …`) in a rethink body. A digest line (ending with the follow-ups link) is never an
-/// issue, even when its text starts with `#N`.
 fn listed_issues(body: &str) -> Vec<u64> {
     body.lines()
         .filter(|l| !l.contains(" ([follow-ups]("))
@@ -226,12 +193,6 @@ fn listed_issues(body: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Every due subsystem of `repo`, most items first.
-///
-/// `issues` is every issue of the repo (open and closed); `followups` is each unticked digest line with when it
-/// was first seen. Items already listed in any rethink issue (open or closed) never count again; only an open one
-/// blocks a second issue with its title. An item claimed by one due
-/// subsystem is not counted again toward another in the same run.
 #[must_use]
 pub(crate) fn find_due(repo: &str, issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> Vec<Due> {
     let open_titles: HashSet<&str> = issues
@@ -266,11 +227,9 @@ pub(crate) fn find_due(repo: &str, issues: &[HostIssue], followups: &[(String, i
     due
 }
 
-/// Every bug issue and digest line in the window of `now` that no rethink issue (open or closed) lists yet.
 fn window_items(issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> Vec<Item> {
     let cutoff = now.saturating_sub(WINDOW_SECS);
     let rethinks: Vec<&HostIssue> = issues.iter().filter(|i| i.title.starts_with(TITLE_PREFIX)).collect();
-    // Listed in any rethink issue, open or closed: a merged rethink's closed children must not refile it.
     let listed_nums: HashSet<u64> = rethinks.iter().flat_map(|i| listed_issues(&i.body)).collect();
     let listed_lines_any: HashSet<String> = rethinks.iter().flat_map(|i| listed_lines(&i.body)).collect();
     let listed_before = |text: &str| listed_lines_any.contains(text);
@@ -292,7 +251,6 @@ fn window_items(issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> 
             subsystems: subsystems_of(&format!("{}\n{}", i.title, i.body)),
         })
         .collect();
-    // A line repeated on the digest is one follow-up, not several toward the threshold.
     let mut seen_lines: HashSet<&str> = HashSet::new();
     items.extend(
         followups
@@ -308,7 +266,6 @@ fn window_items(issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> 
     items
 }
 
-/// The rethink issue body for a due subsystem.
 #[must_use]
 pub(crate) fn issue_body(due: &Due, digest_url: &str) -> String {
     let list: Vec<String> = due.items.iter().map(|i| i.render(digest_url)).collect();
@@ -320,7 +277,6 @@ pub(crate) fn issue_body(due: &Due, digest_url: &str) -> String {
     )
 }
 
-/// The label that queues an issue for the architect stage.
 pub(crate) fn architect_label(cfg: &RepoConfig) -> String {
     cfg.role_labels
         .get("architect")
@@ -329,21 +285,13 @@ pub(crate) fn architect_label(cfg: &RepoConfig) -> String {
         .unwrap_or_else(|| "architect".into())
 }
 
-/// What one `rethink` run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RethinkReport {
-    /// `(issue number, subsystem)` of each rethink issue filed.
     pub(crate) filed: Vec<(u64, String)>,
-    /// Open rethink issues whose earlier filing failed part-way, settled now (queued, children blocked).
     pub(crate) resumed: Vec<u64>,
-    /// `(child, rethink issue)` blocks added.
     pub(crate) blocked: Vec<(u64, u64)>,
-    /// Open children left alone because they have a live lane or an open PR.
     pub(crate) left_alone: Vec<u64>,
-    /// Steps that failed (one subsystem's filing or one resume); the rest of the run went on. Non-empty marks the
-    /// run errored, so the job is retried.
     pub(crate) errors: Vec<String>,
-    /// Why the run did nothing at all (the repo has no `architect` role), if it didn't.
     pub(crate) skipped: Option<String>,
 }
 
@@ -381,20 +329,11 @@ impl RethinkReport {
     }
 }
 
-/// Event kind written as soon as drover creates a rethink issue, before settling it. Only an issue with it is
-/// drover's own filing: a human-written `rethink: …` issue, or one from before a state reset, is never resumed.
 const CREATED_EVENT: &str = "rethink-created";
-/// Event kind written (on no issue, with the title and subsystem) just before drover asks the host for a rethink
-/// issue. If the [`CREATED_EVENT`] write after a successful create fails, the open issue with that title still counts
-/// as drover's own, so it is resumed, until a [`FILED_EVENT`] for that subsystem follows the intent.
 const FILING_EVENT: &str = "rethink-filing";
-/// Event kind marking a rethink issue's filing complete: queued and every idle child blocked. It is written last,
-/// so an open rethink issue with [`CREATED_EVENT`] but without it was cut off part-way and the next run settles it.
 const FILED_EVENT: &str = "rethink-filed";
-/// Event kind marking a child's superseded comment posted, so a retried close never posts it again.
 const COMMENTED_EVENT: &str = "rethink-commented";
 
-/// Queueing a rethink issue and blocking its children, shared by a new filing and the resume of a cut-off one.
 struct Filing<'a> {
     repo: &'a str,
     store: &'a Mutex<Store>,
@@ -410,7 +349,6 @@ impl Filing<'_> {
         self.live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live()) || match_pr_for_issue(n, &self.prs).is_some()
     }
 
-    /// Queue `rethink`, block each idle open child on it (idempotently), then write [`FILED_EVENT`].
     fn settle(
         &self,
         rethink: &HostIssue,
@@ -461,12 +399,10 @@ impl Filing<'_> {
     }
 }
 
-/// Lock the store, for one step of a run; host calls are made with it released.
 fn lock(store: &Mutex<Store>) -> Result<MutexGuard<'_, Store>> {
     store.lock().map_err(|_| anyhow!("store lock poisoned"))
 }
 
-/// Titles of drover's filing intents ([`FILING_EVENT`]) that no later [`FILED_EVENT`] of the same subsystem settled.
 fn outstanding_filings(store: &Store, repo: &str) -> Result<HashSet<String>> {
     let mut open: BTreeMap<String, String> = BTreeMap::new();
     for e in store.events_of_kinds(repo, &[FILING_EVENT, FILED_EVENT])? {
@@ -482,7 +418,6 @@ fn outstanding_filings(store: &Store, repo: &str) -> Result<HashSet<String>> {
     Ok(open.into_values().collect())
 }
 
-/// The open rethink issues to resume (drover's own, not yet [`FILED_EVENT`]) and the due subsystems, from the store.
 fn plan<'i>(repo: &str, store: &Store, issues: &'i [HostIssue], now: i64) -> Result<(Vec<&'i HostIssue>, Vec<Due>)> {
     let followups = match issues.iter().find(|i| is_open(i) && i.title == digest_title(repo)) {
         Some(d) => {
@@ -508,18 +443,6 @@ fn plan<'i>(repo: &str, store: &Store, issues: &'i [HostIssue], now: i64) -> Res
     Ok((unsettled, find_due(repo, issues, &followups, now)))
 }
 
-/// Run the `rethink` job for one repo at `now`.
-///
-/// First settles any open rethink issue drover created ([`CREATED_EVENT`], or an outstanding [`FILING_EVENT`] for its
-/// title) whose filing was cut off part-way (no [`FILED_EVENT`]): its items are listed, so they never count again, and
-/// only this resume blocks its children. Then files each due subsystem. A failing resume or filing is recorded in
-/// [`RethinkReport::errors`] and the rest go on; only a failed listing (issues, PRs, lanes) fails the whole run.
-///
-/// The store is locked only around store work: host calls (paging the whole issue history, listing PRs and lanes,
-/// creating an issue) run with it released, so a run never stalls the API or a drive tick.
-///
-/// A repo without the `architect` role files nothing (and lists nothing): its rethink issue would go straight to an
-/// impl lane, and the merge would close every blocked child on a design that never ran.
 pub(crate) fn run(
     repo: &str,
     cfg: &RepoConfig,
@@ -551,7 +474,6 @@ pub(crate) fn run(
         host,
         issues: &issues,
         prs: host.list_prs(true)?,
-        // A failed listing must not read as "no live lanes": that would block, and later close, busy children.
         live_lanes: lanes.list_lanes(Some(repo))?,
         actor,
     };
@@ -579,7 +501,6 @@ pub(crate) fn run(
     Ok(report)
 }
 
-/// Create one due subsystem's rethink issue, mark it drover's own, then settle it.
 fn file_due(
     filing: &Filing<'_>,
     cfg: &RepoConfig,
@@ -588,7 +509,6 @@ fn file_due(
     report: &mut RethinkReport,
 ) -> Result<()> {
     let title = rethink_title(filing.repo, &due.subsystem);
-    // Written before the create: a failed `CREATED_EVENT` write below still leaves the issue known as drover's own.
     lock(filing.store)?.append_event(
         filing.repo,
         None,
@@ -599,7 +519,6 @@ fn file_due(
     let filed = filing
         .host
         .create_issue(&title, &issue_body(due, digest_url), &[architect_label(cfg)])?;
-    // Recorded before settling: a failure past this point is resumed by the next run, not refiled.
     report.filed.push((filed.number, due.subsystem.clone()));
     lock(filing.store)?.append_event(
         filing.repo,
@@ -613,11 +532,6 @@ fn file_due(
     filing.settle(&filed, &due.subsystem, &children, &keys, report)
 }
 
-/// `#N` issue numbers under every `Not fixed` section of `texts`.
-///
-/// The section starts at a heading of any level (`## Not fixed`, `### Not fixed:`) or a bold line
-/// (`**Not fixed**`, `**Not fixed:**`), and runs to the next heading or bold line. A ref missed here closes an issue
-/// the design does not fix, so the match is loose on level, case, a trailing colon and surrounding emphasis.
 #[must_use]
 pub(crate) fn not_fixed(texts: &[&str]) -> HashSet<u64> {
     let mut out = HashSet::new();
@@ -637,8 +551,6 @@ pub(crate) fn not_fixed(texts: &[&str]) -> HashSet<u64> {
     out
 }
 
-/// The title of a section-starting line: a markdown heading (`## Title`, as opposed to an issue ref `#7`) or a
-/// line that is bold as a whole (`**Title**`, `**Title:**`).
 fn section_title(line: &str) -> Option<&str> {
     let (marker, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     if !marker.is_empty() && marker.chars().all(|c| c == '#') {
@@ -666,7 +578,6 @@ fn issue_refs(text: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Digest lines a rethink body lists (lines ending with the follow-ups link).
 fn listed_lines(body: &str) -> Vec<String> {
     body.lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
@@ -677,9 +588,6 @@ fn listed_lines(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// Tick `lines` fixed in a digest body, citing `pr`. Returns the new body and how many lines were ticked.
-///
-/// Only ticked lines are rewritten (keeping their indent, bullet and line ending); every other byte of `body` is kept.
 fn tick_lines(body: &str, lines: &[String], pr: u64) -> (String, usize) {
     let mut ticked = 0;
     let mut out = String::with_capacity(body.len());
@@ -699,18 +607,13 @@ fn tick_lines(body: &str, lines: &[String], pr: u64) -> (String, usize) {
     (out, ticked)
 }
 
-/// What [`on_merged`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MergeFollowThrough {
-    /// Drive-report lines.
     pub(crate) actions: Vec<String>,
-    /// Queue entries changed (closed or unblocked); a caller holding a snapshot must reload them.
     pub(crate) touched: Vec<u64>,
-    /// Steps that failed (a child or the digest). Failed children keep their blocker, so a retry redoes them.
     pub(crate) failures: Vec<String>,
 }
 
-/// One merged rethink issue being followed through.
 struct Merged<'a> {
     repo: &'a str,
     store: StoreAccess<'a>,
@@ -727,14 +630,9 @@ impl Merged<'_> {
         Ok(())
     }
 
-    /// Close child `child_issue` with one comment linking the PR (when still open) and mark its queue entry closed
-    /// without clobbering concurrent edits or resurrecting a removed row. Returns `(closed_on_host, updated_row)`.
-    /// A failed host lookup is an error: the child is left untouched rather than closed in the queue while it may
-    /// still be open on the host.
     fn close_child(&self, child_issue: u64, pr_link: &str) -> Result<(bool, bool)> {
         let still_open = is_open(&self.host.get_issue(child_issue)?);
         if still_open {
-            // The comment is marked done in the store, so a retry after a failed close never posts it twice.
             if !self
                 .store
                 .with(|s| s.has_event(self.repo, child_issue, COMMENTED_EVENT))?
@@ -762,8 +660,6 @@ impl Merged<'_> {
         Ok((still_open, updated))
     }
 
-    /// Tick the digest lines `body` lists on every open digest issue. Returns `(digest, lines ticked)` per digest
-    /// changed and how many listed lines no open digest had (unticked, or already ticked by this PR).
     fn tick_digest(&self, body: &str) -> Result<(Vec<(u64, usize)>, usize)> {
         let lines = listed_lines(body);
         if lines.is_empty() {
@@ -775,7 +671,6 @@ impl Merged<'_> {
         let digests = self.host.list_all_issues()?;
         for digest in digests.into_iter().filter(|i| is_open(i) && i.title == title) {
             let here: Vec<String> = digest_lines(&digest.body);
-            // Unticked here, or ticked by this PR on an earlier try of this follow-through.
             let done_by_pr = |l: &str| digest.body.contains(&format!("{l} (fixed in #{})", self.pr_number));
             found.extend(
                 lines
@@ -802,8 +697,6 @@ impl Merged<'_> {
         pr_link: &str,
         out: &mut MergeFollowThrough,
     ) -> Result<()> {
-        // Re-check fresh state before host calls so a child removed or manually unblocked during an earlier
-        // child's HTTP calls is never touched or resurrected.
         let still_blocked = self
             .store
             .with(|s| s.queue_get(self.repo, child_issue))?
@@ -857,7 +750,6 @@ impl Merged<'_> {
                     format!("{}#{digest}: ticked {ticked} follow-up line(s) fixed", self.repo)
                 }));
                 if missing > 0 {
-                    // Ticked or removed by hand, or the digest was closed: nothing to retry, but never silent.
                     out.actions.push(format!(
                         "{}#{}: {missing} listed follow-up line(s) not found unticked on an open digest",
                         self.repo, self.issue
@@ -869,10 +761,6 @@ impl Merged<'_> {
     }
 }
 
-/// After `issue`'s PR merged: if it is a rethink issue, close each still-open child blocked on it (one comment
-/// linking the PR), unblock the children any of `notes` or the PR body lists under `## Not fixed`, and tick its digest
-/// lines fixed. A failing child or digest step is recorded in [`MergeFollowThrough::failures`] and the rest go on;
-/// the failed children keep their blocker, so calling this again retries only them.
 #[cfg(test)]
 pub(crate) fn on_merged(
     repo: &str,
@@ -908,8 +796,6 @@ pub(crate) fn on_merged_with_access(
         pr_number,
         actor,
     };
-    // The PR body's `## Not fixed` list decides close vs unblock: a failed lookup must fail the whole follow-through
-    // (retried next tick, children kept blocked), never read as "nothing to keep" and close them all.
     let pr = host.get_pr(pr_number)?;
     let pr_link = format!("#{pr_number} ({})", pr.url);
     let mut texts = notes.to_vec();
@@ -980,7 +866,6 @@ mod tests {
         assert_eq!(due.len(), 1);
         let first = due.first().map(|d| (d.subsystem.as_str(), d.items.len()));
         assert_eq!(first, Some(("core::drive", 3)));
-        // The test file is its own subsystem with one item, never counted toward core::drive's.
         assert!(due.iter().all(|d| d.subsystem != "cli::tests"));
     }
 
@@ -1017,7 +902,6 @@ mod tests {
             ]
         };
         let line = vec![("drive stalls crates/core/src/drive.rs".to_string(), NOW - DAY)];
-        // A longer listed line that merely contains this one does not claim it.
         let longer = issues_with("drive stalls crates/core/src/drive.rs:40 on retry");
         assert_eq!(find_due("demo", &longer, &line, NOW).len(), 1);
         let same = issues_with("drive stalls crates/core/src/drive.rs");
@@ -1033,7 +917,6 @@ mod tests {
             bug(4, "crates/core/src/db.rs", 1),
             bug(5, "crates/core/src/db.rs", 1),
         ];
-        // Item #3 names both subsystems; claimed by the first due one (core::db), it never counts toward the other.
         let due = find_due("demo", &issues, &[], NOW);
         assert_eq!(
             due.iter().map(|d| d.subsystem.as_str()).collect::<Vec<_>>(),
@@ -1044,7 +927,6 @@ mod tests {
         open.title = "rethink: demo core::db".into();
         open.labels = vec!["architect".into()];
         issues.push(open);
-        // core::db is open already; #3 is listed there, so core::drive has only two free items.
         assert_eq!(find_due("demo", &issues, &[], NOW).len(), 0);
         issues.push(bug(6, "crates/core/src/drive.rs", 1));
         let due = find_due("demo", &issues, &[], NOW);
@@ -1072,9 +954,7 @@ mod tests {
             closed(rethink),
         ];
         let lines = vec![(line, NOW - DAY)];
-        // Merged and closed: its closed children and its listed line stay inside the window but never count again.
         assert_eq!(find_due("demo", &issues, &lines, NOW).len(), 0);
-        // New bugs in the same subsystem still file a fresh rethink once the old one is closed.
         issues.extend([1, 2, 3].map(|d| bug(10 + d, "crates/core/src/drive.rs", 1)));
         let due = find_due("demo", &issues, &lines, NOW);
         let keys: Vec<Option<u64>> = due.iter().flat_map(|d| d.items.iter().map(|i| i.issue)).collect();
@@ -1129,7 +1009,6 @@ mod tests {
             let got: Vec<u64> = not_fixed(&[&text]).into_iter().collect();
             assert_eq!(got, vec![7], "{form:?}");
         }
-        // A bold line also ends the section; similar titles do not start one; an issue ref is not a heading.
         let text = "## Not fixed\n- #7\n**Fixed**\n- #8\n## Not fixed yet\n- #9\n## Fixed\n#10 not fixed";
         let got: Vec<u64> = not_fixed(&[text]).into_iter().collect();
         assert_eq!(got, vec![7]);
@@ -1172,7 +1051,6 @@ mod lock_tests {
     use drover_laws::merge::MayMerge;
     use std::sync::Mutex;
 
-    /// A host that records each listing or create made while the store is locked.
     struct LockProbe<'a> {
         inner: FakeHost,
         store: &'a Mutex<Store>,

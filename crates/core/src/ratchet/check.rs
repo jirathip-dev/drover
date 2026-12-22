@@ -1,8 +1,3 @@
-//! The `ratchet` check part (ADR §2–3): which metrics a PR is checked on, its A/B rows, and its refusals.
-//!
-//! It runs after a PR's check command passes, in the same drive step, so a refusal is a red check and comes back
-//! as a normal fix round, never a card.
-
 use super::invariants::{short_digest, LawListChange};
 use super::link;
 use super::measure::NetworkAb;
@@ -19,33 +14,23 @@ use std::cell::Cell;
 
 /// A PR's base and head trees: what the part measures with. Tests use a fake.
 pub trait Lab {
-    /// The PR's merge base with the integration branch.
     fn base_sha(&mut self) -> Result<String>;
-    /// The machine measuring.
     fn host(&self) -> String;
-    /// `job`'s recipe at the base, so a PR can't loosen the recipe it is judged by.
     fn resolve(&mut self, job: &str) -> Result<Resolved>;
-    /// Files the PR changes since its base.
     fn changed_files(&mut self) -> Result<Vec<String>>;
-    /// Base and head values of `metric`, interleaved.
     fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)>;
-    /// Base and head rows + scrubbed base and head HARs for a `[network]` table, interleaved.
     fn ab_network(&mut self, job: &str, net: &Network) -> Result<NetworkAb> {
         let _ = (job, net);
         anyhow::bail!("network capture is not configured on this lab")
     }
-    /// Hand every measure a duplicate of the heavy command `lease` file, so a reservation outlives drover until the
-    /// measure exits. Default: ignore it, for labs that start no process.
     fn hold_lease(&mut self, lease: std::fs::File) {
         drop(lease);
     }
-    /// Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(None)
     }
 }
 
-/// The PR being checked.
 pub(crate) struct Pr<'a> {
     pub repo: &'a str,
     pub issue: u64,
@@ -53,7 +38,6 @@ pub(crate) struct Pr<'a> {
     pub body: &'a str,
 }
 
-/// What the part found.
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
     /// Whether the part applied to this PR at all.
@@ -77,7 +61,6 @@ impl Outcome {
         self.refusals.is_empty() && self.errors.is_empty()
     }
 
-    /// The part's report: one line per refusal or error, then each row.
     pub(crate) fn report(&self) -> String {
         let mut lines: Vec<String> = self.refusals.iter().map(ToString::to_string).collect();
         lines.extend(self.errors.iter().map(|e| format!("ratchet: {e}")));
@@ -92,7 +75,6 @@ impl Outcome {
     }
 }
 
-/// Whether `path` matches glob `pat`: `**` any path, `*` any run within one path part, `?` one character.
 pub(crate) fn glob(pat: &str, path: &str) -> bool {
     fn go(p: &[u8], s: &[u8]) -> bool {
         match p.split_first() {
@@ -135,8 +117,6 @@ impl Wanted {
     }
 }
 
-/// The metrics and `[network]` captures `pr` is checked on: its job's own, its linked idea's job's, and every
-/// `guard = "pr"` metric whose paths it touches, each with its job.
 fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors: &mut Vec<String>) -> Wanted {
     let mut jobs: Vec<String> = job.into_iter().map(String::from).collect();
     if let Some(j) = linked_job.filter(|j| !jobs.iter().any(|k| k == j)) {
@@ -153,8 +133,6 @@ fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors
             out.networks.push((j.clone(), net));
         }
     }
-    // Other jobs' recipes only matter for their `guard = "pr"` metrics: one that fails to load fails its own job's
-    // run, never an unrelated PR.
     let guarded: Vec<(String, Metric)> = RATCHET_JOBS
         .iter()
         .filter(|j| !jobs.iter().any(|k| k == *j))
@@ -169,7 +147,6 @@ fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors
     if guarded.is_empty() {
         return out;
     }
-    // Unknown changed files can't be judged against the guarded paths: say so rather than skip the guard.
     match lab.changed_files() {
         Ok(changed) => out.metrics.extend(
             guarded
@@ -183,7 +160,6 @@ fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors
     out
 }
 
-/// `f` as the plain `Fn(u64) -> bool` the link rules take, its first error kept in `slot` instead of read as `false`.
 fn keep_error<'a>(
     slot: &'a Cell<Option<anyhow::Error>>,
     f: impl Fn(u64) -> Result<bool> + 'a,
@@ -198,13 +174,10 @@ fn keep_error<'a>(
     }
 }
 
-/// The error `keep_error` kept, if any.
 fn kept(slot: &Cell<Option<anyhow::Error>>) -> Result<()> {
     slot.take().map_or(Ok(()), Err)
 }
 
-/// Each wanted metric and network table's rows at `pr`'s trees: the recorded ones when the part already ran at
-/// them, else a fresh A/B recorded as `ratchet-row`.
 fn measure_rows(
     store: StoreAccess<'_>,
     pr: &Pr<'_>,
@@ -262,8 +235,6 @@ fn restore_undelivered_findings(
     if pending.is_empty() {
         return;
     }
-    // Keep any already-delivered UnknownHost/MixedContent on the same (screen, host) as a pending
-    // non-security finding so `should_hold_public` preserves its public-tracker hold on retry.
     let needs_hold_context = |candidate: &HarFinding| -> bool {
         matches!(candidate.kind, har::Unsafe::UnknownHost | har::Unsafe::MixedContent)
             && pending
@@ -375,7 +346,6 @@ fn measure_network_rows(
     Ok(())
 }
 
-/// `NO_BASELINE` for a `playbook = perf` job PR with no row of its job at the head.
 fn no_baseline(job: &str, playbook: Option<&str>, out: &Outcome, head_sha: &str) -> Option<Refusal> {
     (playbook == Some("perf") && !out.rows.iter().any(|r| r.row.job == job)).then(|| {
         Refusal::NoBaseline(format!(
@@ -385,13 +355,11 @@ fn no_baseline(job: &str, playbook: Option<&str>, out: &Outcome, head_sha: &str)
     })
 }
 
-/// Run the part for `pr`. `lab: None` measures nothing (a host without git trees): the rules still apply.
 #[cfg(test)]
 pub(crate) fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>, actor: &str) -> Result<Outcome> {
     run_with_access(StoreAccess::Direct(store), pr, lab, actor)
 }
 
-/// Inspect `lab.law_list_change()` against owner approvals recorded in `store`.
 fn assess_law_change(store: StoreAccess<'_>, pr: &Pr<'_>, lab: &mut dyn Lab, out: &mut Outcome) -> Result<()> {
     let change = match lab.law_list_change() {
         Ok(Some(c)) => c,
@@ -419,7 +387,6 @@ fn assess_law_change(store: StoreAccess<'_>, pr: &Pr<'_>, lab: &mut dyn Lab, out
     Ok(())
 }
 
-/// Run the part for `pr`, acquiring `store` only around SQLite calls so lab subprocesses never hold the lock.
 pub(crate) fn run_with_access(
     store: StoreAccess<'_>,
     pr: &Pr<'_>,
@@ -491,7 +458,6 @@ pub(crate) mod tests {
     use crate::ratchet::share::Share;
     use std::collections::BTreeMap;
 
-    /// A lab with fixed recipes and fixed base/head values per metric.
     pub(crate) struct FakeLab {
         pub recipes: BTreeMap<String, String>,
         pub values: BTreeMap<String, (f64, f64)>,
@@ -613,7 +579,6 @@ pub(crate) mod tests {
             body: "Fixes #1",
         };
         let mut l = lab(10.0, 20.0);
-        // A broken recipe of another job does not touch an unrelated PR.
         l.recipes.insert("shrink".into(), "[[metric]]\nname = 1\n".into());
         let out = run(&store, &pr, Some(&mut l), "t")?;
         assert!(!out.ran && out.ok(), "{out:?}");
@@ -641,7 +606,6 @@ pub(crate) mod tests {
         let pr3 = Pr { head_sha: "h3", ..pr2 };
         let better = run(&store, &pr3, Some(&mut lab(10.0, 5.0)), "t")?;
         assert!(better.ok(), "{better:?}");
-        // A rerun at the same trees reads its rows instead of measuring again.
         let mut again = lab(10.0, 50.0);
         let rerun = run(&store, &pr3, Some(&mut again), "t")?;
         assert!(rerun.ok() && again.measured.is_empty(), "{rerun:?}");
@@ -659,7 +623,6 @@ pub(crate) mod tests {
             body: AIMED,
         };
         assert!(run(&store, &pr, Some(&mut lab(10.0, 10.0)), "t")?.ok());
-        // Any PR naming the idea is checked on the idea's job's metrics.
         let other = Pr {
             repo: "demo",
             issue: 30,
@@ -670,7 +633,6 @@ pub(crate) mod tests {
             codes(&run(&store, &other, Some(&mut lab(10.0, 20.0)), "t")?),
             ["RATCHET_WORSE"]
         );
-        // A bad link is RATCHET_FLAT naming why.
         let bad = Pr {
             body: "## Biggest idea\nWhole goal: #9\nIdea: #77\n",
             head_sha: "h3",
@@ -693,7 +655,6 @@ pub(crate) mod tests {
         };
         let out = run(&store, &pr, Some(&mut lab(10.0, 5.0)), "t")?;
         assert_eq!(codes(&out), ["RATCHET_AIM"]);
-        // No lab: no row at the head, so the perf playbook's baseline is missing.
         let none = run(&store, &Pr { body: AIMED, ..pr }, None, "t")?;
         assert_eq!(codes(&none), ["NO_BASELINE"], "{none:?}");
         Ok(())
@@ -931,7 +892,6 @@ pub(crate) mod tests {
         let recipe =
             "[network]\ncapture = \"./cap.sh\"\nruns = 3\nslow_ms = 500\nmax_requests = 5\nallow_hosts = [\"app.example\"]\n";
 
-        // Median = 6 (exceeds 5), even though the LAST run had only 4 requests and no CORS finding.
         let mut l_fail = multi_run_lab(
             recipe,
             6.0,
@@ -962,7 +922,6 @@ pub(crate) mod tests {
         assert_eq!(first_fail.ok(), cached_fail.ok());
         assert_eq!(first_fail.errors, cached_fail.errors);
 
-        // Median = 4 (within 5), even though the LAST run had 6 requests.
         let mut l_pass = multi_run_lab(
             recipe,
             4.0,
@@ -1013,7 +972,6 @@ pub(crate) mod tests {
         setup(&store)?;
         let wf_recipe =
             "[network]\ncapture = \"./cap.sh\"\nslow_ms = 500\nmax_waterfall_ms = 100\nallow_hosts = [\"app.example\"]\n";
-        // Simulate an interrupted write: one net-* row exists with no NETWORK_BREACH event.
         store::record_row(&store, "demo", 5, &partial_net_row_at("hpartial"), "t")?;
         let pr = Pr {
             repo: "demo",
@@ -1026,7 +984,6 @@ pub(crate) mod tests {
         assert_eq!(fresh.measured, ["speed-app[network]"], "must rerun incomplete cache");
         assert!(!out.ok() && out.errors.iter().any(|e| e.contains("net-waterfall-ms")));
 
-        // Subsequent retry now sees the complete atomic record and replays without re-measuring.
         let mut cached_lab = broken_net_lab(wf_recipe);
         let cached = run(&store, &pr, Some(&mut cached_lab), "t")?;
         assert!(!cached.ok() && cached_lab.measured.is_empty());
@@ -1084,13 +1041,11 @@ pub(crate) mod tests {
         assert_eq!(first.network_base_sha.as_deref(), Some("base1"));
         assert_eq!(first.network_findings.len(), 2);
 
-        // Before delivery, cached rerun must restore both findings without re-measuring.
         let mut again = broken_net_lab(recipe);
         let cached_all = run(&store, &pr, Some(&mut again), "t")?;
         assert_eq!(again.measured, Vec::<String>::new());
         assert_eq!(cached_all.network_findings.len(), 2);
 
-        // Mark only the first finding delivered -> cached rerun returns only the remaining one.
         let keys: Vec<String> = first.network_findings.iter().map(|(f, _)| f.dedupe_key()).collect();
         let first_key = keys.first().cloned().ok_or_else(|| anyhow::anyhow!("missing key 0"))?;
         let second_key = keys.get(1).cloned().ok_or_else(|| anyhow::anyhow!("missing key 1"))?;
@@ -1102,7 +1057,6 @@ pub(crate) mod tests {
             Some(second_key.clone())
         );
 
-        // Once all findings are delivered, cached rerun restores none.
         store::record_network_findings_delivered(&store, "demo", 5, "hretry1", "base1", &[second_key], "t")?;
         let after_all_delivered = run(&store, &pr, Some(&mut broken_net_lab(recipe)), "t")?;
         assert_eq!(after_all_delivered.network_findings, Vec::new());

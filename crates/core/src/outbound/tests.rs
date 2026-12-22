@@ -52,7 +52,6 @@ fn config(cfg: RepoConfig) -> Config {
     }
 }
 
-/// Validation-only path: Linux routes need a persistent database, while the tests themselves run in memory.
 const VALIDATED_DB: &str = "/srv/drover/state.db";
 
 fn open(cfg: Config) -> Result<DroverService> {
@@ -778,7 +777,6 @@ fn batched_mirror_reports_an_unreadable_source_while_ordinary_mirrors_stay_quiet
             .status()?;
         ensure!(ok.success(), "git init fixture failed");
     }
-    // An empty bare clone has no ref to push, so it stays quiet and never reaches the network.
     for (path, batched, fails) in [
         (&missing, true, true),
         (&tree, true, true),

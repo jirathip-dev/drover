@@ -1,12 +1,9 @@
-//! Process execution for `setup_scan`: runs `<tool> setup --json` with a timeout and kills its process group.
-
 use crate::needs::{self, Need};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Raw result of invoking `<tool> setup --json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolOutput {
     pub(crate) exit_code: Option<i32>,
@@ -14,13 +11,11 @@ pub(crate) struct ToolOutput {
     pub(crate) stderr: String,
 }
 
-/// Process boundary for probing tool availability and running `<tool> setup --json`.
 pub(crate) trait ToolRunner: Send + Sync {
     fn has_tool(&self, cwd: &Path, bin: &str) -> bool;
     fn run_setup_json(&self, cwd: &Path, bin: &str, timeout_secs: u64) -> Result<ToolOutput>;
 }
 
-/// Real OS runner: prefers pinned `./.gatekeeper/run` for `gatekeeper`, else searches `PATH`.
 pub(crate) struct SystemToolRunner;
 
 impl SystemToolRunner {
@@ -68,7 +63,6 @@ impl ToolRunner for SystemToolRunner {
                 ))
             }
         })?;
-        // Strict decoding: mangled structured output must fail, not parse as something else.
         Ok(ToolOutput {
             exit_code: out.status.code(),
             stdout: String::from_utf8(out.stdout)
@@ -91,7 +85,6 @@ fn bin_on_path(bin: &str) -> bool {
     false
 }
 
-/// Short 7-char HEAD sha in `cwd`, or `unknown` if not a git checkout.
 pub(crate) fn head_sha7(cwd: &Path) -> String {
     crate::git::out(cwd, &["rev-parse", "--short=7", "HEAD"])
         .ok()

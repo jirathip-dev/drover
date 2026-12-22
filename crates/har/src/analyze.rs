@@ -1,8 +1,3 @@
-//! Pure HAR analysis: deterministic network metrics, waterfalls, slowest endpoints, duplicate & N+1
-//! detection, budget enforcement, and unsafe/pathological request findings.
-//!
-//! Every function here takes only [`Scrubbed`] archives; raw HARs can never enter analysis.
-
 use super::parse::{
     entry_bytes, entry_time_ms, entry_to_json, f64_to_u64_rounded, is_static_asset_path, normalize_path_template,
     parse_rfc3339_ms, perf_entry_to_json, response_payload_bytes, u64_to_f64, ParsedUrl, RawEntry,
@@ -11,11 +6,8 @@ use super::scrub::Scrubbed;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Default single-response payload threshold for [`Unsafe::UnboundedResponse`] (2 MiB).
 pub const DEFAULT_UNBOUNDED_BYTES: u64 = 2 * 1024 * 1024;
-/// Default distinct parameterized calls to the same endpoint template that trigger [`Unsafe::NPlusOne`].
 pub const DEFAULT_N_PLUS_ONE_THRESHOLD: usize = 5;
-/// Default slow request threshold in milliseconds (`net-slow`).
 pub(crate) const DEFAULT_SLOW_MS: u64 = 800;
 
 /// Configuration for analyzing scrubbed HAR traces.
@@ -134,7 +126,6 @@ impl SecurityClass {
         }
     }
 
-    /// True for security-sensitive classes that must be held on public trackers (`PUBLIC_FINDING`).
     #[must_use]
     pub fn is_security(self) -> bool {
         matches!(self, Self::SecretLeak | Self::MissingGuard | Self::Other)
@@ -145,19 +136,12 @@ impl SecurityClass {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Unsafe {
-    /// A token, key, or session ID appeared in a URL query string. Carries only the parameter name, never its value.
     SecretInUrl { param: String },
-    /// A `Set-Cookie` header lacked one or more of `Secure`, `HttpOnly`, `SameSite`.
     LooseCookie { name: String, missing: Vec<String> },
-    /// Response sent `Access-Control-Allow-Origin: *` together with `Access-Control-Allow-Credentials: true`.
     WildcardCorsWithCredentials,
-    /// An `http://` request made from an `https://` page or referrer.
     MixedContent,
-    /// A request contacted a host outside `allow_hosts` (or outside the inferred app origin when `allow_hosts` is empty).
     UnknownHost,
-    /// Repeated parameterized calls to the same endpoint template within one screen load (N+1 fan-out).
     NPlusOne { method: String, count: usize },
-    /// A single response exceeded the configured `unbounded_bytes` limit.
     UnboundedResponse { bytes: u64, limit: u64 },
 }
 
@@ -233,7 +217,6 @@ impl HarFinding {
         self.kind.class()
     }
 
-    /// Canonical issue title used for filing and open-issue deduplication.
     #[must_use]
     pub fn issue_title(&self) -> String {
         let prefix = if self.class().is_security() {
@@ -244,7 +227,6 @@ impl HarFinding {
         format!("{prefix}: {} in {}{}", self.class().as_str(), self.host, self.path)
     }
 
-    /// Stable deduplication key stamped into issue bodies and events.
     #[must_use]
     pub fn dedupe_key(&self) -> String {
         let extra = match &self.kind {
@@ -271,8 +253,7 @@ pub struct HarReport {
     pub findings: Vec<HarFinding>,
 }
 
-/// Compute the speed-app network metrics from `hars`: totals (`net-requests`, `net-bytes`, `net-dupes`,
-/// `net-slow`) followed by per-screen metrics (`:<screen>`) in sorted screen order.
+/// Compute the speed-app network metrics from `hars`: totals (`net-requests`, `net-bytes`, `net-dupes`, `net-slow`) followed by per-screen metrics (`:<screen>`) in sorted screen order.
 #[must_use]
 pub fn numbers(hars: &[Scrubbed], slow_ms: u64) -> Vec<NetworkNumber> {
     let mut ordered: Vec<&Scrubbed> = hars.iter().collect();
@@ -340,8 +321,7 @@ pub fn numbers(hars: &[Scrubbed], slow_ms: u64) -> Vec<NetworkNumber> {
     out
 }
 
-/// Full deterministic HAR analysis: metrics, waterfalls, slowest endpoints, duplicates, N+1 calls,
-/// budget breaches, and unsafe/pathological findings.
+/// Full deterministic HAR analysis: metrics, waterfalls, slowest endpoints, duplicates, N+1 calls, budget breaches, and unsafe/pathological findings.
 #[must_use]
 pub fn analyze(hars: &[Scrubbed], cfg: &AnalysisConfig) -> HarReport {
     let mut ordered: Vec<&Scrubbed> = hars.iter().collect();
@@ -381,7 +361,6 @@ pub fn analyze(hars: &[Scrubbed], cfg: &AnalysisConfig) -> HarReport {
     report
 }
 
-/// Evaluate configured hard network budgets against a computed [`HarReport`].
 #[must_use]
 pub(crate) fn check_budgets(report: &HarReport, cfg: &AnalysisConfig) -> Vec<BudgetBreach> {
     check_budget_values(
@@ -410,8 +389,6 @@ fn median_u64(values: &[u64]) -> u64 {
     f64_to_u64_rounded(med)
 }
 
-/// Evaluate hard network budgets against cross-run medians (matching cached `ratchet-row` medians) and
-/// collect deduplicated findings across **all** capture runs so no earlier run's findings are discarded.
 #[must_use]
 pub fn analyze_runs(runs: &[Vec<Scrubbed>], cfg: &AnalysisConfig) -> (Vec<BudgetBreach>, Vec<HarFinding>) {
     if runs.is_empty() {
@@ -451,8 +428,6 @@ pub fn analyze_runs(runs: &[Vec<Scrubbed>], cfg: &AnalysisConfig) -> (Vec<Budget
     (breaches, all_findings)
 }
 
-/// Evaluate hard network budgets against head cross-run medians while collecting deduplicated findings
-/// from both head and base capture runs so unsafe requests present only at base are never discarded.
 #[must_use]
 pub fn analyze_ab_runs(
     base_runs: &[Vec<Scrubbed>],
@@ -505,7 +480,6 @@ fn check_budget_values(
     out
 }
 
-/// Pure unsafe & pathological request detector across `hars`.
 #[must_use]
 pub fn findings(hars: &[Scrubbed], cfg: &AnalysisConfig) -> Vec<HarFinding> {
     let mut ordered: Vec<&Scrubbed> = hars.iter().collect();
@@ -642,11 +616,6 @@ fn duplicate_groups(har: &Scrubbed) -> Vec<DuplicateGroup> {
     out
 }
 
-/// Compute waterfall wall span (ms) from earliest entry start to latest entry finish.
-///
-/// Entries lacking a valid RFC 3339 `startedDateTime` cannot be placed on the wall clock, so their
-/// durations are added conservatively to the timestamped wall span (reducing to the sum of all entry
-/// durations when no entry carries a valid timestamp).
 fn compute_waterfall_ms(entries: &[RawEntry]) -> u64 {
     let mut min_start: Option<i64> = None;
     let mut max_end: Option<i64> = None;
@@ -683,8 +652,6 @@ struct NPlusOneBucket {
     first_idx: usize,
 }
 
-/// Detect N+1 call patterns: `>= threshold` non-static calls to the same `(method, host, path_template, query_keys)`
-/// across at least 2 distinct URLs within one screen load. Returns each group paired with its first entry index.
 fn detect_n_plus_one_groups(entries: &[RawEntry], threshold: usize) -> Vec<(NPlusOneGroup, usize)> {
     let threshold = threshold.max(2);
     let mut groups: BTreeMap<NPlusOneKey, NPlusOneBucket> = BTreeMap::new();
@@ -800,32 +767,26 @@ fn collect_entry_findings(
         }
     };
 
-    // 1. SecretInUrl: parameter name only, never value.
     for param in har.secret_url_params_for(idx) {
         push(Unsafe::SecretInUrl { param: param.clone() });
     }
 
-    // 2. LooseCookie: missing Secure / HttpOnly / SameSite.
     for (name, missing) in loose_cookies(entry) {
         push(Unsafe::LooseCookie { name, missing });
     }
 
-    // 3. WildcardCorsWithCredentials: ACAO: * + ACAC: true.
     if has_wildcard_cors_with_credentials(entry) {
         push(Unsafe::WildcardCorsWithCredentials);
     }
 
-    // 4. MixedContent: http:// request from https:// app origin or https:// Referer/Origin header.
     if is_mixed_content(&parsed, entry, origin) {
         push(Unsafe::MixedContent);
     }
 
-    // 5. UnknownHost: host outside app origin and allow_hosts.
     if is_unknown_host(host, origin, &cfg.allow_hosts) {
         push(Unsafe::UnknownHost);
     }
 
-    // 6. UnboundedResponse: single response exceeds configured byte cap.
     let resp_bytes = response_payload_bytes(entry);
     if cfg.unbounded_bytes > 0 && resp_bytes > cfg.unbounded_bytes {
         push(Unsafe::UnboundedResponse {
@@ -1099,7 +1060,6 @@ mod tests {
             .map(|f| f.host.as_str())
             .collect();
         assert_eq!(unknown_hosts, ["tracker.evil.test"]);
-        // Verify no raw secret leaked into any finding entry JSON.
         for f in &report.findings {
             assert!(!f.entry.contains("secret123"), "{}", f.entry);
             assert!(!f.entry.contains("leak999"), "{}", f.entry);
@@ -1171,7 +1131,6 @@ mod tests {
         }"#;
         let har = scrub_json("tokens", raw)?;
         let report = analyze(&[har], &AnalysisConfig::default());
-        // Two identical `alpha_one` calls produce 1 dupe; `beta_two` is distinct and not counted as a second dupe.
         assert_eq!(report.dupes, 1, "{report:?}");
         Ok(())
     }
@@ -1353,7 +1312,6 @@ mod tests {
     fn post_requests_with_different_post_data_params_and_no_text_are_not_duplicates() -> Result<()> {
         let har = scrub_json("forms", POST_DATA_PARAMS_HAR)?;
         let report = analyze(&[har], &AnalysisConfig::default());
-        // Only the two identical `item=1` POSTs count as 1 duplicate; `item=2` and the two distinct secret params do not.
         assert_eq!(report.dupes, 1, "{report:?}");
         Ok(())
     }
@@ -1397,14 +1355,12 @@ mod tests {
             r#"{{"log":{{"entries":[{{"request":{{"method":"GET","url":"https://other.example/export?X-Amz-Signature={sig}&X-Amz-Credential=demo"}},"response":{{"status":200,"content":{{"size":3500000}}}}}}]}}}}"#
         );
         let har = scrub_json("home", &raw)?;
-        // Empty allow_hosts trusts the inferred origin (`other.example`).
         let default_report = analyze(std::slice::from_ref(&har), &AnalysisConfig::default());
         assert!(!default_report
             .findings
             .iter()
             .any(|f| matches!(f.kind, Unsafe::UnknownHost)));
 
-        // Explicit allow_hosts enforces the allowlist even for the sole/inferred origin.
         let cfg = AnalysisConfig {
             allow_hosts: vec!["app.example".into()],
             ..AnalysisConfig::default()
@@ -1588,7 +1544,6 @@ mod tests {
 
     #[test]
     fn waterfall_conservatively_includes_entries_with_missing_or_invalid_timestamps() -> Result<()> {
-        // Exact reviewer repro: 10ms timestamped entry + 5000ms untimestamped entry must not report a 10ms waterfall.
         let raw = r#"{"log":{"entries":[
             {"startedDateTime":"2026-01-01T00:00:00Z","time":10,"request":{"url":"https://app.example/"},"response":{}},
             {"time":5000,"request":{"url":"https://app.example/slow"},"response":{}}
@@ -1610,7 +1565,6 @@ mod tests {
             report.budget_breaches
         );
 
-        // Parallel timestamped entries (span 200ms) + malformed timestamp entry (300ms) -> 500ms.
         let mixed = r#"{"log":{"entries":[
             {"startedDateTime":"2026-01-01T00:00:00.000Z","time":200,"request":{"url":"https://app.example/a"},"response":{}},
             {"startedDateTime":"2026-01-01T00:00:00.000Z","time":150,"request":{"url":"https://app.example/b"},"response":{}},
