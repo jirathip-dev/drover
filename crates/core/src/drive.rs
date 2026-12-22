@@ -142,6 +142,12 @@ pub struct GitWorktreeManager {
     pub work_dir: PathBuf,
 }
 
+fn lane_blocks_worktree_repair(lane: &LaneInfo, repo_name: &str, issue: u64, wt: &Path) -> bool {
+    let same_issue = lane.repo.as_deref() == Some(repo_name) && lane.issue == Some(issue);
+    let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), wt);
+    (same_issue || inside) && !crate::shed::is_reapable_lane_state(&lane.state)
+}
+
 impl WorktreeManager for GitWorktreeManager {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
         // Callers without a LaneRunner may prepare a healthy checkout but cannot establish idleness.
@@ -162,9 +168,7 @@ impl WorktreeManager for GitWorktreeManager {
         let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt| {
             // Re-list right before moving anything. An unavailable Shed is not evidence of idleness.
             for lane in lanes.list_lanes(None)? {
-                let same_issue = lane.repo.as_deref() == Some(repo_name) && lane.issue == Some(issue);
-                let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), wt);
-                if (same_issue || inside) && !crate::shed::is_reapable_lane_state(&lane.state) {
+                if lane_blocks_worktree_repair(&lane, repo_name, issue, wt) {
                     anyhow::bail!("worktree repair deferred while {} is active", lane.name);
                 }
             }
@@ -321,7 +325,7 @@ pub(crate) fn closing_issues(text: &str) -> Vec<u64> {
     let lower_bytes = lower.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while bytes.get(i).is_some() {
         let before_ok = i == 0
             || !bytes
                 .get(i.saturating_sub(1))
@@ -346,14 +350,14 @@ pub(crate) fn closing_issues(text: &str) -> Vec<u64> {
                         pos += 1;
                     }
                     let after_ok = !lower_bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric);
-                    if pos > digit_start && after_ok {
+                    if after_ok {
                         if let Some(n) = text.get(digit_start..pos).and_then(|s| s.parse::<u64>().ok()) {
                             if n > 0 && !out.contains(&n) {
                                 out.push(n);
                             }
+                            i = pos;
+                            continue;
                         }
-                        i = pos;
-                        continue;
                     }
                 }
             }
@@ -2000,17 +2004,235 @@ fn resolve_first_impl_adoption(
         return Ok(FirstImplAdoption::None);
     }
     if candidates.is_empty() {
-        let fallback = prs
-            .iter()
-            .find(|p| {
-                is_pr_eligible_for_entry(entry, ctx.cfg, p, snapshot_entries)
-                    && p.head_branch == expected_branch
-                    && p.issue.is_none_or(|n| n == entry.issue)
-            })
-            .cloned();
+        let fallback = match_default_branch_pr(entry, ctx.cfg, prs, snapshot_entries, &expected_branch);
         return Ok(fallback.map_or(FirstImplAdoption::None, |p| FirstImplAdoption::Matched(Box::new(p))));
     }
     Ok(FirstImplAdoption::None)
+}
+
+fn is_first_impl_candidate(entry: &QueueEntry) -> bool {
+    entry.workflow.spike.is_none()
+        && entry.pr_number.is_none()
+        && entry.stage == IssueStage::Queued
+        && entry.round == 0
+        && entry.workflow.impl_attempts == 0
+        && !entry.workflow.skip_auto_adopt
+}
+
+fn match_default_branch_pr(
+    entry: &QueueEntry,
+    cfg: &RepoConfig,
+    prs: &[HostPr],
+    snapshot_entries: &[QueueEntry],
+    expected_branch: &str,
+) -> Option<HostPr> {
+    prs.iter()
+        .find(|p| {
+            is_pr_eligible_for_entry(entry, cfg, p, snapshot_entries)
+                && p.head_branch == expected_branch
+                && p.issue.is_none_or(|n| n == entry.issue)
+        })
+        .cloned()
+}
+
+fn is_open_ready_same_repo_pr(pr: &HostPr) -> bool {
+    pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo
+}
+
+fn is_lane_live_for_entry(entry: &QueueEntry, lanes_known: bool, lane_by_name: &HashMap<String, LaneInfo>) -> bool {
+    entry
+        .lane
+        .as_ref()
+        .is_some_and(|name| !lanes_known || lane_by_name.get(name).is_some_and(LaneInfo::is_live))
+}
+
+fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool) -> (bool, bool) {
+    let pr_changed = entry.pr_number != Some(pr.number);
+    let head_changed = entry
+        .head_sha
+        .as_deref()
+        .is_some_and(|h| !h.eq_ignore_ascii_case(&pr.head_sha));
+    let mut pr_just_opened = false;
+    if entry.pr_number.is_none() && pr.state.eq_ignore_ascii_case("open") {
+        pr_just_opened = true;
+        entry.round = 0;
+        entry.workflow.clear_impl_retry();
+    }
+    entry.pr_number = Some(pr.number);
+    entry.pr_url = Some(pr.url.clone());
+    entry.pr_draft = pr.draft;
+    entry.workflow.pr_head_branch = Some(pr.head_branch.clone());
+    if pr_changed || ((head_changed || entry.head_sha.is_none()) && !lane_live) {
+        // PR or head moved — invalidate old review/verify evidence so a prior PASS never transfers.
+        entry.last_verdict = None;
+        entry.workflow.verify = None;
+    }
+    if pr_changed || (head_changed && !lane_live) {
+        clear_findings(entry);
+    }
+    if pr_changed
+        || entry
+            .workflow
+            .update_conflict
+            .as_ref()
+            .is_some_and(|c| !c.head.eq_ignore_ascii_case(&pr.head_sha))
+    {
+        entry.workflow.update_conflict = None;
+    }
+    (pr_just_opened, pr_changed)
+}
+
+fn harvest_tail_lines(stage: IssueStage) -> usize {
+    match stage {
+        IssueStage::Design | IssueStage::Architect => 400,
+        IssueStage::Spike => crate::spike::FINDINGS_TAIL_LINES,
+        _ => 120,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarvestKind {
+    Spike,
+    Verdict,
+    PreImpl,
+    ImplOrFix,
+    Other,
+}
+
+fn harvest_kind(stage: IssueStage, has_spike: bool) -> HarvestKind {
+    match stage {
+        IssueStage::Spike if has_spike => HarvestKind::Spike,
+        IssueStage::Review | IssueStage::Verify => HarvestKind::Verdict,
+        IssueStage::Design | IssueStage::Architect => HarvestKind::PreImpl,
+        IssueStage::Impl | IssueStage::Fix => HarvestKind::ImplOrFix,
+        _ => HarvestKind::Other,
+    }
+}
+
+fn should_harvest_verify_hars(stage: IssueStage, lane: &LaneInfo, lane_name: &str) -> bool {
+    match stage {
+        IssueStage::Review | IssueStage::Verify => {
+            stage == IssueStage::Verify || lane.role.as_deref() == Some("verify")
+        }
+        IssueStage::Design | IssueStage::Architect | IssueStage::Impl | IssueStage::Fix => false,
+        _ => lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify"),
+    }
+}
+
+fn count_in_flight(entries: &[QueueEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
+        .count()
+}
+
+fn tracked_pr_to_hydrate(entry: &QueueEntry, asked: &HashSet<u64>) -> Option<u64> {
+    if !entry.stage.is_terminal() && entry.stage != IssueStage::Parked && !asked.contains(&entry.issue) {
+        entry.pr_number
+    } else {
+        None
+    }
+}
+
+fn is_ready_for_first_impl(
+    hold_wait: bool,
+    lane_live: bool,
+    heavy: Option<&HeavySlots>,
+    can_start_new: bool,
+    entry: &QueueEntry,
+    done_issues: &HashSet<u64>,
+) -> bool {
+    let heavy_blocked = heavy.is_some_and(|h| !h.free());
+    !hold_wait && !lane_live && !heavy_blocked && can_start_new && unresolved_blockers(entry, done_issues).is_empty()
+}
+
+fn is_heavy_fast_path_pr(
+    heavy: Option<&HeavySlots>,
+    matched_pr: Option<&HostPr>,
+    entry: &QueueEntry,
+    snapshot_entries: &[QueueEntry],
+    pr_files: &HashMap<u64, Vec<String>>,
+    asked: &HashSet<u64>,
+    facts_overlap: bool,
+    max_files: usize,
+) -> bool {
+    heavy.is_some()
+        && matched_pr.is_some_and(is_open_ready_same_repo_pr)
+        && is_fast_path_small_pr(
+            entry.round,
+            pr_files.get(&entry.issue).map(Vec::len),
+            facts_overlap || find_overlap(entry, snapshot_entries, pr_files, asked).is_some(),
+            max_files,
+        )
+}
+
+fn is_gated_by_heavy_build(heavy: Option<&HeavySlots>, decided: &FlowAction) -> bool {
+    heavy.is_some_and(|slots| action_needs_slot(decided) && !slots.free())
+}
+
+fn update_wait_heavy_bypasses(
+    entry: &mut QueueEntry,
+    gated_by_heavy_build: bool,
+    reason: &str,
+    tracker: &mut HeavyTickTracker,
+    share_with_repairs: bool,
+) {
+    if gated_by_heavy_build {
+        entry.workflow.heavy_bypasses = entry
+            .workflow
+            .heavy_bypasses
+            .saturating_add(tracker.missed_builds(entry, share_with_repairs));
+    } else if reason != HEAVY_WAIT {
+        entry.workflow.heavy_bypasses = 0;
+    }
+}
+
+fn wait_state_changed(
+    entry: &QueueEntry,
+    expected_pr: &ExpectedPrState,
+    reason: &str,
+    pr_just_opened: bool,
+    loaded_pr_draft: bool,
+    loaded_heavy_bypasses: u32,
+) -> bool {
+    pr_just_opened
+        || entry.pr_number != expected_pr.pr_number
+        || entry.waiting.as_deref() != Some(reason)
+        || entry.pr_draft != loaded_pr_draft
+        || entry.workflow.heavy_bypasses != loaded_heavy_bypasses
+}
+
+fn wait_requires_open_ask(open_ask: bool, reason: &str) -> bool {
+    open_ask && reason == "waiting on owner ask"
+}
+
+fn should_persist_impl_branch(matched_pr: Option<&HostPr>, entry: &QueueEntry, branch: &str) -> bool {
+    matched_pr.is_none()
+        && entry.workflow.pr_head_branch.is_none()
+        && (branch != format!("drover/issue-{}", entry.issue) || entry.workflow.impl_branch.is_some())
+}
+
+fn record_heavy_fast_check(tracker: &mut HeavyTickTracker, fast_path_pr: bool, entry: &QueueEntry) {
+    if fast_path_pr {
+        tracker.record_fast_check(entry);
+    }
+}
+
+fn pre_merge_aborted(
+    fresh: &QueueEntry,
+    loaded_stage: IssueStage,
+    pr_number: u64,
+    expected_pr: &ExpectedPrState,
+    head_sha: &str,
+    open_ask_now: bool,
+    done_issues: &HashSet<u64>,
+) -> bool {
+    fresh.stage != loaded_stage
+        || fresh.pr_number != Some(pr_number)
+        || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
+        || fresh.head_sha.as_deref() != Some(head_sha)
+        || open_ask_now
+        || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
 }
 
 /// Record that `lane` of `repo` now holds a heavy slot (a no-op outside heavy repos).
@@ -2097,25 +2319,14 @@ fn planned_matched_pr(
     if let Some(n) = entry.pr_number {
         return prs.iter().find(|p| p.number == n).cloned();
     }
-    let first_impl_candidate = entry.stage == IssueStage::Queued
-        && entry.round == 0
-        && entry.workflow.impl_attempts == 0
-        && !entry.workflow.skip_auto_adopt;
-    if first_impl_candidate {
+    if is_first_impl_candidate(entry) {
         let expected_branch = default_impl_branch(entry);
         let candidates = auto_adopt_candidates(entry, cfg, prs, snapshot_entries);
         if candidates.len() == 1 && candidates.first().is_some_and(|c| c.head_branch == expected_branch) {
             return candidates.first().copied().cloned();
         }
         if candidates.is_empty() {
-            return prs
-                .iter()
-                .find(|p| {
-                    is_pr_eligible_for_entry(entry, cfg, p, snapshot_entries)
-                        && p.head_branch == expected_branch
-                        && p.issue.is_none_or(|n| n == entry.issue)
-                })
-                .cloned();
+            return match_default_branch_pr(entry, cfg, prs, snapshot_entries, &expected_branch);
         }
         return None;
     }
@@ -2124,30 +2335,8 @@ fn planned_matched_pr(
 
 fn normalize_planned_entry(entry: &QueueEntry, matched_pr: Option<&HostPr>, lane_live: bool) -> QueueEntry {
     let mut planned = entry.clone();
-    let Some(pr) = matched_pr.filter(|p| p.state.eq_ignore_ascii_case("open")) else {
-        return planned;
-    };
-    let pr_changed = planned.pr_number != Some(pr.number);
-    let head_changed = planned
-        .head_sha
-        .as_deref()
-        .is_some_and(|h| !h.eq_ignore_ascii_case(&pr.head_sha));
-    if planned.pr_number.is_none() {
-        planned.round = 0;
-    }
-    planned.pr_number = Some(pr.number);
-    if pr_changed || ((head_changed || planned.head_sha.is_none()) && !lane_live) {
-        planned.last_verdict = None;
-        planned.workflow.verify = None;
-    }
-    if pr_changed
-        || planned
-            .workflow
-            .update_conflict
-            .as_ref()
-            .is_some_and(|c| !c.head.eq_ignore_ascii_case(&pr.head_sha))
-    {
-        planned.workflow.update_conflict = None;
+    if let Some(pr) = matched_pr.filter(|p| p.state.eq_ignore_ascii_case("open")) {
+        let _ = sync_matched_pr_metadata(&mut planned, pr, lane_live);
     }
     planned
 }
@@ -2158,10 +2347,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
     }
     let open_ask = plan.asked.contains(&entry.issue);
     let hold_wait = entry.stage == IssueStage::Parked || open_ask;
-    let lane_live = entry
-        .lane
-        .as_ref()
-        .is_some_and(|name| !plan.lanes_known || plan.lane_by_name.get(name).is_some_and(LaneInfo::is_live));
+    let lane_live = is_lane_live_for_entry(entry, plan.lanes_known, plan.lane_by_name);
     if hold_wait || lane_live || !unresolved_blockers(entry, plan.done_issues).is_empty() {
         return DispatchClass::NonHeavy;
     }
@@ -2174,7 +2360,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
         None
     };
     let checks = match &matched_pr {
-        Some(pr) if pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo => pr_body::status(
+        Some(pr) if is_open_ready_same_repo_pr(pr) => pr_body::status(
             plan.cfg,
             plan.host,
             plan.worktrees,
@@ -2201,9 +2387,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
         now: plan.now,
     };
     let decided = decide(&facts, can_start_new, plan.done_issues);
-    let fast_path_pr = matched_pr
-        .as_ref()
-        .is_some_and(|p| p.state.eq_ignore_ascii_case("open") && !p.draft && p.same_repo)
+    let fast_path_pr = matched_pr.as_ref().is_some_and(is_open_ready_same_repo_pr)
         && is_fast_path_small_pr(
             planned_entry.round,
             plan.pr_files.get(&entry.issue).map(Vec::len),
@@ -2556,13 +2740,7 @@ pub(crate) fn drive_repo_with_context(
             if lane.is_live() {
                 continue;
             }
-            let tail_lines = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-                400
-            } else if entry.stage == IssueStage::Spike {
-                crate::spike::FINDINGS_TAIL_LINES
-            } else {
-                120
-            };
+            let tail_lines = harvest_tail_lines(entry.stage);
             // Scrubbed before anything stores or posts it: verdict tails, stage notes, issue comments.
             let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
             let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
@@ -2590,82 +2768,88 @@ pub(crate) fn drive_repo_with_context(
             }
             entry.lane = None;
             entry.updated_at = Store::now_ts();
-            if entry.stage == IssueStage::Spike && entry.workflow.spike.is_some() {
-                let (out, why) = match &read {
-                    Ok(out) => (
-                        Some(out.as_str()),
-                        "the spike lane ended without a findings note".to_string(),
-                    ),
-                    Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
-                };
-                spike_ctx.finish(entry, out, &why, &mut report)?;
-                store.with(|s| s.lane_watch_forget(&lane_name))?;
-            } else if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
-                if entry.stage == IssueStage::Verify || lane.role.as_deref() == Some("verify") {
-                    harvest_verify_hars(
-                        repo_name,
-                        cfg,
-                        store,
-                        host,
-                        &PathBuf::from(&lane.cwd),
-                        actor,
-                        &mut report,
-                    );
+            match harvest_kind(entry.stage, entry.workflow.spike.is_some()) {
+                HarvestKind::Spike => {
+                    let (out, why) = match &read {
+                        Ok(out) => (
+                            Some(out.as_str()),
+                            "the spike lane ended without a findings note".to_string(),
+                        ),
+                        Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
+                    };
+                    spike_ctx.finish(entry, out, &why, &mut report)?;
+                    store.with(|s| s.lane_watch_forget(&lane_name))?;
                 }
-                let out = read.unwrap_or_default();
-                harvest_verdict(
-                    host,
-                    store,
-                    repo_name,
-                    actor,
-                    entry,
-                    &lane_name,
-                    &out,
-                    cfg.max_rounds,
-                    &mut report,
-                    opened_asks,
-                )?;
-            } else if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-                harvest_pre_impl(
-                    host,
-                    store,
-                    actor,
-                    entry,
-                    &lane_name,
-                    read,
-                    cfg.max_rounds,
-                    cfg.approve_pre_impl,
-                    &images,
-                    &mut report,
-                    opened_asks,
-                )?;
-            } else if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
-                harvest_impl_or_fix(
-                    store,
-                    repo_name,
-                    actor,
-                    entry,
-                    &lane_name,
-                    impl_terminal_ts(lane),
-                    &mut pr_snapshot,
-                    &harvest_entries,
-                    cfg.max_rounds,
-                    &mut report,
-                    opened_asks,
-                )?;
-            } else {
-                if lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify") {
-                    harvest_verify_hars(
-                        repo_name,
-                        cfg,
-                        store,
+                HarvestKind::Verdict => {
+                    if should_harvest_verify_hars(entry.stage, lane, &lane_name) {
+                        harvest_verify_hars(
+                            repo_name,
+                            cfg,
+                            store,
+                            host,
+                            &PathBuf::from(&lane.cwd),
+                            actor,
+                            &mut report,
+                        );
+                    }
+                    let out = read.unwrap_or_default();
+                    harvest_verdict(
                         host,
-                        &PathBuf::from(&lane.cwd),
+                        store,
+                        repo_name,
                         actor,
+                        entry,
+                        &lane_name,
+                        &out,
+                        cfg.max_rounds,
                         &mut report,
-                    );
+                        opened_asks,
+                    )?;
                 }
-                store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
+                HarvestKind::PreImpl => {
+                    harvest_pre_impl(
+                        host,
+                        store,
+                        actor,
+                        entry,
+                        &lane_name,
+                        read,
+                        cfg.max_rounds,
+                        cfg.approve_pre_impl,
+                        &images,
+                        &mut report,
+                        opened_asks,
+                    )?;
+                }
+                HarvestKind::ImplOrFix => {
+                    harvest_impl_or_fix(
+                        store,
+                        repo_name,
+                        actor,
+                        entry,
+                        &lane_name,
+                        impl_terminal_ts(lane),
+                        &mut pr_snapshot,
+                        &harvest_entries,
+                        cfg.max_rounds,
+                        &mut report,
+                        opened_asks,
+                    )?;
+                }
+                HarvestKind::Other => {
+                    if should_harvest_verify_hars(entry.stage, lane, &lane_name) {
+                        harvest_verify_hars(
+                            repo_name,
+                            cfg,
+                            store,
+                            host,
+                            &PathBuf::from(&lane.cwd),
+                            actor,
+                            &mut report,
+                        );
+                    }
+                    store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
+                }
             }
         }
 
@@ -2709,18 +2893,13 @@ pub(crate) fn drive_repo_with_context(
         report.effective_cap = effective_cap;
         report.recovery_active = recovery_active;
 
-        let in_flight = entries
-            .iter()
-            .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
-            .count();
+        let in_flight = count_in_flight(&entries);
 
         let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
         // Hydrate any tracked PRs that aren't in the open-PR list (e.g. merged/closed) before computing branch facts.
         for entry in &entries {
-            if !entry.stage.is_terminal() && entry.stage != IssueStage::Parked && !asked.contains(&entry.issue) {
-                if let Some(n) = entry.pr_number {
-                    drop(pr_snapshot.lookup_tracked_pr(n));
-                }
+            if let Some(n) = tracked_pr_to_hydrate(entry, &asked) {
+                drop(pr_snapshot.lookup_tracked_pr(n));
             }
         }
         let snapshot_entries = entries.clone();
@@ -2840,20 +3019,12 @@ pub(crate) fn drive_repo_with_context(
 
         let is_spike = entry.workflow.spike.is_some();
         let hold_wait = entry.stage == IssueStage::Parked || open_ask;
-        let lane_live = entry
-            .lane
-            .as_ref()
-            .is_some_and(|name| !lanes_known || lane_by_name.get(name).is_some_and(LaneInfo::is_live));
+        let lane_live = is_lane_live_for_entry(entry, lanes_known, &lane_by_name);
 
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
         let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
 
-        let first_impl_candidate = !is_spike
-            && entry.pr_number.is_none()
-            && entry.stage == IssueStage::Queued
-            && entry.round == 0
-            && entry.workflow.impl_attempts == 0
-            && !entry.workflow.skip_auto_adopt;
+        let first_impl_candidate = is_first_impl_candidate(entry);
 
         // A spike never has a PR: one that mentions the issue is not its own, and must not move it on.
         let mut matched_pr = if is_spike {
@@ -2902,12 +3073,14 @@ pub(crate) fn drive_repo_with_context(
         };
 
         if first_impl_candidate && pre_impl.is_none() {
-            let heavy_blocked = heavy.as_deref().is_some_and(|h| !h.free());
-            let ready_for_impl = !hold_wait
-                && !lane_live
-                && !heavy_blocked
-                && can_start_new
-                && unresolved_blockers(entry, &done_issues).is_empty();
+            let ready_for_impl = is_ready_for_first_impl(
+                hold_wait,
+                lane_live,
+                heavy.as_deref(),
+                can_start_new,
+                entry,
+                &done_issues,
+            );
             match resolve_first_impl_adoption(
                 &ctx,
                 entry,
@@ -2948,37 +3121,8 @@ pub(crate) fn drive_repo_with_context(
 
         let mut pr_just_opened = false;
         if let Some(pr) = &matched_pr {
-            let pr_changed = entry.pr_number != Some(pr.number);
-            let head_changed = entry
-                .head_sha
-                .as_deref()
-                .is_some_and(|h| !h.eq_ignore_ascii_case(&pr.head_sha));
-            if entry.pr_number.is_none() && pr.state.eq_ignore_ascii_case("open") {
-                pr_just_opened = true;
-                entry.round = 0;
-                entry.workflow.clear_impl_retry();
-            }
-            entry.pr_number = Some(pr.number);
-            entry.pr_url = Some(pr.url.clone());
-            entry.pr_draft = pr.draft;
-            entry.workflow.pr_head_branch = Some(pr.head_branch.clone());
-            if pr_changed || ((head_changed || entry.head_sha.is_none()) && !lane_live) {
-                // PR or head moved — invalidate old review/verify evidence so a prior PASS never transfers.
-                entry.last_verdict = None;
-                entry.workflow.verify = None;
-            }
-            if pr_changed || (head_changed && !lane_live) {
-                clear_findings(entry);
-            }
-            if pr_changed
-                || entry
-                    .workflow
-                    .update_conflict
-                    .as_ref()
-                    .is_some_and(|c| !c.head.eq_ignore_ascii_case(&pr.head_sha))
-            {
-                entry.workflow.update_conflict = None;
-            }
+            let (opened, pr_changed) = sync_matched_pr_metadata(entry, pr, lane_live);
+            pr_just_opened = opened;
             if pr_changed {
                 sync_snapshot_entry(&mut snapshot_entries, entry);
             }
@@ -3039,25 +3183,23 @@ pub(crate) fn drive_repo_with_context(
         }
 
         // Heavy slots are fleet-wide: a dependency override lifts this repo's cap, never the heavy one.
-        let fast_path_pr = heavy.is_some()
-            && matched_pr
-                .as_ref()
-                .is_some_and(|p| p.state.eq_ignore_ascii_case("open") && !p.draft && p.same_repo)
-            && is_fast_path_small_pr(
-                entry.round,
-                pr_files.get(&entry.issue).map(Vec::len),
-                facts.overlap.is_some() || find_overlap(entry, &snapshot_entries, &pr_files, &asked).is_some(),
-                cfg.fast_path_max_files,
-            );
+        let fast_path_pr = is_heavy_fast_path_pr(
+            heavy.as_deref(),
+            matched_pr.as_ref(),
+            entry,
+            &snapshot_entries,
+            &pr_files,
+            &asked,
+            facts.overlap.is_some(),
+            cfg.fast_path_max_files,
+        );
         if turn.checking.as_ref().is_some_and(|c| c.owns(entry, facts.pr.as_ref())) {
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
-        let gated_by_heavy_build = heavy
-            .as_deref()
-            .is_some_and(|slots| action_needs_slot(&decided) && !slots.free());
+        let gated_by_heavy_build = is_gated_by_heavy_build(heavy.as_deref(), &decided);
         let action = match heavy.as_deref() {
             Some(slots) => slots.gate(decided),
             None => decided,
@@ -3065,24 +3207,25 @@ pub(crate) fn drive_repo_with_context(
         turn.waiting.heavy |= gated_by_heavy_build;
         match turn.serial_gate(action) {
             FlowAction::Wait { reason } => {
-                if gated_by_heavy_build {
-                    entry.workflow.heavy_bypasses = entry
-                        .workflow
-                        .heavy_bypasses
-                        .saturating_add(heavy_tracker.missed_builds(entry, share_with_repairs));
-                } else if reason != HEAVY_WAIT {
-                    entry.workflow.heavy_bypasses = 0;
-                }
-                if pr_just_opened
-                    || entry.pr_number != expected_pr.pr_number
-                    || entry.waiting.as_deref() != Some(reason.as_str())
-                    || entry.pr_draft != loaded_pr_draft
-                    || entry.workflow.heavy_bypasses != loaded_heavy_bypasses
-                {
+                update_wait_heavy_bypasses(
+                    entry,
+                    gated_by_heavy_build,
+                    &reason,
+                    &mut heavy_tracker,
+                    share_with_repairs,
+                );
+                if wait_state_changed(
+                    entry,
+                    &expected_pr,
+                    &reason,
+                    pr_just_opened,
+                    loaded_pr_draft,
+                    loaded_heavy_bypasses,
+                ) {
                     entry.waiting = Some(reason.clone());
                     entry.updated_at = Store::now_ts();
                     let overlap = facts.overlap.as_ref().filter(|o| reason == overlap_wait_reason(o));
-                    let require_open_ask = open_ask && reason == "waiting on owner ask";
+                    let require_open_ask = wait_requires_open_ask(open_ask, &reason);
                     store.with(|s| {
                         let saved = s.queue_save_drive_wait(
                             entry,
@@ -3219,9 +3362,7 @@ pub(crate) fn drive_repo_with_context(
                     &pr_snapshot.prs,
                     &snapshot_entries,
                 );
-                let persist_impl_branch = matched_pr.is_none()
-                    && entry.workflow.pr_head_branch.is_none()
-                    && (branch != format!("drover/issue-{}", entry.issue) || entry.workflow.impl_branch.is_some());
+                let persist_impl_branch = should_persist_impl_branch(matched_pr.as_ref(), entry, &branch);
                 let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
@@ -3370,9 +3511,7 @@ pub(crate) fn drive_repo_with_context(
                 let consumed_overflow_check = heavy.as_deref_mut().is_some_and(HeavySlots::record_check_run);
                 // A fast-path check bypasses older checks whether it took a free slot or the overflow pass: either
                 // way it holds the daemon's one worker ahead of them.
-                if fast_path_pr {
-                    heavy_tracker.record_fast_check(entry);
-                }
+                record_heavy_fast_check(&mut heavy_tracker, fast_path_pr, entry);
                 let Some(pr) = matched_pr.as_ref() else {
                     continue;
                 };
@@ -3665,13 +3804,15 @@ pub(crate) fn drive_repo_with_context(
                     let Some((fresh, open_ask_now)) = s.queue_get_with_open_ask(repo_name, entry.issue)? else {
                         return Ok(PreMerge::Abort);
                     };
-                    if fresh.stage != loaded_stage
-                        || fresh.pr_number != Some(pr_number)
-                        || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
-                        || fresh.head_sha.as_deref() != Some(sha_str.as_str())
-                        || open_ask_now
-                        || !crate::flow::unresolved_blockers(&fresh, &done_issues).is_empty()
-                    {
+                    if pre_merge_aborted(
+                        &fresh,
+                        loaded_stage,
+                        pr_number,
+                        &expected_pr,
+                        &sha_str,
+                        open_ask_now,
+                        &done_issues,
+                    ) {
                         return Ok(PreMerge::Abort);
                     }
                     if let Some(reason) =

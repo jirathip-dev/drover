@@ -243,3 +243,52 @@ fn a_pure_update_carries_each_stages_nearest_verdict() {
         assert_eq!(got, want, "{name}");
     }
 }
+
+#[test]
+fn bug_160_deep_bound_reviewed_head_and_carried_updates_match_law() {
+    let deep_grant = |updates: &[Sha], verdicts: &[Verdict], stages: u8| {
+        grant(&Facts {
+            base: b"staging",
+            integration: b"staging",
+            head: sha('a'),
+            evidence: Evidence::Reviewed {
+                updates,
+                verdicts,
+                stages,
+                ci_green: true,
+            },
+        })
+    };
+    let updates = [sha('b'), sha('c'), sha('d'), sha('e')];
+    let carried_three_stages = [
+        v('e', 0, false),
+        v('e', 0, true),
+        v('d', 1, true),
+        v('c', 2, true),
+        v('b', 1, false),
+        v('b', 1, true),
+    ];
+    assert_eq!(
+        deep_grant(&updates, &carried_three_stages, 3),
+        Ok(MayMerge { head: sha('a') })
+    );
+
+    let mut failed_stage_two = carried_three_stages.to_vec();
+    failed_stage_two.push(v('b', 2, false));
+    assert_eq!(
+        deep_grant(&updates, &failed_stage_two, 3),
+        Err(Refused::VerdictFail { stage: Some(2) })
+    );
+
+    let at_head = [v('b', 0, false), v('a', 0, true), v('a', 1, true), v('a', 2, true)];
+    assert_eq!(deep_grant(&updates, &at_head, 3), Ok(MayMerge { head: sha('a') }));
+
+    let missing_head_stage = [v('b', 2, true), v('a', 0, true), v('a', 1, true)];
+    assert_eq!(
+        deep_grant(&updates, &missing_head_stage, 3),
+        Err(Refused::StaleVerdict { stage: Some(2) })
+    );
+
+    let upper_a: Sha = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse().unwrap();
+    assert_eq!(upper_a, sha('a'));
+}

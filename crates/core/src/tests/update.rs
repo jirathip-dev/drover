@@ -1405,8 +1405,12 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
         .prepare_for_lane("demo", &cfg, 154, "drover/issue-154", &lanes)
         .is_err());
 
-    // Once idle, every corruption shape recovers cleanly and preserves the dirty checkout.
-    lanes.with_state(|s| s.lanes.clear())?;
+    // Once idle (reapable), every corruption shape recovers cleanly and preserves the dirty checkout.
+    lanes.with_state(|s| {
+        if let Some(l) = s.lanes.get_mut("drv-demo-154-impl") {
+            l.state = "done".into();
+        }
+    })?;
     for broken in [None, Some("gitdir: ../missing\n"), Some("not-a-gitdir\n")] {
         if let Some(content) = broken {
             std::fs::write(wt.join(".git"), content)?;
@@ -1420,6 +1424,29 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
         std::fs::read_to_string(work.join("demo/recovered-154-1/checkout/a.txt"))?,
         "unsaved-local"
     );
+
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn git_worktree_manager_paths_lab_remote_head_and_delete_branch() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    use std::collections::BTreeSet;
+
+    let (tmp, seed, work, cfg) = init_git_fixture("gwm-extra")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let head = push_change(&seed, "drover/issue-9", &base, "b.txt", "feat\n")?;
+    let wm = GitWorktreeManager { work_dir: work.clone() };
+    let wt = wm.prepare("demo", &cfg, 9, "drover/issue-9")?;
+
+    assert_eq!(wm.issue_worktree("demo", &cfg, 9), Some(work.join("demo/issue-9")));
+    assert!(wm.ratchet_lab(&cfg, &wt, BTreeSet::new()).is_some());
+    assert_eq!(wm.remote_head("demo", &cfg, "drover/issue-9")?, Some(head));
+    assert_eq!(wm.remote_head("demo", &cfg, "drover/missing-branch")?, None);
+
+    wm.delete_branch("demo", &cfg, "drover/issue-9")?;
+    assert_eq!(wm.remote_head("demo", &cfg, "drover/issue-9")?, None);
 
     drop(std::fs::remove_dir_all(&tmp));
     Ok(())

@@ -289,6 +289,16 @@ mod tests {
         Ok(())
     }
 
+    pub(crate) fn drive_demo(
+        cfg: &RepoConfig,
+        store: &Store,
+        host: &dyn RepoHost,
+        lanes: &dyn LaneRunner,
+        worktrees: &dyn WorktreeManager,
+    ) -> Result<crate::drive::DriveReport> {
+        crate::drive::drive_repo("demo", cfg, store, host, lanes, worktrees, "daemon")
+    }
+
     fn issue_state(host: &FakeHost, number: u64) -> Result<Option<String>> {
         host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
     }
@@ -320,14 +330,12 @@ mod tests {
             check_cmd: Some("cargo test".into()),
             ..RepoConfig::default()
         };
-        crate::drive::drive_repo(
-            "demo",
+        drive_demo(
             &cfg,
             &store,
             &fake_host,
             &FakeLaneRunner::new(),
             &DummyWorktree { checks_ok: true },
-            "daemon",
         )?;
         assert_eq!(
             store.queue_get("demo", issue.number)?.map(|e| e.stage),
