@@ -428,7 +428,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
 }
 
 /// A fix round for `reason`, or an owner ask once `max_rounds` is spent. `problem` completes the ask's question.
-fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
+pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
     let e = &facts.entry;
     match round_outcome(e.round, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {

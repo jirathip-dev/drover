@@ -19,7 +19,8 @@ use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConv
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::SpikeCtx;
 use crate::worktree::{
-    branch_facts, ensure_job_worktree, prepare_issue, run_check_command, update_branch, BranchFacts, UpdateOutcome,
+    branch_facts, ensure_job_worktree, prepare_issue, run_check_command, update_branch, BranchFacts, Change,
+    UpdateOutcome,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -151,8 +152,9 @@ fn lane_blocks_worktree_repair(lane: &LaneInfo, repo_name: &str, issue: u64, wt:
 impl WorktreeManager for GitWorktreeManager {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
         // Callers without a LaneRunner may prepare a healthy checkout but cannot establish idleness.
-        let (paths, _) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |_| {
-            anyhow::bail!("worktree repair requires a live lane check")
+        let (paths, _) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |_, change| {
+            anyhow::ensure!(change != Change::Repair, "worktree repair requires a live lane check");
+            Ok(())
         })?;
         Ok(paths.worktree)
     }
@@ -165,11 +167,16 @@ impl WorktreeManager for GitWorktreeManager {
         branch: &str,
         lanes: &dyn LaneRunner,
     ) -> Result<(PathBuf, Option<PathBuf>)> {
-        let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt| {
+        let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt, change| {
             // Re-list right before moving anything. An unavailable Shed is not evidence of idleness.
+            let what = match change {
+                Change::Repair => "repair",
+                Change::Move => "move",
+                Change::Create => "creation",
+            };
             for lane in lanes.list_lanes(None)? {
                 if lane_blocks_worktree_repair(&lane, repo_name, issue, wt) {
-                    anyhow::bail!("worktree repair deferred while {} is active", lane.name);
+                    anyhow::bail!("worktree {what} deferred while {} is active", lane.name);
                 }
             }
             Ok(())
@@ -3208,6 +3215,7 @@ pub(crate) fn drive_repo_with_context(
         }
         let decided = decide(&facts, can_start_new, &done_issues);
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
+        let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let gated_by_heavy_build = is_gated_by_heavy_build(heavy.as_deref(), &decided);
         let action = match heavy.as_deref() {
@@ -3251,6 +3259,10 @@ pub(crate) fn drive_repo_with_context(
                             pr_just_opened,
                         )?;
                         if saved {
+                            if reason.starts_with(repair::dirty::WAIT) {
+                                s.append_event(repo_name, Some(entry.issue), "update-blocked", actor,
+                                    &json!({"pr": entry.pr_number, "head_sha": facts.pr.as_ref().map(|pr| &pr.head_sha), "reason": reason}))?;
+                            }
                             if let Some(overlap) = overlap {
                                 s.append_event(
                                     repo_name,
@@ -3728,25 +3740,21 @@ pub(crate) fn drive_repo_with_context(
                     action_label: "fix",
                     require_clean: false,
                 };
-                let Some(cwd) = prepare_verified_checkout(
+                let Some(cwd) = repair::dirty::fix_checkout(
                     &ctx,
                     worktrees,
                     entry,
                     &expected_pr,
                     &branch,
                     &spec,
+                    matched_pr.as_ref(),
+                    &reason,
                     actor,
                     &mut report,
                 )?
                 else {
                     continue;
                 };
-                if let Err(err) = repair::verify_dispatch(store, entry, cfg, ctx.lanes, &cwd, matched_pr.as_ref()) {
-                    entry.waiting = Some(format!("refused fix: {err}"));
-                    entry.updated_at = Store::now_ts();
-                    store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
-                    continue;
-                }
                 let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
@@ -3772,7 +3780,7 @@ pub(crate) fn drive_repo_with_context(
                     |e| {
                         record_failed_head(e, &head_sha);
                         e.round = next_round;
-                        e.head_sha = Some(head_sha);
+                        e.head_sha = Some(head_sha.clone());
                         e.last_verdict = None;
                         e.workflow.verify = None;
                         e.workflow.update_conflict = None;
@@ -3782,7 +3790,7 @@ pub(crate) fn drive_repo_with_context(
                     |lane_name| {
                         Some((
                             "spawn-fix".into(),
-                            json!({"pr": pr_number, "round": next_round, "reason": reason, "lane": lane_name, "branch": branch}),
+                            json!({"pr": pr_number, "head_sha": head_sha, "round": next_round, "reason": reason, "lane": lane_name, "branch": branch}),
                         ))
                     },
                 )? {
