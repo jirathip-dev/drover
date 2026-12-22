@@ -1,5 +1,5 @@
 use crate::host::RepoHost;
-use crate::model::{CheckState, HostIssue, HostPr};
+use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
 use anyhow::{anyhow, Result};
 use drover_laws::merge::MayMerge;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +38,9 @@ pub struct FakeState {
     pub ignore_mark_ready: BTreeSet<u64>,
     /// PR numbers marked ready for review via `mark_pr_ready`, in order.
     pub marked_ready: Vec<u64>,
+    pub defer_merge: Option<String>,
+    pub refuse_merge: Option<String>,
+    pub lose_merge_response: bool,
     /// When set, `post_commit_status` fails, as a host outage would.
     pub fail_commit_status: bool,
     /// When set, `merge_pr` fails with this error, as a merge conflict would.
@@ -316,7 +319,14 @@ impl RepoHost for FakeHost {
         })?
     }
 
-    fn merge_pr(&self, pr_number: u64, grant: &MayMerge) -> Result<()> {
+    fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
+        let pr_number = target.pr;
+        if let Some(reason) = self.with_state(|s| s.defer_merge.clone())? {
+            return Err(super::MergeDeferred(reason).into());
+        }
+        if let Some(reason) = self.with_state(|s| s.refuse_merge.clone())? {
+            return Err(super::MergeRefused(reason).into());
+        }
         if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
             return Err(anyhow!("{err}"));
         }
@@ -325,6 +335,10 @@ impl RepoHost for FakeHost {
                 pr.state = "merged".into();
             }
             s.merged_prs.push((pr_number, grant.head().to_string()));
-        })
+            if s.lose_merge_response {
+                return Err(super::MergeDeferred("lost merge response".into()).into());
+            }
+            Ok(())
+        })?
     }
 }

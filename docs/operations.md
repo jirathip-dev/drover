@@ -58,6 +58,51 @@ A hold stops only the final merge: impl, check, review and fix lanes keep workin
 `landing paused …` (shown by `waiting`). Without a repo the hold is fleet-wide and wins over repo holds. Resuming
 kicks a drive; the merge is then re-earned at the PR's current head, as always.
 
+## Anvil reviewed merges
+
+Install Anvil with `POST /api/v1/repos/{repo}/prs/{number}/merge-reviewed` before updating Drover.
+Every automated merge sends the full approved commit as `expected_head` and requires a matching merged PR in
+the response. Anvil checks the live branch under its lock and requires `drover/checks` at that commit.
+When a head changes, the next drive tick reevaluates the PR. A missing route (HTTP 404 or 405), failed
+check or unconfirmed response leaves a `merge-refused` reason in `drover waiting`. Check the host version
+and the PR's current checks. Drover never retries through the old unpinned endpoint. Only a confirmed
+Git content conflict starts a rebase lane.
+
+Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
+target before sending a merge. If the response is lost, the next drive can confirm that exact merge
+from Anvil. A direct merge answer counts only when it names the same repo, PR, branch, target and commit.
+It records completion and benchmark changes in one transaction before requesting the mirror.
+A different merged commit remains an external merge and receives no credit for the previous tests.
+A definite refusal (any HTTP 4xx) clears the saved merge, so a later manual merge is also external. A merged PR
+from another repository, or with another number, never closes the issue; it waits for the owner to check the host.
+A host lookup that answers the tracked PR with another number is treated as a failed lookup.
+
+## One-time owner review waiver
+
+An owner may accept a specific change when independent review is unavailable. Inspect the diff, the
+last review and the full gate report first. Record a named PR or a fixed set of PRs and when that
+permission ends. Check each head individually. Use the local owner shell outside any managed lane.
+
+```sh
+drover land override demo 12 --pr 17 --head "$sha" --actor owner --reason "Owner accepted PR 17 during a review outage"
+```
+
+This preflight leaves the queue and forge alone. Repeat with `--apply` to request the one merge.
+Use `--actor agent` only when explicitly acting for the owner. The actor and reason are recorded
+statements in the [single-owner trust model](../SECURITY.md). Never include credentials or private details.
+
+The PR must be linked to the issue, on the checked branch, open and targeting Anvil staging. A
+current local gate and passing Anvil checks are required. Resolve holds, owner asks, outstanding
+work, dependencies, conflicts, failed findings, an unconfirmed automated merge and unapproved `[law]`
+changes first. Required verification still applies.
+Anvil must support the head-pinned merge endpoint. A missing endpoint stops the operation.
+
+`owner-merge-refused` records a refused application. `owner-merge-requested` precedes the POST.
+Success records a single `merged` event with the checked head, merge commit, operator, reason and
+waiver. A readback after a lost reply is labelled as an observation. For `owner-merge-unconfirmed`,
+inspect both histories before considering another request. Check issue closure and the mirror.
+The operation never sets a check or review verdict. It cannot promote to main.
+
 ## Resuming an interrupted merge
 
 If a fix lane stops mid-merge, drive can return that same checkout to a fix lane. It checks the prior

@@ -1,9 +1,9 @@
 //! One local CI worker per state DB. Only admission and result publication take the drive lock.
 //! The sidecar lock lives for the work itself. Unlocked metadata never represents a running check.
-use super::{acquire_drive_lock, open_job_lock_file, DriveReport, DroverService, PushMessage, RepoConfig};
+use super::{acquire_drive_lock, DriveReport, DroverService, PushMessage, RepoConfig};
 use crate::db::ExpectedPrState;
 use crate::drive::checks::{Check, Reservation};
-use crate::lockfile::LockGuard;
+use crate::lockfile::{self, LockGuard, Mode};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
 use std::collections::HashMap;
@@ -44,7 +44,7 @@ impl Slot {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let mut file = open_job_lock_file(path)?;
+        let mut file = lockfile::open(path)?;
         match file.try_lock() {
             Ok(()) => {
                 drop(LockGuard::new(file));
@@ -63,7 +63,7 @@ impl Slot {
         );
         ensure!(local.is_none(), "local check worker busy");
         let file = if let Some(path) = &self.path {
-            let file = open_job_lock_file(path)?;
+            let file = lockfile::open(path)?;
             file.try_lock().map_err(|e| anyhow!("claim CI worker: {e}"))?;
             let guard = LockGuard::new(file);
             guard.file().set_len(0)?;
@@ -214,13 +214,11 @@ impl DroverService {
         let result = check.run(cfg, store, self.worktrees.as_ref(), actor)?;
         // The dispatcher's remaining repositories can outlast a CLI drive timeout. Queue for
         // publication without holding a store lock so a finished build is not run all over again.
-        let guard = self.drive_lock.as_deref().map(open_job_lock_file).transpose()?;
-        let _guard = if let Some(file) = guard {
-            file.lock()?;
-            Some(LockGuard::new(file))
-        } else {
-            None
-        };
+        let _guard = self
+            .drive_lock
+            .as_deref()
+            .map(|p| lockfile::acquire(p, Mode::Exclusive))
+            .transpose()?;
         let repo = check.entry.repo.clone();
         let live = self.read_cfg()?;
         let current = live.repo(&repo)?;

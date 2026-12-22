@@ -281,6 +281,21 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum LandCmd {
+    #[command(about = "Preflight a single owner-authorized review waiver on Anvil staging")]
+    Override {
+        repo: String,
+        issue: u64,
+        #[arg(long)]
+        pr: u64,
+        #[arg(long, help = "Full checked PR head SHA")]
+        head: String,
+        #[arg(long, value_parser = ["owner", "agent"], help = "Operator acting on an explicit owner instruction")]
+        actor: String,
+        #[arg(long, help = "Scope and justification, without private information")]
+        reason: String,
+        #[arg(long, help = "Apply this single waiver, otherwise perform a read-only preflight")]
+        apply: bool,
+    },
     /// Hold merges in REPO, or in every repo without one
     Pause {
         repo: Option<String>,
@@ -1819,6 +1834,37 @@ fn main() -> Result<()> {
                 LandCmd::Pause { repo, reason } => svc.land_set_paused(repo.as_deref(), true, &reason, "cli")?,
                 LandCmd::Resume { repo } => svc.land_set_paused(repo.as_deref(), false, "", "cli")?,
                 LandCmd::Status => svc.land_holds()?,
+                LandCmd::Override {
+                    repo,
+                    issue,
+                    pr,
+                    head,
+                    actor,
+                    reason,
+                    apply,
+                } => {
+                    let request = drover_core::service::OwnerMerge {
+                        repo,
+                        issue,
+                        pr,
+                        head,
+                        actor,
+                        reason,
+                    };
+                    let receipt = svc.owner_merge(&request, apply)?;
+                    return emit(json, &receipt, |r| {
+                        println!(
+                            "{} #{} PR #{} at {} — {}",
+                            request.repo, request.issue, request.pr, request.head, r.status
+                        );
+                        if let Some(sha) = &r.merge_sha {
+                            println!("staging {sha}");
+                        }
+                        for action in &r.follow_up {
+                            println!("{action}");
+                        }
+                    });
+                }
             };
             emit(json, &holds, |hs| {
                 if hs.is_empty() {

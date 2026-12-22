@@ -118,7 +118,7 @@ impl RepoHost for FailingListPrsHost {
     fn post_commit_status(&self, _: &str, _: &str, _: &str, _: &str) -> Result<()> {
         Err(anyhow!("host 503"))
     }
-    fn merge_pr(&self, _: u64, _: &drover_laws::merge::MayMerge) -> Result<()> {
+    fn merge_pr(&self, _: &crate::model::PendingMerge, _: &drover_laws::merge::MayMerge) -> Result<()> {
         Err(anyhow!("host 503"))
     }
 }

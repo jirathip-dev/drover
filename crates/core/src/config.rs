@@ -603,6 +603,11 @@ impl Default for RepoConfig {
 }
 
 impl RepoConfig {
+    /// Whether a workflow role is enabled. Role names match case-insensitively, as the scheduler reads them.
+    pub(crate) fn role_enabled(&self, role: &str) -> bool {
+        self.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
+    }
+
     pub(crate) fn prefer_open_prs(&self) -> bool {
         self.heavy && self.finish_prs_first && self.fast_path_max_bypasses > 0
     }

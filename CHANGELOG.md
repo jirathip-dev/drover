@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Pin Anvil merges to the approved commit and defer unconfirmed merges without opening a fix lane (#201).
+- GitHub CI checks the entire staging push and shows the result of each gate in the run summary (#223).
 - Housekeeping protects dirty, unpushed and in-use checkouts, including ratchet bases, and skips worktree
   removal when lane inventory is unavailable. Checks and tests release their own scratch directories (#189).
 - Interrupted integration merges return to the normal fix queue after Drover verifies the PR head,

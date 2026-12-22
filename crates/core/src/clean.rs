@@ -130,10 +130,7 @@ fn unqueued_issue(repo: &str, branch: &str, entries: &[QueueEntry]) -> Option<u6
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::git::raw(dir, args).ok()
 }
 
 /// Why worktree `wt` must be kept even though no issue needs it: uncommitted or unpushed work. `merged_head` is

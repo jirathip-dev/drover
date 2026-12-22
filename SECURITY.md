@@ -28,6 +28,10 @@ run with the owner's shell, credentials and git identity. Know what it does and 
 - drover only merges into a repo's integration branch (`staging` by default). The `drover-laws` crate refuses a
   `main` or `master` target and demands a passing check run and review at the exact head sha being merged; its
   invariants are proved with Kani. Promotion to `main` is the owner's job.
+- The separate [owner CLI](docs/operations.md#one-time-owner-review-waiver) can explicitly waive a missing
+  review for one fully checked Anvil staging head. No scheduler, HTTP or MCP operation invokes it. Lane
+  markers guard against accidental use. Owners and delegates share a shell identity, so the logged actor
+  describes who requested the action and cannot authenticate a human.
 - drover's rules are a second line. Protect the branches on the forge too: on
   [anvil](https://github.com/jirathip-dev/anvil), a `pre-receive` hook refuses force-pushes, deletions and direct
   pushes to `main`, `master` and `staging`, and a merge needs every required check to pass on the PR's live head.

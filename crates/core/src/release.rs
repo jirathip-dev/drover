@@ -3,7 +3,8 @@
 //! GitHub release.
 
 use crate::config::{Config, ReleaseSource};
-use crate::mirror_watch::{github_slug, run_capture};
+use crate::mirror_watch::github_slug;
+use crate::process::run_capture;
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

@@ -9,7 +9,7 @@ use crate::heavy::{
     DispatchClass, HeavyHolder, HeavySlots, HEAVY_WAIT,
 };
 use crate::host::anvil::AnvilHost;
-use crate::host::RepoHost;
+use crate::host::{MergeDeferred, MergeRefused, RepoHost};
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
     adopt_pr_option, allocate_fresh_branch, AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry,
@@ -1327,7 +1327,15 @@ impl PrSnapshot<'_> {
         if let Some(err) = self.failed_lookups.get(&pr_number) {
             return Err(err.clone());
         }
-        match self.host.get_pr(pr_number) {
+        // A host answer naming another PR is not the tracked PR: never adopt its number, state or merge.
+        let found = self.host.get_pr(pr_number).and_then(|pr| {
+            if pr.number == pr_number {
+                Ok(pr)
+            } else {
+                Err(anyhow::anyhow!("host answered with PR #{}", pr.number))
+            }
+        });
+        match found {
             Ok(pr) => {
                 self.prs.push(pr.clone());
                 Ok(pr)
@@ -1551,7 +1559,7 @@ const DESIGN_IMAGES_DIR: &str = "docs/design";
     clippy::too_many_arguments,
     reason = "drive-loop helper threads the store, host and report it updates"
 )]
-fn close_rethink_children(
+pub(crate) fn close_rethink_children(
     repo_name: &str,
     store: StoreAccess<'_>,
     host: &dyn RepoHost,
@@ -1598,7 +1606,7 @@ fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr:
     }
 }
 
-fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
+pub(crate) fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
     if cfg.provider != ProviderKind::Anvil {
         return Vec::new();
     }
@@ -2643,7 +2651,7 @@ pub(crate) fn drive_repo_with_context(
         store,
         accounts,
     };
-    let verify_enabled = cfg.roles.iter().any(|r| r.eq_ignore_ascii_case("verify"));
+    let verify_enabled = cfg.role_enabled("verify");
     let pre_impl_enabled = PreImplStage::ALL
         .iter()
         .any(|s| cfg.roles.iter().any(|r| r.eq_ignore_ascii_case(s.as_str())));
@@ -3262,31 +3270,8 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::MarkMerged => {
-                let pr_number = entry.pr_number;
-                let mut data = json!({"pr": entry.pr_number, "head_sha": entry.head_sha, "title": entry.title});
-                attach_issue_labels(host, entry.issue, &mut data);
-                // Best-effort: a PR merged outside drover still closes its issue on the host.
-                close_issue_best_effort(host, store, actor, entry, &mut report)?;
-                entry.stage = IssueStage::Merged;
-                entry.waiting = None;
-                entry.lane = None;
-                entry.workflow.heavy_bypasses = 0;
-                entry.updated_at = Store::now_ts();
-                let saved = store.with(|s| {
-                    if s.queue_save_drive_expected(entry, &expected_pr)? {
-                        s.append_event(repo_name, Some(entry.issue), "merged", actor, &data)?;
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                })?;
-                if saved {
-                    report
-                        .actions
-                        .push(format!("{repo_name}#{}: marked merged", entry.issue));
-                    if let Some(pr_number) = pr_number {
-                        close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
-                    }
+                if let Some(pr) = matched_pr.as_ref() {
+                    ctx.complete_merge(host, entry, &expected_pr, pr, actor, &mut report)?;
                 }
             }
             FlowAction::SpawnPreImpl { stage } => {
@@ -3815,32 +3800,45 @@ pub(crate) fn drive_repo_with_context(
             }
             FlowAction::Merge { pr_number, grant } => {
                 let sha_str = grant.head().to_string();
-                let pre_merge = store.with(|s| {
-                    if let Some(hold) = s.land_hold_for(repo_name)? {
-                        return Ok(PreMerge::Hold(hold));
-                    }
-                    let Some((fresh, open_ask_now)) = s.queue_get_with_open_ask(repo_name, entry.issue)? else {
-                        return Ok(PreMerge::Abort);
-                    };
-                    if pre_merge_aborted(
-                        &fresh,
-                        loaded_stage,
-                        pr_number,
-                        &expected_pr,
-                        &sha_str,
-                        open_ask_now,
-                        &done_issues,
-                    ) {
-                        return Ok(PreMerge::Abort);
-                    }
-                    if let Some(reason) =
-                        crate::ratchet::invariants::merge_law_refusal(s, repo_name, entry.issue, &sha_str)?
-                    {
-                        return Ok(PreMerge::LawRefused(reason));
-                    }
-                    Ok(PreMerge::Proceed)
+                let Some(pr) = matched_pr
+                    .as_ref()
+                    .filter(|p| p.number == pr_number && p.head_sha == sha_str && p.base_branch == cfg.integration)
+                else {
+                    continue;
+                };
+                let target = crate::model::PendingMerge::reviewed(pr);
+                let pre_merge = store.with(|store| {
+                    store.in_immediate_tx(|s| {
+                        if let Some(hold) = s.land_hold_for(repo_name)? {
+                            return Ok(PreMerge::Hold(hold));
+                        }
+                        let Some(fresh) = s.queue_get(repo_name, entry.issue)? else {
+                            return Ok(PreMerge::Abort);
+                        };
+                        if pre_merge_aborted(
+                            &fresh,
+                            loaded_stage,
+                            pr_number,
+                            &expected_pr,
+                            &sha_str,
+                            s.has_open_ask(repo_name, entry.issue)?,
+                            &done_issues,
+                        ) {
+                            return Ok(PreMerge::Abort);
+                        }
+                        if let Some(reason) =
+                            crate::ratchet::invariants::merge_law_refusal(s, repo_name, entry.issue, &sha_str)?
+                        {
+                            return Ok(PreMerge::LawRefused(reason));
+                        }
+                        entry.workflow.pending_merge = Some(target.clone());
+                        if !s.queue_save_drive_in_tx(&fresh, entry, &expected_pr, false)? {
+                            return Ok(PreMerge::Abort);
+                        }
+                        Ok(PreMerge::Proceed)
+                    })
                 })?;
-                match pre_merge {
+                let merge = match pre_merge {
                     PreMerge::Hold(hold) => {
                         // `drover land pause`: the PR is ready, only the merge waits. The grant is re-earned at the
                         // then-current head once landing resumes.
@@ -3852,12 +3850,26 @@ pub(crate) fn drive_repo_with_context(
                         }
                         continue;
                     }
-                    PreMerge::LawRefused(reason) => {
-                        if entry.waiting.as_deref() != Some(reason.as_str()) {
+                    PreMerge::LawRefused(reason) => Err(MergeDeferred(reason).into()),
+                    PreMerge::Abort => continue,
+                    PreMerge::Proceed => {
+                        expected_pr = ExpectedPrState::from_entry(entry);
+                        host.merge_pr(&target, &grant)
+                    }
+                };
+                if let Err(err) = merge {
+                    // Only an uncertain outcome keeps the merge intent, so a lost response can still be
+                    // confirmed. A definite refusal voids it: a later manual merge is not Drover's landing.
+                    let uncertain = err.downcast_ref::<MergeDeferred>().map(|d| d.0.clone());
+                    let cleared = uncertain.is_none() && entry.workflow.pending_merge.take().is_some();
+                    let deferred = uncertain.or_else(|| err.downcast_ref::<MergeRefused>().map(|r| r.0.clone()));
+                    if let Some(reason) = deferred {
+                        let news = entry.waiting.as_deref() != Some(reason.as_str());
+                        if news || cleared {
                             entry.waiting = Some(reason.clone());
                             entry.updated_at = Store::now_ts();
                             let saved = store.with(|s| {
-                                if s.queue_save_drive_expected(entry, &expected_pr)? {
+                                if s.queue_save_drive_expected(entry, &expected_pr)? && news {
                                     s.append_event(
                                         repo_name,
                                         Some(entry.issue),
@@ -3876,10 +3888,9 @@ pub(crate) fn drive_repo_with_context(
                         }
                         continue;
                     }
-                    PreMerge::Abort => continue,
-                    PreMerge::Proceed => {}
-                }
-                if let Err(err) = host.merge_pr(pr_number, &grant) {
+                    if cleared {
+                        store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
+                    }
                     // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
                     // logs nothing until the issue moves on.
                     let wait = if turn.serial_busy {
@@ -3981,53 +3992,7 @@ pub(crate) fn drive_repo_with_context(
                     continue;
                 }
                 pr_snapshot.prs.retain(|p| p.number != pr_number);
-                drop(host.comment_issue(
-                    entry.issue,
-                    &format!("Merged PR #{pr_number} (`{sha_str}`) into `{}`.", cfg.integration),
-                ));
-                // Best-effort: hosts merging into a non-default branch do not auto-close `Fixes #N`.
-                close_issue_best_effort(host, store, actor, entry, &mut report)?;
-                entry.stage = IssueStage::Merged;
-                entry.waiting = None;
-                entry.lane = None;
-                entry.workflow.heavy_bypasses = 0;
-                entry.updated_at = Store::now_ts();
-                let mut merged_data = json!({
-                    "pr": pr_number,
-                    "head_sha": sha_str,
-                    "integration": cfg.integration,
-                    "title": entry.title,
-                });
-                attach_issue_labels(host, entry.issue, &mut merged_data);
-                store.with(|s| {
-                    s.queue_save_drive_expected(entry, &expected_pr)?;
-                    s.append_event(repo_name, Some(entry.issue), "merged", actor, &merged_data)
-                })?;
-                let targets = mirror_targets(cfg);
-                if let Ok(ah) = AnvilHost::from_config(cfg) {
-                    for (remote_url, target_branch, leak_check) in targets {
-                        drop(ah.trigger_mirror(remote_url, target_branch, leak_check));
-                    }
-                }
-                report.actions.push(format!(
-                    "{repo_name}#{}: merged PR #{pr_number} ({sha_str}) into {}",
-                    entry.issue, cfg.integration
-                ));
-                let merged_body = matched_pr.as_ref().map_or("", |p| p.body.as_str());
-                match store.with(|s| {
-                    crate::ratchet::store::on_merge(s, repo_name, entry.issue, pr_number, &sha_str, merged_body, actor)
-                }) {
-                    Ok(moved) if !moved.is_empty() => report.actions.push(format!(
-                        "{repo_name}#{}: ratchet moved {}",
-                        entry.issue,
-                        moved.join(", ")
-                    )),
-                    Ok(_) => {}
-                    Err(e) => report
-                        .actions
-                        .push(format!("{repo_name}#{}: ratchet not recorded: {e:#}", entry.issue)),
-                }
-                close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
+                ctx.complete_merge(host, entry, &expected_pr, pr, actor, &mut report)?;
             }
             FlowAction::SpawnSpike => {
                 if spike_ctx.spawn(entry, loaded_stage, &done_issues, &mut report)? {
@@ -4145,6 +4110,7 @@ fn file_har_findings_for_drive(
 }
 
 pub(crate) mod checks;
+mod landing;
 mod pr_body;
 pub(crate) use pr_body::GATE_DIR as GATE_PR_BODY_DIR;
 pub(crate) mod repair;

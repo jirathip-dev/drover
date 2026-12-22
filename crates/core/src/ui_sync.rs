@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::db::Store;
-use crate::mirror_watch::run_capture;
+use crate::process::run_capture;
 use anyhow::{anyhow, Context, Result};
 use serde_json::json;
 use std::path::Path;

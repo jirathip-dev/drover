@@ -6,6 +6,7 @@ use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
 use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
+use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::{
     AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, ExternalPrInfo, FleetIssue,
     HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
@@ -25,6 +26,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 mod ci;
+mod owner;
+pub use owner::{OwnerMerge, OwnerReceipt};
 
 /// Short TTL for cached per-repo open PR lists read by `status`, avoiding repeated slow host calls (such as `gh`
 /// on GitHub) across UI/API polls while still picking up external PR changes quickly. Drive ticks refresh the cache
@@ -2470,7 +2473,7 @@ impl DroverService {
         wt_path: &Path,
         live_shed_cwds: &mut Vec<PathBuf>,
         known_gen: &mut u64,
-    ) -> Option<JobWorktreeEvictionGuard<'_>> {
+    ) -> Option<JobClaim<'_>> {
         loop {
             let gen_now = self.job_lane_gen.load(Ordering::Acquire);
             if gen_now != *known_gen {
@@ -2507,10 +2510,11 @@ impl DroverService {
                 None => None,
             };
             state.evicting_worktrees.insert(key.clone());
-            let guard = JobWorktreeEvictionGuard {
+            let guard = JobClaim {
                 svc: self,
                 key,
-                evict_lock,
+                kind: ClaimKind::Evict,
+                lock: evict_lock,
             };
             drop(state);
 
@@ -2587,7 +2591,7 @@ impl DroverService {
         self.worktrees.prepare_job(repo, rcfg, job)
     }
 
-    fn pin_job_worktree(&self, repo: &str, job: &str) -> Result<JobWorktreePinGuard<'_>> {
+    fn pin_job_worktree(&self, repo: &str, job: &str) -> Result<JobClaim<'_>> {
         let dir_name = crate::worktree::job_worktree_dir(job);
         let pin_lock = self
             .job_locks_root
@@ -2601,10 +2605,11 @@ impl DroverService {
             .entry(key.clone())
             .and_modify(|(_, count)| *count = count.saturating_add(1))
             .or_insert((dir_name, 1));
-        Ok(JobWorktreePinGuard {
+        Ok(JobClaim {
             svc: self,
             key,
-            pin_lock,
+            kind: ClaimKind::Pin,
+            lock: pin_lock,
         })
     }
 
@@ -2756,7 +2761,7 @@ impl DroverService {
             Err(std::sync::TryLockError::WouldBlock) => return Ok(Vec::new()),
         };
         let _file_guard = match self.ratchet_lock.as_deref() {
-            Some(path) => match try_acquire_ratchet_lock(path)? {
+            Some(path) => match lockfile::try_acquire(path)? {
                 Some(file) => Some(file),
                 None => return Ok(Vec::new()),
             },
@@ -2990,7 +2995,7 @@ impl DroverService {
     /// Reserve `(repo, job)` across both this process and any other process sharing `work_dir`, returning `None`
     /// if another scheduled or manual run already holds the reservation (or shares its sanitized job worktree
     /// directory in an unvalidated config).
-    pub(crate) fn try_reserve_running_job(&self, repo: &str, job: &str) -> Option<RunningJobGuard<'_>> {
+    pub(crate) fn try_reserve_running_job(&self, repo: &str, job: &str) -> Option<JobClaim<'_>> {
         let key = (repo.to_string(), job.to_string());
         let dir_name = crate::worktree::job_worktree_dir(job);
         let mut state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3005,10 +3010,11 @@ impl DroverService {
             None => None,
         };
         state.running.insert(key.clone(), false);
-        Some(RunningJobGuard {
+        Some(JobClaim {
             svc: self,
             key,
-            run_lock,
+            kind: ClaimKind::Run,
+            lock: run_lock,
         })
     }
 
@@ -3189,7 +3195,7 @@ pub struct SpawnedJobPoll {
 
 pub(crate) struct JobLaneLockGuard<'a> {
     _in_proc: std::sync::MutexGuard<'a, ()>,
-    _cross_proc: Option<crate::lockfile::LockGuard>,
+    _cross_proc: Option<LockGuard>,
 }
 
 fn active_repo_agent_lanes(lanes: &[LaneInfo], running: &HashMap<(String, String), bool>, repo: &str) -> Vec<String> {
@@ -3323,52 +3329,48 @@ impl std::fmt::Display for JobStartError {
 
 impl std::error::Error for JobStartError {}
 
-struct JobWorktreePinGuard<'a> {
-    svc: &'a DroverService,
-    key: (String, String),
-    pin_lock: Option<crate::lockfile::LockGuard>,
+/// Which in-process job-state claim a [`JobClaim`] releases on drop.
+#[derive(Clone, Copy)]
+enum ClaimKind {
+    /// One pin on a job worktree (counted; housekeeping skips pinned worktrees).
+    Pin,
+    /// A housekeeping eviction of a job worktree; waiters are woken on release.
+    Evict,
+    /// A running `(repo, job)` reservation.
+    Run,
 }
 
-impl Drop for JobWorktreePinGuard<'_> {
+/// An in-process job-state claim on `key`, plus its cross-process lock, both released together on drop: the
+/// file lock first, while the state mutex is held, so no other thread sees the claim gone but the file still held.
+pub(crate) struct JobClaim<'a> {
+    svc: &'a DroverService,
+    key: (String, String),
+    kind: ClaimKind,
+    lock: Option<LockGuard>,
+}
+
+impl Drop for JobClaim<'_> {
     fn drop(&mut self) {
         let mut state = self.svc.job_state.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.pin_lock.take());
-        let remove = state.pinned_worktrees.get_mut(&self.key).is_some_and(|(_, count)| {
-            *count = count.saturating_sub(1);
-            *count == 0
-        });
-        if remove {
-            state.pinned_worktrees.remove(&self.key);
+        drop(self.lock.take());
+        match self.kind {
+            ClaimKind::Pin => {
+                let remove = state.pinned_worktrees.get_mut(&self.key).is_some_and(|(_, count)| {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                });
+                if remove {
+                    state.pinned_worktrees.remove(&self.key);
+                }
+            }
+            ClaimKind::Evict => {
+                state.evicting_worktrees.remove(&self.key);
+                self.svc.worktree_eviction_done.notify_all();
+            }
+            ClaimKind::Run => {
+                state.running.remove(&self.key);
+            }
         }
-    }
-}
-
-struct JobWorktreeEvictionGuard<'a> {
-    svc: &'a DroverService,
-    key: (String, String),
-    evict_lock: Option<crate::lockfile::LockGuard>,
-}
-
-impl Drop for JobWorktreeEvictionGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.svc.job_state.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.evict_lock.take());
-        state.evicting_worktrees.remove(&self.key);
-        self.svc.worktree_eviction_done.notify_all();
-    }
-}
-
-pub(crate) struct RunningJobGuard<'a> {
-    svc: &'a DroverService,
-    key: (String, String),
-    run_lock: Option<crate::lockfile::LockGuard>,
-}
-
-impl Drop for RunningJobGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.svc.job_state.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.run_lock.take());
-        state.running.remove(&self.key);
     }
 }
 
@@ -3383,7 +3385,7 @@ pub struct SingleJobPermit {
     is_ratchet: bool,
     force: bool,
     actor: String,
-    run_lock: Option<crate::lockfile::LockGuard>,
+    run_lock: Option<LockGuard>,
 }
 
 impl SingleJobPermit {
@@ -3551,18 +3553,10 @@ fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
 
 /// Takes the exclusive advisory lock on `path`, waiting at most `wait` for another holder to release it; released
 /// when the guard drops. A still-held lock after `wait` is an error, so a slow drive never stalls the caller.
-fn acquire_drive_lock(path: &std::path::Path, wait: std::time::Duration) -> Result<crate::lockfile::LockGuard> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|e| anyhow!("open drive lock {}: {e}", path.display()))?;
-    if crate::lockfile::lock_within(&file, wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))? {
-        return Ok(crate::lockfile::LockGuard::new(file));
+fn acquire_drive_lock(path: &Path, wait: Duration) -> Result<LockGuard> {
+    let file = lockfile::open(path)?;
+    if lockfile::lock_within(&file, wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))? {
+        return Ok(LockGuard::new(file));
     }
     Err(anyhow!(
         "drive lock {} still held by another drive after {} ms; skipping this drive",
@@ -3572,49 +3566,18 @@ fn acquire_drive_lock(path: &std::path::Path, wait: std::time::Duration) -> Resu
 }
 
 /// `<state_db>.ratchet.lock` (replacing the DB extension), next to the state database.
-fn ratchet_lock_path(state_db: &std::path::Path) -> PathBuf {
+fn ratchet_lock_path(state_db: &Path) -> PathBuf {
     state_db.with_extension("ratchet.lock")
-}
-
-fn open_ratchet_lock_file(path: &std::path::Path) -> Result<std::fs::File> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|e| anyhow!("open ratchet lock {}: {e}", path.display()))
 }
 
 /// Try the exclusive advisory lock on `path` without blocking; if another process holds it, invoke `on_wait` and
 /// then block until the lock is released.
-fn acquire_ratchet_lock_notifying(
-    path: &std::path::Path,
-    on_wait: impl FnOnce(),
-) -> Result<crate::lockfile::LockGuard> {
-    let file = open_ratchet_lock_file(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(crate::lockfile::LockGuard::new(file)),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            on_wait();
-            file.lock()
-                .map_err(|e| anyhow!("lock ratchet lock {}: {e}", path.display()))?;
-            Ok(crate::lockfile::LockGuard::new(file))
-        }
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("lock ratchet lock {}: {e}", path.display())),
+fn acquire_ratchet_lock_notifying(path: &Path, on_wait: impl FnOnce()) -> Result<LockGuard> {
+    if let Some(guard) = lockfile::try_acquire(path)? {
+        return Ok(guard);
     }
-}
-
-/// Try to take the exclusive advisory lock on `path` without blocking; returns `Ok(None)` when another process holds it.
-fn try_acquire_ratchet_lock(path: &std::path::Path) -> Result<Option<crate::lockfile::LockGuard>> {
-    let file = open_ratchet_lock_file(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(crate::lockfile::LockGuard::new(file))),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("lock ratchet lock {}: {e}", path.display())),
-    }
+    on_wait();
+    lockfile::acquire(path, Mode::Exclusive)
 }
 
 /// Directory under `work_dir` holding cross-process advisory lock files for job worktrees and lane operations.
@@ -3622,105 +3585,63 @@ fn job_locks_dir(work_dir: &Path) -> PathBuf {
     work_dir.join(".job-locks")
 }
 
-/// Collision-free, case-insensitive-FS-safe lock stem for `(repo, dir_name)`.
-fn job_worktree_lock_stem(repo: &str, dir_name: &str) -> String {
+/// Collision-free, case-insensitive-FS-safe lock file for `(repo, dir_name)` under `root`, with `suffix`
+/// (`coord`, `run` or `evict`).
+fn job_lock(root: &Path, repo: &str, dir_name: &str, suffix: &str) -> PathBuf {
     let mut h = Sha256::new();
     h.update(repo.as_bytes());
     h.update([0u8]);
     h.update(dir_name.to_ascii_lowercase().as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    let stem: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    root.join(format!("{stem}.{suffix}.lock"))
 }
 
-fn open_job_lock_file(path: &Path) -> Result<std::fs::File> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| anyhow!("open job lock {}: {e}", path.display()))
-}
-
-fn lock_job_coord(root: &Path, stem: &str) -> Result<crate::lockfile::LockGuard> {
-    let path = root.join(format!("{stem}.coord.lock"));
-    let file = open_job_lock_file(&path)?;
-    file.lock()
-        .map_err(|e| anyhow!("lock job coord {}: {e}", path.display()))?;
-    Ok(crate::lockfile::LockGuard::new(file))
+/// The short-lived lock serialising run/evict claims on `(repo, dir_name)`.
+fn lock_job_coord(root: &Path, repo: &str, dir_name: &str) -> Result<LockGuard> {
+    lockfile::acquire(&job_lock(root, repo, dir_name, "coord"), Mode::Exclusive)
 }
 
 /// Acquire the cross-process exclusive job reservation lock for `(repo, dir_name)` without blocking on another run.
-fn try_acquire_job_run_lock(root: &Path, repo: &str, dir_name: &str) -> Result<Option<crate::lockfile::LockGuard>> {
-    let stem = job_worktree_lock_stem(repo, dir_name);
-    let _coord = lock_job_coord(root, &stem)?;
-    let path = root.join(format!("{stem}.run.lock"));
-    let file = open_job_lock_file(&path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(crate::lockfile::LockGuard::new(file))),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("lock job run {}: {e}", path.display())),
-    }
+fn try_acquire_job_run_lock(root: &Path, repo: &str, dir_name: &str) -> Result<Option<LockGuard>> {
+    let _coord = lock_job_coord(root, repo, dir_name)?;
+    lockfile::try_acquire(&job_lock(root, repo, dir_name, "run"))
 }
 
 /// Acquire a shared cross-process pin lock on `(repo, dir_name)` (used by `setup_scan` so housekeeping skips it).
-fn acquire_job_pin_lock(root: &Path, repo: &str, dir_name: &str) -> Result<crate::lockfile::LockGuard> {
-    let stem = job_worktree_lock_stem(repo, dir_name);
-    let path = root.join(format!("{stem}.run.lock"));
-    let file = open_job_lock_file(&path)?;
-    file.lock_shared()
-        .map_err(|e| anyhow!("lock job pin {}: {e}", path.display()))?;
-    Ok(crate::lockfile::LockGuard::new(file))
+fn acquire_job_pin_lock(root: &Path, repo: &str, dir_name: &str) -> Result<LockGuard> {
+    lockfile::acquire(&job_lock(root, repo, dir_name, "run"), Mode::Shared)
 }
 
 /// Atomically verify no job or pin holds `run.lock` and claim exclusive `evict.lock` for `(repo, dir_name)`.
 ///
 /// Drops `run.lock` immediately after claiming `evict.lock` so a new job starting during eviction is not falsely
 /// rejected as `AlreadyRunning` and instead waits on `evict.lock` inside `prepare_job_worktree`.
-fn try_claim_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<Option<crate::lockfile::LockGuard>> {
-    let stem = job_worktree_lock_stem(repo, dir_name);
-    let _coord = lock_job_coord(root, &stem)?;
-    let run_path = root.join(format!("{stem}.run.lock"));
-    let run_file = open_job_lock_file(&run_path)?;
-    let run_guard = match run_file.try_lock() {
-        Ok(()) => crate::lockfile::LockGuard::new(run_file),
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => return Err(anyhow!("probe job run {}: {e}", run_path.display())),
+fn try_claim_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<Option<LockGuard>> {
+    let _coord = lock_job_coord(root, repo, dir_name)?;
+    let Some(run_guard) = lockfile::try_acquire(&job_lock(root, repo, dir_name, "run"))? else {
+        return Ok(None);
     };
-    let evict_path = root.join(format!("{stem}.evict.lock"));
-    let evict_file = open_job_lock_file(&evict_path)?;
-    match evict_file.try_lock() {
-        Ok(()) => {
-            drop(run_guard);
-            Ok(Some(crate::lockfile::LockGuard::new(evict_file)))
-        }
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("lock job evict {}: {e}", evict_path.display())),
-    }
+    let evict = lockfile::try_acquire(&job_lock(root, repo, dir_name, "evict"))?;
+    drop(run_guard);
+    Ok(evict)
 }
 
 /// Wait until any in-flight cross-process housekeeping eviction on `(repo, dir_name)` completes, returning a shared
 /// guard held while preparing the worktree.
-fn wait_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<crate::lockfile::LockGuard> {
-    let stem = job_worktree_lock_stem(repo, dir_name);
-    let path = root.join(format!("{stem}.evict.lock"));
-    let file = open_job_lock_file(&path)?;
-    file.lock_shared()
-        .map_err(|e| anyhow!("wait job evict {}: {e}", path.display()))?;
-    Ok(crate::lockfile::LockGuard::new(file))
+fn wait_job_evict_lock(root: &Path, repo: &str, dir_name: &str) -> Result<LockGuard> {
+    lockfile::acquire(&job_lock(root, repo, dir_name, "evict"), Mode::Shared)
 }
 
 /// Probe whether another process currently holds an exclusive job run lock on `(repo, dir_name)` without creating
 /// files or racing against `try_acquire_job_run_lock` / `try_claim_job_evict_lock`.
 fn is_job_run_locked_externally(root: &Path, repo: &str, dir_name: &str) -> bool {
-    let stem = job_worktree_lock_stem(repo, dir_name);
-    let run_path = root.join(format!("{stem}.run.lock"));
-    let Ok(run_file) = std::fs::OpenOptions::new().read(true).open(&run_path) else {
+    let Ok(run_file) = std::fs::OpenOptions::new()
+        .read(true)
+        .open(job_lock(root, repo, dir_name, "run"))
+    else {
         return false;
     };
-    let Ok(_coord) = lock_job_coord(root, &stem) else {
+    let Ok(_coord) = lock_job_coord(root, repo, dir_name) else {
         return false;
     };
     match run_file.try_lock_shared() {
@@ -3734,12 +3655,8 @@ fn is_job_run_locked_externally(root: &Path, repo: &str, dir_name: &str) -> bool
 }
 
 /// Cross-process mutex serializing job-lane listing, harvesting, `max_job_lanes` checks, and spawning.
-fn acquire_job_lanes_lock(root: &Path) -> Result<crate::lockfile::LockGuard> {
-    let path = root.join("job-lanes.lock");
-    let file = open_job_lock_file(&path)?;
-    file.lock()
-        .map_err(|e| anyhow!("lock job lanes {}: {e}", path.display()))?;
-    Ok(crate::lockfile::LockGuard::new(file))
+fn acquire_job_lanes_lock(root: &Path) -> Result<LockGuard> {
+    lockfile::acquire(&root.join("job-lanes.lock"), Mode::Exclusive)
 }
 
 /// Exact phrases (word-bounded, excluding path segments) that identify a rate-limit wait state.

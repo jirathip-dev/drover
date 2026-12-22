@@ -4,17 +4,15 @@
 use crate::config::{Config, MirrorConfig, RepoConfig};
 use crate::model::EventRecord;
 use crate::ops::{bare_branch_sha, resolve_mirror_branches};
+use crate::process::run_capture;
 use crate::service::DroverService;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Runs of each workflow read per branch and watch.
 const RUNS_PER_READ: &str = "30";
@@ -43,73 +41,6 @@ pub trait GhRunner: Send + Sync {
     }
 }
 
-/// How often a running `gh` or `git` call is polled for exit.
-const POLL: Duration = Duration::from_millis(50);
-
-/// Run `cmd` with captured output, killing it if it hasn't finished within `timeout`.
-pub(crate) fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let start = Instant::now();
-    let mut stdout_bytes: Option<Vec<u8>> = None;
-    let mut poll = Duration::from_millis(1);
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
-        let elapsed = start.elapsed();
-        if elapsed >= timeout {
-            drop(child.kill());
-            drop(child.wait());
-            return Err(anyhow!("timed out after {}s", timeout.as_secs()));
-        }
-        let wait = poll.min(timeout.saturating_sub(elapsed));
-        if stdout_bytes.is_none() {
-            if let Ok(bytes) = stdout.recv_timeout(wait) {
-                stdout_bytes = Some(bytes);
-                continue;
-            }
-        } else {
-            std::thread::sleep(wait);
-        }
-        poll = (poll * 2).min(POLL);
-    };
-    // A leftover grandchild can hold a pipe open after the child exits; never wait past the deadline for it.
-    let collect = |rx: &mpsc::Receiver<Vec<u8>>| {
-        rx.recv_timeout(timeout.saturating_sub(start.elapsed()).max(POLL))
-            .map_err(|_| anyhow!("output not closed within {}s", timeout.as_secs()))
-    };
-    let out_bytes = match stdout_bytes {
-        Some(bytes) => bytes,
-        None => collect(&stdout)?,
-    };
-    Ok(Output {
-        status,
-        stdout: out_bytes,
-        stderr: collect(&stderr)?,
-    })
-}
-
-/// Read a child pipe to the end on its own thread.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            if p.read_to_end(&mut buf).is_err() {
-                buf.clear();
-            }
-        }
-        drop(tx.send(buf));
-    });
-    rx
-}
-
 /// The real `gh` binary on `PATH`; each call is killed after `timeout`, asset transfers after `upload_timeout`.
 pub(crate) struct GhCli {
     pub(crate) timeout: Duration,
@@ -127,17 +58,8 @@ impl GhRunner for GhCli {
 }
 
 fn gh_with_timeout(args: &[String], timeout: Duration) -> Result<String> {
-    let out = run_capture(Command::new("gh").args(args), timeout)
-        .with_context(|| format!("running gh {}", args.first().map_or("", String::as_str)))?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "gh {} failed ({}): {}",
-            args.first().map_or("", String::as_str),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let what = format!("gh {}", args.first().map_or("", String::as_str));
+    crate::process::run_ok(Command::new("gh").args(args), timeout, &what)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -845,17 +767,7 @@ pub(crate) fn lock_path(cfg: &Config) -> PathBuf {
 /// Block until no other watch pass holds `path`; the lock is released when the returned guard is dropped.
 /// Held for the whole pass so a second pass reads the first one's state and never files the same bug twice.
 pub(crate) fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let f = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    f.lock().with_context(|| format!("locking {}", path.display()))?;
-    Ok(crate::lockfile::LockGuard::new(f))
+    crate::lockfile::acquire(path, crate::lockfile::Mode::Exclusive)
 }
 
 /// One watch pass over every GitHub mirror of one or all repos: CI watches, then release publishing.

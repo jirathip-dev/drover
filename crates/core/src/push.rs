@@ -13,9 +13,8 @@ use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::io::Write;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// One browser/PWA push subscription (`PushSubscription.toJSON()` shape, keys base64url).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,20 +384,16 @@ impl PushTransport for CurlTransport {
         } else {
             Some(target.resolve()?)
         };
-        let mut child = Command::new("curl")
-            .args(curl_args(&target, pin, endpoint, headers))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("spawning curl for web push")?;
         // Reap curl even when it exits before reading the whole body.
-        let written = child.stdin.take().map(|mut stdin| stdin.write_all(body));
-        let out = child.wait_with_output()?;
+        let (out, written) = crate::process::run_with_stdin(
+            Command::new("curl").args(curl_args(&target, pin, endpoint, headers)),
+            body,
+        )
+        .context("spawning curl for web push")?;
         if !out.status.success() {
             bail!("curl: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        written.transpose().context("writing web push body to curl")?;
+        written.context("writing web push body to curl")?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0))
     }
 }
