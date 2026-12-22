@@ -245,6 +245,9 @@ pub struct Config {
     pub mirror_upload_timeout_secs: u64,
     #[serde(default = "default_worktree_budget_gb")]
     pub worktree_budget_gb: u64,
+    /// Free space to keep on the work volume in GiB. Unset reserves 10% (up to 32 GiB), zero disables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_disk_gb: Option<u64>,
     /// Hours after which stale Xcode `DerivedData` subdirectories are pruned by `housekeep` (default: 24; `0`
     /// disables). Subdirectories modified within the last hour are never touched.
     #[serde(default = "default_derived_data_max_age_hours")]
@@ -715,6 +718,7 @@ impl Default for Config {
             mirror_watch_timeout_secs: default_mirror_watch_timeout_secs(),
             mirror_upload_timeout_secs: default_mirror_upload_timeout_secs(),
             worktree_budget_gb: default_worktree_budget_gb(),
+            min_free_disk_gb: None,
             derived_data_max_age_hours: default_derived_data_max_age_hours(),
             derived_data_dir: None,
             kick_debounce_ms: default_kick_debounce_ms(),

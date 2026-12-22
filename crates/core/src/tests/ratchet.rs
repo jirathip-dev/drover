@@ -16,16 +16,14 @@ use std::sync::Arc;
 
 /// Job worktrees in a fresh directory per test; PR checks pass and the ratchet part measures `lab`'s values.
 struct RatchetWorktree {
-    root: PathBuf,
+    root: crate::scratch::ScratchDir,
     values: BTreeMap<String, (f64, f64)>,
     law_change: Option<crate::ratchet::invariants::LawListChange>,
 }
 
 impl RatchetWorktree {
     fn new(name: &str, values: &[(&str, f64, f64)]) -> Result<Self> {
-        let root = std::env::temp_dir().join(format!("drv-ratchet-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root)?;
+        let root = crate::scratch::ScratchDir::new(name)?;
         Ok(Self {
             root,
             values: values.iter().map(|(m, b, h)| ((*m).to_string(), (*b, *h))).collect(),

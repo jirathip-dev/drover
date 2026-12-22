@@ -2,6 +2,7 @@ pub mod amend;
 pub mod clean;
 pub mod config;
 pub mod db;
+mod disk;
 pub mod doctor;
 pub mod drive;
 pub mod flow;
@@ -22,6 +23,7 @@ pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
 mod schedule;
+mod scratch;
 pub mod self_update;
 pub mod service;
 pub(crate) mod setup_runner;
@@ -904,10 +906,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("drover-hk-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&tmp));
         let active_wt = tmp.join("demo/issue-10");
-        let done_wt = tmp.join("demo/issue-99");
+        let done_wt = housekeep::managed_worktree(&tmp, "demo", "issue-99")?;
         std::fs::create_dir_all(&active_wt)?;
-        std::fs::create_dir_all(&done_wt)?;
-        std::fs::write(done_wt.join("junk.txt"), "old")?;
 
         let store = Store::open_memory()?;
         store.queue_add("demo", 10, Some("Active"), None, "test")?;

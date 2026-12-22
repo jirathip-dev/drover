@@ -595,8 +595,7 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<()> {
 
 #[test]
 fn git_lab_ab_network_measures_real_base_and_head_har_captures() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("drv-git-ab-net-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("git-ab-net")?;
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
     let make_har = |n: usize| {
@@ -643,7 +642,6 @@ fn git_lab_ab_network_measures_real_base_and_head_har_captures() -> Result<()> {
         (4.0, 2.0, 2, 2)
     );
     drop(lab);
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -808,7 +806,7 @@ fn housekeep_prunes_completed_and_orphaned_har_dirs() -> Result<()> {
     let work_dir = std::env::temp_dir().join(format!("drv-har-hk-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&work_dir));
     let repo_dir = work_dir.join("demo");
-    std::fs::create_dir_all(repo_dir.join("issue-10"))?;
+    super::housekeep::managed_worktree(&work_dir, "demo", "issue-10")?;
     std::fs::create_dir_all(repo_dir.join("issue-10-har"))?;
     std::fs::write(repo_dir.join("issue-10-har/home.har"), "{}")?;
     std::fs::create_dir_all(repo_dir.join("issue-11-har"))?;

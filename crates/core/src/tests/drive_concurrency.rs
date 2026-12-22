@@ -291,15 +291,12 @@ impl GatedHarness {
 #[test]
 fn housekeep_allows_dispatch_after_scan_and_rechecks_ci_ownership() -> Result<()> {
     let h = GatedHarness::new("housekeep-ci", Config::default(), None)?;
-    h.ready_issue_one_for_checks()?;
+    let issue = h.host.create_issue("First", "Body 1", &[])?;
+    let pr = h.host.create_pr("First", "Fixes #1", "drover/issue-1", "staging")?;
+    h.svc.queue_add_from_pr("demo", issue.number, pr.number, "test")?;
     let cfg = h.svc.read_cfg()?;
-    let root = cfg.work_dir.join("demo");
-    let checkout = root.join("issue-1");
-    let base = root.join("issue-1-ratchet-base");
-    for dir in [&checkout, &base] {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("payload"), b"keep")?;
-    }
+    let checkout = super::housekeep::managed_worktree(&cfg.work_dir, "demo", "issue-1")?;
+    let base = super::housekeep::managed_worktree(&cfg.work_dir, "demo", "issue-1-ratchet-base")?;
     let host = h.host.clone();
     let peer = DroverService::with_components(
         (*cfg).clone(),

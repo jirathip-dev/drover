@@ -21,23 +21,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-/// A fresh, empty temp folder for test `name`.
-fn tmpdir(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("drv-parity-{}-{name}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
 /// Worktrees in one real folder; check runs fail, print a private name, and record the env they got.
 struct RecordingWorktree {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     check_env: Mutex<Vec<BTreeMap<String, String>>>,
 }
 
 impl WorktreeManager for RecordingWorktree {
     fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
+        Ok(self.dir.to_path_buf())
     }
 
     fn run_checks(&self, _cwd: &Path, _check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -52,7 +44,7 @@ impl WorktreeManager for RecordingWorktree {
     }
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
+        Ok(self.dir.to_path_buf())
     }
 }
 
@@ -146,7 +138,7 @@ fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, o
 /// issue comment drive posts never carry a private name.
 #[test]
 fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
-    let dir = tmpdir("private")?;
+    let dir = crate::scratch::ScratchDir::new("private")?;
     let worktrees = Arc::new(RecordingWorktree {
         dir,
         check_env: Mutex::new(Vec::new()),
@@ -209,7 +201,7 @@ fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
 
 #[test]
 fn lane_mcp_servers_copy_only_named_servers_in_acp_shape() -> Result<()> {
-    let dir = tmpdir("mcp")?;
+    let dir = crate::scratch::ScratchDir::new("mcp")?;
     let all = json!({"mcpServers": {
         "docs": {"command": "npx", "args": ["docs"], "env": {"K": "v"}},
         "web": {"type": "http", "url": "http://x", "headers": {"H": "h"}},

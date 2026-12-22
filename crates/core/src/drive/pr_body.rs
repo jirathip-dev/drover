@@ -424,12 +424,12 @@ mod tests {
     use crate::drive::DriveReport;
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
+    use crate::scratch::ScratchDir;
     use anyhow::Result;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    fn worktree(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-pr-body-{}-{name}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
+    fn worktree(name: &str) -> Result<ScratchDir> {
+        let dir = ScratchDir::new(name)?;
         std::fs::create_dir_all(dir.join(".drover"))?;
         std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
         Ok(dir)

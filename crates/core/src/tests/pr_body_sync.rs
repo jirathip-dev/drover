@@ -26,7 +26,7 @@ struct Seen {
 
 /// One real worktree folder; each check run passes and records what it saw.
 struct BodyWorktree {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     host: FakeHost,
     seen: Mutex<Vec<Seen>>,
     pass: AtomicBool,
@@ -36,7 +36,7 @@ struct BodyWorktree {
 
 impl WorktreeManager for BodyWorktree {
     fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
+        Ok(self.dir.to_path_buf())
     }
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -54,19 +54,18 @@ impl WorktreeManager for BodyWorktree {
     }
 
     fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
-        Some(self.dir.clone())
+        Some(self.dir.to_path_buf())
     }
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
+        Ok(self.dir.to_path_buf())
     }
 }
 
 /// A demo repo checked by `./.gatekeeper/run check`: issue #1's PR #2 is open with body `Fixes #1`, its impl lane
 /// done.
 fn setup(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<FakeLaneRunner>)> {
-    let dir = std::env::temp_dir().join(format!("drv-pr-body-sync-{}-{name}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = crate::scratch::ScratchDir::new(name)?;
     std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
     std::fs::create_dir_all(dir.join(".drover"))?;
     let host = FakeHost::new();
@@ -207,8 +206,7 @@ fn a_refused_push_keeps_the_lane_file_and_checks_the_live_body() -> Result<()> {
 /// as done, with a warning, not as an error.
 #[test]
 fn an_unstored_edit_event_is_a_warning() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drv-pr-body-sync-{}-unstored", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = crate::scratch::ScratchDir::new("unstored")?;
     let store = Store::open(&dir.join("drover.db"))?;
     let reader = store.reader()?.ok_or_else(|| anyhow!("no reader for a file store"))?;
     let host = FakeHost::new();
@@ -642,7 +640,12 @@ fn a_refused_body_written_again_is_pushed_once_the_host_accepts_edits() -> Resul
 #[test]
 fn an_errored_recheck_after_a_fix_runs_again() -> Result<()> {
     let (svc, host, worktrees, lanes) = failed_anvil("worker-error")?;
-    let svc = Arc::new(svc);
+    let svc = Arc::new(svc.with_drive_lock_for_test(worktrees.dir.join("drive.lock")));
+    let mut cfg = (*svc.read_cfg()?).clone();
+    cfg.work_dir = worktrees.dir.to_path_buf();
+    cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing repo"))?.heavy = true;
+    cfg.min_free_disk_gb = Some(0);
+    svc.replace_config(cfg.clone())?;
     let names: std::collections::BTreeSet<String> = ["demo".to_string()].into();
     svc.drive_now(Some("demo"), "test")?;
     finish(&lanes, "drv-demo-1-fix", "done")?;
@@ -650,6 +653,13 @@ fn an_errored_recheck_after_a_fix_runs_again() -> Result<()> {
     svc.drive_daemon(Some(&names), "test")?;
     svc.wait_check_worker();
     assert_eq!(seen(&worktrees)?.len(), 1, "the worker errored before the gate ran");
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    svc.replace_config(cfg.clone())?;
+    svc.drive_daemon(Some(&names), "test")?;
+    svc.wait_check_worker();
+    assert_eq!(seen(&worktrees)?.len(), 1, "low disk defers the retry");
+    cfg.min_free_disk_gb = Some(0);
+    svc.replace_config(cfg)?;
     host.with_state(|s| s.fail_commit_status = true)?;
     svc.drive_daemon(Some(&names), "test")?;
     svc.wait_check_worker();

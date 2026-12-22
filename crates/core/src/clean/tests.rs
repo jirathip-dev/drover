@@ -548,3 +548,40 @@ fn clean_holds_dirty_and_unpushed_claude_worktrees() -> Result<()> {
     drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
+
+#[test]
+fn worktree_hold_keeps_edits_hidden_by_index_flags() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("drv-clean-hidden-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    let origin = root.join("origin.git");
+    let wt = root.join("wt");
+    std::fs::create_dir_all(&origin)?;
+    std::fs::create_dir_all(&wt)?;
+    sh_git(&origin, &["init", "--bare", "-b", "staging"], &[])?;
+    sh_git(&wt, &["init", "-b", "staging"], &[])?;
+    sh_git(&wt, &["remote", "add", "origin", &origin.to_string_lossy()], &[])?;
+    std::fs::write(wt.join("a.txt"), "base\n")?;
+    std::fs::write(wt.join("b.txt"), "base\n")?;
+    sh_git(&wt, &["add", "."], &[])?;
+    sh_git(&wt, &["commit", "-m", "base"], &[])?;
+    sh_git(&wt, &["push", "origin", "staging"], &[])?;
+    assert_eq!(worktree_hold(&wt, None), None, "clean and pushed");
+
+    for (flag, file) in [("--assume-unchanged", "a.txt"), ("--skip-worktree", "b.txt")] {
+        sh_git(&wt, &["update-index", flag, file], &[])?;
+        std::fs::write(wt.join(file), "local edit\n")?;
+        let status = sh_git(&wt, &["status", "--porcelain"], &[])?;
+        assert!(status.trim().is_empty(), "git status hides the {flag} edit: {status:?}");
+        let hold = worktree_hold(&wt, None);
+        assert!(
+            hold.as_deref()
+                .is_some_and(|w| w.contains("assume-unchanged or skip-worktree")),
+            "{flag}: {hold:?}"
+        );
+        sh_git(&wt, &["update-index", &flag.replacen("--", "--no-", 1), file], &[])?;
+        sh_git(&wt, &["checkout", "--", file], &[])?;
+        assert_eq!(worktree_hold(&wt, None), None, "{flag} cleared");
+    }
+    drop(std::fs::remove_dir_all(&root));
+    Ok(())
+}

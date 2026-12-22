@@ -82,6 +82,21 @@ fn init_bare_with_commit(_root: &Path, bare: &Path) -> Result<()> {
     super::copy_dir_all(tpl_bare, bare)
 }
 
+/// Seed a real registered, clean and pushed worktree so destructive housekeeping tests exercise ownership.
+pub(super) fn managed_worktree(work: &Path, repo: &str, name: &str) -> Result<PathBuf> {
+    let bare = work.join(repo).join("repo.git");
+    if !bare.exists() {
+        std::fs::create_dir_all(work.join(repo))?;
+        init_bare_with_commit(&work.join(".seed"), &bare)?;
+    }
+    let wt = work.join(repo).join(name);
+    sh_git(
+        &bare,
+        &["worktree", "add", "--detach", &wt.to_string_lossy(), "origin/staging"],
+    )?;
+    Ok(wt)
+}
+
 fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
     let claude_wts = bare.join(".claude/worktrees");
     std::fs::create_dir_all(&claude_wts)?;
@@ -271,9 +286,7 @@ fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
     drop(std::fs::remove_dir_all(&tmp));
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
-    let completed_issue = work.join("demo/issue-99");
-    std::fs::create_dir_all(&completed_issue)?;
-    init_bare_with_commit(&tmp, &bare)?;
+    let completed_issue = managed_worktree(&work, "demo", "issue-99")?;
 
     let in_use = add_claude_worktree(&bare, "agent-in-use")?;
 
@@ -308,16 +321,20 @@ fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
         in_use.exists(),
         "shed outage must not remove subagent worktrees under repo.git/.claude/worktrees"
     );
-    assert_eq!(outage_rep.removed_worktrees, vec!["demo/issue-99".to_string()]);
-    assert!(!completed_issue.exists(), "completed issue worktree still pruned");
+    assert_eq!(outage_rep.removed_worktrees, Vec::<String>::new());
+    assert!(completed_issue.exists(), "no issue eviction without the Shed inventory");
 
     // Once shed recovers with no live lanes, the orphaned subagent worktree is pruned normally.
     lanes.with_state(|s| s.fail_list = false)?;
     let recovered_rep = svc.housekeep("test")?;
     assert_eq!(
         recovered_rep.removed_worktrees,
-        vec!["demo/repo.git/.claude/worktrees/agent-in-use".to_string()]
+        vec![
+            "demo/issue-99".to_string(),
+            "demo/repo.git/.claude/worktrees/agent-in-use".to_string()
+        ]
     );
+    assert!(!completed_issue.exists());
     assert!(!in_use.exists());
 
     drop(std::fs::remove_dir_all(&tmp));
@@ -685,5 +702,527 @@ fn disk_warning_parses_df_and_emits_only_above_85_percent() -> Result<()> {
         ev.data.get("available_bytes").and_then(serde_json::Value::as_u64),
         Some(140)
     );
+    Ok(())
+}
+
+fn sweep_time() -> SystemTime {
+    fake_now() + Duration::from_secs(3600)
+}
+
+fn disk_fixture(root: &Path) -> Config {
+    Config {
+        work_dir: root.join("work"),
+        repo: BTreeMap::from([("demo".into(), RepoConfig::default())]),
+        derived_data_max_age_hours: 0,
+        ..Config::default()
+    }
+}
+
+fn cache_fixture(cfg: &Config, name: &str) -> Result<PathBuf> {
+    let wt = managed_worktree(&cfg.work_dir, "demo", name)?;
+    let profile = wt.join("target/debug");
+    let cache = profile.join("incremental");
+    let session = cache.join("app-abc/s-xyz");
+    std::fs::create_dir_all(&session)?;
+    std::fs::write(profile.join(".cargo-lock"), "")?;
+    std::fs::write(profile.join("libapp.rlib"), "reuse")?;
+    std::fs::create_dir_all(wt.join("target/gatekeeper"))?;
+    std::fs::write(wt.join("target/gatekeeper/report.json"), "keep")?;
+    std::fs::write(cache.join("app-abc/s-xyz.lock"), "")?;
+    std::fs::write(session.join("one.o"), "compiled")?;
+    std::fs::write(session.join("dep-graph.bin"), "graph")?;
+    set_tree_mtime(&cache, fake_now())?;
+    Ok(wt)
+}
+
+fn space(gib: u64) -> DiskUsage {
+    DiskUsage {
+        available_bytes: gib << 30,
+        total_bytes: 500 << 30,
+        used_pct: 95,
+    }
+}
+
+#[test]
+fn reserve_rechecks_the_volume_and_stops_after_the_oldest_safe_cache() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-reserve")?;
+    let mut cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let older = cache_fixture(&cfg, "issue-2")?;
+    let newer = cache_fixture(&cfg, "issue-1")?;
+    set_mtime(
+        &newer.join("target/debug/incremental"),
+        fake_now() + Duration::from_secs(1),
+    )?;
+    let mut readings = [31, 32].into_iter();
+    set_mtime(
+        &older.join("target/debug/incremental/app-abc/s-xyz/one.o"),
+        sweep_time() - Duration::from_secs(301),
+    )?;
+    let result = crate::disk::reclaim(&cfg, db, || Some(vec![]), || readings.next().map(space), sweep_time());
+    assert_eq!(result.removed, ["demo/issue-2/target/debug/incremental"]);
+    assert_eq!(result.wait, None);
+    assert!(readings.next().is_none());
+    assert!(!older.join("target/debug/incremental").exists());
+    assert_eq!(
+        std::fs::read_to_string(older.join("target/gatekeeper/report.json"))?,
+        "keep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(older.join("target/debug/libapp.rlib"))?,
+        "reuse"
+    );
+    assert!(newer.join("target/debug/incremental").exists());
+    let probe = || {
+        Some(DiskUsage {
+            total_bytes: 10 << 30,
+            ..space(1)
+        })
+    };
+    assert!(crate::disk::reclaim(&cfg, db, || None, probe, sweep_time())
+        .wait
+        .is_none());
+    cfg.min_free_disk_gb = Some(2);
+    let no_lanes = crate::disk::reclaim(&cfg, db, || None, probe, sweep_time());
+    assert!(no_lanes.wait.is_some_and(|s| s.contains("inventory unavailable")));
+    assert!(newer.join("target/debug/incremental").exists());
+    let mut missed = [space(1)].into_iter();
+    let lost = crate::disk::reclaim(&cfg, db, || Some(vec![]), || missed.next(), sweep_time());
+    assert_eq!(lost.removed.len(), 1);
+    assert!(lost.wait.is_some_and(|s| s.contains("cannot recheck")));
+    assert!(crate::disk::reclaim(&cfg, db, || None, || None, sweep_time())
+        .wait
+        .is_some());
+    cfg.min_free_disk_gb = Some(0);
+    assert!(crate::disk::reclaim(&cfg, db, || None, || None, sweep_time())
+        .wait
+        .is_none());
+    Ok(())
+}
+
+#[test]
+fn pressure_keeps_a_locked_rustc_session() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("pressure-rustc-session")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = cache_fixture(&cfg, "issue-3")?;
+    let cache = wt.join("target/debug/incremental");
+    let marker = cache.join("app-abc/s-xyz.lock");
+    let lock = std::fs::File::open(&marker)?;
+    lock.try_lock()?;
+    let reclaim = || crate::disk::reclaim(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    assert_eq!(reclaim().removed, Vec::<String>::new());
+    assert!(marker.is_file() && cache.join("app-abc/s-xyz/one.o").is_file());
+    lock.unlock()?;
+    assert_eq!(reclaim().removed.len(), 1);
+    assert!(!cache.exists());
+    Ok(())
+}
+
+#[test]
+fn pressure_keeps_debug_while_a_sibling_builds() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("pressure-other-profile")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = cache_fixture(&cfg, "issue-3")?;
+    let cache = wt.join("target/debug/incremental");
+    let reclaim = || crate::disk::reclaim(&cfg, db, || Some(vec![]), || Some(space(1)), sweep_time());
+    for profile in ["release", "aarch64-apple-darwin/bench"] {
+        let sibling = wt.join("target").join(profile);
+        std::fs::create_dir_all(&sibling)?;
+        let lock = std::fs::File::create(sibling.join(".cargo-build-lock"))?;
+        lock.try_lock()?;
+        assert_eq!(reclaim().removed, Vec::<String>::new());
+        assert!(cache.is_dir());
+        lock.unlock()?;
+    }
+    assert_eq!(reclaim().removed.len(), 1);
+    assert!(!cache.exists());
+    Ok(())
+}
+
+#[test]
+fn checkout_reclamation_holds_every_build_lock_until_drop() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("all-checkout-locks")?;
+    let cfg = disk_fixture(&tmp);
+    let wt = cache_fixture(&cfg, "issue-3")?;
+    let release = wt.join("target/release");
+    std::fs::create_dir_all(&release)?;
+    let build = std::fs::File::create(release.join(".cargo-artifact-lock"))?;
+    let session = std::fs::File::open(wt.join("target/debug/incremental/app-abc/s-xyz.lock"))?;
+    let held = crate::disk::checkout_locks(&wt).ok_or_else(|| anyhow::anyhow!("idle checkout refused"))?;
+    assert!(matches!(build.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    assert!(matches!(session.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(held);
+    build.try_lock()?;
+    session.try_lock()?;
+    Ok(())
+}
+
+#[test]
+fn disk_pressure_keeps_busy_or_unverified_outputs() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-protect")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let db = crate::db::StoreAccess::Direct(&store);
+    let wt = cache_fixture(&cfg, "issue-3")?;
+    let cache = wt.join("target/debug/incremental");
+    let assert_kept = |paths| {
+        let result = crate::disk::reclaim(&cfg, db, || Some(paths), || Some(space(1)), sweep_time());
+        assert!(result.wait.is_some() && result.removed.is_empty() && cache.exists());
+    };
+    assert_kept(vec![wt.join("src")]);
+    let sleeping = crate::model::LaneInfo {
+        state: "asleep".into(),
+        repo: Some("demo".into()),
+        issue: Some(3),
+        ..crate::model::LaneInfo::default()
+    };
+    assert_kept(crate::disk::lane_paths(&cfg.work_dir, [&sleeping].into_iter()));
+    for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+        let lock = std::fs::File::create(wt.join("target/debug").join(name))?;
+        lock.try_lock()?;
+        assert_kept(vec![]);
+    }
+    set_mtime(
+        &cache.join("app-abc/s-xyz/one.o"),
+        sweep_time() - Duration::from_secs(300),
+    )?;
+    assert_kept(vec![]);
+    let unexpected = cache.join("app-abc/s-xyz/report.json");
+    std::fs::write(&unexpected, "keep")?;
+    set_tree_mtime(&cache, fake_now())?;
+    assert_kept(vec![]);
+    std::fs::remove_file(unexpected)?;
+    set_tree_mtime(&cache, fake_now())?;
+    std::fs::write(wt.join("README.md"), "local")?;
+    assert_kept(vec![]);
+    sh_git(&wt, &["commit", "-am", "local"])?;
+    assert_kept(vec![]);
+    sh_git(&wt, &["checkout", "--detach", "origin/staging"])?;
+    sh_git(&wt, &["add", "-f", "target/debug/incremental/app-abc/s-xyz/one.o"])?;
+    sh_git(&wt, &["commit", "-m", "track compiler file"])?;
+    sh_git(&wt, &["update-ref", "refs/remotes/origin/fixture", "HEAD"])?;
+    assert_kept(vec![]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn pressure_skips_linked_targets_and_links_inside_the_cache() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = crate::scratch::ScratchDir::new("disk-links")?;
+    let cfg = disk_fixture(&tmp);
+    let store = Store::open_memory()?;
+    let wt = cache_fixture(&cfg, "issue-1")?;
+    let other = cache_fixture(&cfg, "issue-2")?;
+    let shared = tmp.join("shared");
+    std::fs::rename(wt.join("target"), &shared)?;
+    symlink(&shared, wt.join("target"))?;
+    let cache = other.join("target/debug/incremental");
+    symlink(&shared, cache.join("app-abc/s-xyz/other.o"))?;
+    set_tree_mtime(&cache, fake_now())?;
+    let result = crate::disk::reclaim(
+        &cfg,
+        crate::db::StoreAccess::Direct(&store),
+        || Some(vec![]),
+        || Some(space(1)),
+        sweep_time(),
+    );
+    assert!(result.wait.is_some() && result.removed.is_empty());
+    assert!(shared.join("debug/incremental").exists() && cache.exists());
+    Ok(())
+}
+
+#[test]
+fn housekeep_defers_to_drive_and_protects_both_sides_of_a_ratchet() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-drive")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    let wt = cache_fixture(&cfg, "issue-7")?;
+    let base = cache_fixture(&cfg, "issue-7-ratchet-base")?;
+    let lock_path = tmp.join("drive.lock");
+    let lock = std::fs::File::create(&lock_path)?;
+    lock.try_lock()?;
+    let lanes = Arc::new(FakeLaneRunner::new());
+    let svc = DroverService::with_components(
+        cfg.clone(),
+        Store::open_memory()?,
+        lanes,
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    )
+    .with_drive_lock_for_test(lock_path);
+    let held = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert!(held.removed_worktrees.is_empty() && held.removed_caches.is_empty());
+    drop(lock);
+    let held = ops::housekeep(&cfg, &Store::open_memory()?, &[wt.join("src")], "test")?;
+    assert!(held.removed_worktrees.is_empty() && held.removed_caches.is_empty());
+    for dir in [&wt, &base] {
+        assert!(dir.join("target/debug/incremental").exists());
+    }
+    let command = std::fs::File::open(wt.join("target/debug/.cargo-lock"))?;
+    command.try_lock()?;
+    let held = svc.housekeep("test")?;
+    assert!(wt.join("target/debug/incremental").exists());
+    assert!(!base.exists());
+    assert_eq!(held.removed_worktrees, ["demo/issue-7-ratchet-base"]);
+    drop(command);
+    let done = svc.housekeep("test")?;
+    assert_eq!(done.removed_worktrees, ["demo/issue-7"]);
+    assert!(!wt.exists() && !base.exists());
+    Ok(())
+}
+
+#[test]
+fn housekeep_holds_local_work_on_both_orphan_and_budget_paths() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-holds")?;
+    let cfg = disk_fixture(&tmp);
+    let dirty = managed_worktree(&cfg.work_dir, "demo", "issue-5")?;
+    std::fs::write(dirty.join("untracked"), "local")?;
+    let unpushed = managed_worktree(&cfg.work_dir, "demo", "issue-3-ratchet-base")?;
+    sh_git(&unpushed, &["commit", "--allow-empty", "-m", "local"])?;
+    let active = managed_worktree(&cfg.work_dir, "demo", "issue-4")?;
+    let job = managed_worktree(&cfg.work_dir, "demo", "job-audit")?;
+    std::fs::write(active.join("README.md"), "local")?;
+    sh_git(&job, &["commit", "--allow-empty", "-m", "local"])?;
+    let unknown = cfg.work_dir.join("demo/issue-33");
+    std::fs::create_dir_all(&unknown)?;
+    let store = Store::open_memory()?;
+    store.queue_add("demo", 4, None, None, "test")?;
+    let svc = DroverService::with_components(
+        cfg,
+        store,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    );
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.held.len(), 5, "{report:?}");
+    assert_eq!(report.removed_worktrees, Vec::<String>::new());
+    for wt in [dirty, unpushed, active, job, unknown] {
+        assert!(wt.exists(), "lost {}", wt.display());
+    }
+    Ok(())
+}
+
+#[test]
+fn pressure_respects_registered_lanes_and_shared_target_overrides() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-external")?;
+    let mut cfg = disk_fixture(&tmp);
+    let wt = cache_fixture(&cfg, "issue-14")?;
+    let store = Store::open_memory()?;
+    store.queue_add("demo", 14, None, None, "test")?;
+    let mut row = store
+        .queue_get("demo", 14)?
+        .ok_or_else(|| anyhow!("missing queue row"))?;
+    row.lane = Some("drv-demo-14-impl".into());
+    assert!(store.queue_save_drive(&row)?);
+    let sweep = |config: &Config| {
+        crate::disk::reclaim(
+            config,
+            crate::db::StoreAccess::Direct(&store),
+            || Some(vec![]),
+            || Some(space(1)),
+            sweep_time(),
+        )
+    };
+    assert!(sweep(&cfg).wait.is_some());
+    assert!(wt.join("target/debug/incremental").exists());
+    row.lane = None;
+    assert!(store.queue_save_drive(&row)?);
+    let repo = cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing demo repo"))?;
+    repo.env.insert("CARGO_TARGET_DIR".into(), "shared".into());
+    assert!(sweep(&cfg).wait.is_some());
+    assert!(wt.join("target/debug/incremental").exists());
+    cfg.repo.insert("demo".into(), RepoConfig::default());
+    assert_eq!(sweep(&cfg).removed, ["demo/issue-14/target/debug/incremental"]);
+    Ok(())
+}
+
+fn budget_service(cfg: Config, store: Store) -> DroverService {
+    DroverService::with_components(
+        cfg,
+        store,
+        Arc::new(FakeLaneRunner::new()),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    )
+}
+
+#[test]
+fn eviction_waits_for_a_release_or_cross_target_build() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-release")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let wt = managed_worktree(&cfg.work_dir, "demo", "job-audit")?;
+    let svc = budget_service(cfg, Store::open_memory()?);
+    for profile in ["target/release", "target/wasm32-unknown-unknown/bench"] {
+        std::fs::create_dir_all(wt.join(profile))?;
+        let lock = wt.join(profile).join(".cargo-lock");
+        std::fs::write(&lock, "")?;
+        let build = std::fs::File::open(&lock)?;
+        build.try_lock()?;
+        let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+        assert!(report.removed_worktrees.is_empty(), "{profile}: {report:?}");
+        assert!(wt.exists(), "{profile} build lost its checkout");
+        drop(build);
+        std::fs::remove_dir_all(wt.join("target"))?;
+    }
+    std::fs::create_dir_all(wt.join("target/release"))?;
+    std::fs::write(wt.join("target/release/.cargo-lock"), "")?;
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
+    assert!(!wt.exists());
+    Ok(())
+}
+
+#[test]
+fn eviction_waits_for_a_nested_cargo_build_without_a_root_target() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-nested")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let wt = managed_worktree(&cfg.work_dir, "demo", "job-nested")?;
+    let svc = budget_service(cfg, Store::open_memory()?);
+    let profile = wt.join("backend/target/debug");
+    std::fs::create_dir_all(&profile)?;
+    std::fs::write(profile.join(".cargo-lock"), "")?;
+    assert!(!wt.join("target").exists());
+    let build = std::fs::File::open(profile.join(".cargo-lock"))?;
+    build.try_lock()?;
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert!(report.removed_worktrees.is_empty(), "{report:?}");
+    assert!(
+        profile.join(".cargo-lock").is_file(),
+        "the nested build lost its checkout"
+    );
+    drop(build);
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
+    assert!(!wt.exists());
+    Ok(())
+}
+
+#[test]
+fn issue_eviction_rechecks_unpublished_commits_after_the_scan() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-issue-race")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let wt = managed_worktree(&cfg.work_dir, "demo", "issue-8")?;
+    let svc = budget_service(cfg, Store::open_memory()?);
+    let report = svc.housekeep_with_budget_for_test(
+        "test",
+        1,
+        &mut |claim| {
+            if claim == wt {
+                drop(sh_git(claim, &["commit", "--allow-empty", "-m", "unpublished"]));
+            }
+        },
+        &mut |_| {},
+    )?;
+    assert!(report.removed_worktrees.is_empty(), "{report:?}");
+    assert_eq!(sh_git(&wt, &["log", "-1", "--format=%s"])?.trim(), "unpublished");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_profile_with_an_external_build_protects_the_whole_checkout() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-linked-profile")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let wt = managed_worktree(&cfg.work_dir, "demo", "issue-5")?;
+    let build = tmp.join("private-output");
+    std::fs::create_dir_all(&build)?;
+    std::fs::create_dir_all(wt.join("target"))?;
+    std::os::unix::fs::symlink(&build, wt.join("target/release"))?;
+    let file = std::fs::File::create(build.join(".cargo-lock"))?;
+    file.try_lock()?;
+    let svc = budget_service(cfg, Store::open_memory()?);
+    let report = svc.housekeep("test")?;
+    assert_eq!(report.removed_worktrees, Vec::<String>::new());
+    assert!(wt.exists() && build.join(".cargo-lock").exists());
+    Ok(())
+}
+
+#[test]
+fn job_eviction_rechecks_git_after_claiming_the_worktree() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-job-race")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let wt = managed_worktree(&cfg.work_dir, "demo", "job-audit")?;
+    let svc = budget_service(cfg, Store::open_memory()?);
+    let job = wt.clone();
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |claimed| {
+        if claimed == job {
+            drop(sh_git(claimed, &["commit", "--allow-empty", "-m", "late job commit"]));
+        }
+    })?;
+    assert!(report.removed_worktrees.is_empty(), "{report:?}");
+    assert_eq!(sh_git(&wt, &["log", "-1", "--format=%s"])?.trim(), "late job commit");
+    Ok(())
+}
+
+#[test]
+fn budget_trim_counts_sibling_captures_freed_with_a_checkout() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-budget-har")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let older = managed_worktree(&cfg.work_dir, "demo", "issue-1")?;
+    let newer = managed_worktree(&cfg.work_dir, "demo", "issue-2")?;
+    let har = cfg.work_dir.join("demo/issue-1-har");
+    std::fs::create_dir_all(&har)?;
+    std::fs::write(har.join("capture.har"), vec![0_u8; 4 << 20])?;
+    set_mtime(&older, fake_now())?;
+    set_mtime(&newer, fake_now() + Duration::from_secs(60))?;
+    let store = Store::open_memory()?;
+    store.queue_add("demo", 1, None, None, "test")?;
+    store.queue_add("demo", 2, None, None, "test")?;
+    let budget = ops::dir_size_bytes(&cfg.work_dir).saturating_sub(2 << 20);
+    let svc = budget_service(cfg, store);
+    let report = svc.housekeep_with_budget_for_test("test", budget, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
+    assert!(!older.exists() && !har.exists());
+    assert!(newer.exists(), "evicted past the budget");
+    assert!(report.bytes_after <= budget);
+    Ok(())
+}
+
+#[test]
+fn housekeeping_reports_the_disk_wait_from_the_final_free_space() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("disk-settle")?;
+    let now = fake_now();
+    let dd = tmp.join("DerivedData");
+    let cfg = Config {
+        work_dir: tmp.join("work"),
+        derived_data_max_age_hours: 24,
+        derived_data_dir: Some(dd.clone()),
+        ..Config::default()
+    };
+    let store = Store::open_memory()?;
+    // Only DerivedData cleanup frees space here: the cache pass finds nothing and reports a wait.
+    for (last, expect) in [
+        (Some(space(100)), None),
+        (
+            Some(space(2)),
+            Some("low disk space: 2048 MiB free, 32768 MiB reserved; no more safe idle caches"),
+        ),
+        (
+            None,
+            Some("low disk space: 1024 MiB free, 32768 MiB reserved; no more safe idle caches"),
+        ),
+    ] {
+        let old_app = dd.join("OldApp-aaa");
+        std::fs::create_dir_all(&old_app)?;
+        set_mtime(&old_app, now - Duration::from_hours(48))?;
+        let mut readings = vec![last, Some(space(1))];
+        let rep = ops::housekeep_probed(&cfg, &store, Some(&[]), "test", now, &mut || readings.pop().flatten())?;
+        assert_eq!(rep.removed_derived_data, ["OldApp-aaa"]);
+        assert!(readings.is_empty(), "measured before and after cleanup");
+        assert_eq!(rep.disk_wait.as_deref(), expect, "final reading {last:?}");
+    }
     Ok(())
 }

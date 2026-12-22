@@ -2459,6 +2459,7 @@ pub fn drive_repo(
         LaneAccounts::default(),
         &mut DriveTurn::default(),
         None,
+        &mut || None,
         &mut opened_asks,
         None,
     )?
@@ -2629,6 +2630,7 @@ pub(crate) fn drive_repo_with_context(
     accounts: LaneAccounts<'_>,
     turn: &mut DriveTurn,
     mut heavy: Option<&mut HeavySlots>,
+    disk_wait: &mut dyn FnMut() -> Option<String>,
     opened_asks: &mut Vec<AskRecord>,
     open_prs_out: Option<&mut Option<Vec<HostPr>>>,
 ) -> Result<Option<DriveReport>> {
@@ -3205,7 +3207,13 @@ pub(crate) fn drive_repo_with_context(
             None => decided,
         };
         turn.waiting.heavy |= gated_by_heavy_build;
-        match turn.serial_gate(action) {
+        let action = turn.serial_gate(action);
+        let action = if heavy.is_some() && action_needs_slot(&action) {
+            disk_wait().map_or(action, |reason| FlowAction::Wait { reason })
+        } else {
+            action
+        };
+        match action {
             FlowAction::Wait { reason } => {
                 update_wait_heavy_bypasses(
                     entry,
@@ -3506,6 +3514,16 @@ pub(crate) fn drive_repo_with_context(
                         store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                     }
                     continue;
+                }
+                if heavy.is_some() {
+                    if let Some(reason) = disk_wait() {
+                        if !checks::is_errored(entry) && entry.waiting.as_ref() != Some(&reason) {
+                            entry.waiting = Some(reason);
+                            entry.updated_at = Store::now_ts();
+                            store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
+                        }
+                        continue;
+                    }
                 }
                 yield_after_check = heavy.as_deref().is_some_and(HeavySlots::allows_overflow);
                 let consumed_overflow_check = heavy.as_deref_mut().is_some_and(HeavySlots::record_check_run);
@@ -3864,8 +3882,20 @@ pub(crate) fn drive_repo_with_context(
                 if let Err(err) = host.merge_pr(pr_number, &grant) {
                     // A merge already failed and is waiting for a slot: the retry each tick is not news, so it
                     // logs nothing until the issue moves on.
-                    let wait = if turn.serial_busy { SERIAL_WAIT } else { HEAVY_WAIT };
-                    let already_waiting = entry.waiting.as_deref() == Some(wait);
+                    let wait = if turn.serial_busy {
+                        turn.waiting.serial = true;
+                        Some(SERIAL_WAIT.to_string())
+                    } else if heavy.as_deref().is_some_and(|slots| !slots.free()) {
+                        turn.waiting.heavy = true;
+                        Some(HEAVY_WAIT.to_string())
+                    } else if heavy.is_some() {
+                        disk_wait()
+                    } else {
+                        None
+                    };
+                    let already_waiting = entry.waiting.as_deref().is_some_and(|reason| {
+                        matches!(reason, HEAVY_WAIT | SERIAL_WAIT) || crate::disk::is_disk_wait(reason)
+                    });
                     let msg = format!("{err:#}");
                     if !already_waiting {
                         store.with(|s| {
@@ -3878,12 +3908,10 @@ pub(crate) fn drive_repo_with_context(
                             )
                         })?;
                     }
-                    if turn.serial_busy || heavy.as_deref().is_some_and(|slots| !slots.free()) {
-                        turn.waiting.serial |= turn.serial_busy;
-                        turn.waiting.heavy |= !turn.serial_busy;
+                    if let Some(wait) = wait {
                         // The merge is retried next tick; the rebase lane waits for a slot like any fix lane.
-                        if !already_waiting {
-                            entry.waiting = Some(wait.into());
+                        if entry.waiting.as_ref() != Some(&wait) {
+                            entry.waiting = Some(wait.clone());
                             entry.updated_at = Store::now_ts();
                             if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
                                 report.actions.push(format!(

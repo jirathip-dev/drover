@@ -1868,7 +1868,7 @@ impl DroverService {
             if !rcfg.paused || only.is_some_and(|r| r != name) || !listed.iter().any(|l| paused_candidate(l, name)) {
                 continue;
             }
-            if let Err(e) = self.drive_one(&cfg, name, rcfg, &mut DriveTurn::default(), None, actor) {
+            if let Err(e) = self.drive_one(&cfg, name, rcfg, &mut DriveTurn::default(), None, &mut || None, actor) {
                 drop(self.append_event(
                     name,
                     None,
@@ -1887,6 +1887,7 @@ impl DroverService {
         cfg: &RepoConfig,
         turn: &mut DriveTurn,
         heavy: Option<&mut HeavySlots>,
+        disk_wait: &mut dyn FnMut() -> Option<String>,
         actor: &str,
     ) -> Result<Option<DriveReport>> {
         let host = self.host(name)?;
@@ -1910,6 +1911,7 @@ impl DroverService {
             },
             turn,
             heavy,
+            disk_wait,
             &mut opened,
             Some(&mut open_prs_snapshot),
         );
@@ -1948,7 +1950,7 @@ impl DroverService {
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         // Held until return: a concurrent `drover drive` and daemon tick take turns instead of racing.
-        let _drive_guard = self.drive_guard()?;
+        let drive_guard = self.drive_guard()?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
             cfg_all.repo(name)?;
@@ -1967,6 +1969,7 @@ impl DroverService {
         let mut turns: VecDeque<_> = order.into_iter().map(|name| (name, DriveTurn::default())).collect();
         let mut reports = Vec::with_capacity(turns.len());
         let mut checks = VecDeque::new();
+        let mut disk_wait = self.drive_disk_gate(&cfg_all, actor, drive_guard.is_some());
         while !turns.is_empty() || !checks.is_empty() {
             if turns.is_empty() {
                 turns = std::mem::take(&mut checks);
@@ -1982,7 +1985,7 @@ impl DroverService {
             turn.background = daemon.is_some();
             turn.checking.clone_from(&active);
             turn.retry_cursor = self.ci.retry_cursor(name);
-            let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule);
+            let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
             if let (Some(svc), Some(check)) = (daemon, turn.request.take()) {
                 match svc.launch_check(check, cfg, actor, &mut budget.heavy) {
                     Ok(claim) => active = Some(claim),
@@ -1996,18 +1999,33 @@ impl DroverService {
                     reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
                 }
                 Ok(_) => {}
-                Err(err) => {
-                    drop(self.append_event(
-                        name,
-                        None,
-                        "drive-error",
-                        actor,
-                        &serde_json::json!({ "error": format!("{err:#}") }),
-                    ));
-                }
+                Err(err) => self.record_drive_error(name, actor, &err),
             }
         }
+        // Also check on a harvest-only tick, after synchronous checks and completed build lanes.
+        drop(disk_wait());
         Ok(reports)
+    }
+
+    fn record_drive_error(&self, name: &str, actor: &str, error: &anyhow::Error) {
+        let detail = serde_json::json!({ "error": format!("{error:#}") });
+        drop(self.append_event(name, None, "drive-error", actor, &detail));
+    }
+
+    /// Recheck free space at each admission. A failed sweep holds the rest of this tick only.
+    fn drive_disk_gate<'a>(
+        &'a self,
+        cfg: &'a Config,
+        actor: &'a str,
+        locked: bool,
+    ) -> impl FnMut() -> Option<String> + 'a {
+        let mut blocked = None;
+        move || {
+            if locked && blocked.is_none() {
+                blocked = self.maintain_disk(cfg, actor).wait;
+            }
+            blocked.clone()
+        }
     }
 
     /// Account for each real grant before considering another repo, even if a
@@ -2020,6 +2038,7 @@ impl DroverService {
         turn: &mut DriveTurn,
         budget: &mut DriveBudget,
         schedule: &Schedule,
+        disk_wait: &mut dyn FnMut() -> Option<String>,
     ) -> Result<Option<DriveReport>> {
         let cfg = cfg_all.repo(name)?;
         let DriveBudget {
@@ -2029,7 +2048,15 @@ impl DroverService {
         turn.serial_busy = cfg.serial.iter().any(|lk| held_serial.contains(lk));
         let (builds, checks) = heavy_slots.grants();
         turn.spawned = false;
-        let rep = self.drive_one(cfg_all, name, cfg, turn, cfg.heavy.then_some(heavy_slots), actor);
+        let rep = self.drive_one(
+            cfg_all,
+            name,
+            cfg,
+            turn,
+            cfg.heavy.then_some(heavy_slots),
+            disk_wait,
+            actor,
+        );
         let claimed_serial = turn.spawned && !cfg.serial.is_empty();
         if claimed_serial {
             held_serial.extend(cfg.serial.iter().cloned());
@@ -2287,6 +2314,19 @@ impl DroverService {
         self.housekeep_with_budget_and_hook(actor, None, &mut |_| {}, &mut |_| {})
     }
 
+    fn protected_paths(&self, cfg: &Config) -> Option<Vec<PathBuf>> {
+        let lanes = self.lanes.list_lanes(None).ok()?;
+        let mut paths = crate::disk::lane_paths(&cfg.work_dir, lanes.iter());
+        paths.extend(self.checking_paths()?);
+        let jobs = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
+        paths.extend(jobs.protected_worktree_paths(&cfg.work_dir));
+        Some(paths)
+    }
+
+    fn maintain_disk(&self, cfg: &Config, actor: &str) -> crate::disk::Pressure {
+        crate::disk::maintain(cfg, self.store_access(), actor, || self.protected_paths(cfg))
+    }
+
     fn housekeeping_inventory(&self, actor: &str) -> Result<(u64, Option<Vec<PathBuf>>, Vec<String>)> {
         let lane_guard = self.lock_job_lanes();
         let gen_at_list = self.job_lane_gen.load(Ordering::Acquire);
@@ -2295,12 +2335,27 @@ impl DroverService {
         };
         let harvested = self.harvest_listed_job_lanes_locked(&lane_guard, &listed, actor)?;
         let harvested_set: HashSet<&str> = harvested.iter().map(String::as_str).collect();
-        let cwds = listed
-            .iter()
-            .filter(|l| l.is_live() && !l.cwd.is_empty() && !harvested_set.contains(l.name.as_str()))
-            .map(|l| PathBuf::from(&l.cwd))
-            .collect();
+        let Some(checking) = self.checking_paths() else {
+            return Ok((gen_at_list, None, harvested));
+        };
+        let mut cwds = crate::disk::lane_paths(
+            &self.read_cfg()?.work_dir,
+            listed.iter().filter(|l| !harvested_set.contains(l.name.as_str())),
+        );
+        cwds.extend(checking);
         Ok((gen_at_list, Some(cwds), harvested))
+    }
+
+    /// The background check's checkout. Its ratchet base counts as the same work.
+    fn checking_paths(&self) -> Option<Vec<PathBuf>> {
+        let claim = self.ci.current().ok()?;
+        let work_dir = &self.read_cfg().ok()?.work_dir;
+        Some(
+            claim
+                .map(|c| work_dir.join(&c.repo).join(format!("issue-{}", c.issue)))
+                .into_iter()
+                .collect(),
+        )
     }
 
     fn housekeep_with_budget_and_hook(
@@ -2312,6 +2367,12 @@ impl DroverService {
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
+        let pressure = if let Ok(_guard) = self.maintenance_guard() {
+            self.maintain_disk(&cfg_all, actor)
+        } else {
+            live_shed_cwds = None;
+            crate::disk::Pressure::default()
+        };
         // This snapshot is only a scan optimization. Recheck ownership at each mutation.
         let initial_live_cwds: Option<Vec<PathBuf>> = live_shed_cwds.as_ref().map(|shed_cwds| {
             let mut cwds = shed_cwds.clone();
@@ -2333,7 +2394,8 @@ impl DroverService {
                 return false;
             };
             on_during_evict(wt_path);
-            crate::ops::remove_worktree_dir(base_clone, wt_path)
+            // A job may have started, committed and finished since the budget pass checked it.
+            crate::clean::worktree_hold(wt_path, None).is_none() && crate::ops::evict_idle_worktree(base_clone, wt_path)
         };
         let mut rep = crate::ops::housekeep_with_access(
             &cfg_all,
@@ -2343,6 +2405,8 @@ impl DroverService {
             &mut evict,
             actor,
         )?;
+        rep.removed_caches = pressure.removed;
+        rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || crate::ops::disk_usage(&cfg_all.work_dir));
         rep.harvested_job_lanes = harvested;
         if cfg_all.repo.values().any(|r| r.paused) {
             self.harvest_paused(None, actor);
@@ -2359,46 +2423,39 @@ impl DroverService {
             return Ok(false);
         };
         let _guard = self.maintenance_guard()?;
-        let owner = match kind {
-            Eviction::Har(issue) => root.join(format!("issue-{issue}")),
-            _ => path.to_path_buf(),
-        };
-        let claim = self.ci.current()?.filter(|claim| claim.repo == repo);
-        let checkout = claim.as_ref().map(|c| root.join(format!("issue-{}", c.issue)));
-        if let Some(c) = &claim {
-            if checkout.as_ref() == Some(&owner) || owner == root.join(format!("issue-{}-ratchet-base", c.issue)) {
-                return Ok(false);
-            }
+        let cfg = self.read_cfg()?;
+        if cfg.work_dir.join(repo) != root || !crate::disk::real_dir(root) || !crate::disk::real_dir(path) {
+            return Ok(false);
         }
-        let orphan = matches!(kind, Eviction::Orphan(_) | Eviction::Har(_));
-        if let Eviction::Orphan(issue) | Eviction::Har(issue) = kind {
-            if self
-                .with_read_store(|s| s.queue_get(repo, issue))?
-                .is_some_and(|q| !q.stage.is_terminal())
-                && (matches!(kind, Eviction::Orphan(_)) || owner.exists())
-            {
-                return Ok(false);
-            }
-        }
-        let mut live: Vec<PathBuf> = match self.lanes.list_lanes(None) {
-            Ok(lanes) => lanes
-                .iter()
-                .filter(|l| l.is_live() && !l.cwd.is_empty())
-                .map(|l| PathBuf::from(&l.cwd))
-                .collect(),
-            Err(_) if !orphan => return Ok(false),
-            Err(_) => Vec::new(),
+        let Some(paths) = self.protected_paths(&cfg) else {
+            return Ok(false);
         };
-        let held = if matches!(kind, Eviction::Subagent) {
-            // Same activity-grace policy as the scan, on a fresh inventory. A running check counts as live work.
-            live.extend(checkout);
-            if let Some(work_dir) = root.parent() {
-                let state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
-                live.extend(state.protected_worktree_paths(work_dir));
+        let inventory = crate::disk::Inventory::load(&cfg, self.store_access(), paths)?;
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return Ok(false);
+        };
+        if inventory.in_use(path, name) {
+            return Ok(false);
+        }
+        let held = match kind {
+            Eviction::Har(n) => {
+                let owner = format!("issue-{n}");
+                let wt = root.join(&owner);
+                wt.try_exists()? || inventory.in_use(&wt, &owner)
             }
-            crate::ops::claude_worktree_is_live(root, base, path, &live, std::time::SystemTime::now())
-        } else {
-            crate::ops::is_live_cwd(&live, &owner)
+            Eviction::Subagent => {
+                crate::ops::claude_worktree_is_live(
+                    root,
+                    base,
+                    path,
+                    &inventory.protected,
+                    std::time::SystemTime::now(),
+                ) || crate::clean::worktree_hold(path, None).is_some()
+            }
+            Eviction::Budget => inventory.hold(base, path).is_some(),
+            Eviction::Orphan(n) => {
+                inventory.active.contains(&(repo.to_string(), n)) || inventory.hold(base, path).is_some()
+            }
         };
         if held {
             return Ok(false);
@@ -2422,7 +2479,7 @@ impl DroverService {
                 };
                 *live_shed_cwds = listed
                     .into_iter()
-                    .filter(|l| l.is_live() && !l.cwd.is_empty())
+                    .filter(|l| !l.cwd.is_empty())
                     .map(|l| PathBuf::from(l.cwd))
                     .collect();
                 *known_gen = gen_now;
@@ -2466,7 +2523,7 @@ impl DroverService {
                 };
                 *live_shed_cwds = listed
                     .into_iter()
-                    .filter(|l| l.is_live() && !l.cwd.is_empty())
+                    .filter(|l| !l.cwd.is_empty())
                     .map(|l| PathBuf::from(l.cwd))
                     .collect();
                 *known_gen = self.job_lane_gen.load(Ordering::Acquire);
@@ -4447,6 +4504,12 @@ impl DroverService {
     pub(crate) fn with_inline_push(mut self, transport: Arc<dyn PushTransport>) -> Self {
         self.push_transport = transport;
         self.push_inline = true;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_drive_lock_for_test(mut self, path: PathBuf) -> Self {
+        self.drive_lock = Some(path);
         self
     }
 
