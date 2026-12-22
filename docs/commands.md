@@ -64,6 +64,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover land pause [repo] [--reason r]` | Holds PR merges in a repo, or fleet-wide without one; lanes keep working |
 | `drover land resume [repo]` | Releases the hold |
 | `drover land status` | Lists the holds in place |
+| `drover land override REPO ISSUE --pr N --head SHA --actor owner\|agent --reason TEXT [--apply]` | Preflight or apply a [single owner waiver](operations.md#one-time-owner-review-waiver) on Anvil staging |
 | `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
 | `drover housekeep` | Reclaims idle Cargo incremental caches under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees and stale Xcode `DerivedData`, enforces `worktree_budget_gb` and emits `disk-warning` above 85% disk usage |
 | `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |

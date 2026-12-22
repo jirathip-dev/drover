@@ -25,6 +25,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 mod ci;
+mod owner;
+pub use owner::{OwnerMerge, OwnerReceipt};
 
 /// Short TTL for cached per-repo open PR lists read by `status`, avoiding repeated slow host calls (such as `gh`
 /// on GitHub) across UI/API polls while still picking up external PR changes quickly. Drive ticks refresh the cache

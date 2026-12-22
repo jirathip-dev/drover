@@ -67,6 +67,7 @@ mod tests {
     mod lane_telemetry;
     mod liveness;
     mod ops;
+    mod owner_merge;
     mod parity;
     mod pr_body_sync;
     mod ratchet;

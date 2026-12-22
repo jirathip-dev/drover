@@ -515,6 +515,8 @@ impl LaneRunner for ShedRunner {
         labels.insert("role".to_string(), spec.role.clone());
         let acp = resolve_acp_agent(&spec.agent);
 
+        let mut env = spec.env.clone();
+        env.insert("DROVER_MANAGED_LANE".to_string(), spec.name.clone());
         let params = RunParams {
             name: Some(spec.name.clone()),
             replace: true,
@@ -525,7 +527,7 @@ impl LaneRunner for ShedRunner {
             effort: spec.effort.clone(),
             account: spec.account.clone(),
             policy: Some(Policy::Allow),
-            env: spec.env.clone(),
+            env,
             mcp_servers: spec.mcp_servers.clone(),
             meta: acp_meta(&acp),
             ..RunParams::default()

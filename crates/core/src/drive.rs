@@ -1559,7 +1559,7 @@ const DESIGN_IMAGES_DIR: &str = "docs/design";
     clippy::too_many_arguments,
     reason = "drive-loop helper threads the store, host and report it updates"
 )]
-fn close_rethink_children(
+pub(crate) fn close_rethink_children(
     repo_name: &str,
     store: StoreAccess<'_>,
     host: &dyn RepoHost,
@@ -1606,7 +1606,7 @@ fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr:
     }
 }
 
-fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
+pub(crate) fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
     if cfg.provider != ProviderKind::Anvil {
         return Vec::new();
     }
@@ -2651,7 +2651,7 @@ pub(crate) fn drive_repo_with_context(
         store,
         accounts,
     };
-    let verify_enabled = cfg.roles.iter().any(|r| r.eq_ignore_ascii_case("verify"));
+    let verify_enabled = cfg.role_enabled("verify");
     let pre_impl_enabled = PreImplStage::ALL
         .iter()
         .any(|s| cfg.roles.iter().any(|r| r.eq_ignore_ascii_case(s.as_str())));

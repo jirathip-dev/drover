@@ -1,3 +1,4 @@
+pub(crate) mod owner;
 use crate::config::RepoConfig;
 use crate::host::{MergeDeferred, MergeRefused, RepoHost};
 use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
