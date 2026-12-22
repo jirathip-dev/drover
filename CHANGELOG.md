@@ -42,6 +42,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Hourly housekeeping now remembers the last pass across daemon restarts and retries a busy dispatcher or
+  unavailable inventory after five minutes (#259).
+
 - `drover promote` recognizes a scanned wildcard mirror for staging. It still requires the release
   policy's GitHub repository and refuses unscanned mirrors (#183).
 - Mirror watch records a confirmed GitHub hosted runner shortage without starting an implementation

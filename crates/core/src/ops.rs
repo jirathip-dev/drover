@@ -781,6 +781,19 @@ fn housekeep_at_with_access(
     Ok(rep)
 }
 
+/// The last recorded pass survives a service restart. A deferred pass has a shorter cooldown.
+pub(crate) fn housekeep_due(store: &Store, now: i64) -> Result<bool> {
+    let events = store.list_events(Some("drover"), None, &["housekeep".into()], 1)?;
+    let Some(last) = events.first() else {
+        return Ok(true);
+    };
+    let interval = match last.data.get("outcome").and_then(serde_json::Value::as_str) {
+        Some("busy" | "inventory-unavailable") => 300,
+        _ => 3600,
+    };
+    Ok(last.ts > now || now.saturating_sub(last.ts) >= interval)
+}
+
 /// One summary per periodic pass, never one event per held checkout. Coalesce repeated empty
 /// passes (including retries from separate clients) while always recording actual removals and
 /// any pass whose disk pressure became unresolved or resolved since the last summary.
@@ -813,7 +826,7 @@ pub(crate) fn record_housekeep(
                 .is_some_and(|last| {
                     last.data.get("outcome").and_then(serde_json::Value::as_str) == Some(outcome)
                         && last.data.get("disk_wait").is_some_and(|w| !w.is_null()) == rep.disk_wait.is_some()
-                        && Store::now_ts().saturating_sub(last.ts) < 300
+                        && (0..300).contains(&Store::now_ts().saturating_sub(last.ts))
                 })
         {
             return Ok(());

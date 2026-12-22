@@ -1655,6 +1655,95 @@ fn a_held_pass_that_gains_a_disk_wait_is_not_coalesced() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn housekeeping_schedule_uses_the_last_pass_and_retries_only_deferrals_early() -> Result<()> {
+    let store = Store::open_memory()?;
+    let now = 10_000;
+    assert!(ops::housekeep_due(&store, now)?);
+    for (outcome, gap) in [
+        ("busy", 300),
+        ("inventory-unavailable", 300),
+        ("held", 3600),
+        ("low-disk", 3600),
+        ("reclaimed", 3600),
+        ("no-op", 3600),
+    ] {
+        let data = serde_json::json!({ "outcome": outcome });
+        store.append_event_at(now, "drover", None, "housekeep", "daemon", &data)?;
+        store.append_event_at(now + 1, "other", None, "housekeep", "cli", &data)?;
+        store.append_event_at(now + 2, "drover", None, "disk-reclaimed", "daemon", &data)?;
+        assert!(!ops::housekeep_due(&store, now + gap - 1)?, "{outcome}");
+        assert!(ops::housekeep_due(&store, now + gap)?, "{outcome}");
+    }
+    store.append_event_at(now, "drover", None, "housekeep", "cli", &serde_json::json!({}))?;
+    assert!(!ops::housekeep_due(&store, now + 3599)?);
+    assert!(ops::housekeep_due(&store, now + 3600)?);
+    Ok(())
+}
+
+#[test]
+fn a_restart_recovers_an_overdue_busy_pass_then_respects_the_new_cooldown() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("housekeep-restart")?;
+    let mut cfg = disk_fixture(&tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let path = tmp.join("state.db");
+    let lanes = Arc::new(FakeLaneRunner::new());
+    let restart = || -> Result<_> {
+        Ok(DroverService::with_components(
+            cfg.clone(),
+            Store::open(&path)?,
+            lanes.clone(),
+            Arc::new(DummyWorktree { checks_ok: true }),
+            Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        ))
+    };
+    Store::open(&path)?.append_event_at(
+        Store::now_ts() - 301,
+        "drover",
+        None,
+        "housekeep",
+        "daemon",
+        &serde_json::json!({"outcome":"busy"}),
+    )?;
+    let first = cache_fixture(&cfg, "issue-7")?;
+    let svc = restart()?;
+    svc.housekeep_if_due()?;
+    assert!(!first.exists());
+    assert_eq!(last_housekeep(&svc)?, "reclaimed");
+    drop(svc);
+    let next = cache_fixture(&cfg, "issue-8")?;
+    let svc = restart()?;
+    svc.housekeep_if_due()?;
+    assert!(next.exists());
+    svc.housekeep("cli")?;
+    assert!(!next.exists());
+    Ok(())
+}
+
+#[test]
+fn a_future_housekeeping_timestamp_cannot_suppress_the_next_result() -> Result<()> {
+    let store = Store::open_memory()?;
+    let now = Store::now_ts();
+    store.append_event_at(
+        now + 3600,
+        "drover",
+        None,
+        "housekeep",
+        "daemon",
+        &serde_json::json!({"outcome":"no-op"}),
+    )?;
+    assert!(ops::housekeep_due(&store, now)?);
+    ops::record_housekeep(
+        crate::db::StoreAccess::Direct(&store),
+        "daemon",
+        &HousekeepReport::default(),
+        false,
+        true,
+    )?;
+    assert!(!ops::housekeep_due(&store, Store::now_ts())?);
+    Ok(())
+}
+
 fn last_housekeep(svc: &DroverService) -> Result<String> {
     let events = svc.with_store(|store| store.list_events(Some("drover"), None, &["housekeep".into()], 1))?;
     Ok(events
