@@ -1803,6 +1803,57 @@ impl DroverService {
         self.host(repo)?.pr_diff(pr_number)
     }
 
+    /// Inspect or restore one known interrupted fix under the same lock as drive.
+    pub fn resume_conflict(
+        &self,
+        repo: &str,
+        issue: u64,
+        apply: bool,
+        actor: &str,
+    ) -> Result<crate::model::UpdateConflict> {
+        let config = self.read_cfg()?;
+        let cfg = config.repo(repo)?;
+        let _guard = self
+            .drive_lock
+            .as_deref()
+            .map(|p| acquire_drive_lock(p, Duration::from_millis(config.drive_lock_wait_ms)))
+            .transpose()?;
+        let entry = self
+            .with_store(|s| s.queue_get(repo, issue))?
+            .ok_or_else(|| anyhow!("issue not queued"))?;
+        let number = entry.pr_number.ok_or_else(|| anyhow!("no tracked PR"))?;
+        let pr = self.host(repo)?.get_pr(number)?;
+        anyhow::ensure!(
+            !cfg.paused
+                && pr.number == number
+                && pr.same_repo
+                && !pr.draft
+                && pr.state.eq_ignore_ascii_case("open")
+                && pr.base_branch == cfg.integration
+                && pr.issue.is_none_or(|n| n == issue)
+                && entry.workflow.pr_head_branch.as_ref() == Some(&pr.head_branch)
+                && entry.head_sha.as_ref() == Some(&pr.head_sha),
+            "inactive or changed PR"
+        );
+        let cwd = self
+            .worktrees
+            .issue_worktree(repo, cfg, issue)
+            .ok_or_else(|| anyhow!("checkout not found"))?;
+        let conflict = crate::drive::repair::resume(
+            self.store_access(),
+            self.lanes.as_ref(),
+            cfg,
+            &cwd,
+            &entry,
+            apply,
+            actor,
+        )?;
+        if apply {
+            self.kick(Some(repo), "interrupted conflict repair");
+        }
+        Ok(conflict)
+    }
+
     /// Pausing and housekeeping must not race a drive reading the same verdict. A busy drive defers this
     /// best-effort cleanup to the next tick. Only pass paused targets from the same config snapshot.
     fn harvest_paused(&self, only: Option<&str>, actor: &str) {

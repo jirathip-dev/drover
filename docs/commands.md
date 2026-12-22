@@ -32,6 +32,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover queue ls [--repo r] [--all]` | Queued and in-flight issues; `--all` adds merged and failed ones |
 | `drover queue add <repo> <issue> [--from-pr pr]` | Queues an issue (refuses a PR number or an issue the host doesn't have); with `--from-pr`, adopts an existing open same-repo PR targeting the integration branch (refuses `BASE_MISMATCH`) |
 | `drover queue rm <repo> <issue>` | Takes an issue off the queue |
+| `drover queue resume-conflict <repo> <issue> [--apply]` | Previews an interrupted integration merge. With `--apply`, restores its [fix request](operations.md#resuming-an-interrupted-merge) after verifying ownership and Git state |
 | `drover queue reorder <repo> <issue>...` | Sets the repo's queue order, first issue first |
 | `drover queue blockers <repo> <issue> <blocker>...` | Sets the issues that must merge before this one starts |
 | `drover issues ls <repo> [--all]` | Issues on the repo's host; open ones unless `--all` |

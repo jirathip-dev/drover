@@ -293,14 +293,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
-    if !pr.mergeable {
-        return fix_or_escalate(
-            facts,
-            pr,
-            format!("merge conflict with {}", facts.integration),
-            &format!("has merge conflicts with `{}`", facts.integration),
-        );
-    }
+    // A recorded conflict for this head names its files: keep its reason even when the host also reports one.
     if let Some(conflict) = e
         .workflow
         .update_conflict
@@ -313,6 +306,14 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             pr,
             format!("merging origin/{} conflicts in {files}", facts.integration),
             &format!("conflicts with `origin/{}` in {files}", facts.integration),
+        );
+    }
+    if !pr.mergeable {
+        return fix_or_escalate(
+            facts,
+            pr,
+            format!("merge conflict with {}", facts.integration),
+            &format!("has merge conflicts with `{}`", facts.integration),
         );
     }
     if let Some(action) = before_review_lane(facts, pr) {

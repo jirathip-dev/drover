@@ -669,6 +669,285 @@ fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)
     Ok((tmp, seed, work, cfg))
 }
 
+struct Interrupted {
+    tmp: PathBuf,
+    wt: PathBuf,
+    head: String,
+    tip: String,
+    svc: crate::DroverService,
+    lanes: Arc<crate::shed::FakeLaneRunner>,
+    host: crate::host::fake::FakeHost,
+}
+
+fn interrupt_fix(tag: &str) -> Result<Interrupted> {
+    interrupt_fix_in(tag, &["file"], |_| {})
+}
+
+/// Interrupt round 1 mid-merge on a conflict in every one of `files`, after `tune` adjusts the
+/// repo config. Each file is left "half resolved" and unstaged.
+fn interrupt_fix_in(tag: &str, files: &[&str], tune: impl FnOnce(&mut RepoConfig)) -> Result<Interrupted> {
+    use crate::drive::GitWorktreeManager;
+    let (tmp, seed, work, mut cfg) = init_git_fixture(tag)?;
+    tune(&mut cfg);
+    let mut base = String::new();
+    for file in files {
+        base = push_change(&seed, "staging", "", file, "base")?;
+    }
+    let mut head = String::new();
+    for (n, file) in files.iter().enumerate() {
+        head = push_change(&seed, "issue-1", if n == 0 { &base } else { "" }, file, "ours")?;
+    }
+    let mut tip = String::new();
+    for (n, file) in files.iter().enumerate() {
+        tip = push_change(&seed, "staging", if n == 0 { &base } else { "" }, file, "theirs")?;
+    }
+    let wt = work.join("demo/issue-1");
+    let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
+    let issue = host.create_issue("Repair", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    let pr = host.create_pr("Repair", "Closes #1", "issue-1", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha.clone_from(&head);
+        }
+    })?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    assert!(acted(&tick()?, "update-conflict"));
+    assert!(acted(&tick()?, "spawned fix round 1"));
+    assert!(git(&wt, &["merge", "--no-edit", "origin/staging"]).is_err());
+    for file in files {
+        std::fs::write(wt.join(file), "half resolved")?;
+    }
+    finish(&lanes, "drv-demo-1-fix", "interrupted")?;
+    push_change(&seed, "staging", &tip, "other", "later")?;
+    Ok(Interrupted {
+        tmp,
+        wt,
+        head,
+        tip,
+        svc,
+        lanes,
+        host,
+    })
+}
+
+#[test]
+fn interrupted_merge_returns_to_a_fix_lane_without_losing_partial_resolution() -> Result<()> {
+    let Interrupted {
+        tmp,
+        wt,
+        head,
+        tip,
+        svc,
+        lanes,
+        ..
+    } = interrupt_fix("resume")?;
+    let index = git(&wt, &["ls-files", "--stage"])?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    assert!(acted(&tick()?, "conflict-resumed"));
+    let reports = tick()?;
+    assert!(acted(&reports, "spawned fix round 2"), "{reports:?}");
+    let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|lane| lane.prompt.clone()))?;
+    assert!(prompt.contains("MERGE_HEAD"), "{prompt}");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(&wt, &["rev-parse", "MERGE_HEAD"])?, tip);
+    assert_eq!(git(&wt, &["ls-files", "--stage"])?, index);
+    assert_eq!(std::fs::read_to_string(wt.join("file"))?, "half resolved");
+    finish(&lanes, "drv-demo-1-fix", "interrupted again")?;
+    assert!(acted(&tick()?, "conflict-resumed"));
+    assert!(acted(&tick()?, "spawned fix round 3"));
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+fn refuse_unsafe_repair(
+    svc: &crate::DroverService,
+    wt: &Path,
+    head: &str,
+    tip: &str,
+    host: &crate::host::fake::FakeHost,
+    lanes: &crate::shed::FakeLaneRunner,
+) -> Result<()> {
+    use crate::model::LaneInfo;
+    let resume = |apply| svc.resume_conflict("demo", 1, apply, "test");
+    let set_head = |sha: &str| {
+        host.with_state(|s| {
+            if let Some(pr) = s.prs.values_mut().next() {
+                pr.head_sha = sha.into();
+            }
+        })
+    };
+    set_head(tip)?;
+    assert!(resume(true).is_err());
+    set_head(head)?;
+    let marker = wt.join(git(wt, &["rev-parse", "--git-path", "MERGE_HEAD"])?);
+    std::fs::write(&marker, format!("{head}\n"))?;
+    assert!(resume(true).is_err());
+    std::fs::write(&marker, format!("{tip}\n"))?;
+    let busy = LaneInfo {
+        name: "busy".into(),
+        state: "running".into(),
+        cwd: wt.display().to_string(),
+        ..LaneInfo::default()
+    };
+    lanes.with_state(|s| s.lanes.insert(busy.name.clone(), busy))?;
+    assert!(resume(true).is_err());
+    lanes.with_state(|s| {
+        s.lanes.clear();
+        s.fail_list = true;
+    })?;
+    assert!(resume(true).is_err());
+    lanes.with_state(|s| s.fail_list = false)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_merge_manual_resume_checks_history_checkout_and_live_owner() -> Result<()> {
+    let Interrupted {
+        tmp,
+        wt,
+        head,
+        tip,
+        svc,
+        lanes,
+        host,
+    } = interrupt_fix("resume-cli")?;
+    let resume = |apply| svc.resume_conflict("demo", 1, apply, "test");
+    let tick = || svc.drive_now(Some("demo"), "test");
+    let other = wt.join("unrelated");
+    std::fs::write(&other, "keep me")?;
+    assert!(acted(&tick()?, "update-failed"));
+    assert!(resume(true).is_err());
+    assert_eq!(std::fs::read_to_string(&other)?, "keep me");
+    git(&wt, &["add", "unrelated"])?;
+    assert!(resume(true).is_err());
+    git(&wt, &["restore", "--staged", "unrelated"])?;
+    std::fs::remove_file(&other)?;
+    let before = svc.queue_list(Some("demo"), false)?;
+    let snapshot = before.first().ok_or_else(|| anyhow!("missing queue item"))?;
+    let mut stale = snapshot.clone();
+    stale.round += 1;
+    assert!(!svc.with_store(|s| s.restore_conflict(&stale, snapshot, "stale", "test"))?);
+    refuse_unsafe_repair(&svc, &wt, &head, &tip, &host, &lanes)?;
+    git(&wt, &["add", "file"])?;
+    assert_eq!(resume(false)?.head, head);
+    assert_eq!(svc.queue_list(Some("demo"), false)?, before);
+    assert_eq!(resume(true)?.files, ["file"]);
+    assert!(resume(true).is_err());
+    std::fs::write(&other, "arrived while queued")?;
+    assert!(!acted(&tick()?, "spawned fix"));
+    std::fs::remove_file(&other)?;
+    assert!(acted(&tick()?, "spawned fix round 2"));
+    assert_eq!(git(&wt, &["show", ":file"])?, "half resolved");
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_merge_recovers_before_a_host_reported_conflict_is_fixed() -> Result<()> {
+    let Interrupted { tmp, wt, svc, host, .. } = interrupt_fix("unmergeable")?;
+    host.with_state(|s| s.prs.values_mut().for_each(|p| p.mergeable = false))?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    let reports = tick()?;
+    assert!(acted(&reports, "conflict-resumed"), "{reports:?}");
+    let reports = tick()?;
+    assert!(acted(&reports, "spawned fix round 2"), "{reports:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("file"))?, "half resolved");
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_merge_runs_an_owner_granted_round() -> Result<()> {
+    use crate::model::ONE_MORE_ROUND_OPTION;
+    let Interrupted { tmp, svc, .. } = interrupt_fix_in("granted", &["file"], |cfg| cfg.max_rounds = 1)?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    assert!(acted(&tick()?, "conflict-resumed"));
+    assert!(!acted(&tick()?, "spawned fix"));
+    let asks = svc.list_asks(Some("demo"), true)?;
+    let ask = asks.first().ok_or_else(|| anyhow!("missing escalation"))?;
+    svc.answer_ask(&ask.id, ONE_MORE_ROUND_OPTION, "owner")?;
+    let reports = tick()?;
+    assert!(
+        acted(&reports, "spawned fix round 1"),
+        "{reports:?} {:?}",
+        svc.queue_list(Some("demo"), false)?
+    );
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_merge_is_not_dispatched_after_the_pr_is_retargeted() -> Result<()> {
+    let Interrupted { tmp, wt, svc, host, .. } = interrupt_fix("retarget")?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    assert!(acted(&tick()?, "conflict-resumed"));
+    host.with_state(|s| s.prs.values_mut().for_each(|p| p.base_branch = "main".into()))?;
+    let reports = tick()?;
+    assert!(!acted(&reports, "spawned fix"), "{reports:?}");
+    assert!(git(&wt, &["rev-parse", "MERGE_HEAD"]).is_ok());
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_merge_recovers_a_conflict_in_a_non_ascii_file() -> Result<()> {
+    let Interrupted { tmp, svc, .. } = interrupt_fix_in("unicode", &["caf\u{e9}"], |_| {})?;
+    let queued = svc.queue_list(Some("demo"), false)?;
+    assert!(
+        queued
+            .iter()
+            .any(|e| e.waiting.as_deref().is_some_and(|w| w.contains("caf\u{e9}"))),
+        "{queued:?}"
+    );
+    let tick = || svc.drive_now(Some("demo"), "test");
+    let reports = tick()?;
+    assert!(acted(&reports, "conflict-resumed"), "{reports:?}");
+    assert!(acted(&tick()?, "spawned fix round 2"));
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_merge_recovers_a_conflict_across_several_files() -> Result<()> {
+    let Interrupted {
+        tmp,
+        wt,
+        head,
+        tip,
+        svc,
+        lanes,
+        ..
+    } = interrupt_fix_in("multi", &["a.txt", "b.txt", "c\u{e9}.txt"], |_| {})?;
+    std::fs::write(wt.join("a.txt"), "resolved")?;
+    git(&wt, &["add", "a.txt"])?;
+    let index = git(&wt, &["ls-files", "--stage"])?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    let reports = tick()?;
+    assert!(acted(&reports, "conflict-resumed"), "{reports:?}");
+    let queued = svc.queue_list(Some("demo"), false)?;
+    let entry = queued.first().ok_or_else(|| anyhow!("missing queue item"))?;
+    let recorded = entry.workflow.update_conflict.as_ref().map(|c| c.files.clone());
+    assert_eq!(
+        recorded.as_deref(),
+        Some(&["a.txt".to_string(), "b.txt".into(), "c\u{e9}.txt".into()][..])
+    );
+    let reports = tick()?;
+    assert!(acted(&reports, "spawned fix round 2"), "{reports:?}");
+    let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|lane| lane.prompt.clone()))?;
+    for file in ["a.txt", "b.txt", "c\u{e9}.txt"] {
+        assert!(prompt.contains(file), "{file}: {prompt}");
+    }
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(&wt, &["rev-parse", "MERGE_HEAD"])?, tip);
+    assert_eq!(git(&wt, &["ls-files", "--stage"])?, index);
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt"))?, "resolved");
+    assert_eq!(std::fs::read_to_string(wt.join("b.txt"))?, "half resolved");
+    assert_eq!(std::fs::read_to_string(wt.join("c\u{e9}.txt"))?, "half resolved");
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
 #[test]
 fn git_repair_recreates_a_missing_or_dangling_pointer_without_overwriting_dirty_work() -> Result<()> {
     use crate::worktree::ensure_issue_worktree;

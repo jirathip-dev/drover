@@ -577,6 +577,13 @@ enum BackupCmd {
 
 #[derive(Subcommand)]
 enum QueueCmd {
+    /// Inspect an interrupted integration merge. With --apply, restore the normal fix request.
+    ResumeConflict {
+        repo: String,
+        issue: u64,
+        #[arg(long)]
+        apply: bool,
+    },
     Ls {
         #[arg(long)]
         repo: Option<String>,
@@ -1632,6 +1639,13 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Status => run_status_cmd(&svc, json)?,
         Cmd::Queue { sub } => match sub {
+            QueueCmd::ResumeConflict { repo, issue, apply } => {
+                let conflict = svc.resume_conflict(&repo, issue, apply, "cli")?;
+                emit(json, &conflict, |c| {
+                    let state = if apply { "queued" } else { "eligible (dry run)" };
+                    println!("{repo} #{issue}: {state} at {} ({} files)", c.head, c.files.len());
+                })?;
+            }
             QueueCmd::Ls { repo, all } => run_queue_ls_cmd(&svc, repo.as_deref(), all, json)?,
             QueueCmd::Add {
                 repo,
@@ -2693,6 +2707,28 @@ mod tests {
                 }
             }) if script == "build"
         ));
+    }
+
+    #[test]
+    fn resume_conflict_requires_explicit_apply() {
+        for apply in [false, true] {
+            let mut args = vec!["drover", "queue", "resume-conflict", "demo", "42"];
+            if apply {
+                args.push("--apply");
+            }
+            // The `queue ls` fast path must leave this subcommand to clap.
+            let tail: Vec<String> = args.iter().skip(1).map(|s| (*s).to_string()).collect();
+            assert_eq!(super::parse_fast_path(&tail), None);
+            for global in [["--json", "queue"], ["--config=/tmp/d.toml", "queue"]] {
+                let mut prefixed: Vec<String> = global.iter().map(|s| (*s).to_string()).collect();
+                prefixed.extend(tail.iter().skip(1).cloned());
+                assert_eq!(super::parse_fast_path(&prefixed), None);
+            }
+            assert!(matches!(
+                Cli::try_parse_from(args).map(|c| c.cmd),
+                Ok(Cmd::Queue { sub: super::QueueCmd::ResumeConflict { issue: 42, apply: flag, .. } }) if flag == apply
+            ));
+        }
     }
 
     #[test]

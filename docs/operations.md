@@ -58,6 +58,19 @@ A hold stops only the final merge: impl, check, review and fix lanes keep workin
 `landing paused …` (shown by `waiting`). Without a repo the hold is fleet-wide and wins over repo holds. Resuming
 kicks a drive; the merge is then re-earned at the PR's current head, as always.
 
+## Resuming an interrupted merge
+
+If a fix lane stops mid-merge, drive can return that same checkout to a fix lane. It checks the prior
+conflict, fix round and lane exit against the current PR branch and head. Git must still have a single
+merge parent in the integration history and its original `AUTO_MERGE` tree. Both staged and unstaged
+resolutions of the recorded conflicts are kept. A different branch, unrelated edits, an active lane,
+an open ask or an unverifiable checkout stops recovery.
+
+Use `drover queue resume-conflict <repo> <issue>` to inspect a stranded repair. Add `--apply` to restore
+the fix request. The command shares the drive lock and records a `conflict-resumed` event. It leaves Git
+untouched. The next available fix lane finishes the merge in place, subject to the normal round limit,
+checks and independent review. If the command refuses, inspect the reported mismatch before retrying.
+
 ## Recovering a damaged issue checkout
 
 If an issue directory has lost its Git pointer, drive first checks Shed for active users. It defers repair

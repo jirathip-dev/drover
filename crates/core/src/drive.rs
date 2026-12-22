@@ -1704,10 +1704,44 @@ fn run_update(
     report: &mut DriveReport,
 ) -> Result<()> {
     let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
-    let update = ctx
-        .prepare(worktrees, entry.issue, branch, actor)
-        .and_then(|cwd| worktrees.update_prepared(repo_name, ctx.cfg, entry.issue, &cwd, branch, &head_sha));
-    let (kind, note) = match update {
+    let update = repair::update_or_resume(ctx, worktrees, entry, expected_pr, branch, &head_sha, actor);
+    let update = match update {
+        Ok(None) => {
+            report
+                .actions
+                .push(format!("{repo_name}#{}: PR #{pr_number} conflict-resumed", entry.issue));
+            return Ok(());
+        }
+        Ok(Some(outcome)) => Ok(outcome),
+        Err(err) => Err(err),
+    };
+    let (kind, note) = update_result(entry, &base, pr_number, &head_sha, update);
+    entry.updated_at = Store::now_ts();
+    let saved = store.with(|s| {
+        if s.queue_save_drive_expected(entry, expected_pr)? {
+            s.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })?;
+    if saved {
+        report.actions.push(format!(
+            "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
+            entry.issue
+        ));
+    }
+    Ok(())
+}
+
+fn update_result(
+    entry: &mut QueueEntry,
+    base: &str,
+    pr_number: u64,
+    head_sha: &str,
+    update: Result<UpdateOutcome>,
+) -> (&'static str, serde_json::Value) {
+    match update {
         Ok(UpdateOutcome::Updated { head, files }) => {
             entry.workflow.update_conflict = None;
             entry.workflow.verify = None;
@@ -1725,7 +1759,7 @@ fn run_update(
         Ok(UpdateOutcome::Conflict { files }) => {
             entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
             entry.workflow.update_conflict = Some(UpdateConflict {
-                head: head_sha.clone(),
+                head: head_sha.to_string(),
                 files: files.clone(),
             });
             (
@@ -1740,23 +1774,7 @@ fn run_update(
                 json!({"pr": pr_number, "head_sha": head_sha, "error": err.to_string()}),
             )
         }
-    };
-    entry.updated_at = Store::now_ts();
-    let saved = store.with(|s| {
-        if s.queue_save_drive_expected(entry, expected_pr)? {
-            s.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    })?;
-    if saved {
-        report.actions.push(format!(
-            "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
-            entry.issue
-        ));
     }
-    Ok(())
 }
 
 struct CheckoutSpec<'a> {
@@ -3028,6 +3046,7 @@ pub(crate) fn drive_repo_with_context(
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
+        let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let gated_by_heavy_build = heavy
             .as_deref()
@@ -3562,6 +3581,12 @@ pub(crate) fn drive_repo_with_context(
                 else {
                     continue;
                 };
+                if let Err(err) = repair::verify_dispatch(store, entry, cfg, ctx.lanes, &cwd, matched_pr.as_ref()) {
+                    entry.waiting = Some(format!("refused fix: {err}"));
+                    entry.updated_at = Store::now_ts();
+                    store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
+                    continue;
+                }
                 let failure_notes = findings_section(entry, &head_sha);
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
@@ -3935,6 +3960,7 @@ fn file_har_findings_for_drive(
 pub(crate) mod checks;
 mod pr_body;
 pub(crate) use pr_body::GATE_DIR as GATE_PR_BODY_DIR;
+pub(crate) mod repair;
 pub(crate) use pr_body::LANE_BODY as LANE_PR_BODY;
 #[cfg(test)]
 mod tests;

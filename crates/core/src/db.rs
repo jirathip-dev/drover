@@ -406,6 +406,40 @@ impl Store {
         })
     }
 
+    /// The last attempt, including older attempts whose spawn predates the current event page.
+    pub(crate) fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, ts, repo, issue, kind, actor, data FROM events
+             WHERE repo = ?1 AND issue = ?2
+             AND kind IN ('lane-ended', 'spawn-fix', 'update-conflict', 'conflict-resumed', 'pure-update', 'queued', 'dequeued')
+             ORDER BY seq DESC LIMIT 3",
+        )?;
+        let rows = stmt.query_map(params![entry.repo, i64::try_from(entry.issue)?], parse_event_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Restore only the inspected conflict, never an old snapshot over a new lane, ask or adoption.
+    pub(crate) fn restore_conflict(
+        &self,
+        before: &QueueEntry,
+        after: &QueueEntry,
+        merge: &str,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            if s.queue_get(&before.repo, before.issue)?.as_ref() != Some(before)
+                || s.has_open_ask(&before.repo, before.issue)?
+                || !s.queue_save_drive_in_tx(before, after, &ExpectedPrState::from_entry(before), false)?
+            {
+                return Ok(false);
+            }
+            let data = serde_json::json!({"pr": before.pr_number, "head_sha": before.head_sha, "round": before.round,
+                "files": after.workflow.update_conflict.as_ref().map(|c| &c.files), "merge": merge});
+            s.append_event(&before.repo, Some(before.issue), "conflict-resumed", actor, &data)?;
+            Ok(true)
+        })
+    }
+
     /// Whether `repo` has an event of `kind` on `issue`.
     pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
         let n: i64 = self.conn.query_row(

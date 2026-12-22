@@ -65,7 +65,7 @@ pub fn ensure_issue_worktree(
 }
 
 /// Check the marker explicitly: otherwise git may happily answer for an enclosing repository.
-fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
+pub(crate) fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
     let meta = match wt.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         result => result?,
@@ -377,8 +377,19 @@ const LANE_LOCAL_FILES: [&str; 3] = [
     "skills/system/run-workflow/",
 ];
 
-/// Whether worktree `cwd` has uncommitted tracked or non-excluded untracked changes. Files drover itself writes
-/// into the worktree (the lane PR body and the gatekeeper body files) never count, even without an ignore rule.
+/// A fully staged resolution can even have the same tree as HEAD. Never check out over its merge state.
+pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
+    let name = git_with_auth(cfg, &["rev-parse", "--git-path", "MERGE_HEAD"], Some(cwd))?;
+    let path = cwd.join(name.trim_end());
+    match std::fs::read_to_string(path) {
+        Ok(parent) => Ok(Some(parent.trim_end().to_owned())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Whether worktree `cwd` has a pending merge, tracked or non-excluded untracked changes. Files drover itself
+/// writes into the worktree (the lane PR body and the gatekeeper body files) never count, even without an ignore rule.
 pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     let lane_body = format!(":(top,exclude){}", crate::drive::LANE_PR_BODY);
     let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
@@ -391,7 +402,7 @@ pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
         gate_dir.as_str(),
     ];
     let status = git_with_auth(cfg, &args, Some(cwd))?;
-    Ok(!status.trim().is_empty())
+    Ok(!status.trim().is_empty() || merge_parent(cfg, cwd)?.is_some())
 }
 
 /// Exact commit SHA currently checked out at `HEAD` in worktree `cwd`.
@@ -599,9 +610,11 @@ pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &s
         )
     };
     if let Err(err) = merged {
-        let files = git_with_auth(cfg, &["diff", "--name-only", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
+        // NUL-delimited, so a non-ASCII name stays raw instead of Git's quoted form.
+        let files =
+            git_with_auth(cfg, &["diff", "--name-only", "-z", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
         drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
-        let files = non_empty_lines(&files);
+        let files: Vec<String> = files.split_terminator('\0').map(ToString::to_string).collect();
         return if files.is_empty() {
             Err(err)
         } else {
