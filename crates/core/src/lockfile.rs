@@ -48,12 +48,15 @@ pub(crate) fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
 const MAX_PAUSE: Duration = Duration::from_millis(250);
 
 pub(crate) fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
-    wait_within(wait, || match file.try_lock() {
+    wait_within(wait, || try_once(file)).map(|slot| slot.is_some())
+}
+
+pub(crate) fn try_once(file: &File) -> io::Result<Option<()>> {
+    match file.try_lock() {
         Ok(()) => Ok(Some(())),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => Err(err),
-    })
-    .map(|slot| slot.is_some())
+    }
 }
 
 pub(crate) fn wait_within<T, E>(

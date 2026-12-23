@@ -320,8 +320,11 @@ does not parse also skips the fallback. This keeps binaries, dep-info, fingerpri
 With automatic drive enabled, the daemon checks the last recorded housekeeping pass every five minutes,
 starting five minutes after launch. A completed pass is due again after one hour. A busy dispatcher or
 unavailable inventory makes the pass eligible again after five minutes. The daemon can spend up to one
-minute waiting for the drive lock across the whole pass. Explicit requests still run immediately with a
-one-second wait budget. The scan runs outside the drive lock. The `housekeep` event
+minute waiting for the drive lock across the whole pass. While a scheduled cleanup is waiting, the next
+automatic drive on that daemon yields until cleanup acquires the lock or runs out of time. Drive keeps its
+usual timeout. Only one periodic pass can run at a time on a daemon. The directory scan runs outside the
+drive lock and gives dispatch its usual access. Explicit requests keep their one-second wait budget.
+The `housekeep` event
 records the budget, bytes before and after, removal counts and whether the pass was busy, lacked inventory,
 held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason), reclaimed space or had
 nothing to do. Repeated empty results are coalesced for five minutes, unless a disk wait appears or clears.

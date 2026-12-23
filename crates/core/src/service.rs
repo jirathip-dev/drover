@@ -26,6 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 mod ci;
+mod maintenance;
 mod owner;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
@@ -282,6 +283,7 @@ pub struct DroverService {
     push_transport: Arc<dyn PushTransport>,
     push_inline: bool,
     drive_lock: Option<PathBuf>,
+    maintenance: maintenance::Periodic,
     ci: ci::Slot,
     kick_hook: RwLock<Option<KickHook>>,
     ratchet_run_lock: Mutex<()>,
@@ -388,6 +390,7 @@ impl DroverService {
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
             drive_lock,
+            maintenance: maintenance::Periodic::default(),
             ci,
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
@@ -1852,7 +1855,7 @@ impl DroverService {
         actor: &str,
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
-        let drive_guard = self.drive_guard()?;
+        let drive_guard = self.drive_guard(daemon.map(|_| &self.maintenance))?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
             cfg_all.repo(name)?;
@@ -2206,9 +2209,13 @@ impl DroverService {
     }
 
     pub fn housekeep_if_due(&self) -> Result<()> {
+        let Some(_pass) = self.maintenance.start() else {
+            return Ok(());
+        };
         if self.with_store(|store| crate::ops::housekeep_due(store, Store::now_ts()))? {
             let pass = HousekeepPass {
                 wait: Duration::from_mins(1),
+                scheduled: true,
                 ..HousekeepPass::default()
             };
             self.housekeep_with_budget_and_hook("daemon", None, pass, &mut |_| {}, &mut |_| {})?;
@@ -2271,7 +2278,7 @@ impl DroverService {
         let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
         let pressure = if live_shed_cwds.is_none() {
             crate::disk::Pressure::default()
-        } else if let Turn::Held(_guard) = self.housekeep_guard(&mut pass.wait)? {
+        } else if let Turn::Held(_guard) = self.housekeep_guard(&mut pass)? {
             self.maintain_disk(&cfg_all, actor)
         } else {
             pass.busy = true;
@@ -2331,7 +2338,7 @@ impl DroverService {
         if pass.failure.is_some() {
             return false;
         }
-        match self.housekeep_guard(&mut pass.wait) {
+        match self.housekeep_guard(pass) {
             Ok(Turn::Held(_guard)) => self.evict_checkout(base, path, kind).unwrap_or(false),
             Ok(Turn::Busy) => {
                 pass.busy = true;
@@ -2344,15 +2351,20 @@ impl DroverService {
         }
     }
 
-    fn housekeep_guard(&self, wait: &mut Duration) -> Result<Turn> {
+    fn housekeep_guard(&self, pass: &mut HousekeepPass) -> Result<Turn> {
         let Some(path) = self.drive_lock.as_deref() else {
             return Ok(Turn::Held(None));
         };
         let start = Instant::now();
         let file = lockfile::open(path)?;
-        let locked =
-            lockfile::lock_within(&file, *wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()));
-        *wait = wait.saturating_sub(start.elapsed());
+        let locked = if pass.scheduled {
+            self.maintenance
+                .with_turn(pass.wait, |left| lockfile::lock_within(&file, left))
+        } else {
+            lockfile::lock_within(&file, pass.wait)
+        }
+        .map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()));
+        pass.wait = pass.wait.saturating_sub(start.elapsed());
         Ok(if locked? {
             Turn::Held(Some(LockGuard::new(file)))
         } else {
@@ -3443,6 +3455,7 @@ fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
 
 struct HousekeepPass {
     wait: Duration,
+    scheduled: bool,
     busy: bool,
     failure: Option<anyhow::Error>,
 }
@@ -3451,6 +3464,7 @@ impl Default for HousekeepPass {
     fn default() -> Self {
         Self {
             wait: Duration::from_secs(1),
+            scheduled: false,
             busy: false,
             failure: None,
         }
@@ -3463,8 +3477,16 @@ enum Turn {
 }
 
 fn acquire_drive_lock(path: &Path, wait: Duration) -> Result<LockGuard> {
+    acquire_drive_turn(path, wait, None)
+}
+
+fn acquire_drive_turn(path: &Path, wait: Duration, periodic: Option<&maintenance::Periodic>) -> Result<LockGuard> {
     let file = lockfile::open(path)?;
-    if lockfile::lock_within(&file, wait).map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))? {
+    let locked = match periodic {
+        Some(priority) => priority.drive(&file, wait),
+        None => lockfile::lock_within(&file, wait),
+    };
+    if locked.map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))? {
         return Ok(LockGuard::new(file));
     }
     Err(anyhow!(
