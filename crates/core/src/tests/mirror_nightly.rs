@@ -138,18 +138,25 @@ fn mirror_nightly_never_shows_an_untrusted_run() -> Result<()> {
 
 #[test]
 fn mirror_nightly_shows_only_watched_runs_and_never_on_a_local_nightly() -> Result<()> {
-    for (cfg, mirror, branch, expect) in [
-        (repo(false, "nightly"), "o/r", "main", true),
-        (repo(false, "nightly"), "o/old", "main", false),
-        (repo(false, "nightly"), "o/r", "retired", false),
-        (repo(false, "push"), "o/r", "main", false),
-        (repo(true, "nightly"), "o/r", "main", false),
+    let mut switched = repo(false, "nightly");
+    switched.mirror.first_mut().context("no mirror")?.nightly_tested_branch = Some("staging".into());
+    for (cfg, mirror, branch, listed, expect) in [
+        (repo(false, "nightly"), "o/r", "main", None, true),
+        (repo(false, "nightly"), "o/old", "main", None, false),
+        (repo(false, "nightly"), "o/r", "retired", None, false),
+        (repo(false, "nightly"), "o/r", "staging", Some("main"), false),
+        (switched.clone(), "o/r", "staging", Some("main"), true),
+        (switched.clone(), "o/r", "staging", Some("staging"), false),
+        (switched, "o/r", "staging", None, false),
+        (repo(false, "push"), "o/r", "main", None, false),
+        (repo(true, "nightly"), "o/r", "main", None, false),
     ] {
         let (svc, _, _) = demo_service(cfg)?;
-        let run = json!({"mirror": mirror, "branch": branch, "run_id": 70, "conclusion": "success", "run_at": null});
+        let run = json!({"mirror": mirror, "branch": branch, "listed_branch": listed, "run_id": 70,
+            "conclusion": "success", "run_at": null});
         svc.with_store(|s| s.append_event_at(DONE, "demo", None, "mirror-nightly-run", "test", &run))?;
         let seen = if expect {
-            mirrored("ok", DONE, "o/r run 70: success on main")
+            mirrored("ok", DONE, &format!("o/r run 70: success on {branch}"))
         } else {
             ("never".into(), None, None, None)
         };

@@ -35,6 +35,9 @@ pub struct MirrorConfig {
     /// Workflow file the `nightly` watch reads on this mirror (default `nightly.yml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nightly_workflow: Option<String>,
+    /// Branch the scheduled nightly checks out when GitHub lists its runs under the default branch; unset means the listed branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nightly_tested_branch: Option<String>,
     /// Publish GitHub Releases on this mirror for local tags whose commit is on a mirrored branch.
     #[serde(default)]
     pub publish_releases: bool,
@@ -84,6 +87,11 @@ impl MirrorConfig {
         }
         if self.nightly_workflow.as_deref().is_some_and(|w| w.trim().is_empty()) {
             return Err(anyhow!("{at}: nightly_workflow is empty"));
+        }
+        if let Some(b) = self.nightly_tested_branch.as_deref() {
+            if b.is_empty() || b == "*" || b.contains(char::is_whitespace) {
+                return Err(anyhow!("{at}: nightly_tested_branch `{b}` is not one branch name"));
+            }
         }
         if self.prerelease_prefixes.iter().any(String::is_empty) {
             return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));

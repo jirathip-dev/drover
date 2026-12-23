@@ -1,7 +1,6 @@
-use super::{github_slug, GhRun, RED};
+use super::{github_slug, watched_branches, GhRun, WatchedBranch, RED};
 use crate::config::RepoConfig;
 use crate::model::EventRecord;
-use crate::ops::resolve_mirror_branches;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -32,24 +31,25 @@ pub(super) fn recorded(events: &[EventRecord], slug: &str, branch: &str, run: &G
     })
 }
 
-pub(super) fn event_data(slug: &str, branch: &str, run: &GhRun) -> Value {
+pub(super) fn event_data(slug: &str, watched: &WatchedBranch, run: &GhRun) -> Value {
     json!({
-        "mirror": slug, "workflow": run.workflow_name, "branch": branch, "run_id": run.database_id,
-        "attempt": run.attempt.max(1), "conclusion": run.conclusion, "url": run.url, "sha": run.head_sha,
+        "mirror": slug, "workflow": run.workflow_name, "branch": watched.tested, "listed_branch": watched.listed,
+        "run_id": run.database_id, "attempt": run.attempt.max(1), "conclusion": run.conclusion, "url": run.url,
+        watched.sha_key(): run.head_sha,
         "run_at": crate::host::parse_rfc3339(&run.updated_at),
     })
 }
 
 pub(crate) fn latest(rcfg: &RepoConfig, events: &[&EventRecord]) -> Option<RemoteNightly> {
-    let watched: BTreeSet<(String, String)> = rcfg
+    let watched: BTreeSet<(String, String, String)> = rcfg
         .mirror
         .iter()
         .filter(|m| m.active_watches(rcfg.local_nightly).contains(&"nightly"))
         .filter_map(|m| Some((github_slug(&m.remote_url)?, m)))
         .flat_map(|(slug, m)| {
-            resolve_mirror_branches(rcfg, &m.branch)
+            watched_branches(rcfg, m, "nightly")
                 .into_iter()
-                .map(move |branch| (slug.clone(), branch))
+                .map(move |w| (slug.clone(), w.tested, w.listed))
         })
         .collect();
     events
@@ -57,7 +57,8 @@ pub(crate) fn latest(rcfg: &RepoConfig, events: &[&EventRecord]) -> Option<Remot
         .filter(|e| e.kind == RUN)
         .filter_map(|e| {
             let (slug, branch) = (text(&e.data, "mirror")?, text(&e.data, "branch")?);
-            if !watched.contains(&(slug.to_string(), branch.to_string())) {
+            let listed = text(&e.data, "listed_branch").unwrap_or(branch);
+            if !watched.contains(&(slug.to_string(), branch.to_string(), listed.to_string())) {
                 return None;
             }
             let run_id = number(&e.data, "run_id")?;

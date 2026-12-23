@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Mirrors can set `nightly_tested_branch` when GitHub's default branch differs from the branch the scheduled
+  nightly checks out. Mirror watch then reports and files those runs against the tested branch (#277).
 - A `v0.x.y` tag on a commit of `main` publishes a milestone release with the same files as `build-<sha7>` and notes
   from this changelog. The newest milestone is GitHub's Latest release. `drover self-update` keeps following
   `build-<sha7>` (#281).

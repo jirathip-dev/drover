@@ -399,15 +399,9 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
 #[test]
 fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
     use crate::config::{MirrorConfig, ProviderKind, RepoConfig};
-    let mirror = |url: &str, branch: &str, leak_check: bool| MirrorConfig {
-        remote_url: url.into(),
-        branch: branch.into(),
-        leak_check,
-        watch: None,
-        nightly_workflow: None,
-        publish_releases: false,
-        releases_dir: None,
-        prerelease_prefixes: Vec::new(),
+    let mirror = |url: &str, branch: &str, leak_check: bool| -> MirrorConfig {
+        serde_json::from_value(serde_json::json!({"remote_url": url, "branch": branch, "leak_check": leak_check}))
+            .unwrap()
     };
     let mirrors = vec![
         mirror("git@gh:org/repo-stg", "staging", true),

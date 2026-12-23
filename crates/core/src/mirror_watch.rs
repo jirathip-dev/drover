@@ -17,7 +17,6 @@ use std::time::Duration;
 const RUNS_PER_READ: &str = "30";
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
-const NIGHTLY_EVENTS: [&str; 2] = ["schedule", "workflow_dispatch"];
 const STATE_KINDS: [&str; 7] = [
     "mirror-ci-capacity",
     "mirror-ci-red",
@@ -134,6 +133,61 @@ fn strs(args: &[&str]) -> Vec<String> {
     args.iter().map(ToString::to_string).collect()
 }
 
+#[derive(Debug, Clone)]
+struct WatchedBranch {
+    listed: String,
+    tested: String,
+    scheduled_only: bool,
+}
+
+impl WatchedBranch {
+    fn nightly_events(&self) -> &'static [&'static str] {
+        if self.scheduled_only {
+            &["schedule"]
+        } else {
+            &["schedule", "workflow_dispatch"]
+        }
+    }
+
+    fn sha_key(&self) -> &'static str {
+        if self.listed == self.tested {
+            "sha"
+        } else {
+            "listed_sha"
+        }
+    }
+
+    fn commit_line(&self, sha: &str) -> String {
+        if self.listed == self.tested {
+            return format!("- Commit: `{sha}`");
+        }
+        format!(
+            "- Tested branch: `{}`. The run log's checkout step has the tested commit.\n\
+             - Listed under: `{}` at `{sha}`, which is not the tested commit",
+            self.tested, self.listed
+        )
+    }
+}
+
+fn watched_branches(rcfg: &RepoConfig, m: &MirrorConfig, kind: &str) -> Vec<WatchedBranch> {
+    if let (Some(tested), "nightly") = (&m.nightly_tested_branch, kind) {
+        let listed = if m.branch == "*" { "main" } else { &m.branch };
+        return vec![WatchedBranch {
+            listed: listed.to_string(),
+            tested: tested.clone(),
+            scheduled_only: true,
+        }];
+    }
+    resolve_mirror_branches(rcfg, &m.branch)
+        .into_iter()
+        .map(|branch| WatchedBranch {
+            listed: branch.clone(),
+            tested: branch,
+            scheduled_only: false,
+        })
+        .collect()
+}
+
 fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, filter: &[&str]) -> Result<Vec<GhRun>> {
     let mut args = strs(&["run", "list", "-R", slug, "--branch", branch, "--limit", RUNS_PER_READ]);
     args.extend(strs(filter));
@@ -145,11 +199,11 @@ fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, filter: &[&str]) -> Re
     serde_json::from_str(&raw).with_context(|| format!("parsing `gh run list` for {slug}@{branch}"))
 }
 
-fn read_nightly_runs(gh: &dyn GhRunner, slug: &str, branch: &str, workflow: &str) -> Result<Vec<GhRun>> {
+fn read_nightly_runs(gh: &dyn GhRunner, slug: &str, watched: &WatchedBranch, workflow: &str) -> Result<Vec<GhRun>> {
     let mut runs = Vec::new();
-    for event in NIGHTLY_EVENTS {
-        let listed = read_runs(gh, slug, branch, &["--workflow", workflow, "--event", event])?;
-        runs.extend(listed.into_iter().filter(|r| r.event == event).map(|r| GhRun {
+    for event in watched.nightly_events() {
+        let listed = read_runs(gh, slug, &watched.listed, &["--workflow", workflow, "--event", event])?;
+        runs.extend(listed.into_iter().filter(|r| r.event == *event).map(|r| GhRun {
             workflow_name: workflow.to_string(),
             ..r
         }));
@@ -304,14 +358,18 @@ impl Pass<'_> {
         &mut self,
         slug: &str,
         kind: &str,
-        branch: &str,
+        watched: &WatchedBranch,
         run: &GhRun,
         title: &str,
     ) -> Result<(u64, bool)> {
         let body = format!(
-            "GitHub Actions workflow `{}` on mirror `{slug}` concluded `{}` on `{branch}` (`{kind}` watch).\n\n\
-             - Run: {}\n- Commit: `{}`\n\nFiled automatically by the drover mirror watch.",
-            run.workflow_name, run.conclusion, run.url, run.head_sha
+            "GitHub Actions workflow `{}` on mirror `{slug}` concluded `{}` on `{}` (`{kind}` watch).\n\n\
+             - Run: {}\n{}\n\nFiled automatically by the drover mirror watch.",
+            run.workflow_name,
+            run.conclusion,
+            watched.tested,
+            run.url,
+            watched.commit_line(&run.head_sha)
         );
         let issue = self.svc.create_issue(
             self.repo,
@@ -340,7 +398,8 @@ impl Pass<'_> {
         Ok((issue.number, queued))
     }
 
-    fn red_run(&mut self, slug: &str, kind: &str, branch: &str, run: &GhRun) -> Result<()> {
+    fn red_run(&mut self, slug: &str, kind: &str, watched: &WatchedBranch, run: &GhRun) -> Result<()> {
+        let branch = watched.tested.as_str();
         let target = format!("{}@{branch}", run.workflow_name);
         if run_seen(&self.events, slug, run) {
             self.report(slug, kind, &target, "seen", run.url.clone());
@@ -351,7 +410,9 @@ impl Pass<'_> {
                 && event.data.get("mirror").and_then(serde_json::Value::as_str) == Some(slug)
                 && event.data.get("run_id").and_then(serde_json::Value::as_u64) == Some(run.database_id)
                 && event.data.get("attempt").and_then(serde_json::Value::as_u64) == Some(run.attempt)
-                && event.data.get("sha").and_then(serde_json::Value::as_str) == Some(run.head_sha.as_str())
+                && ["sha", "listed_sha"]
+                    .iter()
+                    .any(|key| event.data.get(*key).and_then(serde_json::Value::as_str) == Some(run.head_sha.as_str()))
         });
         if shortage || capacity::confirmed(self.gh, slug, run) {
             if !shortage {
@@ -359,7 +420,8 @@ impl Pass<'_> {
                     "mirror-ci-capacity",
                     json!({
                         "mirror": slug, "watch": kind, "workflow": run.workflow_name, "branch": branch,
-                        "run_id": run.database_id, "attempt": run.attempt, "url": run.url, "sha": run.head_sha,
+                        "listed_branch": watched.listed, "run_id": run.database_id, "attempt": run.attempt,
+                        "url": run.url, watched.sha_key(): run.head_sha,
                         "conclusion": run.conclusion, "queued": false,
                     }),
                 )?;
@@ -371,13 +433,14 @@ impl Pass<'_> {
         let (number, status, queued) = if let Some(n) = self.open_issue(&title)? {
             (n, "open", false)
         } else {
-            let (n, queued) = self.file_red_issue(slug, kind, branch, run, &title)?;
+            let (n, queued) = self.file_red_issue(slug, kind, watched, run, &title)?;
             (n, "filed", queued)
         };
         let data = json!({
             "mirror": slug, "watch": kind, "workflow": run.workflow_name, "branch": branch,
-            "run_id": run.database_id, "attempt": run.attempt, "conclusion": run.conclusion, "url": run.url,
-            "sha": run.head_sha, "filed": status == "filed", "queued": queued,
+            "listed_branch": watched.listed, "run_id": run.database_id, "attempt": run.attempt,
+            "conclusion": run.conclusion, "url": run.url, watched.sha_key(): run.head_sha,
+            "filed": status == "filed", "queued": queued,
         });
         self.svc
             .append_event(self.repo, Some(number), "mirror-ci-red", self.actor, &data)?;
@@ -418,11 +481,22 @@ impl Pass<'_> {
         }
     }
 
-    fn nightly_runs(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str, branch: &str) -> Result<Vec<GhRun>> {
-        let workflow = m.nightly_workflow();
-        let mut runs = read_nightly_runs(self.gh, slug, branch, workflow)?;
+    fn nightly_runs(
+        &mut self,
+        rcfg: &RepoConfig,
+        m: &MirrorConfig,
+        slug: &str,
+        watched: &WatchedBranch,
+    ) -> Result<Vec<GhRun>> {
+        let (workflow, branch) = (m.nightly_workflow(), watched.listed.as_str());
+        let target = format!("{workflow}@{}", watched.tested);
+        let mut runs = read_nightly_runs(self.gh, slug, watched, workflow)?;
         runs.retain(has_verdict);
         if runs.is_empty() {
+            if watched.scheduled_only {
+                let detail = format!("no finished scheduled run listed under `{branch}` yet");
+                self.report(slug, "nightly", &target, "pending", detail);
+            }
             return Ok(runs);
         }
         let bare = rcfg.resolved_clone_url();
@@ -438,7 +512,7 @@ impl Pass<'_> {
                     "commit `{}` is not on local `{branch}`: {}",
                     newest.head_sha, newest.url
                 );
-                self.report(slug, "nightly", &format!("{workflow}@{branch}"), "untrusted", detail);
+                self.report(slug, "nightly", &target, "untrusted", detail);
             }
         }
         Ok(trusted.map(|i| runs.swap_remove(i)).into_iter().collect())
@@ -449,29 +523,30 @@ impl Pass<'_> {
             if kind == "nightly" && !self.nightly_present(m, slug) {
                 continue;
             }
-            for branch in resolve_mirror_branches(rcfg, &m.branch) {
+            for watched in watched_branches(rcfg, m, kind) {
+                let branch = watched.tested.as_str();
                 let read = if kind == "nightly" {
-                    self.nightly_runs(rcfg, m, slug, &branch)
+                    self.nightly_runs(rcfg, m, slug, &watched)
                 } else {
-                    read_runs(self.gh, slug, &branch, &["--event", "push"])
+                    read_runs(self.gh, slug, branch, &["--event", "push"])
                 };
                 let runs = match read {
                     Ok(runs) => runs,
                     Err(e) => {
-                        self.report(slug, kind, &branch, "error", format!("{e:#}"));
+                        self.report(slug, kind, branch, "error", format!("{e:#}"));
                         continue;
                     }
                 };
                 for (wf, run) in latest_completed(runs) {
                     let target = format!("{wf}@{branch}");
-                    if kind == "nightly" && !nightly::recorded(&self.events, slug, &branch, &run) {
-                        if let Err(e) = self.append_state(nightly::RUN, nightly::event_data(slug, &branch, &run)) {
+                    if kind == "nightly" && !nightly::recorded(&self.events, slug, branch, &run) {
+                        if let Err(e) = self.append_state(nightly::RUN, nightly::event_data(slug, &watched, &run)) {
                             self.report(slug, kind, &target, "error", format!("recording the run: {e:#}"));
                         }
                     }
                     if !RED.contains(&run.conclusion.as_str()) {
                         self.report(slug, kind, &target, "green", run.conclusion.clone());
-                    } else if let Err(e) = self.red_run(slug, kind, &branch, &run) {
+                    } else if let Err(e) = self.red_run(slug, kind, &watched, &run) {
                         self.report(slug, kind, &target, "error", format!("{e:#}"));
                     }
                 }
@@ -852,16 +927,7 @@ mod tests {
     use super::*;
 
     fn mirror(watch: Option<&[&str]>) -> MirrorConfig {
-        MirrorConfig {
-            remote_url: "https://github.com/o/r.git".into(),
-            branch: "main".into(),
-            leak_check: true,
-            watch: watch.map(strs),
-            nightly_workflow: None,
-            publish_releases: false,
-            releases_dir: None,
-            prerelease_prefixes: Vec::new(),
-        }
+        serde_json::from_value(json!({"remote_url": "https://github.com/o/r.git", "watch": watch})).unwrap()
     }
 
     #[test]

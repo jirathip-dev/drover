@@ -367,11 +367,16 @@ given is not sent, so the host keeps it as it is.
 - Reruns share the run ID, so a red event only covers its own attempt. Events written before attempts were
   recorded, and an unknown attempt (0), count as the first attempt. An upgrade never refiles a handled run,
   but a rerun gets a fresh look. A capacity event never masks a later failed attempt.
+- With `nightly_tested_branch`, `mirror-ci-red`, `mirror-ci-capacity` and `mirror-nightly-run` events name the tested
+  branch in `branch` and the branch GitHub lists the run under in `listed_branch`. When they differ, the run's head
+  commit is `listed_sha` and `sha` is absent, because GitHub does not report the tested commit. `GET /api/v1/jobs`
+  skips runs recorded under another listed branch. An event without `listed_branch` was listed under its `branch`.
 - A hosted runner shortage is proven only by the complete attempt and GitHub's own check annotations.
   Lookups stop at one jobs page and four cancelled jobs. More evidence than a bounded pass can verify, or an
   API error, keeps the normal red-run path.
 - The `nightly` watch trusts a run only when its event is `schedule` or `workflow_dispatch` and its commit is on
-  the local copy of the mirrored branch. A pull request from a fork can reuse the branch and workflow names.
+  the local copy of the branch GitHub lists it under. With `nightly_tested_branch`, only `schedule` is trusted. A
+  pull request from a fork can reuse the branch and workflow names.
   Without a local branch to compare with, nothing is filed.
 
 ## [`crates/core/src/model.rs`](../crates/core/src/model.rs)

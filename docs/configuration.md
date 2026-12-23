@@ -39,6 +39,23 @@ receipt is over a day old or the forge reported a different tip.
 The [outbound CI pilot](outbound-ci.md) documents exact-commit status publication and
 the separate Linux runner. Both are disabled by default.
 
+### Nightlies that test another branch
+
+GitHub runs scheduled workflows only from its default branch. When that is `main` but the nightly checks out
+`staging`, name the tested branch on the mirror:
+
+```toml
+[[repo.my-repo.mirror]]
+remote_url = "https://github.com/example/my-repo.git"
+branch = "*"
+nightly_tested_branch = "staging"
+```
+
+The `nightly` watch then reads only scheduled runs listed under `main` (or under `branch`, when it names one
+branch) and reports them against `staging`. Manual runs and older runs listed under `staging` are ignored. Until
+the first scheduled run finishes, the watch reports `pending`. `GET /api/v1/jobs` shows the same runs. Set it
+together with the default branch switch. Without it, each mirrored branch reports the runs listed under it.
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays

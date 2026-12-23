@@ -172,7 +172,10 @@ four cancelled jobs and 100 annotations per cancelled job.
 The `nightly` watch reads only `schedule` and `workflow_dispatch` runs, because a pull request from a fork can
 reuse the names of the mirrored branch and the workflow file. The run's commit must also be on that branch in the
 local bare clone. `drover mirror-watch` reports `untrusted` for the newest run whose commit is not, and uses the
-newest run that passes. Issue titles name the configured workflow file, never the name the run gives itself.
+newest run that passes. With
+[`nightly_tested_branch`](configuration.md#nightlies-that-test-another-branch), only `schedule` runs count, and the
+commit must be on the branch GitHub lists the run under. Issue titles name the configured
+workflow file, never the name the run gives itself.
 
 ### Tested snapshots
 

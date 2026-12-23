@@ -72,6 +72,7 @@ mod tests {
     mod liveness;
     mod mirror_capacity;
     mod mirror_nightly;
+    mod mirror_tested_branch;
     mod mirror_trust;
     mod ops;
     mod owner_merge;
@@ -2497,16 +2498,8 @@ mod tests {
     }
 
     fn demo_mirror() -> crate::config::MirrorConfig {
-        crate::config::MirrorConfig {
-            remote_url: "https://github.com/o/r.git".into(),
-            branch: "*".into(),
-            leak_check: true,
-            watch: None,
-            nightly_workflow: None,
-            publish_releases: true,
-            releases_dir: None,
-            prerelease_prefixes: Vec::new(),
-        }
+        let raw = r#"{"remote_url": "https://github.com/o/r.git", "branch": "*", "publish_releases": true}"#;
+        serde_json::from_str(raw).unwrap()
     }
 
     fn demo_mirror_service(bare: &Path) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {

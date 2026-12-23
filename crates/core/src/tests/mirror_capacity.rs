@@ -1,4 +1,4 @@
-use super::{demo_mirror, demo_service};
+use super::{demo_mirror, demo_service, tagged_bare_repo};
 use crate::config::{MirrorConfig, RepoConfig};
 use crate::host::RepoHost;
 use crate::mirror_watch::{watch_mirrors, GhRunner};
@@ -41,11 +41,10 @@ impl GhRunner for Runs {
         let cmd = args.join(" ");
         if cmd.starts_with("run list ") {
             assert!(cmd.contains("attempt"));
-            return Ok(
-                json!([{"databaseId":42,"attempt":self.attempt,"workflowName":"ci","status":"completed",
-                "conclusion":"failure","headSha":SHA,"url":"https://github.com/o/r/actions/runs/42"}])
-                .to_string(),
-            );
+            return Ok(json!([{"databaseId":42,"attempt":self.attempt,"workflowName":"ci",
+                "event":"schedule","status":"completed","conclusion":"failure",
+                "headSha":SHA,"url":"https://github.com/o/r/actions/runs/42"}])
+            .to_string());
         }
         let jobs = format!(
             "api repos/o/r/actions/runs/42/attempts/{}/jobs?per_page=100",
@@ -62,6 +61,14 @@ impl GhRunner for Runs {
             bail!("unavailable");
         }
         Ok(response.to_string())
+    }
+}
+
+struct OnCommit(String);
+
+impl GhRunner for OnCommit {
+    fn gh(&self, args: &[String]) -> Result<String> {
+        Ok(fixture(1).gh(args)?.replace(SHA, &self.0))
     }
 }
 
@@ -184,5 +191,27 @@ fn mirror_capacity_legacy_red_events_cover_only_the_first_attempt() -> Result<()
     assert_eq!(events.len(), 1);
     assert_eq!(host.list_issues(true)?.len(), 0);
     assert_eq!(svc.queue_list(None, true)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn mirror_capacity_is_recorded_once_for_a_nightly_listed_under_another_branch() -> Result<()> {
+    let (tmp, bare, sha) = tagged_bare_repo()?;
+    let mut nightly = repo();
+    nightly.clone_url = Some(bare.to_string_lossy().into_owned());
+    let mirror = nightly.mirror.first_mut().context("no mirror")?;
+    mirror.branch = "main".into();
+    mirror.watch = Some(vec!["nightly".into()]);
+    mirror.nightly_tested_branch = Some("staging".into());
+    let (svc, host, _) = demo_service(nightly)?;
+    for _ in 0..2 {
+        let reports = watch_mirrors(&svc, &OnCommit(sha.clone()), Some("demo"), "test")?;
+        let got: Vec<_> = reports.iter().map(|r| (r.target.as_str(), r.status.as_str())).collect();
+        assert_eq!(got, [("nightly.yml@staging", "capacity")]);
+    }
+    drop(std::fs::remove_dir_all(&tmp));
+    let events = svc.list_events(Some("demo"), None, &["mirror-ci-capacity".into()], 10)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(host.list_issues(true)?.len(), 0);
     Ok(())
 }
