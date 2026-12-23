@@ -409,25 +409,9 @@ fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let out = ShellRunner::default().run(&dir, "sleep 30 >/dev/null 2>&1 & echo $!", 60)?;
     let pid = out.trim().to_string();
-    let alive = |pid: &str| -> Result<bool> {
-        let ps = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", pid])
-            .output()?;
-        let stat = String::from_utf8_lossy(&ps.stdout);
-        Ok(ps.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z'))
-    };
-    let mut still_alive = alive(&pid)?;
-    for _ in 0..1000 {
-        if !still_alive {
-            break;
-        }
-        still_alive = alive(&pid)?;
-    }
-    if still_alive {
-        drop(std::process::Command::new("kill").args(["-KILL", &pid]).status());
-    }
+    let stopped = super::process::stops_soon(&pid)?;
     drop(std::fs::remove_dir_all(&dir));
-    assert!(!still_alive, "background child {pid} outlived its measure");
+    assert!(stopped, "background child {pid} outlived its measure");
     Ok(())
 }
 
