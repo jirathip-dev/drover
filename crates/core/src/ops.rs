@@ -36,7 +36,7 @@ pub struct MirrorSyncResult {
     pub detail: String,
 }
 
-/// An orphaned worktree kept by `housekeep` because it has uncommitted or unpushed work (or unreadable git state).
+/// An orphan kept by `housekeep`: a worktree with uncommitted or unpushed work (or unreadable git state), or a lane temporary directory it could not remove.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldWorktree {
     pub target: String,
@@ -61,7 +61,10 @@ pub struct HousekeepReport {
     /// Stale Xcode `DerivedData` subdirectories removed by this pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_derived_data: Vec<String>,
-    /// Worktrees kept because they have uncommitted or unpushed work (or unreadable git state).
+    /// Private lane temporary directories removed because their lane is no longer alive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_lane_tmp: Vec<String>,
+    /// Worktrees kept because they have uncommitted or unpushed work (or unreadable git state), and lane temporary directories that could not be removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldWorktree>,
     /// Capacity percentage (0..=100) of the filesystem holding `work_dir`, when readable.
@@ -727,6 +730,7 @@ fn housekeep_at_with_access(
         budget_bytes,
         harvested_job_lanes: Vec::new(),
         removed_derived_data: Vec::new(),
+        removed_lane_tmp: Vec::new(),
         held: Vec::new(),
         disk_used_pct: None,
     };
@@ -770,8 +774,14 @@ pub(crate) fn record_housekeep(
     busy: bool,
     listed: bool,
 ) -> Result<()> {
-    let changed =
-        !rep.removed_worktrees.is_empty() || !rep.removed_derived_data.is_empty() || !rep.removed_caches.is_empty();
+    let changed = [
+        &rep.removed_worktrees,
+        &rep.removed_derived_data,
+        &rep.removed_caches,
+        &rep.removed_lane_tmp,
+    ]
+    .iter()
+    .any(|removed| !removed.is_empty());
     let outcome = if busy {
         "busy"
     } else if !listed {
@@ -807,6 +817,7 @@ pub(crate) fn record_housekeep(
                 "removed": rep.removed_worktrees.len(),
                 "removed_caches": rep.removed_caches.len(),
                 "removed_derived_data": rep.removed_derived_data.len(),
+                "removed_lane_tmp": rep.removed_lane_tmp.len(),
                 "held": rep.held.len(),
                 "disk_wait": rep.disk_wait,
                 "budget_bytes": rep.budget_bytes,

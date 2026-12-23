@@ -42,7 +42,7 @@ fn prepare_with(env: &mut Env, cwd: &Path, ambient: &dyn Fn(&str) -> Option<Stri
     }
     let tmp = ScratchDir::for_check()?;
     #[cfg(unix)]
-    let tools = intercept_cache(env, cwd, ambient)?;
+    let tools = intercept_cache(env, cwd, ambient, &std::env::temp_dir(), || ScratchDir::new("ci-tools"))?;
     #[cfg(not(unix))]
     let (tools, _, _) = (None, cwd, ambient);
     env.insert("TMPDIR".into(), tmp.display().to_string());
@@ -53,13 +53,14 @@ fn prepare_with(env: &mut Env, cwd: &Path, ambient: &dyn Fn(&str) -> Option<Stri
 }
 
 #[cfg(unix)]
-fn intercept_cache(
+pub(crate) fn intercept_cache<T: AsRef<Path>>(
     env: &mut Env,
     cwd: &Path,
     ambient: &dyn Fn(&str) -> Option<String>,
-) -> io::Result<Option<ScratchDir>> {
+    parent_tmp: &Path,
+    make_tools: impl FnOnce() -> io::Result<T>,
+) -> io::Result<Option<T>> {
     let lookup = |key: &str| env.get(key).cloned().or_else(|| ambient(key));
-    let parent_tmp = std::env::temp_dir();
     let search = lookup("PATH").filter(|p| !p.is_empty());
     let mut dirs: Vec<PathBuf> = search.iter().flat_map(std::env::split_paths).collect();
     let found = dirs.iter().any(|d| may_execute(&cwd.join(d).join(CACHE)));
@@ -70,27 +71,31 @@ fn intercept_cache(
     let named = WRAPPER_VARS
         .into_iter()
         .find_map(|key| Some((key, PathBuf::from(lookup(key)?))))
-        .filter(|(_, program)| program.is_absolute() && program.file_name().is_some_and(|n| n == CACHE));
+        .filter(|(_, program)| {
+            let by_name = on_path.is_some() && program == Path::new(CACHE);
+            by_name || (program.is_absolute() && program.file_name().is_some_and(|n| n == CACHE))
+        });
     if on_path.is_none() && named.is_none() {
         return Ok(None);
     }
-    let tools = ScratchDir::new("ci-tools")?;
+    let tools = make_tools()?;
     if let Some(at) = on_path {
-        let bin = tools.join("bin");
+        let bin = tools.as_ref().join("bin");
         dirs.insert(at, bin.clone());
         let joined = std::env::join_paths(dirs);
         if let Ok(path) = joined.map(|p| p.to_string_lossy().into_owned()) {
             std::fs::create_dir(&bin)?;
-            write_shim(&bin.join(CACHE), &format!("{DROP_SHIM_DIR}exec {CACHE}"), &parent_tmp)?;
+            write_shim(&bin.join(CACHE), &format!("{DROP_SHIM_DIR}exec {CACHE}"), parent_tmp)?;
             env.insert("PATH".into(), path);
         }
     }
     if let Some((key, program)) = named {
-        let shim = tools.join("compiler-cache");
+        let shim = tools.as_ref().join("wrapper").join(CACHE);
+        std::fs::create_dir(tools.as_ref().join("wrapper"))?;
         write_shim(
             &shim,
             &format!("exec {}", quote(&program.display().to_string())),
-            &parent_tmp,
+            parent_tmp,
         )?;
         env.insert(key.into(), shim.display().to_string());
     }
@@ -423,12 +428,12 @@ mod tests {
         let scratch = prepare_with(&mut env, Path::new("/"), &none)?;
         let shim = env.get("CARGO_BUILD_RUSTC_WRAPPER").map(PathBuf::from);
         let tools = scratch.as_ref().and_then(CheckDirs::tools);
-        assert_eq!(shim, tools.map(|t| t.join("compiler-cache")));
+        assert_eq!(shim, tools.map(|t| t.join("wrapper/sccache")));
         assert!(fs::read_to_string(shim.unwrap_or_default())?.contains("exec '/opt/cache/sccache' \"$@\""));
         let mut env = Env::new();
         let ambient = |key: &str| (key == "RUSTC_WRAPPER").then(|| "/opt/cache/sccache".to_string());
         let _scratch = prepare_with(&mut env, Path::new("/"), &ambient)?;
-        assert!(env.get("RUSTC_WRAPPER").is_some_and(|w| w.ends_with("compiler-cache")));
+        assert!(env.get("RUSTC_WRAPPER").is_some_and(|w| w.ends_with("wrapper/sccache")));
         let original = Env::from([
             ("TMPDIR".into(), "/explicit".into()),
             ("RUSTC_WRAPPER".into(), "/a/sccache".into()),

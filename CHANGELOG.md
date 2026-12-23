@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Each agent lane gets a private `TMPDIR` that Drover removes when the lane ends. Housekeeping prunes directories
+  whose lane is gone. Set `TMPDIR` in `[repo.<name>.env]` to opt out (#269).
+
 - Add an opt-in [outbound CI pilot](docs/outbound-ci.md) for verified commit statuses and a separate,
   bounded Linux job on GitHub or Azure. Existing mirrors and gates keep their defaults (#221).
 

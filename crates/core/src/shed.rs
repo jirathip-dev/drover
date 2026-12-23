@@ -1,3 +1,5 @@
+mod lane_tmp;
+
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
@@ -31,6 +33,12 @@ pub struct SpawnSpec {
     pub mcp_servers: Vec<Value>,
 }
 
+#[derive(Debug, Default)]
+pub struct PrunedLaneTmp {
+    pub removed: Vec<String>,
+    pub held: Vec<crate::ops::HeldWorktree>,
+}
+
 pub trait LaneRunner: Send + Sync {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>>;
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo>;
@@ -46,6 +54,10 @@ pub trait LaneRunner: Send + Sync {
     }
 
     fn send_lane(&self, name: &str, text: &str) -> Result<()>;
+
+    fn prune_lane_tmp(&self) -> Result<PrunedLaneTmp> {
+        Ok(PrunedLaneTmp::default())
+    }
 
     fn accounts(&self, _provider: &str) -> Result<Vec<AccountInfo>> {
         Ok(Vec::new())
@@ -101,11 +113,21 @@ fn map_account(a: shed_client::proto::Account) -> AccountInfo {
 
 pub struct ShedRunner {
     socket: PathBuf,
+    tmp: lane_tmp::LaneTmp,
 }
 
 impl ShedRunner {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self { socket: socket.into() }
+        let socket = socket.into();
+        let tmp = lane_tmp::LaneTmp::for_host(&socket);
+        Self { socket, tmp }
+    }
+
+    pub(crate) fn sharing_tmp_bases(self, file: PathBuf) -> Self {
+        Self {
+            tmp: self.tmp.sharing_bases(file),
+            ..self
+        }
     }
 
     fn client(&self) -> Shed {
@@ -144,6 +166,15 @@ impl ShedRunner {
             branch,
             pr_number,
         }
+    }
+
+    fn close_and_clean(&self, client: &Shed, name: &str) -> std::result::Result<(), shed_client::Error> {
+        let claimed = self.tmp.claim(name);
+        let closed = client.close(name);
+        if closed.as_ref().err().is_none_or(|e| e.is(ErrorCode::NoSuchTerminal)) {
+            claimed.remove();
+        }
+        closed
     }
 
     fn verify_drover_lane(client: &Shed, name: &str, action: &str) -> Result<TerminalInfo> {
@@ -198,6 +229,10 @@ impl ShedRunner {
             .run(params)
             .with_context(|| format!("spawning shed lane `{name}` after reaping stale session"))
     }
+}
+
+fn may_have_started(err: &anyhow::Error) -> bool {
+    !matches!(err.downcast_ref(), Some(shed_client::Error::Rpc(_)))
 }
 
 #[must_use]
@@ -476,6 +511,11 @@ impl LaneRunner for ShedRunner {
 
         let mut env = spec.env.clone();
         env.insert("DROVER_MANAGED_LANE".to_string(), spec.name.clone());
+        let previous = self.tmp.claim(&spec.name);
+        let tmp = self
+            .tmp
+            .create(&spec.name, &spec.cwd, &mut env)
+            .with_context(|| format!("creating a private TMPDIR for shed lane `{}`", spec.name))?;
         let params = RunParams {
             name: Some(spec.name.clone()),
             replace: true,
@@ -493,13 +533,19 @@ impl LaneRunner for ShedRunner {
         };
 
         let client = self.client();
-        let term = match client.run(&params) {
-            Ok(term) => term,
+        let started = match client.run(&params) {
             Err(err) if err.is(ErrorCode::NameTaken) && is_drover_lane_name(&spec.name) => {
-                Self::reap_stale_and_retry(&client, &params, &spec.name, err)?
+                Self::reap_stale_and_retry(&client, &params, &spec.name, err)
             }
-            Err(err) => return Err(err).with_context(|| format!("spawning shed lane `{}`", spec.name)),
+            run => run.with_context(|| format!("spawning shed lane `{}`", spec.name)),
         };
+        if started.as_ref().err().is_none_or(may_have_started) {
+            if let Some(tmp) = tmp {
+                tmp.keep();
+            }
+        }
+        let term = started?;
+        previous.remove();
         client
             .prompt(&spec.name, &spec.prompt)
             .with_context(|| format!("sending prompt to shed lane `{}`", spec.name))?;
@@ -520,8 +566,7 @@ impl LaneRunner for ShedRunner {
     }
 
     fn close_lane(&self, name: &str) -> Result<()> {
-        self.client()
-            .close(name)
+        self.close_and_clean(&self.client(), name)
             .with_context(|| format!("closing shed lane `{name}`"))
     }
 
@@ -543,8 +588,7 @@ impl LaneRunner for ShedRunner {
     fn kill_lane(&self, name: &str) -> Result<()> {
         let client = self.client();
         let _term = Self::verify_drover_lane(&client, name, "kill")?;
-        client
-            .close(name)
+        self.close_and_clean(&client, name)
             .with_context(|| format!("killing shed lane `{name}`"))
     }
 
@@ -552,6 +596,10 @@ impl LaneRunner for ShedRunner {
         self.client()
             .prompt(name, text)
             .with_context(|| format!("sending to shed lane `{name}`"))
+    }
+
+    fn prune_lane_tmp(&self) -> Result<PrunedLaneTmp> {
+        self.tmp.prune(std::time::SystemTime::now(), || self.list_lanes(None))
     }
 
     fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
@@ -782,6 +830,18 @@ impl FakeLaneRunner {
 }
 
 #[cfg(test)]
+impl ShedRunner {
+    pub(crate) fn beside(server: &shed_client::fake::Server) -> Self {
+        let socket = server.socket();
+        let base = socket.parent().unwrap_or(socket).to_path_buf();
+        Self {
+            socket: socket.to_path_buf(),
+            tmp: lane_tmp::LaneTmp::in_base(socket, base.clone(), base),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use shed_client::fake::Server;
@@ -924,16 +984,10 @@ mod tests {
         })
     }
 
-    #[test]
-    fn pause_drive_and_housekeep_reap_only_idle_owned_lanes_without_starting_work() -> Result<()> {
+    fn plush_service(server: &Server) -> Result<crate::DroverService> {
         use crate::config::{Config, RepoConfig};
-        use crate::drive::GitWorktreeManager;
-        use crate::host::fake::FakeHost;
-        use std::sync::Arc;
 
-        let server = Server::start()?;
         let work_dir = server.socket().with_extension("work");
-        let runner = Arc::new(ShedRunner::new(server.socket()));
         let mut cfg = Config {
             work_dir: work_dir.clone(),
             derived_data_max_age_hours: 0,
@@ -942,13 +996,46 @@ mod tests {
         cfg.repo.insert("plush".into(), RepoConfig::default());
         let store = crate::db::Store::open_memory()?;
         store.queue_add("plush", 51, Some("waiting"), None, "test")?;
-        let svc = crate::DroverService::with_components(
+        Ok(crate::DroverService::with_components(
             cfg,
             store,
-            runner.clone(),
-            Arc::new(GitWorktreeManager { work_dir }),
-            Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+            Arc::new(ShedRunner::beside(server)),
+            Arc::new(crate::drive::GitWorktreeManager { work_dir }),
+            Arc::new(|_| Ok(Box::new(crate::host::fake::FakeHost::new()))),
+        ))
+    }
+
+    #[test]
+    fn housekeep_reports_and_records_pruned_lane_tmpdirs() -> Result<()> {
+        let server = Server::start()?;
+        let svc = plush_service(&server)?;
+        seed_paused_lane(&server, "drv-plush-51-impl", Life::Running, drover_labels())?;
+        let base = server.socket().parent().unwrap_or(server.socket());
+        let scratch = lane_tmp::LaneTmp::in_base(server.socket(), base.into(), base.into());
+        for lane in ["drv-plush-51-impl", "drv-plush-60-impl"] {
+            let made = scratch.create(lane, Path::new("/"), &mut BTreeMap::new())?;
+            made.ok_or_else(|| anyhow!("no lane TMPDIR"))?.keep();
+        }
+        assert_eq!(svc.housekeep("test")?.removed_lane_tmp.len(), 0);
+        for dir in std::fs::read_dir(base)? {
+            if let Ok(owner) = std::fs::File::open(dir?.path().join("owner.json")) {
+                owner.set_modified(std::time::UNIX_EPOCH)?;
+            }
+        }
+        assert_eq!(svc.housekeep("test")?.removed_lane_tmp.len(), 1);
+        let events = svc.list_events(Some("drover"), None, &["housekeep".into()], 1)?;
+        let data = &events.first().ok_or_else(|| anyhow!("no housekeep event"))?.data;
+        assert_eq!(
+            (&data["removed_lane_tmp"], &data["outcome"]),
+            (&json!(1), &json!("reclaimed"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pause_drive_and_housekeep_reap_only_idle_owned_lanes_without_starting_work() -> Result<()> {
+        let server = Server::start()?;
+        let svc = plush_service(&server)?;
         let seed = |name, state| seed_paused_lane(&server, name, state, drover_labels());
         seed("drv-plush-50-fix", Life::Asleep)?;
         seed("drv-plush-51-impl", Life::Running)?;
@@ -981,7 +1068,7 @@ mod tests {
     #[test]
     fn spawn_lane_reaps_asleep_drv_session_on_name_taken_and_succeeds() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let name = "drv-plush-50-fix";
 
         let old_id = seed_terminal(&server, name, drover_labels())?;
@@ -1024,7 +1111,7 @@ mod tests {
     #[test]
     fn spawn_lane_reaps_done_drv_session_on_name_taken_and_succeeds() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let name = "drv-loom-136-fix";
 
         let old_id = seed_terminal(&server, name, drover_labels())?;
@@ -1043,7 +1130,7 @@ mod tests {
     #[test]
     fn spawn_lane_never_kills_actively_working_or_running_session_on_name_taken() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let name = "drv-plush-50-fix";
 
         let old_id = seed_terminal(&server, name, drover_labels())?;
@@ -1083,7 +1170,7 @@ mod tests {
     #[test]
     fn spawn_lane_never_reaps_non_drv_or_foreign_owner_asleep_session() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let hibernated = reported("hibernated")?;
 
         let shell_name = "user-shell";
@@ -1119,7 +1206,7 @@ mod tests {
     #[test]
     fn spawn_lane_falls_back_to_name_taken_payload_when_get_fails() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let name = "drv-plush-50-fix";
 
         seed_terminal(&server, name, drover_labels())?;
@@ -1144,7 +1231,7 @@ mod tests {
     #[test]
     fn spawn_lane_retries_when_colliding_session_vanishes_before_get() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let name = "drv-plush-50-fix";
 
         seed_terminal(&server, name, drover_labels())?;
@@ -1267,7 +1354,7 @@ mod tests {
     #[test]
     fn stop_lane_cancels_acp_kills_non_acp_and_rejects_unowned_sessions() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
 
         let acp_name = "drv-drover-96-impl";
         seed_terminal(&server, acp_name, drover_labels())?;
@@ -1312,7 +1399,7 @@ mod tests {
     #[test]
     fn kill_lane_closes_drover_lane_and_rejects_unowned_sessions() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
 
         let name = "drv-drover-96-review";
         seed_terminal(&server, name, drover_labels())?;
@@ -1342,7 +1429,7 @@ mod tests {
     #[test]
     fn bug_131_spawn_and_send_lane_frame_multiline_prompts_as_single_acp_turn() -> Result<()> {
         let server = Server::start()?;
-        let runner = ShedRunner::new(server.socket());
+        let runner = ShedRunner::beside(&server);
         let name = "drv-drover-131-review";
         let mut spec = test_spec(name);
         spec.prompt = "Review PR #1\nline two\n+ diff line\nVERDICT: PASS".to_string();

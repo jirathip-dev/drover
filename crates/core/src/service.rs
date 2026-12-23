@@ -307,7 +307,9 @@ impl DroverService {
         let read_store_path = store.path();
         let config_state_db = config.state_db.clone();
         let job_locks_root = Some(job_locks_dir(&config.work_dir));
-        let lanes: Arc<dyn LaneRunner> = Arc::new(ShedRunner::new(config.shed_socket.clone()));
+        let lanes: Arc<dyn LaneRunner> = Arc::new(
+            ShedRunner::new(config.shed_socket.clone()).sharing_tmp_bases(config.state_db.with_extension("lane-tmp")),
+        );
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
             work_dir: config.work_dir.clone(),
         });
@@ -2276,6 +2278,11 @@ impl DroverService {
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
+        let lane_tmp = if live_shed_cwds.is_some() {
+            self.lanes.prune_lane_tmp().unwrap_or_default()
+        } else {
+            crate::shed::PrunedLaneTmp::default()
+        };
         let pressure = if live_shed_cwds.is_none() {
             crate::disk::Pressure::default()
         } else if let Turn::Held(_guard) = self.housekeep_guard(&mut pass)? {
@@ -2321,6 +2328,8 @@ impl DroverService {
         rep.removed_caches = pressure.removed;
         rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || crate::ops::disk_usage(&cfg_all.work_dir));
         rep.harvested_job_lanes = harvested;
+        rep.removed_lane_tmp = lane_tmp.removed;
+        rep.held.extend(lane_tmp.held);
         crate::ops::record_housekeep(self.store_access(), actor, &rep, pass.busy, initial_live_cwds.is_some())?;
         if cfg_all.repo.values().any(|r| r.paused) {
             self.harvest_paused(None, actor);

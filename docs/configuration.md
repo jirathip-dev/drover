@@ -278,7 +278,7 @@ derived_data_max_age_hours = 24   # macOS: prune Xcode DerivedData dirs older th
 worktrees under `<repo>/repo.git/.claude/worktrees/*` (with `git worktree prune`; skipped if shed cannot list lanes, and
 holding any with uncommitted or unpushed work or unreadable git state in `held`, matching `drover clean`), and on macOS
 removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (never touching directories modified within
-the last hour). Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
+the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that are gone. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
 `worktree_budget_gb`, evicting the oldest idle `issue-*`/`job-*` worktrees until under budget. When the filesystem
 holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.
 
@@ -340,5 +340,39 @@ On macOS Drover shortens long scratch roots to leave room for nested Unix socket
 parent's temporary directory for the `sccache` server, including restarts during the check, wherever Cargo
 already runs it: by name on `PATH`, or as an absolute path in `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER`.
 It never changes which wrapper Cargo selects, so a nested project keeps its own. An absolute `sccache` path in a
-Cargo config file is not intercepted; write `rustc-wrapper = "sccache"` there instead. Drover never sweeps the
-host's temporary directory.
+Cargo config file is not intercepted; write `rustc-wrapper = "sccache"` there instead.
+
+### Temporary directories of agent lanes
+
+Every Shed lane Drover starts (`impl`, `fix`, reviews, scheduled jobs and the rest) gets its own `TMPDIR`, so files
+left by `cargo mutants`, test runs or a killed agent go away with the lane. Drover creates
+`drv-<pid>-<n>-lane/` with mode `0700` in the host's temporary directory, or in `/tmp` on macOS when that path is too
+long for nested Unix sockets. The lane's `TMPDIR` is `t/` inside it. An `owner.json` next to it records the Shed
+socket and the lane name.
+
+- **Lane end:** Drover removes the directory after it closes, harvests or kills the lane. A respawn starts with a
+  new directory and removes the previous one. Stopping a lane keeps it until the lane is harvested.
+- **Housekeeping:** a pass removes directories whose lane Shed no longer lists, or lists as `exited` or `gone`, and
+  reports them in `removed_lane_tmp`. Running, sleeping and finished but unharvested lanes keep theirs, and
+  each pass refreshes their timestamps so macOS does not clean them out of `/tmp`. Directories younger than five
+  minutes wait for a later pass, because Shed may still be starting the lane. Nothing is removed when Shed cannot
+  list its lanes. A directory that cannot be removed is reported in `held`.
+- **Safety:** Drover only removes a real directory owned by its user, on the same volume as its parent, with a
+  record naming its own Shed socket. It leaves the directory alone if another volume is mounted inside. It never
+  sweeps anything else in the host's temporary directory, including files left there before this version.
+- **Several Drover processes:** the daemon and the CLI may run with different temporary directories. Each one records
+  where it creates lane directories in a `.lane-tmp` file next to the state database, and they all search every
+  recorded place.
+- **Opt out:** set `TMPDIR` in `[repo.<name>.env]`. Lanes then get that value unchanged and Drover never cleans it.
+
+`sccache` keeps the host's temporary directory in lanes, as it does in checks. When Drover finds `sccache` on the
+lane's `PATH` (the repo's `PATH`, else Drover's own), it passes that `PATH` to the lane with its launcher added. Set
+`PATH` in the repo environment if lanes need a different one. A `RUSTC_WRAPPER` set to `sccache` or its absolute path
+points at the launcher too. `DROVER_HOST_TMPDIR` holds the host's directory for Drover commands run inside a lane.
+
+Drover cannot intercept `sccache` in a lane when Cargo's config names it by absolute path, when only Shed's
+environment sets the wrapper, or when the config says `rustc-wrapper = "sccache"` and a login shell moves another
+`PATH` entry ahead of the launcher. A cache server started that way breaks builds on the host once the lane's
+directory is gone (`Failed to create temp dir`; `sccache --stop-server` recovers). If one of these applies, set
+`RUSTC_WRAPPER = "sccache"` in the repo environment (with `sccache` on the repo's or Drover's `PATH`), or point Cargo at a small script that exports a lasting `TMPDIR`
+and then runs `sccache`.
