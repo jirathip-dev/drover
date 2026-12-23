@@ -1,0 +1,304 @@
+use super::housekeep::{budget_service, disk_fixture, fake_now, managed_worktree, set_mtime, set_tree_mtime, sh_git};
+use super::DummyWorktree;
+use crate::config::Config;
+use crate::db::Store;
+use crate::disk::evict::{sweep_leftovers, Candidate, Eviction, Trash, Verdict};
+use crate::host::fake::FakeHost;
+use crate::lockfile::{self, LockGuard};
+use crate::ops::{dir_size_bytes, StopReason};
+use crate::scratch::ScratchDir;
+use crate::service::DroverService;
+use crate::shed::FakeLaneRunner;
+use anyhow::{anyhow, Result};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const MIB: u64 = 1 << 20;
+
+fn fixture(tmp: &Path, issues: u64) -> Result<(Config, Store, Vec<PathBuf>)> {
+    let mut cfg = disk_fixture(tmp);
+    cfg.min_free_disk_gb = Some(0);
+    let store = Store::open_memory()?;
+    let mut checkouts = Vec::new();
+    for n in 1..=issues {
+        let wt = managed_worktree(&cfg.work_dir, "demo", &format!("issue-{n}"))?;
+        std::fs::create_dir_all(wt.join("target"))?;
+        std::fs::write(wt.join("target/payload"), vec![0_u8; 1 << 20])?;
+        set_mtime(&wt, fake_now() + Duration::from_secs(n))?;
+        store.queue_add("demo", n, None, None, "test")?;
+        checkouts.push(wt);
+    }
+    Ok((cfg, store, checkouts))
+}
+
+fn last_event(svc: &DroverService) -> Result<serde_json::Value> {
+    let events = svc.list_events(Some("drover"), None, &["housekeep".into()], 1)?;
+    Ok(events
+        .first()
+        .ok_or_else(|| anyhow!("no housekeep event"))?
+        .data
+        .clone())
+}
+
+fn occupy(path: &Path) -> Result<Option<LockGuard>> {
+    lockfile::try_acquire(path)
+}
+
+#[test]
+fn a_contended_pass_waits_afresh_each_turn_until_the_budget_is_met() -> Result<()> {
+    let tmp = ScratchDir::new("budget-contended")?;
+    let (mut cfg, store, checkouts) = fixture(&tmp, 6)?;
+    cfg.drive_lock_wait_ms = 0;
+    let budget = dir_size_bytes(&cfg.work_dir) - 9 * MIB / 2;
+    let lock = tmp.join("drive.lock");
+    let svc = budget_service(cfg, store).with_drive_lock_for_test(lock.clone());
+    let holder = RefCell::new(None);
+    let turns = RefCell::new(Vec::new());
+    let report = svc.housekeep_with_lock_wait_for_test(
+        budget,
+        |file, wait| {
+            if holder.borrow().is_some() {
+                assert!(lockfile::try_once(file)?.is_none(), "another holder has the lock");
+                turns.borrow_mut().push(wait);
+                holder.take();
+            }
+            lockfile::lock_within(file, wait)
+        },
+        &mut |_| {
+            if holder.borrow().is_none() {
+                holder.replace(occupy(&lock).ok().flatten());
+            }
+        },
+    )?;
+    assert_eq!(turns.take(), [Duration::from_secs(1); 5], "one full wait per turn");
+    assert_eq!(report.removed_worktrees.len(), 5, "{report:?}");
+    assert!(report.bytes_after <= budget);
+    assert_eq!(report.stop, Some(StopReason::BudgetMet));
+    let left: Vec<_> = checkouts.iter().filter(|wt| wt.exists()).collect();
+    assert_eq!(left, checkouts.last().into_iter().collect::<Vec<_>>());
+    let event = last_event(&svc)?;
+    assert_eq!(event["outcome"], "reclaimed");
+    assert_eq!(event["stop"], "budget-met");
+    Ok(())
+}
+
+#[test]
+fn a_lock_that_never_frees_stops_the_pass_and_keeps_earlier_removals() -> Result<()> {
+    let tmp = ScratchDir::new("budget-stuck")?;
+    let (mut cfg, store, checkouts) = fixture(&tmp, 3)?;
+    cfg.drive_lock_wait_ms = 0;
+    let lock = tmp.join("drive.lock");
+    let svc = budget_service(cfg, store).with_drive_lock_for_test(lock.clone());
+    let (mut calls, mut held) = (0, None);
+    let report = svc.housekeep_with_budget_for_test(
+        "test",
+        1,
+        &mut |_| {
+            calls += 1;
+            if calls == 4 {
+                held = occupy(&lock).ok().flatten();
+            }
+        },
+        &mut |_| {},
+    )?;
+    assert!(held.is_some());
+    assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
+    assert_eq!(checkouts.iter().filter(|wt| wt.exists()).count(), 2);
+    assert_eq!(report.stop, Some(StopReason::LockContention));
+    let event = last_event(&svc)?;
+    assert_eq!((&event["outcome"], &event["removed"]), (&"busy".into(), &1.into()));
+    assert_eq!(event["stop"], "lock-contention");
+    Ok(())
+}
+
+#[test]
+fn checkouts_that_become_active_or_gain_work_mid_pass_are_kept_with_reasons() -> Result<()> {
+    let tmp = ScratchDir::new("budget-midpass")?;
+    let (cfg, store, checkouts) = fixture(&tmp, 4)?;
+    let [idle, lane, dirty, unpushed] = checkouts.as_slice() else {
+        return Err(anyhow!("four checkouts"));
+    };
+    let lanes = Arc::new(FakeLaneRunner::new());
+    let svc = DroverService::with_components(
+        cfg,
+        store,
+        lanes.clone(),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    )
+    .with_drive_lock_for_test(tmp.join("drive.lock"));
+    let report = svc.housekeep_with_budget_for_test(
+        "test",
+        1,
+        &mut |path| {
+            if path == idle {
+                let (peer, cwd) = (lanes.clone(), lane.to_string_lossy().into_owned());
+                let started = lanes.on_next_list(move || {
+                    peer.with_state(|s| {
+                        let info = crate::model::LaneInfo {
+                            name: "manual".into(),
+                            state: "running".into(),
+                            cwd,
+                            ..crate::model::LaneInfo::default()
+                        };
+                        s.lanes.insert("manual".into(), info);
+                    })
+                });
+                assert!(started.is_ok());
+            } else if path == dirty {
+                assert!(std::fs::write(path.join("README.md"), "local").is_ok());
+            } else if path == unpushed {
+                assert!(sh_git(path, &["commit", "--allow-empty", "-m", "local"]).is_ok());
+            }
+        },
+        &mut |_| {},
+    )?;
+    assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
+    assert!(!idle.exists() && lane.exists() && dirty.exists() && unpushed.exists());
+    assert_eq!(report.stop, Some(StopReason::NoSafeCandidates));
+    let event = last_event(&svc)?;
+    assert_eq!(event["outcome"], "held");
+    assert_eq!(event["stop"], "no-safe-candidates");
+    assert_eq!(event["in_use"], 1);
+    assert_eq!(
+        event["held_why"],
+        serde_json::json!({"uncommitted changes": 1, "commit(s) not on origin": 1})
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_lane_inventory_is_its_own_stop_reason() -> Result<()> {
+    let tmp = ScratchDir::new("budget-outage")?;
+    let (cfg, store, checkouts) = fixture(&tmp, 1)?;
+    let lanes = Arc::new(FakeLaneRunner::new());
+    lanes.with_state(|s| s.fail_list = true)?;
+    let svc = DroverService::with_components(
+        cfg,
+        store,
+        lanes,
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    );
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.stop, Some(StopReason::InventoryUnavailable));
+    assert_eq!(last_event(&svc)?["stop"], "inventory-unavailable");
+    assert!(checkouts.iter().all(|wt| wt.exists()));
+    Ok(())
+}
+
+#[test]
+fn an_evicted_checkout_frees_its_name_and_branch_before_its_files_are_deleted() -> Result<()> {
+    let tmp = ScratchDir::new("budget-trash")?;
+    let (cfg, _store, checkouts) = fixture(&tmp, 1)?;
+    let wt = checkouts.first().ok_or_else(|| anyhow!("one checkout"))?;
+    sh_git(wt, &["switch", "-q", "-c", "drover/issue-1"])?;
+    let base = cfg.work_dir.join("demo/repo.git");
+    let candidate = Candidate {
+        base: base.clone(),
+        path: wt.clone(),
+        kind: Eviction::Budget,
+    };
+    let before = dir_size_bytes(&cfg.work_dir);
+    let mut trash = Trash::new(&cfg.work_dir);
+    assert_eq!(candidate.discard(&mut trash), Verdict::Removed);
+    assert!(!wt.exists());
+    assert!(dir_size_bytes(&cfg.work_dir) > before - MIB, "nothing is deleted yet");
+    sh_git(&base, &["worktree", "add", &wt.to_string_lossy(), "drover/issue-1"])?;
+    drop(trash);
+    assert!(dir_size_bytes(&cfg.work_dir) < before - MIB / 2);
+    assert_eq!(sh_git(wt, &["status", "--porcelain"])?, "");
+    Ok(())
+}
+
+#[test]
+fn leftovers_of_an_interrupted_pass_are_swept_and_nothing_else() -> Result<()> {
+    let tmp = ScratchDir::new("budget-leftovers")?;
+    let outside = tmp.join("outside");
+    let root = tmp.join("work");
+    std::fs::create_dir_all(root.join(".drover-evicted-1-0/1/src"))?;
+    std::fs::create_dir_all(root.join(".drover-reclaim-1-0"))?;
+    std::fs::create_dir_all(outside.join("kept"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, root.join(".drover-evicted-link"))?;
+    sweep_leftovers(&root);
+    assert!(!root.join(".drover-evicted-1-0").exists());
+    assert!(root.join(".drover-reclaim-1-0").exists() && outside.join("kept").exists());
+    Ok(())
+}
+
+fn build_output(wt: &Path) -> Result<PathBuf> {
+    let profile = wt.join("target/debug");
+    for dir in [".fingerprint", "deps", "build", "incremental"] {
+        std::fs::create_dir_all(profile.join(dir))?;
+    }
+    std::fs::write(profile.join(".cargo-lock"), "")?;
+    std::fs::write(profile.join("deps/libapp.rlib"), vec![0_u8; 4 << 20])?;
+    std::fs::write(profile.join("app"), "binary")?;
+    std::fs::create_dir_all(wt.join("target/gatekeeper"))?;
+    std::fs::write(wt.join("target/gatekeeper/report.json"), "evidence")?;
+    set_tree_mtime(&profile, fake_now())?;
+    Ok(profile)
+}
+
+#[test]
+fn over_budget_idle_build_output_goes_first_and_keeps_work_and_reports() -> Result<()> {
+    let tmp = ScratchDir::new("budget-output")?;
+    let (cfg, store, checkouts) = fixture(&tmp, 3)?;
+    let [dirty, unpushed, clean] = checkouts.as_slice() else {
+        return Err(anyhow!("three checkouts"));
+    };
+    for wt in &checkouts {
+        build_output(wt)?;
+    }
+    std::fs::write(dirty.join("README.md"), "local")?;
+    sh_git(unpushed, &["commit", "--allow-empty", "-m", "local"])?;
+    let budget = dir_size_bytes(&cfg.work_dir) - 11 * MIB;
+    let svc = budget_service(cfg, store);
+    let report = svc.housekeep_with_budget_for_test("test", budget, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.removed_build_output.len(), 3, "{report:?}");
+    assert_eq!(report.removed_worktrees, Vec::<String>::new());
+    assert_eq!(report.stop, Some(StopReason::BudgetMet));
+    assert_eq!(last_event(&svc)?["removed_build_output"], 3);
+    for wt in [dirty, unpushed, clean] {
+        assert!(!wt.join("target/debug/deps").exists() && !wt.join("target/debug/.fingerprint").exists());
+        for kept in ["target/gatekeeper/report.json", "target/payload", "target/debug/app"] {
+            assert!(wt.join(kept).is_file(), "{kept}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dirty.join("README.md"))?, "local");
+    assert_eq!(sh_git(unpushed, &["log", "-1", "--format=%s"])?.trim(), "local");
+    Ok(())
+}
+
+#[test]
+fn build_output_in_use_recent_locked_or_tracked_is_kept() -> Result<()> {
+    let tmp = ScratchDir::new("budget-output-kept")?;
+    let (cfg, store, checkouts) = fixture(&tmp, 4)?;
+    let [lane, recent, locked, tracked] = checkouts.as_slice() else {
+        return Err(anyhow!("four checkouts"));
+    };
+    for wt in &checkouts {
+        build_output(wt)?;
+        std::fs::write(wt.join("README.md"), "local")?;
+    }
+    std::fs::write(recent.join("target/debug/deps/fresh.o"), "new")?;
+    let build = std::fs::File::open(locked.join("target/debug/.cargo-lock"))?;
+    build.try_lock()?;
+    sh_git(tracked, &["add", "-f", "target/debug/app"])?;
+    let mut row = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("queue row"))?;
+    row.lane = Some("drv-demo-1-fix".into());
+    assert!(store.queue_save_drive(&row)?);
+    let svc = budget_service(cfg, store);
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.removed_build_output, Vec::<String>::new());
+    for wt in [lane, recent, locked, tracked] {
+        assert!(wt.join("target/debug/deps/libapp.rlib").is_file(), "{}", wt.display());
+    }
+    build.unlock()?;
+    let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert_eq!(report.removed_build_output, ["demo/issue-3/target/debug"]);
+    Ok(())
+}

@@ -390,12 +390,17 @@ projections such as `StatusSnapshot` to be served without deep-cloning every ele
 - Housekeeping records one summary per periodic pass, never one event per held checkout. Repeated empty
   passes, including retries from separate clients, are coalesced. Actual removals are always recorded, and so
   is any pass whose disk pressure became unresolved or resolved since the last summary, even when a held pass
-  hides `low-disk` in its outcome.
+  hides `low-disk` in its outcome, and any pass whose stop reason changed.
+- `StopReason` says why removals ended, separately from the outcome. A pass can be `busy` because the drive lock
+  was taken during the free-space check and still end `budget-met`.
+- `StopReason::LockContention` — The drive lock stayed taken for a whole wait.
+- `StopReason::NoSafeCandidates` — Everything left is in use or held, or no budget is set.
+- `StopReason::InventoryUnavailable` — Shed could not list its lanes, so nothing was judged idle.
 - Protect a recently modified `.claude/worktrees/*` checkout for one hour
   while another lane is running in the same repository.
 - Resume the hourly schedule from the last recorded pass after a restart.
   Retry a busy or unavailable inventory after five minutes. Only the
-  background pass can spend up to a minute waiting across lock acquisitions.
+  background pass can wait up to a minute for each lock acquisition.
   The inventory walk runs outside the drive lock.
 
 ### Mirror sync and outbound dispatch
@@ -592,11 +597,14 @@ Releases the in-process and cross-process running-job claim automatically on dro
 completes, errors, panics, or is never called).
 
 - The hourly housekeeping timer can fire at the same time as the periodic drive. A pass retries the drive
-  lock briefly, sharing one wait budget across the whole pass and never across the inventory walk. Only a
-  drive holding the lock past that budget is contention, which defers the pass. Any other opening or locking
-  failure ends the pass with an error.
-- An eviction runs under the drive lock. An unreadable reservation defers that candidate. The dispatcher is
-  never held across the inventory walk, budget recounts or job-specific evictions.
+  lock briefly, with a fresh wait for each turn. Only a drive holding the lock past that wait is contention,
+  which ends the removals and defers the rest. Any other opening or locking failure ends the pass with an error.
+- A turn checks a batch of candidates and moves them aside under one lock hold of bounded length. Each candidate's
+  activity and Git state are read again right before its move. An unreadable reservation defers that candidate.
+  The dispatcher is never held across the inventory walk, the deletion of a moved checkout, budget recounts or
+  job-specific evictions.
+- A moved checkout loses its Git registration under the same hold, so a drive can recreate it on the same branch
+  while the old files are still being deleted.
 
 ## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
 

@@ -62,6 +62,11 @@ All notable changes to this project are documented here. The format follows
   still ends with clean, unpushed commits on top of the PR head, drive starts up to three fix lanes to verify and
   push them. Lane prompts now ask for foreground checks and a push before the turn ends (#290).
 
+- Housekeeping reaches `worktree_budget_gb` on a busy host. It moves idle checkouts aside in batches under short
+  drive lock holds, deletes them after releasing the lock and waits afresh for each batch. Over budget it first
+  empties idle Cargo profiles, including those of open PRs with local work. The `housekeep` event gains `stop`,
+  `held_why`, `in_use` and `removed_build_output` (#285).
+
 - Give scheduled cleanup a turn when automatic dispatch runs back to back. Drive stays available
   throughout the directory scan. File eligibility and wait limits are unchanged (#267).
 

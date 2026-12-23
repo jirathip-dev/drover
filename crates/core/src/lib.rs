@@ -64,6 +64,7 @@ mod tests {
     mod har;
     mod heavy_slots;
     mod housekeep;
+    mod housekeep_budget;
     mod impl_retry_and_stats;
     mod job_lanes;
     mod jobs_api;

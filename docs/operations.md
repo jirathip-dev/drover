@@ -34,7 +34,7 @@ Manual drives still run their own checks inline when the worker is free.
 
 During a run, the issue shows `checks running`. Other local checks can show `waiting for local check worker`.
 The daemon and other Drover processes share an advisory lock next to the state database. They leave the
-reserved checkout alone. Housekeeping scans disk usage and recounts after each eviction without holding
+reserved checkout alone. Housekeeping scans disk usage, deletes files and recounts after each batch without holding
 the drive lock. Before removing a checkout it checks live lanes and the current CI reservation again.
 A busy drive defers the removal. The worker's checkout and measurement base stay protected, and
 `clean --yes` asks you to retry after the run. An unlocked file left by a stopped daemon is harmless. Do not remove the lock file.

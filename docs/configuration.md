@@ -359,7 +359,8 @@ worktrees under `<repo>/repo.git/.claude/worktrees/*` (with `git worktree prune`
 holding any with uncommitted or unpushed work or unreadable git state in `held`, matching `drover clean`), and on macOS
 removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (never touching directories modified within
 the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that are gone. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
-`worktree_budget_gb`, evicting the oldest idle `issue-*`/`job-*` worktrees until under budget. When the filesystem
+`worktree_budget_gb`. When over budget, a pass first empties idle Cargo profiles, then evicts the oldest idle
+`issue-*`/`job-*` worktrees until under budget. When the filesystem
 holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.
 
 Worktree removal requires a lane inventory and an idle drive. A synchronous PR check owns both its issue checkout
@@ -369,6 +370,17 @@ from origin and unverifiable Git state. Scheduled jobs retain their own in-proce
 Drover rechecks the current queue, registered lanes, local CI reservation and Git work at eviction time.
 An active check protects both its issue checkout and its ratchet base. A busy drive, unavailable lane
 inventory, unresolved Git state or an occupied Cargo profile leaves the affected checkout for a later pass.
+
+Emptying a profile keeps the checkout, so it also works for an open PR with uncommitted or unpushed work. It removes
+`.fingerprint`, `incremental`, `deps`, `build` and `examples` from `target/<profile>` and `target/<triple>/<profile>`
+of issue and ratchet checkouts. The profile must have a `.cargo-lock` that nothing holds, be Git-ignored with nothing
+under `target/` tracked, and have no file changed within five minutes. Binaries directly in the profile and
+everything else under `target/`, such as `target/gatekeeper` reports, stay.
+
+Drover checks candidates and moves them into a private `.drover-evicted-*` directory under `work_dir` while it holds
+the drive lock, and deletes them after releasing it. It holds the lock for a quarter of `drive_lock_wait_ms`, at most
+five seconds, plus the candidate in progress. It leaves drives a gap of half a second before the next turn. The next pass
+deletes what an interrupted one left behind.
 
 ### Free space for builds
 
@@ -399,15 +411,18 @@ does not parse also skips the fallback. This keeps binaries, dep-info, fingerpri
 
 With automatic drive enabled, the daemon checks the last recorded housekeeping pass every five minutes,
 starting five minutes after launch. A completed pass is due again after one hour. A busy dispatcher or
-unavailable inventory makes the pass eligible again after five minutes. The daemon can spend up to one
-minute waiting for the drive lock across the whole pass. While a scheduled cleanup is waiting, the next
+unavailable inventory makes the pass eligible again after five minutes. The daemon waits up to one minute for
+the drive lock on each turn, and a turn that runs out of time ends the removals. While a scheduled cleanup is waiting, the next
 automatic drive on that daemon yields until cleanup acquires the lock or runs out of time. Drive keeps its
 usual timeout. Only one periodic pass can run at a time on a daemon. The directory scan runs outside the
-drive lock and gives dispatch its usual access. Explicit requests keep their one-second wait budget.
+drive lock and gives dispatch its usual access. Explicit requests wait one second per turn.
 The `housekeep` event
 records the budget, bytes before and after, removal counts and whether the pass was busy, lacked inventory,
 held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason), reclaimed space or had
-nothing to do. Repeated empty results are coalesced for five minutes, unless a disk wait appears or clears.
+nothing to do. `stop` says why removals ended: `budget-met`, `no-safe-candidates` (the rest is held or in use, or no
+budget is set), `lock-contention` or `inventory-unavailable`. `held_why` counts held items by reason and `in_use`
+counts checkouts a lane, check or job was using. Repeated empty results are coalesced for five minutes, unless the
+stop reason changes or a disk wait appears or clears.
 
 Use `drover waiting` for the free and reserved amounts and look for `disk-reclaimed` events or `removed_caches`
 in the housekeeping report. When space is insufficient or cannot be measured, drive leaves heavy work queued
