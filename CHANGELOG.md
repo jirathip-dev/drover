@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A [workflow page](docs/workflow.md) shows how an issue becomes a merge and what each check is for. `drover workflow`
+  prints its main diagram, which a test keeps in step with the code (#296).
 - Set `issue_intake = true` on a GitHub mirror to get one owner ask per new GitHub issue. Approved issues are copied
   to the repo's own host as quoted text, unqueued, and get one comment when the fix is on the mirror (#278).
 - `batch_max` under `[repo.<name>]` checks and lands several reviewed PRs together, with one check on their combined

@@ -99,6 +99,7 @@ drover key create my-agent                                # a Bearer key for MCP
 drover serve                                              # API, event stream, /mcp and the UI on 127.0.0.1:7780
 ```
 
+How an issue becomes a merge, in one diagram: [docs/workflow.md](docs/workflow.md).
 Every command: [docs/commands.md](docs/commands.md). The config file: [docs/configuration.md](docs/configuration.md).
 Everything else: [docs/README.md](docs/README.md).
 

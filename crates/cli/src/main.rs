@@ -108,6 +108,15 @@ enum Cmd {
     },
     #[command(about = "Show fleet status across all attached repos")]
     Status,
+    #[command(about = "Print the diagram of how an issue becomes a merge, as Mermaid")]
+    Workflow {
+        #[arg(
+            long,
+            value_name = "PAGE",
+            help = "Rewrite the generated diagram block in this page instead"
+        )]
+        write: Option<PathBuf>,
+    },
     #[command(about = "Manage the issue queue")]
     Queue {
         #[command(subcommand)]
@@ -1625,6 +1634,17 @@ fn run_serve(svc: Arc<DroverService>, addr: &str, drive_secs: u64, ui_dir: Optio
     rt.block_on(drover_server::serve(svc, addr, drive_secs, ui_dir))
 }
 
+fn run_workflow(page: Option<&std::path::Path>) -> Result<()> {
+    if let Some(path) = page {
+        let text = std::fs::read_to_string(path)?;
+        std::fs::write(path, drover_core::workflow::rewrite(&text)?)?;
+        println!("Rewrote the diagram in {}", path.display());
+    } else {
+        println!("{}", drover_core::workflow::diagram());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     drover_core::heavy::commands::run_shim()?;
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1714,6 +1734,7 @@ fn main() -> Result<()> {
                 },
         } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), evidence.as_deref(), json),
         Cmd::Bench { ref sub } => return run_bench(sub, json),
+        Cmd::Workflow { write } => return run_workflow(write.as_deref()),
         _ => {}
     }
 
@@ -2177,6 +2198,7 @@ fn main() -> Result<()> {
         | Cmd::Attach { .. }
         | Cmd::Lessons { .. }
         | Cmd::Bench { .. }
+        | Cmd::Workflow { .. }
         | Cmd::SelfUpdate { .. }
         | Cmd::Timer { .. } => {}
     }

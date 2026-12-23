@@ -8,7 +8,25 @@ platform = "macos"
 
 [scope]
 graphs = ["cargo"]
-ignore = ["docs/**", "**/*.md"]
+ignore = [
+  "*.md",
+  ".drover/**/*.md",
+  "crates/**/*.md",
+  "roles/**/*.md",
+  "docs/README.md",
+  "docs/api.md",
+  "docs/commands.md",
+  "docs/configuration.md",
+  "docs/jobs.md",
+  "docs/mcp.md",
+  "docs/operations.md",
+  "docs/outbound-ci.md",
+  "docs/public-contracts.md",
+  "docs/ratchet.md",
+  "docs/architecture/**",
+  "docs/design/**",
+  "docs/outbound-ci/**",
+]
 
 [rust.mutants]
 paths = ["crates/laws/src/**", "crates/core/src/flow.rs", "crates/core/src/drive.rs"]

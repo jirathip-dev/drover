@@ -4,6 +4,7 @@ The focused docs for drover, reviewed in pull requests like the code. Start with
 
 ## Using drover
 
+- [Workflow](workflow.md): how an issue becomes a merge, in one diagram, and what each check is for.
 - [Commands](commands.md): every CLI command, the background service and self-update.
 - [Configuration](configuration.md): `drover.toml`, repos, stages, heavy build slots, stalled lanes and account
   rotation, self-update, Web Push and iOS pushes.

@@ -41,6 +41,7 @@ pub mod webhook;
 pub use service::DroverService;
 pub mod shed;
 pub mod spike;
+pub mod workflow;
 pub mod worktree;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.
@@ -91,6 +92,7 @@ mod tests {
     mod status_accounts;
     mod status_projection;
     mod update;
+    mod workflow;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
