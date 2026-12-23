@@ -247,7 +247,7 @@ impl DroverService {
         let cfg = all.repo(&r.repo)?;
         let host = AnvilHost::from_config(cfg)?;
         let mut data = r.data(cfg);
-        let drive_guard = self.drive_guard()?;
+        let drive_guard = self.drive_guard(None)?;
         let preflight = (|| {
             ensure!(!caller_in_lane, "owner operation unavailable inside lanes");
             r.validate(cfg)?;

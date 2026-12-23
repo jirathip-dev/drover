@@ -107,12 +107,12 @@ impl Drop for Lease {
 }
 
 impl DroverService {
-    pub(super) fn drive_guard(&self) -> Result<Option<LockGuard>> {
+    pub(super) fn drive_guard(&self, periodic: Option<&super::maintenance::Periodic>) -> Result<Option<LockGuard>> {
         self.drive_lock
             .as_deref()
             .map(|p| {
                 let wait = Duration::from_millis(self.read_cfg()?.drive_lock_wait_ms);
-                acquire_drive_lock(p, wait)
+                super::acquire_drive_turn(p, wait, periodic)
             })
             .transpose()
     }

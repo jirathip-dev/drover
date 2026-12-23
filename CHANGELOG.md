@@ -42,6 +42,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Give scheduled cleanup a turn when automatic dispatch runs back to back. Drive stays available
+  throughout the directory scan. File eligibility and wait limits are unchanged (#267).
+
 - Hourly housekeeping now remembers the last pass across daemon restarts and retries a busy dispatcher or
   unavailable inventory after five minutes (#259).
 
