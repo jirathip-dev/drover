@@ -250,6 +250,16 @@ Strictly match an OPEN same-repo PR to an issue:
   first. An editor may take the checkout after routing, and an update resets the branch, so it is checked
   again right before the update.
 - No live lane may work on the issue or inside its checkout. An unavailable lane list fails closed.
+- Edits outside the recorded conflict are listed in `UpdateConflict::extra` and in the `conflict-resumed` event.
+  They are never changed here. Dispatch accepts the listed files or fewer. An edit that arrives later is
+  recorded in a new `conflict-resumed` event before a lane starts, so the lane is always told about it.
+- `Unresumable` marks a merge or history that cannot be verified, or a PR head that moved after the merge started.
+  Only a person can move it on, so it opens an owner ask. Lane, store and preparation errors, and a queue entry
+  that changed during the drive, can clear by themselves and only wait.
+- A pending merge goes to recovery before any action that needs the checkout: fix, checks, review or verification.
+  Otherwise a moved head that already contains the integration tip would be refused on every drive with no ask.
+  A merge of the PR on the host does not need the checkout and is not held back.
+- An owner ask that is due stays an ask when the checkout blocks the update. It then includes the blocking reason.
 
 ## [`crates/core/src/drive/repair/dirty.rs`](../crates/core/src/drive/repair/dirty.rs)
 
@@ -266,6 +276,11 @@ Strictly match an OPEN same-repo PR to an issue:
   merge, since merge recovery would carry it along.
 - Interrupted-merge recovery rebuilds a merge only from a recorded conflict. An in-place recovery lane starts
   from local edits instead, so a merge it leaves behind cannot be verified and the issue waits.
+- After the owner answers an interrupted-merge ask, a checkout that still blocks the PR opens the ask again with
+  the reason, until a new lane starts or the issue is requeued. A live lane in the checkout only waits.
+- A fix lane that resumed an interrupted merge may push it and leave edits uncommitted. Its push moves the PR head, so
+  the edits no longer match a known fix and cannot return to a lane. When they block an update, checks or review, the
+  owner is asked and the files are named, whether they were there before the lane or not.
 - A checkout that is gone entirely is rebuilt from local `branch` in the bare mirror, which resets it, so that
   branch must not hold commits no remote has.
 - A clean checkout may still have a live editor or local commits, on its branch or a detached `HEAD`. Normal

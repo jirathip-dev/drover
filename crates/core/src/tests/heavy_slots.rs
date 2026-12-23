@@ -1208,6 +1208,7 @@ fn a_large_adopted_backlog_refills_six_idle_slots_before_running_checks() -> Res
         entry.workflow.update_conflict = Some(crate::model::UpdateConflict {
             head: entry.head_sha.take().ok_or_else(|| anyhow!("missing PR head"))?,
             files: vec!["shared.rs".into()],
+            extra: Vec::new(),
         });
         entry.waiting = Some(HEAVY_WAIT.into());
         fleet.svc.with_store_ro(|s| s.queue_upsert(&entry))??;

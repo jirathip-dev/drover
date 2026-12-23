@@ -286,7 +286,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         .as_ref()
         .filter(|c| c.head.eq_ignore_ascii_case(&pr.head_sha))
     {
-        let files = conflict.files.join(", ");
+        let files = conflict.scope();
         return fix_or_escalate(
             facts,
             pr,

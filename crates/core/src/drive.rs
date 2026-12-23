@@ -14,7 +14,8 @@ use crate::host::{MergeDeferred, MergeRefused, RepoHost};
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
     adopt_pr_option, allocate_fresh_branch, AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry,
-    StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION, START_FRESH_PR_OPTION,
+    StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION,
+    START_FRESH_PR_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
@@ -1650,6 +1651,7 @@ fn run_update(
     branch: &str,
     (pr_number, head_sha): (u64, String),
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
     let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
     let update = repair::update_or_resume(ctx, worktrees, entry, expected_pr, branch, &head_sha, actor);
@@ -1663,11 +1665,26 @@ fn run_update(
         Ok(Some(outcome)) => Ok(outcome),
         Err(err) => Err(err),
     };
+    let question = update
+        .as_ref()
+        .err()
+        .and_then(|err| repair::owner_question(ctx, worktrees, entry, pr_number, err));
     let (kind, note) = update_result(entry, &base, pr_number, &head_sha, update);
-    entry.updated_at = Store::now_ts();
+    let recorded =
+        kind == "update-failed" && store.with(|s| s.update_failure_recorded(repo_name, entry.issue, &note))?;
+    if !recorded {
+        entry.updated_at = Store::now_ts();
+    }
+    if let Some(question) = question {
+        let events = if recorded { Vec::new() } else { vec![(kind, note)] };
+        ask_about_merge(ctx, actor, entry, expected_pr, &question, &events, report, opened_asks)?;
+        return Ok(());
+    }
     let saved = store.with(|s| {
         if s.queue_save_drive_expected(entry, expected_pr)? {
-            s.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+            if !recorded {
+                s.append_event(repo_name, Some(entry.issue), kind, actor, &note)?;
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -1678,6 +1695,42 @@ fn run_update(
             "{repo_name}#{}: PR #{pr_number} {kind} with {base}",
             entry.issue
         ));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "ask helper threads lane context, actor, entry, expected PR, question, events, report and opened asks"
+)]
+fn ask_about_merge(
+    ctx: &LaneCtx,
+    actor: &str,
+    entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
+    question: &str,
+    events: &[(&str, serde_json::Value)],
+    report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<()> {
+    let options = [RETRY_MERGE_OPTION.into(), PARK_OPTION.into()];
+    let pending = PendingDriveAsk::Standard {
+        kind: "escalate",
+        question,
+        options: &options,
+        waiting: None,
+    };
+    let opened = ctx
+        .store
+        .with(|s| s.queue_save_drive_with_ask_expected(entry, expected_pr, Some(pending), None, events, actor))?;
+    if let Some((ask, created)) = opened {
+        report.actions.push(format!(
+            "{}#{}: escalated ask {} for an interrupted merge",
+            ctx.repo_name, entry.issue, ask.id
+        ));
+        if created {
+            opened_asks.push(ask);
+        }
     }
     Ok(())
 }
@@ -1709,6 +1762,7 @@ fn update_result(
             entry.workflow.update_conflict = Some(UpdateConflict {
                 head: head_sha.to_string(),
                 files: files.clone(),
+                extra: Vec::new(),
             });
             (
                 "update-conflict",
@@ -3115,8 +3169,11 @@ pub(crate) fn drive_repo_with_context(
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
+        let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
+        let decided = repair::keep_escalation(escalation, decided);
+        let decided = repair::dirty::ask_again(&ctx, worktrees, &facts, decided)?;
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let gated_by_heavy_build = is_gated_by_heavy_build(heavy.as_deref(), &decided);
         let action = match heavy.as_deref() {
@@ -3525,6 +3582,7 @@ pub(crate) fn drive_repo_with_context(
                     &branch,
                     (pr_number, head_sha),
                     &mut report,
+                    opened_asks,
                 )?;
                 pr_facts.remove(&entry.issue);
             }

@@ -1719,6 +1719,7 @@ fn seed_tracked_pr_with_stale_workflow() -> Result<(DroverService, FakeHost, u64
     entry.workflow.update_conflict = Some(UpdateConflict {
         head: old_pr.head_sha.clone(),
         files: vec!["src/lib.rs".into()],
+        extra: Vec::new(),
     });
     entry
         .workflow

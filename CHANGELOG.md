@@ -73,6 +73,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An interrupted integration merge with edits outside the recorded conflict returns to a fix lane that is told which
+  files they are. If that merge or its history cannot be verified, or the PR head moved since it started, the owner is
+  now asked, and asked again if finished work is still not pushed after the answer. The owner is also asked, with the
+  file names, when that fix lane ends and leaves edits uncommitted. A merge left by an in-place recovery lane still
+  waits for someone to finish it. An unchanged update failure is recorded once instead of on every drive
+  (#305).
 - With `heavy_commands`, login and non-login zsh, bash and sh started from a lane now find the build wrappers after your
   own profile has run. Drover checks each shell first. If one bypasses the wrappers, lane limits stay in effect and
   the reason is reported once. `heavy_shells` sets which shells to check. `drover heavy status` shows when the config file

@@ -74,11 +74,8 @@ impl World {
                     new_head(f);
                 })
                 .at(Step::Update),
-                self.with(|f| {
-                    let files = vec!["a.rs".into()];
-                    f.entry.workflow.update_conflict = Some(UpdateConflict { head: head_sha, files });
-                })
-                .at(Step::Update),
+                self.with(|f| f.entry.workflow.update_conflict = Some(conflict(head_sha)))
+                    .at(Step::Update),
             ],
             FlowAction::RunChecks { .. } => [CheckState::Pass, CheckState::Fail]
                 .map(|result| self.enter(IssueStage::Checking, |f| f.checks = result))
@@ -149,6 +146,14 @@ impl World {
             }
         }
         out
+    }
+}
+
+fn conflict(head: String) -> UpdateConflict {
+    UpdateConflict {
+        head,
+        files: vec!["a.rs".into()],
+        extra: vec![],
     }
 }
 

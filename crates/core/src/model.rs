@@ -13,6 +13,7 @@ pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE
 pub(crate) const APPROVE_STAGE_OPTION: &str = "Approve and continue";
 pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
+pub(crate) const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
 pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
 pub(crate) const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
@@ -548,6 +549,29 @@ impl BatchMark {
 pub struct UpdateConflict {
     pub head: String,
     pub files: Vec<String>,
+    /// Files outside `files` that were also edited in the interrupted merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
+}
+
+impl UpdateConflict {
+    pub(crate) fn scope(&self) -> String {
+        let files = self.files.join(", ");
+        if self.extra.is_empty() {
+            return files;
+        }
+        format!("{files}; also edited outside the conflict: {}", name_files(&self.extra))
+    }
+}
+
+pub(crate) fn name_files(files: &[String]) -> String {
+    const SHOWN: usize = 12;
+    let shown: Vec<&str> = files.iter().take(SHOWN).map(String::as_str).collect();
+    let more = match files.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", shown.join(", "))
 }
 
 /// A verdict given at one head SHA.

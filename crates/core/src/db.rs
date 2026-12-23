@@ -9,7 +9,7 @@ use crate::model::{
     allocate_fresh_branch, is_park_answer, match_offered_adopt_pr, offered_adopt_prs, resolve_ask_choice, AgentKeyInfo,
     AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem, SpikeDecision, SpikeState,
     WorkflowState, APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION,
-    ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
+    RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -411,6 +411,35 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn update_failure_recorded(&self, repo: &str, issue: u64, data: &Value) -> Result<bool> {
+        let last = self
+            .conn
+            .query_row(
+                "SELECT seq, ts, repo, issue, kind, actor, data FROM events
+                 WHERE repo = ?1 AND issue = ?2
+                 AND kind IN ('update-failed', 'update-conflict', 'update-noop', 'pure-update', 'conflict-resumed',
+                              'spawn-fix', 'lane-ended', 'queued', 'dequeued')
+                 ORDER BY seq DESC LIMIT 1",
+                params![repo, i64::try_from(issue)?],
+                parse_event_row,
+            )
+            .optional()?;
+        Ok(last.is_some_and(|event| event.kind == "update-failed" && event.data == *data))
+    }
+
+    pub(crate) fn merge_retry_answered(&self, repo: &str, issue: u64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM events e JOIN asks a ON a.id = json_extract(e.data, '$.id')
+                 WHERE e.repo = ?1 AND e.issue = ?2 AND e.kind = 'ask-answered'
+                 AND EXISTS (SELECT 1 FROM json_each(a.options) WHERE value = ?3)
+                 AND e.seq > (SELECT COALESCE(MAX(seq), 0) FROM events WHERE repo = ?1 AND issue = ?2
+                              AND kind IN ('spawn-impl', 'spawn-fix', 'lane-ended', 'queued', 'dequeued')))",
+            params![repo, i64::try_from(issue)?, RETRY_MERGE_OPTION],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn last_lane_end(&self, repo: &str, issue: u64, lanes: &[String]) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MAX(ts) FROM events
@@ -448,7 +477,9 @@ impl Store {
                 return Ok(false);
             }
             let data = serde_json::json!({"pr": before.pr_number, "head_sha": before.head_sha, "round": before.round,
-                "files": after.workflow.update_conflict.as_ref().map(|c| &c.files), "merge": merge});
+                "files": after.workflow.update_conflict.as_ref().map(|c| &c.files),
+                "extra": after.workflow.update_conflict.as_ref().map_or_default(|c| c.extra.as_slice()),
+                "merge": merge});
             s.append_event(&before.repo, Some(before.issue), "conflict-resumed", actor, &data)?;
             Ok(true)
         })

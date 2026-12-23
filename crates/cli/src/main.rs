@@ -1786,6 +1786,9 @@ fn main() -> Result<()> {
                 emit(json, &conflict, |c| {
                     let state = if apply { "queued" } else { "eligible (dry run)" };
                     println!("{repo} #{issue}: {state} at {} ({} files)", c.head, c.files.len());
+                    if !c.extra.is_empty() {
+                        println!("also edited outside the conflict: {}", c.extra.join(", "));
+                    }
                 })?;
             }
             QueueCmd::Ls { repo, all } => run_queue_ls_cmd(&svc, repo.as_deref(), all, json)?,

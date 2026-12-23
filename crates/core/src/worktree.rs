@@ -408,18 +408,27 @@ pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String
 }
 
 pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
+    Ok(!edited_files(cfg, cwd)?.is_empty() || merge_parent(cfg, cwd)?.is_some())
+}
+
+pub(crate) fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> {
     let lane_body = format!(":(top,exclude){}", crate::drive::LANE_PR_BODY);
     let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
     let args = [
         "status",
         "--porcelain",
+        "--no-renames",
+        "-z",
         "--",
         ":/",
         lane_body.as_str(),
         gate_dir.as_str(),
     ];
     let status = git_with_auth(cfg, &args, Some(cwd))?;
-    Ok(!status.trim().is_empty() || merge_parent(cfg, cwd)?.is_some())
+    Ok(status
+        .split_terminator('\0')
+        .map(|line| line.get(3..).unwrap_or(line).to_owned())
+        .collect())
 }
 
 const PENDING_OPERATIONS: [&str; 7] = [

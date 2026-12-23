@@ -110,8 +110,41 @@ The operation never sets a check or review verdict. It cannot promote to main.
 If a fix lane stops mid-merge, drive can return that same checkout to a fix lane. It checks the prior
 conflict, fix round and lane exit against the current PR branch and head. Git must still have a single
 merge parent in the integration history and its original `AUTO_MERGE` tree. Both staged and unstaged
-resolutions of the recorded conflicts are kept. A different branch, unrelated edits, an active lane,
-an open ask or an unverifiable checkout stops recovery.
+resolutions of the recorded conflicts are kept. A different branch, an active lane, an open ask or an
+unverifiable checkout stops recovery.
+
+Files edited outside the recorded conflict, including new files, do not stop recovery. The fix lane is told
+which ones they are and to keep them. If rounds run out, the owner ask names them too. If another file is edited
+after the merge was queued, drive records the new list first and starts the lane on the next drive.
+
+When the merge or its history cannot be verified, or the PR head moved after the merge started, drive records one
+`update-failed` event and asks the owner, naming the checkout and the reason. This also holds back checks, review
+and verification of the new head, since they need the checkout. Finish the merge there **and push it**, or abort it,
+then answer `Retry after fixing the checkout`. If the PR head moved, a finished merge must include the new head
+before Git accepts the push. Abort it instead when the new head already has that work.
+
+Drive asks again if it still cannot verify the merge, or if the checkout still blocks the PR after that answer, for
+example with commits that were not pushed. A live lane in the checkout only delays recovery and never raises an
+ask. Drive records a repeated update failure once while its head and error stay the same.
+
+The lane finishes the merge but leaves an edit uncommitted when it does not belong to the PR. The checkout then blocks
+the next update, checks or review, so drive asks the owner and names the uncommitted files. Commit and push them, or
+move them out of the checkout, then answer `Retry after fixing the checkout`.
+
+These cases still wait without an ask, unless an escalation was already due or the owner already answered an
+interrupted-merge ask:
+
+- Another Git operation is pending in the checkout, with or without the merge. A lane killed during a Git command can
+  leave a stale `index.lock`. Drive records one `update-blocked` event that names it. Check that no Git process is
+  using the checkout, then remove the lock.
+- The merge was already queued for a fix lane and then changed or was aborted before the lane started, for example
+  while a round-limit ask was open. Drive then reports `refused fix`, and `resume-conflict` refuses because a conflict
+  is already queued. A new PR head clears the queued conflict.
+- A lane that was resuming unfinished edits left a merge, as described next.
+
+A merge left by a lane that was resuming unfinished edits (see below) has no recorded conflict to check against.
+Drive records one `update-blocked` event and waits for someone to finish or abort it. It asks the owner only when
+an escalation was already due.
 
 Use `drover queue resume-conflict <repo> <issue>` to inspect a stranded repair. Add `--apply` to restore
 the fix request. The command shares the drive lock and records a `conflict-resumed` event. It leaves Git

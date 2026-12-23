@@ -2,8 +2,9 @@ use super::{idle, unowned, FlowAction, HostPr, IssueStage, Path, QueueEntry};
 use crate::db::ExpectedPrState;
 use crate::drive::{prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
 use crate::flow::{fix_or_escalate, IssueFacts};
+use crate::model::{name_files, PARK_OPTION, RETRY_MERGE_OPTION};
 use crate::worktree::{
-    broken_checkout, git_with_auth, is_dirty, merge_parent, pending_operation, shared_changed_files,
+    broken_checkout, edited_files, git_with_auth, is_dirty, merge_parent, pending_operation, shared_changed_files,
     unpublished_branch, unpushed_commit_times, unpushed_commits,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -228,14 +229,15 @@ fn publish(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> Re
     Ok(fix_or_escalate(facts, pr, reason, "has unpushed local commits"))
 }
 
-fn uses_published_head(action: &FlowAction) -> bool {
+pub(super) fn needs_checkout(action: &FlowAction) -> bool {
     matches!(
         action,
-        FlowAction::RunChecks { .. }
-            | FlowAction::SpawnReview { .. }
-            | FlowAction::SpawnVerify { .. }
-            | FlowAction::Merge { .. }
+        FlowAction::RunChecks { .. } | FlowAction::SpawnReview { .. } | FlowAction::SpawnVerify { .. }
     )
+}
+
+fn uses_published_head(action: &FlowAction) -> bool {
+    needs_checkout(action) || matches!(action, FlowAction::Merge { .. })
 }
 
 fn stranded(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> bool {
@@ -303,6 +305,77 @@ pub(in crate::drive) fn route(
     )
 }
 
+fn resumed_merge_ended(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<bool> {
+    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    let [end, start, conflict] = events.as_slice() else {
+        return Ok(false);
+    };
+    Ok(end.kind == "lane-ended"
+        && start.kind == "spawn-fix"
+        && conflict.kind == "conflict-resumed"
+        && end.data.get("lane") == start.data.get("lane"))
+}
+
+fn leftovers(ctx: &LaneCtx<'_>, cwd: &Path) -> Vec<String> {
+    match state(ctx, cwd) {
+        Ok(State::Plain) => edited_files(ctx.cfg, cwd).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+pub(in crate::drive) fn ask_again(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    facts: &IssueFacts,
+    action: FlowAction,
+) -> Result<FlowAction> {
+    let entry = &facts.entry;
+    let waits = matches!(&action, FlowAction::Wait { reason } if reason.starts_with(WAIT));
+    if !waits && !needs_checkout(&action) {
+        return Ok(action);
+    }
+    let (Some(pr), Some(cwd)) = (
+        facts.pr.as_ref(),
+        worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue),
+    ) else {
+        return Ok(action);
+    };
+    let answered = ctx.store.with(|s| s.merge_retry_answered(&entry.repo, entry.issue))?;
+    if !(answered || resumed_merge_ended(ctx, entry)?) || unowned(entry, ctx.lanes, &cwd).is_err() {
+        return Ok(action);
+    }
+    let left = leftovers(ctx, &cwd);
+    let since = match (answered, left.is_empty()) {
+        (true, _) => "is still blocked after your last answer",
+        (false, false) => "is blocked after a fix lane resumed its interrupted merge and left edits",
+        (false, true) => return Ok(action),
+    };
+    let left = if left.is_empty() {
+        String::new()
+    } else {
+        format!(" Uncommitted files: {}.", name_files(&left))
+    };
+    let why = match &action {
+        FlowAction::Wait { reason } => reason.clone(),
+        _ => match settled(ctx, entry, &pr.head_branch, &cwd, true) {
+            Ok(()) => return Ok(action),
+            Err(err) => format!("{err:#}."),
+        },
+    };
+    Ok(FlowAction::EscalateAsk {
+        question: format!(
+            "{}#{} (PR #{}) {since} in {}: {why}{left} Drover left the checkout as it is. \
+             Commit and push what belongs to {}, or move local work out of the checkout, then retry.",
+            entry.repo,
+            entry.issue,
+            pr.number,
+            cwd.display(),
+            pr.head_branch
+        ),
+        options: vec![RETRY_MERGE_OPTION.into(), PARK_OPTION.into()],
+    })
+}
+
 pub(in crate::drive) fn settled(
     ctx: &LaneCtx<'_>,
     entry: &QueueEntry,
@@ -357,9 +430,13 @@ pub(in crate::drive) fn fix_checkout(
         else {
             return Ok(None);
         };
-        settled(ctx, entry, branch, &cwd, true)
-            .and_then(|()| super::verify_dispatch(ctx.store, entry, ctx.cfg, ctx.lanes, &cwd, pr))
-            .map(|()| cwd)
+        let verified = settled(ctx, entry, branch, &cwd, true)
+            .and_then(|()| super::verify_dispatch(ctx.store, entry, ctx.cfg, ctx.lanes, &cwd, pr));
+        if let Ok(Some(merge)) = verified {
+            super::relist(ctx.store, entry, expected_pr, merge, actor)?;
+            return Ok(None);
+        }
+        verified.map(|_| cwd)
     };
     match checked {
         Ok(cwd) => Ok(Some(cwd)),

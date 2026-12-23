@@ -1117,6 +1117,7 @@ fn sync_matched_pr_metadata_invalidation_rules() {
     e.workflow.update_conflict = Some(UpdateConflict {
         head: sha1.clone(),
         files: vec!["a.rs".into()],
+        extra: Vec::new(),
     });
     record_findings(&mut e, Some(&sha1), "note");
 
