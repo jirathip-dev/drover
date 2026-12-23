@@ -39,6 +39,81 @@ receipt is over a day old or the forge reported a different tip.
 The [outbound CI pilot](outbound-ci.md) documents exact-commit status publication and
 the separate Linux runner. Both are disabled by default.
 
+### Nightlies that test another branch
+
+GitHub runs scheduled workflows only from its default branch. When that is `main` but the nightly checks out
+`staging`, name the tested branch on the mirror:
+
+```toml
+[[repo.my-repo.mirror]]
+remote_url = "https://github.com/example/my-repo.git"
+branch = "*"
+nightly_tested_branch = "staging"
+```
+
+The `nightly` watch then reads only scheduled runs listed under `main` (or under `branch`, when it names one
+branch) and reports them against `staging`. Manual runs and older runs listed under `staging` are ignored. Until
+the first scheduled run finishes, the watch reports `pending`. `GET /api/v1/jobs` shows the same runs. Set it
+together with the default branch switch. Without it, each mirrored branch reports the runs listed under it.
+
+## Check runners
+
+A repo's PR check runs on this host by default. It can run on another machine instead, so other repos do not wait for
+it. Agent lanes always stay here. Remote runners ship off, and turning one on is the owner's decision.
+
+```toml
+[check_runner.local]                # optional; this host, always on
+max_running = 1                     # checks at once, 1 to 16; default 1
+timeout_secs = 7200                 # one check, with its retries and ratchet; default: no limit
+
+[check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
+enabled = true                      # default false
+repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
+max_running = 3                     # default 1
+timeout_secs = 3600                 # default 3600; includes the wait for a new VM
+tag = "linux"                       # or "macos"
+# bin = "~/.local/bin/runners"      # default: `runners` on PATH
+
+[repo.my-repo]
+check_runners = ["runners", "local"]   # first choice first; default ["local"]
+```
+
+**Move a repo** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
+commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
+use `["local"]` or remove the line. A `check-runners` event confirms the change. If the file has a mistake, Drover keeps
+the settings it had and records `check-runners-invalid` once. Until the mistake is fixed, pausing or resuming a repo is
+refused, because that would save over your edit. Other settings in the file still need a restart.
+
+**Before the first remote check**, the owner prepares the tool, which has its own switches:
+
+1. Set the spend cap (`usd_month`) and machine limit (`max_vms`) in the `runners` settings. Drover does not track spend.
+2. Prove the machine on the repo with `runners qualify`. An unqualified machine is never used.
+3. Set `enabled` and `repos` above, then change the repo's list.
+
+**Order and fallback.** A check goes to the first runner in the list with a free slot. If a runner is unavailable, over
+budget, too slow, or returns no usable report, a `checks-fallback` event gives the reason. The next runner then gets the
+check, and the first one is left out for that commit for 15 minutes. This never counts as a failed check or uses a fix
+round. If no runner is left, the issue says why and waits. A list without `local` never uses this host for a full check.
+
+**What counts as a pass.** Only a full report from the repo's pinned Gatekeeper version, for the exact commit. So a
+remote runner needs `check_cmd` to be unset or exactly `./.gatekeeper/run check`, and a pinned release. If you change
+`check_cmd` before the local part has run, the remote pass is dropped and the new command runs in full. A pass also
+counts for one PR body only. If the body changes before the local part starts, the check starts over.
+
+**What is sent.** The PR's commits, the integration branch with its history, and the PR body. No other branch is sent.
+
+**What stays here.** `core/hygiene` runs on this host before anything is sent, and a failure ends the check there. The
+private names and the `[repo.<name>.env]` variables are never sent. A private name in the PR body, or in any commit on
+the PR branch, keeps the check here, even if a later commit removed it. Squash those commits to use the remote runner.
+The integration branch's own history is not scanned. Gates that need macOS, and
+ratchet measuring, run on the local worker after the remote gates pass, even if `local` is not in the list. The
+`checks-pass` event lists the gates under `remote` and `here`, and names the machine.
+
+A manual `drover drive` waits for the check it starts, remote or not. If you interrupt it, a remote run keeps its slot
+until it ends, and only then can the check start again. The daemon does not wait. Stopping the daemon ends its
+remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
+now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays
@@ -82,6 +157,63 @@ conflict or inconclusive probe holds review. The probe uses the two exact heads 
 no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
+
+## Batches of reviewed pull requests
+
+When checks are the slow part, several reviewed PRs can share one check run and land together:
+
+```toml
+[repo.my-repo]
+batch_max = 4   # most PRs in one batch; unset or 1 checks and lands every PR alone (the default)
+```
+
+`0` is refused. Any repo can set it, on any host. It has no effect while the repo has a `serial` lock, or while a
+remote runner is first in its `check_runners` list. A batch is always checked on this host.
+
+**Order.** With `batch_max` above 1, each PR is reviewed (and verified, when that role is on) at its own head
+before its first check. A PR body the lane left in its checkout is published before the review starts, so the
+reviewer reads the current one. Overlap holds and the update before review work as they do without batches.
+A PR that failed its own check is the exception: at that head the check runs again before the next review, and the PR
+joins no batch. A flaky failure can then clear, and a second one with nothing changed asks the owner.
+
+**Picking.** When the check worker is free, Drover takes the oldest reviews first, up to `batch_max` PRs. It never
+waits for more: one ready PR is checked and landed alone. A PR stays out while it is a draft, has an open ask,
+an unmet blocker, failed findings or a live lane, or when it needs a `[law]` or ratchet decision. No batch forms
+while landing is paused.
+
+**Checking.** Drover merges the picked heads onto the current integration branch in the scratch worktree
+`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own
+path. A failed run is repeated at least once, or `ci_flaky_retries` times if that is higher. Until its checks end,
+a batch gets the check worker before any other PR of the repo, also between the steps of a split and while it pauses
+after a host error. Once a batch check runs or has finished a step, a PR outside the batch waits to merge too, since
+that merge would void the work. The base and every member are compared again right before each check starts.
+
+**Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
+is posted on that commit only, never on a member's head. If the integration branch or a member changed since the
+stack was built, the batch is dissolved, and the PRs are stacked and checked again. Afterwards Drover marks each
+member merged, closes its issue and closes its PR. On a host that cannot close a PR (Anvil today) the PR is
+renamed `MERGED via #<batch PR>: …` instead.
+
+**Failing.** A failed batch is split in halves until one PR is found. Only that PR gets a fix round, with the log.
+The PRs below it land on their own passing check, and the ones above it join the next batch. A full disk, a
+missing gate log, a killed check, one that overruns the `local` runner's `timeout_secs`, or a result that could not
+be recorded counts as a host error. The same batch is checked again after a pause that starts at one minute and
+doubles. After five host errors in a row its PRs are checked one by one.
+
+A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
+unconfirmed merge, is retried with the same pauses and the same limit. Each try records `batch-error`, and
+`drover waiting` shows the reason. After the fifth, Drover first asks whether the batch PR merged after all. If not,
+it retires the batch PR and branch, and each member lands alone.
+
+`drover waiting` names the batch of each member, for example `checks running (in batch 0123456789ab with #7, #9)`.
+The events are `batch-planned`, `batch-checks-started`, `batch-checks-pass`, `batch-checks-fail`, `batch-error`,
+`batch-stale`, `batch-culprit`, `batch-dissolved`, `batch-landed` and `batch-tree-mismatch`. The last one means
+someone pushed to the integration branch in the moment of the merge, so the landed tree differs from the checked
+one. Hosts offer no merge that pins the base, so Drover compares the base right before the merge and the tree
+right after it.
+
+Setting it back to `1` dissolves a batch that has no batch PR yet, even one that has passed its check. The
+scratch worktree is kept for the next batch, and can be deleted while no batch check runs.
 
 ## Heavy build slots
 
@@ -166,13 +298,50 @@ Subcommands can use their own parallelism. Set suitable thread counts inside eac
 
 Use a single local absolute state database path for all processes. Before either switching modes
 or changing that path, drain existing checks, jobs and agents. Restart Drover and start new sessions.
-Verify tool resolution in each provider's real shell, including login shells, then hold a build,
-inspect status and check that another repo waits at the cap. Measure free disk, memory pressure
-and wait times before increasing it. Absolute tool paths, tools that discard the environment,
-and providers that reset PATH can bypass wrappers. On a macOS trial host, non-login zsh, bash
-and sh and login bash found every wrapper tested (cargo, rustc, xcrun, swift, npm and pnpm). Login zsh
-found only cargo and rustc, and login sh found none. Drover does not edit shell startup files, so keep
-lane limits in effect on hosts that cannot cover those paths. To roll back, drain the host, set `heavy_commands = false`, restore the
+Hold a build, inspect status and check that another repo waits at the cap. Measure free disk, memory pressure
+and wait times before increasing it.
+
+Login shells rebuild `PATH`, so each lane also gets startup hooks for zsh, bash and sh. They live in the
+`.heavy` directory next to the state database. Drover never edits your shell startup files. The hooks load your
+own profile first, then put the wrappers back at the front of `PATH`:
+
+- zsh reads them through `ZDOTDIR`. Your files still see your own `ZDOTDIR`, but commands that run later see
+  the hook directory.
+- bash reads them through `BASH_ENV`. Lanes also set `SHLVL=1`, because bash ignores `BASH_ENV` when it thinks ssh
+  started it.
+- A login `sh` reads no file after `~/.profile`, so lanes export a small `[` function that restores `PATH` before
+  the first command. This needs an `sh` that is bash, as on macOS. The function stays defined in `sh` scripts and
+  calls the builtin `[`, so scripts behave as usual, but `sh -x` also traces the function.
+  With `POSIXLY_CORRECT` set for one command, `sh` on macOS cannot import it and prints one line to stderr.
+- In `zsh -c` and `bash -c`, the hooks also repair `PATH` once if the command itself replaces it, for example by
+  loading a saved shell snapshot.
+
+Before it uses command limits, Drover asks each shell, as a login and a non-login shell, where it finds every
+wrapped tool. It checks zsh, bash and sh in `/bin` and on `PATH`, plus `$SHELL`. If any shell misses a wrapper,
+lane limits stay in effect. The reason appears in `heavy.bypass` on the status endpoint, in `drover heavy status`,
+in `drover doctor`, as a warning when `drover serve` starts and as a `heavy-bypass` event. The event is recorded once
+and again only when the reasons or heavy repos change, or after the shells have passed. Fix the shell, drain the host
+and restart Drover.
+
+A shell that takes longer than 30 seconds is asked once more before it counts as a bypass. Other CLI commands reuse
+a failed check for one minute. `drover serve` and `drover heavy status` always ask again after a failure.
+
+Drover repeats the check on a drive pass when a startup file changes, and at least every ten minutes. A new
+bypass moves the running service to lane limits until it restarts. Where `sh` is dash, as on Debian and Ubuntu, a login
+`sh` cannot be covered. If your agents never use it, list the shells they do use:
+
+```toml
+heavy_shells = ["/bin/bash"]   # top level; replaces the automatic list
+```
+
+The check covers how a shell finds a tool. It cannot see absolute tool paths, tools that discard the environment, a
+login `sh` started by a program that drops exported functions, or interactive bash and sh.
+
+A service keeps the configuration it started with. `drover heavy status` reads the config file, asks the service on
+`bind` for its limit and lists any difference in `mismatch`. It also prints a warning. `service` is null when no
+service answers, and `service_error` says why.
+
+To roll back, drain the host, set `heavy_commands = false`, restore the
 previous lane cap and start fresh sessions. Existing repos keep their lane behavior by default.
 
 ### Finishing a PR backlog
@@ -211,6 +380,9 @@ provider then start on the picked account, ahead of `[repo].account` and `defaul
 lists each provider's active account, rotation order and quota under `accounts`. Scheduled job lanes (`issue == 0`)
 are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
 `stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
+
+An impl or fix lane whose turn ended while a task it started still runs stays open for up to an hour, without
+stall nudges. After that drive closes it like any finished lane.
 
 ## Jobs
 
@@ -265,6 +437,46 @@ optional `label`) to `POST /api/v1/push/subscribe`. `DELETE /api/v1/push/subscri
 device off. Subscriptions and the VAPID key live in `drover.db`. Devices the push service reports as gone
 (404/410) are pruned.
 
+## iOS pushes (APNs)
+
+The iOS app can get native alerts and a Live Activity. Drover never holds Apple's `.p8` key: it signs each request
+with its own key and hands it to a relay on the same machine, which several apps can share.
+
+```toml
+[push.apns]
+enabled = true                                        # default false: tokens are kept but nothing is sent
+relay_url = "http://127.0.0.1:7790/push"              # http:// on a loopback host only, used exactly as written
+bundle_id = "com.example.drover"                      # the APNs topic, and the app name the relay knows drover by
+app_identity_key_file = "~/.config/drover/apns.pem"   # drover's own P-256 key, mode 0600; not Apple's
+```
+
+Make the key pair, then give the relay the public half:
+
+```sh
+(umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ~/.config/drover/apns.pem)
+openssl pkey -in ~/.config/drover/apns.pem -pubout
+```
+
+`enabled = true` without the other three settings, or a `relay_url` that is not on loopback, fails the config load.
+
+| Sent | When |
+| --- | --- |
+| Alert | an owner ask opens; disk space runs low; a repo's lanes hit a rate limit or quota; a repo fails to drive; a repo enters recovery mode |
+| Live Activity start | an ask is open or a warning is active, once per device until both clear (again after about 8 hours, when iOS has ended the first one) |
+| Live Activity update | the counters changed: at most every 15 seconds for asks and warnings, every 60 for the rest |
+| Live Activity end | no ask is open and no warning is active, unless the activity is pinned |
+
+After an alert for a warning, that kind stays quiet for 15 minutes in every repo. A warning raised in that time
+alerts once afterwards if it is still active. An ask more than an hour old when drover first sees it does not alert.
+"Disk space runs low" means a drive is under its `min_free_disk_gb` reserve or housekeeping found the volume more than
+85% full.
+
+A payload never holds a repo name, issue title, question, log or private name: alerts carry fixed text, a kind and
+the ask's id, and Live Activities carry five numbers. Alerts reuse `[push] ttl_secs`. Delivery runs on a background
+thread, never under the drive lock. A failed alert is not retried; a failed Live Activity push is tried again on the
+next drive. The `apns-sent` and `apns-activity` events count what was sent, started, ended and pruned, and never hold
+a token. The endpoints and the relay contract are in the [HTTP API](api.md#ios-pushes-apns).
+
 ## Housekeeping
 
 ```toml
@@ -279,7 +491,8 @@ worktrees under `<repo>/repo.git/.claude/worktrees/*` (with `git worktree prune`
 holding any with uncommitted or unpushed work or unreadable git state in `held`, matching `drover clean`), and on macOS
 removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (never touching directories modified within
 the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that are gone. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
-`worktree_budget_gb`, evicting the oldest idle `issue-*`/`job-*` worktrees until under budget. When the filesystem
+`worktree_budget_gb`. When over budget, a pass first empties idle Cargo profiles, then evicts the oldest idle
+`issue-*`/`job-*` worktrees until under budget. When the filesystem
 holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.
 
 Worktree removal requires a lane inventory and an idle drive. A synchronous PR check owns both its issue checkout
@@ -289,6 +502,17 @@ from origin and unverifiable Git state. Scheduled jobs retain their own in-proce
 Drover rechecks the current queue, registered lanes, local CI reservation and Git work at eviction time.
 An active check protects both its issue checkout and its ratchet base. A busy drive, unavailable lane
 inventory, unresolved Git state or an occupied Cargo profile leaves the affected checkout for a later pass.
+
+Emptying a profile keeps the checkout, so it also works for an open PR with uncommitted or unpushed work. It removes
+`.fingerprint`, `incremental`, `deps`, `build` and `examples` from `target/<profile>` and `target/<triple>/<profile>`
+of issue and ratchet checkouts. The profile must have a `.cargo-lock` that nothing holds, be Git-ignored with nothing
+under `target/` tracked, and have no file changed within five minutes. Binaries directly in the profile and
+everything else under `target/`, such as `target/gatekeeper` reports, stay.
+
+Drover checks candidates and moves them into a private `.drover-evicted-*` directory under `work_dir` while it holds
+the drive lock, and deletes them after releasing it. It holds the lock for a quarter of `drive_lock_wait_ms`, at most
+five seconds, plus the candidate in progress. It leaves drives a gap of half a second before the next turn. The next pass
+deletes what an interrupted one left behind.
 
 ### Free space for builds
 
@@ -319,15 +543,18 @@ does not parse also skips the fallback. This keeps binaries, dep-info, fingerpri
 
 With automatic drive enabled, the daemon checks the last recorded housekeeping pass every five minutes,
 starting five minutes after launch. A completed pass is due again after one hour. A busy dispatcher or
-unavailable inventory makes the pass eligible again after five minutes. The daemon can spend up to one
-minute waiting for the drive lock across the whole pass. While a scheduled cleanup is waiting, the next
+unavailable inventory makes the pass eligible again after five minutes. The daemon waits up to one minute for
+the drive lock on each turn, and a turn that runs out of time ends the removals. While a scheduled cleanup is waiting, the next
 automatic drive on that daemon yields until cleanup acquires the lock or runs out of time. Drive keeps its
 usual timeout. Only one periodic pass can run at a time on a daemon. The directory scan runs outside the
-drive lock and gives dispatch its usual access. Explicit requests keep their one-second wait budget.
+drive lock and gives dispatch its usual access. Explicit requests wait one second per turn.
 The `housekeep` event
 records the budget, bytes before and after, removal counts and whether the pass was busy, lacked inventory,
 held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason), reclaimed space or had
-nothing to do. Repeated empty results are coalesced for five minutes, unless a disk wait appears or clears.
+nothing to do. `stop` says why removals ended: `budget-met`, `no-safe-candidates` (the rest is held or in use, or no
+budget is set), `lock-contention` or `inventory-unavailable`. `held_why` counts held items by reason and `in_use`
+counts checkouts a lane, check or job was using. Repeated empty results are coalesced for five minutes, unless the
+stop reason changes or a disk wait appears or clears.
 
 Use `drover waiting` for the free and reserved amounts and look for `disk-reclaimed` events or `removed_caches`
 in the housekeeping report. When space is insufficient or cannot be measured, drive leaves heavy work queued

@@ -1,4 +1,5 @@
 pub mod amend;
+mod check_runner;
 pub mod clean;
 pub mod config;
 pub mod db;
@@ -56,6 +57,7 @@ pub fn version_line() -> String {
 
 #[cfg(test)]
 mod tests {
+    mod apns;
     mod drive_concurrency;
     mod events_page;
     mod external_prs;
@@ -63,12 +65,16 @@ mod tests {
     mod har;
     mod heavy_slots;
     mod housekeep;
+    mod housekeep_budget;
     mod impl_retry_and_stats;
     mod job_lanes;
     mod jobs_api;
     mod lane_telemetry;
     mod liveness;
     mod mirror_capacity;
+    mod mirror_nightly;
+    mod mirror_tested_branch;
+    mod mirror_trust;
     mod ops;
     mod owner_merge;
     mod parity;
@@ -207,6 +213,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                review_first: false,
                 now: 0,
             },
             true,
@@ -426,6 +433,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                review_first: false,
                 now: 0,
             },
             true,
@@ -492,6 +500,7 @@ mod tests {
                 verify: false,
                 behind: false,
                 overlap: None,
+                review_first: false,
                 now: 0,
             },
             true,
@@ -1002,6 +1011,7 @@ mod tests {
                 verify: verify_role,
                 behind: false,
                 overlap: None,
+                review_first: false,
                 now: 0,
             },
             true,
@@ -2192,11 +2202,14 @@ mod tests {
             }
         }
 
-        fn run_list(&self, args: &[String]) -> String {
+        fn run_list(&self, args: &[String]) -> Result<String> {
             let has = |a: &str| args.iter().any(|x| x == a);
             let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
-            if has("--workflow") && has("main") {
-                r#"[{"databaseId":70,"workflowName":"nightly","status":"completed","conclusion":"failure","headSha":"abc","url":"https://gh/run/70"}]"#.to_string()
+            Ok(if has("--workflow") && has("main") && has("schedule") {
+                let (_, sha) = bare_template()?;
+                format!(
+                    r#"[{{"databaseId":70,"workflowName":"nightly","event":"schedule","status":"completed","conclusion":"failure","headSha":"{sha}","url":"https://gh/run/70"}}]"#
+                )
             } else if has("--workflow") {
                 "[]".to_string()
             } else if has("staging") {
@@ -2211,7 +2224,7 @@ mod tests {
                 )
             } else {
                 r#"[{"databaseId":40,"workflowName":"ci","status":"completed","conclusion":"success","headSha":"abc","url":""}]"#.to_string()
-            }
+            })
         }
 
         fn add_release(&self, tag: &str, id: &str) -> Result<()> {
@@ -2295,7 +2308,7 @@ mod tests {
             }
             let joined = args.join(" ");
             if joined.starts_with("run list") {
-                return Ok(self.run_list(args));
+                return self.run_list(args);
             }
             if joined.starts_with("workflow list") {
                 return Ok(self.workflow_list());
@@ -2433,11 +2446,10 @@ mod tests {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
+    fn bare_template() -> Result<&'static (PathBuf, String)> {
         static TEMPLATE: std::sync::OnceLock<std::result::Result<(PathBuf, String), String>> =
             std::sync::OnceLock::new();
-        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let (tpl_root, sha) = TEMPLATE
+        TEMPLATE
             .get_or_init(|| {
                 let build = || -> Result<(PathBuf, String)> {
                     let tpl = std::env::temp_dir().join(format!("drover-mw-tpl-{}", std::process::id()));
@@ -2467,7 +2479,12 @@ mod tests {
                 build().map_err(|e| format!("{e:#}"))
             })
             .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let (tpl_root, sha) = bare_template()?;
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let tmp = std::env::temp_dir().join(format!("drover-mw-test-{}-{n}", std::process::id()));
         drop(std::fs::remove_dir_all(&tmp));
@@ -2486,16 +2503,8 @@ mod tests {
     }
 
     fn demo_mirror() -> crate::config::MirrorConfig {
-        crate::config::MirrorConfig {
-            remote_url: "https://github.com/o/r.git".into(),
-            branch: "*".into(),
-            leak_check: true,
-            watch: None,
-            nightly_workflow: None,
-            publish_releases: true,
-            releases_dir: None,
-            prerelease_prefixes: Vec::new(),
-        }
+        let raw = r#"{"remote_url": "https://github.com/o/r.git", "branch": "*", "publish_releases": true}"#;
+        serde_json::from_str(raw).unwrap()
     }
 
     fn demo_mirror_service(bare: &Path) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
@@ -2557,7 +2566,7 @@ mod tests {
         assert!(issues.iter().any(|i| i.title == "nightly: demo `ci` failed on staging"));
         assert!(issues
             .iter()
-            .any(|i| i.title == "nightly: demo `nightly` failed on main"));
+            .any(|i| i.title == "nightly: demo `nightly.yml` failed on main"));
         assert!(first.iter().any(|r| r.target == "ci@main" && r.status == "green"));
         assert!(
             first
@@ -2986,7 +2995,7 @@ mod tests {
         );
         assert!(r.iter().all(|r| !r.target.ends_with("@staging")), "{r:?}");
         let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
-        assert_eq!(titles, vec!["nightly: demo `nightly` failed on main".to_string()]);
+        assert_eq!(titles, vec!["nightly: demo `nightly.yml` failed on main".to_string()]);
         drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
@@ -3010,7 +3019,7 @@ mod tests {
         let front_titles: Vec<&str> = queue.iter().take(2).filter_map(|e| e.title.as_deref()).collect();
         assert!(
             front_titles.contains(&"nightly: demo `ci` failed on staging")
-                && front_titles.contains(&"nightly: demo `nightly` failed on main"),
+                && front_titles.contains(&"nightly: demo `nightly.yml` failed on main"),
             "nightly bugs must be queued ahead of backlog: {queue:?}"
         );
         let tail_issues: Vec<u64> = queue.iter().skip(2).map(|e| e.issue).collect();

@@ -281,6 +281,9 @@ pub struct LaneInfo {
     /// Pull request number linked to this lane, from its queue row or spawn event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    /// The lane's turn ended while a task it started still runs, so it stays live for a limited time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 impl LaneInfo {
@@ -370,6 +373,12 @@ pub struct WorkflowState {
     pub failed_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_input: Option<FailedInput>,
+    /// Check runners that could not finish this head's check, each left out until its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_skips: Vec<RunnerSkip>,
+    /// A remote check that passed at this head and still needs the gates only this host can run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_pass: Option<RemotePass>,
     /// Pre-impl stages (`design`, `architect`) already run for this issue.
     #[serde(default)]
     pub done: Vec<String>,
@@ -390,6 +399,9 @@ pub struct WorkflowState {
     pub pr_head_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_merge: Option<PendingMerge>,
+    /// What a batch learned about one head: it takes its own check, and may need a fix round first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_mark: Option<BatchMark>,
     /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_branch: Option<String>,
@@ -413,11 +425,44 @@ pub struct WorkflowState {
     pub heavy_bypasses: u32,
 }
 
+/// Why a check runner is left out for one PR head, and until when (unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerSkip {
+    pub runner: crate::check_runner::RunnerName,
+    pub head: String,
+    pub until: i64,
+    pub why: String,
+}
+
+/// The gates a remote runner passed at one PR head, body and base, and those it could not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePass {
+    pub runner: crate::check_runner::RunnerName,
+    pub machine: String,
+    pub head: String,
+    pub base: String,
+    pub body_digest: String,
+    pub passed: Vec<String>,
+    /// Gates that already passed on this host.
+    pub here: Vec<String>,
+    /// Gates still to run on this host.
+    pub left: Vec<String>,
+}
+
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
 impl WorkflowState {
+    pub(crate) fn forget_runners(&mut self) {
+        self.runner_skips.clear();
+        self.remote_pass = None;
+    }
+
+    pub(crate) fn failed_own_check(&self, pr: &HostPr) -> bool {
+        self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
+    }
+
     pub(crate) fn clear_impl_retry(&mut self) {
         self.impl_attempts = 0;
         self.impl_retry_after = None;
@@ -475,6 +520,27 @@ pub struct SpikeState {
     /// Issues filed so far by a promote, so a retried promote never files one twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filed: Vec<u64>,
+}
+
+/// This `head` leaves batches alone; `failed` names the batch whose red check it caused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchMark {
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+impl BatchMark {
+    pub(crate) fn alone(head: &str) -> Self {
+        Self {
+            head: head.to_string(),
+            failed: None,
+        }
+    }
+
+    pub(crate) fn failed_at(&self, head: &str) -> Option<&str> {
+        self.failed.as_deref().filter(|_| self.head == head)
+    }
 }
 
 /// Merging the integration branch into the PR at `head` conflicted in `files`.

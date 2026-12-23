@@ -8,8 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `batch_max` under `[repo.<name>]` checks and lands several reviewed PRs together, with one check on their combined
+  tree. A failed batch is split to find the PR that broke it, and only that PR gets a fix round. Off by default (see
+  [configuration](docs/configuration.md#batches-of-reviewed-pull-requests), #294).
+- Mirrors can set `nightly_tested_branch` when GitHub's default branch differs from the branch the scheduled
+  nightly checks out. Mirror watch then reports and files those runs against the tested branch (#277).
+- A repo's PR check can run on another machine through the `runners` tool, with an ordered fallback, by setting
+  `check_runners`. Remote checks have their own slots, so they do not hold the local worker. Remote runners are off
+  until the owner enables one and names the repos it may see. See
+  [check runners](docs/configuration.md#check-runners) (#295).
+- A `v0.x.y` tag on a commit of `main` publishes a milestone release with the same files as `build-<sha7>` and notes
+  from this changelog. The newest milestone is GitHub's Latest release. `drover self-update` keeps following
+  `build-<sha7>` (#281).
+- `GET /api/v1/jobs` shows the latest nightly run seen on a watched GitHub mirror when `local_nightly` is off, with
+  `source` set to `mirror` (#275).
 - Each agent lane gets a private `TMPDIR` that Drover removes when the lane ends. Housekeeping prunes directories
   whose lane is gone. Set `TMPDIR` in `[repo.<name>.env]` to opt out (#269).
+
+- Send iOS alerts and Live Activity pushes through a shared loopback relay with the opt-in `[push.apns]`
+  settings. Payloads hold only fixed text, an ask id and counters. The token endpoints and the relay contract
+  are in the [HTTP API](docs/api.md) (#274).
 
 - Add an opt-in [outbound CI pilot](docs/outbound-ci.md) for verified commit statuses and a separate,
   bounded Linux job on GitHub or Azure. Existing mirrors and gates keep their defaults (#221).
@@ -45,6 +63,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- With `heavy_commands`, login and non-login zsh, bash and sh started from a lane now find the build wrappers after your
+  own profile has run. Drover checks each shell first. If one bypasses the wrappers, lane limits stay in effect and
+  the reason is reported once. `heavy_shells` sets which shells to check. `drover heavy status` shows when the config file
+  and the running service disagree (#284).
+- An impl or fix lane that ends its turn while its own background task runs stays open for up to an hour. If a lane
+  still ends with clean, unpushed commits on top of the PR head, drive starts up to three fix lanes to verify and
+  push them. Lane prompts now ask for foreground checks and a push before the turn ends (#290).
+
+- Housekeeping reaches `worktree_budget_gb` on a busy host. It moves idle checkouts aside in batches under short
+  drive lock holds, deletes them after releasing the lock and waits afresh for each batch. Over budget it first
+  empties idle Cargo profiles, including those of open PRs with local work. The `housekeep` event gains `stop`,
+  `held_why`, `in_use` and `removed_build_output` (#285).
+
 - Give scheduled cleanup a turn when automatic dispatch runs back to back. Drive stays available
   throughout the directory scan. File eligibility and wait limits are unchanged (#267).
 
@@ -78,6 +109,9 @@ All notable changes to this project are documented here. The format follows
   `"limit"` substrings, eliminating false positives on overlap-hold paths like `crates/` (#104).
 
 ### Changed
+
+- The scheduled GitHub nightly always tests `staging`, whichever branch is GitHub's default, and its job summary
+  names the tested branch and commit. A manual run still tests the branch it was started on (#280).
 
 - Enforce the strict Rust and TypeScript comment policy in source and tests.
   Keep CLI help and document how lane reservations and asks stay consistent. See [API contracts](docs/public-contracts.md).

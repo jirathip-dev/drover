@@ -196,7 +196,8 @@ impl DroverService {
             !self
                 .ci
                 .current()?
-                .is_some_and(|c| c.repo == r.repo && c.issue == r.issue),
+                .iter()
+                .any(|c| c.repo == r.repo && c.issue == r.issue),
             "local CI is running"
         );
         let lanes = self.lanes.list_lanes(Some(&r.repo))?;

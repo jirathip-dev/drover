@@ -30,7 +30,7 @@ all drive the same core.
   its limit.
 - **Built for agents on both sides.** [22 MCP tools](docs/mcp.md) (stdio, or Streamable HTTP with revocable
   per-agent keys) let an orchestrating agent queue work, read lanes, answer asks and drive the fleet.
-- **Keeps itself current.** `drover self-update` installs the newest release after checking its `SHA256SUMS`,
+- **Keeps itself current.** `drover self-update` installs the newest build after checking its `SHA256SUMS`,
   restarts the background service and rolls back if the new build does not come up.
 
 ## Goals
@@ -51,9 +51,15 @@ all drive the same core.
 ## Install
 
 The recommended install is a [GitHub Release](https://github.com/jirathip-dev/drover/releases) binary, checked
-against the release's `SHA256SUMS` and then kept current by `drover self-update`. Releases are named
-`build-<sha7>` (from `main`) and `build-staging-<sha7>` (prereleases from `staging`); each carries
-`drover-aarch64-apple-darwin`, `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
+against the release's `SHA256SUMS` and then kept current by `drover self-update`. There are two kinds:
+
+- **`v0.x.y`**: a milestone the owner picked, with notes from [CHANGELOG.md](CHANGELOG.md) on what changed. The newest
+  one is GitHub's Latest release, which the commands below download. Until the first one is out, Latest is the
+  newest `build-<sha7>`.
+- **`build-<sha7>`**: every promotion to `main`, named by its commit. `drover self-update` follows these and ignores
+  `v0.x.y`, so it can move you past the milestone you installed. `build-staging-<sha7>` are prereleases from `staging`.
+
+Each release carries `drover-aarch64-apple-darwin`, `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
 
 ```sh
 gh release download --repo jirathip-dev/drover --pattern 'drover-aarch64-apple-darwin' --pattern SHA256SUMS
@@ -61,7 +67,7 @@ shasum -a 256 -c --ignore-missing SHA256SUMS
 install -m 755 drover-aarch64-apple-darwin ~/.local/bin/drover
 drover init                  # writes ~/.config/drover/drover.toml
 drover timer install         # run `drover serve` as a user job (launchd or systemd) on 127.0.0.1:7780
-drover self-update           # later: fetch, check and swap in the newest release, then restart the job
+drover self-update           # later: fetch, check and swap in the newest build, then restart the job
 ```
 
 Or build from source with a stable Rust toolchain:

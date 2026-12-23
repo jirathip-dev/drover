@@ -14,6 +14,12 @@ minutes (`--force` still retries). `drover jobs ls` lists them; `drover jobs run
   `skip_reason`, live `active_lane` (`drv-<repo>-job-<name>`), `open_issue` (if a ratchet job has an open issue in the
   queue), and ratchet `metrics` (`{ name, value, prev_value, unit, better, slipped }`). Fails with `500` if Shed
   cannot list lanes rather than falling back to an empty list, and reports unconfirmed agent spawns as `error`.
+  With `local_nightly = false` and a mirror whose `nightly` runs are watched, the `nightly` job shows the latest
+  [trusted run](commands.md#trusted-nightly-runs) the mirror watch has seen: `last_run_at` is when it finished,
+  `status` is `ok` or `failed`, `last_summary` reads `<owner/repo> run <id>: <conclusion> on <branch>`, and `source`
+  is `"mirror"`. The job stays `enabled: false` and is never due. A local nightly that is running, or that was started
+  by hand after that run, is shown instead, without `source`. Before the first watch pass, and when nothing is
+  watched, the status stays `never`.
 - `POST /api/v1/jobs/{repo}/{job}/run` (optional JSON body `{ "force": true, "actor": "http" }`) validates the repo
   and job (`404`), rejects a job whose lane or in-process run is already active or an agent job when `max_job_lanes` is
   full (`409`), surfaces Shed lane-listing failures (`500`), runs only that `(repo, job)` on a background task, returns

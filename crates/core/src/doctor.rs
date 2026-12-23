@@ -460,6 +460,22 @@ pub(crate) fn setup_gap_checks(setup: &crate::setup_scan::SetupSnapshot) -> Vec<
     out
 }
 
+fn heavy_command_check(cfg: &Config) -> Option<Check> {
+    if !cfg.heavy_commands {
+        return None;
+    }
+    Some(if cfg.command_mode() {
+        Check::ok("heavy commands", "every lane shell finds the wrappers")
+    } else {
+        Check::new(
+            "heavy commands",
+            Status::Warn,
+            format!("lane limits stay in effect: {}", cfg.heavy_bypass.join("; ")),
+            Some("fix the shell startup files or set `heavy_shells`, then restart drover".into()),
+        )
+    })
+}
+
 #[must_use]
 pub(crate) fn run_with_setup(
     cfg: &Config,
@@ -470,6 +486,7 @@ pub(crate) fn run_with_setup(
     checks.extend(anvil_checks(cfg));
     checks.extend(gatekeeper_checks(cfg));
     checks.extend(backup_checks(cfg));
+    checks.extend(heavy_command_check(cfg));
     checks.extend(
         cfg.repo
             .keys()

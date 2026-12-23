@@ -66,9 +66,9 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover land status` | Lists the holds in place |
 | `drover land override REPO ISSUE --pr N --head SHA --actor owner\|agent --reason TEXT [--apply]` | Preflight or apply a [single owner waiver](operations.md#one-time-owner-review-waiver) on Anvil staging |
 | `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
-| `drover heavy status` | Show heavy slot holders and queued commands with wait times. See [command limits](configuration.md#command-limits-for-heavy-repos). |
+| `drover heavy status` | Show heavy slot holders and queued commands with wait times, any shell that bypasses the wrappers, and where the config file and the running service disagree. See [command limits](configuration.md#command-limits-for-heavy-repos). |
 | `drover heavy run --repo <repo> [--wait-secs <n>] -- <command> [args...]` | Reserve command capacity and execute a build on a participating host. |
-| `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees, [temporary directories of dead lanes](configuration.md#temporary-directories-of-agent-lanes) and stale Xcode `DerivedData`, enforces `worktree_budget_gb` and emits `disk-warning` above 85% disk usage |
+| `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees, [temporary directories of dead lanes](configuration.md#temporary-directories-of-agent-lanes) and stale Xcode `DerivedData`, enforces `worktree_budget_gb` (idle build output first, then idle worktrees) and emits `disk-warning` above 85% disk usage |
 | `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |
 | `drover triage fold <repo> <issue> --spec <file>` | Folds the issue's `## Amendments` into a new current spec |
 | `drover triage label <repo> <issue> <label>...` | Adds labels |
@@ -142,7 +142,8 @@ tested commit and lists each gate's result. Scheduled checks keep their own work
 
 After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`,
 `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`; a push to
-`staging` publishes the prerelease `build-staging-<sha7>`. `self-update`:
+`staging` publishes the prerelease `build-staging-<sha7>`. A `v0.x.y` tag on a commit of `main` publishes the same
+files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores. `self-update`:
 
 1. downloads the build to `drover.new`;
 2. checks the file against `SHA256SUMS`, and that its `--version` names the expected commit;
@@ -165,6 +166,16 @@ A later attempt gets a fresh decision, even after an earlier attempt opened a co
 A job failure, missing evidence or a response larger than
 the inspection limit follows the normal bug workflow. Drover checks up to 100 jobs per attempt,
 four cancelled jobs and 100 annotations per cancelled job.
+
+### Trusted nightly runs
+
+The `nightly` watch reads only `schedule` and `workflow_dispatch` runs, because a pull request from a fork can
+reuse the names of the mirrored branch and the workflow file. The run's commit must also be on that branch in the
+local bare clone. `drover mirror-watch` reports `untrusted` for the newest run whose commit is not, and uses the
+newest run that passes. With
+[`nightly_tested_branch`](configuration.md#nightlies-that-test-another-branch), only `schedule` runs count, and the
+commit must be on the branch GitHub lists the run under. Issue titles name the configured
+workflow file, never the name the run gives itself.
 
 ### Tested snapshots
 

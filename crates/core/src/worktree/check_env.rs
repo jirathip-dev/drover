@@ -294,8 +294,8 @@ mod tests {
         script(&owner.join("second").join(CACHE), "echo second")?;
         let path = format!("{0}/first:{0}/second:/usr/bin:/bin", owner.display());
         let env = Env::from([("PATH".into(), path)]);
-        let (ok, plain, _) = run_shell_command(&owner, CACHE, &env, None)?;
-        assert!(ok && plain.trim() == "second", "{plain}");
+        let (ok, plain, _) = run_shell_command(&owner, CACHE, &env, None, None)?;
+        assert!(ok == Some(0) && plain.trim() == "second", "{plain}");
         let (ok, out) = run_check_command(&owner, CACHE, &env)?;
         assert!(ok && out.trim() == "second", "{out}");
         Ok(())

@@ -38,6 +38,8 @@ pub struct FakeState {
     pub ignore_mark_ready: BTreeSet<u64>,
     /// PR numbers marked ready for review via `mark_pr_ready`, in order.
     pub marked_ready: Vec<u64>,
+    /// The host can close a PR without merging it.
+    pub closes_prs: bool,
     pub defer_merge: Option<String>,
     pub refuse_merge: Option<String>,
     pub lose_merge_response: bool,
@@ -285,6 +287,16 @@ impl RepoHost for FakeHost {
             s.marked_ready.push(pr_number);
             Ok(())
         })?
+    }
+
+    fn close_pr(&self, pr_number: u64) -> Result<bool> {
+        self.with_state(|s| {
+            let closes = s.closes_prs;
+            if let Some(pr) = s.prs.get_mut(&pr_number).filter(|_| closes) {
+                pr.state = "closed".into();
+            }
+            closes
+        })
     }
 
     fn pr_diff(&self, number: u64) -> Result<String> {

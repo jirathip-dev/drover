@@ -1,13 +1,21 @@
+use super::batch::BatchCheck;
+use super::remote::{where_ran, Finished, ReadingLab, Remote};
 use super::{
     file_har_findings_for_drive, record_failed_head, record_findings, DriveReport, ExpectedPrState, RepoHost, Store,
     StoreAccess, WorktreeManager,
 };
+use crate::check_runner::{Runner, RunnerName};
 use crate::config::RepoConfig;
-use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry};
+use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip};
+use crate::process::{is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
+use crate::service::ci::Slot;
 use anyhow::{ensure, Result};
 use serde_json::json;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Reservation {
@@ -18,6 +26,10 @@ pub(crate) struct Reservation {
     head: String,
     heavy: bool,
     overflow: bool,
+    #[serde(default)]
+    pub(crate) runner: RunnerName,
+    #[serde(default)]
+    batch: bool,
 }
 
 impl Reservation {
@@ -28,13 +40,47 @@ impl Reservation {
             pr: check.pr,
             branch: check.branch.clone(),
             head: check.head.clone(),
+            heavy: cfg.heavy && cfg.command_pool.is_none() && check.runner.is_local(),
+            overflow: check.overflow,
+            runner: check.runner.name,
+            batch: false,
+        }
+    }
+
+    pub(crate) fn batch(check: &BatchCheck, cfg: &RepoConfig) -> Self {
+        Self {
+            repo: check.repo.clone(),
+            issue: check.lead,
+            pr: 0,
+            branch: String::new(),
+            head: check.head.clone(),
             heavy: cfg.heavy && cfg.command_pool.is_none(),
             overflow: check.overflow,
+            runner: check.runner.name,
+            batch: true,
+        }
+    }
+
+    pub(super) fn holds(&self, repo: &str, issue: u64) -> bool {
+        !self.batch && self.repo == repo && self.issue == issue
+    }
+
+    pub(super) fn runs_batch(&self, repo: &str, batch: &super::batch::Batch) -> bool {
+        self.batch && self.repo == repo && batch.members.iter().any(|m| m.commit == self.head)
+    }
+
+    pub(crate) fn checkout(&self, work_dir: &Path) -> PathBuf {
+        let repo = work_dir.join(&self.repo);
+        if self.batch {
+            repo.join(super::batch::DIR)
+        } else {
+            repo.join(format!("issue-{}", self.issue))
         }
     }
 
     pub(super) fn owns(&self, entry: &QueueEntry, pr: Option<&crate::model::HostPr>) -> bool {
-        self.repo == entry.repo
+        !self.batch
+            && self.repo == entry.repo
             && (entry.issue == self.issue
                 || entry.pr_number == Some(self.pr)
                 || pr.is_some_and(|p| p.head_branch == self.branch || p.head_sha == self.head))
@@ -53,7 +99,8 @@ impl Reservation {
 }
 
 const RUNNING: &str = "checks running";
-pub(super) const WORKER_WAIT: &str = "waiting for local check worker";
+const SKIP_SECS: i64 = 900;
+pub(crate) const WORKER_WAIT: &str = "waiting for local check worker";
 
 pub(crate) const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
 
@@ -120,6 +167,49 @@ pub(super) fn wait(
     Ok(())
 }
 
+pub(super) fn gate_invocation(
+    cfg: &RepoConfig,
+    configured: &str,
+    head: &str,
+    body_file: impl FnOnce() -> &'static str,
+) -> String {
+    let command = super::pr_body::gate_command(cfg, configured);
+    let wrapper = crate::needs::gatekeeper_check_cmd();
+    let gate = command.starts_with(&wrapper) || command.starts_with("gatekeeper check");
+    if !gate || command.contains("--pr-body") {
+        return command;
+    }
+    let body = body_file();
+    let head = head.replace('\'', "");
+    let base = if command.contains("--base") {
+        String::new()
+    } else {
+        format!(" --base 'origin/{}'", cfg.integration.replace('\'', ""))
+    };
+    format!("GATEKEEPER_HEAD='{head}' {command}{base} --pr-body {body}")
+}
+
+pub(crate) enum Work {
+    Pr(Box<Check>),
+    Batch(Box<BatchCheck>),
+}
+
+impl Work {
+    pub(crate) fn reservation(&self, cfg: &RepoConfig) -> Reservation {
+        match self {
+            Self::Pr(check) => Reservation::new(check, cfg),
+            Self::Batch(check) => Reservation::batch(check, cfg),
+        }
+    }
+
+    pub(crate) fn slots(&self) -> usize {
+        match self {
+            Self::Pr(check) => check.runner.settings.slots(),
+            Self::Batch(check) => check.runner.settings.slots(),
+        }
+    }
+}
+
 pub(crate) struct Check {
     pub(crate) entry: QueueEntry,
     pub(crate) pr: u64,
@@ -131,6 +221,7 @@ pub(crate) struct Check {
     pub(crate) command: String,
     pub(crate) overflow: bool,
     pub(crate) retry: bool,
+    pub(crate) runner: Runner,
 }
 
 pub(crate) struct ErrorMarker {
@@ -150,6 +241,52 @@ pub(crate) struct ResultAtHead {
     ok: bool,
     tail: String,
     ratchet: Option<Outcome>,
+    remote: Option<RemotePass>,
+}
+
+pub(crate) enum Ran {
+    Done(Box<ResultAtHead>),
+    NoCapacity,
+    Held(Held),
+}
+
+pub(crate) enum Held {
+    NotRun(String),
+    Stopped,
+    Here(RemotePass),
+}
+
+pub(crate) struct Watch<'a> {
+    pub(crate) slot: Option<&'a File>,
+    pub(crate) stop: &'a dyn Fn() -> bool,
+}
+
+pub(super) fn finishes(entry: &QueueEntry, head: &str, base: &str, body: &str) -> bool {
+    let pass = entry.workflow.remote_pass.as_ref();
+    pass.is_some_and(|p| p.head == head && p.base == base && p.body_digest == super::pr_body::digest(body))
+}
+
+fn with_ratchet(outcome: &Outcome, tail: String) -> (bool, String) {
+    if outcome.ran && !outcome.ok() {
+        (false, format!("{tail}\n{}", outcome.report()))
+    } else {
+        (true, tail)
+    }
+}
+
+fn gates(pass: &RemotePass) -> serde_json::Value {
+    let here: Vec<_> = pass.here.iter().chain(&pass.left).collect();
+    json!({"remote": pass.passed, "here": here})
+}
+
+fn verdict(pr: u64, head: &str, tail: &str, runner: RunnerName, remote: Option<&RemotePass>) -> serde_json::Value {
+    match remote {
+        Some(pass) => json!({
+            "pr": pr, "head_sha": head, "tail": tail,
+            "runner": pass.runner, "machine": pass.machine, "gates": gates(pass),
+        }),
+        None => json!({"pr": pr, "head_sha": head, "tail": tail, "runner": runner}),
+    }
 }
 
 impl Check {
@@ -163,11 +300,14 @@ impl Check {
     }
 
     pub(super) fn capacity_wait(&self) -> String {
-        let wait = crate::heavy::commands::WAIT;
+        self.retry_wait(crate::heavy::commands::WAIT.into())
+    }
+
+    fn retry_wait(&self, wait: String) -> String {
         if self.retry {
             format!("{ERROR_WAIT}: {wait}")
         } else {
-            wait.into()
+            wait
         }
     }
 
@@ -185,18 +325,126 @@ impl Check {
         Ok(())
     }
 
+    pub(super) fn one_gate(&self, gate: &str) -> String {
+        format!("{} --gate '{gate}'", self.command)
+    }
+
+    fn finishing(&self, cfg: &RepoConfig) -> Option<&RemotePass> {
+        let pass = self.entry.workflow.remote_pass.as_ref();
+        pass.filter(|_| finishes(&self.entry, &self.head, &cfg.integration, &self.body))
+    }
+
+    pub(super) fn run_inline(
+        &self,
+        slots: Option<&Arc<Slot>>,
+        cfg: &RepoConfig,
+        store: StoreAccess<'_>,
+        worktrees: &dyn WorktreeManager,
+        actor: &str,
+    ) -> Result<Ran> {
+        let slots = slots.filter(|_| !self.runner.is_local());
+        let held = slots
+            .map(|s| s.claim(Reservation::new(self, cfg), self.runner.settings.slots()))
+            .transpose()?;
+        let stop = || slots.is_some_and(|s| s.stopping());
+        let watch = held.as_ref().map_or(
+            Watch {
+                slot: None,
+                stop: &stop,
+            },
+            |held| held.watch(&stop),
+        );
+        self.run(cfg, store, worktrees, actor, Duration::ZERO, &watch)
+    }
+
     pub(crate) fn run(
         &self,
         cfg: &RepoConfig,
         store: StoreAccess<'_>,
         worktrees: &dyn WorktreeManager,
         actor: &str,
-        wait: std::time::Duration,
-    ) -> Result<Option<ResultAtHead>> {
+        wait: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Ran> {
+        if self.runner.is_local() {
+            return match (self.run_here(cfg, store, worktrees, actor, wait), self.runner.limit()) {
+                (Err(err), Some(limit)) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
+                (ran, _) => ran,
+            };
+        }
+        let limit = self.runner.limit().unwrap_or(Duration::MAX);
+        let remote = Remote {
+            check: self,
+            runner: &self.runner,
+            cfg,
+            worktrees,
+            slot: watch.slot,
+            stop: watch.stop,
+            clock: Clock::start(limit),
+        };
+        match remote.run() {
+            Ok(Finished::Red(tail, ran)) => Ok(Self::done(cfg, false, &tail, None, ran)),
+            Ok(Finished::Passed(pass, tail)) => self.after_remote(cfg, store, worktrees, actor, pass, &tail),
+            Err(err) if err.downcast_ref::<Stopped>().is_some() => Ok(Ran::Held(Held::Stopped)),
+            Err(err) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
+            Err(err) => {
+                let why: String = cfg.scrub(&format!("{err:#}")).chars().take(300).collect();
+                Ok(Ran::Held(Held::NotRun(why)))
+            }
+        }
+    }
+
+    fn done(cfg: &RepoConfig, ok: bool, tail: &str, ratchet: Option<Outcome>, remote: Option<RemotePass>) -> Ran {
+        let mut tail = tail.to_string();
+        if let Some(pass) = &remote {
+            tail = format!("{tail}\n{}", where_ran(pass));
+        }
+        Ran::Done(Box::new(ResultAtHead {
+            ok,
+            tail: cfg.scrub(&tail),
+            ratchet,
+            remote,
+        }))
+    }
+
+    fn after_remote(
+        &self,
+        cfg: &RepoConfig,
+        store: StoreAccess<'_>,
+        worktrees: &dyn WorktreeManager,
+        actor: &str,
+        pass: RemotePass,
+        tail: &str,
+    ) -> Result<Ran> {
+        if !pass.left.is_empty() {
+            return Ok(Ran::Held(Held::Here(pass)));
+        }
+        let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
+        let mut lab = worktrees.ratchet_lab(cfg, &self.cwd, bugs).map(|lab| ReadingLab {
+            lab,
+            must_measure: false,
+        });
+        let reading = lab.as_mut().map(ReadingLab::as_lab);
+        let outcome = crate::ratchet::check::run_with_access(store, &self.part(), reading, actor)?;
+        if lab.is_some_and(|l| l.must_measure) {
+            return Ok(Ran::Held(Held::Here(pass)));
+        }
+        let (ok, tail) = with_ratchet(&outcome, tail.into());
+        Ok(Self::done(cfg, ok, &tail, Some(outcome), Some(pass)))
+    }
+
+    fn run_here(
+        &self,
+        cfg: &RepoConfig,
+        store: StoreAccess<'_>,
+        worktrees: &dyn WorktreeManager,
+        actor: &str,
+        wait: Duration,
+    ) -> Result<Ran> {
         let mut env = cfg.lane_env();
         let permit = if let Some(pool) = &cfg.command_pool {
             let Some(permit) = pool.check(self.entry.issue, wait)? else {
-                return Ok(None);
+                return Ok(Ran::NoCapacity);
             };
             permit.mark(&mut env);
             Some(permit)
@@ -204,12 +452,30 @@ impl Check {
             None
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-        let (mut ok, mut tail) = worktrees.run_checks_leased(&self.cwd, &self.command, &env, lease)?;
+        let remote = self.finishing(cfg);
+        let command = remote.map_or_else(
+            || self.command.clone(),
+            |p| {
+                p.left
+                    .iter()
+                    .map(|g| self.one_gate(g))
+                    .collect::<Vec<_>>()
+                    .join(" &&\n")
+            },
+        );
+        let clock = self.runner.limit().map(Clock::start);
+        let left = || clock.as_ref().map(Clock::left).transpose();
+        let once = || worktrees.run_checks_limited(&self.cwd, &command, &env, lease, left()?);
+        let (mut ok, mut tail) = if command.is_empty() {
+            (true, String::new())
+        } else {
+            once()?
+        };
         for _ in 0..cfg.ci_flaky_retries {
             if ok {
                 break;
             }
-            (ok, tail) = worktrees.run_checks_leased(&self.cwd, &self.command, &env, lease)?;
+            (ok, tail) = once()?;
         }
         let ratchet = if ok {
             let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
@@ -217,20 +483,75 @@ impl Check {
             if let (Some(lab), Some(lease)) = (lab.as_deref_mut(), lease) {
                 lab.hold_lease(lease.try_clone()?);
             }
-            let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
-            if outcome.ran && !outcome.ok() {
-                ok = false;
-                tail = format!("{tail}\n{}", outcome.report());
+            if let (Some(lab), Some(end)) = (lab.as_deref_mut(), clock.as_ref().and_then(Clock::end)) {
+                lab.finish_by(end);
             }
+            let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
+            left()?;
+            (ok, tail) = with_ratchet(&outcome, tail);
             Some(outcome)
         } else {
             None
         };
-        Ok(Some(ResultAtHead {
-            ok,
-            tail: cfg.scrub(&tail),
-            ratchet,
-        }))
+        Ok(Self::done(cfg, ok, &tail, ratchet, remote.cloned()))
+    }
+
+    pub(crate) fn hold(&self, held: Held, entry: &mut QueueEntry) -> (&'static str, serde_json::Value) {
+        let runner = self.runner.name;
+        let (waiting, kind, data) = match held {
+            Held::Stopped => (
+                "checks stopped with drover, starting over".into(),
+                "checks-stopped",
+                json!({"runner": runner}),
+            ),
+            Held::NotRun(why) => {
+                let now = Store::now_ts();
+                let skips = &mut entry.workflow.runner_skips;
+                skips.retain(|s| s.head == self.head && s.until > now && s.runner != runner);
+                skips.push(RunnerSkip {
+                    runner,
+                    head: self.head.clone(),
+                    until: now.saturating_add(SKIP_SECS),
+                    why: why.clone(),
+                });
+                (
+                    format!("check runner `{}` could not finish: {why}", runner.as_str()),
+                    "checks-fallback",
+                    json!({"runner": runner, "reason": why, "skip_secs": SKIP_SECS}),
+                )
+            }
+            Held::Here(pass) => {
+                let data = json!({"runner": runner, "machine": pass.machine, "gates": gates(&pass)});
+                entry.workflow.remote_pass = Some(pass);
+                (
+                    "remote gates passed, the rest runs on this host".into(),
+                    "checks-remote-pass",
+                    data,
+                )
+            }
+        };
+        entry.waiting = Some(self.retry_wait(waiting));
+        entry.updated_at = Store::now_ts();
+        let mut data = data;
+        if let Some(map) = data.as_object_mut() {
+            map.insert("pr".into(), json!(self.pr));
+            map.insert("head_sha".into(), json!(self.head));
+        }
+        (kind, data)
+    }
+
+    pub(crate) fn hold_running(&self, held: Held, store: StoreAccess<'_>, actor: &str) -> Result<()> {
+        let expected = ExpectedPrState::from_entry(&self.entry);
+        let (repo, issue) = (&self.entry.repo, self.entry.issue);
+        store.with(|s| {
+            let mut event = None;
+            let edit = |entry: &mut QueueEntry| event = Some(self.hold(held, entry));
+            let saved = s.queue_edit_check_wait(repo, issue, &expected, RUNNING, edit)?;
+            if let Some((kind, data)) = event.filter(|_| saved) {
+                s.append_event(repo, Some(issue), kind, actor, &data)?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn current(
@@ -313,17 +634,18 @@ impl Check {
         opened: &mut Vec<AskRecord>,
         report: &mut DriveReport,
     ) -> Result<()> {
-        let ResultAtHead { ok, tail, ratchet } = result;
-        let law_waiting = match ratchet {
-            Some(outcome) => self.deliver(cfg, store, host, &outcome, actor, opened, report)?,
+        let law_waiting = match &result.ratchet {
+            Some(outcome) => self.deliver(cfg, store, host, outcome, actor, opened, report)?,
             None => false,
         };
+        let ResultAtHead { ok, tail, remote, .. } = result;
         let checked_input = (cfg.provider == crate::config::ProviderKind::Anvil).then(|| self.failure(cfg));
         let Self {
             mut entry,
             pr,
             head,
             command,
+            runner,
             ..
         } = self;
         entry.workflow.failed_input = checked_input.clone().filter(|_| !ok);
@@ -339,6 +661,7 @@ impl Check {
         entry.stage = IssueStage::Checking;
         entry.head_sha = Some(head.clone());
         entry.workflow.heavy_bypasses = 0;
+        entry.workflow.forget_runners();
         entry.waiting = if !ok {
             Some(desc.into())
         } else if law_waiting {
@@ -350,13 +673,14 @@ impl Check {
         host.post_commit_status(&head, state, "drover/checks", desc)?;
         let saved = store.with(|s| s.queue_save_drive_expected(&entry, expected))?;
         if saved {
+            let data = verdict(pr, &head, &tail, runner.name, remote.as_ref());
             store.with(|s| {
                 s.append_event(
                     &entry.repo,
                     Some(entry.issue),
                     if ok { "checks-pass" } else { "checks-fail" },
                     actor,
-                    &json!({"pr": pr, "head_sha": head, "tail": tail}),
+                    &data,
                 )
             })?;
             report

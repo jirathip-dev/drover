@@ -1,3 +1,4 @@
+use crate::check_runner::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,6 +36,9 @@ pub struct MirrorConfig {
     /// Workflow file the `nightly` watch reads on this mirror (default `nightly.yml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nightly_workflow: Option<String>,
+    /// Branch the scheduled nightly checks out when GitHub lists its runs under the default branch; unset means the listed branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nightly_tested_branch: Option<String>,
     /// Publish GitHub Releases on this mirror for local tags whose commit is on a mirrored branch.
     #[serde(default)]
     pub publish_releases: bool,
@@ -84,6 +88,11 @@ impl MirrorConfig {
         }
         if self.nightly_workflow.as_deref().is_some_and(|w| w.trim().is_empty()) {
             return Err(anyhow!("{at}: nightly_workflow is empty"));
+        }
+        if let Some(b) = self.nightly_tested_branch.as_deref() {
+            if b.is_empty() || b == "*" || b.contains(char::is_whitespace) {
+                return Err(anyhow!("{at}: nightly_tested_branch `{b}` is not one branch name"));
+            }
         }
         if self.prerelease_prefixes.iter().any(String::is_empty) {
             return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));
@@ -214,6 +223,12 @@ pub struct Config {
     pub max_heavy_in_flight: Option<usize>,
     #[serde(default)]
     pub heavy_commands: bool,
+    /// Absolute paths of the shells that must find the heavy command wrappers (default: zsh, bash and sh from `/bin` and `PATH`, plus `$SHELL`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heavy_shells: Vec<PathBuf>,
+    /// Why `heavy_commands` is on but lane limits stay in effect; empty when every shell finds the wrappers.
+    #[serde(skip)]
+    pub heavy_bypass: Vec<String>,
     /// Old name of `max_heavy_in_flight`, used only when that is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_heavy: Option<usize>,
@@ -275,6 +290,9 @@ pub struct Config {
     /// `drover timer install`: the launchd/systemd jobs' settings.
     #[serde(default, skip_serializing_if = "ServiceConfig::is_default")]
     pub service: ServiceConfig,
+    /// `[check_runner.<name>]`: each check runner's switch, allowed repos, concurrency and time limit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_runner: BTreeMap<RunnerName, RunnerConfig>,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
 }
@@ -366,6 +384,54 @@ pub struct PushConfig {
     /// How long the push service keeps an undelivered alert (default 86400).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    /// Native iOS alerts and Live Activities (`[push.apns]`), independent of `subject`.
+    #[serde(default, skip_serializing_if = "ApnsConfig::is_unset")]
+    pub apns: ApnsConfig,
+}
+
+/// `[push.apns]`: iOS pushes through a loopback relay, which alone holds Apple's `.p8` key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsConfig {
+    /// Send pushes (default off). Needs the three settings below.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The relay's push URL, `http://` on a loopback host, used exactly as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// The iOS app's bundle id: the APNs topic, and the app name the relay knows drover by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// PEM P-256 private key that signs drover's relay requests, readable only by its owner. Never Apple's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_identity_key_file: Option<PathBuf>,
+}
+
+impl ApnsConfig {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.relay_url {
+            crate::push::apns::check_relay_url(url)?;
+        }
+        if let Some(id) = &self.bundle_id {
+            let ok = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+            if id.is_empty() || id.len() > 155 || !id.chars().all(ok) {
+                return Err(anyhow!(
+                    "push.apns.bundle_id must be a bundle id such as com.example.app"
+                ));
+            }
+        }
+        if self.enabled
+            && (self.relay_url.is_none() || self.bundle_id.is_none() || self.app_identity_key_file.is_none())
+        {
+            return Err(anyhow!(
+                "push.apns.enabled needs relay_url, bundle_id and app_identity_key_file"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PushConfig {
@@ -408,6 +474,9 @@ pub struct RepoConfig {
     /// Explicit check command (otherwise auto-detects `.gatekeeper/run` or `.gatekeeper/config.toml`).
     #[serde(default)]
     pub check_cmd: Option<String>,
+    /// Where this repo's PR check runs, first choice first: `local`, `runners` (`docs/configuration.md`). Empty is `["local"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_runners: Vec<RunnerName>,
     /// Max concurrent in-flight issues (default: 4).
     #[serde(default = "default_cap")]
     pub max_in_flight: usize,
@@ -467,6 +536,9 @@ pub struct RepoConfig {
     pub mirror: Vec<MirrorConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub batch_mirrors: bool,
+    /// Most reviewed PRs checked and landed together. Unset or `1` checks and lands each PR alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_ci: Option<crate::outbound::Route>,
     #[serde(default)]
@@ -532,6 +604,7 @@ impl Default for RepoConfig {
             clone_url: None,
             integration: default_integration(),
             check_cmd: None,
+            check_runners: Vec::new(),
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
             stall_timeout_secs: default_stall_timeout_secs(),
@@ -553,6 +626,7 @@ impl Default for RepoConfig {
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),
             batch_mirrors: false,
+            batch_max: None,
             outbound_ci: None,
             local_nightly: false,
             nightly_cmd: None,
@@ -580,6 +654,12 @@ impl Default for RepoConfig {
 impl RepoConfig {
     pub(crate) fn role_enabled(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
+    }
+
+    pub(crate) fn batch_limit(&self) -> Option<usize> {
+        let local_first = self.check_runners.first().is_none_or(|n| *n == RunnerName::Local);
+        self.batch_max
+            .filter(|n| *n > 1 && self.serial.is_empty() && local_first)
     }
 
     pub(crate) fn prefer_open_prs(&self) -> bool {
@@ -664,6 +744,23 @@ impl RepoConfig {
         scrub_names(text, &self.private_names)
     }
 
+    #[must_use]
+    pub(crate) fn holds_private_name(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+        self.private_names
+            .iter()
+            .map(|n| n.trim().to_lowercase())
+            .filter(|n| !n.is_empty())
+            .any(|name| {
+                text.match_indices(&name).any(|(at, hit)| {
+                    let (before, rest) = text.split_at(at);
+                    let after = rest.strip_prefix(hit).unwrap_or_default();
+                    edge(before.chars().next_back()) && edge(after.chars().next())
+                })
+            })
+    }
+
     pub fn load_token(&self) -> Result<Option<String>> {
         let Some(p) = &self.token_file else {
             return Ok(None);
@@ -687,6 +784,8 @@ impl Default for Config {
             bind: default_bind(),
             max_heavy_in_flight: None,
             heavy_commands: false,
+            heavy_shells: Vec::new(),
+            heavy_bypass: Vec::new(),
             max_heavy: None,
             max_heavy_checks: None,
             mirror_push_secs: default_mirror_push_secs(),
@@ -710,6 +809,7 @@ impl Default for Config {
             ui_sync_repo: None,
             self_update: SelfUpdateConfig::default(),
             service: ServiceConfig::default(),
+            check_runner: BTreeMap::new(),
             repo: BTreeMap::new(),
         }
     }
@@ -729,6 +829,7 @@ impl Config {
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
         cfg.ui_dir = cfg.ui_dir.as_deref().map(expand_tilde);
         cfg.derived_data_dir = cfg.derived_data_dir.as_deref().map(expand_tilde);
+        cfg.push.apns.app_identity_key_file = cfg.push.apns.app_identity_key_file.as_deref().map(expand_tilde);
         for src in std::iter::once(&mut cfg.self_update.drover).chain(cfg.self_update.ui.as_mut()) {
             src.releases_dir = src.releases_dir.as_deref().map(expand_tilde);
         }
@@ -744,12 +845,17 @@ impl Config {
         if self.heavy_commands && !self.state_db.is_absolute() {
             return Err(anyhow!("heavy_commands requires an absolute state_db"));
         }
+        if let Some(shell) = self.heavy_shells.iter().find(|s| !s.is_absolute()) {
+            return Err(anyhow!("heavy_shells needs absolute paths, not `{}`", shell.display()));
+        }
         if self.mirror_watch_timeout_secs == 0 {
             return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
         }
         if self.mirror_upload_timeout_secs == 0 {
             return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
         }
+        self.push.apns.validate()?;
+        crate::check_runner::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {
@@ -766,6 +872,9 @@ impl Config {
             }
             if let Some(route) = &r.outbound_ci {
                 route.validate(r)?;
+            }
+            if r.batch_max == Some(0) {
+                anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
             }
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
@@ -814,10 +923,16 @@ impl Config {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
     }
 
+    /// Whether heavy commands take the slots: `heavy_commands` is on and no shell bypasses the wrappers.
+    #[must_use]
+    pub fn command_mode(&self) -> bool {
+        self.heavy_commands && self.heavy_bypass.is_empty()
+    }
+
     #[must_use]
     pub(crate) fn heavy_cap(&self) -> usize {
         self.max_heavy_in_flight.or(self.max_heavy).unwrap_or_else(|| {
-            if self.heavy_commands {
+            if self.command_mode() {
                 4
             } else {
                 default_max_heavy()
@@ -827,7 +942,7 @@ impl Config {
 
     #[must_use]
     pub(crate) fn heavy_check_cap(&self) -> usize {
-        if self.heavy_commands || self.heavy_cap() == 0 {
+        if self.command_mode() || self.heavy_cap() == 0 {
             0
         } else {
             self.max_heavy_checks.unwrap_or_else(default_max_heavy_checks)

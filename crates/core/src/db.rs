@@ -1,3 +1,5 @@
+mod apns;
+mod batch;
 pub(crate) mod outbound;
 
 use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
@@ -303,6 +305,8 @@ impl Store {
             conn.pragma_update(None, "cache_size", -128)?;
         }
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(apns::SCHEMA)?;
+        conn.execute_batch(batch::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {
@@ -404,6 +408,28 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![entry.repo, i64::try_from(entry.issue)?], parse_event_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn last_lane_end(&self, repo: &str, issue: u64, lanes: &[String]) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(ts) FROM events
+             WHERE repo = ?1 AND issue = ?2 AND kind IN ('lane-ended', 'lane-stalled', 'account-rotated')
+             AND json_extract(data, '$.lane') IN (SELECT value FROM json_each(?3))",
+            params![repo, i64::try_from(issue)?, serde_json::to_string(lanes)?],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn fix_attempts(&self, repo: &str, issue: u64, head: &str, reason: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE repo = ?1 AND issue = ?2 AND kind = 'spawn-fix'
+             AND json_extract(data, '$.head_sha') = ?3
+             AND substr(json_extract(data, '$.reason'), 1, length(?4)) = ?4",
+            params![repo, i64::try_from(issue)?, head, reason],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n)?)
     }
 
     pub(crate) fn restore_conflict(
@@ -1465,6 +1491,17 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<bool> {
+        self.queue_edit_check_wait(repo, issue, expected_pr, from, |e| e.waiting = Some(to.to_string()))
+    }
+
+    pub(crate) fn queue_edit_check_wait(
+        &self,
+        repo: &str,
+        issue: u64,
+        expected_pr: &ExpectedPrState,
+        from: &str,
+        edit: impl FnOnce(&mut QueueEntry),
+    ) -> Result<bool> {
         self.in_immediate_tx(|s| {
             let Some(fresh) = s.queue_get(repo, issue)? else {
                 return Ok(false);
@@ -1473,7 +1510,7 @@ impl Store {
                 return Ok(false);
             }
             let mut entry = fresh.clone();
-            entry.waiting = Some(to.to_string());
+            edit(&mut entry);
             entry.updated_at = Self::now_ts();
             s.queue_save_drive_in_tx(&fresh, &entry, expected_pr, false)
         })

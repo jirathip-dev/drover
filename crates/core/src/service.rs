@@ -1,6 +1,8 @@
 use crate::amend::{self, AmendReport};
+use crate::check_runner::Offers;
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
+use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
 use crate::drive::{drive_repo_with_context, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
@@ -12,6 +14,7 @@ use crate::model::{
     HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
     StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
+use crate::push::apns::Warning;
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::schedule::{DriveBudget, Schedule};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
@@ -21,11 +24,12 @@ use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-mod ci;
+mod apns;
+pub(crate) mod ci;
 mod maintenance;
 mod owner;
 pub use owner::{OwnerMerge, OwnerReceipt};
@@ -76,6 +80,7 @@ struct ConfigState {
 impl ConfigState {
     fn new(mut config: Config) -> Self {
         crate::heavy::commands::configure(&mut config, None);
+        crate::heavy::commands::enforce_recent(&mut config);
         let configured_providers = configured_providers_of(&config);
         Self {
             config: Arc::new(config),
@@ -282,9 +287,12 @@ pub struct DroverService {
     cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     push_inline: bool,
+    apns: Arc<apns::Pusher>,
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
-    ci: ci::Slot,
+    heavy_bypass_told: AtomicBool,
+    ci: Arc<ci::Slot>,
+    runner_error: Mutex<Option<String>>,
     kick_hook: RwLock<Option<KickHook>>,
     ratchet_run_lock: Mutex<()>,
     ratchet_lock: Option<PathBuf>,
@@ -372,10 +380,12 @@ impl DroverService {
         ratchet_lock: Option<PathBuf>,
         job_locks_root: Option<PathBuf>,
     ) -> Self {
+        let store = Arc::new(Mutex::new(store));
+        let apns = Arc::new(apns::Pusher::new(Arc::clone(&store), Arc::clone(&lanes)));
         Self {
             config: RwLock::new(ConfigState::new(config)),
             config_path,
-            store: Arc::new(Mutex::new(store)),
+            store,
             read_store_path,
             read_store: OnceLock::new(),
             lanes,
@@ -391,9 +401,12 @@ impl DroverService {
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
+            apns,
             drive_lock,
             maintenance: maintenance::Periodic::default(),
-            ci,
+            heavy_bypass_told: AtomicBool::new(false),
+            ci: Arc::new(ci),
+            runner_error: Mutex::default(),
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
             ratchet_lock,
@@ -492,6 +505,9 @@ impl DroverService {
                 .ok_or_else(|| anyhow!("unknown repo `{repo_name}`"))?;
             rcfg.paused = paused;
             if let Some(path) = &self.config_path {
+                if let Some((adopted, _)) = crate::check_runner::adopt(&next, path)? {
+                    next = adopted;
+                }
                 next.save(path)?;
             }
             guard.configured_providers = configured_providers_of(&next);
@@ -959,7 +975,7 @@ impl DroverService {
         })?;
         snapshot.heavy.refresh_commands(&cfg_all)?;
         snapshot.heavy_in_flight = snapshot.heavy.active;
-        if let Ok(Some(active)) = self.ci.current() {
+        for active in self.ci.current().unwrap_or_default() {
             active.account(&mut snapshot.heavy);
             snapshot.heavy_in_flight = snapshot.heavy.active;
         }
@@ -1394,7 +1410,7 @@ impl DroverService {
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.opened", repo, &v);
         }
-        self.push_notify(repo, PushMessage::for_ask(&ask));
+        self.notify_ask(repo, &ask);
         Ok(ask)
     }
 
@@ -1453,6 +1469,7 @@ impl DroverService {
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);
         }
+        self.apns_refresh();
         self.kick(Some(&ask.repo), "ask answered");
         Ok(ask)
     }
@@ -1831,7 +1848,7 @@ impl DroverService {
             }
         }
         for ask in &opened {
-            self.push_notify(name, PushMessage::for_ask(ask));
+            self.notify_ask(name, ask);
         }
         rep
     }
@@ -1858,6 +1875,7 @@ impl DroverService {
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         let drive_guard = self.drive_guard(daemon.map(|_| &self.maintenance))?;
+        self.refresh_config(actor)?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
             cfg_all.repo(name)?;
@@ -1865,10 +1883,7 @@ impl DroverService {
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
         let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
-        let mut active = self.ci.current()?;
-        if let Some(claim) = &active {
-            claim.account(&mut budget.heavy);
-        }
+        let mut active = self.ci.accounted(&mut budget.heavy)?;
         let order = match repo {
             Some(name) => vec![name],
             None => schedule.drive_order(&cfg_all, kicked, &budget),
@@ -1890,12 +1905,14 @@ impl DroverService {
                 continue;
             }
             turn.background = daemon.is_some();
+            turn.offers = Offers::new(&cfg_all, name, cfg, &active);
             turn.checking.clone_from(&active);
+            turn.slots = Some(Arc::clone(&self.ci));
             turn.retry_cursor = self.ci.retry_cursor(name);
             let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
-            if let (Some(svc), Some(check)) = (daemon, turn.request.take()) {
-                match svc.launch_check(check, cfg, actor, &mut budget.heavy) {
-                    Ok(claim) => active = Some(claim),
+            if let (Some(svc), Some(work)) = (daemon, turn.request.take()) {
+                match svc.launch_check(work, cfg, actor, &mut budget.heavy) {
+                    Ok(claim) => active.push(claim),
                     Err(err) => rep = Err(err),
                 }
             }
@@ -1903,19 +1920,99 @@ impl DroverService {
                 Ok(None) if turn.ready_for_checks() => checks.push_back((name, turn)),
                 Ok(None) => turns.push_back((name, turn)),
                 Ok(Some(rep)) if !cfg.paused => {
+                    self.apns_warn(Warning::DriveError, name, false);
                     reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
                 }
                 Ok(_) => {}
                 Err(err) => self.record_drive_error(name, actor, &err),
             }
         }
-        drop(disk_wait());
+        let low_disk = disk_wait();
+        if drive_guard.is_some() {
+            self.apns_warn_reserve(low_disk.as_deref());
+        }
+        self.apns_refresh();
         Ok(reports)
+    }
+
+    fn refresh_config(&self, actor: &str) -> Result<()> {
+        self.recheck_heavy_shells(actor)?;
+        self.reload_check_runners(actor)
+    }
+
+    fn recheck_heavy_shells(&self, actor: &str) -> Result<()> {
+        let cfg = self.read_cfg()?;
+        let bypass = if cfg.command_mode() {
+            crate::heavy::commands::bypasses(&cfg)
+        } else {
+            cfg.heavy_bypass.clone()
+        };
+        if bypass.is_empty() {
+            drop(crate::heavy::commands::remember_report(&cfg, None));
+            return Ok(());
+        }
+        if cfg.command_mode() {
+            let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+            let mut next = (*guard.config).clone();
+            next.heavy_bypass.clone_from(&bypass);
+            crate::heavy::commands::configure(&mut next, None);
+            guard.config = Arc::new(next);
+            guard.gen = guard.gen.wrapping_add(1);
+        }
+        if self.heavy_bypass_told.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let detail = serde_json::json!({ "bypass": bypass, "limit": "lanes" });
+        let heavy: Vec<&String> = cfg.repo.iter().filter(|(_, r)| r.heavy).map(|(name, _)| name).collect();
+        let report = serde_json::json!({ "repos": heavy, "detail": detail }).to_string();
+        if crate::heavy::commands::reported(&cfg, &report) {
+            return Ok(());
+        }
+        for name in heavy {
+            self.append_event(name, None, "heavy-bypass", actor, &detail)?;
+        }
+        drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
+        Ok(())
+    }
+
+    fn reload_check_runners(&self, actor: &str) -> Result<()> {
+        let Some(path) = &self.config_path else { return Ok(()) };
+        let cfg = self.read_cfg()?;
+        let (kind, repos, data) = match crate::check_runner::adopt(&cfg, path) {
+            Ok(None) => {
+                *self.runner_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                return Ok(());
+            }
+            Ok(Some((_, changed))) => {
+                let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+                let Some((next, _)) = crate::check_runner::adopt(&guard.config, path)? else {
+                    return Ok(());
+                };
+                guard.config = Arc::new(next);
+                guard.gen = guard.gen.wrapping_add(1);
+                ("check-runners", changed, serde_json::json!({}))
+            }
+            Err(err) => {
+                let error = format!("{err:#}");
+                let mut told = self.runner_error.lock().unwrap_or_else(PoisonError::into_inner);
+                if told.as_ref() == Some(&error) {
+                    return Ok(());
+                }
+                *told = Some(error.clone());
+                let repos = cfg.repo.keys().cloned().collect();
+                ("check-runners-invalid", repos, serde_json::json!({ "error": error }))
+            }
+        };
+        for name in repos {
+            self.append_event(&name, None, kind, actor, &data)?;
+        }
+        Ok(())
     }
 
     fn record_drive_error(&self, name: &str, actor: &str, error: &anyhow::Error) {
         let detail = serde_json::json!({ "error": format!("{error:#}") });
         drop(self.append_event(name, None, "drive-error", actor, &detail));
+        self.apns_warn(Warning::DriveError, name, true);
     }
 
     fn drive_disk_gate<'a>(
@@ -2044,6 +2141,8 @@ impl DroverService {
         else {
             return;
         };
+        self.apns_warn(Warning::RateLimit, repo, now.0);
+        self.apns_warn(Warning::Recovery, repo, now.1);
         if now.0 && !before.0 {
             let detail = format!(
                 "{} lane(s) rate-limited; new work waits until they recover",
@@ -2260,36 +2359,27 @@ impl DroverService {
     fn checking_paths(&self) -> Option<Vec<PathBuf>> {
         let claim = self.ci.current().ok()?;
         let work_dir = &self.read_cfg().ok()?.work_dir;
-        Some(
-            claim
-                .map(|c| work_dir.join(&c.repo).join(format!("issue-{}", c.issue)))
-                .into_iter()
-                .collect(),
-        )
+        Some(claim.iter().map(|c| c.checkout(work_dir)).collect())
     }
 
     fn housekeep_with_budget_and_hook(
         &self,
         actor: &str,
         budget_bytes_override: Option<u64>,
-        mut pass: HousekeepPass,
+        mut pass: HousekeepPass<'_>,
         on_before_evict_claim: &mut dyn FnMut(&Path),
         on_during_evict: &mut dyn FnMut(&Path),
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
-        let (mut known_gen, mut live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
+        let (known_gen, live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
         let lane_tmp = if live_shed_cwds.is_some() {
             self.lanes.prune_lane_tmp().unwrap_or_default()
         } else {
             crate::shed::PrunedLaneTmp::default()
         };
-        let pressure = if live_shed_cwds.is_none() {
-            crate::disk::Pressure::default()
-        } else if let Turn::Held(_guard) = self.housekeep_guard(&mut pass)? {
-            self.maintain_disk(&cfg_all, actor)
+        let pressure = if live_shed_cwds.is_some() {
+            self.relieve_disk(&cfg_all, actor, &mut pass)?
         } else {
-            pass.busy = true;
-            live_shed_cwds = None;
             crate::disk::Pressure::default()
         };
         let initial_live_cwds: Option<Vec<PathBuf>> = live_shed_cwds.as_ref().map(|shed_cwds| {
@@ -2298,21 +2388,18 @@ impl DroverService {
             cwds.extend(state.protected_worktree_paths(&cfg_all.work_dir));
             cwds
         });
-        let mut evict = |base_clone: &Path, wt_path: &Path, kind: crate::ops::Eviction| -> bool {
-            on_before_evict_claim(wt_path);
-            let Some((repo_name, dir_name)) = job_worktree_repo_and_dir(&cfg_all.work_dir, wt_path) else {
-                return self.evict_under_drive_lock(&mut pass, base_clone, wt_path, kind);
-            };
-            let Some(shed_cwds) = live_shed_cwds.as_mut() else {
-                return false;
-            };
-            let Some(_evict_guard) =
-                self.try_claim_job_worktree_eviction(&repo_name, &dir_name, wt_path, shed_cwds, &mut known_gen)
-            else {
-                return false;
-            };
-            on_during_evict(wt_path);
-            crate::clean::worktree_hold(wt_path, None).is_none() && crate::ops::evict_idle_worktree(base_clone, wt_path)
+        pass.hold = (Duration::from_millis(cfg_all.drive_lock_wait_ms) / 4).min(MAX_HOLD);
+        pass.job_cwds = live_shed_cwds.unwrap_or_default();
+        pass.job_gen = known_gen;
+        let mut evict = |batch: &[Candidate], trash: &mut Trash| {
+            self.evict_batch(
+                &cfg_all.work_dir,
+                &mut pass,
+                on_before_evict_claim,
+                on_during_evict,
+                batch,
+                trash,
+            )
         };
         let mut rep = crate::ops::housekeep_with_access(
             &cfg_all,
@@ -2330,6 +2417,7 @@ impl DroverService {
         rep.harvested_job_lanes = harvested;
         rep.removed_lane_tmp = lane_tmp.removed;
         rep.held.extend(lane_tmp.held);
+        self.apns_warn_capacity(rep.disk_used_pct);
         crate::ops::record_housekeep(self.store_access(), actor, &rep, pass.busy, initial_live_cwds.is_some())?;
         if cfg_all.repo.values().any(|r| r.paused) {
             self.harvest_paused(None, actor);
@@ -2337,94 +2425,140 @@ impl DroverService {
         Ok(rep)
     }
 
+    fn evict_batch(
+        &self,
+        work_dir: &Path,
+        pass: &mut HousekeepPass<'_>,
+        before_claim: &mut dyn FnMut(&Path),
+        during: &mut dyn FnMut(&Path),
+        batch: &[Candidate],
+        trash: &mut Trash,
+    ) -> Vec<Verdict> {
+        let jobs = batch.iter().take_while(|c| c.kind == Eviction::Job).count();
+        if jobs == 0 {
+            let turn = batch.iter().take_while(|c| c.kind != Eviction::Job).count();
+            let turn = batch.get(..turn).unwrap_or_default();
+            for candidate in turn {
+                before_claim(&candidate.path);
+            }
+            return self.evict_under_drive_lock(pass, turn, trash);
+        }
+        let mut evict_job = |c: &Candidate| {
+            before_claim(&c.path);
+            let (repo, dir) = job_worktree_repo_and_dir(work_dir, &c.path)?;
+            let _claim =
+                self.try_claim_job_worktree_eviction(&repo, &dir, &c.path, &mut pass.job_cwds, &mut pass.job_gen)?;
+            during(&c.path);
+            Some(crate::clean::worktree_hold(&c.path, None).map_or_else(|| c.discard(trash), Verdict::Held))
+        };
+        let claimed = batch.iter().take(jobs);
+        claimed.map(|c| evict_job(c).unwrap_or(Verdict::InUse)).collect()
+    }
+
+    fn relieve_disk(&self, cfg: &Config, actor: &str, pass: &mut HousekeepPass<'_>) -> Result<crate::disk::Pressure> {
+        if let Turn::Held(_guard) = self.housekeep_guard(pass)? {
+            return Ok(self.maintain_disk(cfg, actor));
+        }
+        pass.busy = true;
+        Ok(crate::disk::Pressure::default())
+    }
+
     fn evict_under_drive_lock(
         &self,
-        pass: &mut HousekeepPass,
-        base: &Path,
-        path: &Path,
-        kind: crate::ops::Eviction,
-    ) -> bool {
-        if pass.failure.is_some() {
-            return false;
+        pass: &mut HousekeepPass<'_>,
+        batch: &[Candidate],
+        trash: &mut Trash,
+    ) -> Vec<Verdict> {
+        if let Some(released) = pass.released {
+            std::thread::sleep(DRIVE_GAP.saturating_sub(released.elapsed()));
         }
-        match self.housekeep_guard(pass) {
-            Ok(Turn::Held(_guard)) => self.evict_checkout(base, path, kind).unwrap_or(false),
+        let guard = match self.housekeep_guard(pass) {
+            Ok(Turn::Held(guard)) => guard,
             Ok(Turn::Busy) => {
                 pass.busy = true;
-                false
+                return Vec::new();
             }
             Err(e) => {
                 pass.failure = Some(e);
-                false
+                return Vec::new();
             }
+        };
+        let start = Instant::now();
+        let mut done = Vec::new();
+        for candidate in batch {
+            if !done.is_empty() && start.elapsed() >= pass.hold {
+                break;
+            }
+            let verdict = self.evict_checkout(candidate, trash);
+            done.push(verdict.unwrap_or_else(|_| Verdict::Held("its activity could not be read".into())));
         }
+        if guard.is_some() {
+            pass.released = Some(Instant::now());
+        }
+        done
     }
 
-    fn housekeep_guard(&self, pass: &mut HousekeepPass) -> Result<Turn> {
+    fn housekeep_guard(&self, pass: &HousekeepPass<'_>) -> Result<Turn> {
         let Some(path) = self.drive_lock.as_deref() else {
             return Ok(Turn::Held(None));
         };
-        let start = Instant::now();
         let file = lockfile::open(path)?;
         let locked = if pass.scheduled {
             self.maintenance
-                .with_turn(pass.wait, |left| lockfile::lock_within(&file, left))
+                .with_turn(pass.wait, |left| (pass.acquire)(&file, left))
         } else {
-            lockfile::lock_within(&file, pass.wait)
+            (pass.acquire)(&file, pass.wait)
         }
-        .map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()));
-        pass.wait = pass.wait.saturating_sub(start.elapsed());
-        Ok(if locked? {
+        .map_err(|e| anyhow!("lock drive lock {}: {e}", path.display()))?;
+        Ok(if locked {
             Turn::Held(Some(LockGuard::new(file)))
         } else {
             Turn::Busy
         })
     }
 
-    fn evict_checkout(&self, base: &Path, path: &Path, kind: crate::ops::Eviction) -> Result<bool> {
-        use crate::ops::Eviction;
-        let Some(root) = base.parent() else { return Ok(false) };
+    fn evict_checkout(&self, candidate: &Candidate, trash: &mut Trash) -> Result<Verdict> {
+        let Candidate { base, path, kind } = candidate;
+        let unknown = || Ok(Verdict::Held("not a checkout Drover manages".into()));
+        let Some(root) = base.parent() else { return unknown() };
         let Some(repo) = root.file_name().and_then(|n| n.to_str()) else {
-            return Ok(false);
+            return unknown();
+        };
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return unknown();
         };
         let cfg = self.read_cfg()?;
         if cfg.work_dir.join(repo) != root || !crate::disk::real_dir(root) || !crate::disk::real_dir(path) {
-            return Ok(false);
+            return unknown();
         }
         let Some(paths) = self.protected_paths(&cfg) else {
-            return Ok(false);
+            return Ok(Verdict::Held("live lanes or checks could not be listed".into()));
         };
         let inventory = crate::disk::Inventory::load(&cfg, self.store_access(), paths)?;
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            return Ok(false);
-        };
         if inventory.in_use(path, name) {
-            return Ok(false);
+            return Ok(Verdict::InUse);
         }
-        let held = match kind {
+        let hold = match kind {
             Eviction::Har(n) => {
                 let owner = format!("issue-{n}");
                 let wt = root.join(&owner);
-                wt.try_exists()? || inventory.in_use(&wt, &owner)
+                if wt.try_exists()? || inventory.in_use(&wt, &owner) {
+                    return Ok(Verdict::InUse);
+                }
+                None
             }
             Eviction::Subagent => {
-                crate::ops::claude_worktree_is_live(
-                    root,
-                    base,
-                    path,
-                    &inventory.protected,
-                    std::time::SystemTime::now(),
-                ) || crate::clean::worktree_hold(path, None).is_some()
+                let now = std::time::SystemTime::now();
+                if crate::ops::claude_worktree_is_live(root, base, path, &inventory.protected, now) {
+                    return Ok(Verdict::InUse);
+                }
+                crate::clean::worktree_hold(path, None)
             }
-            Eviction::Budget => inventory.hold(base, path).is_some(),
-            Eviction::Orphan(n) => {
-                inventory.active.contains(&(repo.to_string(), n)) || inventory.hold(base, path).is_some()
-            }
+            Eviction::Orphan(n) if inventory.active.contains(&(repo.to_string(), *n)) => return Ok(Verdict::InUse),
+            Eviction::Budget | Eviction::Job | Eviction::Orphan(_) => inventory.hold(base, path),
+            Eviction::Output(_) => None,
         };
-        if held {
-            return Ok(false);
-        }
-        Ok(kind.remove(base, path))
+        Ok(hold.map_or_else(|| candidate.discard(trash), Verdict::Held))
     }
 
     fn try_claim_job_worktree_eviction(
@@ -3462,17 +3596,32 @@ fn drive_lock_path(state_db: &std::path::Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("drive.lock"), |d| d.join("drive.lock"))
 }
 
-struct HousekeepPass {
+const MAX_HOLD: Duration = Duration::from_secs(5);
+const DRIVE_GAP: Duration = Duration::from_millis(500);
+
+type LockWait<'a> = Box<dyn Fn(&std::fs::File, Duration) -> std::io::Result<bool> + 'a>;
+
+struct HousekeepPass<'a> {
+    acquire: LockWait<'a>,
     wait: Duration,
+    hold: Duration,
+    released: Option<Instant>,
+    job_cwds: Vec<PathBuf>,
+    job_gen: u64,
     scheduled: bool,
     busy: bool,
     failure: Option<anyhow::Error>,
 }
 
-impl Default for HousekeepPass {
+impl Default for HousekeepPass<'_> {
     fn default() -> Self {
         Self {
+            acquire: Box::new(lockfile::lock_within),
             wait: Duration::from_secs(1),
+            hold: MAX_HOLD,
+            released: None,
+            job_cwds: Vec::new(),
+            job_gen: 0,
             scheduled: false,
             busy: false,
             failure: None,
@@ -4263,6 +4412,12 @@ pub(crate) fn validate_pr_for_adoption(repo: &str, cfg: &RepoConfig, issue: u64,
             cfg.integration
         ));
     }
+    if crate::drive::batch::is_batch_leftover(pr) {
+        return Err(anyhow!(
+            "{repo} PR #{} belongs to a batch and cannot be adopted",
+            pr.number
+        ));
+    }
     if pr.head_branch.starts_with(crate::spike::SPIKE_BRANCH_PREFIX) {
         return Err(anyhow!(
             "{repo} PR #{} is on spike branch `{}` and cannot be adopted as a normal PR",
@@ -4290,8 +4445,9 @@ fn collect_external_prs(
         .iter()
         .filter(|pr| {
             pr.state.eq_ignore_ascii_case("open")
-                && !tracked_prs.contains(&pr.number)
-                && !(pr.same_repo && tracked_branches.contains(&pr.head_branch))
+                && !(crate::drive::batch::is_batch_leftover(pr)
+                    || tracked_prs.contains(&pr.number)
+                    || pr.same_repo && tracked_branches.contains(&pr.head_branch))
         })
         .map(|pr| ExternalPrInfo {
             number: pr.number,
@@ -4427,6 +4583,19 @@ impl DroverService {
             on_before_evict_claim,
             on_during_evict,
         )
+    }
+
+    pub(crate) fn housekeep_with_lock_wait_for_test(
+        &self,
+        budget_bytes: u64,
+        acquire: impl Fn(&std::fs::File, Duration) -> std::io::Result<bool>,
+        on_before_evict_claim: &mut dyn FnMut(&Path),
+    ) -> Result<crate::ops::HousekeepReport> {
+        let pass = HousekeepPass {
+            acquire: Box::new(acquire),
+            ..HousekeepPass::default()
+        };
+        self.housekeep_with_budget_and_hook("test", Some(budget_bytes), pass, on_before_evict_claim, &mut |_| {})
     }
 
     pub(crate) fn run_panicking_ratchet_worker_guard_for_test(self: &Arc<Self>) {

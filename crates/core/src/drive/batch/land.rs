@@ -1,0 +1,350 @@
+use super::{numbers, save_member, show, Batch, BatchCtx, Member, Phase, LANDED_TITLE};
+use crate::db::Store;
+use crate::drive::{
+    attach_issue_labels, close_rethink_children, land_hold_wait_reason, mirror_targets, AnvilHost, DriveReport,
+};
+use crate::flow::{batch_grant, unresolved_blockers};
+use crate::host::MergeDeferred;
+use crate::model::{HostPr, IssueStage, PendingMerge};
+use anyhow::{anyhow, ensure, Result};
+use drover_laws::merge::{MayMerge, Refused};
+use serde_json::json;
+
+type Granted = std::result::Result<Option<MayMerge>, String>;
+
+enum Gate {
+    Go(MayMerge),
+    Hold(String),
+    Stale(String),
+}
+
+impl BatchCtx<'_> {
+    fn member_grant(&self, batch: &Batch, m: &Member) -> Result<Granted> {
+        let found = self
+            .lane
+            .store
+            .with(|s| s.queue_get_with_open_ask(self.repo(), m.issue))?;
+        let Some((entry, ask)) = found else {
+            return Ok(Err("left the queue".into()));
+        };
+        if ask {
+            return Ok(Err("waits on an owner ask".into()));
+        }
+        if entry.stage != IssueStage::Checking || entry.lane.is_some() || entry.pr_number != Some(m.pr) {
+            return Ok(Err(format!("is now {}", entry.stage.as_str())));
+        }
+        let done = self
+            .lane
+            .store
+            .with(|s| s.queue_done_issue_numbers(self.repo(), crate::rethink::FOLLOW_THROUGH_PENDING))?;
+        if !unresolved_blockers(&entry, &done).is_empty() {
+            return Ok(Err("is blocked".into()));
+        }
+        let refusal = self
+            .lane
+            .store
+            .with(|s| crate::ratchet::invariants::merge_law_refusal(s, self.repo(), m.issue, &m.head))?;
+        if let Some(why) = refusal {
+            return Ok(Err(why));
+        }
+        let pr = self.host.get_pr(m.pr)?;
+        if !reviewed_target(&pr, m, &self.cfg().integration) {
+            return Ok(Err(format!("changed: PR #{} is not the reviewed one", m.pr)));
+        }
+        let granted = batch_grant(
+            &entry,
+            &m.head,
+            batch.head(batch.members.len())?,
+            &self.cfg().integration,
+            self.cfg().role_enabled("verify"),
+            batch.good == batch.members.len(),
+        );
+        Ok(match granted {
+            Ok(grant) => Ok(Some(grant)),
+            Err(Refused::CiNotGreen) => Ok(None),
+            Err(_) => Err("has no passing review at its head".into()),
+        })
+    }
+
+    fn grants(&self, batch: &Batch) -> Result<Granted> {
+        let base = self.tree()?.base(self.repo(), self.cfg())?;
+        if base != batch.base {
+            return Ok(Err(format!("`{}` moved", self.cfg().integration)));
+        }
+        let mut last = Err("the batch is empty".to_string());
+        for m in &batch.members {
+            last = self
+                .member_grant(batch, m)?
+                .map_err(|why| format!("#{} {why}", m.issue));
+            if last.is_err() {
+                break;
+            }
+        }
+        Ok(last)
+    }
+
+    pub(super) fn stale(&self, batch: &Batch) -> Result<Option<String>> {
+        Ok(self.grants(batch)?.err())
+    }
+
+    fn gate(&self, batch: &Batch) -> Result<Gate> {
+        ensure!(
+            batch.good == batch.members.len(),
+            "batch {} has not passed its check",
+            batch.id
+        );
+        let grant = match self.grants(batch)? {
+            Ok(Some(grant)) => grant,
+            Ok(None) => anyhow::bail!("batch {} has no merge grant", batch.id),
+            Err(why) => return Ok(Gate::Stale(why)),
+        };
+        let hold = self.lane.store.with(|s| s.land_hold_for(self.repo()))?;
+        Ok(hold.map_or(Gate::Go(grant), |h| Gate::Hold(land_hold_wait_reason(&h))))
+    }
+
+    fn open_pr(&self, branch: &str) -> Result<Option<HostPr>> {
+        let open = self.host.list_open_prs()?;
+        Ok(open.into_iter().find(|p| p.head_branch == branch))
+    }
+
+    fn batch_pr(&self, batch: &Batch, branch: &str, head: &str) -> Result<HostPr> {
+        let pr = if let Some(pr) = self.open_pr(branch)? {
+            pr
+        } else {
+            let title = format!("batch: {}", numbers(batch.members.iter().map(|m| m.issue)));
+            let body = batch.body(batch.members.len())?;
+            self.host.create_pr(&title, &body, branch, &self.cfg().integration)?
+        };
+        ensure!(
+            pr.head_sha == head && pr.base_branch == self.cfg().integration && pr.same_repo,
+            "batch PR #{} is not at the checked head",
+            pr.number
+        );
+        Ok(pr)
+    }
+
+    pub(super) fn land(&self, batch: &mut Batch, report: &mut DriveReport) -> Result<()> {
+        match self.gate(batch)? {
+            Gate::Go(_) => {}
+            Gate::Hold(why) => return self.note(batch, &why),
+            Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
+        }
+        let head = batch.head(batch.members.len())?.to_string();
+        let branch = batch.branch()?;
+        self.tree()?.push(self.repo(), self.cfg(), &head, &branch)?;
+        let pr = self.batch_pr(batch, &branch, &head)?;
+        batch.pr = Some(pr.number);
+        batch.phase = Phase::Landing;
+        self.tx(|s| {
+            s.batch_put(batch)?;
+            show(s, batch, &format!("landing as PR #{}", pr.number))
+        })?;
+        self.host
+            .post_commit_status(&head, "success", "drover/checks", "batch checks passed")?;
+        self.merge(batch, &pr, report)
+    }
+
+    fn merge(&self, batch: &mut Batch, pr: &HostPr, report: &mut DriveReport) -> Result<()> {
+        let grant = match self.gate(batch)? {
+            Gate::Go(grant) => grant,
+            Gate::Hold(why) => return self.note(batch, &why),
+            Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
+        };
+        let Err(err) = self.host.merge_pr(&PendingMerge::reviewed(pr), &grant) else {
+            return self.landed(batch, pr.number, report);
+        };
+        if err.is::<MergeDeferred>() {
+            return Err(err);
+        }
+        let why = self
+            .cfg()
+            .scrub(&format!("the host refused PR #{}: {err:#}", pr.number));
+        self.dissolve(batch, &why, true, report)
+    }
+
+    pub(super) fn landed(&self, batch: &mut Batch, number: u64, report: &mut DriveReport) -> Result<()> {
+        let integration = &self.cfg().integration;
+        let mut merged = Vec::new();
+        for m in &batch.members {
+            let mut data = json!({"pr": m.pr, "head_sha": m.head, "title": m.title, "integration": integration,
+                "batch": batch.id, "batch_pr": number});
+            attach_issue_labels(self.host, m.issue, &mut data);
+            merged.push((m, data));
+        }
+        batch.phase = Phase::Settling;
+        batch.pr = Some(number);
+        let head = batch.head(batch.members.len())?;
+        self.tx(|s| {
+            for (m, data) in &merged {
+                if finish_entry(s, self.repo(), m)? {
+                    self.event(s, Some(m.issue), "merged", data)?;
+                    crate::ratchet::store::on_merge(s, self.repo(), m.issue, m.pr, &m.head, &m.body, self.actor)?;
+                }
+            }
+            s.batch_put(batch)?;
+            self.event(
+                s,
+                None,
+                "batch-landed",
+                &json!({"batch": batch.id, "pr": number, "head_sha": head, "base_sha": batch.base,
+                    "issues": batch.members.iter().map(|m| m.issue).collect::<Vec<_>>()}),
+            )
+        })?;
+        for m in &batch.members {
+            report.actions.push(format!(
+                "{}#{}: merged PR #{} ({}) into {integration} with batch PR #{number}",
+                self.repo(),
+                m.issue,
+                m.pr,
+                m.head
+            ));
+        }
+        if let Ok(anvil) = AnvilHost::from_config(self.cfg()) {
+            for (remote, branch, leak_check) in mirror_targets(self.cfg()) {
+                drop(anvil.trigger_mirror(remote, branch, leak_check));
+            }
+        }
+        self.settle(batch, report)
+    }
+
+    pub(super) fn settle(&self, batch: &mut Batch, report: &mut DriveReport) -> Result<()> {
+        let number = batch.pr.ok_or_else(|| anyhow!("batch {} has no PR", batch.id))?;
+        let mut first_error = None;
+        for index in 0..batch.members.len() {
+            if let Err(err) = self.settle_member(batch, index, number, report) {
+                first_error = first_error.or(Some(err));
+            }
+        }
+        if !batch.tree_checked {
+            let head = batch.head(batch.members.len())?.to_string();
+            let same = self.tree()?.landed(self.repo(), self.cfg(), &batch.base, &head)?;
+            batch.tree_checked = true;
+            self.tx(|s| {
+                if !same {
+                    let data = json!({"batch": batch.id, "pr": number, "head_sha": head, "base_sha": batch.base});
+                    self.event(s, None, "batch-tree-mismatch", &data)?;
+                }
+                s.batch_put(batch)
+            })?;
+            if !same {
+                report.actions.push(format!(
+                    "{}: batch PR #{number} landed a tree other than the checked one, `{}` moved during the merge",
+                    self.repo(),
+                    self.cfg().integration
+                ));
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        self.worktrees
+            .delete_branch(self.repo(), self.cfg(), &batch.branch()?)?;
+        self.tx(|s| s.batch_delete(self.repo(), &batch.id))
+    }
+
+    fn settle_member(&self, batch: &mut Batch, index: usize, number: u64, report: &mut DriveReport) -> Result<()> {
+        let Some(mut m) = batch.members.get(index).cloned().filter(|m| !m.done) else {
+            return Ok(());
+        };
+        let result = self.finish_on_host(&mut m, number, report);
+        m.done = result.is_ok();
+        if let Some(slot) = batch.members.get_mut(index) {
+            *slot = m;
+        }
+        self.tx(|s| s.batch_put(batch))?;
+        result
+    }
+
+    fn finish_on_host(&self, m: &mut Member, number: u64, report: &mut DriveReport) -> Result<()> {
+        let pr = self.host.get_pr(m.pr)?;
+        if !m.commented {
+            let late = if pr.head_sha == m.head {
+                String::new()
+            } else {
+                format!(" Commits up to `{}` were pushed later and did not land.", pr.head_sha)
+            };
+            let text = format!(
+                "Merged PR #{} (`{}`) into `{}` with batch PR #{number}.{late}",
+                m.pr,
+                m.head,
+                self.cfg().integration
+            );
+            m.commented = self.host.comment_issue(m.issue, &text).is_ok();
+        }
+        if let Err(err) = self.host.close_issue(m.issue) {
+            if !std::mem::replace(&mut m.close_failed, true) {
+                let data = json!({"error": err.to_string()});
+                self.tx(|s| self.event(s, Some(m.issue), "close-issue-failed", &data))?;
+            }
+            return Err(err);
+        }
+        let note = format!("This change landed at `{}` with batch PR #{number}.", m.head);
+        self.retire_pr(&pr, &format!("{LANDED_TITLE}{number}: "), &note)?;
+        let entry = self.lane.store.with(|s| s.queue_get(self.repo(), m.issue))?;
+        if let Some(mut entry) = entry.filter(|e| e.stage == IssueStage::Merged) {
+            close_rethink_children(
+                self.repo(),
+                self.lane.store,
+                self.host,
+                &mut entry,
+                m.pr,
+                self.actor,
+                report,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn retire_pr(&self, pr: &HostPr, prefix: &str, note: &str) -> Result<()> {
+        if !pr.state.eq_ignore_ascii_case("open") {
+            return Ok(());
+        }
+        let title = (!pr.title.starts_with(prefix)).then(|| format!("{prefix}{}", pr.title));
+        let body = (!pr.body.contains(note)).then(|| format!("{note}\n\n{}", pr.body));
+        if title.is_some() || body.is_some() {
+            self.host.edit_pr(pr.number, title.as_deref(), body.as_deref())?;
+        }
+        self.host.close_pr(pr.number)?;
+        Ok(())
+    }
+
+    pub(super) fn retire(&self, batch: &mut Batch, report: &mut DriveReport) -> Result<()> {
+        let branch = batch.branch()?;
+        let pr = match batch.pr {
+            Some(n) => Some(self.host.get_pr(n)?),
+            None => self.open_pr(&branch)?,
+        };
+        if let Some(pr) = pr {
+            if pr.state.eq_ignore_ascii_case("merged") {
+                return self.landed(batch, pr.number, report);
+            }
+            self.retire_pr(&pr, "SUPERSEDED: ", "This batch was dissolved. Do not merge it.")?;
+        }
+        self.worktrees.delete_branch(self.repo(), self.cfg(), &branch)?;
+        self.tx(|s| s.batch_delete(self.repo(), &batch.id))
+    }
+}
+
+fn finish_entry(store: &Store, repo: &str, m: &Member) -> Result<bool> {
+    save_member(store, repo, m.issue, |e| {
+        e.stage = IssueStage::Merged;
+        e.waiting = None;
+        e.lane = None;
+        e.workflow.batch_mark = None;
+        e.workflow.pending_merge = None;
+        e.workflow.heavy_bypasses = 0;
+        if e.head_sha.is_none() {
+            e.head_sha = Some(m.head.clone());
+        }
+    })
+}
+
+fn reviewed_target(pr: &HostPr, m: &Member, integration: &str) -> bool {
+    pr.state.eq_ignore_ascii_case("open")
+        && pr.same_repo
+        && !pr.draft
+        && pr.head_sha == m.head
+        && pr.head_branch == m.branch
+        && pr.base_branch == integration
+        && pr.issue.is_none_or(|n| n == m.issue)
+}

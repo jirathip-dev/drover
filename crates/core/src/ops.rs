@@ -9,9 +9,11 @@ use crate::config::{
     DEFAULT_STALL_TIMEOUT_SECS,
 };
 use crate::db::{JobHistory, Store, StoreAccess};
+use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash};
 use crate::disk::{issue_number, real_dir, Inventory};
 use crate::host::anvil::AnvilHost;
 use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
+use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
@@ -22,7 +24,7 @@ use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -43,9 +45,27 @@ pub struct HeldWorktree {
     pub why: String,
 }
 
+/// Why a housekeeping pass stopped removing checkouts and build output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StopReason {
+    LockContention,
+    NoSafeCandidates,
+    BudgetMet,
+    InventoryUnavailable,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HousekeepReport {
     pub removed_worktrees: Vec<String>,
+    /// Relative paths to idle Cargo profiles emptied to meet the worktree budget, keeping their checkouts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_build_output: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopReason>,
+    /// Checkouts skipped because a lane, check or job is using them.
+    #[serde(default)]
+    pub in_use: usize,
     /// Relative paths to ignored Cargo scratch removed to restore the free-space reserve.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_caches: Vec<String>,
@@ -245,7 +265,7 @@ pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn mtime_secs(path: &Path) -> u64 {
+pub(crate) fn mtime_secs(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -253,7 +273,7 @@ fn mtime_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
+pub(crate) fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
     let window = Duration::from_secs(window_secs);
     let is_recent = |m: SystemTime| match now.duration_since(m) {
         Ok(age) => age <= window,
@@ -488,128 +508,93 @@ pub(crate) fn maybe_emit_disk_warning(store: &Store, work_dir: &Path, usage: Dis
     true
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Eviction {
-    Budget,
-    Orphan(u64),
-    Har(u64),
-    Subagent,
-}
-
-impl Eviction {
-    pub(crate) fn remove(self, base: &Path, path: &Path) -> bool {
-        match self {
-            Self::Har(_) => crate::har::is_verified_issue_har_dir(path) && std::fs::remove_dir_all(path).is_ok(),
-            Self::Subagent | Self::Budget | Self::Orphan(_) => evict_idle_worktree(base, path),
-        }
-    }
-}
-
-type Evict<'a> = dyn FnMut(&Path, &Path, Eviction) -> bool + 'a;
-
-fn prune_claude_worktrees(
-    repo_name: &str,
+fn scan_claude_worktrees(
     repo_path: &Path,
     base_clone: &Path,
-    live_cwds: &[PathBuf],
-    now: SystemTime,
-    evict: &mut Evict<'_>,
-    rep: &mut HousekeepReport,
-) {
-    for (name, wt_path) in claude_worktrees(base_clone) {
-        if claude_worktree_is_live(repo_path, base_clone, &wt_path, live_cwds, now) {
-            continue;
-        }
-        let target = format!("{repo_name}/repo.git/.claude/worktrees/{name}");
-        if let Some(why) = worktree_hold(&wt_path, None) {
-            rep.held.push(HeldWorktree { target, why });
-            continue;
-        }
-        if evict(base_clone, &wt_path, Eviction::Subagent) {
-            rep.removed_worktrees.push(target);
-        }
-    }
-    if base_clone.exists()
-        && (base_clone.join("worktrees").exists() || base_clone.join(".claude").join("worktrees").exists())
-    {
-        prune_git_worktrees(base_clone);
-    }
-}
-
-fn prune_orphan_har_dir(
-    repo: &str,
-    name: &str,
-    har_path: &Path,
     inventory: &Inventory,
-    evict: &mut Evict<'_>,
-    rep: &mut HousekeepReport,
+    sweep: &mut Sweep<'_, '_>,
+    orphans: &mut Vec<Candidate>,
 ) {
-    let Some(issue_num) = crate::har::issue_har_owner_number(name) else {
-        return;
-    };
-    let owner = format!("issue-{issue_num}");
-    let path = har_path.with_file_name(&owner);
-    if matches!(path.try_exists(), Ok(false))
-        && !inventory.in_use(&path, &owner)
-        && evict(&path.with_file_name("repo.git"), har_path, Eviction::Har(issue_num))
-    {
-        rep.removed_worktrees.push(format!("{repo}/{name}"));
-    }
-}
-
-pub(crate) fn evict_idle_worktree(bare: &Path, wt: &Path) -> bool {
-    let Some(_locks) = crate::disk::checkout_locks(wt) else {
-        return false;
-    };
-    let removed = crate::git::ok(bare, &["worktree", "remove", &wt.to_string_lossy()]);
-    if removed && crate::har::is_issue_worktree_dir(wt) {
-        let har = crate::har::default_har_dir(wt);
-        if crate::har::is_verified_issue_har_dir(&har) {
-            drop(std::fs::remove_dir_all(har));
+    for (_, path) in claude_worktrees(base_clone) {
+        if claude_worktree_is_live(repo_path, base_clone, &path, &inventory.protected, sweep.now) {
+            sweep.rep.in_use += 1;
+        } else if let Some(why) = worktree_hold(&path, None) {
+            sweep.hold(&path, why);
+        } else {
+            orphans.push(Candidate {
+                base: base_clone.to_path_buf(),
+                path,
+                kind: Eviction::Subagent,
+            });
         }
     }
-    removed
 }
 
-fn prune_repo_worktrees(
-    repo_path: &Path,
-    inventory: &Inventory,
-    now: SystemTime,
-    idle_candidates: &mut Vec<(u64, PathBuf, PathBuf)>,
-    evict: &mut Evict<'_>,
-    rep: &mut HousekeepReport,
-) {
+fn orphan_har_dir(base: &Path, name: &str, har_path: &Path, inventory: &Inventory) -> Option<Candidate> {
+    let issue = crate::har::issue_har_owner_number(name)?;
+    let owner = format!("issue-{issue}");
+    let checkout = har_path.with_file_name(&owner);
+    (matches!(checkout.try_exists(), Ok(false)) && !inventory.in_use(&checkout, &owner)).then(|| Candidate {
+        base: base.to_path_buf(),
+        path: har_path.to_path_buf(),
+        kind: Eviction::Har(issue),
+    })
+}
+
+#[derive(Default)]
+struct Found {
+    orphans: Vec<Candidate>,
+    outputs: Vec<(u64, Candidate)>,
+    idle: Vec<(u64, Candidate)>,
+    bases: Vec<PathBuf>,
+}
+
+fn scan_repo(repo_path: &Path, inventory: &Inventory, sweep: &mut Sweep<'_, '_>, found: &mut Found) {
     let Some(repo_name) = repo_path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    let base_clone = repo_path.join("repo.git");
+    let base = repo_path.join("repo.git");
     let Ok(wts) = std::fs::read_dir(repo_path) else { return };
     for wt_entry in wts.flatten() {
-        let wt_path = wt_entry.path();
+        let path = wt_entry.path();
         let Ok(name) = wt_entry.file_name().into_string() else {
             continue;
         };
-        if !wt_entry.file_type().is_ok_and(|ty| ty.is_dir()) || inventory.in_use(&wt_path, &name) {
+        if !wt_entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
-        if let Some(issue) = issue_number(&name) {
-            if !inventory.active.contains(&(repo_name.to_string(), issue)) {
-                let target = format!("{repo_name}/{name}");
-                if let Some(why) = inventory.hold(&base_clone, &wt_path) {
-                    rep.held.push(HeldWorktree { target, why });
-                } else if evict(&base_clone, &wt_path, Eviction::Orphan(issue)) {
-                    rep.removed_worktrees.push(target);
-                }
-                continue;
+        let Some(kind) = kind_of(&name) else {
+            if !inventory.in_use(&path, &name) {
+                found.orphans.extend(orphan_har_dir(&base, &name, &path, inventory));
             }
-        } else if !name.starts_with("job-") {
-            prune_orphan_har_dir(repo_name, &name, &wt_path, inventory, evict, rep);
+            continue;
+        };
+        if inventory.in_use(&path, &name) {
+            sweep.rep.in_use += 1;
             continue;
         }
-        idle_candidates.push((mtime_secs(&wt_path), base_clone.clone(), wt_path));
+        let candidate = |kind| Candidate {
+            base: base.clone(),
+            path: path.clone(),
+            kind,
+        };
+        let Some(issue) = issue_number(&name) else {
+            found.idle.push((mtime_secs(&path), candidate(kind)));
+            continue;
+        };
+        if inventory.active.contains(&(repo_name.to_string(), issue)) {
+            found.idle.push((mtime_secs(&path), candidate(kind)));
+        } else if let Some(why) = inventory.hold(&base, &path) {
+            sweep.hold(&path, why);
+        } else {
+            found.orphans.push(candidate(Eviction::Orphan(issue)));
+            continue;
+        }
+        found.outputs.extend(crate::disk::evict::outputs(&base, &path));
     }
-    if real_dir(&base_clone) {
-        prune_claude_worktrees(repo_name, repo_path, &base_clone, &inventory.protected, now, evict, rep);
+    if real_dir(&base) {
+        scan_claude_worktrees(repo_path, &base, inventory, sweep, &mut found.orphans);
+        found.bases.push(base);
     }
 }
 
@@ -618,43 +603,50 @@ fn housekeep_work_dir(
     store: StoreAccess<'_>,
     live_cwds: Option<&[PathBuf]>,
     now: SystemTime,
-    budget_bytes: u64,
     evict: &mut Evict<'_>,
     rep: &mut HousekeepReport,
 ) -> Result<()> {
     rep.bytes_before = dir_size_bytes(&cfg.work_dir);
     let Some(paths) = live_cwds else {
         rep.bytes_after = rep.bytes_before;
+        rep.stop = Some(StopReason::InventoryUnavailable);
         return Ok(());
     };
     let inventory = Inventory::load(cfg, store, paths.to_vec())?;
+    crate::disk::evict::sweep_leftovers(&cfg.work_dir);
 
-    let mut idle_candidates: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
+    let mut found = Found::default();
+    let mut sweep = Sweep {
+        root: &cfg.work_dir,
+        budget: rep.budget_bytes,
+        now,
+        evict,
+        rep,
+    };
     if let Ok(repo_dirs) = std::fs::read_dir(&cfg.work_dir) {
         for rdir in repo_dirs.flatten() {
-            let repo_path = rdir.path();
-            if !real_dir(&repo_path) {
-                continue;
+            let hidden = rdir.file_name().to_str().is_none_or(|name| name.starts_with('.'));
+            if !hidden && real_dir(&rdir.path()) {
+                scan_repo(&rdir.path(), &inventory, &mut sweep, &mut found);
             }
-            let Some(repo_name) = rdir.file_name().into_string().ok() else {
-                continue;
-            };
-            if repo_name.starts_with('.') {
-                continue;
-            }
-            prune_repo_worktrees(&repo_path, &inventory, now, &mut idle_candidates, evict, rep);
+        }
+    }
+    sweep.run(&found.orphans);
+    for base in &found.bases {
+        if base.join("worktrees").exists() || base.join(".claude").join("worktrees").exists() {
+            prune_git_worktrees(base);
         }
     }
 
-    rep.bytes_after = dir_size_bytes(&cfg.work_dir);
-    trim_worktrees_to_budget(
-        &cfg.work_dir,
-        budget_bytes,
-        &mut idle_candidates,
-        &inventory,
-        evict,
-        rep,
-    );
+    sweep.rep.bytes_after = dir_size_bytes(&cfg.work_dir);
+    sweep.trim(found.outputs, &inventory);
+    sweep.trim(found.idle, &inventory);
+    let met = rep.budget_bytes > 0 && rep.bytes_after <= rep.budget_bytes;
+    rep.stop.get_or_insert(if met {
+        StopReason::BudgetMet
+    } else {
+        StopReason::NoSafeCandidates
+    });
     Ok(())
 }
 
@@ -700,7 +692,7 @@ pub(crate) fn housekeep_probed(
     now: SystemTime,
     probe: &mut dyn FnMut() -> Option<DiskUsage>,
 ) -> Result<HousekeepReport> {
-    let mut evict = |base: &Path, wt: &Path, kind: Eviction| kind.remove(base, wt);
+    let mut evict = |batch: &[Candidate], trash: &mut Trash| batch.iter().map(|c| c.discard(trash)).collect();
     let access = StoreAccess::Direct(store);
     let pressure = crate::disk::maintain_with(cfg, access, actor, || live_cwds.map(<[PathBuf]>::to_vec), &mut *probe);
     let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
@@ -722,21 +714,12 @@ fn housekeep_at_with_access(
     let budget_bytes =
         budget_bytes_override.unwrap_or_else(|| cfg.worktree_budget_gb.saturating_mul(1024 * 1024 * 1024));
     let mut rep = HousekeepReport {
-        removed_worktrees: Vec::new(),
-        removed_caches: Vec::new(),
-        disk_wait: None,
-        bytes_before: 0,
-        bytes_after: 0,
         budget_bytes,
-        harvested_job_lanes: Vec::new(),
-        removed_derived_data: Vec::new(),
-        removed_lane_tmp: Vec::new(),
-        held: Vec::new(),
-        disk_used_pct: None,
+        ..HousekeepReport::default()
     };
 
     if real_dir(&cfg.work_dir) {
-        housekeep_work_dir(cfg, store, live_cwds, now, budget_bytes, evict, &mut rep)?;
+        housekeep_work_dir(cfg, store, live_cwds, now, evict, &mut rep)?;
     }
 
     if cfg.derived_data_max_age_hours > 0 {
@@ -767,22 +750,8 @@ pub(crate) fn housekeep_due(store: &Store, now: i64) -> Result<bool> {
     Ok(last.ts > now || now.saturating_sub(last.ts) >= interval)
 }
 
-pub(crate) fn record_housekeep(
-    store: StoreAccess<'_>,
-    actor: &str,
-    rep: &HousekeepReport,
-    busy: bool,
-    listed: bool,
-) -> Result<()> {
-    let changed = [
-        &rep.removed_worktrees,
-        &rep.removed_derived_data,
-        &rep.removed_caches,
-        &rep.removed_lane_tmp,
-    ]
-    .iter()
-    .any(|removed| !removed.is_empty());
-    let outcome = if busy {
+fn housekeep_outcome(rep: &HousekeepReport, busy: bool, listed: bool, changed: bool) -> &'static str {
+    if busy {
         "busy"
     } else if !listed {
         "inventory-unavailable"
@@ -794,13 +763,44 @@ pub(crate) fn record_housekeep(
         "reclaimed"
     } else {
         "no-op"
-    };
+    }
+}
+
+fn held_reasons(rep: &HousekeepReport) -> BTreeMap<&str, usize> {
+    let mut reasons = BTreeMap::new();
+    for held in &rep.held {
+        let why = held.why.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+        *reasons.entry(why).or_default() += 1;
+    }
+    reasons
+}
+
+pub(crate) fn record_housekeep(
+    store: StoreAccess<'_>,
+    actor: &str,
+    rep: &HousekeepReport,
+    busy: bool,
+    listed: bool,
+) -> Result<()> {
+    let changed = [
+        &rep.removed_worktrees,
+        &rep.removed_build_output,
+        &rep.removed_derived_data,
+        &rep.removed_caches,
+        &rep.removed_lane_tmp,
+    ]
+    .iter()
+    .any(|removed| !removed.is_empty());
+    let outcome = housekeep_outcome(rep, busy, listed, changed);
+    let stop = json!(rep.stop);
+    let held_why = held_reasons(rep);
     store.with(|s| {
         if !changed
             && s.list_events(Some("drover"), None, &["housekeep".into()], 1)?
                 .first()
                 .is_some_and(|last| {
                     last.data.get("outcome").and_then(serde_json::Value::as_str) == Some(outcome)
+                        && last.data.get("stop") == Some(&stop)
                         && last.data.get("disk_wait").is_some_and(|w| !w.is_null()) == rep.disk_wait.is_some()
                         && (0..300).contains(&Store::now_ts().saturating_sub(last.ts))
                 })
@@ -814,11 +814,15 @@ pub(crate) fn record_housekeep(
             actor,
             &json!({
                 "outcome": outcome,
+                "stop": stop,
                 "removed": rep.removed_worktrees.len(),
+                "removed_build_output": rep.removed_build_output.len(),
                 "removed_caches": rep.removed_caches.len(),
                 "removed_derived_data": rep.removed_derived_data.len(),
                 "removed_lane_tmp": rep.removed_lane_tmp.len(),
                 "held": rep.held.len(),
+                "held_why": held_why,
+                "in_use": rep.in_use,
                 "disk_wait": rep.disk_wait,
                 "budget_bytes": rep.budget_bytes,
                 "bytes_before": rep.bytes_before,
@@ -827,34 +831,6 @@ pub(crate) fn record_housekeep(
         )?;
         Ok(())
     })
-}
-
-fn trim_worktrees_to_budget(
-    work_dir: &Path,
-    budget_bytes: u64,
-    idle_candidates: &mut [(u64, PathBuf, PathBuf)],
-    inventory: &Inventory,
-    evict: &mut Evict<'_>,
-    rep: &mut HousekeepReport,
-) {
-    if budget_bytes == 0 || rep.bytes_after <= budget_bytes {
-        return;
-    }
-    idle_candidates.sort_by_key(|(ts, _, _)| *ts);
-    for (_, base_clone, wt_path) in idle_candidates.iter() {
-        if rep.bytes_after <= budget_bytes {
-            break;
-        }
-        let target = wt_path.strip_prefix(work_dir).unwrap_or(wt_path).display().to_string();
-        if let Some(why) = inventory.hold(base_clone, wt_path) {
-            rep.held.push(HeldWorktree { target, why });
-            continue;
-        }
-        if evict(base_clone, wt_path, Eviction::Budget) {
-            rep.removed_worktrees.push(wt_path.display().to_string());
-            rep.bytes_after = dir_size_bytes(work_dir);
-        }
-    }
 }
 
 /// One job of a repo as `drover jobs ls` shows it: built-ins (`nightly`, `rethink`, `hotspots`) and configured ones.
@@ -993,9 +969,12 @@ pub struct JobStatus {
     pub last_run_at: Option<i64>,
     pub next_run_at: i64,
     pub due: bool,
-    /// One of `"running"`, `"ok"`, `"error"`, `"skipped"`, or `"never"`.
+    /// One of `"running"`, `"ok"`, `"error"`, `"skipped"`, or `"never"`, plus `"failed"` for a red run with `source` `"mirror"`.
     pub status: String,
     pub last_summary: Option<String>,
+    /// `"mirror"` when the last run is a nightly observed on a watched GitHub mirror; absent for local runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub skip_reason: Option<String>,
     pub active_lane: Option<String>,
     pub open_issue: Option<u64>,
@@ -1557,6 +1536,21 @@ struct JobStatusCtx<'a> {
     now: i64,
 }
 
+fn classify_unconfirmed_lane(lane: Option<&LaneInfo>, summary: Option<String>) -> LatestJobRun {
+    match lane {
+        Some(finished) => classify_finished_lane(finished, summary),
+        None => LatestJobRun {
+            status: "error",
+            summary: Some(match summary {
+                Some(name) => format!("lane {name} ended without confirmation"),
+                None => "job lane ended without confirmation".into(),
+            }),
+            skip_reason: None,
+            awaiting_lane_end: false,
+        },
+    }
+}
+
 fn build_job_status(
     info: JobInfo,
     evs: &[&EventRecord],
@@ -1569,18 +1563,7 @@ fn build_job_status(
     let active_lane = lane.filter(|l| l.is_live()).map(|l| l.name.clone());
     let is_running = active_lane.is_some() || ctx.running_jobs.contains(&(info.repo.clone(), info.job.clone()));
     let latest = match latest {
-        Some(l) if !is_running && l.awaiting_lane_end => match lane {
-            Some(finished) => Some(classify_finished_lane(finished, l.summary)),
-            None => Some(LatestJobRun {
-                status: "error",
-                summary: Some(match l.summary {
-                    Some(name) => format!("lane {name} ended without confirmation"),
-                    None => "job lane ended without confirmation".into(),
-                }),
-                skip_reason: None,
-                awaiting_lane_end: false,
-            }),
-        },
+        Some(l) if !is_running && l.awaiting_lane_end => Some(classify_unconfirmed_lane(lane, l.summary)),
         other => other,
     };
     let (schedule_due, next_run_at) = next_job_run(info.ratchet, info.interval_secs, &hist, ctx.now);
@@ -1622,11 +1605,26 @@ fn build_job_status(
         due,
         status: status.to_string(),
         last_summary,
+        source: None,
         skip_reason,
         active_lane,
         open_issue,
         metrics,
     }
+}
+
+fn apply_remote_nightly(status: &mut JobStatus, local: &[&EventRecord], remote: Option<RemoteNightly>) {
+    let Some(run) = remote else {
+        return;
+    };
+    if status.status == "running" || local.iter().any(|e| e.ts > run.run_at) {
+        return;
+    }
+    status.last_run_at = Some(run.run_at);
+    status.status = run.status.to_string();
+    status.last_summary = Some(run.summary);
+    status.source = Some("mirror".to_string());
+    status.skip_reason = None;
 }
 
 pub(crate) fn jobs_status_at(
@@ -1659,7 +1657,7 @@ pub(crate) fn jobs_status_at(
         let repo_jobs = jobs_by_repo.remove(&rname).unwrap_or_default();
         let kind_strings: Vec<String> = repo_jobs.iter().map(|j| format!("job-{}", j.job)).collect();
         let mut kind_refs: Vec<&str> = kind_strings.iter().map(String::as_str).collect();
-        kind_refs.push("lane-ended");
+        kind_refs.extend(["lane-ended", nightly::RUN]);
         let job_events = store.events_of_kinds(&rname, &kind_refs)?;
         let mut events_by_kind: HashMap<&str, Vec<&EventRecord>> = HashMap::new();
         let mut ended_by_job: HashMap<String, Vec<&EventRecord>> = HashMap::new();
@@ -1689,7 +1687,12 @@ pub(crate) fn jobs_status_at(
             let evs = events_by_kind.get(ev_kind.as_str()).map_or(&[][..], Vec::as_slice);
             let ended_evs = ended_by_job.get(&info.job).map_or(&[][..], Vec::as_slice);
             let rstate = info.ratchet.then(|| ratchet_state.get(&info.job)).flatten();
-            out.push(build_job_status(info, evs, ended_evs, rstate, &ctx));
+            let remote = (info.job == NIGHTLY_JOB_NAME && !rcfg.local_nightly)
+                .then(|| nightly::latest(rcfg, events_by_kind.get(nightly::RUN).map_or(&[][..], Vec::as_slice)))
+                .flatten();
+            let mut status = build_job_status(info, evs, ended_evs, rstate, &ctx);
+            apply_remote_nightly(&mut status, evs, remote);
+            out.push(status);
         }
     }
     Ok(out)

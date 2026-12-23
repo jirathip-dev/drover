@@ -460,6 +460,13 @@ pub(crate) fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> 
     ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
 }
 
+pub(crate) fn unpushed_commit_times(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<i64>> {
+    git_with_auth(cfg, &["log", "--format=%ct", "HEAD", "--not", "--remotes"], Some(cwd))?
+        .lines()
+        .map(|line| line.trim().parse().map_err(Into::into))
+        .collect()
+}
+
 fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&str>) -> Result<bool> {
     let exists = |name: &str| -> Result<bool> {
         if name == "HEAD" {
@@ -493,15 +500,15 @@ pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
 pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease)?;
+    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, None)?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
 pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (ok, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease)?;
-    Ok((ok, stdout, cfg.scrub(&tail)))
+    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, None)?;
+    Ok((code == Some(0), stdout, cfg.scrub(&tail)))
 }
 
 const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
@@ -512,7 +519,7 @@ fn check_script(check_cmd: &str) -> String {
 
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines. The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-    run_check_command_leased(cwd, check_cmd, env, None)
+    run_check_command_leased(cwd, check_cmd, env, None, None)
 }
 
 pub(crate) fn run_check_command_leased(
@@ -520,11 +527,23 @@ pub(crate) fn run_check_command_leased(
     check_cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
+    limit: Option<std::time::Duration>,
 ) -> Result<(bool, String)> {
+    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease, limit)?;
+    Ok((code == Some(0), tail))
+}
+
+pub(crate) fn run_check_command_code(
+    cwd: &Path,
+    check_cmd: &str,
+    env: &BTreeMap<String, String>,
+    lease: Option<&std::fs::File>,
+    limit: Option<std::time::Duration>,
+) -> Result<(Option<i32>, String)> {
     let mut check_env = env.clone();
     let _scratch = check_env::prepare(&mut check_env, cwd)?;
-    let (ok, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease)?;
-    Ok((ok, tail))
+    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, limit)?;
+    Ok((code, tail))
 }
 
 fn run_shell_command(
@@ -532,25 +551,36 @@ fn run_shell_command(
     cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
-) -> Result<(bool, String, String)> {
+    limit: Option<std::time::Duration>,
+) -> Result<(Option<i32>, String, String)> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
     let (stdin, script) = crate::heavy::commands::leased_shell(&check_script(cmd), lease)?;
-    let out = Command::new("sh")
-        .args(["-lc", &script])
-        .stdin(stdin)
+    let mut sh = Command::new("sh");
+    sh.args(["-lc", &script])
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut combined = stdout.clone();
+        .current_dir(cwd);
+    let out = match limit {
+        Some(limit) => crate::process::run_until(&mut sh, limit, stdin, &|| false),
+        None => sh.stdin(stdin).output().map_err(Into::into),
+    }
+    .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
+    let tail = output_tail(&out);
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        tail,
+    ))
+}
+
+pub(crate) fn output_tail(out: &std::process::Output) -> String {
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.is_empty() {
         combined.push('\n');
         combined.push_str(&err);
     }
-    let tail = combined
+    combined
         .lines()
         .rev()
         .take(40)
@@ -558,8 +588,7 @@ fn run_shell_command(
         .into_iter()
         .rev()
         .collect::<Vec<_>>()
-        .join("\n");
-    Ok((out.status.success(), stdout, tail))
+        .join("\n")
 }
 
 /// What git knows about one PR head relative to `origin/<integration>`.
@@ -677,48 +706,36 @@ fn ensure_resettable(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn merge_into_head(cfg: &RepoConfig, cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let is_set = |key| git_with_auth(cfg, &["config", "--get", key], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
+    let mut cmd = Vec::new();
+    if !(is_set("user.name") && is_set("user.email")) {
+        cmd.extend(["-c", "user.name=drover", "-c", "user.email=drover@localhost"]);
+    }
+    cmd.extend(["merge", "--no-edit"]);
+    cmd.extend(args);
+    let Err(err) = git_with_auth(cfg, &cmd, Some(cwd)) else {
+        return Ok(Vec::new());
+    };
+    let files = git_with_auth(cfg, &["diff", "--name-only", "-z", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
+    drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
+    if files.is_empty() {
+        return Err(err);
+    }
+    Ok(files.split_terminator('\0').map(ToString::to_string).collect())
+}
+
 pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
     ensure_resettable(cfg, cwd, branch)?;
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
     let base = format!("origin/{}", cfg.integration);
     let shared_files = shared_changed_files(cfg, cwd, &base, head);
     let msg = format!("Merge {base} into {branch}");
-    let has_name = git_with_auth(cfg, &["config", "--get", "user.name"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
-    let has_email =
-        git_with_auth(cfg, &["config", "--get", "user.email"], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
-    let merged = if has_name && has_email {
-        git_with_auth(cfg, &["merge", "--no-edit", "-m", &msg, &base], Some(cwd))
-    } else {
-        git_with_auth(
-            cfg,
-            &[
-                "-c",
-                "user.name=drover",
-                "-c",
-                "user.email=drover@localhost",
-                "merge",
-                "--no-edit",
-                "-m",
-                &msg,
-                &base,
-            ],
-            Some(cwd),
-        )
-    };
-    if let Err(err) = merged {
-        let files =
-            git_with_auth(cfg, &["diff", "--name-only", "-z", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
-        drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
-        let files: Vec<String> = files.split_terminator('\0').map(ToString::to_string).collect();
-        return if files.is_empty() {
-            Err(err)
-        } else {
-            Ok(UpdateOutcome::Conflict { files })
-        };
+    let files = merge_into_head(cfg, cwd, &["-m", &msg, &base])?;
+    if !files.is_empty() {
+        return Ok(UpdateOutcome::Conflict { files });
     }
-    let new_head = git_with_auth(cfg, &["rev-parse", "HEAD"], Some(cwd))?
-        .trim()
-        .to_string();
+    let new_head = checked_out_head(cfg, cwd)?;
     if new_head.eq_ignore_ascii_case(head) {
         return Ok(UpdateOutcome::UpToDate);
     }

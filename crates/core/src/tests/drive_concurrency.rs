@@ -18,6 +18,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod runners;
+
 struct GatedChecks {
     calls: AtomicUsize,
     fail: std::sync::atomic::AtomicBool,
@@ -861,6 +863,7 @@ fn concurrent_create_ask_during_drive_is_not_double_pushed() -> Result<()> {
         push: PushConfig {
             subject: Some("mailto:owner@example.com".into()),
             ttl_secs: Some(3600),
+            ..PushConfig::default()
         },
         ..Config::default()
     };

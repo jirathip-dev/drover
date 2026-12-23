@@ -142,7 +142,13 @@ pub async fn serve(
 
 async fn shutdown_signal(service: Arc<DroverService>) {
     wait_for_shutdown().await;
-    drop(tokio::task::spawn_blocking(move || service.drain_check_worker()).await);
+    drop(
+        tokio::task::spawn_blocking(move || {
+            service.drain_check_worker();
+            service.drain_apns();
+        })
+        .await,
+    );
 }
 
 async fn wait_for_shutdown() {
@@ -561,6 +567,94 @@ mod tests {
         let (code, v) = call(&app, "GET", "/api/v1/events", None).await?;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert_eq!(v.as_array().map_or(0, Vec::len), 150);
+        Ok(())
+    }
+
+    const APNS: [&str; 2] = ["/api/v1/push/apns", "/api/v1/push/apns/activity"];
+
+    async fn post_status(app: &Router, path: &str, body: &Value) -> Result<(StatusCode, String)> {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))?;
+        let resp = app.clone().oneshot(request).await?;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await?;
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn apns_endpoints_register_and_remove_tokens() -> Result<()> {
+        let (app, _) = build_router(test_service()?);
+        let [alerts, activity] = APNS;
+        let token = "ab".repeat(32);
+        for (path, body) in [
+            (
+                alerts,
+                json!({ "token": token, "env": "sandbox", "device_id": "phone" }),
+            ),
+            (
+                activity,
+                json!({ "token": "cd".repeat(80), "env": "production", "kind": "start" }),
+            ),
+            (
+                activity,
+                json!({ "token": token, "env": "production", "kind": "update", "activity_id": "A1", "pinned": true }),
+            ),
+        ] {
+            let (status, said) = post_status(&app, path, &body).await?;
+            assert_eq!(status, StatusCode::OK, "{said}");
+            let said: Value = serde_json::from_str(&said)?;
+            assert_eq!(said, json!({ "registered": true, "enabled": false }));
+        }
+        for (path, body, removed) in [
+            (activity, json!({ "activity_id": "A1" }), true),
+            (activity, json!({ "activity_id": "A1" }), false),
+            (alerts, json!({ "device_id": "phone" }), true),
+            (alerts, json!({ "token": token }), false),
+        ] {
+            let (code, got) = call(&app, "DELETE", path, Some(body.clone())).await?;
+            assert_eq!(code, StatusCode::OK, "{got}");
+            assert_eq!(got, json!({ "removed": removed }), "{path} {body}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apns_endpoints_refuse_malformed_requests() -> Result<()> {
+        let (app, _) = build_router(test_service()?);
+        let [alerts, activity] = APNS;
+        let token = "ab".repeat(32);
+        let (bad, unknown) = (StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY);
+        for (path, body, want) in [
+            (
+                alerts,
+                json!({ "token": "nope", "env": "sandbox", "device_id": "phone" }),
+                bad,
+            ),
+            (
+                alerts,
+                json!({ "token": token, "env": "staging", "device_id": "phone" }),
+                unknown,
+            ),
+            (
+                activity,
+                json!({ "token": token, "env": "production", "kind": "update" }),
+                bad,
+            ),
+            (
+                activity,
+                json!({ "token": token, "env": "production", "kind": "alert" }),
+                unknown,
+            ),
+        ] {
+            let (status, said) = post_status(&app, path, &body).await?;
+            assert_eq!(status, want, "{path} {body}");
+            assert!(!said.contains(&token), "a token was echoed: {said}");
+        }
+        let (code, _) = call(&app, "DELETE", alerts, Some(json!({}))).await?;
+        assert_eq!(code, bad);
         Ok(())
     }
 
@@ -1479,6 +1573,7 @@ mod tests {
             RepoConfig {
                 provider: ProviderKind::Forgejo,
                 slug: "example/other".into(),
+                mirror: serde_json::from_value(json!([{ "remote_url": "https://github.com/o/r" }])).unwrap_or_default(),
                 ..RepoConfig::default()
             },
         );
@@ -1560,6 +1655,8 @@ mod tests {
         for (issue, kind, payload) in events {
             store.append_event("demo", issue, kind, "drover", &payload)?;
         }
+        let run = json!({ "mirror": "o/r", "branch": "main", "run_id": 70, "conclusion": "failure", "run_at": 1_797_674_400 });
+        store.append_event("other", None, "mirror-nightly-run", "drover", &run)?;
         drop(store.queue_add("demo", 42, Some("speed-app: cut p99"), None, "drover")?);
         Ok(store)
     }
@@ -1597,6 +1694,16 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{all}");
         assert!(find_job_json(&all, "demo", "nightly").is_ok());
         assert!(find_job_json(&all, "other", "rethink").is_ok());
+        let remote = find_job_json(&all, "other", "nightly")?;
+        for (key, want) in [
+            ("status", json!("failed")),
+            ("last_run_at", json!(1_797_674_400)),
+            ("last_summary", json!("o/r run 70: failure on main")),
+            ("source", json!("mirror")),
+            ("enabled", json!(false)),
+        ] {
+            assert_eq!(remote.get(key), Some(&want), "{remote}");
+        }
 
         let (code, filtered) = call(&app, "GET", "/api/v1/jobs?repo=demo", None).await?;
         assert_eq!(code, StatusCode::OK, "{filtered}");
@@ -1606,6 +1713,7 @@ mod tests {
 
         let nightly = find_job_json(&filtered, "demo", "nightly")?;
         assert_eq!(nightly.get("status"), Some(&json!("ok")));
+        assert_eq!(nightly.get("source"), None);
         assert_eq!(nightly.get("due"), Some(&json!(false)));
         assert_eq!(nightly.get("builtin"), Some(&json!(true)));
         assert_eq!(nightly.get("ratchet"), Some(&json!(false)));

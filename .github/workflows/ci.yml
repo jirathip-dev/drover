@@ -24,8 +24,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
-      - name: test CI routing and reporting
-        run: python3 -B -m unittest discover -s ci/tests -p test_github_gate.py
+      - name: test CI routing, reporting and releases
+        run: python3 -B -m unittest discover -s ci/tests -p 'test_*.py'
       - name: gates
         env:
           DROVER_PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}

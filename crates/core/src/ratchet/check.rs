@@ -26,6 +26,7 @@ pub trait Lab {
     fn hold_lease(&mut self, lease: std::fs::File) {
         drop(lease);
     }
+    fn finish_by(&mut self, _end: std::time::Instant) {}
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(None)
     }
@@ -387,15 +388,15 @@ fn assess_law_change(store: StoreAccess<'_>, pr: &Pr<'_>, lab: &mut dyn Lab, out
     Ok(())
 }
 
-pub(crate) fn run_with_access(
-    store: StoreAccess<'_>,
-    pr: &Pr<'_>,
-    lab: Option<&mut (dyn Lab + 'static)>,
-    actor: &str,
-) -> Result<Outcome> {
-    let mut out = Outcome::default();
+struct Scope {
+    job: Option<(String, Option<String>)>,
+    ideas: link::Ideas,
+    section: link::Section,
+    linked: Result<Option<(u64, String)>, super::verdict::BadLink>,
+}
+
+fn scope(store: StoreAccess<'_>, pr: &Pr<'_>) -> Result<Scope> {
     let (job, ideas) = store.with(|s| Ok((store::job_of_issue(s, pr.repo, pr.issue)?, store::ideas(s, pr.repo)?)))?;
-    let job_name = job.as_ref().map(|(j, _)| j.as_str());
     let section = link::parse(pr.body);
     let failed = Cell::new(None);
     let linked = store.with(|s| {
@@ -407,6 +408,38 @@ pub(crate) fn run_with_access(
         ))
     })?;
     kept(&failed)?;
+    Ok(Scope {
+        job,
+        ideas,
+        section,
+        linked,
+    })
+}
+
+pub(crate) fn applies(store: StoreAccess<'_>, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>) -> Result<bool> {
+    let scope = scope(store, pr)?;
+    if scope.job.is_some() || !matches!(scope.linked, Ok(None)) {
+        return Ok(true);
+    }
+    let Some(lab) = lab else { return Ok(false) };
+    let mut errors = Vec::new();
+    Ok(lab.law_list_change()?.is_some() || !wanted(lab, None, None, &mut errors).is_empty() || !errors.is_empty())
+}
+
+pub(crate) fn run_with_access(
+    store: StoreAccess<'_>,
+    pr: &Pr<'_>,
+    lab: Option<&mut (dyn Lab + 'static)>,
+    actor: &str,
+) -> Result<Outcome> {
+    let mut out = Outcome::default();
+    let Scope {
+        job,
+        ideas,
+        section,
+        linked,
+    } = scope(store, pr)?;
+    let job_name = job.as_ref().map(|(j, _)| j.as_str());
     let linked_job = linked.as_ref().ok().and_then(|l| l.as_ref().map(|(_, j)| j.as_str()));
 
     let mut lab = lab;
@@ -425,6 +458,7 @@ pub(crate) fn run_with_access(
     }
     out.ran = true;
     if let Some(j) = job_name {
+        let failed = Cell::new(None);
         let aimed = store.with(|s| {
             Ok(link::aim(
                 j,

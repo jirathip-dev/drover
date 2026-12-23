@@ -289,6 +289,21 @@ impl RepoHost for AnvilHost {
         Ok(())
     }
 
+    fn close_pr(&self, pr_number: u64) -> Result<bool> {
+        let (status, body) = self.request_raw(
+            "PATCH",
+            &format!("/repos/{}/prs/{pr_number}", self.repo),
+            Some(&json!({ "state": "closed", "actor": "drover" })),
+        )?;
+        if (400..500).contains(&status) {
+            return Ok(false);
+        }
+        if !(200..300).contains(&status) {
+            bail!("anvil HTTP {status} closing PR #{pr_number}: {}", body.trim());
+        }
+        Ok(serde_json::from_str::<AnvilPr>(&body).is_ok_and(|pr| pr.state.as_deref() == Some("closed")))
+    }
+
     fn pr_diff(&self, number: u64) -> Result<String> {
         let v = self.request("GET", &format!("/repos/{}/prs/{number}/diff", self.repo), None)?;
         Ok(v.get("diff").and_then(Value::as_str).unwrap_or("").to_string())
@@ -631,6 +646,23 @@ mod tests {
         let (_, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
         assert_eq!(body, json!({ "body": "b", "actor": "drover" }));
         assert!(err.is_some_and(|e| e.contains("405")), "edit should fail on 405");
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_pr_is_true_only_when_anvil_says_closed() -> Result<()> {
+        for (status, reply, want) in [
+            ("400 Bad Request", r#"{"error":"nothing to update"}"#, Some(false)),
+            ("200 OK", r#"{"number":12,"state":"open"}"#, Some(false)),
+            ("200 OK", r#"{"number":12,"state":"closed"}"#, Some(true)),
+            ("500 Internal Server Error", "", None),
+        ] {
+            let (base, served) = one_shot(status, reply)?;
+            assert_eq!(host_at(base).close_pr(12).ok(), want, "{status} {reply}");
+            let (line, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+            assert_eq!(line, "PATCH /api/v1/repos/demo/prs/12 HTTP/1.1");
+            assert_eq!(body, json!({ "state": "closed", "actor": "drover" }));
+        }
         Ok(())
     }
 

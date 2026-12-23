@@ -20,11 +20,16 @@ impl Fixture {
         Ok(f)
     }
     fn limit(&self, n: u32) -> Result<()> {
+        self.config(n, "127.0.0.1:1")
+    }
+    fn config(&self, n: u32, bind: &str) -> Result<()> {
         fs::write(
             self.0.join("config.toml"),
             format!(
                 r#"state_db="{}"
+bind="{bind}"
 heavy_commands=true
+heavy_shells=["/bin/bash"]
 max_heavy_in_flight={n}
 [repo.app]
 provider="anvil"
@@ -43,6 +48,7 @@ heavy=true
     fn command(&self) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.env_remove("DROVER_HEAVY_LEASE")
+            .env("HOME", &self.0)
             .current_dir(&self.0)
             .args(["--config", "config.toml", "heavy"]);
         cmd
@@ -204,5 +210,96 @@ fn a_killed_runner_leaves_its_running_build_holding_the_slot() -> Result<()> {
     let released = (0..400).any(|_| f.status().is_ok_and(|s| s["active"] == 0));
     assert!(released, "the slot frees once the build exits");
     assert!(f.run("other").args(["/bin/sh", "-c", "exit 0"]).status()?.success());
+    Ok(())
+}
+
+#[test]
+fn a_login_shell_runs_the_real_tool_once_through_its_wrapper() -> Result<()> {
+    let f = Fixture::make("login")?;
+    assert_eq!(f.status()?["command_mode"], true);
+    let heavy = f.0.join("state.heavy");
+    let real = f.0.join("real");
+    fs::create_dir(&real)?;
+    executable(
+        &real.join("cargo"),
+        "#!/bin/sh\n[ \"$DROVER_HEAVY_LEASE\" ] || exit 2\necho \"real $*\"\n",
+    )?;
+    let profile = format!(
+        "export PATH=\"{0}:{1}/bin:{0}:$PATH\"\necho loaded\n",
+        real.display(),
+        heavy.display()
+    );
+    for name in [".bash_profile", ".zprofile"] {
+        fs::write(f.0.join(name), &profile)?;
+    }
+    for shell in ["/bin/bash", "/bin/zsh"].into_iter().filter(|s| Path::new(s).exists()) {
+        let out = Command::new(shell)
+            .args(["-lc", "cargo build --locked"])
+            .env_clear()
+            .env("HOME", &f.0)
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", heavy.display()))
+            .env("BASH_ENV", heavy.join("path.bash"))
+            .env("ZDOTDIR", heavy.join("zsh"))
+            .env("DROVER_HEAVY_ZDOTDIR", heavy.join("zsh"))
+            .env("DROVER_HEAVY_BIN", heavy.join("bin"))
+            .env("DROVER_HEAVY_CONFIG", f.0.join("config.toml"))
+            .env("DROVER_HEAVY_REPO", "app")
+            .env("DROVER_HEAVY_ROLE", "impl")
+            .env("SHLVL", "1")
+            .output()?;
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "loaded\nreal build --locked\n",
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn status_shows_when_the_config_file_and_the_running_service_disagree() -> Result<()> {
+    let f = Fixture::make("mismatch")?;
+    let alone = f.status()?;
+    assert!(alone["service"].is_null());
+    assert!(alone["service_error"]
+        .as_str()
+        .is_some_and(|e| e.contains("127.0.0.1:1")));
+    assert_eq!(alone["mismatch"], serde_json::json!([]));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    f.config(4, &listener.local_addr()?.to_string())?;
+    let serve = std::thread::spawn(move || -> Result<()> {
+        for (mode, max) in [(false, 8), (true, 4)] {
+            let (mut stream, _) = listener.accept()?;
+            let request = BufReader::new(&stream)
+                .lines()
+                .take_while(|line| line.as_ref().is_ok_and(|l| !l.is_empty()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                request.first().is_some_and(|l| l.starts_with("GET /api/v1/status ")),
+                "{request:?}"
+            );
+            let body = serde_json::json!({"heavy": {"active": 0, "max": max, "command_mode": mode}});
+            std::io::Write::write_all(&mut stream, format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes())?;
+        }
+        Ok(())
+    });
+    let out = f.command().arg("status").output()?;
+    let stale: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!((&stale["command_mode"], &stale["max"]), (&true.into(), &4.into()));
+    assert_eq!(stale["service"]["command_mode"], false);
+    assert_eq!(
+        stale["mismatch"],
+        serde_json::json!([
+            "heavy_commands: config file true, running service false",
+            "command_mode: config file true, running service false",
+            "max: config file 4, running service 8"
+        ])
+    );
+    let said = String::from_utf8(out.stderr)?;
+    assert!(said.contains("max: config file 4, running service 8"), "{said}");
+    assert_eq!(f.status()?["mismatch"], serde_json::json!([]));
+    serve.join().map_err(|_| anyhow::anyhow!("stub service"))??;
     Ok(())
 }

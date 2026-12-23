@@ -5,6 +5,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use drover_core::push::apns::{ApnsEnv, ApnsToken, TokenFilter, TokenKind};
 use drover_core::DroverService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -147,6 +148,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/hooks/{repo}", post(hook_trigger))
         .route("/api/v1/push/vapid-key", get(push_vapid_key))
         .route("/api/v1/push/subscribe", post(push_subscribe).delete(push_unsubscribe))
+        .route("/api/v1/push/apns", post(apns_register).delete(apns_unregister))
+        .route(
+            "/api/v1/push/apns/activity",
+            post(apns_activity_register).delete(apns_activity_unregister),
+        )
         .route("/api/v1/stream", get(stream))
 }
 
@@ -257,6 +263,60 @@ struct PushSubscribeBody {
 #[derive(Deserialize)]
 struct PushUnsubscribeBody {
     endpoint: String,
+    actor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApnsBody {
+    token: String,
+    env: ApnsEnv,
+    device_id: String,
+    actor: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ActivityKind {
+    Start,
+    Update,
+}
+
+impl From<ActivityKind> for TokenKind {
+    fn from(k: ActivityKind) -> Self {
+        match k {
+            ActivityKind::Start => Self::Start,
+            ActivityKind::Update => Self::Update,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApnsActivityBody {
+    token: String,
+    env: ApnsEnv,
+    kind: ActivityKind,
+    activity_id: Option<String>,
+    device_id: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+    actor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApnsRemoveBody {
+    token: Option<String>,
+    env: Option<ApnsEnv>,
+    device_id: Option<String>,
+    actor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApnsActivityRemoveBody {
+    token: Option<String>,
+    env: Option<ApnsEnv>,
+    kind: Option<ActivityKind>,
+    activity_id: Option<String>,
+    device_id: Option<String>,
     actor: Option<String>,
 }
 
@@ -568,6 +628,73 @@ async fn push_unsubscribe(State(st): State<AppState>, Json(body): Json<PushUnsub
         Ok(json!({ "removed": removed }))
     })
     .await
+}
+
+async fn register_apns(st: &AppState, token: ApnsToken, actor: Option<String>) -> JsonRes {
+    let enabled = blocking(st, move |svc| -> Result<_, ApiError> {
+        svc.apns_register(token, actor_or(actor.as_deref(), "http"))
+            .map_err(ApiError::bad_request_err)?;
+        svc.apns_ready().map_err(ApiError::internal)
+    })
+    .await??;
+    st.notify();
+    Ok(Json(json!({ "registered": true, "enabled": enabled })))
+}
+
+async fn unregister_apns(st: &AppState, filter: TokenFilter, actor: Option<String>) -> JsonRes {
+    mut_req(st, move |svc| {
+        let removed = svc.apns_unregister(filter, actor_or(actor.as_deref(), "http"))?;
+        Ok(json!({ "removed": removed > 0 }))
+    })
+    .await
+}
+
+async fn apns_register(State(st): State<AppState>, Json(body): Json<ApnsBody>) -> JsonRes {
+    let token = ApnsToken {
+        token: body.token,
+        env: body.env,
+        kind: TokenKind::Alert,
+        device_id: Some(body.device_id),
+        activity_id: None,
+        pinned: false,
+    };
+    register_apns(&st, token, body.actor).await
+}
+
+async fn apns_unregister(State(st): State<AppState>, Json(body): Json<ApnsRemoveBody>) -> JsonRes {
+    let filter = TokenFilter {
+        kinds: vec![TokenKind::Alert],
+        token: body.token,
+        env: body.env,
+        device_id: body.device_id,
+        activity_id: None,
+    };
+    unregister_apns(&st, filter, body.actor).await
+}
+
+async fn apns_activity_register(State(st): State<AppState>, Json(body): Json<ApnsActivityBody>) -> JsonRes {
+    let token = ApnsToken {
+        token: body.token,
+        env: body.env,
+        kind: body.kind.into(),
+        device_id: body.device_id,
+        activity_id: body.activity_id,
+        pinned: body.pinned,
+    };
+    register_apns(&st, token, body.actor).await
+}
+
+async fn apns_activity_unregister(State(st): State<AppState>, Json(body): Json<ApnsActivityRemoveBody>) -> JsonRes {
+    let filter = TokenFilter {
+        kinds: body
+            .kind
+            .map_or_else(|| vec![TokenKind::Start, TokenKind::Update], |k| vec![k.into()]),
+        token: body.token,
+        env: body.env,
+        device_id: body.device_id,
+        activity_id: body.activity_id,
+    };
+    unregister_apns(&st, filter, body.actor).await
 }
 
 fn parse_kinds(raw: Option<&str>) -> Vec<String> {

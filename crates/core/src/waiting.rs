@@ -198,6 +198,14 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
             Some(format!("drover land resume{scope_arg}")),
         ));
     }
+    if waiting.contains(crate::drive::batch::MEMBER_WAIT) {
+        let kind = if waiting.contains(crate::drive::batch::RETRYING) {
+            WaitKind::Other
+        } else {
+            WaitKind::ChecksPending
+        };
+        return Some((kind, waiting.to_string(), None));
+    }
     if lower.contains("conflict") {
         return Some((WaitKind::Conflict, waiting.to_string(), None));
     }

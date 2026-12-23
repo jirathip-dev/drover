@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+pub(crate) mod evict;
 mod locks;
 mod outputs;
 pub(crate) use locks::checkout_locks;
@@ -25,8 +26,10 @@ const PROFILES: &[&str] = &[
     "target/aarch64-apple-ios-sim/debug",
 ];
 
+pub(crate) const LOW: &str = "low disk space:";
+
 pub(crate) fn is_disk_wait(reason: &str) -> bool {
-    reason.starts_with("low disk space:") || reason.starts_with("disk space unavailable:")
+    reason.starts_with(LOW) || reason.starts_with("disk space unavailable:")
 }
 
 pub(crate) fn issue_number(name: &str) -> Option<u64> {
@@ -93,18 +96,20 @@ impl Inventory {
     }
 
     pub(crate) fn hold(&self, bare: &Path, wt: &Path) -> Option<String> {
-        if !real_dir(bare) || !matches!(crate::worktree::broken_checkout(wt, bare), Ok(false)) {
-            return Some("unverified worktree registration".into());
-        }
-        if !ops::worktree_gitdir(wt).is_some_and(|admin| {
-            ["locked", "index.lock"]
-                .iter()
-                .all(|name| matches!(admin.join(name).try_exists(), Ok(false)))
-        }) {
-            return Some("worktree locked or unreadable".into());
-        }
-        crate::clean::worktree_hold(wt, self.merged.get(wt).map(String::as_str))
+        registration(bare, wt).or_else(|| crate::clean::worktree_hold(wt, self.merged.get(wt).map(String::as_str)))
     }
+}
+
+fn registration(bare: &Path, wt: &Path) -> Option<String> {
+    if !real_dir(bare) || !matches!(crate::worktree::broken_checkout(wt, bare), Ok(false)) {
+        return Some("unverified worktree registration".into());
+    }
+    let settled = ops::worktree_gitdir(wt).is_some_and(|admin| {
+        ["locked", "index.lock"]
+            .iter()
+            .all(|name| matches!(admin.join(name).try_exists(), Ok(false)))
+    });
+    (!settled).then(|| "worktree locked or unreadable".into())
 }
 
 pub(crate) fn real_dir(path: &Path) -> bool {
@@ -233,7 +238,7 @@ fn reserve(cfg: &Config, usage: &DiskUsage) -> u64 {
 
 fn low(usage: &DiskUsage, reserve: u64, why: &str) -> String {
     format!(
-        "low disk space: {} MiB free, {} MiB reserved; {why}",
+        "{LOW} {} MiB free, {} MiB reserved; {why}",
         usage.available_bytes >> 20,
         reserve >> 20
     )
@@ -337,6 +342,21 @@ fn rustc_cache(dir: &Path, volume: &Metadata, now: SystemTime, depth: u8, held: 
     Some(())
 }
 
+fn only_ignored(wt: &Path, cache: &Path) -> Option<()> {
+    let ignored = Command::new("git")
+        .current_dir(wt)
+        .args(["check-ignore", "--quiet", "--"])
+        .arg(cache.strip_prefix(wt).ok()?)
+        .output()
+        .ok()?;
+    let tracked = Command::new("git")
+        .current_dir(wt)
+        .args(["ls-files", "--", ":(icase)target/"])
+        .output()
+        .ok()?;
+    (ignored.status.success() && tracked.status.success() && tracked.stdout.is_empty()).then_some(())
+}
+
 fn claim_cache(
     root: &Path,
     inventory: &Inventory,
@@ -356,20 +376,7 @@ fn claim_cache(
     if inventory.hold(&bare, wt).is_some() {
         return None;
     }
-    let ignored = Command::new("git")
-        .current_dir(wt)
-        .args(["check-ignore", "--quiet", "--"])
-        .arg(cache.strip_prefix(wt).ok()?)
-        .output()
-        .ok()?;
-    let tracked = Command::new("git")
-        .current_dir(wt)
-        .args(["ls-files", "--", ":(icase)target/"])
-        .output()
-        .ok()?;
-    if !ignored.status.success() || !tracked.status.success() || !tracked.stdout.is_empty() {
-        return None;
-    }
+    only_ignored(wt, cache)?;
     if cache.ends_with("incremental") {
         rustc_cache(cache, &volume, now, 0, &held)?;
     } else if !outputs::KINDS.iter().any(|kind| cache.ends_with(kind)) || !local_outputs(wt, env) {

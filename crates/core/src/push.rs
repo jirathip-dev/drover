@@ -12,6 +12,8 @@ use sha2::Sha256;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::process::Command;
 
+pub mod apns;
+
 /// One browser/PWA push subscription (`PushSubscription.toJSON()` shape, keys base64url).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSubscription {

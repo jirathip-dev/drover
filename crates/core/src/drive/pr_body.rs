@@ -318,6 +318,13 @@ fn sync_found(
     }
 }
 
+pub(super) fn report_warnings(repo_name: &str, issue: u64, warnings: Vec<String>, report: &mut DriveReport) {
+    let lines = warnings
+        .into_iter()
+        .map(|w| format!("{repo_name}#{issue}: PR body: {w}"));
+    report.actions.extend(lines);
+}
+
 pub(super) fn record(
     store: StoreAccess<'_>,
     repo_name: &str,

@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", super::test_git_config())
@@ -102,13 +102,13 @@ fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
     Ok(wt)
 }
 
-fn set_mtime(path: &Path, when: SystemTime) -> Result<()> {
+pub(super) fn set_mtime(path: &Path, when: SystemTime) -> Result<()> {
     let f = std::fs::File::open(path)?;
     f.set_modified(when)?;
     Ok(())
 }
 
-fn set_tree_mtime(root: &Path, when: SystemTime) -> Result<()> {
+pub(super) fn set_tree_mtime(root: &Path, when: SystemTime) -> Result<()> {
     let mut dirs = vec![root.to_path_buf()];
     let mut post_order = Vec::new();
     while let Some(dir) = dirs.pop() {
@@ -130,7 +130,7 @@ fn set_tree_mtime(root: &Path, when: SystemTime) -> Result<()> {
     Ok(())
 }
 
-fn fake_now() -> SystemTime {
+pub(super) fn fake_now() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
 }
 
@@ -705,7 +705,7 @@ fn sweep_time() -> SystemTime {
     fake_now() + Duration::from_secs(3600)
 }
 
-fn disk_fixture(root: &Path) -> Config {
+pub(super) fn disk_fixture(root: &Path) -> Config {
     Config {
         work_dir: root.join("work"),
         repo: BTreeMap::from([("demo".into(), RepoConfig::default())]),
@@ -1060,7 +1060,7 @@ fn pressure_respects_registered_lanes_and_shared_target_overrides() -> Result<()
     Ok(())
 }
 
-fn budget_service(cfg: Config, store: Store) -> DroverService {
+pub(super) fn budget_service(cfg: Config, store: Store) -> DroverService {
     DroverService::with_components(
         cfg,
         store,

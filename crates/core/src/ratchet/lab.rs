@@ -338,6 +338,10 @@ impl Lab for GitLab {
         self.lease = Some(lease);
     }
 
+    fn finish_by(&mut self, end: Instant) {
+        self.deadline = self.deadline.min(end);
+    }
+
     fn base_sha(&mut self) -> Result<String> {
         if let Some(sha) = &self.base {
             return Ok(sha.clone());

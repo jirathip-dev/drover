@@ -55,9 +55,18 @@
   for a build or measure is killed with its child. Output nobody reads goes
   to `/dev/null`, a failed pipe read is an error rather than empty output,
   and structured output is decoded strictly.
-- One local CI worker runs per state database. Only admission and result
-  publication take the drive lock, and a check counts as running only while
-  its sidecar lock is held.
+- Each check runner has its own slots per state database, one for `local` by
+  default. Only admission and result publication take the drive lock, and a
+  check counts as running only while its slot's sidecar lock is held. A remote
+  run inherits that lock, so it outlives a crashed Drover or an interrupted
+  manual drive.
+- A remote check runs from a temporary checkout that holds only the PR head and
+  the integration ref. Every object the PR's commits add is scanned for private
+  names before anything is sent.
+- A remote check without a receipt for this run and commit and a full report
+  from the pinned Gatekeeper is an infrastructure error. It never becomes a
+  pass, a failure or a fix round. Stop a run before offering its check to the
+  next runner.
 
 ## [`crates/cli/tests/cli/workspace.rs`](../crates/cli/tests/cli/workspace.rs)
 
@@ -176,6 +185,8 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::remote_head` — The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
 
+- `WorktreeManager::batch_tree` — Scratch worktree operations for `batch_max`. Default: none, so every PR is checked alone.
+
 - `WorktreeManager::issue_worktree` — Existing local worktree path for `issue`, if known, without running git or network commands.
 
 - `WorktreeManager::delete_branch` — Delete remote branch `branch`. A branch that is already gone is fine. Default: nothing to do.
@@ -193,6 +204,43 @@ Strictly match an OPEN same-repo PR to an issue:
 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
 4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
+
+## [`crates/core/src/drive/batch.rs`](../crates/core/src/drive/batch.rs)
+
+- A pass belongs to the exact commit the check ran on. It is recorded on the batch commit and on no member head,
+  and it is void once the integration branch or any member's PR, head, verdict, ask or blocker changes.
+- The merge grant is asked for every member, with that member's verdicts carried from its reviewed head to the
+  batch commit. One missing or failed verdict refuses the whole batch.
+- The batch row is saved before each outside effect: with its PR number before the merge, and with every member's
+  `merged` event in the transaction that ends the landing. A restart asks the host whether the batch PR merged
+  before it does anything else.
+- A dissolved batch that had passed its check is kept until its PR and branch are retired. If the host merged it after all, its
+  members are finished as landed.
+- Finishing a member on the host repeats until it works. It never blocks the next batch.
+- While a batch needs a check or pauses after a host error, no other PR of the repo gets a check runner. The batch
+  itself only ever takes a `local` slot.
+- Errors of a check and of a landing step share one count, pause and limit. At the limit the batch dissolves and its
+  members go alone, but never before the host was asked whether the batch PR merged.
+- A PR body published while a batch forms is the body every later step of that turn uses, so a PR left out of the batch
+  is checked with it.
+- A host error never counts as a failed check. Exit codes of a killed process, a missing worktree, and full-disk or
+  missing gate log lines in the output are host errors.
+- `WorkflowState::batch_mark` holds for one head: that head is checked alone, and `failed` also asks for a fix
+  round. The fix round clears `failed`.
+- `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
+  and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+- Batch branches and PRs titled `MERGED via #` are never adopted, and are not listed as external PRs.
+
+- `Batch::good` and `Batch::bad` count members from the front: the first `good` passed together, the first `bad`
+  failed together.
+
+**`BatchTree`**
+
+- `BatchTree::base` — The integration branch's current commit on the host, fetched and present locally.
+- `BatchTree::checkout` — Resets the scratch worktree. Ignored build output is kept, everything else is dropped.
+- `BatchTree::merge` — `None`: the head conflicts, or the checkout already holds it.
+- `BatchTree::push` — Refuses to move a branch that exists at another commit.
+- `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
 
 ## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
 
@@ -222,6 +270,10 @@ Strictly match an OPEN same-repo PR to an issue:
   branch must not hold commits no remote has.
 - A clean checkout may still have a live editor or local commits, on its branch or a detached `HEAD`. Normal
   preparation would move it to the published head, so it waits.
+- Clean local commits return to a fix lane that verifies and pushes them when they sit on the PR branch, descend
+  from the published PR head and are no newer than the end of the issue's last impl or fix lane. A commit made
+  later has another author, so it waits. At most three such lanes start for one PR head, within the round limit.
+  This check also runs before checks, reviews, verification and merges, which would otherwise ignore the commits.
 - Every fix or update dispatch against the checkout passes the same ownership checks, whatever stage queued
   it and whatever host signal (behind, unmergeable) triggered it. The checks run before preparation and again
   right before the update or fix uses the checkout: no live editor, pending Git operation, or commit no remote
@@ -296,11 +348,19 @@ Always processes all files in `dir` before returning any error so no raw HAR is 
 
 - `HeavySlots::checks_used` — Overflow heavy check passes already consumed in this drive tick.
 
-- A heavy command lease follows the process that builds. `WorktreeManager::run_checks_leased`,
+- A heavy command lease follows the process that builds. `WorktreeManager::run_checks_limited`,
   `run_check_command_leased` and `Lab::hold_lease` hand a duplicate of the locked lease file to the check or each
   ratchet measure, so the reservation lasts while it and its children run, even when drover exits first. A
-  manager or lab that starts no process ignores the lease. `process::run_group_stdout` gives its child the stdin
-  it is handed: `/dev/null` or a lease the child must hold.
+  manager or lab that starts no process ignores the lease. `process::run_group_stdout` and
+  `process::run_until` give their child the stdin they are handed: `/dev/null` or a lease the child must hold.
+- `HeavySlots::bypass` — Why lane limits apply although `heavy_commands` is on, one line per shell and flag. Empty
+  in command mode and when the setting is off. `Config::heavy_bypass` holds the same list in memory. It is never
+  written to the config file.
+- `heavy::commands::enforce` may start shells. Shims and `Config::load` never call it, so a wrapped tool pays nothing.
+  A passing result in `shells.json` counts for ten minutes. A failing one counts for one minute, and only when a
+  service opens. `enforce` and the check on a drive pass ignore a stored failure, because their answer lasts until a
+  restart.
+- `StatusReport::mismatch` compares the config file with the running service. It is empty when no service answers.
 - A check deferred for command capacity keeps its retry and still counts any fast-path bypass.
 
 ### Command leases
@@ -344,17 +404,29 @@ Edit PR `pr_number` in one request: its title when `title` is given, its body wh
 given is not sent, so the host keeps it as it is.
 
 - `RepoHost::mark_pr_ready` — Mark a draft PR ready for review on the host.
+- `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
 
 ## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
 
 - `GhRunner::gh_upload` — A call that sends release assets (`gh release upload`), which can take far longer.
 
+- A `nightly` watch records each completed run attempt once as a `mirror-nightly-run` event, green or red. A cancelled
+  or skipped run is not recorded. `GET /api/v1/jobs` reads the newest of these for the mirrors and branches still
+  watched, and never calls GitHub.
 - Reruns share the run ID, so a red event only covers its own attempt. Events written before attempts were
   recorded, and an unknown attempt (0), count as the first attempt. An upgrade never refiles a handled run,
   but a rerun gets a fresh look. A capacity event never masks a later failed attempt.
+- With `nightly_tested_branch`, `mirror-ci-red`, `mirror-ci-capacity` and `mirror-nightly-run` events name the tested
+  branch in `branch` and the branch GitHub lists the run under in `listed_branch`. When they differ, the run's head
+  commit is `listed_sha` and `sha` is absent, because GitHub does not report the tested commit. `GET /api/v1/jobs`
+  skips runs recorded under another listed branch. An event without `listed_branch` was listed under its `branch`.
 - A hosted runner shortage is proven only by the complete attempt and GitHub's own check annotations.
   Lookups stop at one jobs page and four cancelled jobs. More evidence than a bounded pass can verify, or an
   API error, keeps the normal red-run path.
+- The `nightly` watch trusts a run only when its event is `schedule` or `workflow_dispatch` and its commit is on
+  the local copy of the branch GitHub lists it under. With `nightly_tested_branch`, only `schedule` is trusted. A
+  pull request from a fork can reuse the branch and workflow names.
+  Without a local branch to compare with, nothing is filed.
 
 ## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
 
@@ -372,12 +444,17 @@ projections such as `StatusSnapshot` to be served without deep-cloning every ele
 - Housekeeping records one summary per periodic pass, never one event per held checkout. Repeated empty
   passes, including retries from separate clients, are coalesced. Actual removals are always recorded, and so
   is any pass whose disk pressure became unresolved or resolved since the last summary, even when a held pass
-  hides `low-disk` in its outcome.
+  hides `low-disk` in its outcome, and any pass whose stop reason changed.
+- `StopReason` says why removals ended, separately from the outcome. A pass can be `busy` because the drive lock
+  was taken during the free-space check and still end `budget-met`.
+- `StopReason::LockContention` — The drive lock stayed taken for a whole wait.
+- `StopReason::NoSafeCandidates` — Everything left is in use or held, or no budget is set.
+- `StopReason::InventoryUnavailable` — Shed could not list its lanes, so nothing was judged idle.
 - Protect a recently modified `.claude/worktrees/*` checkout for one hour
   while another lane is running in the same repository.
 - Resume the hourly schedule from the last recorded pass after a restart.
   Retry a busy or unavailable inventory after five minutes. Only the
-  background pass can spend up to a minute waiting across lock acquisitions.
+  background pass can wait up to a minute for each lock acquisition.
   The inventory walk runs outside the drive lock.
 
 ### Mirror sync and outbound dispatch
@@ -457,6 +534,20 @@ In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/pus
 takes the write lock once initialized.
 
 - `DroverService::push_inline` — Send pushes on the calling thread instead of a background one (tests).
+
+**`DroverService::apns`**
+
+One worker per process sends iOS pushes, so alerts keep their order and the drive lock is never held across a
+request. The worker also waits out a debounced Live Activity update. `drain_apns` cuts that wait short: the next
+drive of any process sees the unsent state and sends it.
+
+Before a Live Activity push, the token's row is claimed with a compare-and-swap on what it last showed and when.
+The CLI and the daemon can plan the same push at once, and only one of them sends it. A failed push gives the
+claim back but keeps its time, so the retry is paced. A token is pruned only if it was not registered again since
+it was read.
+
+Ask alerts are found in the `asks` table rather than sent by each caller, so an ask opened deep inside a drive is
+announced too, and `apns_asks` makes sure only one process does it.
 
 - `DroverService::drive_lock` — Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
 
@@ -560,11 +651,14 @@ Releases the in-process and cross-process running-job claim automatically on dro
 completes, errors, panics, or is never called).
 
 - The hourly housekeeping timer can fire at the same time as the periodic drive. A pass retries the drive
-  lock briefly, sharing one wait budget across the whole pass and never across the inventory walk. Only a
-  drive holding the lock past that budget is contention, which defers the pass. Any other opening or locking
-  failure ends the pass with an error.
-- An eviction runs under the drive lock. An unreadable reservation defers that candidate. The dispatcher is
-  never held across the inventory walk, budget recounts or job-specific evictions.
+  lock briefly, with a fresh wait for each turn. Only a drive holding the lock past that wait is contention,
+  which ends the removals and defers the rest. Any other opening or locking failure ends the pass with an error.
+- A turn checks a batch of candidates and moves them aside under one lock hold of bounded length. Each candidate's
+  activity and Git state are read again right before its move. An unreadable reservation defers that candidate.
+  The dispatcher is never held across the inventory walk, the deletion of a moved checkout, budget recounts or
+  job-specific evictions.
+- A moved checkout loses its Git registration under the same hold, so a drive can recreate it on the same branch
+  while the old files are still being deleted.
 
 ## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
 
@@ -573,6 +667,12 @@ completes, errors, panics, or is never called).
 - `LaneRunner::kill_lane` — Forcibly terminate and remove a drover-owned lane.
 
 - `LaneRunner::send_lane` — Type `text` into lane `name` as a new prompt (owner notes, the stall nudge).
+
+- `ShedRunner::map_terminal` — A turn that ended is a finished lane, even while Shed reports `running: <command>`
+  for a process it left behind: a lazily started MCP server would otherwise hold the lane forever. An impl or fix
+  lane is the exception. It stays live with `background` set for up to an hour after its turn ended, unless the
+  process is one of its configured MCP servers. The stall watch does not nudge it meanwhile: a new prompt makes
+  Shed count the running process as the agent's own and stop reporting it.
 
 - `LaneRunner::accounts` — `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
 

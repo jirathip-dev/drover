@@ -687,15 +687,24 @@ enum Pause {
 
 #[test]
 fn capacity_waits_preserve_a_failed_workers_retry() -> Result<()> {
+    recheck_through_pauses(true)
+}
+
+#[test]
+fn capacity_waits_preserve_the_recheck_a_finished_fix_is_owed() -> Result<()> {
+    recheck_through_pauses(false)
+}
+
+fn recheck_through_pauses(errored: bool) -> Result<()> {
     for background in [false, true] {
         for pause in [Pause::Lanes, Pause::Commands, Pause::BeforeCommandAdmission] {
-            retry_through_pause(background, &pause)?;
+            retry_through_pause(errored, background, &pause)?;
         }
     }
     Ok(())
 }
 
-fn retry_through_pause(background: bool, pause: &Pause) -> Result<()> {
+fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result<()> {
     let (svc, host, worktrees, lanes) = failed_anvil("capacity-retry")?;
     let svc = Arc::new(svc);
     let names = ["demo".to_string()].into();
@@ -706,8 +715,10 @@ fn retry_through_pause(background: bool, pause: &Pause) -> Result<()> {
     };
     svc.drive_now(Some("demo"), "test")?;
     finish(&lanes, "drv-demo-1-fix", "done")?;
-    worktrees.error.store(true, Ordering::Relaxed);
-    daemon()?;
+    if errored {
+        worktrees.error.store(true, Ordering::Relaxed);
+        daemon()?;
+    }
     assert_eq!(seen(&worktrees)?.len(), 1);
     let mut cfg = (*svc.read_cfg()?).clone();
     cfg.state_db = worktrees.dir.join("state.db");

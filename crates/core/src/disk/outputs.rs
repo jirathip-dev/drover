@@ -190,7 +190,7 @@ impl Claim<'_> {
 
     fn dispose(&self, path: &Path, verified: &Verified) -> Option<()> {
         let dir = path.parent()?;
-        let private = private_dir(self.root)?;
+        let private = private_dir(self.root, RECLAIM)?;
         let moved = private.join(path.file_name()?);
         if !self.intact(dir) || fs::rename(path, &moved).is_err() {
             drop(fs::remove_dir(&private));
@@ -234,10 +234,12 @@ impl Claim<'_> {
     }
 }
 
-fn private_dir(root: &Path) -> Option<PathBuf> {
+const RECLAIM: &str = ".drover-reclaim-";
+
+pub(super) fn private_dir(root: &Path, prefix: &str) -> Option<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = root.join(format!(".drover-reclaim-{}-{n}", std::process::id()));
+    let dir = root.join(format!("{prefix}{}-{n}", std::process::id()));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -584,10 +586,7 @@ mod tests {
                 .map(|e| e.map(|e| e.path()))
                 .collect::<std::io::Result<Vec<_>>>()?
                 .into_iter()
-                .filter(|p| {
-                    p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with(".drover-reclaim-"))
-                })
+                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(RECLAIM)))
                 .collect())
         };
         let verified = recognizable(&f.lib, None, &f.wt, &claim.volume, claim.now)
@@ -599,7 +598,7 @@ mod tests {
         assert_eq!(fs::read(&f.lib)?, b"!<arch>\nunverified");
         assert_eq!(private()?, Vec::<PathBuf>::new());
 
-        let moved = private_dir(root)
+        let moved = private_dir(root, RECLAIM)
             .ok_or_else(|| anyhow::anyhow!("private"))?
             .join("lib.rlib");
         fs::rename(&f.lib, &moved)?;

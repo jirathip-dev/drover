@@ -1,5 +1,7 @@
 name: nightly
 # #107: daily scheduled and manually dispatched run of the gatekeeper nightly gates (laws-deep, weekly rust/mutants).
+# #280: a scheduled run tests staging, whichever branch is GitHub's default; a manual run tests the branch it was
+# started on. A scheduled run uses the default branch's copy of this file, so an edit takes effect once it is there.
 on:
   schedule:
     - cron: '20 19 * * *' # 02:20 ICT
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: nightly-${{ github.event_name == 'schedule' && 'refs/heads/staging' || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -24,6 +26,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Empty means the run's own commit, so a run listed under staging tests the sha it is listed with.
+          ref: ${{ github.event_name == 'schedule' && github.ref != 'refs/heads/staging' && 'refs/heads/staging' || '' }}
+      - name: tested commit
+        run: |
+          branch=$(git branch --show-current)
+          echo "Tested \`${branch:-$GITHUB_REF_NAME}\` at \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt

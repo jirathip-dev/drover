@@ -1468,6 +1468,21 @@ fn open_service(config: Option<PathBuf>) -> Result<DroverService> {
     DroverService::open_with_path(cfg, Some(cfg_path))
 }
 
+fn warn_heavy_bypass(bypass: &[String]) {
+    for reason in bypass {
+        eprintln!("warning: heavy_commands is on but lane limits stay in effect: {reason}");
+    }
+}
+
+fn print_heavy_status(heavy: drover_core::heavy::HeavySlots, bind: &str) -> Result<()> {
+    let report = drover_core::heavy::report::StatusReport::compare(heavy, bind);
+    warn_heavy_bypass(&report.heavy.bypass);
+    for difference in &report.mismatch {
+        eprintln!("warning: {difference} (a service keeps the config it started with; restart it to apply the file)");
+    }
+    print_json(&report)
+}
+
 fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
     emit(json, &svc.status()?, |snap| {
         for r in &snap.repos {
@@ -1549,7 +1564,11 @@ fn execute_fast_cmd(cmd: FastCmd) -> Result<()> {
         }
         FastCmd::Bench { sub, json } => run_bench(&sub, json),
         FastCmd::Status { config, json } => run_status_cmd(&open_service(config)?, json),
-        FastCmd::Drive { config, repo } => print_json(&open_service(config)?.drive_now(repo.as_deref(), "cli")?),
+        FastCmd::Drive { config, repo } => {
+            let svc = open_service(config)?;
+            warn_heavy_bypass(&svc.config_snapshot()?.heavy_bypass);
+            print_json(&svc.drive_now(repo.as_deref(), "cli")?)
+        }
         FastCmd::QueueLs {
             config,
             json,
@@ -1681,11 +1700,14 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let cfg = load_config(&cfg_path)?;
+    let mut cfg = load_config(&cfg_path)?;
+    if matches!(cli.cmd, Cmd::Heavy { sub: HeavyCmd::Status } | Cmd::Serve { .. }) {
+        drover_core::heavy::commands::enforce(&mut cfg);
+    }
     let (bind_default, ui_dir_default) = (cfg.bind.clone(), cfg.ui_dir.clone());
     match cli.cmd {
-        Cmd::Heavy { sub: HeavyCmd::Status } if cfg.heavy_commands => {
-            return print_json(&drover_core::heavy::HeavySlots::snapshot(&cfg)?);
+        Cmd::Heavy { sub: HeavyCmd::Status } if cfg.command_mode() => {
+            return print_heavy_status(drover_core::heavy::HeavySlots::snapshot(&cfg)?, &cfg.bind);
         }
         Cmd::Heavy {
             sub: HeavyCmd::Run {
@@ -1716,6 +1738,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
+    let pushes = Arc::clone(&svc);
 
     match cli.cmd {
         Cmd::Status => run_status_cmd(&svc, json)?,
@@ -2110,6 +2133,7 @@ fn main() -> Result<()> {
             ui_dir,
         } => {
             let addr = bind.unwrap_or(bind_default);
+            warn_heavy_bypass(&svc.config_snapshot()?.heavy_bypass);
             run_serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default))?;
         }
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
@@ -2122,7 +2146,7 @@ fn main() -> Result<()> {
             })?,
             KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
         },
-        Cmd::Heavy { sub: HeavyCmd::Status } => print_json(&svc.status()?.heavy)?,
+        Cmd::Heavy { sub: HeavyCmd::Status } => print_heavy_status(svc.status()?.heavy, &bind_default)?,
         Cmd::Init
         | Cmd::Heavy {
             sub: HeavyCmd::Run { .. },
@@ -2135,6 +2159,7 @@ fn main() -> Result<()> {
         | Cmd::Timer { .. } => {}
     }
 
+    pushes.drain_apns();
     Ok(())
 }
 
