@@ -14,6 +14,9 @@ ignore = ["docs/**", "**/*.md"]
 paths = ["crates/laws/src/**", "crates/core/src/flow.rs", "crates/core/src/drive.rs"]
 cap_secs = 2700
 
+[tests]
+budget_secs = 10
+
 [off]
 "rust/doctest" = "no doctest code blocks in workspace"
 
