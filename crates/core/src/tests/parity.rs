@@ -215,7 +215,7 @@ fn lane_mcp_servers_copy_only_named_servers_in_acp_shape() -> Result<()> {
 #[test]
 fn shed_runner_passes_scoped_mcp_and_strict_config() -> Result<()> {
     let server = Server::start()?;
-    let runner = ShedRunner::new(server.socket());
+    let runner = ShedRunner::beside(&server);
     let servers = vec![json!({"name": "docs", "command": "npx", "args": [], "env": []})];
     for (agent, strict) in [("claude", true), ("codex", false)] {
         runner.spawn_lane(&SpawnSpec {
@@ -280,7 +280,7 @@ slug = "plain"
     assert_eq!(back.repo("plain")?.review_effort, None);
 
     let server = Server::start()?;
-    let runner = ShedRunner::new(server.socket());
+    let runner = ShedRunner::beside(&server);
     runner.spawn_lane(&SpawnSpec {
         name: "drv-demo-85-impl".into(),
         repo: "demo".into(),

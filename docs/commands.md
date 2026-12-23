@@ -68,7 +68,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
 | `drover heavy status` | Show heavy slot holders and queued commands with wait times. See [command limits](configuration.md#command-limits-for-heavy-repos). |
 | `drover heavy run --repo <repo> [--wait-secs <n>] -- <command> [args...]` | Reserve command capacity and execute a build on a participating host. |
-| `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees and stale Xcode `DerivedData`, enforces `worktree_budget_gb` and emits `disk-warning` above 85% disk usage |
+| `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees, [temporary directories of dead lanes](configuration.md#temporary-directories-of-agent-lanes) and stale Xcode `DerivedData`, enforces `worktree_budget_gb` and emits `disk-warning` above 85% disk usage |
 | `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |
 | `drover triage fold <repo> <issue> --spec <file>` | Folds the issue's `## Amendments` into a new current spec |
 | `drover triage label <repo> <issue> <label>...` | Adds labels |

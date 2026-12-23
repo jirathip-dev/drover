@@ -11,14 +11,14 @@ impl ScratchDir {
     }
 
     pub(crate) fn for_check() -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
-        if std::env::temp_dir().canonicalize()?.as_os_str().len() > 32 {
-            return Self::in_dir(Path::new("/tmp"), "ci");
-        }
-        Self::new("ci")
+        Self::in_dir(&short_base(std::env::temp_dir())?, "ci")
     }
 
-    fn in_dir(base: &Path, label: &str) -> io::Result<Self> {
+    pub(crate) fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+
+    pub(crate) fn in_dir(base: &Path, label: &str) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if Path::new(label).file_name() != Some(label.as_ref()) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -38,6 +38,13 @@ impl ScratchDir {
     }
 }
 
+pub(crate) fn short_base(host: PathBuf) -> io::Result<PathBuf> {
+    if cfg!(target_os = "macos") && host.canonicalize()?.as_os_str().len() > 32 {
+        return Ok("/tmp".into());
+    }
+    Ok(host)
+}
+
 impl std::ops::Deref for ScratchDir {
     type Target = Path;
 
@@ -54,6 +61,8 @@ impl AsRef<Path> for ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
+        if !self.0.as_os_str().is_empty() {
+            drop(fs::remove_dir_all(&self.0));
+        }
     }
 }

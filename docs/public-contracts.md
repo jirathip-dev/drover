@@ -587,6 +587,27 @@ Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for 
 names, `repo` being the lane's `repo` label. Reconnects after `retry` when the stream ends or Shed is down,
 resuming after the last event seen. Runs until `keep_going` returns false (checked at least every `retry`).
 
+## [`crates/core/src/shed/lane_tmp.rs`](../crates/core/src/shed/lane_tmp.rs)
+
+- Shed keeps a lane's environment in memory and never reports it, so an `owner.json` beside the lane's `TMPDIR`
+  records the Shed socket and lane name. Without a readable record naming this socket, nothing is removed.
+- A spawn locks its directory before it writes the record and until Shed answers. Every cleanup takes that lock
+  first, and housekeeping lists the lanes only while holding it. A directory whose lane is still starting is
+  therefore never mistaken for an orphan.
+- Closing a lane claims its directories before the close. A respawn under the same name in the meantime creates
+  another directory, which that close does not touch.
+- A spawn Shed refused removes its directory at once. After any other failure, such as a timeout, the lane may be
+  running or still starting, so the directory stays, and housekeeping leaves it alone for five minutes before it
+  trusts a lane list without that lane.
+- A respawn claims the previous directories before it starts and removes them only after Shed accepted the lane, so
+  it never touches a directory another process made for the same name meanwhile.
+- Contents go first and the record last, so a partly failed removal is retried and reported. Directories a test made
+  read-only are opened up again before removal. Symlinks are unlinked, never followed.
+- Drover processes on one host can have different temporary directories. Each records its base beside the state
+  database before it creates a directory there, and cleanup searches every recorded base.
+- macOS deletes files in `/tmp` that nothing touched for three days, which a sleeping lane can reach. Housekeeping
+  refreshes the timestamps of live lanes' directories, launchers and records.
+
 ## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
 
 - `WaitKind::RepoPaused` — The repo is paused: drive starts and advances nothing.
@@ -646,9 +667,11 @@ merge base (empty when the two sides changed disjoint files).
   the check's alone, and generated executables live in a separate `tools` directory, so a check may fill or
   wipe its temporary directory.
 - Drover never changes which compiler wrapper Cargo selects, so a nested project keeps its own. It only
-  intercepts `sccache` where Cargo already runs it: by name through `PATH`, or as an absolute path in a
-  wrapper variable, which Cargo applies over every project's configuration. In Cargo's order the first wrapper
+  intercepts `sccache` where Cargo already runs it: by name through `PATH`, or by name or
+  absolute path in a wrapper variable, which Cargo applies over every project's configuration. In Cargo's order the first wrapper
   variable set decides, and an empty value turns the wrapper off.
+- The launcher behind a wrapper variable is itself named `sccache`, because the `cc` crate only caches C code
+  through wrappers whose name it knows.
 - The launcher's temporary directory is restored on every cache invocation. Warming the server before the
   check would race with a timeout or restart during a long build.
 - An unset or empty `PATH` keeps the shell's default search, with nothing to shadow. Mode bits cannot tell

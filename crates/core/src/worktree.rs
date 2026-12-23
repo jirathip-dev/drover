@@ -1,4 +1,4 @@
-mod check_env;
+pub(crate) mod check_env;
 
 use crate::config::{ProviderKind, RepoConfig};
 use anyhow::{anyhow, ensure, Context, Result};
