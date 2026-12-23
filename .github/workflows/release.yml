@@ -6,7 +6,12 @@ name: release
 # A failed build publishes nothing: self-update keeps waiting for the tag rather than finding a partial release.
 # #280: GitHub runs the default branch's copy of this file for both branches, so an edit takes effect once it is there.
 # The commit and branch come from the ci run, never from the default branch.
+# #281: a v0.x.y tag on a commit of main publishes the same assets as a milestone release. ci/release.py refuses a tag
+# that is not on main, differs from the crate version or has no CHANGELOG.md section (its notes). A tag push runs the
+# tagged commit's copy of this file. The newest v0.x is Latest; build-<sha7> takes Latest only while there is none.
 on:
+  push:
+    tags: ['v*']
   workflow_run:
     workflows: [ci]
     types: [completed]
@@ -15,18 +20,44 @@ on:
 permissions:
   contents: read
 
-# One publish per commit at a time; a re-run waits for the first instead of racing it to the same tag.
+# One publish per commit at a time; a re-run waits for the first instead of racing it to the same tag, and a milestone
+# waits for its commit's build release instead of racing it to Latest.
 concurrency:
-  group: release-${{ github.event.workflow_run.head_sha }}
+  group: release-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
 
 env:
-  SHA: ${{ github.event.workflow_run.head_sha }}
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
   BRANCH: ${{ github.event.workflow_run.head_branch }}
+  TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+  REPO: ${{ github.repository }}
 
 jobs:
+  # Runs for both kinds, with no steps for a build release: a skipped job would skip the jobs that need it.
+  check:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - if: env.TAG != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+      - name: milestone tag and notes
+        if: env.TAG != ''
+        run: python3 -B ci/release.py notes.md
+      - if: env.TAG != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+
   build:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    needs: check
     strategy:
       fail-fast: true
       matrix:
@@ -38,7 +69,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      DROVER_BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+      DROVER_BUILD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,7 +102,6 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -86,13 +116,20 @@ jobs:
         working-directory: dist
         run: |
           s=$(printf %.7s "$SHA")
-          if [ "$BRANCH" = main ]; then tag="build-$s" kind=--latest; else tag="build-$BRANCH-$s" kind=--prerelease; fi
+          milestones=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name | select(test("^v0[.][0-9]+[.][0-9]+$"))')
+          newest=$(printf '%s\n' "$milestones" "$TAG" | sort -V | tail -n 1)
+          if [ -n "$TAG" ]; then tag=$TAG; elif [ "$BRANCH" = main ]; then tag="build-$s"; else tag="build-$BRANCH-$s"; fi
+          if [ -z "$TAG" ] && [ "$BRANCH" != main ]; then kind=--prerelease
+          elif [ -z "$newest" ] || [ "$newest" = "$tag" ]; then kind=--latest
+          else kind=--latest=false; fi
+          [ -n "$TAG" ] || echo "drover $BRANCH @ $SHA" > notes.md
           # A new release stays a draft until every asset is up; a re-run on the same sha replaces its assets.
           set -- drover-* SHA256SUMS
           if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$tag" -R "$REPO" --clobber "$@"
           else
-            gh release create "$tag" -R "$REPO" --draft --target "$SHA" --title "$tag" --notes "drover $BRANCH @ $SHA"
+            gh release create "$tag" -R "$REPO" --draft --target "$SHA" --title "$tag" --notes-file notes.md
             gh release upload "$tag" -R "$REPO" --clobber "$@"
           fi
           gh release edit "$tag" -R "$REPO" --draft=false "$kind"

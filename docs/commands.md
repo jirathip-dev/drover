@@ -142,7 +142,8 @@ tested commit and lists each gate's result. Scheduled checks keep their own work
 
 After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`,
 `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`; a push to
-`staging` publishes the prerelease `build-staging-<sha7>`. `self-update`:
+`staging` publishes the prerelease `build-staging-<sha7>`. A `v0.x.y` tag on a commit of `main` publishes the same
+files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores. `self-update`:
 
 1. downloads the build to `drover.new`;
 2. checks the file against `SHA256SUMS`, and that its `--version` names the expected commit;

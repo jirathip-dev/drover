@@ -40,3 +40,20 @@ For a quick loop on one crate, `cargo nextest run -p drover-core <filter>`.
 - Note user-visible changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
 
 By contributing you agree your work is dual-licensed under MIT OR Apache-2.0.
+
+## Milestone releases
+
+Every promotion to `main` publishes `build-<sha7>`. The owner can also publish a `v0.x.y` release:
+
+1. In a PR to `staging`, set `version` in `Cargo.toml` (and refresh `Cargo.lock`), and move the `## [Unreleased]` notes
+   in `CHANGELOG.md` under `## [0.x.y] - <date>`.
+2. Promote it to `main` and wait for its `build-<sha7>` release: the tag itself does not wait for `ci`.
+3. Tag that commit and push the tag to GitHub, since the mirror pushes only branches:
+
+```sh
+git tag v0.x.y <sha>
+git push git@github.com:jirathip-dev/drover.git v0.x.y
+```
+
+`.github/workflows/release.yml` publishes nothing when the commit is not on `main`, the version differs from the tag
+or the changelog has no section for it. The newest `v0.x.y` by version is marked Latest.

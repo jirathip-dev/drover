@@ -214,6 +214,23 @@ fn an_unpublished_build_waits_without_failing() {
 }
 
 #[test]
+fn a_milestone_release_is_ignored_and_only_the_build_release_installs() {
+    let b = bed("milestone");
+    let f = Fake::new();
+    let milestone = format!("drover 0.2.0 ({NEW})\n");
+    f.publish("v0.2.0", asset(), milestone.as_bytes(), None);
+    let rep = update(&f, &b.cfg, &b.opts());
+    assert!(rep.ok, "{:?}", rep.lines);
+    assert!(rep.lines.iter().any(|l| l.contains("waiting for the build")));
+    assert_eq!((b.live(), f.restarts.get()), (line(OLD), 0));
+    f.publish("build-2222222", asset(), line(NEW).as_bytes(), None);
+    let rep = update(&f, &b.cfg, &b.opts());
+    assert!(rep.ok, "{:?}", rep.lines);
+    assert!(rep.lines.iter().any(|l| l.contains("installed drover build-2222222")));
+    assert_eq!(b.live(), line(NEW));
+}
+
+#[test]
 fn dry_run_and_unloaded_serve_change_nothing_they_should_not() {
     let b = bed("dry");
     let f = Fake {

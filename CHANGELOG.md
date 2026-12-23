@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A `v0.x.y` tag on a commit of `main` publishes a milestone release with the same files as `build-<sha7>` and notes
+  from this changelog. The newest milestone is GitHub's Latest release. `drover self-update` keeps following
+  `build-<sha7>` (#281).
 - `GET /api/v1/jobs` shows the latest nightly run seen on a watched GitHub mirror when `local_nightly` is off, with
   `source` set to `mirror` (#275).
 - Each agent lane gets a private `TMPDIR` that Drover removes when the lane ends. Housekeeping prunes directories
