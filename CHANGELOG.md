@@ -85,6 +85,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The scheduled GitHub nightly always tests `staging`, whichever branch is GitHub's default, and its job summary
+  names the tested branch and commit. A manual run still tests the branch it was started on (#280).
+
 - Enforce the strict Rust and TypeScript comment policy in source and tests.
   Keep CLI help and document how lane reservations and asks stay consistent. See [API contracts](docs/public-contracts.md).
 

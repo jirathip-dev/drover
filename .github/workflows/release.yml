@@ -4,6 +4,8 @@ name: release
 # build-staging-<sha7> on staging (a prerelease, pruned after 14 days). Each binary is built with DROVER_BUILD_SHA, so
 # `drover --version` names its commit; `drover self-update` checks that and SHA256SUMS before it swaps a binary in.
 # A failed build publishes nothing: self-update keeps waiting for the tag rather than finding a partial release.
+# #280: GitHub runs the default branch's copy of this file for both branches, so an edit takes effect once it is there.
+# The commit and branch come from the ci run, never from the default branch.
 on:
   workflow_run:
     workflows: [ci]
