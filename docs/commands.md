@@ -159,6 +159,22 @@ published. Prereleases from `staging` are not signed this way: they carry only t
 4. restarts `dev.drover.serve`. If the service does not answer `/api/v1/health` with the new commit in time, the
    old binary is put back.
 
+On macOS, launchd keeps the signature rule of the binary it first started. When a build is signed differently, such as
+the first Developer ID build after an unsigned one, launchd refuses it with `OS_REASON_CODESIGNING`. Only for that
+reason, `self-update` registers the job again from its own plist and checks health once more. If that fails too, the old
+binary is put back and registered. If the plist is missing, the job is not unloaded.
+
+To repair a refused service by hand, run these two commands. If the second one fails with an input/output error, the old
+job is still stopping: wait a few seconds and run it again.
+
+```sh
+launchctl bootout gui/$(id -u)/dev.drover.serve
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.drover.serve.plist
+```
+
+The installed version does the update, so a version without this repair puts the old binary back instead. To move such a
+version to a signed build, run `drover self-update --no-restart` and then the two commands.
+
 A build that is not published yet is reported as waiting, not as an error. The config for it is under
 [`[self_update]`](configuration.md#self-update-and-the-ui).
 

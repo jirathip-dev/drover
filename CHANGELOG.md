@@ -77,6 +77,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `drover self-update` no longer fails on the first build with a new code signature. When launchd refuses the restart
+  with `OS_REASON_CODESIGNING`, the job is registered again from its own plist and checked once more. The two commands
+  for a [manual repair](docs/commands.md#services-and-self-update) are documented (#323).
 - An interrupted integration merge with edits outside the recorded conflict returns to a fix lane that is told which
   files they are. If that merge or its history cannot be verified, or the PR head moved since it started, the owner is
   now asked, and asked again if finished work is still not pushed after the answer. The owner is also asked, with the
