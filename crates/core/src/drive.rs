@@ -757,6 +757,11 @@ fn pr_body_howto() -> String {
     )
 }
 
+const FINISH_TURN: &str =
+    "Before ending your turn, wait for every check in the foreground and push. If a check outlasts one \
+     command's time limit, poll it until it finishes. Never end the turn to wait for a background task: Drover treats \
+     an ended turn as finished work and may close the lane before you push.";
+
 fn fix_handoff(branch: &str, integration: &str) -> String {
     let body = pr_body::LANE_BODY;
     let check = crate::needs::gatekeeper_check_cmd();
@@ -767,7 +772,7 @@ fn fix_handoff(branch: &str, integration: &str) -> String {
          Run the repo's check command. For Gatekeeper use `GATEKEEPER_HEAD=$(git rev-parse HEAD) \
          {check} --base origin/{integration} --pr-body {body}`. Fix failures locally, including \
          core/duplication, rust/complexity, core/test-health and core/pr-body. After any new push, refresh \
-         the SHA and rerun checks until green. Report the final SHA and results, or the exact blocker."
+         the SHA and rerun checks until green. {FINISH_TURN} Report the final SHA and results, or the exact blocker."
     )
 }
 
@@ -3219,7 +3224,7 @@ pub(crate) fn drive_repo_with_context(
                 };
                 let pr_body_note = pr_body_howto();
                 let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{pr_body_note}",
+                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{FINISH_TURN}\n{pr_body_note}",
                     entry.issue, cfg.integration
                 );
                 let req = SpawnRequest {

@@ -635,7 +635,12 @@ fn compatible_heads_can_review_independently_and_disabled_policy_never_probes() 
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_env(dir, args, &[])
+}
+
+fn git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     let out = std::process::Command::new("git")
+        .envs(envs.iter().copied())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", super::test_git_config())
         .args([
@@ -1681,7 +1686,12 @@ fn committed_local_edits_survive_whether_the_editor_stays_leaves_or_mergeability
         let tick = || svc.drive_now(Some("demo"), "test");
         assert!(!acted(&tick()?, "spawned fix"), "{tag}");
         git(&wt, &["add", "file", "notes"])?;
-        git(&wt, &["commit", "-q", "-m", "save staged work"])?;
+        let later = format!("@{} +0000", crate::db::Store::now_ts() + 3600);
+        git_env(
+            &wt,
+            &["commit", "-q", "-m", "save staged work"],
+            &[("GIT_COMMITTER_DATE", &later)],
+        )?;
         let local = git(&wt, &["rev-parse", "HEAD"])?;
         if release {
             lanes.with_state(|s| s.lanes.remove("editor"))?;
@@ -1708,6 +1718,111 @@ fn committed_local_edits_survive_whether_the_editor_stays_leaves_or_mergeability
         );
         std::fs::remove_dir_all(tmp)?;
     }
+    Ok(())
+}
+
+fn waiting(svc: &crate::DroverService) -> Result<String> {
+    let entries = svc.queue_list(Some("demo"), false)?;
+    Ok(entries.first().and_then(|e| e.waiting.clone()).unwrap_or_default())
+}
+
+#[test]
+fn bug_290_clean_unpushed_commits_get_a_bounded_number_of_publish_lanes() -> Result<()> {
+    let Interrupted {
+        tmp, wt, svc, lanes, ..
+    } = ended_dirty_fix_in("publish", |cfg| cfg.max_rounds = 9)?;
+    git(&wt, &["add", "file", "notes"])?;
+    git(&wt, &["commit", "-q", "-m", "finished but not pushed"])?;
+    let local = git(&wt, &["rev-parse", "HEAD"])?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    for round in 2..5 {
+        let reports = tick()?;
+        assert!(acted(&reports, &format!("spawned fix round {round}")), "{reports:?}");
+        let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|lane| lane.prompt.clone()))?;
+        assert!(
+            prompt.contains("Publish the unpushed commits in place.") && prompt.contains("Never reset"),
+            "{prompt}"
+        );
+        finish(&lanes, "drv-demo-1-fix", "still waiting for checks")?;
+    }
+    for _ in 0..2 {
+        let reports = tick()?;
+        assert!(!acted(&reports, "spawned fix"), "{reports:?}");
+    }
+    let reason = waiting(&svc)?;
+    assert!(
+        reason.starts_with("update blocked by local edits") && reason.contains("after 3 lanes"),
+        "{reason}"
+    );
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, local);
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+fn bug_290_dirty_or_diverged_unpushed_commits_wait_for_a_person() -> Result<()> {
+    for (tag, diverge, expected) in [
+        ("publish-dirty", false, "checkout or published head changed"),
+        ("publish-diverged", true, "diverged from the PR head"),
+    ] {
+        let Interrupted { tmp, wt, svc, .. } = ended_dirty_fix(tag)?;
+        git(&wt, &["add", "file", "notes"])?;
+        if diverge {
+            git(&wt, &["commit", "-q", "--amend", "-m", "rewritten"])?;
+        } else {
+            git(&wt, &["commit", "-q", "-m", "local work"])?;
+            std::fs::write(wt.join("notes"), "more edits")?;
+        }
+        let state = || -> Result<[String; 2]> {
+            Ok([git(&wt, &["rev-parse", "HEAD"])?, git(&wt, &["status", "--porcelain"])?])
+        };
+        let before = state()?;
+        for _ in 0..2 {
+            let reports = svc.drive_now(Some("demo"), "test")?;
+            assert!(!acted(&reports, "spawned fix"), "{tag} {reports:?}");
+        }
+        assert_eq!(state()?, before, "{tag}");
+        let reason = waiting(&svc)?;
+        assert!(reason.contains(expected), "{tag} {reason}");
+        std::fs::remove_dir_all(tmp)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bug_290_impl_lane_that_opened_a_pr_gets_its_later_commits_published() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    let (tmp, seed, work, cfg) = init_git_fixture("publish-impl")?;
+    push_change(&seed, "staging", "", "file", "base")?;
+    let wt = work.join("demo/issue-1");
+    let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
+    let issue = host.create_issue("Build", "AC", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    assert!(acted(&tick()?, "spawned impl lane"));
+    let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|lane| lane.prompt.clone()))?;
+    assert!(prompt.contains("wait for every check in the foreground"), "{prompt}");
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "pushed"])?;
+    git(&wt, &["push", "-q", "origin", "HEAD:refs/heads/drover/issue-1"])?;
+    let head = git(&wt, &["rev-parse", "HEAD"])?;
+    git(
+        &wt,
+        &["update-ref", "refs/remotes/origin/drover/issue-1", head.as_str()],
+    )?;
+    let pr = host.create_pr("Build", "Closes #1", "drover/issue-1", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_sha.clone_from(&head);
+        }
+    })?;
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "not pushed"])?;
+    let local = git(&wt, &["rev-parse", "HEAD"])?;
+    finish(&lanes, "drv-demo-1-impl", "I'll push once the gates are green")?;
+    let reports = tick()?;
+    assert!(acted(&reports, "spawned fix round 1"), "{reports:?}");
+    assert!(waiting(&svc)?.starts_with("Publish the unpushed commits in place."));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, local);
+    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 

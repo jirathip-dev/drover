@@ -317,6 +317,10 @@ pub(crate) fn watch_lanes(
             w.rotate(entry, &lane, &mut listed, report)?;
             continue;
         }
+        if lane.background {
+            w.store.with(|s| s.lane_watch_set(&lane.name, w.now, false))?;
+            continue;
+        }
         w.check_stall(entry, &lane, report, opened_asks)?;
     }
     Ok(())

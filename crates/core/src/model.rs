@@ -281,6 +281,9 @@ pub struct LaneInfo {
     /// Pull request number linked to this lane, from its queue row or spawn event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    /// The lane's turn ended while a task it started still runs, so it stays live for a limited time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 impl LaneInfo {

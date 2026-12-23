@@ -390,6 +390,7 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
         "git rev-parse HEAD",
         "drover/issue-155",
         "origin/staging",
+        super::FINISH_TURN,
     ] {
         assert!(handoff.contains(required), "missing {required} in {handoff}");
     }

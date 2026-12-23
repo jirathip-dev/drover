@@ -54,6 +54,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An impl or fix lane that ends its turn while its own background task runs stays open for up to an hour. If a lane
+  still ends with clean, unpushed commits on top of the PR head, drive starts up to three fix lanes to verify and
+  push them. Lane prompts now ask for foreground checks and a push before the turn ends (#290).
+
 - Give scheduled cleanup a turn when automatic dispatch runs back to back. Drive stays available
   throughout the directory scan. File eligibility and wait limits are unchanged (#267).
 

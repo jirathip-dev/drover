@@ -15,6 +15,7 @@ use std::time::Duration;
 pub const OWNER_LABEL_KEY: &str = "owner";
 pub const OWNER_LABEL_VAL: &str = "drover";
 const LANE_NAME_PREFIX: &str = "drv-";
+const BACKGROUND_LIMIT_SECS: i64 = 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -137,7 +138,8 @@ impl ShedRunner {
     }
 
     pub(crate) fn map_terminal(t: TerminalInfo) -> LaneInfo {
-        let (state, since) = terminal_state_and_since(&t);
+        let background = background_held(&t, crate::db::Store::now_ts());
+        let (state, since) = terminal_state_and_since(&t, background);
         let (model, effort, tok_s) = acp_session_telemetry(t.session.as_ref());
         let rss_bytes = t.resources.map(|r| r.rss_mb.saturating_mul(1024 * 1024));
         let cpu_pct = t.resources.map(|r| r.cpu_pct);
@@ -147,6 +149,7 @@ impl ShedRunner {
             .get("pr")
             .or_else(|| t.labels.get("pr_number"))
             .and_then(|s| s.parse::<u64>().ok());
+        let background = background && !is_reapable_lane_state(&state);
         LaneInfo {
             name: t.name,
             repo: t.labels.get("repo").cloned(),
@@ -165,6 +168,7 @@ impl ShedRunner {
             cpu_pct,
             branch,
             pr_number,
+            background,
         }
     }
 
@@ -240,14 +244,49 @@ pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
 }
 
-fn terminal_state_and_since(t: &TerminalInfo) -> (String, Option<i64>) {
+fn background_child(t: &TerminalInfo) -> Option<&str> {
+    let reported = t.reported.as_ref().filter(|r| r.state == "running")?;
+    reported.note.as_deref()?.strip_prefix("running: ")
+}
+
+fn is_mcp_child(t: &TerminalInfo, child: &str) -> bool {
+    let servers = t.session.as_ref().map_or(&[][..], |s| s.mcp_servers.as_slice());
+    servers.iter().any(|server| {
+        let text = |key: &str| server.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let mut args = server
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|a| !a.is_empty() && !a.starts_with('-'))
+            .peekable();
+        if args.peek().is_some() {
+            args.all(|arg| child.contains(arg))
+        } else {
+            text("command").is_some_and(|command| child.starts_with(command))
+        }
+    })
+}
+
+fn background_held(t: &TerminalInfo, now: i64) -> bool {
+    let builds = matches!(t.labels.get("role").map(String::as_str), Some("impl" | "fix"));
+    let recent = t
+        .session
+        .as_ref()
+        .and_then(|s| s.turn_ended)
+        .and_then(|ts| i64::try_from(ts).ok())
+        .is_some_and(|ended| now.saturating_sub(ended) < BACKGROUND_LIMIT_SECS);
+    builds && t.live() && recent && background_child(t).is_some_and(|child| !is_mcp_child(t, child))
+}
+
+fn terminal_state_and_since(t: &TerminalInfo, background: bool) -> (String, Option<i64>) {
     let flow_state = serde_json::to_value(t.flow.state)
         .ok()
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| if t.live() { "running".into() } else { "exited".into() });
     let is_active_reported = t.reported.as_ref().is_some_and(|r| {
-        let bg_child_fallback = r.state == "running" && r.note.as_deref().is_some_and(|n| n.starts_with("running: "));
-        !bg_child_fallback
+        (background || background_child(t).is_none())
             && matches!(
                 r.state.as_str(),
                 "working" | "running" | "blocked" | "waiting-approval" | "rate-limited"
@@ -940,6 +979,51 @@ mod tests {
         assert_eq!(turn_ended_lane.state, "done");
         assert!(!turn_ended_lane.is_live());
         assert!(is_reapable_terminal(turn_ended_term));
+        Ok(())
+    }
+
+    #[test]
+    fn bug_290_build_lane_with_a_running_background_task_is_held_for_a_limited_time() -> Result<()> {
+        let server = Server::start()?;
+        let name = "drv-plush-50-fix";
+        seed_terminal(&server, name, drover_labels())?;
+        let now = crate::db::Store::now_ts();
+        let (recent, expired) = (now - 60, now - BACKGROUND_LIMIT_SECS);
+        let docs = json!([{"name": "docs", "command": "npx", "args": ["-y", "docs-mcp"], "env": []}]);
+        let own = "running: cargo nextest run (3m)";
+        for (role, note, life, ended, servers, held) in [
+            ("fix", own, Life::Running, recent, json!([]), true),
+            ("impl", own, Life::Running, recent, json!([]), true),
+            ("fix", own, Life::Running, recent, docs.clone(), true),
+            ("fix", own, Life::Running, expired, json!([]), false),
+            ("fix", own, Life::Done, recent, json!([]), false),
+            ("review", own, Life::Running, recent, json!([]), false),
+            (
+                "fix",
+                "running: npm exec docs-mcp (3m)",
+                Life::Running,
+                recent,
+                docs,
+                false,
+            ),
+        ] {
+            let case = format!("{role} {note} {life:?} {ended} {servers}");
+            let session: AcpSession =
+                serde_json::from_value(json!({"id": "s1", "turn_ended": ended, "mcp_servers": servers}))?;
+            let report: Reported = serde_json::from_value(json!({"state": "running", "note": note}))?;
+            let term = server.with(|w| {
+                let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+                t.labels.insert("role".into(), role.into());
+                t.flow = flow(life);
+                t.pid = Some(1);
+                t.reported = Some(report);
+                t.session = Some(session);
+                Ok::<_, anyhow::Error>(t.clone())
+            })?;
+            let lane = ShedRunner::map_terminal(term.clone());
+            assert_eq!((lane.is_live(), lane.background), (held, held), "{case}");
+            assert_eq!(is_reapable_terminal(term), !held, "{case}");
+        }
         Ok(())
     }
 

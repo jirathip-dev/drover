@@ -103,6 +103,32 @@ fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
 }
 
 #[test]
+fn bug_290_a_lane_waiting_on_its_background_task_is_not_nudged() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig::default())?;
+    let issue = host.create_issue("Quiet", "AC: done", &[])?;
+    svc.queue_add("demo", issue.number, "test")?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
+    svc.drive_now(Some("demo"), "test")?;
+    let set_background = |background| {
+        lanes.with_state(|s| {
+            if let Some(lane) = s.lanes.get_mut(LANE) {
+                lane.background = background;
+            }
+        })
+    };
+    set_background(true)?;
+    backdate(&svc, 1300)?;
+    let held = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&held, "silent"), "{held:?}");
+    set_background(false)?;
+    let resumed = svc.drive_now(Some("demo"), "test")?;
+    assert!(!acted(&resumed, "silent"), "the hold is not silence: {resumed:?}");
+    backdate(&svc, 1300)?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
+    Ok(())
+}
+
+#[test]
 fn a_stall_timeout_of_zero_never_touches_a_lane() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig {
         stall_timeout_secs: 0,

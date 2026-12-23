@@ -212,6 +212,9 @@ lists each provider's active account, rotation order and quota under `accounts`.
 are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
 `stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
 
+An impl or fix lane whose turn ended while a task it started still runs stays open for up to an hour, without
+stall nudges. After that drive closes it like any finished lane.
+
 ## Jobs
 
 Built-in `nightly` is configured with `local_nightly` / `nightly_cmd` on `[repo.<r>]`; the other built-in jobs

@@ -408,6 +408,28 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn last_lane_end(&self, repo: &str, issue: u64, lanes: &[String]) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(ts) FROM events
+             WHERE repo = ?1 AND issue = ?2 AND kind IN ('lane-ended', 'lane-stalled', 'account-rotated')
+             AND json_extract(data, '$.lane') IN (SELECT value FROM json_each(?3))",
+            params![repo, i64::try_from(issue)?, serde_json::to_string(lanes)?],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn fix_attempts(&self, repo: &str, issue: u64, head: &str, reason: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE repo = ?1 AND issue = ?2 AND kind = 'spawn-fix'
+             AND json_extract(data, '$.head_sha') = ?3
+             AND substr(json_extract(data, '$.reason'), 1, length(?4)) = ?4",
+            params![repo, i64::try_from(issue)?, head, reason],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n)?)
+    }
+
     pub(crate) fn restore_conflict(
         &self,
         before: &QueueEntry,

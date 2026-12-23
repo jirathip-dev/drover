@@ -130,8 +130,12 @@ When the checkout is clean the ordinary update path resumes. A pending merge use
 Drive validates the checkout before running `git status` in it, so an unrelated repository at the issue path
 never runs its own configuration. A damaged Git pointer goes to the recovery below. A pending cherry-pick,
 revert, rebase, sequencer, bisect or `index.lock` blocks the update whether or not the checkout looks clean.
-Drive also leaves a checkout alone while it holds commits no remote has, on its branch or a detached `HEAD`,
-and checks ownership and unpushed commits again right before the update resets the branch.
+Drive never resets a checkout that holds commits no remote has, on its branch or a detached `HEAD`, and checks
+ownership and unpushed commits again right before the update resets the branch.
+
+When an impl or fix lane ends with a clean checkout and unpushed commits on top of the PR head, drive starts a
+fix lane to verify and push them, at most three times for one PR head. Diverged branches, commits made after the
+lane ended and checkouts with other edits wait for a person.
 
 An ordinary fix or update checks ownership, Git operations and unpushed commits before checkout preparation
 can move anything, and a fix checks again, with cleanliness, right before its lane starts. Preparation itself

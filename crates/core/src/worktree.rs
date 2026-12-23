@@ -460,6 +460,13 @@ pub(crate) fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> 
     ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
 }
 
+pub(crate) fn unpushed_commit_times(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<i64>> {
+    git_with_auth(cfg, &["log", "--format=%ct", "HEAD", "--not", "--remotes"], Some(cwd))?
+        .lines()
+        .map(|line| line.trim().parse().map_err(Into::into))
+        .collect()
+}
+
 fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&str>) -> Result<bool> {
     let exists = |name: &str| -> Result<bool> {
         if name == "HEAD" {

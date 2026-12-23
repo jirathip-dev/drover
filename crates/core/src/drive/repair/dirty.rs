@@ -4,13 +4,16 @@ use crate::drive::{prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx
 use crate::flow::{fix_or_escalate, IssueFacts};
 use crate::worktree::{
     broken_checkout, git_with_auth, is_dirty, merge_parent, pending_operation, shared_changed_files,
-    unpublished_branch, unpushed_commits,
+    unpublished_branch, unpushed_commit_times, unpushed_commits,
 };
 use anyhow::{anyhow, ensure, Result};
 use std::path::PathBuf;
 
 pub(in crate::drive) const WAIT: &str = "update blocked by local edits";
 pub(in crate::drive) const RECOVER: &str = "Resume the interrupted fix in place.";
+pub(in crate::drive) const PUBLISH: &str = "Publish the unpushed commits in place.";
+const PUBLISH_ATTEMPTS: usize = 3;
+const UNPUBLISHED: &str = "local commits are not on the published head";
 
 fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
     let events = ctx.store.with(|s| {
@@ -156,13 +159,91 @@ fn missing(ctx: &LaneCtx<'_>, cwd: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-fn clean(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -> Result<()> {
+fn clean(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path, action: FlowAction) -> Result<FlowAction> {
+    unowned(&facts.entry, ctx.lanes, cwd)?;
+    if unpushed_commits(ctx.cfg, cwd, &pr.head_branch)? {
+        publish(ctx, facts, pr, cwd)
+    } else {
+        Ok(action)
+    }
+}
+
+fn unpublished(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -> Result<()> {
+    let cfg = ctx.cfg;
+    ensure!(
+        entry.pr_number == Some(pr.number)
+            && entry.lane.is_none()
+            && pr.same_repo
+            && pr.base_branch == cfg.integration
+            && !pr.draft
+            && pr.state.eq_ignore_ascii_case("open"),
+        "PR changed"
+    );
     unowned(entry, ctx.lanes, cwd)?;
     ensure!(
-        !unpushed_commits(ctx.cfg, cwd, &pr.head_branch)?,
-        "local commits are not on the published head"
+        matches!(state(ctx, cwd)?, State::Plain),
+        "pending merge or broken checkout"
+    );
+    ensure!(!is_dirty(cfg, cwd)?, "uncommitted local edits");
+    let git = |args: &[&str]| git_with_auth(cfg, args, Some(cwd));
+    let published = format!("refs/remotes/origin/{}", pr.head_branch);
+    ensure!(
+        git(&["symbolic-ref", "HEAD"])?.trim() == format!("refs/heads/{}", pr.head_branch)
+            && git(&["rev-parse", "--verify", &published])?.trim() == pr.head_sha,
+        "checkout or published head changed"
+    );
+    ensure!(
+        git(&["merge-base", "HEAD", &pr.head_sha])?.trim() == pr.head_sha,
+        "the branch diverged from the PR head"
+    );
+    let lanes = ["impl", "fix"].map(|role| crate::shed::default_lane_name(&entry.repo, entry.issue, role));
+    let ended = ctx
+        .store
+        .with(|s| {
+            ensure!(!s.has_open_ask(&entry.repo, entry.issue)?, "owner answer pending");
+            s.last_lane_end(&entry.repo, entry.issue, &lanes)
+        })?
+        .ok_or_else(|| anyhow!("no ended lane made them"))?;
+    ensure!(
+        unpushed_commit_times(cfg, cwd)?.iter().all(|&at| at <= ended),
+        "they are newer than the last lane"
     );
     Ok(())
+}
+
+fn publish(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> Result<FlowAction> {
+    let entry = &facts.entry;
+    unpublished(ctx, entry, pr, cwd).map_err(|err| anyhow!("{UNPUBLISHED} ({err})"))?;
+    let tried = ctx
+        .store
+        .with(|s| s.fix_attempts(&entry.repo, entry.issue, &pr.head_sha, PUBLISH))?;
+    ensure!(
+        tried < PUBLISH_ATTEMPTS,
+        "{UNPUBLISHED} after {tried} lanes were asked to push them"
+    );
+    let reason = format!(
+        "{PUBLISH} The last lane ended with local commits on top of the PR head that were never pushed. Review `git log {}..HEAD`, run the checks, fix any failure in new commits and push the branch. Never reset, rebase, amend, stash or discard this work. Stop if ownership or HEAD changes unexpectedly.",
+        pr.head_sha
+    );
+    Ok(fix_or_escalate(facts, pr, reason, "has unpushed local commits"))
+}
+
+fn uses_published_head(action: &FlowAction) -> bool {
+    matches!(
+        action,
+        FlowAction::RunChecks { .. }
+            | FlowAction::SpawnReview { .. }
+            | FlowAction::SpawnVerify { .. }
+            | FlowAction::Merge { .. }
+    )
+}
+
+fn stranded(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> bool {
+    !absent(cwd)
+        && facts.entry.workflow.pending_merge.is_none()
+        && matches!(inspect(ctx, &facts.entry, cwd), Ok(Some(false)))
+        && unpushed_commits(ctx.cfg, cwd, &pr.head_branch).unwrap_or(false)
+        && unpublished(ctx, &facts.entry, pr, cwd).is_ok()
 }
 
 pub(in crate::drive) fn route(
@@ -172,7 +253,8 @@ pub(in crate::drive) fn route(
     action: FlowAction,
 ) -> FlowAction {
     let Some(pr) = facts.pr.as_ref() else { return action };
-    if !matches!(action, FlowAction::Update { .. } | FlowAction::SpawnFix { .. }) {
+    let resets = matches!(action, FlowAction::Update { .. } | FlowAction::SpawnFix { .. });
+    if !resets && !uses_published_head(&action) {
         return action;
     }
     let Some(cwd) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, facts.entry.issue) else {
@@ -184,12 +266,19 @@ pub(in crate::drive) fn route(
             pr.number, pr.head_sha
         ),
     };
+    if !resets {
+        return if stranded(ctx, facts, pr, &cwd) {
+            publish(ctx, facts, pr, &cwd).unwrap_or_else(wait)
+        } else {
+            action
+        };
+    }
     if absent(&cwd) {
         return missing(ctx, &cwd, &pr.head_branch).map_or_else(wait, |()| action);
     }
     match inspect(ctx, &facts.entry, &cwd) {
         Ok(None) => return action,
-        Ok(Some(false)) => return clean(ctx, &facts.entry, pr, &cwd).map_or_else(wait, |()| action),
+        Ok(Some(false)) => return clean(ctx, facts, pr, &cwd, action).unwrap_or_else(wait),
         Ok(Some(true)) => {
             if let Err(err) = verify(ctx, &facts.entry, pr, &cwd) {
                 return wait(err);
@@ -229,10 +318,7 @@ pub(in crate::drive) fn settled(
         return Ok(());
     }
     unowned(entry, ctx.lanes, cwd)?;
-    ensure!(
-        !unpushed_commits(ctx.cfg, cwd, branch)?,
-        "local commits are not on the published head"
-    );
+    ensure!(!unpushed_commits(ctx.cfg, cwd, branch)?, UNPUBLISHED);
     ensure!(!clean || !is_dirty(ctx.cfg, cwd)?, "uncommitted local edits");
     Ok(())
 }
@@ -254,10 +340,15 @@ pub(in crate::drive) fn fix_checkout(
     report: &mut DriveReport,
 ) -> Result<Option<PathBuf>> {
     let existing = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue);
-    let checked = if reason.starts_with(RECOVER) {
+    let checked = if reason.starts_with(RECOVER) || reason.starts_with(PUBLISH) {
         let Some(cwd) = existing else { return Ok(None) };
+        let check = if reason.starts_with(PUBLISH) {
+            unpublished
+        } else {
+            verify
+        };
         pr.ok_or_else(|| anyhow!("missing PR"))
-            .and_then(|pr| verify(ctx, entry, pr, &cwd))
+            .and_then(|pr| check(ctx, entry, pr, &cwd))
             .map(|()| cwd)
     } else if let Err(err) = existing.map_or(Ok(()), |cwd| settled(ctx, entry, branch, &cwd, false)) {
         Err(err)
