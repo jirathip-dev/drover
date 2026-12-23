@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `batch_max` under `[repo.<name>]` checks and lands several reviewed PRs together, with one check on their combined
+  tree. A failed batch is split to find the PR that broke it, and only that PR gets a fix round. Off by default (see
+  [configuration](docs/configuration.md#batches-of-reviewed-pull-requests), #294).
 - Mirrors can set `nightly_tested_branch` when GitHub's default branch differs from the branch the scheduled
   nightly checks out. Mirror watch then reports and files those runs against the tested branch (#277).
 - A `v0.x.y` tag on a commit of `main` publishes a milestone release with the same files as `build-<sha7>` and notes

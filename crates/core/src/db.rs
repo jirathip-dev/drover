@@ -1,4 +1,5 @@
 mod apns;
+mod batch;
 pub(crate) mod outbound;
 
 use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
@@ -305,6 +306,7 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(apns::SCHEMA)?;
+        conn.execute_batch(batch::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {

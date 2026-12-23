@@ -100,6 +100,62 @@ no extra fetch. It never checks out a branch or changes a lane's index. A new he
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 
+## Batches of reviewed pull requests
+
+When checks are the slow part, several reviewed PRs can share one check run and land together:
+
+```toml
+[repo.my-repo]
+batch_max = 4   # most PRs in one batch; unset or 1 checks and lands every PR alone (the default)
+```
+
+`0` is refused. Any repo can set it, on any host. It has no effect while the repo has a `serial` lock.
+
+**Order.** With `batch_max` above 1, each PR is reviewed (and verified, when that role is on) at its own head
+before its first check. A PR body the lane left in `.drover/pr-body.md` is published before the review starts, so the
+reviewer reads the current one. Overlap holds and the update before review work as they do without batches.
+A PR that failed its own check is the exception: at that head the check runs again before the next review, and the PR
+joins no batch. A flaky failure can then clear, and a second one with nothing changed asks the owner.
+
+**Picking.** When the check worker is free, Drover takes the oldest reviews first, up to `batch_max` PRs. It never
+waits for more: one ready PR is checked and landed alone. A PR stays out while it is a draft, has an open ask,
+an unmet blocker, failed findings or a live lane, or when it needs a `[law]` or ratchet decision. No batch forms
+while landing is paused.
+
+**Checking.** Drover merges the picked heads onto the current integration branch in the scratch worktree
+`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own
+path. A failed run is repeated at least once, or `ci_flaky_retries` times if that is higher. Until its checks end,
+a batch gets the check worker before any other PR of the repo, also between the steps of a split and while it pauses
+after a host error. Once a batch check runs or has finished a step, a PR outside the batch waits to merge too, since
+that merge would void the work. The base and every member are compared again right before each check starts.
+
+**Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
+is posted on that commit only, never on a member's head. If the integration branch or a member changed since the
+stack was built, the batch is dissolved, and the PRs are stacked and checked again. Afterwards Drover marks each
+member merged, closes its issue and closes its PR. On a host that cannot close a PR (Anvil today) the PR is
+renamed `MERGED via #<batch PR>: …` instead.
+
+**Failing.** A failed batch is split in halves until one PR is found. Only that PR gets a fix round, with the log.
+The PRs below it land on their own passing check, and the ones above it join the next batch. A full disk, a
+missing gate log, a killed check or a result that could not be recorded counts as a host error. The same batch is
+checked again after a pause that starts at one minute and doubles. After five host errors in a row its PRs are
+checked one by one.
+
+A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
+unconfirmed merge, is retried with the same pauses and the same limit. Each try records `batch-error`, and
+`drover waiting` shows the reason. After the fifth, Drover first asks whether the batch PR merged after all. If not,
+it retires the batch PR and branch, and each member lands alone.
+
+`drover waiting` names the batch of each member, for example `checks running (in batch 0123456789ab with #7, #9)`.
+The events are `batch-planned`, `batch-checks-started`, `batch-checks-pass`, `batch-checks-fail`, `batch-error`,
+`batch-stale`, `batch-culprit`, `batch-dissolved`, `batch-landed` and `batch-tree-mismatch`. The last one means
+someone pushed to the integration branch in the moment of the merge, so the landed tree differs from the checked
+one. Hosts offer no merge that pins the base, so Drover compares the base right before the merge and the tree
+right after it.
+
+Setting it back to `1` dissolves a batch that has no batch PR yet, even one that has passed its check. The
+scratch worktree is kept for the next batch, and can be deleted while no batch check runs.
+
 ## Heavy build slots
 
 Repos with big builds (Rust, Xcode, Swift) can share a fleet-wide limit, so several of them never build at the

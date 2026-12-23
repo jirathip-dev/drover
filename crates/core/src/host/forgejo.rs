@@ -242,6 +242,15 @@ impl RepoHost for ForgejoHost {
         Ok(())
     }
 
+    fn close_pr(&self, pr_number: u64) -> Result<bool> {
+        let _: Value = self.request_json(
+            "PATCH",
+            &format!("/pulls/{pr_number}"),
+            Some(&json!({ "state": "closed" })),
+        )?;
+        Ok(true)
+    }
+
     fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
         let pr = self.get_pr(pr_number)?;
         if !pr.draft {

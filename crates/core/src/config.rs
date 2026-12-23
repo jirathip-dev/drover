@@ -529,6 +529,9 @@ pub struct RepoConfig {
     pub mirror: Vec<MirrorConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub batch_mirrors: bool,
+    /// Most reviewed PRs checked and landed together. Unset or `1` checks and lands each PR alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_ci: Option<crate::outbound::Route>,
     #[serde(default)]
@@ -615,6 +618,7 @@ impl Default for RepoConfig {
             host_tools_skip: Vec::new(),
             mirror: Vec::new(),
             batch_mirrors: false,
+            batch_max: None,
             outbound_ci: None,
             local_nightly: false,
             nightly_cmd: None,
@@ -642,6 +646,10 @@ impl Default for RepoConfig {
 impl RepoConfig {
     pub(crate) fn role_enabled(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
+    }
+
+    pub(crate) fn batch_limit(&self) -> Option<usize> {
+        self.batch_max.filter(|n| *n > 1 && self.serial.is_empty())
     }
 
     pub(crate) fn prefer_open_prs(&self) -> bool {
@@ -835,6 +843,9 @@ impl Config {
             }
             if let Some(route) = &r.outbound_ci {
                 route.validate(r)?;
+            }
+            if r.batch_max == Some(0) {
+                anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
             }
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }

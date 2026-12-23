@@ -393,6 +393,9 @@ pub struct WorkflowState {
     pub pr_head_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_merge: Option<PendingMerge>,
+    /// What a batch learned about one head: it takes its own check, and may need a fix round first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_mark: Option<BatchMark>,
     /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_branch: Option<String>,
@@ -421,6 +424,10 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 impl WorkflowState {
+    pub(crate) fn failed_own_check(&self, pr: &HostPr) -> bool {
+        self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
+    }
+
     pub(crate) fn clear_impl_retry(&mut self) {
         self.impl_attempts = 0;
         self.impl_retry_after = None;
@@ -478,6 +485,27 @@ pub struct SpikeState {
     /// Issues filed so far by a promote, so a retried promote never files one twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filed: Vec<u64>,
+}
+
+/// This `head` leaves batches alone; `failed` names the batch whose red check it caused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchMark {
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+impl BatchMark {
+    pub(crate) fn alone(head: &str) -> Self {
+        Self {
+            head: head.to_string(),
+            failed: None,
+        }
+    }
+
+    pub(crate) fn failed_at(&self, head: &str) -> Option<&str> {
+        self.failed.as_deref().filter(|_| self.head == head)
+    }
 }
 
 /// Merging the integration branch into the PR at `head` conflicted in `files`.

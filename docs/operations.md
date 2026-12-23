@@ -33,6 +33,8 @@ land eligible PRs. A heavy check keeps its existing build or overflow allowance.
 Manual drives still run their own checks inline when the worker is free.
 
 During a run, the issue shows `checks running`. Other local checks can show `waiting for local check worker`.
+With `batch_max` set, a PR in a batch also shows the batch and its other issues, such as
+`checks running (in batch 0123456789ab with #7, #9)` ([configuration](configuration.md#batches-of-reviewed-pull-requests)).
 The daemon and other Drover processes share an advisory lock next to the state database. They leave the
 reserved checkout alone. Housekeeping scans disk usage, deletes files and recounts after each batch without holding
 the drive lock. Before removing a checkout it checks live lanes and the current CI reservation again.

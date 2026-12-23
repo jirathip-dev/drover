@@ -844,6 +844,7 @@ fn fork_pr_is_rejected_by_adoption_auto_adopt_and_decide() -> Result<()> {
             verify: false,
             behind: false,
             overlap: None,
+            review_first: false,
             now: 0,
         },
         true,

@@ -1905,8 +1905,8 @@ impl DroverService {
             turn.checking.clone_from(&active);
             turn.retry_cursor = self.ci.retry_cursor(name);
             let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
-            if let (Some(svc), Some(check)) = (daemon, turn.request.take()) {
-                match svc.launch_check(check, cfg, actor, &mut budget.heavy) {
+            if let (Some(svc), Some(work)) = (daemon, turn.request.take()) {
+                match svc.launch_check(work, cfg, actor, &mut budget.heavy) {
                     Ok(claim) => active = Some(claim),
                     Err(err) => rep = Err(err),
                 }
@@ -2315,12 +2315,7 @@ impl DroverService {
     fn checking_paths(&self) -> Option<Vec<PathBuf>> {
         let claim = self.ci.current().ok()?;
         let work_dir = &self.read_cfg().ok()?.work_dir;
-        Some(
-            claim
-                .map(|c| work_dir.join(&c.repo).join(format!("issue-{}", c.issue)))
-                .into_iter()
-                .collect(),
-        )
+        Some(claim.map(|c| c.checkout(work_dir)).into_iter().collect())
     }
 
     fn housekeep_with_budget_and_hook(
@@ -4373,6 +4368,12 @@ pub(crate) fn validate_pr_for_adoption(repo: &str, cfg: &RepoConfig, issue: u64,
             cfg.integration
         ));
     }
+    if crate::drive::batch::is_batch_leftover(pr) {
+        return Err(anyhow!(
+            "{repo} PR #{} belongs to a batch and cannot be adopted",
+            pr.number
+        ));
+    }
     if pr.head_branch.starts_with(crate::spike::SPIKE_BRANCH_PREFIX) {
         return Err(anyhow!(
             "{repo} PR #{} is on spike branch `{}` and cannot be adopted as a normal PR",
@@ -4400,8 +4401,9 @@ fn collect_external_prs(
         .iter()
         .filter(|pr| {
             pr.state.eq_ignore_ascii_case("open")
-                && !tracked_prs.contains(&pr.number)
-                && !(pr.same_repo && tracked_branches.contains(&pr.head_branch))
+                && !(crate::drive::batch::is_batch_leftover(pr)
+                    || tracked_prs.contains(&pr.number)
+                    || pr.same_repo && tracked_branches.contains(&pr.head_branch))
         })
         .map(|pr| ExternalPrInfo {
             number: pr.number,

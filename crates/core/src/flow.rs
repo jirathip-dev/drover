@@ -27,8 +27,17 @@ pub struct IssueFacts {
     pub behind: bool,
     /// An earlier-queued open PR touches the same files and `serialize_overlaps` is on.
     pub overlap: Option<Overlap>,
+    /// `batch_max` is on: reviews come before the first check, so reviewed PRs can share one.
+    pub review_first: bool,
     /// Current unix timestamp (seconds) used to evaluate pre-PR impl retry backoff deterministically.
     pub now: i64,
+}
+
+impl IssueFacts {
+    pub(crate) fn reviews_first(&self) -> bool {
+        let failed = |pr| self.entry.workflow.failed_own_check(pr);
+        self.review_first && !self.pr.as_ref().is_some_and(failed)
+    }
 }
 
 /// An earlier-queued open PR that changes some of the same files as this one.
@@ -285,6 +294,9 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             &format!("conflicts with `origin/{}` in {files}", facts.integration),
         );
     }
+    if let Some(batch) = e.workflow.batch_mark.as_ref().and_then(|m| m.failed_at(&pr.head_sha)) {
+        return checks_failed(facts, pr, format!("checks failed in batch {batch}"));
+    }
     if !pr.mergeable {
         return fix_or_escalate(
             facts,
@@ -303,7 +315,7 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                 reason: format!("PR #{} checks pending", pr.number),
             };
         }
-        CheckState::None => {
+        CheckState::None if !facts.reviews_first() => {
             return FlowAction::RunChecks {
                 pr_number: pr.number,
                 head_sha: pr.head_sha.clone(),
@@ -324,23 +336,9 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                     options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
                 };
             }
-            return match round_outcome(e.round, facts.max_rounds) {
-                RoundOutcome::Escalate => FlowAction::EscalateAsk {
-                    question: format!(
-                        "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
-                        e.repo, e.issue, pr.number, e.round
-                    ),
-                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
-                },
-                RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-                    pr_number: pr.number,
-                    head_sha: pr.head_sha.clone(),
-                    next_round,
-                    reason: "checks failed".into(),
-                },
-            };
+            return checks_failed(facts, pr, "checks failed".into());
         }
-        CheckState::Pass => {}
+        CheckState::None | CheckState::Pass => {}
     }
 
     let Ok(head) = Sha::from_str(&pr.head_sha) else {
@@ -401,8 +399,31 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                 },
             }
         }
+        Err(Refused::CiNotGreen) if facts.checks == CheckState::None => FlowAction::RunChecks {
+            pr_number: pr.number,
+            head_sha: pr.head_sha.clone(),
+        },
         Err(Refused::CiNotGreen | Refused::NotOurRevert | Refused::RevertNotGreen) => FlowAction::Wait {
             reason: "checks not green".into(),
+        },
+    }
+}
+
+fn checks_failed(facts: &IssueFacts, pr: &HostPr, reason: String) -> FlowAction {
+    let e = &facts.entry;
+    match round_outcome(e.round, facts.max_rounds) {
+        RoundOutcome::Escalate => FlowAction::EscalateAsk {
+            question: format!(
+                "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
+                e.repo, e.issue, pr.number, e.round
+            ),
+            options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
+        },
+        RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
+            pr_number: pr.number,
+            head_sha: pr.head_sha.clone(),
+            next_round,
+            reason,
         },
     }
 }
@@ -442,7 +463,11 @@ fn before_review_lane(facts: &IssueFacts, pr: &HostPr) -> Option<FlowAction> {
     if !needs_review {
         return None;
     }
-    if let Some(o) = facts.overlap.as_ref().filter(|_| facts.checks == CheckState::Pass) {
+    if let Some(o) = facts
+        .overlap
+        .as_ref()
+        .filter(|_| facts.checks == CheckState::Pass || facts.reviews_first())
+    {
         return Some(FlowAction::Wait {
             reason: overlap_wait_reason(o),
         });
@@ -593,13 +618,39 @@ fn parse_verdict(at: Option<&str>, verdict: Option<&str>, stage: u8) -> Option<V
 }
 
 fn stage_verdicts(facts: &IssueFacts) -> Vec<Verdict> {
-    let e = &facts.entry;
+    entry_verdicts(&facts.entry, facts.verify)
+}
+
+pub(crate) fn batch_grant(
+    entry: &QueueEntry,
+    reviewed: &str,
+    batch_head: &str,
+    integration: &str,
+    verify: bool,
+    checked: bool,
+) -> Result<MayMerge, Refused> {
+    let parse = |sha: &str| Sha::from_str(sha).map_err(|()| Refused::NoVerdict);
+    let updates = [parse(reviewed)?];
+    grant(&Facts {
+        base: integration.as_bytes(),
+        integration: integration.as_bytes(),
+        head: parse(batch_head)?,
+        evidence: Evidence::Reviewed {
+            updates: &updates,
+            verdicts: &entry_verdicts(entry, verify),
+            stages: if verify { 2 } else { 1 },
+            ci_green: checked,
+        },
+    })
+}
+
+fn entry_verdicts(e: &QueueEntry, verify: bool) -> Vec<Verdict> {
     let review = parse_verdict(e.head_sha.as_deref(), e.last_verdict.as_deref(), REVIEW_STAGE);
     let verify = e
         .workflow
         .verify
         .as_ref()
-        .filter(|_| facts.verify)
+        .filter(|_| verify)
         .and_then(|v| parse_verdict(Some(&v.sha), Some(if v.pass { "PASS" } else { "FAIL" }), VERIFY_STAGE));
     review.into_iter().chain(verify).collect()
 }

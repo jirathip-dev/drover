@@ -176,6 +176,8 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::remote_head` — The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
 
+- `WorktreeManager::batch_tree` — Scratch worktree operations for `batch_max`. Default: none, so every PR is checked alone.
+
 - `WorktreeManager::issue_worktree` — Existing local worktree path for `issue`, if known, without running git or network commands.
 
 - `WorktreeManager::delete_branch` — Delete remote branch `branch`. A branch that is already gone is fine. Default: nothing to do.
@@ -193,6 +195,42 @@ Strictly match an OPEN same-repo PR to an issue:
 2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
 4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
+
+## [`crates/core/src/drive/batch.rs`](../crates/core/src/drive/batch.rs)
+
+- A pass belongs to the exact commit the check ran on. It is recorded on the batch commit and on no member head,
+  and it is void once the integration branch or any member's PR, head, verdict, ask or blocker changes.
+- The merge grant is asked for every member, with that member's verdicts carried from its reviewed head to the
+  batch commit. One missing or failed verdict refuses the whole batch.
+- The batch row is saved before each outside effect: with its PR number before the merge, and with every member's
+  `merged` event in the transaction that ends the landing. A restart asks the host whether the batch PR merged
+  before it does anything else.
+- A dissolved batch that had passed its check is kept until its PR and branch are retired. If the host merged it after all, its
+  members are finished as landed.
+- Finishing a member on the host repeats until it works. It never blocks the next batch.
+- While a batch needs a check or pauses after a host error, no other PR of the repo gets the check worker.
+- Errors of a check and of a landing step share one count, pause and limit. At the limit the batch dissolves and its
+  members go alone, but never before the host was asked whether the batch PR merged.
+- A PR body published while a batch forms is the body every later step of that turn uses, so a PR left out of the batch
+  is checked with it.
+- A host error never counts as a failed check. Exit codes of a killed process, a missing worktree, and full-disk or
+  missing gate log lines in the output are host errors.
+- `WorkflowState::batch_mark` holds for one head: that head is checked alone, and `failed` also asks for a fix
+  round. The fix round clears `failed`.
+- `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
+  and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+- Batch branches and PRs titled `MERGED via #` are never adopted, and are not listed as external PRs.
+
+- `Batch::good` and `Batch::bad` count members from the front: the first `good` passed together, the first `bad`
+  failed together.
+
+**`BatchTree`**
+
+- `BatchTree::base` — The integration branch's current commit on the host, fetched and present locally.
+- `BatchTree::checkout` — Resets the scratch worktree. Ignored build output is kept, everything else is dropped.
+- `BatchTree::merge` — `None`: the head conflicts, or the checkout already holds it.
+- `BatchTree::push` — Refuses to move a branch that exists at another commit.
+- `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
 
 ## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
 
@@ -356,6 +394,7 @@ Edit PR `pr_number` in one request: its title when `title` is given, its body wh
 given is not sent, so the host keeps it as it is.
 
 - `RepoHost::mark_pr_ready` — Mark a draft PR ready for review on the host.
+- `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
 
 ## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
 

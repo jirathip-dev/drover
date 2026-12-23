@@ -252,6 +252,12 @@ impl RepoHost for GithubHost {
         Ok(())
     }
 
+    fn close_pr(&self, pr_number: u64) -> Result<bool> {
+        let n = pr_number.to_string();
+        let _ = Self::gh(&["pr", "close", &n, "-R", &self.slug])?;
+        Ok(true)
+    }
+
     fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
         let n = pr_number.to_string();
         let _ = Self::gh(&["pr", "ready", &n, "-R", &self.slug])?;

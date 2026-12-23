@@ -1,0 +1,233 @@
+use super::{numbers, release, short, show, Batch, BatchCtx, Member, Phase};
+use crate::drive::{checks, is_lane_live_for_entry, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot};
+use crate::flow::{decide, FlowAction};
+use crate::model::{CheckState, HostPr, QueueEntry};
+use crate::ratchet::check::Pr;
+use anyhow::Result;
+use serde_json::json;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(crate) struct Pool<'a> {
+    pub(crate) limit: usize,
+    pub(crate) lanes_known: bool,
+    pub(crate) lanes: &'a HashMap<String, LaneInfo>,
+    pub(crate) done: &'a HashSet<u64>,
+    pub(crate) verify: bool,
+}
+
+struct Candidate {
+    entry: QueueEntry,
+    pr: HostPr,
+    reviewed: i64,
+}
+
+impl BatchCtx<'_> {
+    fn candidate(&self, issue: u64, pool: &Pool<'_>, prs: &mut PrSnapshot<'_>) -> Result<Option<Candidate>> {
+        let store = self.lane.store;
+        let Some((entry, open_ask)) = store.with(|s| s.queue_get_with_open_ask(self.repo(), issue))? else {
+            return Ok(None);
+        };
+        let Some(pr) = entry.pr_number.and_then(|n| prs.lookup_tracked_pr(n).ok()) else {
+            return Ok(None);
+        };
+        let alone = entry
+            .workflow
+            .batch_mark
+            .as_ref()
+            .is_some_and(|m| m.head == pr.head_sha);
+        let foreign = pr.issue.is_some_and(|n| n != issue);
+        if open_ask || alone || foreign || checks::is_errored(&entry) || pr.base_branch != self.cfg().integration {
+            return Ok(None);
+        }
+        let facts = IssueFacts {
+            pr: Some(pr.clone()),
+            checks: pr_body::status(self.cfg(), self.host, self.worktrees, &entry, &pr, !pool.lanes_known),
+            lane_live: is_lane_live_for_entry(&entry, pool.lanes_known, pool.lanes),
+            open_ask,
+            integration: self.cfg().integration.clone(),
+            max_rounds: self.cfg().max_rounds,
+            pre_impl: None,
+            verify: pool.verify,
+            behind: false,
+            overlap: None,
+            review_first: true,
+            now: 0,
+            entry,
+        };
+        if facts.checks != CheckState::None
+            || !facts.reviews_first()
+            || !matches!(decide(&facts, false, pool.done), FlowAction::RunChecks { .. })
+        {
+            return Ok(None);
+        }
+        let reviewed = store
+            .with(|s| s.last_verdict_seq(self.repo(), issue))?
+            .unwrap_or(i64::MAX);
+        Ok(Some(Candidate {
+            entry: facts.entry,
+            pr,
+            reviewed,
+        }))
+    }
+
+    fn needs_decision(&self, candidate: &Candidate) -> Result<bool> {
+        let head = &candidate.pr.head_sha;
+        let cwd = self.tree()?.checkout(self.repo(), self.cfg(), head)?;
+        let store = self.lane.store;
+        let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, self.repo()))?;
+        let mut lab = self.worktrees.ratchet_lab(self.cfg(), &cwd, bugs);
+        let pr = Pr {
+            repo: self.repo(),
+            issue: candidate.entry.issue,
+            head_sha: head,
+            body: &candidate.pr.body,
+        };
+        crate::ratchet::check::applies(store, &pr, lab.as_deref_mut())
+    }
+
+    fn publish_body(&self, candidate: &mut Candidate, prs: &mut PrSnapshot<'_>, report: &mut DriveReport) {
+        let Candidate { entry, pr, .. } = candidate;
+        let cwd = self.worktrees.issue_worktree(self.repo(), self.cfg(), entry.issue);
+        if let Some(cwd) = cwd.filter(|p| p.is_dir()) {
+            prs.publish_body(self.lane, &cwd, entry, pr, self.actor, report);
+        }
+    }
+
+    fn stack(
+        &self,
+        base: &str,
+        picked: Vec<Candidate>,
+        limit: usize,
+        prs: &mut PrSnapshot<'_>,
+        report: &mut DriveReport,
+    ) -> Result<Stack> {
+        let mut stack = Stack::default();
+        let mut at = base.to_string();
+        for mut c in picked {
+            if stack.members.len() >= limit {
+                break;
+            }
+            self.publish_body(&mut c, prs, report);
+            let issue = c.entry.issue;
+            let branch = c.pr.head_branch.clone();
+            let mut member = Member {
+                issue,
+                pr: c.pr.number,
+                head: c.pr.head_sha.clone(),
+                branch,
+                title: c.entry.title.clone().unwrap_or_else(|| c.pr.title.clone()),
+                body: c.pr.body.clone(),
+                commit: String::new(),
+                commented: false,
+                close_failed: false,
+                done: false,
+            };
+            if self.needs_decision(&c)? {
+                stack.alone.push((member, "it needs a [law] or ratchet decision"));
+                continue;
+            }
+            let tree = self.tree()?;
+            let cwd = tree.checkout(self.repo(), self.cfg(), &at)?;
+            let message = format!("Merge PR #{} from {}", member.pr, member.branch);
+            match tree.merge(self.cfg(), &cwd, &member.head, &message)? {
+                Some(commit) => {
+                    at.clone_from(&commit);
+                    member.commit = commit;
+                    stack.members.push(member);
+                }
+                None if stack.members.is_empty() => stack
+                    .alone
+                    .push((member, "it does not merge into the integration branch")),
+                None => stack.later.push((member, "it conflicts with an earlier member")),
+            }
+        }
+        Ok(stack)
+    }
+
+    pub(crate) fn form(
+        &self,
+        issue: u64,
+        peers: &VecDeque<u64>,
+        pool: &Pool<'_>,
+        prs: &mut PrSnapshot<'_>,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        let store = self.lane.store;
+        if self.worktrees.batch_tree().is_none() || store.with(|s| s.land_hold_for(self.repo()))?.is_some() {
+            return Ok(false);
+        }
+        let Some(first) = self.candidate(issue, pool, prs)? else {
+            return Ok(false);
+        };
+        let mut picked = vec![first];
+        for peer in peers.iter().filter(|n| **n != issue) {
+            picked.extend(self.candidate(*peer, pool, prs)?);
+        }
+        if picked.len() < 2 {
+            return Ok(false);
+        }
+        picked.sort_by_key(|c| (c.reviewed, c.entry.position, c.entry.issue));
+        let base = self.tree()?.base(self.repo(), self.cfg())?;
+        let stack = self.stack(&base, picked, pool.limit, prs, report)?;
+        let alone: Vec<Member> = stack.alone.iter().map(|(m, _)| m.clone()).collect();
+        self.tx(|s| release(s, self.repo(), &alone, true))?;
+        let Some(top) = stack.members.last().filter(|_| stack.members.len() > 1) else {
+            return Ok(true);
+        };
+        if self
+            .check_command(&self.tree()?.checkout(self.repo(), self.cfg(), &top.commit)?)
+            .is_none()
+        {
+            return Ok(true);
+        }
+        let batch = Batch {
+            repo: self.repo().to_string(),
+            id: short(&top.commit).to_string(),
+            base,
+            phase: Phase::Checking,
+            good: 0,
+            bad: None,
+            log: String::new(),
+            pr: None,
+            errors: 0,
+            retry_at: 0,
+            tree_checked: false,
+            members: stack.members.clone(),
+        };
+        self.save_new(&batch, &stack)?;
+        report.actions.push(format!(
+            "{}: batch {} holds {}",
+            self.repo(),
+            batch.id,
+            numbers(batch.members.iter().map(|m| m.issue))
+        ));
+        Ok(true)
+    }
+
+    fn save_new(&self, batch: &Batch, stack: &Stack) -> Result<()> {
+        let members: Vec<_> = batch
+            .members
+            .iter()
+            .map(|m| json!({"issue": m.issue, "pr": m.pr, "head_sha": m.head}))
+            .collect();
+        let left_out: Vec<_> = stack
+            .alone
+            .iter()
+            .chain(&stack.later)
+            .map(|(m, why)| json!({"issue": m.issue, "pr": m.pr, "reason": why}))
+            .collect();
+        let data = json!({"batch": batch.id, "base_sha": batch.base, "members": members, "left_out": left_out});
+        self.tx(|s| {
+            s.batch_put(batch)?;
+            show(s, batch, checks::WORKER_WAIT)?;
+            self.event(s, None, "batch-planned", &data)
+        })
+    }
+}
+
+#[derive(Default)]
+struct Stack {
+    members: Vec<Member>,
+    alone: Vec<(Member, &'static str)>,
+    later: Vec<(Member, &'static str)>,
+}

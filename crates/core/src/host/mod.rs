@@ -52,6 +52,9 @@ pub trait RepoHost: Send + Sync {
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr>;
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()>;
     fn mark_pr_ready(&self, pr_number: u64) -> Result<()>;
+    fn close_pr(&self, _pr_number: u64) -> Result<bool> {
+        Ok(false)
+    }
     fn pr_diff(&self, number: u64) -> Result<String>;
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;

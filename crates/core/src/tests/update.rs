@@ -132,6 +132,7 @@ impl Case {
                 verify: self.verify,
                 behind: self.behind,
                 overlap: self.overlap.clone(),
+                review_first: false,
                 now: 0,
             },
             true,

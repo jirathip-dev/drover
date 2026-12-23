@@ -1,6 +1,7 @@
 use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
 use crate::db::ExpectedPrState;
-use crate::drive::checks::{Check, Reservation};
+use crate::drive::batch::{BatchCheck, Verdict};
+use crate::drive::checks::{Check, Reservation, Work};
 use crate::lockfile::{self, LockGuard, Mode};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
@@ -156,47 +157,92 @@ impl DroverService {
 
     pub(super) fn launch_check(
         self: &Arc<Self>,
-        check: Check,
+        work: Work,
         cfg: &RepoConfig,
         actor: &str,
         slots: &mut crate::heavy::HeavySlots,
     ) -> Result<Reservation> {
-        let claim = Reservation::new(&check, cfg);
+        let claim = work.reservation(cfg);
         let lease = Lease {
             file: self.ci.claim(claim.clone())?,
             svc: Arc::clone(self),
             wake: false,
         };
-        if check.retry {
-            self.ci.record_retry(&claim.repo, claim.issue);
-        }
+        let (issue, kind, data) = match &work {
+            Work::Pr(check) => {
+                if check.retry {
+                    self.ci.record_retry(&claim.repo, claim.issue);
+                }
+                let data = json!({"pr": check.pr, "head_sha": check.head});
+                (Some(claim.issue), "checks-started", data)
+            }
+            Work::Batch(check) => (None, "batch-checks-started", check.event()),
+        };
         let actor = actor.to_string();
         let cfg = cfg.clone();
-        let repo = check.entry.repo.clone();
-        let issue = check.entry.issue;
-        self.append_event(
-            &repo,
-            Some(issue),
-            "checks-started",
-            &actor,
-            &json!({"pr":check.pr, "head_sha": check.head}),
-        )?;
+        self.append_event(&claim.repo, issue, kind, &actor, &data)?;
         std::thread::Builder::new().name("drover-ci".into()).spawn(move || {
             let mut lease = lease;
-            let svc = &lease.svc;
-            let marker = check.marker();
-            match svc.complete_check(check, &cfg, &actor) {
-                Ok(wake) => lease.wake = wake,
-                Err(err) => {
-                    let error = cfg.scrub(&format!("{err:#}"));
-                    drop(marker.record_error(svc.store_access(), &error));
-                    drop(svc.append_event(&repo, Some(issue), "checks-error", &actor, &json!({"error": error})));
-                }
-            }
+            lease.wake = match work {
+                Work::Pr(check) => lease.svc.finish_check(*check, &cfg, &actor),
+                Work::Batch(check) => lease.svc.finish_batch_check(&check, &cfg, &actor),
+            };
             drop(lease);
         })?;
         claim.account(slots);
         Ok(claim)
+    }
+
+    fn finish_check(&self, check: Check, cfg: &RepoConfig, actor: &str) -> bool {
+        let marker = check.marker();
+        let (repo, issue) = (check.entry.repo.clone(), check.entry.issue);
+        match self.complete_check(check, cfg, actor) {
+            Ok(wake) => wake,
+            Err(err) => {
+                let error = cfg.scrub(&format!("{err:#}"));
+                drop(marker.record_error(self.store_access(), &error));
+                drop(self.append_event(&repo, Some(issue), "checks-error", actor, &json!({"error": error})));
+                false
+            }
+        }
+    }
+
+    fn finish_batch_check(&self, check: &BatchCheck, cfg: &RepoConfig, actor: &str) -> bool {
+        match self.complete_batch_check(check, cfg, actor) {
+            Ok(wake) => wake,
+            Err(err) => {
+                let error = cfg.scrub(&format!("{err:#}"));
+                let counted = check.publish(Verdict::HostError(error.clone()), self.store_access(), actor);
+                if !matches!(counted, Ok(true)) {
+                    drop(self.append_event(&check.repo, None, "batch-error", actor, &json!({"error": error})));
+                }
+                false
+            }
+        }
+    }
+
+    fn complete_batch_check(&self, check: &BatchCheck, cfg: &RepoConfig, actor: &str) -> Result<bool> {
+        let store = self.store_access();
+        let verdict = match check.run(cfg, self.worktrees.as_ref(), Duration::from_secs(15)) {
+            Ok(Some(verdict)) => verdict,
+            Ok(None) => {
+                check.defer_capacity(store)?;
+                return Ok(false);
+            }
+            Err(err) => Verdict::HostError(cfg.scrub(&format!("{err:#}"))),
+        };
+        let _guard = self
+            .drive_lock
+            .as_deref()
+            .map(|p| lockfile::acquire(p, Mode::Exclusive))
+            .transpose()?;
+        let live = self.read_cfg()?;
+        if serde_json::to_value(live.repo(&check.repo)?)? != serde_json::to_value(cfg)? {
+            self.append_event(&check.repo, None, "batch-stale", actor, &check.event())?;
+            return Ok(true);
+        }
+        check.publish(verdict, store, actor)?;
+        Ok(true)
     }
 
     fn complete_check(&self, check: Check, cfg: &RepoConfig, actor: &str) -> Result<bool> {

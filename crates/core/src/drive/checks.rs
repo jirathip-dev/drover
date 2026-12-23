@@ -1,3 +1,4 @@
+use super::batch::BatchCheck;
 use super::{
     file_har_findings_for_drive, record_failed_head, record_findings, DriveReport, ExpectedPrState, RepoHost, Store,
     StoreAccess, WorktreeManager,
@@ -18,6 +19,8 @@ pub(crate) struct Reservation {
     head: String,
     heavy: bool,
     overflow: bool,
+    #[serde(default)]
+    batch: bool,
 }
 
 impl Reservation {
@@ -30,11 +33,43 @@ impl Reservation {
             head: check.head.clone(),
             heavy: cfg.heavy && cfg.command_pool.is_none(),
             overflow: check.overflow,
+            batch: false,
+        }
+    }
+
+    pub(crate) fn batch(check: &BatchCheck, cfg: &RepoConfig) -> Self {
+        Self {
+            repo: check.repo.clone(),
+            issue: check.lead,
+            pr: 0,
+            branch: String::new(),
+            head: check.head.clone(),
+            heavy: cfg.heavy && cfg.command_pool.is_none(),
+            overflow: check.overflow,
+            batch: true,
+        }
+    }
+
+    pub(super) fn holds(&self, repo: &str, issue: u64) -> bool {
+        !self.batch && self.repo == repo && self.issue == issue
+    }
+
+    pub(super) fn runs_batch(&self, repo: &str, batch: &super::batch::Batch) -> bool {
+        self.batch && self.repo == repo && batch.members.iter().any(|m| m.commit == self.head)
+    }
+
+    pub(crate) fn checkout(&self, work_dir: &Path) -> PathBuf {
+        let repo = work_dir.join(&self.repo);
+        if self.batch {
+            repo.join(super::batch::DIR)
+        } else {
+            repo.join(format!("issue-{}", self.issue))
         }
     }
 
     pub(super) fn owns(&self, entry: &QueueEntry, pr: Option<&crate::model::HostPr>) -> bool {
-        self.repo == entry.repo
+        !self.batch
+            && self.repo == entry.repo
             && (entry.issue == self.issue
                 || entry.pr_number == Some(self.pr)
                 || pr.is_some_and(|p| p.head_branch == self.branch || p.head_sha == self.head))
@@ -118,6 +153,42 @@ pub(super) fn wait(
         store.with(|s| s.queue_save_drive_expected(entry, expected))?;
     }
     Ok(())
+}
+
+pub(super) fn gate_invocation(
+    cfg: &RepoConfig,
+    configured: &str,
+    head: &str,
+    body_file: impl FnOnce() -> &'static str,
+) -> String {
+    let command = super::pr_body::gate_command(cfg, configured);
+    let wrapper = crate::needs::gatekeeper_check_cmd();
+    let gate = command.starts_with(&wrapper) || command.starts_with("gatekeeper check");
+    if !gate || command.contains("--pr-body") {
+        return command;
+    }
+    let body = body_file();
+    let head = head.replace('\'', "");
+    let base = if command.contains("--base") {
+        String::new()
+    } else {
+        format!(" --base 'origin/{}'", cfg.integration.replace('\'', ""))
+    };
+    format!("GATEKEEPER_HEAD='{head}' {command}{base} --pr-body {body}")
+}
+
+pub(crate) enum Work {
+    Pr(Box<Check>),
+    Batch(BatchCheck),
+}
+
+impl Work {
+    pub(crate) fn reservation(&self, cfg: &RepoConfig) -> Reservation {
+        match self {
+            Self::Pr(check) => Reservation::new(check, cfg),
+            Self::Batch(check) => Reservation::batch(check, cfg),
+        }
+    }
 }
 
 pub(crate) struct Check {
