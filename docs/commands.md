@@ -167,6 +167,13 @@ A job failure, missing evidence or a response larger than
 the inspection limit follows the normal bug workflow. Drover checks up to 100 jobs per attempt,
 four cancelled jobs and 100 annotations per cancelled job.
 
+### Trusted nightly runs
+
+The `nightly` watch reads only `schedule` and `workflow_dispatch` runs, because a pull request from a fork can
+reuse the names of the mirrored branch and the workflow file. The run's commit must also be on that branch in the
+local bare clone. `drover mirror-watch` reports `untrusted` for the newest run whose commit is not, and uses the
+newest run that passes. Issue titles name the configured workflow file, never the name the run gives itself.
+
 ### Tested snapshots
 
 `drover promote REPO` reads the local Anvil forge and GitHub Actions. It reports the latest fully

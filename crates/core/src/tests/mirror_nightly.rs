@@ -1,9 +1,10 @@
-use super::{demo_mirror, demo_service};
+use super::{demo_mirror, demo_service, git, tagged_bare_repo};
 use crate::config::{MirrorConfig, RepoConfig};
 use crate::mirror_watch::{watch_mirrors, GhRunner};
 use crate::service::DroverService;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 const DONE: i64 = 1_797_674_400;
 
@@ -35,14 +36,51 @@ fn repo(local_nightly: bool, watch: &str) -> RepoConfig {
     }
 }
 
-fn observe(svc: &DroverService, branch: &'static str, attempt: u64, conclusion: &str, done: &str) -> Result<()> {
-    let run = json!({"databaseId": 70, "attempt": attempt, "workflowName": "nightly", "status": "completed",
-        "conclusion": conclusion, "updatedAt": done});
-    for _ in 0..2 {
-        let reports = watch_mirrors(svc, &Nightly(branch, run.clone()), Some("demo"), "test")?;
-        assert!(reports.iter().all(|r| r.status != "error"), "{reports:?}");
+struct Mirrored {
+    svc: DroverService,
+    root: PathBuf,
+    bare: PathBuf,
+}
+
+impl Drop for Mirrored {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.root));
     }
-    Ok(())
+}
+
+impl Mirrored {
+    fn new() -> Result<Self> {
+        let (root, bare, _) = tagged_bare_repo()?;
+        git(&bare, &["branch", "staging", "main"])?;
+        let (svc, _, _) = demo_service(RepoConfig {
+            clone_url: Some(bare.to_string_lossy().into_owned()),
+            ..repo(false, "nightly")
+        })?;
+        Ok(Self { svc, root, bare })
+    }
+
+    fn observe(&self, branch: &'static str, attempt: u64, conclusion: &str, done: &str) -> Result<()> {
+        self.observe_from("schedule", "main", branch, attempt, conclusion, done)
+    }
+
+    fn observe_from(
+        &self,
+        event: &str,
+        commit: &str,
+        branch: &'static str,
+        attempt: u64,
+        conclusion: &str,
+        done: &str,
+    ) -> Result<()> {
+        let run = json!({"databaseId": 70, "attempt": attempt, "workflowName": "nightly", "event": event,
+            "status": "completed", "conclusion": conclusion, "updatedAt": done,
+            "headSha": git(&self.bare, &["rev-parse", commit])?});
+        for _ in 0..2 {
+            let reports = watch_mirrors(&self.svc, &Nightly(branch, run.clone()), Some("demo"), "test")?;
+            assert!(reports.iter().all(|r| r.status != "error"), "{reports:?}");
+        }
+        Ok(())
+    }
 }
 
 fn shown(svc: &DroverService) -> Result<Shown> {
@@ -58,13 +96,14 @@ fn mirrored(status: &str, at: i64, summary: &str) -> Shown {
 
 #[test]
 fn mirror_nightly_shows_the_newest_attempt_across_branches_and_records_each_once() -> Result<()> {
-    let (svc, _, _) = demo_service(repo(false, "nightly"))?;
-    assert_eq!(shown(&svc)?, ("never".into(), None, None, None));
-    observe(&svc, "main", 1, "failure", "2026-12-19T10:00:00Z")?;
-    assert_eq!(shown(&svc)?, mirrored("failed", DONE, "o/r run 70: failure on main"));
-    observe(&svc, "main", 2, "success", "2026-12-19T11:00:00Z")?;
-    observe(&svc, "staging", 1, "timed_out", "2026-12-19T10:30:00Z")?;
-    assert_eq!(shown(&svc)?, mirrored("ok", DONE + 3600, "o/r run 70: success on main"));
+    let mirrored_repo = Mirrored::new()?;
+    let svc = &mirrored_repo.svc;
+    assert_eq!(shown(svc)?, ("never".into(), None, None, None));
+    mirrored_repo.observe("main", 1, "failure", "2026-12-19T10:00:00Z")?;
+    assert_eq!(shown(svc)?, mirrored("failed", DONE, "o/r run 70: failure on main"));
+    mirrored_repo.observe("main", 2, "success", "2026-12-19T11:00:00Z")?;
+    mirrored_repo.observe("staging", 1, "timed_out", "2026-12-19T10:30:00Z")?;
+    assert_eq!(shown(svc)?, mirrored("ok", DONE + 3600, "o/r run 70: success on main"));
     let events = svc.list_events(Some("demo"), None, &["mirror-nightly-run".into()], 10)?;
     assert_eq!(events.len(), 3);
     Ok(())
@@ -72,12 +111,27 @@ fn mirror_nightly_shows_the_newest_attempt_across_branches_and_records_each_once
 
 #[test]
 fn mirror_nightly_yields_to_a_newer_local_run_only() -> Result<()> {
-    let (svc, _, _) = demo_service(repo(false, "nightly"))?;
-    observe(&svc, "main", 1, "failure", "2026-12-19T10:00:00Z")?;
+    let mirrored_repo = Mirrored::new()?;
+    let svc = &mirrored_repo.svc;
+    mirrored_repo.observe("main", 1, "failure", "2026-12-19T10:00:00Z")?;
     for (ts, source) in [(DONE - 10, Some("mirror")), (DONE + 10, None)] {
         let done = json!({"status": "pass", "detail": "green"});
         svc.with_store(|s| s.append_event_at(ts, "demo", None, "job-nightly", "http", &done))?;
-        assert_eq!(shown(&svc)?.3.as_deref(), source);
+        assert_eq!(shown(svc)?.3.as_deref(), source);
+    }
+    Ok(())
+}
+
+#[test]
+fn mirror_nightly_never_shows_an_untrusted_run() -> Result<()> {
+    let mirrored_repo = Mirrored::new()?;
+    for (event, commit) in [("pull_request", "main"), ("", "main"), ("schedule", "side")] {
+        mirrored_repo.observe_from(event, commit, "main", 1, "failure", "2026-12-19T10:00:00Z")?;
+        assert_eq!(
+            shown(&mirrored_repo.svc)?,
+            ("never".into(), None, None, None),
+            "{event} {commit}"
+        );
     }
     Ok(())
 }

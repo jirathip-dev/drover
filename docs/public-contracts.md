@@ -358,6 +358,9 @@ given is not sent, so the host keeps it as it is.
 - A hosted runner shortage is proven only by the complete attempt and GitHub's own check annotations.
   Lookups stop at one jobs page and four cancelled jobs. More evidence than a bounded pass can verify, or an
   API error, keeps the normal red-run path.
+- The `nightly` watch trusts a run only when its event is `schedule` or `workflow_dispatch` and its commit is on
+  the local copy of the mirrored branch. A pull request from a fork can reuse the branch and workflow names.
+  Without a local branch to compare with, nothing is filed.
 
 ## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
 

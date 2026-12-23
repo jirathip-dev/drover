@@ -17,6 +17,7 @@ use std::time::Duration;
 const RUNS_PER_READ: &str = "30";
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
+const NIGHTLY_EVENTS: [&str; 2] = ["schedule", "workflow_dispatch"];
 const STATE_KINDS: [&str; 7] = [
     "mirror-ci-capacity",
     "mirror-ci-red",
@@ -65,7 +66,7 @@ pub struct MirrorWatchReport {
     pub kind: String,
     /// `<workflow>@<branch>` for CI watches, the tag for releases.
     pub target: String,
-    /// `green`, `capacity`, `filed`, `open`, `seen`, `published`, `skipped`, `pending` or `error`.
+    /// `green`, `capacity`, `filed`, `open`, `seen`, `published`, `skipped`, `pending`, `untrusted` or `error`.
     pub status: String,
     pub detail: String,
 }
@@ -101,6 +102,8 @@ struct GhRun {
     #[serde(default)]
     workflow_name: String,
     #[serde(default)]
+    event: String,
+    #[serde(default)]
     status: String,
     #[serde(default)]
     conclusion: String,
@@ -112,14 +115,15 @@ struct GhRun {
     updated_at: String,
 }
 
+fn has_verdict(run: &GhRun) -> bool {
+    run.status == "completed" && !NO_VERDICT.contains(&run.conclusion.as_str())
+}
+
 fn latest_completed(mut runs: Vec<GhRun>) -> BTreeMap<String, GhRun> {
     runs.sort_by_key(|r| std::cmp::Reverse(r.database_id));
     let mut out = BTreeMap::new();
     for r in runs {
-        if r.status == "completed"
-            && !NO_VERDICT.contains(&r.conclusion.as_str())
-            && !out.contains_key(&r.workflow_name)
-        {
+        if has_verdict(&r) && !out.contains_key(&r.workflow_name) {
             out.insert(r.workflow_name.clone(), r);
         }
     }
@@ -130,19 +134,27 @@ fn strs(args: &[&str]) -> Vec<String> {
     args.iter().map(ToString::to_string).collect()
 }
 
-fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, kind: &str, m: &MirrorConfig) -> Result<Vec<GhRun>> {
+fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, filter: &[&str]) -> Result<Vec<GhRun>> {
     let mut args = strs(&["run", "list", "-R", slug, "--branch", branch, "--limit", RUNS_PER_READ]);
-    if kind == "nightly" {
-        args.extend(strs(&["--workflow", m.nightly_workflow()]));
-    } else {
-        args.extend(strs(&["--event", "push"]));
-    }
+    args.extend(strs(filter));
     args.extend(strs(&[
         "--json",
-        "databaseId,attempt,workflowName,status,conclusion,headSha,url,updatedAt",
+        "databaseId,attempt,workflowName,event,status,conclusion,headSha,url,updatedAt",
     ]));
     let raw = gh.gh(&args)?;
     serde_json::from_str(&raw).with_context(|| format!("parsing `gh run list` for {slug}@{branch}"))
+}
+
+fn read_nightly_runs(gh: &dyn GhRunner, slug: &str, branch: &str, workflow: &str) -> Result<Vec<GhRun>> {
+    let mut runs = Vec::new();
+    for event in NIGHTLY_EVENTS {
+        let listed = read_runs(gh, slug, branch, &["--workflow", workflow, "--event", event])?;
+        runs.extend(listed.into_iter().filter(|r| r.event == event).map(|r| GhRun {
+            workflow_name: workflow.to_string(),
+            ..r
+        }));
+    }
+    Ok(runs)
 }
 
 #[derive(Deserialize)]
@@ -406,13 +418,44 @@ impl Pass<'_> {
         }
     }
 
+    fn nightly_runs(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str, branch: &str) -> Result<Vec<GhRun>> {
+        let workflow = m.nightly_workflow();
+        let mut runs = read_nightly_runs(self.gh, slug, branch, workflow)?;
+        runs.retain(has_verdict);
+        if runs.is_empty() {
+            return Ok(runs);
+        }
+        let bare = rcfg.resolved_clone_url();
+        let head = bare_branch_sha(rcfg, branch)
+            .ok_or_else(|| anyhow!("can't verify `{workflow}` runs: no local branch `{branch}` in {bare}"))?;
+        runs.sort_by_key(|r| std::cmp::Reverse(r.database_id));
+        let trusted = runs
+            .iter()
+            .position(|r| is_ancestor(&bare, &r.head_sha, &head, self.timeout));
+        if trusted != Some(0) {
+            if let Some(newest) = runs.first() {
+                let detail = format!(
+                    "commit `{}` is not on local `{branch}`: {}",
+                    newest.head_sha, newest.url
+                );
+                self.report(slug, "nightly", &format!("{workflow}@{branch}"), "untrusted", detail);
+            }
+        }
+        Ok(trusted.map(|i| runs.swap_remove(i)).into_iter().collect())
+    }
+
     fn watch_ci(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str) {
         for kind in m.active_watches(rcfg.local_nightly) {
             if kind == "nightly" && !self.nightly_present(m, slug) {
                 continue;
             }
             for branch in resolve_mirror_branches(rcfg, &m.branch) {
-                let runs = match read_runs(self.gh, slug, &branch, kind, m) {
+                let read = if kind == "nightly" {
+                    self.nightly_runs(rcfg, m, slug, &branch)
+                } else {
+                    read_runs(self.gh, slug, &branch, &["--event", "push"])
+                };
+                let runs = match read {
                     Ok(runs) => runs,
                     Err(e) => {
                         self.report(slug, kind, &branch, "error", format!("{e:#}"));
@@ -874,6 +917,7 @@ mod tests {
             database_id: id,
             attempt: 1,
             workflow_name: wf.into(),
+            event: "push".into(),
             status: status.into(),
             conclusion: conclusion.into(),
             head_sha: String::new(),
