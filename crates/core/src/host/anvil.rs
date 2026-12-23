@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::process::Command;
 
+const PR_BUSY: &str = " is busy: ";
+const REFUSAL_CHARS: usize = 300;
+
 #[derive(Deserialize)]
 struct AnvilPr {
     #[serde(default)]
@@ -367,24 +370,8 @@ impl RepoHost for AnvilHost {
             .context(MergeDeferred(
                 "Anvil merge unconfirmed, refresh PR before retrying".into(),
             ))?;
-        if status == 409
-            && serde_json::from_str::<Value>(&body)
-                .is_ok_and(|v| v.get("code").and_then(Value::as_str) == Some("merge_conflict"))
-        {
-            bail!("Anvil reported a Git merge conflict for PR #{pr_number}");
-        }
         if status != 200 {
-            let action = match status {
-                404 | 405 => "check Anvil supports merge-reviewed",
-                409 => "refresh the PR head and review",
-                _ => "check PR state, required checks and Anvil availability",
-            };
-            let reason = format!("Anvil merge refused (HTTP {status}), {action}");
-            return Err(if (400..500).contains(&status) {
-                MergeRefused(reason).into()
-            } else {
-                MergeDeferred(reason).into()
-            });
+            return Err(merge_failure(pr_number, status, &body));
         }
         let confirmed =
             serde_json::from_str::<AnvilPr>(&body).is_ok_and(|pr| self.confirms(&pr, target, &expected_head));
@@ -405,6 +392,42 @@ impl RepoHost for AnvilHost {
         } else {
             None
         })
+    }
+}
+
+fn merge_failure(pr_number: u64, status: u16, body: &str) -> anyhow::Error {
+    let reply = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let said = |key: &str| reply.get(key).and_then(Value::as_str).unwrap_or_default();
+    let detail: String = said("error")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(REFUSAL_CHARS)
+        .collect();
+    let detail = if detail.is_empty() {
+        detail
+    } else {
+        format!(": {detail}")
+    };
+    if status == 409 && detail.contains(PR_BUSY) {
+        return MergeDeferred(format!("Anvil is still working on PR #{pr_number} (HTTP 409){detail}")).into();
+    }
+    if status == 409 && said("code") == "merge_conflict" {
+        let reason = format!("Anvil reported a Git merge conflict for PR #{pr_number}");
+        return MergeRefused { reason, refresh: true }.into();
+    }
+    let action = match status {
+        404 | 405 => "check Anvil supports merge-reviewed",
+        409 => "refresh the PR head and review",
+        _ => "check PR state, required checks and Anvil availability",
+    };
+    let reason = format!("Anvil merge refused (HTTP {status}), {action}{detail}");
+    if (400..500).contains(&status) {
+        let refresh = status == 409;
+        MergeRefused { reason, refresh }.into()
+    } else {
+        MergeDeferred(reason).into()
     }
 }
 
@@ -676,9 +699,33 @@ mod tests {
         let (base, served) = one_shot("409 Conflict", r#"{"code":"merge_conflict","error":"conflict"}"#)?;
         let result = host_at(base).merge_pr(&target(), &reviewed_grant()?);
         served.join().map_err(|_| anyhow!("server thread panicked"))??;
-        assert!(result
-            .is_err_and(|err| !err.is::<super::MergeDeferred>() && err.to_string().contains("Git merge conflict")));
+        assert!(result.is_err_and(|err| {
+            err.downcast_ref::<super::MergeRefused>().is_some_and(|r| r.refresh)
+                && err.to_string().contains("Git merge conflict")
+        }));
         Ok(())
+    }
+
+    #[test]
+    fn bug_314_a_busy_pr_may_still_be_merging_and_a_refusal_keeps_its_reason() {
+        let busy = r#"{"error":"PR demo #12 is busy: timed out after 5000ms waiting for PR lock"}"#;
+        assert!(super::merge_failure(12, 409, busy).is::<super::MergeDeferred>());
+        for (status, reply, refresh, words) in [
+            (409, r#"{"error":"head changed"}"#, true, "HTTP 409"),
+            (
+                400,
+                r#"{"error":"no changes\nto squash"}"#,
+                false,
+                "no changes to squash",
+            ),
+        ] {
+            let err = super::merge_failure(12, status, reply);
+            let refused = err.downcast_ref::<super::MergeRefused>();
+            assert!(
+                refused.is_some_and(|r| r.refresh == refresh && r.reason.contains(words)),
+                "{err}"
+            );
+        }
     }
 
     #[test]

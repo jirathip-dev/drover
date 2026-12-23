@@ -257,7 +257,8 @@ be recorded counts as a host error. The same batch is checked again after a paus
 doubles. After five host errors in a row its PRs are checked one by one.
 
 A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
-unconfirmed merge, is retried with the same pauses and the same limit. Each try records `batch-error`, and
+unconfirmed merge, is retried with the same pauses and the same limit. After an unconfirmed merge the pause is at
+least 10 minutes, since that merge may still be running. Each try records `batch-error`, and
 `drover waiting` shows the reason. After the fifth, Drover first asks whether the batch PR merged after all. If not,
 it retires the batch PR and branch, and each member lands alone.
 

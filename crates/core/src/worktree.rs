@@ -624,17 +624,41 @@ pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &st
     {
         return false;
     }
+    merge_tree(&work_dir.join(repo_name).join("repo.git"), earlier, later) == Some(0)
+}
+
+pub(crate) fn conflicts_with_integration(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    head: &str,
+) -> Result<bool> {
+    ensure!(
+        head.parse::<drover_laws::merge::Sha>().is_ok(),
+        "invalid PR head `{head}`"
+    );
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let tip = format!("refs/remotes/origin/{}", cfg.integration);
+    match merge_tree(&bare, &tip, head) {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => anyhow::bail!("git merge-tree could not compare {head} with {tip}"),
+    }
+}
+
+fn merge_tree(bare: &Path, ours: &str, theirs: &str) -> Option<i32> {
     Command::new("git")
-        .current_dir(work_dir.join(repo_name).join("repo.git"))
+        .current_dir(bare)
         .env("GIT_DIR", ".")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["merge-tree", "--write-tree", "--quiet", earlier, later])
+        .args(["merge-tree", "--write-tree", "--quiet", ours, theirs])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .ok()
+        .and_then(|status| status.code())
 }
 
 pub(crate) fn branch_facts(

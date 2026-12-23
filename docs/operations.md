@@ -65,10 +65,21 @@ kicks a drive; the merge is then re-earned at the PR's current head, as always.
 Install Anvil with `POST /api/v1/repos/{repo}/prs/{number}/merge-reviewed` before updating Drover.
 Every automated merge sends the full approved commit as `expected_head` and requires a matching merged PR in
 the response. Anvil checks the live branch under its lock and requires `drover/checks` at that commit.
-When a head changes, the next drive tick reevaluates the PR. A missing route (HTTP 404 or 405), failed
-check or unconfirmed response leaves a `merge-refused` reason in `drover waiting`. Check the host version
-and the PR's current checks. Drover never retries through the old unpinned endpoint. Only a confirmed
-Git content conflict starts a rebase lane.
+When a head changes, the next drive tick reevaluates the PR. Drover never retries through the old unpinned endpoint.
+
+A merge that fails leaves its reason in `drover waiting` and one `merge-refused` event per try:
+
+- **Refused with HTTP 409**, or a Git conflict: the next tick merges the integration branch into the PR. A conflict
+  goes to a fix lane as usual. A clean update makes a new commit, which is checked and reviewed again.
+- **Refused with another 4xx**: tried again after 1 minute, then 2. A missing route (404 or 405) means Anvil is too
+  old. For a 400, the reason holds Anvil's own words, such as a failed check.
+- **Unconfirmed**: Anvil did not answer in time, answered with something else, or said the PR is busy. The merge may
+  still be running, so Drover sends nothing for 10 minutes, then 20, then 40. Every tick still looks whether the PR
+  merged, and it is asked for once more before another merge is sent. If the PR conflicts by then, it is updated
+  instead.
+
+After three failed tries for a PR, Drover asks the owner once, naming the PR and the reason. "Retry the merge" starts
+with three new tries. An update made by Drover keeps the count; any other new commit starts it again.
 
 Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
 target before sending a merge. If the response is lost, the next drive can confirm that exact merge

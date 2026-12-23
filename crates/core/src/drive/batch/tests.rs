@@ -3,6 +3,7 @@ mod rig;
 
 use super::{host_fault, member_notes, Batch, CheckRun, Member, Phase, Step};
 use crate::check_runner::RunnerName;
+use crate::db::Store;
 use crate::model::IssueStage;
 use anyhow::{anyhow, ensure, Result};
 use rig::{git, Crash, Rig, GATE};
@@ -534,6 +535,27 @@ fn a_lost_merge_answer_is_confirmed_and_never_merged_twice() -> Result<()> {
     rig.drive_times(2)?;
     rig.assert_landed(&issues)?;
     assert_eq!(rig.merged_prs()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn bug_314_a_batch_waits_for_an_unanswered_merge_before_it_sends_another() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive()?;
+    rig.host
+        .fake
+        .with_state(|s| s.defer_merge = Some("merge unconfirmed".into()))?;
+    rig.drive()?;
+    rig.edit_batches(|b| assert!(b.retry_at >= Store::now_ts() + 590, "{}", b.retry_at))?;
+    let sent = rig.host.fake.with_state(|s| {
+        s.defer_merge = None;
+        s.merge_calls
+    })?;
+    assert_eq!(sent, 1);
+    rig.edit_batches(|b| b.retry_at = 0)?;
+    rig.drive_times(2)?;
+    rig.assert_landed(&issues)?;
     Ok(())
 }
 

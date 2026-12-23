@@ -42,6 +42,10 @@ pub struct FakeState {
     pub closes_prs: bool,
     pub defer_merge: Option<String>,
     pub refuse_merge: Option<String>,
+    /// `merge_pr` answers like a stale PR head: the PR needs the integration branch first.
+    pub stale_merge: Option<String>,
+    /// Number of `merge_pr` calls observed.
+    pub merge_calls: usize,
     pub lose_merge_response: bool,
     /// When set, `create_issue` files the issue and then fails, as a lost response would.
     pub lose_create_response: bool,
@@ -344,11 +348,15 @@ impl RepoHost for FakeHost {
 
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
         let pr_number = target.pr;
+        self.with_state(|s| s.merge_calls += 1)?;
         if let Some(reason) = self.with_state(|s| s.defer_merge.clone())? {
             return Err(super::MergeDeferred(reason).into());
         }
         if let Some(reason) = self.with_state(|s| s.refuse_merge.clone())? {
-            return Err(super::MergeRefused(reason).into());
+            return Err(super::MergeRefused { reason, refresh: false }.into());
+        }
+        if let Some(reason) = self.with_state(|s| s.stale_merge.clone())? {
+            return Err(super::MergeRefused { reason, refresh: true }.into());
         }
         if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
             return Err(anyhow!("{err}"));

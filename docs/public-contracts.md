@@ -247,6 +247,17 @@ Strictly match an OPEN same-repo PR to an issue:
 - `BatchTree::push` — Refuses to move a branch that exists at another commit.
 - `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
 
+## [`crates/core/src/drive/stuck_merge.rs`](../crates/core/src/drive/stuck_merge.rs)
+
+- `WorkflowState::merge_retry` counts for one PR and head. An update Drover makes at that head moves it
+  to the new head with its count; at any other head it is ignored.
+- `unconfirmed` keeps `pending_merge`, so a merge that lands late is still credited to Drover. Before anything else
+  is sent, the PR is read from the host again.
+- `refresh` turns the next merge decision into the ordinary update, which owns the checks for local edits, conflicts
+  and fix rounds. A failed update clears it and is named in the reason.
+- A PR known to conflict is never sent to the host again. If its update fails too, the tries still run out.
+- `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged".
+
 ## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
 
 - A fix lane can exit in the middle of merging the integration branch. Only a known, interrupted Drover

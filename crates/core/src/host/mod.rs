@@ -21,11 +21,14 @@ impl std::fmt::Display for MergeDeferred {
 impl std::error::Error for MergeDeferred {}
 
 #[derive(Debug)]
-pub(crate) struct MergeRefused(pub String);
+pub(crate) struct MergeRefused {
+    pub reason: String,
+    pub refresh: bool,
+}
 
 impl std::fmt::Display for MergeRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 

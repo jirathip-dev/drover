@@ -7,11 +7,13 @@ pub(crate) use tree::{BatchTree, DIR};
 
 use super::checks::{gate_invocation, record_failure, Reservation, Work, WORKER_WAIT};
 use super::fix_check::Report;
+use super::stuck_merge::UNCONFIRMED_SECS;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
 use crate::check_runner::Runner;
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
+use crate::host::MergeDeferred;
 use crate::model::{BatchMark, HostPr, IssueStage, QueueEntry};
 use crate::process::{is_timeout, Clock, TimedOut};
 use crate::repo_ctx::RepoConventions;
@@ -393,7 +395,7 @@ impl BatchCheck {
                         ("batch-checks-fail", "tail", json!(tail))
                     }
                     Verdict::HostError(why) => {
-                        batch.host_error(&why, s)?;
+                        batch.host_error(&why, 0, s)?;
                         ("batch-error", "error", json!(why))
                     }
                 };
@@ -419,9 +421,11 @@ impl Batch {
         show(store, self, "checks finished")
     }
 
-    fn host_error(&mut self, why: &str, store: &Store) -> Result<()> {
+    fn host_error(&mut self, why: &str, least_secs: i64, store: &Store) -> Result<()> {
         self.errors = self.errors.saturating_add(1);
-        let backoff = RETRY_SECS.saturating_mul(1_i64 << self.errors.saturating_sub(1).min(6));
+        let backoff = RETRY_SECS
+            .saturating_mul(1_i64 << self.errors.saturating_sub(1).min(6))
+            .max(least_secs);
         self.retry_at = Store::now_ts().saturating_add(backoff);
         let why: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
         let why: String = why.chars().take(WHY_CHARS).collect();
@@ -647,11 +651,16 @@ impl BatchCtx<'_> {
 
     pub(super) fn host_trouble(&self, batch: &Batch, error: &anyhow::Error) -> Result<()> {
         let why = self.cfg().scrub(&format!("{error:#}"));
+        let least_secs = if error.is::<MergeDeferred>() {
+            UNCONFIRMED_SECS
+        } else {
+            0
+        };
         self.tx(|s| {
             let Some(mut fresh) = s.batch_get(self.repo(), &batch.id)?.filter(Batch::active) else {
                 return Ok(());
             };
-            fresh.host_error(&why, s)?;
+            fresh.host_error(&why, least_secs, s)?;
             s.batch_put(&fresh)?;
             self.event(s, None, "batch-error", &json!({"batch": batch.id, "error": why}))
         })

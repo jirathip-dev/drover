@@ -127,7 +127,7 @@ impl LaneCtx<'_> {
         entry.waiting = None;
         entry.lane = None;
         entry.head_sha = Some(sha.clone());
-        entry.workflow.heavy_bypasses = 0;
+        entry.workflow.merge_landed();
         entry.updated_at = Store::now_ts();
         let result = self.record_merge(
             entry,

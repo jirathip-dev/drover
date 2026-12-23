@@ -15,6 +15,8 @@ pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 pub(crate) const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
 pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
+pub(crate) const RETRY_STUCK_MERGE_OPTION: &str = "Retry the merge";
+pub(crate) const MERGE_ASK_KIND: &str = "merge-stuck";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
 pub(crate) const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
 
@@ -331,6 +333,39 @@ pub struct PendingMerge {
     pub base: String,
 }
 
+/// Why the merge of one PR head keeps failing, and what Drover does before the next try.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRetry {
+    pub pr: u64,
+    pub head: String,
+    pub tries: u32,
+    /// Unix timestamp (seconds) before which no new merge is requested.
+    pub retry_at: i64,
+    pub reason: String,
+    /// The host never answered the last request, so that merge may still be running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
+    /// The integration branch must be merged into the PR before the next try.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
+    /// Why the last such update failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_error: Option<String>,
+}
+
+impl MergeRetry {
+    pub(crate) fn is_for(&self, pr: &HostPr) -> bool {
+        self.pr == pr.number && self.head == pr.head_sha
+    }
+
+    pub(crate) fn note(&self) -> String {
+        self.update_error.as_ref().map_or_else(
+            || self.reason.clone(),
+            |why| format!("{} (updating the PR failed: {why})", self.reason),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedInput {
     pub pr: u64,
@@ -402,6 +437,9 @@ pub struct WorkflowState {
     pub pr_head_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_merge: Option<PendingMerge>,
+    /// Failed tries to merge the current PR head, and when the next one is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_retry: Option<MergeRetry>,
     /// What a batch learned about one head: it takes its own check, and may need a fix round first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_mark: Option<BatchMark>,
@@ -468,6 +506,12 @@ impl WorkflowState {
     pub(crate) fn forget_runners(&mut self) {
         self.runner_skips.clear();
         self.remote_pass = None;
+    }
+
+    pub(crate) fn merge_landed(&mut self) {
+        self.pending_merge = None;
+        self.merge_retry = None;
+        self.heavy_bypasses = 0;
     }
 
     pub(crate) fn record_failed_check(&mut self, pr: u64, round: u32, gates: &[String]) {

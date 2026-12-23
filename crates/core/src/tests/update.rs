@@ -638,7 +638,7 @@ fn compatible_heads_can_review_independently_and_disabled_policy_never_probes() 
     Ok(())
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     git_env(dir, args, &[])
 }
 
@@ -664,7 +664,7 @@ fn git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str) -> Result<String> {
+pub(super) fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str) -> Result<String> {
     if !from.is_empty() {
         git(seed, &["checkout", "-q", "-B", branch, from])?;
     }
@@ -682,7 +682,7 @@ fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str)
     git(seed, &["rev-parse", "HEAD"])
 }
 
-fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)> {
+pub(super) fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)> {
     static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
     let (tpl_origin, tpl_seed) = TPL
         .get_or_init(|| {

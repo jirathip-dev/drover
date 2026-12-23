@@ -91,6 +91,7 @@ mod tests {
     mod stage_rounds;
     mod status_accounts;
     mod status_projection;
+    mod stuck_merge;
     mod update;
     mod workflow;
 

@@ -279,7 +279,7 @@ fn flaky_checks_retry_succeeds_on_retry_and_stops_when_budget_exhausted() -> Res
     Ok(())
 }
 
-fn ready_for_merge(
+pub(super) fn ready_for_merge(
     svc: &crate::service::DroverService,
     host: &crate::host::fake::FakeHost,
     title: &str,

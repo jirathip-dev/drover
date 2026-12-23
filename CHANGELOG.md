@@ -77,6 +77,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A merge that Anvil refuses or never confirms is no longer retried every minute. A refusal with HTTP 409 updates the PR
+  first, and a conflict goes to a fix lane. After an unconfirmed merge, Drover waits and looks whether the PR merged
+  before it sends another. After three tries the owner gets one ask. See
+  [reviewed merges](docs/operations.md#anvil-reviewed-merges) (#314).
 - `drover self-update` no longer fails on the first build with a new code signature. When launchd refuses the restart
   with `OS_REASON_CODESIGNING`, the job is registered again from its own plist and checked once more. The two commands
   for a [manual repair](docs/commands.md#services-and-self-update) are documented (#323).

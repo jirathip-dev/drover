@@ -10,7 +10,7 @@ use crate::heavy::{
     DispatchClass, HeavyHolder, HeavySlots, HEAVY_WAIT,
 };
 use crate::host::anvil::AnvilHost;
-use crate::host::{MergeDeferred, MergeRefused, RepoHost};
+use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
     adopt_pr_option, allocate_fresh_branch, AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry,
@@ -78,6 +78,10 @@ pub trait WorktreeManager: Send + Sync {
 
     fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
         false
+    }
+
+    fn conflicts_with_integration(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<bool> {
+        Ok(false)
     }
 
     fn ratchet_lab(
@@ -222,6 +226,10 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn heads_merge_cleanly(&self, repo_name: &str, earlier: &str, later: &str) -> bool {
         crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, earlier, later)
+    }
+
+    fn conflicts_with_integration(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<bool> {
+        crate::worktree::conflicts_with_integration(&self.work_dir, repo_name, cfg, head)
     }
 
     fn ratchet_lab(
@@ -1733,6 +1741,7 @@ fn update_result(
             entry.workflow.update_conflict = None;
             entry.workflow.verify = None;
             entry.workflow.heavy_bypasses = 0;
+            stuck_merge::refreshed(entry, head_sha, &head);
             entry.stage = IssueStage::Checking;
             entry.head_sha = Some(head.clone());
             entry.last_verdict = None;
@@ -1742,9 +1751,13 @@ fn update_result(
                 json!({"pr": pr_number, "from": head_sha, "to": head, "files": files}),
             )
         }
-        Ok(UpdateOutcome::UpToDate) => ("update-noop", json!({"pr": pr_number, "head_sha": head_sha})),
+        Ok(UpdateOutcome::UpToDate) => {
+            stuck_merge::refreshed(entry, head_sha, head_sha);
+            ("update-noop", json!({"pr": pr_number, "head_sha": head_sha}))
+        }
         Ok(UpdateOutcome::Conflict { files }) => {
             entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
+            entry.workflow.merge_retry = None;
             entry.workflow.update_conflict = Some(UpdateConflict {
                 head: head_sha.to_string(),
                 files: files.clone(),
@@ -1757,6 +1770,7 @@ fn update_result(
         }
         Err(err) => {
             entry.waiting = Some(format!("update with {base} failed: {err}"));
+            stuck_merge::refresh_failed(entry, head_sha, &err.to_string());
             (
                 "update-failed",
                 json!({"pr": pr_number, "head_sha": head_sha, "error": err.to_string()}),
@@ -3155,6 +3169,7 @@ pub(crate) fn drive_repo_with_context(
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
+        let decided = stuck_merge::route(&facts, decided);
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
@@ -3806,6 +3821,22 @@ pub(crate) fn drive_repo_with_context(
                     checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
                     continue;
                 }
+                let merging = stuck_merge::Merging {
+                    ctx: &ctx,
+                    host,
+                    worktrees,
+                    actor,
+                    pr,
+                };
+                match merging.gate(entry, &expected_pr, &mut report, opened_asks)? {
+                    stuck_merge::Gate::Go => {}
+                    stuck_merge::Gate::Wait => continue,
+                    stuck_merge::Gate::Landed(landed) => {
+                        pr_snapshot.prs.retain(|p| p.number != pr_number);
+                        ctx.complete_merge(host, entry, &expected_pr, &landed, actor, &mut report)?;
+                        continue;
+                    }
+                }
                 let target = crate::model::PendingMerge::reviewed(pr);
                 let pre_merge = store.with(|store| {
                     store.in_immediate_tx(|s| {
@@ -3848,7 +3879,10 @@ pub(crate) fn drive_repo_with_context(
                         }
                         continue;
                     }
-                    PreMerge::LawRefused(reason) => Err(MergeDeferred(reason).into()),
+                    PreMerge::LawRefused(reason) => {
+                        merging.law_refused(entry, &expected_pr, &reason, &mut report)?;
+                        continue;
+                    }
                     PreMerge::Abort => continue,
                     PreMerge::Proceed => {
                         expected_pr = ExpectedPrState::from_entry(entry);
@@ -3856,35 +3890,10 @@ pub(crate) fn drive_repo_with_context(
                     }
                 };
                 if let Err(err) = merge {
-                    let uncertain = err.downcast_ref::<MergeDeferred>().map(|d| d.0.clone());
-                    let cleared = uncertain.is_none() && entry.workflow.pending_merge.take().is_some();
-                    let deferred = uncertain.or_else(|| err.downcast_ref::<MergeRefused>().map(|r| r.0.clone()));
-                    if let Some(reason) = deferred {
-                        let news = entry.waiting.as_deref() != Some(reason.as_str());
-                        if news || cleared {
-                            entry.waiting = Some(reason.clone());
-                            entry.updated_at = Store::now_ts();
-                            let saved = store.with(|s| {
-                                if s.queue_save_drive_expected(entry, &expected_pr)? && news {
-                                    s.append_event(
-                                        repo_name,
-                                        Some(entry.issue),
-                                        "merge-refused",
-                                        actor,
-                                        &json!({"pr": pr_number, "head_sha": sha_str, "reason": reason}),
-                                    )?;
-                                    Ok(true)
-                                } else {
-                                    Ok(false)
-                                }
-                            })?;
-                            if saved {
-                                report.actions.push(format!("{repo_name}#{}: {reason}", entry.issue));
-                            }
-                        }
+                    if merging.failed(entry, &expected_pr, &err, &mut report)? {
                         continue;
                     }
-                    if cleared {
+                    if entry.workflow.pending_merge.take().is_some() {
                         store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                     }
                     let wait = if turn.serial_busy {
@@ -4105,6 +4114,7 @@ mod fix_check;
 mod landing;
 mod pr_body;
 mod remote;
+pub(crate) mod stuck_merge;
 pub(crate) use pr_body::GATE_DIR as GATE_PR_BODY_DIR;
 pub(crate) mod repair;
 pub(crate) use pr_body::LANE_BODY as LANE_PR_BODY;

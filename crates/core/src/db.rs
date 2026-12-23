@@ -8,8 +8,8 @@ use crate::mirror_watch::intake;
 use crate::model::{
     allocate_fresh_branch, is_park_answer, match_offered_adopt_pr, offered_adopt_prs, resolve_ask_choice, AgentKeyInfo,
     AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem, SpikeDecision, SpikeState,
-    WorkflowState, APPROVE_STAGE_OPTION, FLEET_SCOPE, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION,
-    RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
+    WorkflowState, APPROVE_STAGE_OPTION, FLEET_SCOPE, MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION,
+    RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -2519,17 +2519,9 @@ impl Store {
         if entry.stage != IssueStage::WaitingAsk {
             return Ok(None);
         }
-        if let Some(spike) = entry.workflow.spike.as_mut().filter(|sp| sp.findings.is_some()) {
-            if let Some(decision) = SpikeDecision::from_answer(resolved) {
-                spike.decision = Some(decision);
-                events.push(self.append_event(
-                    &ask.repo,
-                    Some(issue_n),
-                    "spike-decided",
-                    actor,
-                    &serde_json::json!({"ask": ask.id, "decision": decision}),
-                )?);
-            }
+        self.apply_spike_answer(&mut entry, ask, resolved, actor, events)?;
+        if drive_owned && ask.kind == MERGE_ASK_KIND {
+            entry.workflow.merge_retry = None;
         }
         if is_park_answer(resolved) {
             entry.stage = IssueStage::Parked;
@@ -2570,6 +2562,30 @@ impl Store {
             self.queue_upsert(&entry)?;
         }
         Ok(Some(entry))
+    }
+
+    fn apply_spike_answer(
+        &self,
+        entry: &mut QueueEntry,
+        ask: &AskRecord,
+        resolved: &str,
+        actor: &str,
+        events: &mut Vec<EventRecord>,
+    ) -> Result<()> {
+        let Some(spike) = entry.workflow.spike.as_mut().filter(|sp| sp.findings.is_some()) else {
+            return Ok(());
+        };
+        if let Some(decision) = SpikeDecision::from_answer(resolved) {
+            spike.decision = Some(decision);
+            events.push(self.append_event(
+                &ask.repo,
+                Some(entry.issue),
+                "spike-decided",
+                actor,
+                &serde_json::json!({"ask": ask.id, "decision": decision}),
+            )?);
+        }
+        Ok(())
     }
 
     fn apply_pr_adopt_answer(
