@@ -265,6 +265,46 @@ optional `label`) to `POST /api/v1/push/subscribe`. `DELETE /api/v1/push/subscri
 device off. Subscriptions and the VAPID key live in `drover.db`. Devices the push service reports as gone
 (404/410) are pruned.
 
+## iOS pushes (APNs)
+
+The iOS app can get native alerts and a Live Activity. Drover never holds Apple's `.p8` key: it signs each request
+with its own key and hands it to a relay on the same machine, which several apps can share.
+
+```toml
+[push.apns]
+enabled = true                                        # default false: tokens are kept but nothing is sent
+relay_url = "http://127.0.0.1:7790/push"              # http:// on a loopback host only, used exactly as written
+bundle_id = "com.example.drover"                      # the APNs topic, and the app name the relay knows drover by
+app_identity_key_file = "~/.config/drover/apns.pem"   # drover's own P-256 key, mode 0600; not Apple's
+```
+
+Make the key pair, then give the relay the public half:
+
+```sh
+(umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ~/.config/drover/apns.pem)
+openssl pkey -in ~/.config/drover/apns.pem -pubout
+```
+
+`enabled = true` without the other three settings, or a `relay_url` that is not on loopback, fails the config load.
+
+| Sent | When |
+| --- | --- |
+| Alert | an owner ask opens; disk space runs low; a repo's lanes hit a rate limit or quota; a repo fails to drive; a repo enters recovery mode |
+| Live Activity start | an ask is open or a warning is active, once per device until both clear (again after about 8 hours, when iOS has ended the first one) |
+| Live Activity update | the counters changed: at most every 15 seconds for asks and warnings, every 60 for the rest |
+| Live Activity end | no ask is open and no warning is active, unless the activity is pinned |
+
+After an alert for a warning, that kind stays quiet for 15 minutes in every repo. A warning raised in that time
+alerts once afterwards if it is still active. An ask more than an hour old when drover first sees it does not alert.
+"Disk space runs low" means a drive is under its `min_free_disk_gb` reserve or housekeeping found the volume more than
+85% full.
+
+A payload never holds a repo name, issue title, question, log or private name: alerts carry fixed text, a kind and
+the ask's id, and Live Activities carry five numbers. Alerts reuse `[push] ttl_secs`. Delivery runs on a background
+thread, never under the drive lock. A failed alert is not retried; a failed Live Activity push is tried again on the
+next drive. The `apns-sent` and `apns-activity` events count what was sent, started, ended and pruned, and never hold
+a token. The endpoints and the relay contract are in the [HTTP API](api.md#ios-pushes-apns).
+
 ## Housekeeping
 
 ```toml

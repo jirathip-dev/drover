@@ -56,6 +56,7 @@ pub fn version_line() -> String {
 
 #[cfg(test)]
 mod tests {
+    mod apns;
     mod drive_concurrency;
     mod events_page;
     mod external_prs;

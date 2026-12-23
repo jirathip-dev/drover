@@ -366,6 +366,54 @@ pub struct PushConfig {
     /// How long the push service keeps an undelivered alert (default 86400).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    /// Native iOS alerts and Live Activities (`[push.apns]`), independent of `subject`.
+    #[serde(default, skip_serializing_if = "ApnsConfig::is_unset")]
+    pub apns: ApnsConfig,
+}
+
+/// `[push.apns]`: iOS pushes through a loopback relay, which alone holds Apple's `.p8` key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsConfig {
+    /// Send pushes (default off). Needs the three settings below.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The relay's push URL, `http://` on a loopback host, used exactly as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// The iOS app's bundle id: the APNs topic, and the app name the relay knows drover by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// PEM P-256 private key that signs drover's relay requests, readable only by its owner. Never Apple's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_identity_key_file: Option<PathBuf>,
+}
+
+impl ApnsConfig {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.relay_url {
+            crate::push::apns::check_relay_url(url)?;
+        }
+        if let Some(id) = &self.bundle_id {
+            let ok = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+            if id.is_empty() || id.len() > 155 || !id.chars().all(ok) {
+                return Err(anyhow!(
+                    "push.apns.bundle_id must be a bundle id such as com.example.app"
+                ));
+            }
+        }
+        if self.enabled
+            && (self.relay_url.is_none() || self.bundle_id.is_none() || self.app_identity_key_file.is_none())
+        {
+            return Err(anyhow!(
+                "push.apns.enabled needs relay_url, bundle_id and app_identity_key_file"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PushConfig {
@@ -729,6 +777,7 @@ impl Config {
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
         cfg.ui_dir = cfg.ui_dir.as_deref().map(expand_tilde);
         cfg.derived_data_dir = cfg.derived_data_dir.as_deref().map(expand_tilde);
+        cfg.push.apns.app_identity_key_file = cfg.push.apns.app_identity_key_file.as_deref().map(expand_tilde);
         for src in std::iter::once(&mut cfg.self_update.drover).chain(cfg.self_update.ui.as_mut()) {
             src.releases_dir = src.releases_dir.as_deref().map(expand_tilde);
         }
@@ -750,6 +799,7 @@ impl Config {
         if self.mirror_upload_timeout_secs == 0 {
             return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
         }
+        self.push.apns.validate()?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {

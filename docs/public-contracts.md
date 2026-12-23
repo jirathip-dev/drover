@@ -458,6 +458,20 @@ takes the write lock once initialized.
 
 - `DroverService::push_inline` — Send pushes on the calling thread instead of a background one (tests).
 
+**`DroverService::apns`**
+
+One worker per process sends iOS pushes, so alerts keep their order and the drive lock is never held across a
+request. The worker also waits out a debounced Live Activity update. `drain_apns` cuts that wait short: the next
+drive of any process sees the unsent state and sends it.
+
+Before a Live Activity push, the token's row is claimed with a compare-and-swap on what it last showed and when.
+The CLI and the daemon can plan the same push at once, and only one of them sends it. A failed push gives the
+claim back but keeps its time, so the retry is paced. A token is pruned only if it was not registered again since
+it was read.
+
+Ask alerts are found in the `asks` table rather than sent by each caller, so an ask opened deep inside a drive is
+announced too, and `apns_asks` makes sure only one process does it.
+
 - `DroverService::drive_lock` — Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
 
 **`DroverService::ratchet_run_lock`**

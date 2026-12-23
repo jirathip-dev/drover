@@ -25,8 +25,10 @@ const PROFILES: &[&str] = &[
     "target/aarch64-apple-ios-sim/debug",
 ];
 
+pub(crate) const LOW: &str = "low disk space:";
+
 pub(crate) fn is_disk_wait(reason: &str) -> bool {
-    reason.starts_with("low disk space:") || reason.starts_with("disk space unavailable:")
+    reason.starts_with(LOW) || reason.starts_with("disk space unavailable:")
 }
 
 pub(crate) fn issue_number(name: &str) -> Option<u64> {
@@ -233,7 +235,7 @@ fn reserve(cfg: &Config, usage: &DiskUsage) -> u64 {
 
 fn low(usage: &DiskUsage, reserve: u64, why: &str) -> String {
     format!(
-        "low disk space: {} MiB free, {} MiB reserved; {why}",
+        "{LOW} {} MiB free, {} MiB reserved; {why}",
         usage.available_bytes >> 20,
         reserve >> 20
     )

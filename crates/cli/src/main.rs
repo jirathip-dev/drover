@@ -1716,6 +1716,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     let svc = Arc::new(DroverService::open_with_path(cfg, Some(cfg_path.clone()))?);
+    let pushes = Arc::clone(&svc);
 
     match cli.cmd {
         Cmd::Status => run_status_cmd(&svc, json)?,
@@ -2135,6 +2136,7 @@ fn main() -> Result<()> {
         | Cmd::Timer { .. } => {}
     }
 
+    pushes.drain_apns();
     Ok(())
 }
 

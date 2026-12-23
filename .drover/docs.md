@@ -2,7 +2,7 @@
 
 - `crates/laws`: `no_std`, Kani-verified merge and issue invariants.
 - `crates/har` (`drover-har`, #179): HAR capture parsing (`parse`, raw serde types crate-private), secret scrubbing (`scrub`, the `Scrubbed` boundary), network metrics/budgets/findings (`analyze`), plus small `b64`/`time` helpers. Depends only on `laws`; core re-exports it through `crates/core/src/har/`.
-- `crates/core`: Flow engine (`#3392` recovery cap + dep override), `RepoHost` (Anvil, GitHub, Forgejo), `shed-client` lane runner, `.drover/` & `.gatekeeper/` loader, generic HMAC-SHA256 webhooks, Web Push (VAPID, RFC 8291) alerts, SQLite WAL store.
+- `crates/core`: Flow engine (`#3392` recovery cap + dep override), `RepoHost` (Anvil, GitHub, Forgejo), `shed-client` lane runner, `.drover/` & `.gatekeeper/` loader, generic HMAC-SHA256 webhooks, Web Push (VAPID, RFC 8291) alerts, iOS pushes through a loopback relay (`push/apns.rs`, `service/apns.rs`, `docs/api.md`), SQLite WAL store.
 - `crates/server`: Typed `/api/v1` + SSE, inbound `/api/v1/hooks/{repo}`, Streamable HTTP + stdio MCP (22 tools, `docs/mcp.md`), optional `--ui-dir` static UI serving (`drover-ui`).
 - `crates/cli`: Single `drover` binary; operations commands (`doctor`, `waiting`, `amend`, `land`, `clean`, `triage`, `lessons`) in `docs/operations.md`, backed by `crates/core/src/{doctor,waiting,amend,clean,triage,lessons}.rs`.
 - Releases and services (#17): `.github/workflows/{ci,release}.yml` publish `build-<sha7>` / `build-staging-<sha7>`. `crates/core/src/self_update.rs` (`drover self-update`) installs them, using `release.rs`. `timer.rs` (`drover timer`) writes the launchd/systemd jobs through `farrier-service`. `ui_sync.rs` keeps `ui_dir` on `ui_sync_repo`'s integration branch.

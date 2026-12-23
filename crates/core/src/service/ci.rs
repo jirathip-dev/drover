@@ -1,4 +1,4 @@
-use super::{acquire_drive_lock, DriveReport, DroverService, PushMessage, RepoConfig};
+use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
 use crate::db::ExpectedPrState;
 use crate::drive::checks::{Check, Reservation};
 use crate::lockfile::{self, LockGuard, Mode};
@@ -239,7 +239,7 @@ impl DroverService {
             &mut DriveReport::default(),
         );
         for ask in &opened {
-            self.push_notify(&repo, PushMessage::for_ask(ask));
+            self.notify_ask(&repo, ask);
         }
         published.map(|()| true)
     }

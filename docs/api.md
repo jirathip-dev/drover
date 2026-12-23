@@ -1,0 +1,98 @@
+# HTTP API
+
+`drover serve` answers `/api/v1`. This page covers the iOS push endpoints and the relay they feed. Other endpoints are
+described with their feature: [configuration](configuration.md), [jobs](jobs.md) and [operations](operations.md).
+
+## iOS pushes (APNs)
+
+Turn sending on in [`[push.apns]`](configuration.md#ios-pushes-apns). Every endpoint takes a JSON body and an optional
+`actor` for the event log.
+
+| Endpoint | Body |
+| --- | --- |
+| `POST /api/v1/push/apns` | `token`, `env`, `device_id` |
+| `DELETE /api/v1/push/apns` | `token` or `device_id`, optional `env` |
+| `POST /api/v1/push/apns/activity` | `token`, `env`, `kind`; `activity_id` for `update`; optional `device_id`, `pinned` |
+| `DELETE /api/v1/push/apns/activity` | `token`, `activity_id` or `device_id`; optional `env`, `kind` |
+
+- `token`: the APNs token in hex, 32 to 512 digits.
+- `env`: `production` (TestFlight, App Store) or `sandbox` (Xcode debug builds). A device can hold one token in each.
+- `device_id`: the app's own stable id for the device, 1 to 128 printable ASCII characters without spaces. Send it with
+  activity tokens too: it is how drover replaces an old start token and knows a device already shows an activity.
+  Without it, a device can get a second activity.
+- `kind`: `start` (the push-to-start token) or `update` (one running activity's token).
+- `activity_id`: the activity an `update` token belongs to.
+- `pinned`: `true` for an activity the owner started by hand. It is updated but never ended. Post the token again with
+  `false` to hand it back.
+
+`POST` answers `{"registered": true, "enabled": <bool>}`. `enabled` is `false` when `[push.apns]` is off or its key
+does not load: the token is kept, but do not tell the owner that alerts are on. A new token replaces the device's
+earlier one of that kind and environment (for `update`, the activity's earlier one). A malformed value answers 400, a
+missing field or an unknown `env` or `kind` 422.
+
+`DELETE` answers `{"removed": <bool>}` and removes what matches every field given. While a device has a registered
+activity, drover does not start another. Removing a pinned one while an ask is open or a warning is active can
+therefore start a new activity at once, unless you remove the start token too.
+
+### What the app receives
+
+An alert:
+
+```json
+{
+  "aps": { "alert": { "title": "Drover", "body": "A question needs your answer." }, "sound": "default" },
+  "kind": "ask",
+  "ask_id": "q12",
+  "url": "drover://asks/q12"
+}
+```
+
+`kind` is `ask`, `disk`, `rate-limit`, `drive-error` or `recovery`. All but `ask` have no `ask_id` and open
+`drover://status`.
+
+A Live Activity push has the attributes type `DroverActivityAttributes` with empty attributes, and this content state,
+always five whole numbers:
+
+```json
+{ "open_asks": 1, "active_lanes": 3, "checking": 1, "disk_free_gb": 120, "alerts": 0 }
+```
+
+`checking` counts issues in the checking stage. `alerts` counts active warnings. `disk_free_gb` is GiB free on the work
+volume, and `0` when it cannot be read. `active_lanes` keeps its last value while Shed does not answer.
+
+### The relay contract
+
+Drover sends one `POST` to `relay_url` for each token:
+
+```json
+{
+  "token": "<hex>",
+  "env": "sandbox",
+  "topic": "com.example.drover",
+  "push_type": "alert",
+  "priority": 10,
+  "expiration": 1798000000,
+  "collapse_id": "ask-q12",
+  "payload": { "aps": {} }
+}
+```
+
+`topic`, `push_type`, `priority`, `expiration` and `collapse_id` are Apple's `apns-*` headers, and `payload` is the body
+to send as is. `expiration` and `collapse_id` are only set for alerts. A Live Activity push has the `push_type`
+`liveactivity` and the topic `<bundle_id>.push-type.liveactivity`.
+
+| Header | Value |
+| --- | --- |
+| `X-Relay-App` | drover's `bundle_id` |
+| `X-Relay-Timestamp` | Unix seconds |
+| `X-Relay-Signature` | ES256 over `<timestamp>.<raw body>`: the 64-byte `r` and `s`, base64url without padding |
+
+The relay must check the signature against the public key it holds for that app, refuse a stale timestamp, and only
+allow that app's own topics. It answers with Apple's status and Apple's `{"reason": "..."}` body:
+
+- 2xx: delivered to Apple.
+- 410, or 400 with the reason `BadDeviceToken` or `Unregistered`: drover forgets the token.
+- Anything else: drover keeps the token and records the status and reason.
+
+A request may take 5 seconds, and a round starts no new request after 10. A relay that delivers a push but answers too
+late can cause a repeat, because drover sees it as failed.

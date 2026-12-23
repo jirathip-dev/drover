@@ -11,6 +11,10 @@ All notable changes to this project are documented here. The format follows
 - Each agent lane gets a private `TMPDIR` that Drover removes when the lane ends. Housekeeping prunes directories
   whose lane is gone. Set `TMPDIR` in `[repo.<name>.env]` to opt out (#269).
 
+- Send iOS alerts and Live Activity pushes through a shared loopback relay with the opt-in `[push.apns]`
+  settings. Payloads hold only fixed text, an ask id and counters. The token endpoints and the relay contract
+  are in the [HTTP API](docs/api.md) (#274).
+
 - Add an opt-in [outbound CI pilot](docs/outbound-ci.md) for verified commit statuses and a separate,
   bounded Linux job on GitHub or Azure. Existing mirrors and gates keep their defaults (#221).
 

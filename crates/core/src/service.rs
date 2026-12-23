@@ -12,6 +12,7 @@ use crate::model::{
     HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
     StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
+use crate::push::apns::Warning;
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::schedule::{DriveBudget, Schedule};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
@@ -25,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+mod apns;
 mod ci;
 mod maintenance;
 mod owner;
@@ -282,6 +284,7 @@ pub struct DroverService {
     cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     push_inline: bool,
+    apns: Arc<apns::Pusher>,
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
     ci: ci::Slot,
@@ -372,10 +375,12 @@ impl DroverService {
         ratchet_lock: Option<PathBuf>,
         job_locks_root: Option<PathBuf>,
     ) -> Self {
+        let store = Arc::new(Mutex::new(store));
+        let apns = Arc::new(apns::Pusher::new(Arc::clone(&store), Arc::clone(&lanes)));
         Self {
             config: RwLock::new(ConfigState::new(config)),
             config_path,
-            store: Arc::new(Mutex::new(store)),
+            store,
             read_store_path,
             read_store: OnceLock::new(),
             lanes,
@@ -391,6 +396,7 @@ impl DroverService {
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
+            apns,
             drive_lock,
             maintenance: maintenance::Periodic::default(),
             ci,
@@ -1394,7 +1400,7 @@ impl DroverService {
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.opened", repo, &v);
         }
-        self.push_notify(repo, PushMessage::for_ask(&ask));
+        self.notify_ask(repo, &ask);
         Ok(ask)
     }
 
@@ -1453,6 +1459,7 @@ impl DroverService {
         if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
             webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);
         }
+        self.apns_refresh();
         self.kick(Some(&ask.repo), "ask answered");
         Ok(ask)
     }
@@ -1831,7 +1838,7 @@ impl DroverService {
             }
         }
         for ask in &opened {
-            self.push_notify(name, PushMessage::for_ask(ask));
+            self.notify_ask(name, ask);
         }
         rep
     }
@@ -1903,19 +1910,25 @@ impl DroverService {
                 Ok(None) if turn.ready_for_checks() => checks.push_back((name, turn)),
                 Ok(None) => turns.push_back((name, turn)),
                 Ok(Some(rep)) if !cfg.paused => {
+                    self.apns_warn(Warning::DriveError, name, false);
                     reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
                 }
                 Ok(_) => {}
                 Err(err) => self.record_drive_error(name, actor, &err),
             }
         }
-        drop(disk_wait());
+        let low_disk = disk_wait();
+        if drive_guard.is_some() {
+            self.apns_warn_reserve(low_disk.as_deref());
+        }
+        self.apns_refresh();
         Ok(reports)
     }
 
     fn record_drive_error(&self, name: &str, actor: &str, error: &anyhow::Error) {
         let detail = serde_json::json!({ "error": format!("{error:#}") });
         drop(self.append_event(name, None, "drive-error", actor, &detail));
+        self.apns_warn(Warning::DriveError, name, true);
     }
 
     fn drive_disk_gate<'a>(
@@ -2044,6 +2057,8 @@ impl DroverService {
         else {
             return;
         };
+        self.apns_warn(Warning::RateLimit, repo, now.0);
+        self.apns_warn(Warning::Recovery, repo, now.1);
         if now.0 && !before.0 {
             let detail = format!(
                 "{} lane(s) rate-limited; new work waits until they recover",
@@ -2330,6 +2345,7 @@ impl DroverService {
         rep.harvested_job_lanes = harvested;
         rep.removed_lane_tmp = lane_tmp.removed;
         rep.held.extend(lane_tmp.held);
+        self.apns_warn_capacity(rep.disk_used_pct);
         crate::ops::record_housekeep(self.store_access(), actor, &rep, pass.busy, initial_live_cwds.is_some())?;
         if cfg_all.repo.values().any(|r| r.paused) {
             self.harvest_paused(None, actor);
