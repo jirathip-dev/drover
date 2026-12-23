@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Set `issue_intake = true` on a GitHub mirror to get one owner ask per new GitHub issue. Approved issues are copied
+  to the repo's own host as quoted text, unqueued, and get one comment when the fix is on the mirror (#278).
 - `batch_max` under `[repo.<name>]` checks and lands several reviewed PRs together, with one check on their combined
   tree. A failed batch is split to find the PR that broke it, and only that PR gets a fix round. Off by default (see
   [configuration](docs/configuration.md#batches-of-reviewed-pull-requests), #294).

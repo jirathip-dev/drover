@@ -4,6 +4,7 @@ pub(crate) mod outbound;
 
 use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::flow::{stage_feedback_key, PreImplStage};
+use crate::mirror_watch::intake;
 use crate::model::{
     allocate_fresh_branch, is_park_answer, match_offered_adopt_pr, offered_adopt_prs, resolve_ask_choice, AgentKeyInfo,
     AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem, SpikeDecision, SpikeState,
@@ -2243,12 +2244,17 @@ impl Store {
                 drive_owned,
                 images_json
             ])?;
+        let logged = if kind == intake::ASK_KIND {
+            intake::WITHHELD
+        } else {
+            question
+        };
         let ev = self.append_event(
             repo,
             issue,
             "ask-opened",
             actor,
-            &serde_json::json!({"id": id, "kind": kind, "question": question, "options": options, "images": images}),
+            &serde_json::json!({"id": id, "kind": kind, "question": logged, "options": options, "images": images}),
         )?;
         Ok((
             AskRecord {

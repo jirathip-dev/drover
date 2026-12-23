@@ -310,6 +310,13 @@ impl RepoHost for ForgejoHost {
         Ok(())
     }
 
+    fn merge_commit(&self, pr_number: u64) -> Result<Option<String>> {
+        let v: Value = self.request_json("GET", &format!("/pulls/{pr_number}"), None)?;
+        let merged = v.get("merged").and_then(Value::as_bool).unwrap_or(false);
+        let sha = v.get("merge_commit_sha").and_then(Value::as_str);
+        Ok(sha.filter(|_| merged).map(str::to_string))
+    }
+
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
         let pr_number = target.pr;
         let payload = json!({

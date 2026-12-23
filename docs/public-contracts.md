@@ -404,6 +404,7 @@ Edit PR `pr_number` in one request: its title when `title` is given, its body wh
 given is not sent, so the host keeps it as it is.
 
 - `RepoHost::mark_pr_ready` — Mark a draft PR ready for review on the host.
+- `RepoHost::merge_commit` — The commit a PR landed as, or `None` when it has not merged or the host does not say.
 - `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
 
 ## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
@@ -427,6 +428,17 @@ given is not sent, so the host keeps it as it is.
   the local copy of the branch GitHub lists it under. With `nightly_tested_branch`, only `schedule` is trusted. A
   pull request from a fork can reuse the branch and workflow names.
   Without a local branch to compare with, nothing is filed.
+
+## [`crates/core/src/mirror_watch/intake.rs`](../crates/core/src/mirror_watch/intake.rs)
+
+- An intake ask has no `issue`: a GitHub number must never match an issue on the repo's own host, where an open
+  ask holds the queue entry. The ask and its `mirror-intake-asked` event are written in one transaction.
+- Issue text is kept in the ask's question only. Events, pass reports and parse errors never quote it.
+- `mirror-intake-copying` and `mirror-intake-commenting` are written before the outside call. A retry that finds
+  one looks for the earlier result first, by the marker line in a copy or by our own comment on GitHub.
+- The copy is made only from text whose digest matches the one the owner was asked about.
+- For a fix that landed in a batch, the commit comes from the event's `batch_pr`. The member PR never merges.
+- Every copied line is quoted and `<!--` is escaped, so outside text cannot forge a drover marker.
 
 ## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
 

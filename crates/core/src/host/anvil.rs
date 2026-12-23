@@ -339,6 +339,11 @@ impl RepoHost for AnvilHost {
         Ok(())
     }
 
+    fn merge_commit(&self, pr_number: u64) -> Result<Option<String>> {
+        let v = self.request("GET", &format!("/repos/{}/prs/{pr_number}", self.repo), None)?;
+        Ok(v.get("merge_sha").and_then(Value::as_str).map(str::to_string))
+    }
+
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
         let pr_number = target.pr;
         let expected_head = grant.head().to_string();

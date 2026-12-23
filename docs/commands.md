@@ -104,7 +104,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover bench wall [--prep cmd] [--clean-rust-workspace] [--pm-install] [--pm-script s] [-- cmd...]` | Measures a build or test command's wall-clock duration in milliseconds for `speed-build` recipes |
 | `drover mirror-check <repo> --head <sha> --base <main-sha> --pr-body <file>` | Runs the existing snapshot gate once in an independent detached clone for [outbound evidence](outbound-ci.md). Requires an enabled status route. No status or merge is granted by this command. |
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
-| `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
+| `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, publishes releases, and raises [intake asks](configuration.md#issues-from-a-github-mirror) for new GitHub issues |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |
 | `drover backup stream` | Streams `drover.db` (and `extra_dbs`) to object storage with Litestream |
 

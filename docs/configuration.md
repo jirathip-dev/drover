@@ -56,6 +56,33 @@ branch) and reports them against `staging`. Manual runs and older runs listed un
 the first scheduled run finishes, the watch reports `pending`. `GET /api/v1/jobs` shows the same runs. Set it
 together with the default branch switch. Without it, each mirrored branch reports the runs listed under it.
 
+## Issues from a GitHub mirror
+
+```toml
+[[repo.my-repo.mirror]]
+remote_url = "https://github.com/owner/my-repo.git"
+branch = "*"
+issue_intake = true          # default false: no GitHub issue is read
+issue_intake_max_asks = 5    # default: open asks about single issues, for this mirror
+```
+
+With `issue_intake` on, each mirror watch pass (`mirror_watch_secs`, or `drover mirror-watch` to run one now) does
+three things through the `gh` CLI:
+
+1. **Ask.** Each new open issue gets one `mirror-intake` ask with its title, author, link and a short quoted
+   excerpt. Pull requests are ignored. The options are `Copy` and `Skip`. Once `issue_intake_max_asks` of these are
+   open, all further issues share one ask, `Ask one by one` or `Skip all`. The first pass covers the issues that are
+   already open.
+2. **Copy.** The pass after you answer `Copy` files the issue on the repo's own host with the text quoted, a link
+   to the original and its author. It is not queued: use `drover queue add`. If the author edited the issue after
+   the ask, drover asks again.
+3. **Comment.** When the copy's PR has merged and GitHub shows that commit on a mirrored branch, drover posts one
+   comment on the GitHub issue with a link to the commit. It never closes the issue. A comment that contains one of
+   the repo's `private_names` or looks like a secret is refused, and the pass reports the error.
+
+A GitHub error is reported and changes nothing, so the next pass tries again. The events hold issue numbers, never
+the outside text. Agents see these asks without the text over MCP and in a lane's CLI, and can't answer them there.
+
 ## Check runners
 
 A repo's PR check runs on this host by default. It can run on another machine instead, so other repos do not wait for

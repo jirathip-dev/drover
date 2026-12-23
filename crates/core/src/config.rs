@@ -48,6 +48,12 @@ pub struct MirrorConfig {
     /// Tag prefixes whose releases are marked as prereleases (e.g. `["build-staging-"]`); none by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prerelease_prefixes: Vec<String>,
+    /// Raise an owner ask for each new issue on this GitHub mirror, and copy the approved ones to the repo's own host. Off by default.
+    #[serde(default)]
+    pub issue_intake: bool,
+    /// Most intake asks about single issues that may be open at once for this mirror (default 5). Further issues share one ask.
+    #[serde(default = "default_issue_intake_max_asks")]
+    pub issue_intake_max_asks: usize,
 }
 
 const MIRROR_WATCHES: [&str; 2] = ["push", "nightly"];
@@ -96,6 +102,23 @@ impl MirrorConfig {
         }
         if self.prerelease_prefixes.iter().any(String::is_empty) {
             return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_intake(&self, repo: &str, rcfg: &RepoConfig) -> Result<()> {
+        if !self.issue_intake {
+            return Ok(());
+        }
+        let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
+        let Some(slug) = crate::mirror_watch::github_slug(&self.remote_url) else {
+            return Err(anyhow!("{at}: issue_intake needs a GitHub mirror"));
+        };
+        if rcfg.provider == ProviderKind::Github && rcfg.slug.eq_ignore_ascii_case(&slug) {
+            return Err(anyhow!("{at}: issue_intake would copy the repo's issues onto itself"));
+        }
+        if self.issue_intake_max_asks == 0 {
+            return Err(anyhow!("{at}: issue_intake_max_asks must be greater than 0"));
         }
         Ok(())
     }
@@ -860,6 +883,7 @@ impl Config {
         for (name, r) in &self.repo {
             for m in &r.mirror {
                 m.validate(name)?;
+                m.validate_intake(name, r)?;
             }
             if r.batch_mirrors && (self.mirror_push_secs == 0 || r.provider != ProviderKind::Anvil) {
                 anyhow::bail!("batched mirrors require Anvil and a periodic mirror worker");
@@ -1148,6 +1172,10 @@ fn default_roles() -> Vec<String> {
 
 fn default_agent() -> String {
     "claude".into()
+}
+
+fn default_issue_intake_max_asks() -> usize {
+    5
 }
 
 fn default_mirror_push_secs() -> u64 {

@@ -59,6 +59,9 @@ pub trait RepoHost: Send + Sync {
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()>;
+    fn merge_commit(&self, _pr_number: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {

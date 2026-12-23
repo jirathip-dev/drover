@@ -1,4 +1,5 @@
 mod capacity;
+pub mod intake;
 pub(crate) mod nightly;
 
 use crate::config::{Config, MirrorConfig, RepoConfig};
@@ -61,11 +62,11 @@ pub struct MirrorWatchReport {
     pub repo: String,
     /// GitHub `owner/repo` of the mirror.
     pub mirror: String,
-    /// `push`, `nightly` or `release`.
+    /// `push`, `nightly`, `release` or `intake`.
     pub kind: String,
-    /// `<workflow>@<branch>` for CI watches, the tag for releases.
+    /// `<workflow>@<branch>` for CI watches, the tag for releases, `#<number>` of the GitHub issue for intake.
     pub target: String,
-    /// `green`, `capacity`, `filed`, `open`, `seen`, `published`, `skipped`, `pending`, `untrusted` or `error`.
+    /// `green`, `capacity`, `filed`, `open`, `seen`, `published`, `skipped`, `pending`, `untrusted`, `asked`, `copied`, `commented` or `error`.
     pub status: String,
     pub detail: String,
 }
@@ -876,7 +877,7 @@ pub(crate) fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
     crate::lockfile::acquire(path, crate::lockfile::Mode::Exclusive)
 }
 
-/// One watch pass over every GitHub mirror of one or all repos: CI watches, then release publishing. Callers outside tests hold [`pass_lock`] for the duration.
+/// One watch pass over every GitHub mirror of one or all repos: CI watches, release publishing, then issue intake. Callers outside tests hold [`pass_lock`] for the duration.
 pub fn watch_mirrors(
     svc: &DroverService,
     gh: &dyn GhRunner,
@@ -906,7 +907,7 @@ pub fn watch_mirrors(
             let Some(slug) = github_slug(&m.remote_url) else {
                 continue;
             };
-            if let Err(e) = m.validate(&name) {
+            if let Err(e) = m.validate(&name).and_then(|()| m.validate_intake(&name, rcfg)) {
                 pass.report(&slug, "config", "", "error", format!("{e:#}"));
                 continue;
             }
@@ -915,6 +916,9 @@ pub fn watch_mirrors(
                 if let Err(e) = pass.publish_releases(rcfg, m, &slug) {
                     pass.report(&slug, "release", "", "error", format!("{e:#}"));
                 }
+            }
+            if m.issue_intake {
+                pass.intake(rcfg, m, &slug);
             }
         }
         reports.append(&mut pass.reports);

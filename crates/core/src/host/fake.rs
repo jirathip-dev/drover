@@ -43,6 +43,10 @@ pub struct FakeState {
     pub defer_merge: Option<String>,
     pub refuse_merge: Option<String>,
     pub lose_merge_response: bool,
+    /// When set, `create_issue` files the issue and then fails, as a lost response would.
+    pub lose_create_response: bool,
+    /// The commit each merged PR landed as.
+    pub merge_commits: BTreeMap<u64, String>,
     /// When set, `post_commit_status` fails, as a host outage would.
     pub fail_commit_status: bool,
     /// When set, `merge_pr` fails with this error, as a merge conflict would.
@@ -124,6 +128,9 @@ impl RepoHost for FakeHost {
                 created_at: crate::db::Store::now_ts(),
             };
             s.issues.insert(n, issue.clone());
+            if s.lose_create_response {
+                return Err(anyhow!("fake host: lost the create_issue response"));
+            }
             Ok(issue)
         })?
     }
@@ -329,6 +336,10 @@ impl RepoHost for FakeHost {
             s.checks.insert(sha.to_string(), cs);
             Ok(())
         })?
+    }
+
+    fn merge_commit(&self, pr_number: u64) -> Result<Option<String>> {
+        self.with_state(|s| s.merge_commits.get(&pr_number).cloned())
     }
 
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {

@@ -9,7 +9,8 @@ Primary development runs on a local [anvil](https://github.com/jirathip-dev/anvi
 the agents that work the issues: branches, pull requests, checks and merges all live there first.
 [GitHub](https://github.com/jirathip-dev/drover) is the public mirror and the release channel: `staging` and
 `main` are mirrored to it (leak-checked by `drover mirror-sync`), and its release workflow publishes the binaries
-that `drover self-update` installs. Issues opened on GitHub are read and carried over.
+that `drover self-update` installs. Issues opened on GitHub are read and carried over
+once the owner approves them.
 
 ## Run the gates locally
 

@@ -317,6 +317,15 @@ impl RepoHost for GithubHost {
         Ok(())
     }
 
+    fn merge_commit(&self, pr_number: u64) -> Result<Option<String>> {
+        let n = pr_number.to_string();
+        let raw = Self::gh(&["pr", "view", &n, "-R", &self.slug, "--json", "mergeCommit"])?;
+        let v: serde_json::Value = serde_json::from_str(&raw)?;
+        Ok(v.pointer("/mergeCommit/oid")
+            .and_then(|s| s.as_str())
+            .map(str::to_string))
+    }
+
     fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()> {
         let n = target.pr.to_string();
         let sha = grant.head().to_string();

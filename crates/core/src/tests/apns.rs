@@ -154,6 +154,28 @@ fn ask_alerts_reach_each_environment_without_private_text() -> Result<()> {
 }
 
 #[test]
+fn a_mirror_intake_ask_alerts_at_once_without_the_issue_text() -> Result<()> {
+    let fleet = Fleet::new("apns-intake")?;
+    fleet.register(TokenKind::Alert, "aa")?;
+    let ask = fleet.svc.create_ask_with_state(
+        "demo",
+        crate::mirror_watch::intake::ASK_KIND,
+        "Copy the outside report?",
+        &["Copy".into(), "Skip".into()],
+        "test",
+        "intake-test",
+        |id| json!({ "ask": id }),
+    )?;
+    let seen = fleet.relay.take();
+    assert_eq!(seen.len(), 1);
+    for request in &seen {
+        assert_eq!(request.text("/payload/ask_id"), ask.id);
+        assert!(!request.raw.contains("outside report"), "{}", request.raw);
+    }
+    Ok(())
+}
+
+#[test]
 fn dead_tokens_are_pruned_and_other_refusals_are_kept() -> Result<()> {
     let fleet = Fleet::new("apns-prune")?;
     for (fill, device) in [("aa", "a"), ("bb", "b"), ("cc", "c"), ("dd", "d")] {

@@ -72,6 +72,7 @@ mod tests {
     mod lane_telemetry;
     mod liveness;
     mod mirror_capacity;
+    mod mirror_intake;
     mod mirror_nightly;
     mod mirror_tested_branch;
     mod mirror_trust;

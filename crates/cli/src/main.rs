@@ -176,7 +176,9 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
-    #[command(about = "Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases")]
+    #[command(
+        about = "Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases, take in issues"
+    )]
     MirrorWatch {
         #[arg(long)]
         repo: Option<String>,
@@ -812,8 +814,18 @@ fn parse_ratchet_lang(raw: Option<&str>) -> Result<Option<drover_core::ratchet::
     Ok(Some(lang))
 }
 
+fn in_managed_lane() -> bool {
+    std::env::var_os("DROVER_MANAGED_LANE").is_some()
+}
+
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(val)?);
+    if in_managed_lane() {
+        let mut val = serde_json::to_value(val)?;
+        drover_core::mirror_watch::intake::withhold(&mut val);
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(val)?);
+    }
     Ok(())
 }
 
@@ -1529,7 +1541,12 @@ fn run_queue_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bo
 }
 
 fn run_asks_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bool) -> Result<()> {
-    emit(json, &svc.list_asks(repo, !all)?, |asks| {
+    let mut asks = svc.list_asks(repo, !all)?;
+    if in_managed_lane() {
+        asks.iter_mut()
+            .for_each(drover_core::mirror_watch::intake::withhold_ask);
+    }
+    emit(json, &asks, |asks| {
         for a in asks {
             let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
             println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
@@ -1846,7 +1863,12 @@ fn main() -> Result<()> {
                 kind,
                 options,
             } => print_json(&svc.create_ask(&repo, issue, &kind, &question, &options, "cli")?)?,
-            AsksCmd::Answer { id, choice } => print_json(&svc.answer_ask(&id, &choice, "cli")?)?,
+            AsksCmd::Answer { id, choice } => {
+                if in_managed_lane() {
+                    svc.check_agent_may_answer(&id)?;
+                }
+                print_json(&svc.answer_ask(&id, &choice, "cli")?)?;
+            }
         },
         Cmd::Signal {
             repo,
