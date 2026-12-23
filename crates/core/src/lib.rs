@@ -2367,6 +2367,21 @@ mod tests {
         }
     }
 
+    pub(crate) fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", test_git_config())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     pub(crate) fn test_git_config() -> &'static Path {
         static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         CFG.get_or_init(|| {

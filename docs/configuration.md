@@ -36,7 +36,7 @@ Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
 local bare clone path. Mirror sync skips a branch whose push receipt is current, and pushes again when the
 receipt is over a day old or the forge reported a different tip.
-The [outbound CI pilot](outbound-ci.md) documents exact-commit status publication and
+The [outbound CI pilot](outbound-ci.md) documents status publication for checked commits and
 the separate Linux runner. Both are disabled by default.
 
 ### Nightlies that test another branch

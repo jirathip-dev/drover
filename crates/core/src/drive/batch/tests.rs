@@ -538,7 +538,8 @@ fn a_lost_merge_answer_is_confirmed_and_never_merged_twice() -> Result<()> {
 
 #[test]
 fn a_push_racing_the_merge_is_reported_as_a_tree_mismatch() -> Result<()> {
-    let rig = Rig::new(Some(4), GATE)?;
+    let mut rig = Rig::new(Some(4), GATE)?;
+    publish_checks(&mut rig)?;
     let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
     let moved = rig.commit("origin/staging", "next", "other.txt", "o")?;
     let origin = rig.host.origin.clone();
@@ -551,6 +552,7 @@ fn a_push_racing_the_merge_is_reported_as_a_tree_mismatch() -> Result<()> {
     rig.drive_times(2)?;
     rig.assert_landed(&issues)?;
     assert_eq!(rig.count("batch-tree-mismatch")?, 1);
+    assert_eq!(rig.count("outbound-same-tree")?, 0);
     Ok(())
 }
 
@@ -918,5 +920,42 @@ fn an_error_after_the_check_ran_counts_as_a_try_and_pauses_the_batch() -> Result
     rig.daemon_times(2)?;
     rig.assert_landed(&issues)?;
     assert_eq!((rig.runs(), rig.count("batch-planned")?), (2, 1));
+    Ok(())
+}
+
+fn publish_checks(rig: &mut Rig) -> Result<()> {
+    rig.repo_mut()?.outbound_ci = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "provider": "github", "project": "example/demo", "publish_checks": true
+    }))?);
+    rig.restart()
+}
+
+#[test]
+fn a_batch_landing_its_checked_files_records_evidence_for_its_own_pr() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    publish_checks(&mut rig)?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive_times(3)?;
+    rig.assert_landed(&issues)?;
+    let events = rig.events()?;
+    let same = events
+        .iter()
+        .filter(|e| e.kind == "outbound-same-tree")
+        .collect::<Vec<_>>();
+    let [same] = same.as_slice() else {
+        anyhow::bail!("expected one evidence event")
+    };
+    let landed = events
+        .iter()
+        .find(|e| e.kind == "batch-landed")
+        .ok_or_else(|| anyhow!("no landing"))?;
+    let tip = git(&rig.host.origin, &["rev-parse", "refs/heads/staging"])?;
+    assert_eq!(same.data["pr"], landed.data["pr"]);
+    assert_eq!(same.data["checked_sha"], landed.data["head_sha"]);
+    assert_eq!(same.data["merge_sha"], tip.as_str());
+    assert_eq!(
+        same.data["tree"],
+        git(&rig.host.origin, &["rev-parse", "refs/heads/staging^{tree}"])?.as_str()
+    );
     Ok(())
 }

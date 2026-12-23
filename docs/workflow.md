@@ -143,8 +143,8 @@ See [heavy build slots](configuration.md#heavy-build-slots).
 
 ### What a public mirror shows
 
-Usually nothing from Drover. A result belongs to one commit, and the merge makes a new one that the official check
-never ran on.
+Nothing from Drover by default. A result belongs to one commit, and the merge makes a new one that the official check
+never ran on. With status publishing on, the mirror can still say that the same files passed before the merge.
 
 ```mermaid
 flowchart TD
@@ -154,9 +154,15 @@ flowchart TD
     M --> T{"Status publishing on for this repo?"}
     T -->|"no, the default"| X["The mirror shows no Drover result"]
     T -->|yes| E{"Result recorded for the exact commit at the tip?"}
-    E -->|"no, the usual case"| X
     E -->|yes| G["The mirror shows drover/checks, pass or fail"]
+    E -->|"no, the usual case"| F{"Did Drover record at the merge that the files equal the checked PR commit?"}
+    F -->|yes| H["The mirror shows drover/checks: same files, checked before the merge"]
+    F -->|no| X
 ```
+
+The "same files" status is for display only. It names the PR commit that was checked, does not claim that the merge
+commit was, and counts for no merge or promotion. If a newer check of that PR commit fails later, the status turns red.
+See [squash merges with the same files](outbound-ci.md#squash-merges-with-the-same-files).
 
 A merged commit gets its own result only when someone checks that exact commit, normally as part of a promotion.
 [Outbound CI](outbound-ci.md) explains how to turn publishing on and record such a result.

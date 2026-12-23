@@ -2,12 +2,14 @@ use super::provider::{Remote, ResultState, Transport};
 use super::worker::{verified, Evidence};
 use super::*;
 use crate::config::{Config, MirrorConfig};
-use crate::db::outbound::{Delivery, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
+use crate::db::outbound::{Check, Delivery, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
 use crate::db::Store;
 use crate::service::DroverService;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+
+mod same_tree;
 
 const SHA: &str = "123456789abcdef0123456789abcdef012345678";
 const OTHER: &str = "0000000000000000000000000000000000000001";
@@ -85,6 +87,14 @@ fn gate(s: &DroverService, sha: &str, ok: bool) -> Result<()> {
         "daemon",
         &json!({"head_sha":sha,"pr":11,"tail":"sensitive data"}),
     )
+}
+
+fn own(passed: bool) -> Check {
+    Check {
+        seq: 1,
+        passed,
+        head: SHA.into(),
+    }
 }
 
 fn checks(sha: &str, state: &str) -> Value {
@@ -532,7 +542,7 @@ fn each_adapter_validates_its_project_and_acknowledgement() -> Result<()> {
                 transport: &tr,
                 branch: "staging",
             };
-            assert!(remote.publish(SHA, true).is_err());
+            assert!(remote.publish(SHA, &own(true)).is_err());
             let posts = tr.posts.borrow();
             assert_eq!(posts.len(), 1);
             let (provider, path, _) = posts.first().context("status request")?;
@@ -589,7 +599,7 @@ fn azure_status_and_pinned_dispatch_follow_the_same_policy() -> Result<()> {
     };
     let linux = r.linux.as_ref().context("pipeline")?;
     assert!(remote.at(SHA)?);
-    assert_eq!(remote.publish(SHA, false)?, 2);
+    assert_eq!(remote.publish(SHA, &own(false))?, 2);
     assert_eq!(remote.dispatch(linux, SHA)?, 13);
     assert_eq!(remote.observe(linux, SHA, 13)?, ResultState::Done(true));
     assert_eq!(
@@ -1051,7 +1061,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
         let s = DroverService::open(f.cfg.clone())?;
         f.check(&s, "private evidence")?;
         let record = s.with_read_store(|db| db.checked_event("demo", &f.head))?;
-        assert!(record.is_some_and(|(_, ok)| ok));
+        assert!(record.is_some_and(|c| c.passed));
         assert!(s.with_read_store(|db| db.checked_event("demo", &f.main))?.is_none());
         let summary = s.with_read_store(|db| db.events_of_kinds("demo", &["outbound-snapshot"]))?;
         assert_eq!(summary.len(), 1);
@@ -1067,7 +1077,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
         assert!(f.check(&s, "fail").is_err());
         assert!(s
             .with_read_store(|db| db.checked_event("demo", &f.head))?
-            .is_some_and(|(_, ok)| !ok));
+            .is_some_and(|c| !c.passed));
         Ok(())
     }
 

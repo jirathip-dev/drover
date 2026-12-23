@@ -364,4 +364,8 @@ impl RepoHost for FakeHost {
             Ok(())
         })?
     }
+
+    fn confirmed_merge_commit(&self, target: &PendingMerge) -> Result<Option<String>> {
+        self.with_state(|s| s.merge_commits.get(&target.pr).cloned())
+    }
 }

@@ -30,6 +30,8 @@ struct AnvilPr {
     #[serde(default)]
     draft: Option<bool>,
     #[serde(default)]
+    merge_sha: Option<String>,
+    #[serde(default)]
     author: Option<String>,
     #[serde(default)]
     actor: Option<String>,
@@ -153,6 +155,15 @@ impl AnvilHost {
             author,
             updated_at: super::parse_timestamp(&p.updated_at),
         })
+    }
+
+    fn confirms(&self, pr: &AnvilPr, target: &PendingMerge, head: &str) -> bool {
+        pr.repo.as_deref() == Some(&self.repo)
+            && pr.number == target.pr
+            && pr.state.as_deref() == Some("merged")
+            && pr.head_sha.as_deref() == Some(head)
+            && pr.head_branch.as_deref() == Some(target.branch.as_str())
+            && pr.base_branch.as_deref() == Some(target.base.as_str())
     }
 
     pub(crate) fn recorded_check(&self, sha: &str) -> Result<Value> {
@@ -375,14 +386,8 @@ impl RepoHost for AnvilHost {
                 MergeDeferred(reason).into()
             });
         }
-        let confirmed = serde_json::from_str::<AnvilPr>(&body).is_ok_and(|pr| {
-            pr.repo.as_deref() == Some(&self.repo)
-                && pr.number == pr_number
-                && pr.state.as_deref() == Some("merged")
-                && pr.head_sha.as_deref() == Some(&expected_head)
-                && pr.head_branch.as_deref() == Some(target.branch.as_str())
-                && pr.base_branch.as_deref() == Some(target.base.as_str())
-        });
+        let confirmed =
+            serde_json::from_str::<AnvilPr>(&body).is_ok_and(|pr| self.confirms(&pr, target, &expected_head));
         if !confirmed {
             return Err(MergeDeferred(format!(
                 "Anvil did not confirm PR #{pr_number} merged at {expected_head}"
@@ -390,6 +395,16 @@ impl RepoHost for AnvilHost {
             .into());
         }
         Ok(())
+    }
+
+    fn confirmed_merge_commit(&self, target: &PendingMerge) -> Result<Option<String>> {
+        let v = self.request("GET", &format!("/repos/{}/prs/{}", self.repo, target.pr), None)?;
+        let pr: AnvilPr = serde_json::from_value(v).context("parsing anvil PR JSON")?;
+        Ok(if self.confirms(&pr, target, &target.head) {
+            pr.merge_sha
+        } else {
+            None
+        })
     }
 }
 
@@ -437,7 +452,8 @@ mod tests {
 
     type Served = std::thread::JoinHandle<Result<(String, Value)>>;
 
-    fn one_shot(status: &str, reply: &'static str) -> Result<(String, Served)> {
+    fn one_shot(status: &str, reply: &str) -> Result<(String, Served)> {
+        let reply = reply.to_string();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", listener.local_addr()?);
         let status = status.to_string();
@@ -467,7 +483,12 @@ mod tests {
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             )?;
-            Ok((request_line.trim().to_string(), serde_json::from_slice(&body)?))
+            let body = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body)?
+            };
+            Ok((request_line.trim().to_string(), body))
         });
         Ok((base, handle))
     }
@@ -560,6 +581,35 @@ mod tests {
         let (line, body) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
         assert_eq!(line, "POST /api/v1/repos/demo/prs/12/merge-reviewed HTTP/1.1");
         assert_eq!(body, json!({"expected_head": HEAD, "actor": "drover"}));
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmed_merge_commit_is_reported_only_for_the_exact_merge() -> Result<()> {
+        let merge = "b".repeat(40);
+        let good = json!({"repo":"demo","number":12,"state":"merged","head_sha":HEAD,"merge_sha":merge,
+            "head_branch":"drover/issue-1","base_branch":"staging"});
+        for (key, value) in [
+            ("title", json!("same merge")),
+            ("repo", json!("other")),
+            ("number", json!(13)),
+            ("state", json!("open")),
+            ("head_sha", json!("c".repeat(40))),
+            ("head_branch", json!("other")),
+            ("base_branch", json!("main")),
+            ("merge_sha", Value::Null),
+        ] {
+            let mut reply = good.clone();
+            reply
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("object"))?
+                .insert(key.into(), value);
+            let (base, served) = one_shot("200 OK", &reply.to_string())?;
+            let found = host_at(base).confirmed_merge_commit(&target())?;
+            let (line, _) = served.join().map_err(|_| anyhow!("server thread panicked"))??;
+            assert_eq!(line, "GET /api/v1/repos/demo/prs/12 HTTP/1.1");
+            assert_eq!(found, (key == "title").then(|| merge.clone()), "{key}");
+        }
         Ok(())
     }
 

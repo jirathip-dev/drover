@@ -10,29 +10,15 @@ use crate::model::{
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
+pub(super) use crate::tests::test_git as git;
 use anyhow::{anyhow, ensure, Result};
 use drover_laws::merge::MayMerge;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(super) const GATE: &str = "! ls bad* 2>/dev/null";
-
-pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(args)
-        .current_dir(dir)
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
 
 #[derive(Default)]
 pub(super) struct Crash {
@@ -185,6 +171,10 @@ impl RepoHost for GitHost {
             }
             answer
         })
+    }
+    fn confirmed_merge_commit(&self, target: &PendingMerge) -> Result<Option<String>> {
+        ensure!(self.fake.get_pr(target.pr)?.state == "merged", "not merged");
+        git(&self.origin, &["rev-parse", &format!("refs/heads/{}", target.base)]).map(Some)
     }
 }
 

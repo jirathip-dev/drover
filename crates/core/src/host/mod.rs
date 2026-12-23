@@ -62,6 +62,9 @@ pub trait RepoHost: Send + Sync {
     fn merge_commit(&self, _pr_number: u64) -> Result<Option<String>> {
         Ok(None)
     }
+    fn confirmed_merge_commit(&self, _target: &PendingMerge) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub fn build_host(cfg: &RepoConfig) -> Result<Box<dyn RepoHost>> {

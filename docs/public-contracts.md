@@ -405,6 +405,8 @@ given is not sent, so the host keeps it as it is.
 
 - `RepoHost::mark_pr_ready` — Mark a draft PR ready for review on the host.
 - `RepoHost::merge_commit` — The commit a PR landed as, or `None` when it has not merged or the host does not say.
+- `RepoHost::confirmed_merge_commit` — The commit a PR landed as, only when the host confirms that exact merge: same
+  repo, PR, head, branch and base. `None` otherwise. Only Anvil answers it.
 - `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
 
 ## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
@@ -481,6 +483,12 @@ projections such as `StatusSnapshot` to be served without deep-cloning every ele
   GitHub owner and repository names compare case-insensitively. Check the
   index for assume-unchanged, skip-worktree and unmerged entries because
   a clean status can conceal edits.
+- Carry a PR head's check to its merge commit only when both have the same full
+  Git tree ID. `outbound-same-tree` records `pr`, `checked_sha`, `merge_sha`,
+  `tree`, `passed` and `source_seq`, the event number of the check. The verdict
+  is read again at delivery, so a later failure of that head replaces a pass.
+  It is display evidence only and never a check on the merge commit.
+- `outbound-ci` events name the commit whose check they report in `checked_sha`.
 - Linux routes require a persistent database. In-memory fixtures can
   validate their configuration without dispatching work.
 

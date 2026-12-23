@@ -1,4 +1,4 @@
-use super::{sample_entry, DummyWorktree};
+use super::{sample_entry, test_git as git, DummyWorktree};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::build_host;
@@ -110,7 +110,22 @@ fn serve(replies: Vec<Option<Value>>, apply: bool, success: bool, with_status: b
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let svc = service(&format!("http://{address}"), |_| {})?;
-    let join = std::thread::spawn(move || -> Result<Vec<(String, Value)>> {
+    let join = answer(listener, replies, with_status);
+    let primed = if with_status { Some(svc.status()) } else { None };
+    let result = svc.owner_merge_checked(&request(), apply, false);
+    let after = primed.map(|p| p.and_then(|_| svc.status())).transpose();
+    drop(TcpStream::connect(address)?);
+    let seen = join.join().map_err(|_| anyhow!("fixture failed"))??;
+    assert_eq!(result.is_ok(), success, "{:?}", result.err());
+    Ok((svc, seen, after?))
+}
+
+fn answer(
+    listener: TcpListener,
+    replies: Vec<Option<Value>>,
+    with_status: bool,
+) -> std::thread::JoinHandle<Result<Vec<(String, Value)>>> {
+    std::thread::spawn(move || {
         let mut seen = Vec::new();
         let mut responses = replies.into_iter();
         for stream in listener.incoming() {
@@ -127,14 +142,7 @@ fn serve(replies: Vec<Option<Value>>, apply: bool, success: bool, with_status: b
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",body.len())?;
         }
         Ok(seen)
-    });
-    let primed = if with_status { Some(svc.status()) } else { None };
-    let result = svc.owner_merge_checked(&request(), apply, false);
-    let after = primed.map(|p| p.and_then(|_| svc.status())).transpose();
-    drop(TcpStream::connect(address)?);
-    let seen = join.join().map_err(|_| anyhow!("fixture failed"))??;
-    assert_eq!(result.is_ok(), success, "{:?}", result.err());
-    Ok((svc, seen, after?))
+    })
 }
 fn good() -> Vec<Option<Value>> {
     vec![
@@ -358,5 +366,57 @@ fn status_tracks_owner_audit_without_rebuild_and_rebuilds_after_merge() -> Resul
         kinds.contains(&"merged") && kinds.contains(&"owner-merge-requested"),
         "{kinds:?}"
     );
+    Ok(())
+}
+
+fn owner_merge_landing(dir: &std::path::Path, head: &str, files: &str) -> Result<Vec<crate::model::EventRecord>> {
+    let merge = git(dir, &["commit-tree", files, "-p", "HEAD~1", "-m", "squash"])?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let svc = service(&format!("http://{address}"), |e| e.head_sha = Some(head.into()))?;
+    let mut cfg = (*svc.read_cfg()?).clone();
+    let repo = cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("repo"))?;
+    repo.clone_url = Some(dir.join(".git").to_string_lossy().into_owned());
+    repo.outbound_ci = Some(serde_json::from_value(
+        json!({"enabled":true,"provider":"github","project":"example/demo","publish_checks":true}),
+    )?);
+    svc.replace_config(cfg)?;
+    svc.with_store(|s| s.append_event("demo", Some(12), "checks-pass", "ci", &json!({"pr":17,"head_sha":head})))?;
+    let mut steps = good();
+    steps.push(None);
+    steps.push(Some(checkout(true, head)));
+    steps.push(Some(json!({})));
+    for reply in steps.iter_mut().flatten() {
+        for (key, value) in [("/head_sha", head), ("/merge_sha", &merge), ("/0/sha", head)] {
+            if let Some(field) = reply.pointer_mut(key).filter(|v| v.is_string()) {
+                *field = json!(value);
+            }
+        }
+    }
+    let join = answer(listener, steps, false);
+    let owner = OwnerMerge {
+        head: head.into(),
+        ..request()
+    };
+    let result = svc.owner_merge_checked(&owner, true, false);
+    drop(TcpStream::connect(address)?);
+    join.join().map_err(|_| anyhow!("fixture failed"))??;
+    assert_eq!(result?.merge_sha.as_deref(), Some(merge.as_str()));
+    svc.with_store(|s| s.events_of_kinds("demo", &["outbound-same-tree"]))
+}
+
+#[test]
+fn an_owner_merge_records_same_tree_evidence_only_for_identical_files() -> Result<()> {
+    let dir = crate::scratch::ScratchDir::new("owner-tree")?;
+    git(&dir, &["init", "-q", "-b", "staging"])?;
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "base"])?;
+    std::fs::write(dir.join("a.txt"), "a")?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-q", "-m", "head"])?;
+    let head = git(&dir, &["rev-parse", "HEAD"])?;
+    let same = owner_merge_landing(&dir, &head, "HEAD^{tree}")?;
+    assert_eq!(same.len(), 1);
+    assert!(same.iter().all(|e| e.data["checked_sha"] == head.as_str()));
+    assert_eq!(owner_merge_landing(&dir, &head, "HEAD~1^{tree}")?.len(), 0);
     Ok(())
 }

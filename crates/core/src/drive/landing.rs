@@ -5,6 +5,7 @@ use super::{
 use crate::db::{ExpectedPrState, Store};
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
+use crate::outbound::SameTree;
 use anyhow::Result;
 use serde_json::json;
 
@@ -59,6 +60,7 @@ impl LaneCtx<'_> {
         data: &serde_json::Value,
         managed: bool,
         intent: Option<&PendingMerge>,
+        same: Option<&SameTree>,
     ) -> Result<Option<Vec<String>>> {
         let repo = self.repo_name;
         let issue = entry.issue;
@@ -76,6 +78,9 @@ impl LaneCtx<'_> {
                     return Ok(None);
                 }
                 s.append_event(repo, Some(issue), "merged", actor, data)?;
+                if let Some(same) = same {
+                    s.record_same_tree(repo, Some(issue), actor, same)?;
+                }
                 let moved = if managed {
                     crate::ratchet::store::on_merge(s, repo, issue, number, sha, &pr.body, actor)?
                 } else {
@@ -114,13 +119,26 @@ impl LaneCtx<'_> {
             }
         }
         attach_issue_labels(host, issue, &mut data);
+        let same = intent
+            .as_ref()
+            .filter(|_| managed)
+            .and_then(|target| SameTree::landed(self.cfg, host, target));
         entry.stage = IssueStage::Merged;
         entry.waiting = None;
         entry.lane = None;
         entry.head_sha = Some(sha.clone());
         entry.workflow.heavy_bypasses = 0;
         entry.updated_at = Store::now_ts();
-        let result = self.record_merge(entry, expected, pr, actor, &data, managed, intent.as_ref())?;
+        let result = self.record_merge(
+            entry,
+            expected,
+            pr,
+            actor,
+            &data,
+            managed,
+            intent.as_ref(),
+            same.as_ref(),
+        )?;
         let Some(moved) = result else { return Ok(()) };
         if managed {
             drop(host.comment_issue(issue, &format!("Merged PR #{number} (`{sha}`) into `{integration}`.")));

@@ -3,10 +3,13 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod provider;
+mod same_tree;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 mod worker;
+
+pub(crate) use same_tree::SameTree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]

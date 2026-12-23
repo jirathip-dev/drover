@@ -6,6 +6,7 @@ use crate::drive::{
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
 use crate::model::{HostPr, IssueStage, PendingMerge};
+use crate::outbound::SameTree;
 use anyhow::{anyhow, ensure, Result};
 use drover_laws::merge::{MayMerge, Refused};
 use serde_json::json;
@@ -174,12 +175,22 @@ impl BatchCtx<'_> {
         batch.phase = Phase::Settling;
         batch.pr = Some(number);
         let head = batch.head(batch.members.len())?;
+        let target = PendingMerge {
+            pr: number,
+            head: head.to_string(),
+            branch: batch.branch()?,
+            base: integration.clone(),
+        };
+        let same = SameTree::landed(self.cfg(), self.host, &target);
         self.tx(|s| {
             for (m, data) in &merged {
                 if finish_entry(s, self.repo(), m)? {
                     self.event(s, Some(m.issue), "merged", data)?;
                     crate::ratchet::store::on_merge(s, self.repo(), m.issue, m.pr, &m.head, &m.body, self.actor)?;
                 }
+            }
+            if let Some(same) = &same {
+                s.record_same_tree(self.repo(), None, self.actor, same)?;
             }
             s.batch_put(batch)?;
             self.event(

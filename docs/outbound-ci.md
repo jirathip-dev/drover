@@ -14,13 +14,15 @@ Keep existing push, release and promotion workflows unchanged during evaluation.
 | --- | --- | --- |
 | Anvil PR gate on a private head | None | Existing gate report and `drover/checks` |
 | Verified gate on the exact mirrored integration tip | Optional aggregate commit status | Source event, commit, verdict and delivery ID |
-| Squash, rebase, merge or release with a different SHA | No inherited status | The old report remains attached to its original commit |
+| Drover merges a PR and the merge commit has the same Git tree as the checked PR head | Optional status that says the same files were checked before the merge | `outbound-same-tree` event with the PR, both commits, the tree and the verdict |
+| Squash, rebase, merge or release with different files | No inherited status | The old report remains attached to its original commit |
 | Optional Linux compatibility run | Native run and logs at the selected provider | Run ID, exact SHA, result and a provider link in Drover events |
 
-A green status certifies only the gate recorded on that SHA. A batched push
-retains all intermediate commits but publishes evidence only for the current
-integration tip. Most squash merges need their own post-merge evidence before
-they can show this status. Drover sends a fixed description. It never uploads
+A "Verified checks" status certifies only the gate recorded on that SHA. A
+"Same files" status reports the gate of the PR head that was merged, as
+described in [Squash merges with the same files](#squash-merges-with-the-same-files).
+A batched push retains all intermediate commits but publishes evidence only for
+the current integration tip. Drover sends a fixed description. It never uploads
 PR bodies, test output, internal URLs, environment variables or local paths.
 Remote jobs can produce public logs. Review their inputs and output before opting in.
 
@@ -82,9 +84,41 @@ GitHub CLI with github.com or the Azure CLI with dev.azure.com. No shell
 commands, endpoints or tokens can be passed through the route. Only simple
 repository, project, branch and file names are supported.
 
+## Squash merges with the same files
+
+A squash makes a new commit, often with exactly the files that were checked on
+the PR head. When Drover merges a PR into the integration branch with
+`publish_checks` enabled, it asks Anvil for the merge commit and compares the
+full Git tree IDs of both commits in the local bare repository. If they are
+equal and the latest official check of that PR head passed, Drover records an
+`outbound-same-tree` event together with the merge. The original check event is
+unchanged. A batch PR is handled the same way, using the check of its combined
+commit.
+
+The worker then applies every rule in [Delivery and recovery](#delivery-and-recovery)
+to the merge commit, and also requires Anvil's `drover/checks` record on the
+checked PR head. It sends one of two fixed texts with the short ID of the
+checked commit:
+
+- `Same files passed checks before the merge, at commit 1234567`
+- `Same files failed a later check, at commit 1234567`, when a newer check of the
+  same PR head failed after the merge
+
+This status is for display. The gate also reads inputs outside the tree, such as
+the base commit and the PR body, so it does not say that the merge commit was
+checked. It adds no `drover/checks` record to the merge commit in Anvil, grants
+no merge credit and does not replace promotion validation to `main`. A gate or
+snapshot recorded on the merge commit itself takes precedence.
+
+Nothing is published when the trees differ in any way, when the check is
+missing, failed or was replaced by a failure, or when the PR head changed after
+the check. The same applies if Anvil or Git cannot confirm the merge commit and
+its tree at the time of the merge. Merges made while the route was off, or
+outside Drover, are not backfilled.
+
 ## Recording an integration snapshot
 
-A squash makes a different commit. To show a real status for it, use the normal
+To show a status for a merge commit that was itself checked, use the normal
 promotion validation as the source of evidence. On the Drover host, run this
 command **once in place of** the manual snapshot gate, only when that validation
 is due. Use a clean, detached standalone clone of the trusted integration commit
@@ -115,9 +149,9 @@ The command cannot post checks, authorize a merge, or request remote CI.
 
 Continue the existing promotion process, including verifying and recording
 the result in Anvil on that exact SHA. The background worker requires both
-records and a verified mirror. An older Anvil-only result cannot be backfilled
-by pasting its summary into Drover. If no validation is due, leave the commit
-without a status. Intermediate commits stay visible in Git history.
+records and a verified mirror for a "Verified checks" status. An older Anvil-only result cannot be backfilled
+by pasting its summary into Drover. If no validation is due, do not run one
+just for a status. Intermediate commits stay visible in Git history.
 
 ## Optional Linux job
 
@@ -183,8 +217,9 @@ reports a different tip, Drover records `mirror-drift`, which invalidates the
 receipt so the next mirror sync pushes again. Receipts older than a day are
 also revalidated by the next sync, for every mirror. Pushes keep the leak scan
 and never force a remote ref. A status also
-requires an exact Drover PR gate or integration snapshot event, plus a matching
-Anvil check. Network calls
+requires an exact Drover PR gate or integration snapshot event, or a
+[same-files event](#squash-merges-with-the-same-files), plus a matching Anvil
+check on the commit that was checked. Network calls
 run outside the drive, CI slot and database locks. Provider requests have a
 ten-second deadline. A failed pass defers that repository for five minutes.
 

@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Outbound CI can show a passing PR check on the squash merge that landed it, when both commits have the same Git
+  tree. The status says that the same files were checked before the merge. It is for display only and old merges are
+  not backfilled. See [squash merges with the same files](docs/outbound-ci.md#squash-merges-with-the-same-files) (#298).
 - A [workflow page](docs/workflow.md) shows how an issue becomes a merge and what each check is for. `drover workflow`
   prints its main diagram, which a test keeps in step with the code (#296).
 - Set `issue_intake = true` on a GitHub mirror to get one owner ask per new GitHub issue. Approved issues are copied

@@ -116,18 +116,18 @@ impl Worker<'_> {
         if let Some(l) = linux {
             self.remote.preflight(l)?;
         }
-        if let Some((_, passed)) = d.check {
-            let checks = self.local.checks(self.cfg, &d.sha)?;
+        if let Some(check) = &d.check {
+            let checks = self.local.checks(self.cfg, &check.head)?;
             ensure!(
-                verified(&checks, &self.cfg.slug, &d.sha, passed),
+                verified(&checks, &self.cfg.slug, &check.head, check.passed),
                 "no matching local check record"
             );
         }
         if !self.current(&d.sha)? || !self.svc.with_store(|s| s.reserve_delivery(d, Store::now_ts(), limit))? {
             return Ok(());
         }
-        let (id, link) = match (d.check, linux) {
-            (Some((_, passed)), None) => (self.remote.publish(&d.sha, passed)?, None),
+        let (id, link) = match (&d.check, linux) {
+            (Some(check), None) => (self.remote.publish(&d.sha, check)?, None),
             (None, Some(l)) => {
                 let id = self.remote.dispatch(l, &d.sha)?;
                 (id, Some(self.remote.log_url(id)?))
