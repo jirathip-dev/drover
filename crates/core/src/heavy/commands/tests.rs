@@ -264,3 +264,310 @@ fn a_normal_exit_keeps_the_slot_while_a_detached_child_holds_the_lease() -> Resu
     }
     Ok(())
 }
+
+fn script(path: &std::path::Path, body: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn hostile_home(dir: &Fixture) -> Result<PathBuf> {
+    let real = dir.0.join("real");
+    let zsh = dir.0.join("zsh-user");
+    fs::create_dir(&real)?;
+    fs::create_dir(&zsh)?;
+    for tool in super::launch::TOOLS {
+        script(&real.join(tool), "#!/bin/sh\necho real\n")?;
+    }
+    let line = |name: &str| format!("export PATH=\"{}:$PATH\" SEEN=\"${{SEEN-}}{name},\"\n", real.display());
+    for name in [".profile", ".bash_profile"] {
+        fs::write(dir.0.join(name), line(name))?;
+    }
+    fs::write(
+        dir.0.join(".zshenv"),
+        format!("{}ZDOTDIR=\"$HOME/zsh-user\"\n", line(".zshenv")),
+    )?;
+    for name in [".zprofile", ".zlogin"] {
+        fs::write(zsh.join(name), line(&format!("$ZDOTDIR/{name}")))?;
+    }
+    Ok(real)
+}
+
+fn bash_like(shell: &str) -> bool {
+    fs::canonicalize("/bin/sh").is_ok_and(|p| p.ends_with("bash") || cfg!(target_os = "macos"))
+        || !shell.ends_with("/sh")
+}
+
+fn host_shells() -> Vec<&'static str> {
+    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        .into_iter()
+        .filter(|s| std::path::Path::new(s).exists())
+        .collect()
+}
+
+fn lane(cfg: &Config, dir: &Fixture) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut app = cfg.repo("app")?.clone();
+    app.env.insert("HOME".into(), dir.0.display().to_string());
+    app.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    app.env.insert("ZDOTDIR".into(), dir.0.display().to_string());
+    app.agent_env("impl", Some(7))
+}
+
+fn say(shell: &str, flag: &str, script: &str, env: &std::collections::BTreeMap<String, String>) -> Result<String> {
+    let (stdin, peer) = std::os::unix::net::UnixStream::pair()?;
+    drop(peer);
+    let out = std::process::Command::new(shell)
+        .args([flag, script])
+        .env_clear()
+        .envs(env)
+        .stdin(std::os::fd::OwnedFd::from(stdin))
+        .output()?;
+    anyhow::ensure!(
+        out.stderr.is_empty(),
+        "{shell} {flag}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    anyhow::ensure!(out.status.success(), "{shell} {flag}: {script}: {}", out.status);
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+#[test]
+fn every_tool_resolves_to_its_wrapper_after_a_profile_that_prepends_to_path() -> Result<()> {
+    let dir = Fixture::make()?;
+    let cfg = dir.config(Some(1))?;
+    hostile_home(&dir)?;
+    let env = lane(&cfg, &dir)?;
+    let bin = pool(&cfg, "app")?.root.join("bin");
+    let home = dir.0.display();
+    for shell in host_shells() {
+        for flag in ["-c", "-lc"] {
+            if flag == "-lc" && !bash_like(shell) {
+                continue;
+            }
+            for tool in super::launch::TOOLS {
+                let want = format!("{}\n", bin.join(tool).display());
+                assert_eq!(
+                    say(shell, flag, &format!("command -v {tool}"), &env)?,
+                    want,
+                    "{shell} {flag}"
+                );
+            }
+            let seen = match (shell, flag) {
+                ("/bin/zsh", "-c") => ".zshenv,".to_owned(),
+                ("/bin/zsh", _) => format!(".zshenv,{home}/zsh-user/.zprofile,{home}/zsh-user/.zlogin,"),
+                (_, "-c") => String::new(),
+                ("/bin/bash", _) => ".bash_profile,".to_owned(),
+                _ => ".profile,".to_owned(),
+            };
+            assert_eq!(
+                say(shell, flag, "echo \"${SEEN-}\"", &env)?,
+                format!("{seen}\n"),
+                "{shell} {flag}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_shells_and_a_path_reset_after_startup_still_find_the_wrappers() -> Result<()> {
+    let dir = Fixture::make()?;
+    let cfg = dir.config(Some(1))?;
+    let real = hostile_home(&dir)?;
+    let env = lane(&cfg, &dir)?;
+    let want = format!("{}\n", pool(&cfg, "app")?.root.join("bin/cargo").display());
+    let snapshot = dir.0.join("snapshot");
+    fs::write(&snapshot, format!("export PATH={}:/usr/bin:/bin\n", real.display()))?;
+    let reset = format!(". {} && eval 'command -v cargo'", snapshot.display());
+    for shell in host_shells() {
+        for flag in ["-c", "-lc"] {
+            if !bash_like(shell) {
+                continue;
+            }
+            for inner in host_shells().into_iter().filter(|s| bash_like(s)) {
+                let nested = format!("{inner} -lc 'command -v cargo'");
+                assert_eq!(say(shell, flag, &nested, &env)?, want, "{shell} {flag}: {nested}");
+            }
+            assert_eq!(
+                say(shell, flag, "(command -v cargo) | cat", &env)?,
+                want,
+                "{shell} {flag}"
+            );
+            assert_eq!(
+                say(shell, flag, "exec env sh -c 'command -v cargo'", &env)?,
+                want,
+                "{shell} {flag}"
+            );
+            assert_eq!(
+                say(shell, flag, "false; echo $?; [ a = b ] || echo no", &env)?,
+                "1\nno\n"
+            );
+            if shell != "/bin/sh" {
+                assert_eq!(say(shell, flag, &reset, &env)?, want, "{shell} {flag}: {reset}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn script_files_run_as_they_do_without_the_hooks() -> Result<()> {
+    let dir = Fixture::make()?;
+    let cfg = dir.config(Some(1))?;
+    hostile_home(&dir)?;
+    let env = lane(&cfg, &dir)?;
+    let plain = "set -e\necho start\n[ a = a ]\necho finished\n";
+    let lists = "set -eu\n[ a = b ] || echo no\nif [ a = b ]; then echo yes; fi\n! [ a = b ]\n\
+                 echo \"$(exec 2>&1; [ a = a ] && echo clean)\"\ntrue && [ -d / ]\n";
+    let file = dir.0.join("script");
+    for (head, body, want) in [
+        ("#!/bin/sh", plain, "start\nfinished\n"),
+        ("#!/bin/sh", lists, "no\nclean\n"),
+    ] {
+        script(&file, &format!("{head}\n{body}"))?;
+        for shell in host_shells() {
+            for flag in ["-c", "-lc"] {
+                for start in ["", "sh ", "/bin/sh "] {
+                    let run = format!("{start}{}", file.display());
+                    assert_eq!(say(shell, flag, &run, &env)?, want, "{shell} {flag}: {run}: {body}");
+                }
+            }
+        }
+    }
+    if bash_like("/bin/sh") {
+        script(&file, "#!/bin/sh\n[ a = a ]\nsh -lc 'command -v cargo'\n")?;
+        let want = format!("{}\n", pool(&cfg, "app")?.root.join("bin/cargo").display());
+        for shell in host_shells() {
+            assert_eq!(
+                say(shell, "-c", &format!("sh {}", file.display()), &env)?,
+                want,
+                "{shell}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_shell_check_names_each_bypass_and_rechecks_an_edited_shell() -> Result<()> {
+    let dir = Fixture::make()?;
+    let mut cfg = dir.config(Some(3))?;
+    let real = hostile_home(&dir)?;
+    let shell = dir.0.join("shell");
+    let honest = "#!/bin/sh\nexec /bin/sh -c \"$2\"\n";
+    script(&shell, honest)?;
+    cfg.heavy_shells = vec![shell.clone()];
+    assert_eq!(super::bypasses(&cfg), Vec::<String>::new());
+    super::enforce(&mut cfg);
+    assert!(cfg.command_mode() && cfg.repo("app")?.command_pool.is_some());
+
+    script(
+        &shell,
+        &format!("#!/bin/sh\nPATH=\"{}:$PATH\"\nexec /bin/sh -c \"$2\"\n", real.display()),
+    )?;
+    let found = super::bypasses(&cfg);
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (line, flag) in found.iter().zip(["-c", "-lc"]) {
+        assert!(
+            line.starts_with(&format!("`{} {flag}` bypasses", shell.display())),
+            "{line}"
+        );
+        assert!(line.contains("cargo, cargo-nextest") && line.contains(&*real.join("cargo").to_string_lossy()));
+    }
+    super::enforce(&mut cfg);
+    assert!(cfg.heavy_commands && !cfg.command_mode());
+    assert!(cfg.repo("app")?.command_pool.is_none());
+    let slots = crate::heavy::HeavySlots::snapshot(&cfg)?;
+    assert_eq!((slots.command_mode, slots.max, slots.bypass), (false, 3, found));
+    let saved = dir.0.join("saved.toml");
+    cfg.save(&saved)?;
+    assert!(
+        Config::load(&saved)?.command_mode(),
+        "a fallback is never written to the config"
+    );
+
+    for (body, said) in [
+        ("#!/bin/sh\nexit 0\n", "answered for 0 of"),
+        ("#!/nonexistent\n", "could not be checked"),
+    ] {
+        script(&shell, body)?;
+        let mut cfg = cfg.clone();
+        cfg.heavy_bypass.clear();
+        configure(&mut cfg, Some(&dir.0.join("config.toml")));
+        assert!(super::bypasses(&cfg).iter().all(|l| l.contains(said)));
+        assert_eq!(super::bypasses(&cfg).len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn outdated_shell_hooks_are_rewritten_and_links_refused() -> Result<()> {
+    let dir = Fixture::make()?;
+    let cfg = dir.config(None)?;
+    let app = cfg.repo("app")?;
+    let hook = pool(&cfg, "app")?.root.join("path.bash");
+    app.agent_env("impl", None)?;
+    let current = fs::read_to_string(&hook)?;
+    fs::write(&hook, "export PATH=/old\n")?;
+    app.agent_env("impl", None)?;
+    assert_eq!(fs::read_to_string(&hook)?, current);
+    fs::remove_file(&hook)?;
+    std::os::unix::fs::symlink(dir.0.join("config.toml"), &hook)?;
+    assert!(app.agent_env("impl", None).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_failed_check_is_reused_briefly_but_never_by_a_lasting_decision() -> Result<()> {
+    let dir = Fixture::make()?;
+    let cfg = dir.config(Some(1))?;
+    let (shell, log) = (dir.0.join("shell"), dir.0.join("starts"));
+    let body = |end: &str| format!("#!/bin/sh\necho start >>'{}'\n{end}\n", log.display());
+    let mut cfg = Config {
+        heavy_shells: vec![shell.clone()],
+        ..cfg
+    };
+    let starts = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+    script(&shell, &body("exit 0"))?;
+    for _ in 0..3 {
+        let mut opened = cfg.clone();
+        super::enforce_recent(&mut opened);
+        assert_eq!(opened.heavy_bypass.len(), 2);
+    }
+    assert_eq!(starts(), 2, "one login and one plain start serve every open");
+    assert_eq!(super::bypasses(&cfg).len(), 2);
+    assert_eq!(starts(), 4, "a running service asks again");
+
+    let record = cfg.state_db.with_extension("heavy").join("shells.json");
+    let mut stored: serde_json::Value = serde_json::from_str(&fs::read_to_string(&record)?)?;
+    stored["at"] = (crate::db::Store::now_ts() - 61).into();
+    fs::write(&record, stored.to_string())?;
+    super::enforce_recent(&mut cfg.clone());
+    assert_eq!(starts(), 6, "a stored failure expires");
+
+    script(&shell, &body("exec /bin/sh -c \"$2\""))?;
+    super::enforce_recent(&mut cfg);
+    assert!(cfg.command_mode(), "a repaired shell is asked at once");
+    super::enforce(&mut cfg);
+    assert_eq!(starts(), 8, "a pass is still reused");
+    Ok(())
+}
+
+#[test]
+fn a_shell_that_is_slow_once_is_asked_again() -> Result<()> {
+    let dir = Fixture::make()?;
+    let cfg = dir.config(Some(1))?;
+    let env = lane(&cfg, &dir)?;
+    let (shell, seen) = (dir.0.join("shell"), dir.0.join("seen"));
+    let slow = format!("[ -e '{0}' ] || {{ : >'{0}'; exec sleep 60; }}", seen.display());
+    script(&shell, &format!("#!/bin/sh\n{slow}\nexec /bin/sh -c \"$2\"\n"))?;
+    let limit = Duration::from_secs(4);
+    assert_eq!(super::shells::bypass(&shell, "-c", &env, &dir.0, limit), None);
+    assert!(seen.exists());
+
+    script(&shell, "#!/bin/sh\nexec sleep 60\n")?;
+    let said = super::shells::bypass(&shell, "-c", &env, &dir.0, Duration::from_millis(200));
+    assert!(said.is_some_and(|s| s.contains("could not be checked")));
+    Ok(())
+}

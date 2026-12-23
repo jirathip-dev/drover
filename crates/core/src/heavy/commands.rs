@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod launch;
+mod shells;
 #[cfg(test)]
 mod tests;
 
@@ -264,10 +265,29 @@ pub(crate) fn leased_shell(script: &str, lease: Option<&File>) -> Result<(std::p
     })
 }
 
+fn apply(cfg: &mut Config, check: fn(&Config) -> Vec<String>) {
+    if cfg.command_mode() {
+        cfg.heavy_bypass = check(cfg);
+        configure(cfg, None);
+    }
+}
+
+/// Check now that every lane shell finds the wrappers, and fall back to lane limits when one does not.
+pub fn enforce(cfg: &mut Config) {
+    apply(cfg, shells::bypasses);
+}
+
+pub(crate) fn enforce_recent(cfg: &mut Config) {
+    apply(cfg, shells::recent_bypasses);
+}
+
+pub(crate) use shells::{bypasses, remember_report, reported};
+
 pub(crate) fn configure(cfg: &mut Config, path: Option<&Path>) {
     let limit = cfg.heavy_cap();
+    let command_mode = cfg.command_mode();
     for (name, repo) in &mut cfg.repo {
-        repo.command_pool = (cfg.heavy_commands && repo.heavy).then(|| Pool {
+        repo.command_pool = (command_mode && repo.heavy).then(|| Pool {
             root: cfg.state_db.with_extension("heavy"),
             config: path
                 .map(Path::to_path_buf)

@@ -1,4 +1,4 @@
-use super::{Permit, Pool, WAIT};
+use super::{shells, Permit, Pool, WAIT};
 use crate::config::{Config, RepoConfig};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const TOOLS: &[&str] = &[
+pub(super) const TOOLS: &[&str] = &[
     "cargo",
     "cargo-nextest",
     "cargo-clippy",
@@ -30,21 +30,15 @@ const TOOLS: &[&str] = &[
     "tsc",
 ];
 const CONFIG: &str = "DROVER_HEAVY_CONFIG";
-const REPO: &str = "DROVER_HEAVY_REPO";
+pub(super) const REPO: &str = "DROVER_HEAVY_REPO";
 const ROLE: &str = "DROVER_HEAVY_ROLE";
 const ISSUE: &str = "DROVER_HEAVY_ISSUE";
-const LEASE: &str = "DROVER_HEAVY_LEASE";
-const SHELL: &str = r#"if [ -n "${DROVER_PREVIOUS_BASH_ENV:-}" ] && [ -r "$DROVER_PREVIOUS_BASH_ENV" ]; then
-    . "$DROVER_PREVIOUS_BASH_ENV"
-fi
-if [ -n "${DROVER_HEAVY_BIN:-}" ]; then
-    export PATH="$DROVER_HEAVY_BIN:$PATH"
-fi
-"#;
+pub(super) const LEASE: &str = "DROVER_HEAVY_LEASE";
+pub(super) const BIN: &str = "DROVER_HEAVY_BIN";
 
-type Env = BTreeMap<String, String>;
+pub(super) type Env = BTreeMap<String, String>;
 
-fn text(path: &Path) -> Result<String> {
+pub(super) fn text(path: &Path) -> Result<String> {
     Ok(path.to_str().context("heavy command path is not UTF-8")?.to_owned())
 }
 
@@ -68,28 +62,6 @@ fn install(pool: &Pool, exe: &Path) -> Result<PathBuf> {
     Ok(bin)
 }
 
-fn shell_config(pool: &Pool, values: &mut Env) -> Result<()> {
-    use std::io::Write;
-    let file = pool.root.join("path.bash");
-    match fs::OpenOptions::new().write(true).create_new(true).open(&file) {
-        Ok(mut f) => f.write_all(SHELL.as_bytes())?,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(
-                !file.is_symlink() && fs::read_to_string(&file)? == SHELL,
-                "unexpected heavy shell setup"
-            );
-        }
-        Err(e) => return Err(e.into()),
-    }
-    if let Some(previous) = values.get("BASH_ENV").cloned().or_else(|| env::var("BASH_ENV").ok()) {
-        if Path::new(&previous) != file {
-            values.insert("DROVER_PREVIOUS_BASH_ENV".into(), previous);
-        }
-    }
-    values.insert("BASH_ENV".into(), text(&file)?);
-    Ok(())
-}
-
 impl RepoConfig {
     pub(crate) fn agent_env(&self, role: &str, issue: Option<u64>) -> Result<Env> {
         let mut values = self.lane_env();
@@ -110,12 +82,12 @@ impl RepoConfig {
             env::join_paths(std::iter::once(bin.clone()).chain(env::split_paths(&original).filter(|p| p != &bin)))?;
         values.insert("PATH".into(), text(Path::new(&path))?);
         values.insert("CARGO".into(), text(&bin.join("cargo"))?);
-        values.insert("DROVER_HEAVY_BIN".into(), text(&bin)?);
+        values.insert(BIN.into(), text(&bin)?);
         values.insert(CONFIG.into(), text(config)?);
         values.insert(REPO.into(), pool.repo.clone());
         values.insert(ROLE.into(), role.to_owned());
         values.insert(ISSUE.into(), issue.map_or_default(|i| i.to_string()));
-        shell_config(pool, &mut values)?;
+        shells::hook(pool, &mut values)?;
         Ok(values)
     }
 }

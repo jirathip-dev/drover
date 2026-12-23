@@ -166,13 +166,50 @@ Subcommands can use their own parallelism. Set suitable thread counts inside eac
 
 Use a single local absolute state database path for all processes. Before either switching modes
 or changing that path, drain existing checks, jobs and agents. Restart Drover and start new sessions.
-Verify tool resolution in each provider's real shell, including login shells, then hold a build,
-inspect status and check that another repo waits at the cap. Measure free disk, memory pressure
-and wait times before increasing it. Absolute tool paths, tools that discard the environment,
-and providers that reset PATH can bypass wrappers. On a macOS trial host, non-login zsh, bash
-and sh and login bash found every wrapper tested (cargo, rustc, xcrun, swift, npm and pnpm). Login zsh
-found only cargo and rustc, and login sh found none. Drover does not edit shell startup files, so keep
-lane limits in effect on hosts that cannot cover those paths. To roll back, drain the host, set `heavy_commands = false`, restore the
+Hold a build, inspect status and check that another repo waits at the cap. Measure free disk, memory pressure
+and wait times before increasing it.
+
+Login shells rebuild `PATH`, so each lane also gets startup hooks for zsh, bash and sh. They live in the
+`.heavy` directory next to the state database. Drover never edits your shell startup files. The hooks load your
+own profile first, then put the wrappers back at the front of `PATH`:
+
+- zsh reads them through `ZDOTDIR`. Your files still see your own `ZDOTDIR`, but commands that run later see
+  the hook directory.
+- bash reads them through `BASH_ENV`. Lanes also set `SHLVL=1`, because bash ignores `BASH_ENV` when it thinks ssh
+  started it.
+- A login `sh` reads no file after `~/.profile`, so lanes export a small `[` function that restores `PATH` before
+  the first command. This needs an `sh` that is bash, as on macOS. The function stays defined in `sh` scripts and
+  calls the builtin `[`, so scripts behave as usual, but `sh -x` also traces the function.
+  With `POSIXLY_CORRECT` set for one command, `sh` on macOS cannot import it and prints one line to stderr.
+- In `zsh -c` and `bash -c`, the hooks also repair `PATH` once if the command itself replaces it, for example by
+  loading a saved shell snapshot.
+
+Before it uses command limits, Drover asks each shell, as a login and a non-login shell, where it finds every
+wrapped tool. It checks zsh, bash and sh in `/bin` and on `PATH`, plus `$SHELL`. If any shell misses a wrapper,
+lane limits stay in effect. The reason appears in `heavy.bypass` on the status endpoint, in `drover heavy status`,
+in `drover doctor`, as a warning when `drover serve` starts and as a `heavy-bypass` event. The event is recorded once
+and again only when the reasons or heavy repos change, or after the shells have passed. Fix the shell, drain the host
+and restart Drover.
+
+A shell that takes longer than 30 seconds is asked once more before it counts as a bypass. Other CLI commands reuse
+a failed check for one minute. `drover serve` and `drover heavy status` always ask again after a failure.
+
+Drover repeats the check on a drive pass when a startup file changes, and at least every ten minutes. A new
+bypass moves the running service to lane limits until it restarts. Where `sh` is dash, as on Debian and Ubuntu, a login
+`sh` cannot be covered. If your agents never use it, list the shells they do use:
+
+```toml
+heavy_shells = ["/bin/bash"]   # top level; replaces the automatic list
+```
+
+The check covers how a shell finds a tool. It cannot see absolute tool paths, tools that discard the environment, a
+login `sh` started by a program that drops exported functions, or interactive bash and sh.
+
+A service keeps the configuration it started with. `drover heavy status` reads the config file, asks the service on
+`bind` for its limit and lists any difference in `mismatch`. It also prints a warning. `service` is null when no
+service answers, and `service_error` says why.
+
+To roll back, drain the host, set `heavy_commands = false`, restore the
 previous lane cap and start fresh sessions. Existing repos keep their lane behavior by default.
 
 ### Finishing a PR backlog

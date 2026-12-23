@@ -22,7 +22,7 @@ use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,7 @@ struct ConfigState {
 impl ConfigState {
     fn new(mut config: Config) -> Self {
         crate::heavy::commands::configure(&mut config, None);
+        crate::heavy::commands::enforce_recent(&mut config);
         let configured_providers = configured_providers_of(&config);
         Self {
             config: Arc::new(config),
@@ -287,6 +288,7 @@ pub struct DroverService {
     apns: Arc<apns::Pusher>,
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
+    heavy_bypass_told: AtomicBool,
     ci: ci::Slot,
     kick_hook: RwLock<Option<KickHook>>,
     ratchet_run_lock: Mutex<()>,
@@ -399,6 +401,7 @@ impl DroverService {
             apns,
             drive_lock,
             maintenance: maintenance::Periodic::default(),
+            heavy_bypass_told: AtomicBool::new(false),
             ci,
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
@@ -1865,6 +1868,7 @@ impl DroverService {
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         let drive_guard = self.drive_guard(daemon.map(|_| &self.maintenance))?;
+        self.recheck_heavy_shells(actor)?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
             cfg_all.repo(name)?;
@@ -1923,6 +1927,41 @@ impl DroverService {
         }
         self.apns_refresh();
         Ok(reports)
+    }
+
+    fn recheck_heavy_shells(&self, actor: &str) -> Result<()> {
+        let cfg = self.read_cfg()?;
+        let bypass = if cfg.command_mode() {
+            crate::heavy::commands::bypasses(&cfg)
+        } else {
+            cfg.heavy_bypass.clone()
+        };
+        if bypass.is_empty() {
+            drop(crate::heavy::commands::remember_report(&cfg, None));
+            return Ok(());
+        }
+        if cfg.command_mode() {
+            let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+            let mut next = (*guard.config).clone();
+            next.heavy_bypass.clone_from(&bypass);
+            crate::heavy::commands::configure(&mut next, None);
+            guard.config = Arc::new(next);
+            guard.gen = guard.gen.wrapping_add(1);
+        }
+        if self.heavy_bypass_told.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let detail = serde_json::json!({ "bypass": bypass, "limit": "lanes" });
+        let heavy: Vec<&String> = cfg.repo.iter().filter(|(_, r)| r.heavy).map(|(name, _)| name).collect();
+        let report = serde_json::json!({ "repos": heavy, "detail": detail }).to_string();
+        if crate::heavy::commands::reported(&cfg, &report) {
+            return Ok(());
+        }
+        for name in heavy {
+            self.append_event(name, None, "heavy-bypass", actor, &detail)?;
+        }
+        drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
+        Ok(())
     }
 
     fn record_drive_error(&self, name: &str, actor: &str, error: &anyhow::Error) {

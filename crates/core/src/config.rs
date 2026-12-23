@@ -214,6 +214,12 @@ pub struct Config {
     pub max_heavy_in_flight: Option<usize>,
     #[serde(default)]
     pub heavy_commands: bool,
+    /// Absolute paths of the shells that must find the heavy command wrappers (default: zsh, bash and sh from `/bin` and `PATH`, plus `$SHELL`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heavy_shells: Vec<PathBuf>,
+    /// Why `heavy_commands` is on but lane limits stay in effect; empty when every shell finds the wrappers.
+    #[serde(skip)]
+    pub heavy_bypass: Vec<String>,
     /// Old name of `max_heavy_in_flight`, used only when that is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_heavy: Option<usize>,
@@ -735,6 +741,8 @@ impl Default for Config {
             bind: default_bind(),
             max_heavy_in_flight: None,
             heavy_commands: false,
+            heavy_shells: Vec::new(),
+            heavy_bypass: Vec::new(),
             max_heavy: None,
             max_heavy_checks: None,
             mirror_push_secs: default_mirror_push_secs(),
@@ -792,6 +800,9 @@ impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.heavy_commands && !self.state_db.is_absolute() {
             return Err(anyhow!("heavy_commands requires an absolute state_db"));
+        }
+        if let Some(shell) = self.heavy_shells.iter().find(|s| !s.is_absolute()) {
+            return Err(anyhow!("heavy_shells needs absolute paths, not `{}`", shell.display()));
         }
         if self.mirror_watch_timeout_secs == 0 {
             return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
@@ -864,10 +875,16 @@ impl Config {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
     }
 
+    /// Whether heavy commands take the slots: `heavy_commands` is on and no shell bypasses the wrappers.
+    #[must_use]
+    pub fn command_mode(&self) -> bool {
+        self.heavy_commands && self.heavy_bypass.is_empty()
+    }
+
     #[must_use]
     pub(crate) fn heavy_cap(&self) -> usize {
         self.max_heavy_in_flight.or(self.max_heavy).unwrap_or_else(|| {
-            if self.heavy_commands {
+            if self.command_mode() {
                 4
             } else {
                 default_max_heavy()
@@ -877,7 +894,7 @@ impl Config {
 
     #[must_use]
     pub(crate) fn heavy_check_cap(&self) -> usize {
-        if self.heavy_commands || self.heavy_cap() == 0 {
+        if self.command_mode() || self.heavy_cap() == 0 {
             0
         } else {
             self.max_heavy_checks.unwrap_or_else(default_max_heavy_checks)

@@ -320,6 +320,8 @@ fn a_git_checkout_ui_dir_is_left_to_ui_sync() {
 #[test]
 fn health_reads_the_sha_field() {
     let raw = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{{\"ok\":true,\"sha\":\"{NEW}\"}}");
-    assert_eq!(health_body_sha(&raw).unwrap(), NEW);
-    assert!(health_body_sha("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}").is_err());
+    assert_eq!(json_body(&raw).and_then(|v| named_sha(&v)).unwrap(), NEW);
+    assert!(json_body("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}")
+        .and_then(|v| named_sha(&v))
+        .is_err());
 }

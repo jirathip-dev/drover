@@ -66,7 +66,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover land status` | Lists the holds in place |
 | `drover land override REPO ISSUE --pr N --head SHA --actor owner\|agent --reason TEXT [--apply]` | Preflight or apply a [single owner waiver](operations.md#one-time-owner-review-waiver) on Anvil staging |
 | `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
-| `drover heavy status` | Show heavy slot holders and queued commands with wait times. See [command limits](configuration.md#command-limits-for-heavy-repos). |
+| `drover heavy status` | Show heavy slot holders and queued commands with wait times, any shell that bypasses the wrappers, and where the config file and the running service disagree. See [command limits](configuration.md#command-limits-for-heavy-repos). |
 | `drover heavy run --repo <repo> [--wait-secs <n>] -- <command> [args...]` | Reserve command capacity and execute a build on a participating host. |
 | `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees, [temporary directories of dead lanes](configuration.md#temporary-directories-of-agent-lanes) and stale Xcode `DerivedData`, enforces `worktree_budget_gb` and emits `disk-warning` above 85% disk usage |
 | `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |

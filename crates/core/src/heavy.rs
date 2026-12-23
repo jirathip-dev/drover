@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod report;
 
 use crate::config::Config;
 use crate::flow::FlowAction;
@@ -37,6 +38,9 @@ pub struct HeavySlots {
     pub command_mode: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<commands::Command>,
+    /// Shells that miss the wrappers, so lane limits stay in effect although `heavy_commands` is on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass: Vec<String>,
     #[serde(skip)]
     check_max: usize,
     #[serde(skip)]
@@ -58,7 +62,7 @@ impl HeavySlots {
             .filter_map(|l| {
                 let repo = l.repo.as_deref()?;
                 let role = l.role.as_deref()?;
-                let heavy = !cfg.heavy_commands && cfg.repo.get(repo).is_some_and(|r| r.heavy);
+                let heavy = !cfg.command_mode() && cfg.repo.get(repo).is_some_and(|r| r.heavy);
                 lane_holds_slot(heavy, role.as_bytes(), l.state.as_bytes()).then(|| HeavyHolder {
                     repo: repo.to_string(),
                     issue: l.issue,
@@ -71,8 +75,9 @@ impl HeavySlots {
             active: holders.len(),
             max: cfg.heavy_cap(),
             holders,
-            command_mode: cfg.heavy_commands,
+            command_mode: cfg.command_mode(),
             commands: Vec::new(),
+            bypass: cfg.heavy_bypass.clone(),
             check_max: cfg.heavy_check_cap(),
             checks_used: 0,
         }

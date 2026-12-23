@@ -305,6 +305,14 @@ Always processes all files in `dir` before returning any error so no raw HAR is 
   ratchet measure, so the reservation lasts while it and its children run, even when drover exits first. A
   manager or lab that starts no process ignores the lease. `process::run_group_stdout` gives its child the stdin
   it is handed: `/dev/null` or a lease the child must hold.
+- `HeavySlots::bypass` — Why lane limits apply although `heavy_commands` is on, one line per shell and flag. Empty
+  in command mode and when the setting is off. `Config::heavy_bypass` holds the same list in memory. It is never
+  written to the config file.
+- `heavy::commands::enforce` may start shells. Shims and `Config::load` never call it, so a wrapped tool pays nothing.
+  A passing result in `shells.json` counts for ten minutes. A failing one counts for one minute, and only when a
+  service opens. `enforce` and the check on a drive pass ignore a stored failure, because their answer lasts until a
+  restart.
+- `StatusReport::mismatch` compares the config file with the running service. It is empty when no service answers.
 - A check deferred for command capacity keeps its retry and still counts any fast-path bypass.
 
 ### Command leases

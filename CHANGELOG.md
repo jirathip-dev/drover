@@ -54,6 +54,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- With `heavy_commands`, login and non-login zsh, bash and sh started from a lane now find the build wrappers after your
+  own profile has run. Drover checks each shell first. If one bypasses the wrappers, lane limits stay in effect and
+  the reason is reported once. `heavy_shells` sets which shells to check. `drover heavy status` shows when the config file
+  and the running service disagree (#284).
 - An impl or fix lane that ends its turn while its own background task runs stays open for up to an hour. If a lane
   still ends with clean, unpushed commits on top of the PR head, drive starts up to three fix lanes to verify and
   push them. Lane prompts now ask for foreground checks and a push before the turn ends (#290).

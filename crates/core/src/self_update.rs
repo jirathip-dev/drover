@@ -315,7 +315,7 @@ impl World for Host<'_> {
     }
 }
 
-fn health_sha(bind: &str) -> Result<String> {
+pub(crate) fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
     let addr = bind
         .replacen("0.0.0.0:", "127.0.0.1:", 1)
         .replacen("[::]:", "[::1]:", 1);
@@ -325,18 +325,22 @@ fn health_sha(bind: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("{addr} resolves to nothing"))?;
     let mut s = TcpStream::connect_timeout(&sock, Duration::from_secs(2))?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    write!(
-        s,
-        "GET /api/v1/health HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )?;
+    write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
     let mut raw = String::new();
     s.read_to_string(&mut raw)?;
-    health_body_sha(&raw)
+    json_body(&raw)
 }
 
-fn health_body_sha(raw: &str) -> Result<String> {
+fn json_body(raw: &str) -> Result<serde_json::Value> {
     let body = raw.split_once("\r\n\r\n").map_or(raw, |(_, b)| b);
-    let v: serde_json::Value = serde_json::from_str(body.trim()).context("health is not JSON")?;
+    serde_json::from_str(body.trim()).context("the answer is not JSON")
+}
+
+fn health_sha(bind: &str) -> Result<String> {
+    named_sha(&local_get(bind, "/api/v1/health")?)
+}
+
+fn named_sha(v: &serde_json::Value) -> Result<String> {
     v.get("sha")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
