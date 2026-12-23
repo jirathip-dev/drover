@@ -1,3 +1,4 @@
+use crate::check_runner::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -289,6 +290,9 @@ pub struct Config {
     /// `drover timer install`: the launchd/systemd jobs' settings.
     #[serde(default, skip_serializing_if = "ServiceConfig::is_default")]
     pub service: ServiceConfig,
+    /// `[check_runner.<name>]`: each check runner's switch, allowed repos, concurrency and time limit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_runner: BTreeMap<RunnerName, RunnerConfig>,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
 }
@@ -470,6 +474,9 @@ pub struct RepoConfig {
     /// Explicit check command (otherwise auto-detects `.gatekeeper/run` or `.gatekeeper/config.toml`).
     #[serde(default)]
     pub check_cmd: Option<String>,
+    /// Where this repo's PR check runs, first choice first: `local`, `runners` (`docs/configuration.md`). Empty is `["local"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_runners: Vec<RunnerName>,
     /// Max concurrent in-flight issues (default: 4).
     #[serde(default = "default_cap")]
     pub max_in_flight: usize,
@@ -597,6 +604,7 @@ impl Default for RepoConfig {
             clone_url: None,
             integration: default_integration(),
             check_cmd: None,
+            check_runners: Vec::new(),
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
             stall_timeout_secs: default_stall_timeout_secs(),
@@ -649,7 +657,9 @@ impl RepoConfig {
     }
 
     pub(crate) fn batch_limit(&self) -> Option<usize> {
-        self.batch_max.filter(|n| *n > 1 && self.serial.is_empty())
+        let local_first = self.check_runners.first().is_none_or(|n| *n == RunnerName::Local);
+        self.batch_max
+            .filter(|n| *n > 1 && self.serial.is_empty() && local_first)
     }
 
     pub(crate) fn prefer_open_prs(&self) -> bool {
@@ -734,6 +744,23 @@ impl RepoConfig {
         scrub_names(text, &self.private_names)
     }
 
+    #[must_use]
+    pub(crate) fn holds_private_name(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+        self.private_names
+            .iter()
+            .map(|n| n.trim().to_lowercase())
+            .filter(|n| !n.is_empty())
+            .any(|name| {
+                text.match_indices(&name).any(|(at, hit)| {
+                    let (before, rest) = text.split_at(at);
+                    let after = rest.strip_prefix(hit).unwrap_or_default();
+                    edge(before.chars().next_back()) && edge(after.chars().next())
+                })
+            })
+    }
+
     pub fn load_token(&self) -> Result<Option<String>> {
         let Some(p) = &self.token_file else {
             return Ok(None);
@@ -782,6 +809,7 @@ impl Default for Config {
             ui_sync_repo: None,
             self_update: SelfUpdateConfig::default(),
             service: ServiceConfig::default(),
+            check_runner: BTreeMap::new(),
             repo: BTreeMap::new(),
         }
     }
@@ -827,6 +855,7 @@ impl Config {
             return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
         }
         self.push.apns.validate()?;
+        crate::check_runner::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {

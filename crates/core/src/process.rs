@@ -6,6 +6,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
+const WHOLE_SECOND: Duration = Duration::from_secs(1);
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(crate) struct TimedOut(pub(crate) Duration);
@@ -17,6 +19,61 @@ impl std::fmt::Display for TimedOut {
 }
 
 impl std::error::Error for TimedOut {}
+
+pub(crate) struct Clock {
+    limit: Duration,
+    started: Instant,
+}
+
+impl Clock {
+    pub(crate) fn start(limit: Duration) -> Self {
+        Self {
+            limit,
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn left(&self) -> Result<Duration> {
+        let left = self.limit.saturating_sub(self.started.elapsed());
+        if left.is_zero() {
+            return Err(TimedOut(self.limit).into());
+        }
+        Ok(left)
+    }
+
+    pub(crate) fn end(&self) -> Option<Instant> {
+        self.started.checked_add(self.limit)?.checked_add(WHOLE_SECOND)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+struct Until<'a> {
+    timeout: Duration,
+    group: bool,
+    stop: Option<&'a dyn Fn() -> bool>,
+}
+
+impl Until<'_> {
+    fn over(&self, elapsed: Duration) -> Option<anyhow::Error> {
+        if elapsed >= self.timeout {
+            Some(TimedOut(self.timeout).into())
+        } else if self.stop.is_some_and(|stop| stop()) {
+            Some(Stopped.into())
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stderr {
@@ -34,7 +91,22 @@ pub(crate) fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> 
 
 pub(crate) fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
     cmd.stdin(stdin);
-    spawn_and_wait(cmd, timeout, true, Stderr::Discard)
+    let until = Until {
+        timeout,
+        group: true,
+        stop: None,
+    };
+    spawn_and_wait(cmd, &until, Stderr::Discard)
+}
+
+pub(crate) fn run_until(cmd: &mut Command, timeout: Duration, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
+    cmd.stdin(stdin);
+    let until = Until {
+        timeout,
+        group: true,
+        stop: Some(stop),
+    };
+    spawn_and_wait(cmd, &until, Stderr::Capture)
 }
 
 pub(crate) fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String> {
@@ -68,23 +140,29 @@ pub(crate) fn is_timeout(err: &anyhow::Error) -> bool {
 
 fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result<Output> {
     cmd.stdin(Stdio::null());
-    spawn_and_wait(cmd, timeout, group, err)
+    let until = Until {
+        timeout,
+        group,
+        stop: None,
+    };
+    spawn_and_wait(cmd, &until, err)
 }
 
-fn spawn_and_wait(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result<Output> {
+fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<Output> {
+    let timeout = until.timeout;
     let err_to = match err {
         Stderr::Capture => Stdio::piped(),
         Stderr::Discard => Stdio::null(),
     };
     cmd.stdout(Stdio::piped()).stderr(err_to);
-    if group {
+    if until.group {
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let start = Instant::now();
-    let (status, stdout_bytes) = wait(&mut child, &stdout, start, timeout, group)?;
+    let (status, stdout_bytes) = wait(&mut child, &stdout, start, until)?;
     let collect = |rx: &mpsc::Receiver<std::io::Result<Vec<u8>>>| {
         rx.recv_timeout(timeout.saturating_sub(start.elapsed()).max(POLL))
             .map_err(|_| anyhow!("output not closed within {}s", timeout.as_secs()))
@@ -102,28 +180,23 @@ fn wait(
     child: &mut Child,
     stdout: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
     start: Instant,
-    timeout: Duration,
-    group: bool,
+    until: &Until<'_>,
 ) -> Result<(ExitStatus, Option<std::io::Result<Vec<u8>>>)> {
     let mut stdout_bytes = None;
     let mut poll = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
-            if group {
-                kill_group(child.id());
+            if until.group {
+                signal_group("KILL", child.id());
             }
             return Ok((status, stdout_bytes));
         }
         let elapsed = start.elapsed();
-        if elapsed >= timeout {
-            if group {
-                kill_group(child.id());
-            }
-            drop(child.kill());
-            drop(child.wait());
-            return Err(TimedOut(timeout).into());
+        if let Some(over) = until.over(elapsed) {
+            end(child, until);
+            return Err(over);
         }
-        let pause = poll.min(timeout.saturating_sub(elapsed));
+        let pause = poll.min(until.timeout.saturating_sub(elapsed));
         if stdout_bytes.is_none() {
             if let Ok(bytes) = stdout.recv_timeout(pause) {
                 stdout_bytes = Some(bytes);
@@ -136,10 +209,22 @@ fn wait(
     }
 }
 
-fn kill_group(pid: u32) {
+fn end(child: &mut Child, until: &Until<'_>) {
+    if until.stop.is_some() {
+        signal_group("TERM", child.id());
+        drop(crate::lockfile::wait_within(STOP_GRACE, || child.try_wait()));
+    }
+    if until.group {
+        signal_group("KILL", child.id());
+    }
+    drop(child.kill());
+    drop(child.wait());
+}
+
+fn signal_group(signal: &str, pid: u32) {
     drop(
         Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
+            .args([&format!("-{signal}"), "--", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

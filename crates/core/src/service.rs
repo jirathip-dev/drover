@@ -1,4 +1,5 @@
 use crate::amend::{self, AmendReport};
+use crate::check_runner::Offers;
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
 use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
@@ -28,7 +29,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 mod apns;
-mod ci;
+pub(crate) mod ci;
 mod maintenance;
 mod owner;
 pub use owner::{OwnerMerge, OwnerReceipt};
@@ -290,7 +291,8 @@ pub struct DroverService {
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
     heavy_bypass_told: AtomicBool,
-    ci: ci::Slot,
+    ci: Arc<ci::Slot>,
+    runner_error: Mutex<Option<String>>,
     kick_hook: RwLock<Option<KickHook>>,
     ratchet_run_lock: Mutex<()>,
     ratchet_lock: Option<PathBuf>,
@@ -403,7 +405,8 @@ impl DroverService {
             drive_lock,
             maintenance: maintenance::Periodic::default(),
             heavy_bypass_told: AtomicBool::new(false),
-            ci,
+            ci: Arc::new(ci),
+            runner_error: Mutex::default(),
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
             ratchet_lock,
@@ -502,6 +505,9 @@ impl DroverService {
                 .ok_or_else(|| anyhow!("unknown repo `{repo_name}`"))?;
             rcfg.paused = paused;
             if let Some(path) = &self.config_path {
+                if let Some((adopted, _)) = crate::check_runner::adopt(&next, path)? {
+                    next = adopted;
+                }
                 next.save(path)?;
             }
             guard.configured_providers = configured_providers_of(&next);
@@ -969,7 +975,7 @@ impl DroverService {
         })?;
         snapshot.heavy.refresh_commands(&cfg_all)?;
         snapshot.heavy_in_flight = snapshot.heavy.active;
-        if let Ok(Some(active)) = self.ci.current() {
+        for active in self.ci.current().unwrap_or_default() {
             active.account(&mut snapshot.heavy);
             snapshot.heavy_in_flight = snapshot.heavy.active;
         }
@@ -1869,7 +1875,7 @@ impl DroverService {
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         let drive_guard = self.drive_guard(daemon.map(|_| &self.maintenance))?;
-        self.recheck_heavy_shells(actor)?;
+        self.refresh_config(actor)?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
             cfg_all.repo(name)?;
@@ -1877,10 +1883,7 @@ impl DroverService {
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
         let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
-        let mut active = self.ci.current()?;
-        if let Some(claim) = &active {
-            claim.account(&mut budget.heavy);
-        }
+        let mut active = self.ci.accounted(&mut budget.heavy)?;
         let order = match repo {
             Some(name) => vec![name],
             None => schedule.drive_order(&cfg_all, kicked, &budget),
@@ -1902,12 +1905,14 @@ impl DroverService {
                 continue;
             }
             turn.background = daemon.is_some();
+            turn.offers = Offers::new(&cfg_all, name, cfg, &active);
             turn.checking.clone_from(&active);
+            turn.slots = Some(Arc::clone(&self.ci));
             turn.retry_cursor = self.ci.retry_cursor(name);
             let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
             if let (Some(svc), Some(work)) = (daemon, turn.request.take()) {
                 match svc.launch_check(work, cfg, actor, &mut budget.heavy) {
-                    Ok(claim) => active = Some(claim),
+                    Ok(claim) => active.push(claim),
                     Err(err) => rep = Err(err),
                 }
             }
@@ -1928,6 +1933,11 @@ impl DroverService {
         }
         self.apns_refresh();
         Ok(reports)
+    }
+
+    fn refresh_config(&self, actor: &str) -> Result<()> {
+        self.recheck_heavy_shells(actor)?;
+        self.reload_check_runners(actor)
     }
 
     fn recheck_heavy_shells(&self, actor: &str) -> Result<()> {
@@ -1962,6 +1972,40 @@ impl DroverService {
             self.append_event(name, None, "heavy-bypass", actor, &detail)?;
         }
         drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
+        Ok(())
+    }
+
+    fn reload_check_runners(&self, actor: &str) -> Result<()> {
+        let Some(path) = &self.config_path else { return Ok(()) };
+        let cfg = self.read_cfg()?;
+        let (kind, repos, data) = match crate::check_runner::adopt(&cfg, path) {
+            Ok(None) => {
+                *self.runner_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                return Ok(());
+            }
+            Ok(Some((_, changed))) => {
+                let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
+                let Some((next, _)) = crate::check_runner::adopt(&guard.config, path)? else {
+                    return Ok(());
+                };
+                guard.config = Arc::new(next);
+                guard.gen = guard.gen.wrapping_add(1);
+                ("check-runners", changed, serde_json::json!({}))
+            }
+            Err(err) => {
+                let error = format!("{err:#}");
+                let mut told = self.runner_error.lock().unwrap_or_else(PoisonError::into_inner);
+                if told.as_ref() == Some(&error) {
+                    return Ok(());
+                }
+                *told = Some(error.clone());
+                let repos = cfg.repo.keys().cloned().collect();
+                ("check-runners-invalid", repos, serde_json::json!({ "error": error }))
+            }
+        };
+        for name in repos {
+            self.append_event(&name, None, kind, actor, &data)?;
+        }
         Ok(())
     }
 
@@ -2315,7 +2359,7 @@ impl DroverService {
     fn checking_paths(&self) -> Option<Vec<PathBuf>> {
         let claim = self.ci.current().ok()?;
         let work_dir = &self.read_cfg().ok()?.work_dir;
-        Some(claim.map(|c| c.checkout(work_dir)).into_iter().collect())
+        Some(claim.iter().map(|c| c.checkout(work_dir)).collect())
     }
 
     fn housekeep_with_budget_and_hook(

@@ -56,6 +56,64 @@ branch) and reports them against `staging`. Manual runs and older runs listed un
 the first scheduled run finishes, the watch reports `pending`. `GET /api/v1/jobs` shows the same runs. Set it
 together with the default branch switch. Without it, each mirrored branch reports the runs listed under it.
 
+## Check runners
+
+A repo's PR check runs on this host by default. It can run on another machine instead, so other repos do not wait for
+it. Agent lanes always stay here. Remote runners ship off, and turning one on is the owner's decision.
+
+```toml
+[check_runner.local]                # optional; this host, always on
+max_running = 1                     # checks at once, 1 to 16; default 1
+timeout_secs = 7200                 # one check, with its retries and ratchet; default: no limit
+
+[check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
+enabled = true                      # default false
+repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
+max_running = 3                     # default 1
+timeout_secs = 3600                 # default 3600; includes the wait for a new VM
+tag = "linux"                       # or "macos"
+# bin = "~/.local/bin/runners"      # default: `runners` on PATH
+
+[repo.my-repo]
+check_runners = ["runners", "local"]   # first choice first; default ["local"]
+```
+
+**Move a repo** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
+commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
+use `["local"]` or remove the line. A `check-runners` event confirms the change. If the file has a mistake, Drover keeps
+the settings it had and records `check-runners-invalid` once. Until the mistake is fixed, pausing or resuming a repo is
+refused, because that would save over your edit. Other settings in the file still need a restart.
+
+**Before the first remote check**, the owner prepares the tool, which has its own switches:
+
+1. Set the spend cap (`usd_month`) and machine limit (`max_vms`) in the `runners` settings. Drover does not track spend.
+2. Prove the machine on the repo with `runners qualify`. An unqualified machine is never used.
+3. Set `enabled` and `repos` above, then change the repo's list.
+
+**Order and fallback.** A check goes to the first runner in the list with a free slot. If a runner is unavailable, over
+budget, too slow, or returns no usable report, a `checks-fallback` event gives the reason. The next runner then gets the
+check, and the first one is left out for that commit for 15 minutes. This never counts as a failed check or uses a fix
+round. If no runner is left, the issue says why and waits. A list without `local` never uses this host for a full check.
+
+**What counts as a pass.** Only a full report from the repo's pinned Gatekeeper version, for the exact commit. So a
+remote runner needs `check_cmd` to be unset or exactly `./.gatekeeper/run check`, and a pinned release. If you change
+`check_cmd` before the local part has run, the remote pass is dropped and the new command runs in full. A pass also
+counts for one PR body only. If the body changes before the local part starts, the check starts over.
+
+**What is sent.** The PR's commits, the integration branch with its history, and the PR body. No other branch is sent.
+
+**What stays here.** `core/hygiene` runs on this host before anything is sent, and a failure ends the check there. The
+private names and the `[repo.<name>.env]` variables are never sent. A private name in the PR body, or in any commit on
+the PR branch, keeps the check here, even if a later commit removed it. Squash those commits to use the remote runner.
+The integration branch's own history is not scanned. Gates that need macOS, and
+ratchet measuring, run on the local worker after the remote gates pass, even if `local` is not in the list. The
+`checks-pass` event lists the gates under `remote` and `here`, and names the machine.
+
+A manual `drover drive` waits for the check it starts, remote or not. If you interrupt it, a remote run keeps its slot
+until it ends, and only then can the check start again. The daemon does not wait. Stopping the daemon ends its
+remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
+now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays
@@ -109,7 +167,8 @@ When checks are the slow part, several reviewed PRs can share one check run and 
 batch_max = 4   # most PRs in one batch; unset or 1 checks and lands every PR alone (the default)
 ```
 
-`0` is refused. Any repo can set it, on any host. It has no effect while the repo has a `serial` lock.
+`0` is refused. Any repo can set it, on any host. It has no effect while the repo has a `serial` lock, or while a
+remote runner is first in its `check_runners` list. A batch is always checked on this host.
 
 **Order.** With `batch_max` above 1, each PR is reviewed (and verified, when that role is on) at its own head
 before its first check. A PR body the lane left in `.drover/pr-body.md` is published before the review starts, so the
@@ -137,9 +196,9 @@ renamed `MERGED via #<batch PR>: …` instead.
 
 **Failing.** A failed batch is split in halves until one PR is found. Only that PR gets a fix round, with the log.
 The PRs below it land on their own passing check, and the ones above it join the next batch. A full disk, a
-missing gate log, a killed check or a result that could not be recorded counts as a host error. The same batch is
-checked again after a pause that starts at one minute and doubles. After five host errors in a row its PRs are
-checked one by one.
+missing gate log, a killed check, one that overruns the `local` runner's `timeout_secs`, or a result that could not
+be recorded counts as a host error. The same batch is checked again after a pause that starts at one minute and
+doubles. After five host errors in a row its PRs are checked one by one.
 
 A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
 unconfirmed merge, is retried with the same pauses and the same limit. Each try records `batch-error`, and

@@ -1491,6 +1491,17 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<bool> {
+        self.queue_edit_check_wait(repo, issue, expected_pr, from, |e| e.waiting = Some(to.to_string()))
+    }
+
+    pub(crate) fn queue_edit_check_wait(
+        &self,
+        repo: &str,
+        issue: u64,
+        expected_pr: &ExpectedPrState,
+        from: &str,
+        edit: impl FnOnce(&mut QueueEntry),
+    ) -> Result<bool> {
         self.in_immediate_tx(|s| {
             let Some(fresh) = s.queue_get(repo, issue)? else {
                 return Ok(false);
@@ -1499,7 +1510,7 @@ impl Store {
                 return Ok(false);
             }
             let mut entry = fresh.clone();
-            entry.waiting = Some(to.to_string());
+            edit(&mut entry);
             entry.updated_at = Self::now_ts();
             s.queue_save_drive_in_tx(&fresh, &entry, expected_pr, false)
         })

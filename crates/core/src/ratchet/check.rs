@@ -26,6 +26,7 @@ pub trait Lab {
     fn hold_lease(&mut self, lease: std::fs::File) {
         drop(lease);
     }
+    fn finish_by(&mut self, _end: std::time::Instant) {}
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(None)
     }

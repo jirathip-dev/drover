@@ -373,6 +373,12 @@ pub struct WorkflowState {
     pub failed_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_input: Option<FailedInput>,
+    /// Check runners that could not finish this head's check, each left out until its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_skips: Vec<RunnerSkip>,
+    /// A remote check that passed at this head and still needs the gates only this host can run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_pass: Option<RemotePass>,
     /// Pre-impl stages (`design`, `architect`) already run for this issue.
     #[serde(default)]
     pub done: Vec<String>,
@@ -419,11 +425,40 @@ pub struct WorkflowState {
     pub heavy_bypasses: u32,
 }
 
+/// Why a check runner is left out for one PR head, and until when (unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerSkip {
+    pub runner: crate::check_runner::RunnerName,
+    pub head: String,
+    pub until: i64,
+    pub why: String,
+}
+
+/// The gates a remote runner passed at one PR head, body and base, and those it could not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePass {
+    pub runner: crate::check_runner::RunnerName,
+    pub machine: String,
+    pub head: String,
+    pub base: String,
+    pub body_digest: String,
+    pub passed: Vec<String>,
+    /// Gates that already passed on this host.
+    pub here: Vec<String>,
+    /// Gates still to run on this host.
+    pub left: Vec<String>,
+}
+
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
 impl WorkflowState {
+    pub(crate) fn forget_runners(&mut self) {
+        self.runner_skips.clear();
+        self.remote_pass = None;
+    }
+
     pub(crate) fn failed_own_check(&self, pr: &HostPr) -> bool {
         self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
     }

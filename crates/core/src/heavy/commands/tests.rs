@@ -194,7 +194,7 @@ fn checks_jobs_and_measures_keep_the_lease_after_resetting_stdin() -> Result<()>
 
     let permit = app.check(1, Duration::ZERO)?.context(WAIT)?;
     let env = std::collections::BTreeMap::from([("HOME".into(), dir.0.display().to_string())]);
-    let (ok, tail) = crate::worktree::run_check_command_leased(&dir.0, &cmd, &env, Some(permit.lease()))?;
+    let (ok, tail) = crate::worktree::run_check_command_leased(&dir.0, &cmd, &env, Some(permit.lease()), None)?;
     assert!(ok, "{tail}");
     assert_eq!(tail.trim(), "", "stdin must be empty");
     assert_eq!(lease_text(&permit)?, "held");
@@ -243,7 +243,7 @@ fn a_normal_exit_keeps_the_slot_while_a_detached_child_holds_the_lease() -> Resu
             crate::worktree::run_repo_check(cfg.repo("app")?, &dir.0, &cmd)?
         } else {
             let permit = app.check(1, Duration::ZERO)?.context(WAIT)?;
-            crate::worktree::run_check_command_leased(&dir.0, &cmd, &env, Some(permit.lease()))?
+            crate::worktree::run_check_command_leased(&dir.0, &cmd, &env, Some(permit.lease()), None)?
         };
         assert!(ok, "{tail}");
         let active = app.snapshot()?.iter().filter(|c| c.started_at.is_some()).count();

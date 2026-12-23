@@ -18,6 +18,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod runners;
+
 struct GatedChecks {
     calls: AtomicUsize,
     fail: std::sync::atomic::AtomicBool,

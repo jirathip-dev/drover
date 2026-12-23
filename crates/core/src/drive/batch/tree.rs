@@ -21,6 +21,7 @@ pub trait BatchTree {
         cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
+        limit: Option<std::time::Duration>,
     ) -> Result<CheckRun>;
     fn push(&self, repo: &str, cfg: &RepoConfig, commit: &str, branch: &str) -> Result<()>;
     fn landed(&self, repo: &str, cfg: &RepoConfig, base: &str, commit: &str) -> Result<bool>;
@@ -75,8 +76,9 @@ impl BatchTree for GitWorktreeManager {
         cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
+        limit: Option<std::time::Duration>,
     ) -> Result<CheckRun> {
-        run_check_command_code(cwd, cmd, env, lease).map(|(code, tail)| CheckRun { code, tail })
+        run_check_command_code(cwd, cmd, env, lease, limit).map(|(code, tail)| CheckRun { code, tail })
     }
 
     fn push(&self, repo: &str, cfg: &RepoConfig, commit: &str, branch: &str) -> Result<()> {

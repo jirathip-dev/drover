@@ -1,3 +1,4 @@
+use crate::check_runner::{Need, Offers, Pick};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, PendingDriveAsk, Store, StoreAccess};
 use crate::flow::{
@@ -52,12 +53,13 @@ pub trait WorktreeManager: Send + Sync {
     }
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
 
-    fn run_checks_leased(
+    fn run_checks_limited(
         &self,
         cwd: &Path,
         check_cmd: &str,
         env: &BTreeMap<String, String>,
         _lease: Option<&std::fs::File>,
+        _limit: Option<std::time::Duration>,
     ) -> Result<(bool, String)> {
         self.run_checks(cwd, check_cmd, env)
     }
@@ -193,14 +195,15 @@ impl WorktreeManager for GitWorktreeManager {
         run_check_command(cwd, check_cmd, env)
     }
 
-    fn run_checks_leased(
+    fn run_checks_limited(
         &self,
         cwd: &Path,
         check_cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
+        limit: Option<std::time::Duration>,
     ) -> Result<(bool, String)> {
-        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease)
+        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, limit)
     }
 
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
@@ -2447,7 +2450,9 @@ fn paused_entries(
 #[derive(Default)]
 pub(crate) struct DriveTurn {
     pub(crate) background: bool,
-    pub(crate) checking: Option<checks::Reservation>,
+    pub(crate) checking: Vec<checks::Reservation>,
+    pub(crate) offers: Offers,
+    pub(crate) slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
     pub(crate) retry_cursor: Option<u64>,
     pub(crate) request: Option<checks::Work>,
     batching: bool,
@@ -2590,7 +2595,7 @@ pub(crate) fn drive_repo_with_context(
         };
 
         if !cfg.paused {
-            turn.batching = batch_ctx.advance(turn.checking.as_ref(), &mut report)? || cfg.batch_limit().is_some();
+            turn.batching = batch_ctx.advance(&turn.checking, &mut report)? || cfg.batch_limit().is_some();
         }
         let mut entries =
             store.with(|s| s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?;
@@ -2906,7 +2911,7 @@ pub(crate) fn drive_repo_with_context(
             return Ok(None);
         }
         let Some(issue) = remaining.pop_front() else { break };
-        if turn.checking.as_ref().is_some_and(|c| c.holds(repo_name, issue)) {
+        if turn.checking.iter().any(|c| c.holds(repo_name, issue)) {
             continue;
         }
         if turn.batching {
@@ -3106,7 +3111,7 @@ pub(crate) fn drive_repo_with_context(
             facts.overlap.is_some(),
             cfg.fast_path_max_files,
         );
-        if turn.checking.as_ref().is_some_and(|c| c.owns(entry, facts.pr.as_ref())) {
+        if turn.checking.iter().any(|c| c.owns(entry, facts.pr.as_ref())) {
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
@@ -3330,13 +3335,21 @@ pub(crate) fn drive_repo_with_context(
                     record_refusal(repo_name, store, entry, &expected_pr, &reason, &mut report)?;
                     continue;
                 }
-                if turn.checking.is_some() && cfg.check_cmd.is_some() || turn.batching && batch_ctx.holds_worker()? {
+                let finishing = matched_pr
+                    .as_ref()
+                    .is_some_and(|pr| checks::finishes(entry, &head_sha, &cfg.integration, &pr.body));
+                if cfg.check_cmd.is_some() && turn.offers.all_busy(finishing) {
+                    let reason = turn.offers.wait_reason(finishing);
+                    checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                    continue;
+                }
+                if turn.batching && batch_ctx.holds_worker()? {
                     checks::wait(store, entry, &expected_pr, checks::WORKER_WAIT, &heavy_tracker)?;
                     continue;
                 }
                 let batch_limit = cfg
                     .batch_limit()
-                    .filter(|_| !turn.retry_pass && turn.checking.is_none());
+                    .filter(|_| !turn.retry_pass && !turn.offers.local_busy());
                 if !turn.check_pass
                     && (batch_limit.is_some()
                         || turn.background && heavy.as_deref().is_none_or(HeavySlots::allows_overflow))
@@ -3403,16 +3416,37 @@ pub(crate) fn drive_repo_with_context(
                     }
                     continue;
                 };
-                if turn.checking.is_some() {
-                    checks::wait(store, entry, &expected_pr, checks::WORKER_WAIT, &heavy_tracker)?;
-                    continue;
+                let base_check_cmd = pr_body::gate_command(cfg, base_check_cmd);
+                let plain_gate = base_check_cmd == crate::needs::gatekeeper_check_cmd();
+                let finishing = finishing && plain_gate;
+                if !plain_gate {
+                    entry.workflow.remote_pass = None;
                 }
-                if heavy.as_deref().is_some_and(|slots| !slots.can_run_check()) {
-                    turn.waiting.heavy = true;
-                    checks::wait(store, entry, &expected_pr, HEAVY_WAIT, &heavy_tracker)?;
-                    continue;
-                }
-                if heavy.is_some() {
+                let need = Need {
+                    head: &head_sha,
+                    plain_gate,
+                    finishing,
+                    heavy_full: heavy.as_deref().is_some_and(|slots| !slots.can_run_check()),
+                };
+                let runner = match turn.offers.pick(entry, &need, Store::now_ts()) {
+                    Pick::Run(runner) => runner,
+                    Pick::Busy => {
+                        let reason = turn.offers.wait_reason(finishing);
+                        checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                        continue;
+                    }
+                    Pick::HeavyFull => {
+                        turn.waiting.heavy = true;
+                        checks::wait(store, entry, &expected_pr, HEAVY_WAIT, &heavy_tracker)?;
+                        continue;
+                    }
+                    Pick::Nowhere(reason) => {
+                        checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                        continue;
+                    }
+                };
+                let mut slots = heavy.as_deref_mut().filter(|_| runner.is_local());
+                if slots.is_some() {
                     if let Some(reason) = disk_wait() {
                         if !checks::is_errored(entry) && entry.waiting.as_ref() != Some(&reason) {
                             entry.waiting = Some(reason);
@@ -3422,15 +3456,19 @@ pub(crate) fn drive_repo_with_context(
                         continue;
                     }
                 }
-                yield_after_check = heavy.as_deref().is_some_and(HeavySlots::allows_overflow);
-                let consumed_overflow_check = heavy.as_deref_mut().is_some_and(HeavySlots::record_check_run);
-                record_heavy_fast_check(&mut heavy_tracker, fast_path_pr, entry);
+                yield_after_check = slots.as_deref().is_some_and(HeavySlots::allows_overflow);
+                let consumed_overflow_check = slots.as_deref_mut().is_some_and(HeavySlots::record_check_run);
+                record_heavy_fast_check(&mut heavy_tracker, fast_path_pr && slots.is_some(), entry);
                 let Some(pr) = matched_pr.as_mut() else {
                     continue;
                 };
                 let (body_sync, refused) = pr_snapshot.publish_body(&ctx, &cwd, entry, pr, actor, &mut report);
+                if finishing && !checks::finishes(entry, &head_sha, &cfg.integration, &pr.body) {
+                    remaining.push_front(issue);
+                    continue;
+                }
                 let mut body_warnings = Vec::new();
-                let effective_cmd = checks::gate_invocation(cfg, base_check_cmd, &head_sha, || {
+                let effective_cmd = checks::gate_invocation(cfg, &base_check_cmd, &head_sha, || {
                     body_sync.write_gate_file(&cwd, &pr.body, &mut body_warnings)
                 });
                 pr_body::report_warnings(repo_name, entry.issue, body_warnings, &mut report);
@@ -3445,6 +3483,7 @@ pub(crate) fn drive_repo_with_context(
                     command: effective_cmd,
                     overflow: consumed_overflow_check,
                     retry: checks::is_errored(entry) || entry.workflow.failed_own_check(pr),
+                    runner,
                 };
                 if turn.background {
                     check.reserve(store, &expected_pr)?;
@@ -3454,13 +3493,24 @@ pub(crate) fn drive_repo_with_context(
                         entry.issue
                     ));
                 } else {
-                    let Some(result) = check.run(cfg, store, worktrees, actor, std::time::Duration::ZERO)? else {
-                        entry.waiting = Some(check.capacity_wait());
-                        entry.updated_at = Store::now_ts();
-                        store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
-                        continue;
-                    };
-                    check.publish(result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)?;
+                    match check.run_inline(turn.slots.as_ref(), cfg, store, worktrees, actor)? {
+                        checks::Ran::Done(result) => {
+                            check.publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)?;
+                        }
+                        checks::Ran::NoCapacity => {
+                            entry.waiting = Some(check.capacity_wait());
+                            entry.updated_at = Store::now_ts();
+                            store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
+                        }
+                        checks::Ran::Held(held) => {
+                            let (kind, data) = check.hold(held, entry);
+                            if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
+                                store.with(|s| s.append_event(repo_name, Some(entry.issue), kind, actor, &data))?;
+                                pr_snapshot.prs.retain(|p| p.number != pr_number);
+                                turn.deferred_checks.push_back(entry.issue);
+                            }
+                        }
+                    }
                 }
             }
             FlowAction::Update { pr_number, head_sha } => {
@@ -3703,7 +3753,7 @@ pub(crate) fn drive_repo_with_context(
                     continue;
                 };
                 let batch_wait = if turn.batching {
-                    batch_ctx.holds_merges(turn.checking.as_ref())?
+                    batch_ctx.holds_merges(&turn.checking)?
                 } else {
                     None
                 };
@@ -4007,6 +4057,7 @@ pub(crate) mod batch;
 pub(crate) mod checks;
 mod landing;
 mod pr_body;
+mod remote;
 pub(crate) use pr_body::GATE_DIR as GATE_PR_BODY_DIR;
 pub(crate) mod repair;
 pub(crate) use pr_body::LANE_BODY as LANE_PR_BODY;

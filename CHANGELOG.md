@@ -13,6 +13,10 @@ All notable changes to this project are documented here. The format follows
   [configuration](docs/configuration.md#batches-of-reviewed-pull-requests), #294).
 - Mirrors can set `nightly_tested_branch` when GitHub's default branch differs from the branch the scheduled
   nightly checks out. Mirror watch then reports and files those runs against the tested branch (#277).
+- A repo's PR check can run on another machine through the `runners` tool, with an ordered fallback, by setting
+  `check_runners`. Remote checks have their own slots, so they do not hold the local worker. Remote runners are off
+  until the owner enables one and names the repos it may see. See
+  [check runners](docs/configuration.md#check-runners) (#295).
 - A `v0.x.y` tag on a commit of `main` publishes a milestone release with the same files as `build-<sha7>` and notes
   from this changelog. The newest milestone is GitHub's Latest release. `drover self-update` keeps following
   `build-<sha7>` (#281).

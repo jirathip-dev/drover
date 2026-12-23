@@ -1,20 +1,23 @@
 use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
+use crate::check_runner::{RunnerName, MAX_RUNNING};
 use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
-use crate::drive::checks::{Check, Reservation, Work};
+use crate::drive::checks::{Check, Held, Ran, Reservation, Watch, Work};
 use crate::lockfile::{self, LockGuard, Mode};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-pub(super) struct Slot {
+type Place = (RunnerName, usize);
+
+pub(crate) struct Slot {
     path: Option<PathBuf>,
-    running: Mutex<Option<Reservation>>,
+    running: Mutex<BTreeMap<Place, Reservation>>,
     retried: Mutex<HashMap<String, u64>>,
     shutting_down: AtomicBool,
     idle: Condvar,
@@ -23,7 +26,7 @@ pub(super) struct Slot {
 impl Slot {
     pub(super) fn new(db: Option<&Path>) -> Self {
         Self {
-            path: db.map(|p| p.with_extension("ci.lock")),
+            path: db.map(Path::to_path_buf),
             running: Mutex::default(),
             retried: Mutex::default(),
             shutting_down: AtomicBool::new(false),
@@ -31,45 +34,75 @@ impl Slot {
         }
     }
 
-    pub(super) fn current(&self) -> Result<Option<Reservation>> {
-        let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if local.is_some() {
-            return Ok(local.clone());
-        }
-        let Some(path) = &self.path else { return Ok(None) };
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        let mut file = lockfile::open(path)?;
-        match file.try_lock() {
-            Ok(()) => {
-                drop(LockGuard::new(file));
-                Ok(None)
-            }
-            Err(TryLockError::WouldBlock) => Ok(Some(serde_json::from_reader(&mut file)?)),
-            Err(TryLockError::Error(err)) => Err(err.into()),
-        }
+    fn lock_path(&self, (runner, slot): Place) -> Option<PathBuf> {
+        let db = self.path.as_ref()?;
+        Some(match (runner, slot) {
+            (RunnerName::Local, 0) => db.with_extension("ci.lock"),
+            _ => db.with_extension(format!("ci-{}-{slot}.lock", runner.as_str())),
+        })
     }
 
-    fn claim(&self, claim: Reservation) -> Result<Option<LockGuard>> {
+    pub(super) fn current(&self) -> Result<Vec<Reservation>> {
+        let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all: Vec<_> = local.values().cloned().collect();
+        for place in RunnerName::RUNNABLE
+            .into_iter()
+            .flat_map(|r| (0..MAX_RUNNING).map(move |n| (r, n)))
+            .filter(|place| !local.contains_key(place))
+        {
+            let Some(path) = self.lock_path(place) else { break };
+            if !path.try_exists()? {
+                continue;
+            }
+            let mut file = lockfile::open(&path)?;
+            match file.try_lock() {
+                Ok(()) => drop(LockGuard::new(file)),
+                Err(TryLockError::WouldBlock) => all.push(serde_json::from_reader(&mut file)?),
+                Err(TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+        Ok(all)
+    }
+
+    pub(super) fn accounted(&self, heavy: &mut crate::heavy::HeavySlots) -> Result<Vec<Reservation>> {
+        let active = self.current()?;
+        for claim in &active {
+            claim.account(heavy);
+        }
+        Ok(active)
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn claim(self: &Arc<Self>, claim: Reservation, slots: usize) -> Result<Claimed> {
         let mut local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        ensure!(
-            !self.shutting_down.load(Ordering::Acquire),
-            "check worker shutting down"
-        );
-        ensure!(local.is_none(), "local check worker busy");
-        let file = if let Some(path) = &self.path {
-            let file = lockfile::open(path)?;
-            file.try_lock().map_err(|e| anyhow!("claim CI worker: {e}"))?;
-            let guard = LockGuard::new(file);
-            guard.file().set_len(0)?;
-            serde_json::to_writer(guard.file(), &claim)?;
-            Some(guard)
-        } else {
-            None
-        };
-        *local = Some(claim);
-        Ok(file)
+        ensure!(!self.stopping(), "check worker shutting down");
+        for place in (0..slots).map(|n| (claim.runner, n)) {
+            if local.contains_key(&place) {
+                continue;
+            }
+            let file = match self.lock_path(place) {
+                Some(path) => {
+                    let Some(guard) = lockfile::try_acquire(&path)? else {
+                        continue;
+                    };
+                    guard.file().set_len(0)?;
+                    serde_json::to_writer(guard.file(), &claim)?;
+                    Some(guard)
+                }
+                None => None,
+            };
+            local.insert(place, claim.clone());
+            return Ok(Claimed {
+                slots: Arc::clone(self),
+                place,
+                file,
+                claim,
+            });
+        }
+        Err(anyhow!("{} check worker busy", claim.runner.as_str()))
     }
 
     fn record_retry(&self, repo: &str, issue: u64) {
@@ -88,23 +121,40 @@ impl Slot {
     }
 }
 
-struct Lease {
-    svc: Arc<DroverService>,
+pub(crate) struct Claimed {
+    slots: Arc<Slot>,
+    place: Place,
     file: Option<LockGuard>,
-    wake: bool,
+    claim: Reservation,
 }
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let mut local = self.svc.ci.running.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.file.take());
-        *local = None;
-        drop(local);
-        self.svc.ci.idle.notify_all();
-        if self.wake {
-            self.svc.kick(None, "local check finished");
+impl Claimed {
+    pub(crate) fn watch<'a>(&'a self, stop: &'a dyn Fn() -> bool) -> Watch<'a> {
+        Watch {
+            slot: self.file.as_ref().map(LockGuard::file),
+            stop,
         }
     }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        let mut local = self.slots.running.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.file.take());
+        local.remove(&self.place);
+        drop(local);
+        self.slots.idle.notify_all();
+    }
+}
+
+fn same_check(now: &RepoConfig, then: &RepoConfig) -> Result<bool> {
+    let [now, then] = [now, then].map(|cfg| {
+        serde_json::to_value(RepoConfig {
+            check_runners: Vec::new(),
+            ..cfg.clone()
+        })
+    });
+    Ok(now? == then?)
 }
 
 impl DroverService {
@@ -118,7 +168,7 @@ impl DroverService {
             .transpose()
     }
 
-    /// Stop taking daemon CI work and drain the local worker before tearing down the runtime.
+    /// Stop taking daemon CI work, end remote checks and drain the local worker before tearing down the runtime.
     pub fn drain_check_worker(&self) {
         let local = self.ci.running.lock().unwrap_or_else(PoisonError::into_inner);
         self.ci.shutting_down.store(true, Ordering::Release);
@@ -130,11 +180,11 @@ impl DroverService {
         self.wait_idle(self.ci.running.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
-    fn wait_idle(&self, local: std::sync::MutexGuard<'_, Option<Reservation>>) {
+    fn wait_idle(&self, local: std::sync::MutexGuard<'_, BTreeMap<Place, Reservation>>) {
         drop(
             self.ci
                 .idle
-                .wait_while(local, |slot| slot.is_some())
+                .wait_while(local, |slots| !slots.is_empty())
                 .unwrap_or_else(PoisonError::into_inner),
         );
     }
@@ -149,8 +199,8 @@ impl DroverService {
     pub(crate) fn protect_ci_cleanup(&self) -> Result<Option<LockGuard>> {
         let guard = self.maintenance_guard()?;
         ensure!(
-            self.ci.current()?.is_none(),
-            "local check is running, retry cleanup after it finishes"
+            self.ci.current()?.is_empty(),
+            "a check is running, retry cleanup after it finishes"
         );
         Ok(guard)
     }
@@ -162,18 +212,15 @@ impl DroverService {
         actor: &str,
         slots: &mut crate::heavy::HeavySlots,
     ) -> Result<Reservation> {
-        let claim = work.reservation(cfg);
-        let lease = Lease {
-            file: self.ci.claim(claim.clone())?,
-            svc: Arc::clone(self),
-            wake: false,
-        };
+        let held = self.ci.claim(work.reservation(cfg), work.slots())?;
+        let claim = held.claim.clone();
+        let svc = Arc::clone(self);
         let (issue, kind, data) = match &work {
             Work::Pr(check) => {
                 if check.retry {
                     self.ci.record_retry(&claim.repo, claim.issue);
                 }
-                let data = json!({"pr": check.pr, "head_sha": check.head});
+                let data = json!({"pr": check.pr, "head_sha": check.head, "runner": claim.runner});
                 (Some(claim.issue), "checks-started", data)
             }
             Work::Batch(check) => (None, "batch-checks-started", check.event()),
@@ -182,21 +229,23 @@ impl DroverService {
         let cfg = cfg.clone();
         self.append_event(&claim.repo, issue, kind, &actor, &data)?;
         std::thread::Builder::new().name("drover-ci".into()).spawn(move || {
-            let mut lease = lease;
-            lease.wake = match work {
-                Work::Pr(check) => lease.svc.finish_check(*check, &cfg, &actor),
-                Work::Batch(check) => lease.svc.finish_batch_check(&check, &cfg, &actor),
+            let wake = match work {
+                Work::Pr(check) => svc.finish_check(*check, &cfg, &actor, &held),
+                Work::Batch(check) => svc.finish_batch_check(&check, &cfg, &actor),
             };
-            drop(lease);
+            drop(held);
+            if wake {
+                svc.kick(None, "local check finished");
+            }
         })?;
         claim.account(slots);
         Ok(claim)
     }
 
-    fn finish_check(&self, check: Check, cfg: &RepoConfig, actor: &str) -> bool {
+    fn finish_check(&self, check: Check, cfg: &RepoConfig, actor: &str, held: &Claimed) -> bool {
         let marker = check.marker();
         let (repo, issue) = (check.entry.repo.clone(), check.entry.issue);
-        match self.complete_check(check, cfg, actor) {
+        match self.complete_check(check, cfg, actor, held) {
             Ok(wake) => wake,
             Err(err) => {
                 let error = cfg.scrub(&format!("{err:#}"));
@@ -237,7 +286,7 @@ impl DroverService {
             .map(|p| lockfile::acquire(p, Mode::Exclusive))
             .transpose()?;
         let live = self.read_cfg()?;
-        if serde_json::to_value(live.repo(&check.repo)?)? != serde_json::to_value(cfg)? {
+        if !same_check(live.repo(&check.repo)?, cfg)? {
             self.append_event(&check.repo, None, "batch-stale", actor, &check.event())?;
             return Ok(true);
         }
@@ -245,11 +294,22 @@ impl DroverService {
         Ok(true)
     }
 
-    fn complete_check(&self, check: Check, cfg: &RepoConfig, actor: &str) -> Result<bool> {
+    fn complete_check(&self, check: Check, cfg: &RepoConfig, actor: &str, held: &Claimed) -> Result<bool> {
         let store = self.store_access();
-        let Some(result) = check.run(cfg, store, self.worktrees.as_ref(), actor, Duration::from_secs(15))? else {
-            check.defer_capacity(store)?;
-            return Ok(false);
+        let stop = || self.ci.stopping();
+        let watch = held.watch(&stop);
+        let wait = Duration::from_secs(15);
+        let result = match check.run(cfg, store, self.worktrees.as_ref(), actor, wait, &watch)? {
+            Ran::Done(result) => *result,
+            Ran::NoCapacity => {
+                check.defer_capacity(store)?;
+                return Ok(false);
+            }
+            Ran::Held(held) => {
+                let wake = !matches!(held, Held::Stopped);
+                check.hold_running(held, store, actor)?;
+                return Ok(wake);
+            }
         };
         let _guard = self
             .drive_lock
@@ -260,9 +320,7 @@ impl DroverService {
         let live = self.read_cfg()?;
         let current = live.repo(&repo)?;
         let host = self.host(&repo)?;
-        if serde_json::to_value(current)? != serde_json::to_value(cfg)?
-            || !check.current(current, store, host.as_ref(), self.worktrees.as_ref())?
-        {
+        if !same_check(current, cfg)? || !check.current(current, store, host.as_ref(), self.worktrees.as_ref())? {
             self.append_event(
                 &repo,
                 Some(check.entry.issue),
@@ -288,5 +346,13 @@ impl DroverService {
             self.notify_ask(&repo, ask);
         }
         published.map(|()| true)
+    }
+}
+
+#[cfg(test)]
+impl DroverService {
+    pub(crate) fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
     }
 }

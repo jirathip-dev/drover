@@ -55,9 +55,18 @@
   for a build or measure is killed with its child. Output nobody reads goes
   to `/dev/null`, a failed pipe read is an error rather than empty output,
   and structured output is decoded strictly.
-- One local CI worker runs per state database. Only admission and result
-  publication take the drive lock, and a check counts as running only while
-  its sidecar lock is held.
+- Each check runner has its own slots per state database, one for `local` by
+  default. Only admission and result publication take the drive lock, and a
+  check counts as running only while its slot's sidecar lock is held. A remote
+  run inherits that lock, so it outlives a crashed Drover or an interrupted
+  manual drive.
+- A remote check runs from a temporary checkout that holds only the PR head and
+  the integration ref. Every object the PR's commits add is scanned for private
+  names before anything is sent.
+- A remote check without a receipt for this run and commit and a full report
+  from the pinned Gatekeeper is an infrastructure error. It never becomes a
+  pass, a failure or a fix round. Stop a run before offering its check to the
+  next runner.
 
 ## [`crates/cli/tests/cli/workspace.rs`](../crates/cli/tests/cli/workspace.rs)
 
@@ -208,7 +217,8 @@ Strictly match an OPEN same-repo PR to an issue:
 - A dissolved batch that had passed its check is kept until its PR and branch are retired. If the host merged it after all, its
   members are finished as landed.
 - Finishing a member on the host repeats until it works. It never blocks the next batch.
-- While a batch needs a check or pauses after a host error, no other PR of the repo gets the check worker.
+- While a batch needs a check or pauses after a host error, no other PR of the repo gets a check runner. The batch
+  itself only ever takes a `local` slot.
 - Errors of a check and of a landing step share one count, pause and limit. At the limit the batch dissolves and its
   members go alone, but never before the host was asked whether the batch PR merged.
 - A PR body published while a batch forms is the body every later step of that turn uses, so a PR left out of the batch
@@ -338,11 +348,11 @@ Always processes all files in `dir` before returning any error so no raw HAR is 
 
 - `HeavySlots::checks_used` — Overflow heavy check passes already consumed in this drive tick.
 
-- A heavy command lease follows the process that builds. `WorktreeManager::run_checks_leased`,
+- A heavy command lease follows the process that builds. `WorktreeManager::run_checks_limited`,
   `run_check_command_leased` and `Lab::hold_lease` hand a duplicate of the locked lease file to the check or each
   ratchet measure, so the reservation lasts while it and its children run, even when drover exits first. A
-  manager or lab that starts no process ignores the lease. `process::run_group_stdout` gives its child the stdin
-  it is handed: `/dev/null` or a lease the child must hold.
+  manager or lab that starts no process ignores the lease. `process::run_group_stdout` and
+  `process::run_until` give their child the stdin they are handed: `/dev/null` or a lease the child must hold.
 - `HeavySlots::bypass` — Why lane limits apply although `heavy_commands` is on, one line per shell and flag. Empty
   in command mode and when the setting is off. `Config::heavy_bypass` holds the same list in memory. It is never
   written to the config file.

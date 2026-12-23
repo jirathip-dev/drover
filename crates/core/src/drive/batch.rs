@@ -10,10 +10,12 @@ use super::{
     pr_body, record_failed_head, record_findings, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost,
     WorktreeManager,
 };
+use crate::check_runner::Runner;
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::model::{BatchMark, HostPr, IssueStage, QueueEntry};
+use crate::process::{is_timeout, Clock, TimedOut};
 use crate::repo_ctx::RepoConventions;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -245,6 +247,7 @@ pub(crate) struct BatchCheck {
     pub(crate) cwd: PathBuf,
     command: String,
     pub(crate) overflow: bool,
+    pub(crate) runner: Runner,
 }
 
 pub(crate) enum Verdict {
@@ -306,6 +309,18 @@ impl BatchCheck {
         worktrees: &dyn WorktreeManager,
         wait: std::time::Duration,
     ) -> Result<Option<Verdict>> {
+        match (self.run_within(cfg, worktrees, wait), self.runner.limit()) {
+            (Err(err), Some(limit)) if is_timeout(&err) => Ok(Some(Verdict::HostError(TimedOut(limit).to_string()))),
+            (ran, _) => ran,
+        }
+    }
+
+    fn run_within(
+        &self,
+        cfg: &RepoConfig,
+        worktrees: &dyn WorktreeManager,
+        wait: std::time::Duration,
+    ) -> Result<Option<Verdict>> {
         let tree = worktrees
             .batch_tree()
             .ok_or_else(|| anyhow!("no scratch worktree support"))?;
@@ -321,9 +336,11 @@ impl BatchCheck {
             None => None,
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
+        let clock = self.runner.limit().map(Clock::start);
         let mut tail = String::new();
         for _ in 0..=cfg.ci_flaky_retries.max(1) {
-            let run = tree.check(&self.cwd, &self.command, &env, lease)?;
+            let left = clock.as_ref().map(Clock::left).transpose()?;
+            let run = tree.check(&self.cwd, &self.command, &env, lease, left)?;
             if run.code == Some(0) {
                 return Ok(Some(Verdict::Green));
             }
@@ -460,10 +477,10 @@ impl BatchCtx<'_> {
         Ok(self.first_in_line()?.is_some())
     }
 
-    pub(super) fn holds_merges(&self, running: Option<&Reservation>) -> Result<Option<String>> {
+    pub(super) fn holds_merges(&self, running: &[Reservation]) -> Result<Option<String>> {
         let batch = self
             .first_in_line()?
-            .filter(|b| b.good > 0 || b.bad.is_some() || running.is_some_and(|r| r.runs_batch(self.repo(), b)));
+            .filter(|b| b.good > 0 || b.bad.is_some() || running.iter().any(|r| r.runs_batch(self.repo(), b)));
         Ok(batch.map(|b| format!("waiting for batch {} to finish", b.id)))
     }
 
@@ -506,10 +523,11 @@ impl BatchCtx<'_> {
         if !lead || !due {
             return Ok(Admit::Wait);
         }
-        if let Some(running) = &turn.checking {
-            if !running.runs_batch(self.repo(), batch) {
-                self.note(batch, WORKER_WAIT)?;
-            }
+        if turn.checking.iter().any(|c| c.runs_batch(self.repo(), batch)) {
+            return Ok(Admit::Wait);
+        }
+        if turn.offers.local_busy() {
+            self.note(batch, WORKER_WAIT)?;
             return Ok(Admit::Wait);
         }
         if !turn.check_pass {
@@ -545,12 +563,12 @@ impl BatchCtx<'_> {
         turn: &mut DriveTurn,
         report: &mut DriveReport,
     ) -> Result<()> {
-        let check = match self.prepare_check(batch, overflow, report) {
+        let check = match self.prepare_check(batch, overflow, turn.offers.local(), report) {
             Ok(check) => check,
             Err(err) => return self.host_trouble(batch, &err),
         };
         if turn.background {
-            turn.request = Some(Work::Batch(check));
+            turn.request = Some(Work::Batch(Box::new(check)));
             return Ok(());
         }
         let store = self.lane.store;
@@ -570,7 +588,13 @@ impl BatchCtx<'_> {
         }
     }
 
-    fn prepare_check(&self, batch: &Batch, overflow: bool, report: &mut DriveReport) -> Result<BatchCheck> {
+    fn prepare_check(
+        &self,
+        batch: &Batch,
+        overflow: bool,
+        runner: Runner,
+        report: &mut DriveReport,
+    ) -> Result<BatchCheck> {
         let Step::Check(count) = batch.step() else {
             anyhow::bail!("batch {} needs no check", batch.id);
         };
@@ -610,6 +634,7 @@ impl BatchCtx<'_> {
             cwd,
             command,
             overflow,
+            runner,
         })
     }
 
@@ -711,11 +736,11 @@ impl BatchCtx<'_> {
         Ok(())
     }
 
-    pub(super) fn advance(&self, running: Option<&Reservation>, report: &mut DriveReport) -> Result<bool> {
+    pub(super) fn advance(&self, running: &[Reservation], report: &mut DriveReport) -> Result<bool> {
         let batches = self.lane.store.with(|s| s.batches(self.repo()))?;
         let any = !batches.is_empty();
         for mut batch in batches {
-            let counted = !batch.paused() && !running.is_some_and(|r| r.runs_batch(self.repo(), &batch));
+            let counted = !batch.paused() && !running.iter().any(|r| r.runs_batch(self.repo(), &batch));
             if let Err(err) = self.advance_one(&mut batch, report) {
                 let why = self.cfg().scrub(&format!("{err:#}"));
                 report.actions.push(format!(

@@ -1,4 +1,5 @@
 pub mod amend;
+mod check_runner;
 pub mod clean;
 pub mod config;
 pub mod db;

@@ -2,6 +2,7 @@ mod recheck;
 mod rig;
 
 use super::{host_fault, member_notes, Batch, CheckRun, Member, Phase, Step};
+use crate::check_runner::RunnerName;
 use crate::model::IssueStage;
 use anyhow::{anyhow, ensure, Result};
 use rig::{git, Crash, Rig, GATE};
@@ -393,6 +394,19 @@ fn the_oldest_reviews_go_first_and_held_prs_stay_out() -> Result<()> {
 }
 
 #[test]
+fn a_batch_check_that_overruns_the_local_limit_is_a_host_error() -> Result<()> {
+    let mut rig = Rig::new(Some(3), "mkfifo ../never; read -r _ <../never")?;
+    rig.cfg.check_runner.entry(RunnerName::Local).or_default().timeout_secs = Some(1);
+    rig.restart()?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive()?;
+    assert_eq!((rig.count("batch-error")?, rig.count("batch-checks-fail")?), (1, 0));
+    let waiting = rig.entry(issues[0])?.waiting.unwrap_or_default();
+    assert!(waiting.contains("timed out after 1s"), "{waiting}");
+    Ok(())
+}
+
+#[test]
 fn a_land_hold_and_a_serial_group_turn_batching_off() -> Result<()> {
     let mut rig = Rig::new(Some(4), GATE)?;
     let _issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
@@ -437,6 +451,13 @@ fn the_limit_is_refused_at_zero_and_on_only_above_one() -> Result<()> {
         rig.repo_mut()?.batch_max = max;
         assert_eq!(rig.repo_mut()?.batch_limit(), limit, "{max:?}");
         assert_eq!(rig.cfg.validate().is_ok(), valid, "{max:?}");
+    }
+    for (runners, limit) in [
+        (vec![RunnerName::Local, RunnerName::Runners], Some(4)),
+        (vec![RunnerName::Runners, RunnerName::Local], None),
+    ] {
+        rig.repo_mut()?.check_runners.clone_from(&runners);
+        assert_eq!(rig.repo_mut()?.batch_limit(), limit, "{runners:?}");
     }
     Ok(())
 }

@@ -500,14 +500,14 @@ pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
 pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease)?;
+    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, None)?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
 pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease)?;
+    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, None)?;
     Ok((code == Some(0), stdout, cfg.scrub(&tail)))
 }
 
@@ -519,7 +519,7 @@ fn check_script(check_cmd: &str) -> String {
 
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines. The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-    run_check_command_leased(cwd, check_cmd, env, None)
+    run_check_command_leased(cwd, check_cmd, env, None, None)
 }
 
 pub(crate) fn run_check_command_leased(
@@ -527,8 +527,9 @@ pub(crate) fn run_check_command_leased(
     check_cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
+    limit: Option<std::time::Duration>,
 ) -> Result<(bool, String)> {
-    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease)?;
+    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease, limit)?;
     Ok((code == Some(0), tail))
 }
 
@@ -537,10 +538,11 @@ pub(crate) fn run_check_command_code(
     check_cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
+    limit: Option<std::time::Duration>,
 ) -> Result<(Option<i32>, String)> {
     let mut check_env = env.clone();
     let _scratch = check_env::prepare(&mut check_env, cwd)?;
-    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease)?;
+    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, limit)?;
     Ok((code, tail))
 }
 
@@ -549,25 +551,36 @@ fn run_shell_command(
     cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
+    limit: Option<std::time::Duration>,
 ) -> Result<(Option<i32>, String, String)> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
     let (stdin, script) = crate::heavy::commands::leased_shell(&check_script(cmd), lease)?;
-    let out = Command::new("sh")
-        .args(["-lc", &script])
-        .stdin(stdin)
+    let mut sh = Command::new("sh");
+    sh.args(["-lc", &script])
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut combined = stdout.clone();
+        .current_dir(cwd);
+    let out = match limit {
+        Some(limit) => crate::process::run_until(&mut sh, limit, stdin, &|| false),
+        None => sh.stdin(stdin).output().map_err(Into::into),
+    }
+    .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
+    let tail = output_tail(&out);
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        tail,
+    ))
+}
+
+pub(crate) fn output_tail(out: &std::process::Output) -> String {
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.is_empty() {
         combined.push('\n');
         combined.push_str(&err);
     }
-    let tail = combined
+    combined
         .lines()
         .rev()
         .take(40)
@@ -575,8 +588,7 @@ fn run_shell_command(
         .into_iter()
         .rev()
         .collect::<Vec<_>>()
-        .join("\n");
-    Ok((out.status.code(), stdout, tail))
+        .join("\n")
 }
 
 /// What git knows about one PR head relative to `origin/<integration>`.
