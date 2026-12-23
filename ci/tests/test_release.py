@@ -8,6 +8,7 @@ from pathlib import Path
 from ci import release
 
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/release.yml"
+SIGN = Path(__file__).parents[1] / "release-sign.sh"
 CHANGELOG = """# Changelog
 
 ## [Unreleased]
@@ -32,6 +33,22 @@ case "$1 $2" in
   "release view") exit 1 ;;
 esac
 """
+APPLE = """#!/bin/sh
+tool=${0##*/}
+echo "$tool $*" >> "$LOG"
+case "$tool $*" in
+  "$FAILS"*) exit 1 ;;
+  "xcrun notarytool submit"*) printf '{"id": "42", "status": "%s"}' "$STATUS" ;;
+  "codesign -dvv"*) printf '%s\\n' "$SIGNATURE" >&2 ;;
+esac
+"""
+SECRETS = ("MACOS_CERT_P12", "MACOS_CERT_PASSWORD", "ASC_API_KEY_P8", "ASC_API_KEY_ID", "ASC_API_ISSUER_ID")
+SIGNATURE = (
+    "Identifier=drover",
+    "CodeDirectory v=20500 size=22960 flags=0x10000(runtime) hashes=712+2 location=embedded",
+    "Authority=Developer ID Application: Alice (ABCDE12345)",
+    "Timestamp=1 Jan 2026 at 00:00:00",
+)
 
 
 class Milestone(unittest.TestCase):
@@ -150,6 +167,66 @@ class Publish(unittest.TestCase):
         code, calls = self.publish(branch="main", api_fails="1")
         self.assertNotEqual(code, 0)
         self.assertEqual(len(calls), 1)
+
+
+class Sign(unittest.TestCase):
+    def sign(self, signature=SIGNATURE, status="Accepted", fails="nothing", missing=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tool in ("security", "codesign", "xcrun", "ditto"):
+                (root / tool).write_text(APPLE)
+                (root / tool).chmod(0o755)
+            (root / "scratch").mkdir()
+            env = {name: "c2VjcmV0" for name in SECRETS if name != missing} | {
+                "PATH": f"{root}:{os.environ['PATH']}",
+                "TMPDIR": str(root / "scratch"),
+                "LOG": str(root / "log"),
+                "SIGNATURE": "\n".join(signature),
+                "STATUS": status,
+                "FAILS": fails,
+            }
+            done = subprocess.run(["sh", SIGN, "drover"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(list((root / "scratch").iterdir()), [], "secrets left on disk")
+            self.assertNotIn("c2VjcmV0", done.stdout + done.stderr)
+            log = root / "log"
+            return done.returncode, log.read_text().splitlines() if log.exists() else []
+
+    def test_the_file_is_signed_then_notarized_then_verified(self):
+        code, calls = self.sign()
+        self.assertEqual(code, 0)
+        steps = [c for c in calls if c.startswith(("codesign", "xcrun"))]
+        self.assertRegex(steps[0], "--options runtime --timestamp --identifier drover .*Developer ID Application drover$")
+        self.assertNotIn("entitlements", steps[0])
+        self.assertIn("notarytool submit", steps[1])
+        self.assertEqual(steps[2:], ["codesign -dvv drover", "codesign -v -R=notarized --check-notarization drover"])
+        self.assertIn("security delete-keychain", calls[-1])
+
+    def test_any_failed_step_fails_the_run_and_removes_the_keychain(self):
+        steps = ("security import", "codesign --force", "xcrun notarytool submit", "codesign -v -R=notarized")
+        broken = [{"fails": step} for step in steps] + [{"status": "Invalid"}]
+        broken += [{"signature": SIGNATURE[:i] + SIGNATURE[i + 1 :]} for i in range(len(SIGNATURE))]
+        for how in broken:
+            with self.subTest(how):
+                code, calls = self.sign(**how)
+                self.assertNotEqual(code, 0)
+                self.assertIn("security delete-keychain", calls[-1])
+
+    def test_a_missing_secret_stops_before_anything_runs(self):
+        for name in SECRETS:
+            code, calls = self.sign(missing=name)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(calls, [])
+
+    def test_only_the_macos_signing_step_of_main_and_milestones_gets_the_secrets(self):
+        steps = WORKFLOW.read_text().split("\n      - ")
+        holders = [i for i, step in enumerate(steps) if "secrets." in step]
+        self.assertEqual(len(holders), 1)
+        sign = steps[holders[0]]
+        self.assertIn("matrix.target == 'aarch64-apple-darwin' && (env.TAG != '' || env.BRANCH == 'main')", sign)
+        self.assertTrue(all(f"{name}: ${{{{ secrets.{name} }}}}" in sign for name in SECRETS))
+        self.assertIn("ref: ${{ github.workflow_sha }}\n          path: signing\n", steps[holders[0] - 1])
+        self.assertTrue(steps[holders[0] + 1].startswith("name: version names the commit"))
+        self.assertNotIn("pull_request", WORKFLOW.read_text())
 
 
 if __name__ == "__main__":

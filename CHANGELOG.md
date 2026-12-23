@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The macOS binary of `build-<sha7>` and `v0.x.y` releases is signed with a Developer ID certificate (identifier
+  `drover`, hardened runtime) and notarized before `SHA256SUMS` is made. A failure publishes nothing. `staging`
+  prereleases stay unsigned (see [contributing](CONTRIBUTING.md#signing-the-macos-binary), #302).
 - Outbound CI can show a passing PR check on the squash merge that landed it, when both commits have the same Git
   tree. The status says that the same files were checked before the merge. It is for display only and old merges are
   not backfilled. See [squash merges with the same files](docs/outbound-ci.md#squash-merges-with-the-same-files) (#298).

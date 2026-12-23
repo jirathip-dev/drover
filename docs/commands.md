@@ -144,7 +144,14 @@ tested commit and lists each gate's result. Scheduled checks keep their own work
 After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`,
 `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`; a push to
 `staging` publishes the prerelease `build-staging-<sha7>`. A `v0.x.y` tag on a commit of `main` publishes the same
-files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores. `self-update`:
+files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores.
+
+The macOS binary in `build-<sha7>` and `v0.x.y` releases is signed with the owner's Developer ID certificate (identifier
+`drover`, hardened runtime) and notarized by Apple before `SHA256SUMS` is made. If either step fails, nothing is
+published. Prereleases from `staging` are not signed this way: they carry only the linker's ad-hoc signature.
+[Contributing](../CONTRIBUTING.md#signing-the-macos-binary) lists the secrets and how to check a download.
+
+`drover self-update`:
 
 1. downloads the build to `drover.new`;
 2. checks the file against `SHA256SUMS`, and that its `--version` names the expected commit;

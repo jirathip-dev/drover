@@ -58,3 +58,27 @@ git push git@github.com:jirathip-dev/drover.git v0.x.y
 
 `.github/workflows/release.yml` publishes nothing when the commit is not on `main`, the version differs from the tag
 or the changelog has no section for it. The newest `v0.x.y` by version is marked Latest.
+
+## Signing the macOS binary
+
+`release.yml` runs `ci/release-sign.sh` on the macOS binary of `build-<sha7>` and `v0.x.y` releases. The script signs and
+notarizes it, checks the result and removes its temporary keychain. Prereleases from `staging` are not signed.
+
+The script needs five Actions secrets, which the owner must make available to this repo:
+
+| Name | What |
+|---|---|
+| `MACOS_CERT_P12` | the Developer ID Application certificate and key, a base64 `.p12` |
+| `MACOS_CERT_PASSWORD` | that file's password |
+| `ASC_API_KEY_P8` | the App Store Connect API key, a base64 `.p8` |
+| `ASC_API_KEY_ID` | its key id |
+| `ASC_API_ISSUER_ID` | its issuer id |
+
+If a secret is missing, or Apple refuses the binary, the run fails and publishes nothing. `drover self-update` keeps the
+installed version until a rerun succeeds. To check a downloaded release on a Mac:
+
+```sh
+shasum -a 256 -c --ignore-missing SHA256SUMS
+codesign -dvv drover-aarch64-apple-darwin      # Authority=Developer ID Application: ..., Identifier=drover
+codesign -v -R=notarized --check-notarization drover-aarch64-apple-darwin
+```
