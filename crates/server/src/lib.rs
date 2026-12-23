@@ -1573,6 +1573,7 @@ mod tests {
             RepoConfig {
                 provider: ProviderKind::Forgejo,
                 slug: "example/other".into(),
+                mirror: serde_json::from_value(json!([{ "remote_url": "https://github.com/o/r" }])).unwrap_or_default(),
                 ..RepoConfig::default()
             },
         );
@@ -1654,6 +1655,8 @@ mod tests {
         for (issue, kind, payload) in events {
             store.append_event("demo", issue, kind, "drover", &payload)?;
         }
+        let run = json!({ "mirror": "o/r", "branch": "main", "run_id": 70, "conclusion": "failure", "run_at": 1_797_674_400 });
+        store.append_event("other", None, "mirror-nightly-run", "drover", &run)?;
         drop(store.queue_add("demo", 42, Some("speed-app: cut p99"), None, "drover")?);
         Ok(store)
     }
@@ -1691,6 +1694,16 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{all}");
         assert!(find_job_json(&all, "demo", "nightly").is_ok());
         assert!(find_job_json(&all, "other", "rethink").is_ok());
+        let remote = find_job_json(&all, "other", "nightly")?;
+        for (key, want) in [
+            ("status", json!("failed")),
+            ("last_run_at", json!(1_797_674_400)),
+            ("last_summary", json!("o/r run 70: failure on main")),
+            ("source", json!("mirror")),
+            ("enabled", json!(false)),
+        ] {
+            assert_eq!(remote.get(key), Some(&want), "{remote}");
+        }
 
         let (code, filtered) = call(&app, "GET", "/api/v1/jobs?repo=demo", None).await?;
         assert_eq!(code, StatusCode::OK, "{filtered}");
@@ -1700,6 +1713,7 @@ mod tests {
 
         let nightly = find_job_json(&filtered, "demo", "nightly")?;
         assert_eq!(nightly.get("status"), Some(&json!("ok")));
+        assert_eq!(nightly.get("source"), None);
         assert_eq!(nightly.get("due"), Some(&json!(false)));
         assert_eq!(nightly.get("builtin"), Some(&json!(true)));
         assert_eq!(nightly.get("ratchet"), Some(&json!(false)));

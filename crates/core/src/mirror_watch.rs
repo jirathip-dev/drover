@@ -1,4 +1,5 @@
 mod capacity;
+pub(crate) mod nightly;
 
 use crate::config::{Config, MirrorConfig, RepoConfig};
 use crate::model::EventRecord;
@@ -16,9 +17,10 @@ use std::time::Duration;
 const RUNS_PER_READ: &str = "30";
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
-const STATE_KINDS: [&str; 6] = [
+const STATE_KINDS: [&str; 7] = [
     "mirror-ci-capacity",
     "mirror-ci-red",
+    nightly::RUN,
     "release-baseline",
     "release-create-attempt",
     "release-published",
@@ -106,6 +108,8 @@ struct GhRun {
     head_sha: String,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    updated_at: String,
 }
 
 fn latest_completed(mut runs: Vec<GhRun>) -> BTreeMap<String, GhRun> {
@@ -135,7 +139,7 @@ fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, kind: &str, m: &Mirror
     }
     args.extend(strs(&[
         "--json",
-        "databaseId,attempt,workflowName,status,conclusion,headSha,url",
+        "databaseId,attempt,workflowName,status,conclusion,headSha,url,updatedAt",
     ]));
     let raw = gh.gh(&args)?;
     serde_json::from_str(&raw).with_context(|| format!("parsing `gh run list` for {slug}@{branch}"))
@@ -417,6 +421,11 @@ impl Pass<'_> {
                 };
                 for (wf, run) in latest_completed(runs) {
                     let target = format!("{wf}@{branch}");
+                    if kind == "nightly" && !nightly::recorded(&self.events, slug, &branch, &run) {
+                        if let Err(e) = self.append_state(nightly::RUN, nightly::event_data(slug, &branch, &run)) {
+                            self.report(slug, kind, &target, "error", format!("recording the run: {e:#}"));
+                        }
+                    }
                     if !RED.contains(&run.conclusion.as_str()) {
                         self.report(slug, kind, &target, "green", run.conclusion.clone());
                     } else if let Err(e) = self.red_run(slug, kind, &branch, &run) {
@@ -869,6 +878,7 @@ mod tests {
             conclusion: conclusion.into(),
             head_sha: String::new(),
             url: String::new(),
+            updated_at: String::new(),
         };
         let got = latest_completed(vec![
             run(1, "ci", "completed", "failure"),

@@ -349,6 +349,9 @@ given is not sent, so the host keeps it as it is.
 
 - `GhRunner::gh_upload` — A call that sends release assets (`gh release upload`), which can take far longer.
 
+- A `nightly` watch records each completed run attempt once as a `mirror-nightly-run` event, green or red. A cancelled
+  or skipped run is not recorded. `GET /api/v1/jobs` reads the newest of these for the mirrors and branches still
+  watched, and never calls GitHub.
 - Reruns share the run ID, so a red event only covers its own attempt. Events written before attempts were
   recorded, and an unknown attempt (0), count as the first attempt. An upgrade never refiles a handled run,
   but a rerun gets a fresh look. A capacity event never masks a later failed attempt.

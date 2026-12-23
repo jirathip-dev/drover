@@ -70,6 +70,7 @@ mod tests {
     mod lane_telemetry;
     mod liveness;
     mod mirror_capacity;
+    mod mirror_nightly;
     mod ops;
     mod owner_merge;
     mod parity;

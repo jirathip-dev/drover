@@ -12,6 +12,7 @@ use crate::db::{JobHistory, Store, StoreAccess};
 use crate::disk::{issue_number, real_dir, Inventory};
 use crate::host::anvil::AnvilHost;
 use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
+use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
@@ -993,9 +994,12 @@ pub struct JobStatus {
     pub last_run_at: Option<i64>,
     pub next_run_at: i64,
     pub due: bool,
-    /// One of `"running"`, `"ok"`, `"error"`, `"skipped"`, or `"never"`.
+    /// One of `"running"`, `"ok"`, `"error"`, `"skipped"`, or `"never"`, plus `"failed"` for a red run with `source` `"mirror"`.
     pub status: String,
     pub last_summary: Option<String>,
+    /// `"mirror"` when the last run is a nightly observed on a watched GitHub mirror; absent for local runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub skip_reason: Option<String>,
     pub active_lane: Option<String>,
     pub open_issue: Option<u64>,
@@ -1557,6 +1561,21 @@ struct JobStatusCtx<'a> {
     now: i64,
 }
 
+fn classify_unconfirmed_lane(lane: Option<&LaneInfo>, summary: Option<String>) -> LatestJobRun {
+    match lane {
+        Some(finished) => classify_finished_lane(finished, summary),
+        None => LatestJobRun {
+            status: "error",
+            summary: Some(match summary {
+                Some(name) => format!("lane {name} ended without confirmation"),
+                None => "job lane ended without confirmation".into(),
+            }),
+            skip_reason: None,
+            awaiting_lane_end: false,
+        },
+    }
+}
+
 fn build_job_status(
     info: JobInfo,
     evs: &[&EventRecord],
@@ -1569,18 +1588,7 @@ fn build_job_status(
     let active_lane = lane.filter(|l| l.is_live()).map(|l| l.name.clone());
     let is_running = active_lane.is_some() || ctx.running_jobs.contains(&(info.repo.clone(), info.job.clone()));
     let latest = match latest {
-        Some(l) if !is_running && l.awaiting_lane_end => match lane {
-            Some(finished) => Some(classify_finished_lane(finished, l.summary)),
-            None => Some(LatestJobRun {
-                status: "error",
-                summary: Some(match l.summary {
-                    Some(name) => format!("lane {name} ended without confirmation"),
-                    None => "job lane ended without confirmation".into(),
-                }),
-                skip_reason: None,
-                awaiting_lane_end: false,
-            }),
-        },
+        Some(l) if !is_running && l.awaiting_lane_end => Some(classify_unconfirmed_lane(lane, l.summary)),
         other => other,
     };
     let (schedule_due, next_run_at) = next_job_run(info.ratchet, info.interval_secs, &hist, ctx.now);
@@ -1622,11 +1630,26 @@ fn build_job_status(
         due,
         status: status.to_string(),
         last_summary,
+        source: None,
         skip_reason,
         active_lane,
         open_issue,
         metrics,
     }
+}
+
+fn apply_remote_nightly(status: &mut JobStatus, local: &[&EventRecord], remote: Option<RemoteNightly>) {
+    let Some(run) = remote else {
+        return;
+    };
+    if status.status == "running" || local.iter().any(|e| e.ts > run.run_at) {
+        return;
+    }
+    status.last_run_at = Some(run.run_at);
+    status.status = run.status.to_string();
+    status.last_summary = Some(run.summary);
+    status.source = Some("mirror".to_string());
+    status.skip_reason = None;
 }
 
 pub(crate) fn jobs_status_at(
@@ -1659,7 +1682,7 @@ pub(crate) fn jobs_status_at(
         let repo_jobs = jobs_by_repo.remove(&rname).unwrap_or_default();
         let kind_strings: Vec<String> = repo_jobs.iter().map(|j| format!("job-{}", j.job)).collect();
         let mut kind_refs: Vec<&str> = kind_strings.iter().map(String::as_str).collect();
-        kind_refs.push("lane-ended");
+        kind_refs.extend(["lane-ended", nightly::RUN]);
         let job_events = store.events_of_kinds(&rname, &kind_refs)?;
         let mut events_by_kind: HashMap<&str, Vec<&EventRecord>> = HashMap::new();
         let mut ended_by_job: HashMap<String, Vec<&EventRecord>> = HashMap::new();
@@ -1689,7 +1712,12 @@ pub(crate) fn jobs_status_at(
             let evs = events_by_kind.get(ev_kind.as_str()).map_or(&[][..], Vec::as_slice);
             let ended_evs = ended_by_job.get(&info.job).map_or(&[][..], Vec::as_slice);
             let rstate = info.ratchet.then(|| ratchet_state.get(&info.job)).flatten();
-            out.push(build_job_status(info, evs, ended_evs, rstate, &ctx));
+            let remote = (info.job == NIGHTLY_JOB_NAME && !rcfg.local_nightly)
+                .then(|| nightly::latest(rcfg, events_by_kind.get(nightly::RUN).map_or(&[][..], Vec::as_slice)))
+                .flatten();
+            let mut status = build_job_status(info, evs, ended_evs, rstate, &ctx);
+            apply_remote_nightly(&mut status, evs, remote);
+            out.push(status);
         }
     }
     Ok(out)

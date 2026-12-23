@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `GET /api/v1/jobs` shows the latest nightly run seen on a watched GitHub mirror when `local_nightly` is off, with
+  `source` set to `mirror` (#275).
 - Each agent lane gets a private `TMPDIR` that Drover removes when the lane ends. Housekeeping prunes directories
   whose lane is gone. Set `TMPDIR` in `[repo.<name>.env]` to opt out (#269).
 
