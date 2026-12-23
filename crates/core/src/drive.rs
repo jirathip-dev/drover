@@ -775,20 +775,6 @@ const FINISH_TURN: &str =
      command's time limit, poll it until it finishes. Never end the turn to wait for a background task: Drover treats \
      an ended turn as finished work and may close the lane before you push.";
 
-fn fix_handoff(branch: &str, integration: &str) -> String {
-    let body = pr_body::LANE_BODY;
-    let check = crate::needs::gatekeeper_check_cmd();
-    format!(
-        "Commit and push to `{branch}`. Before finishing, check the exact pushed HEAD.\n\
-         Update the full PR body in `{body}` with the current SHA (`git rev-parse HEAD`) and test evidence. \
-         Preserve the issue link and human summary. Leave this file uncommitted for Drover to publish before checks.\n\
-         Run the repo's check command. For Gatekeeper use `GATEKEEPER_HEAD=$(git rev-parse HEAD) \
-         {check} --base origin/{integration} --pr-body {body}`. Fix failures locally, including \
-         core/duplication, rust/complexity, core/test-health and core/pr-body. After any new push, refresh \
-         the SHA and rerun checks until green. {FINISH_TURN} Report the final SHA and results, or the exact blocker."
-    )
-}
-
 fn review_guidance(round: u32, max_rounds: u32) -> String {
     let scope = if round >= 5 {
         "Convergence mode. Emit `VERDICT: FAIL` only for P0/P1 blockers (correctness bugs, security \
@@ -3754,7 +3740,7 @@ pub(crate) fn drive_repo_with_context(
                     entry.issue,
                     owner_notes_section(entry),
                     ctx.conventions("fix", &cwd),
-                    fix_handoff(&branch, &cfg.integration),
+                    fix_check::handoff(cfg, entry, pr_number, &branch, &cwd),
                 );
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
@@ -3776,6 +3762,7 @@ pub(crate) fn drive_repo_with_context(
                         e.head_sha = Some(head_sha.clone());
                         e.last_verdict = None;
                         e.workflow.verify = None;
+                        e.workflow.start_fix_round();
                         e.workflow.update_conflict = None;
                         if let Some(mark) = e.workflow.batch_mark.as_mut() {
                             mark.failed = None;
@@ -3964,7 +3951,7 @@ pub(crate) fn drive_repo_with_context(
                         entry.issue,
                         cfg.integration,
                         ctx.conventions("fix", &cwd),
-                        fix_handoff(&branch, &cfg.integration),
+                        fix_check::handoff(cfg, entry, pr_number, &branch, &cwd),
                     );
                     let req = SpawnRequest {
                         expected_stage: loaded_stage,
@@ -3982,6 +3969,7 @@ pub(crate) fn drive_repo_with_context(
                         &done_issues,
                         |e| {
                             e.round += 1;
+                            e.workflow.start_fix_round();
                             e.waiting = Some("merge conflict — rebasing".into());
                             e.last_verdict = None;
                             e.workflow.heavy_bypasses = 0;
@@ -4113,6 +4101,7 @@ fn file_har_findings_for_drive(
 
 pub(crate) mod batch;
 pub(crate) mod checks;
+mod fix_check;
 mod landing;
 mod pr_body;
 mod remote;

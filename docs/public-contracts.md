@@ -229,6 +229,11 @@ Strictly match an OPEN same-repo PR to an issue:
   round. The fix round clears `failed`.
 - `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
   and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+- `WorkflowState::failed_check` holds the gates the last official check of one PR failed and how many fix rounds in a row
+  failed it. A pass clears it, another PR starts over, and a round counts once however often its check is repeated.
+- `failed_gates` on `checks-fail` and `batch-checks-fail` comes from the Gatekeeper report of that run only. The old
+  report is removed before each run. A missing or unreadable report, or a failure outside the gates such as a ratchet,
+  gives an empty list and never changes the result.
 - Batch branches and PRs titled `MERGED via #` are never adopted, and are not listed as external PRs.
 
 - `Batch::good` and `Batch::bad` count members from the front: the first `good` passed together, the first `bad`

@@ -374,6 +374,8 @@ pub struct WorkflowState {
     pub failed_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_input: Option<FailedInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_check: Option<FailedCheck>,
     /// Check runners that could not finish this head's check, each left out until its time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_skips: Vec<RunnerSkip>,
@@ -450,6 +452,14 @@ pub struct RemotePass {
     pub left: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FailedCheck {
+    pub(crate) pr: u64,
+    pub(crate) gates: Vec<String>,
+    pub(crate) fix_rounds: u32,
+    round_counted: bool,
+}
+
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
@@ -458,6 +468,23 @@ impl WorkflowState {
     pub(crate) fn forget_runners(&mut self) {
         self.runner_skips.clear();
         self.remote_pass = None;
+    }
+
+    pub(crate) fn record_failed_check(&mut self, pr: u64, round: u32, gates: &[String]) {
+        let mut failed = self.failed_check.take().filter(|f| f.pr == pr).unwrap_or_default();
+        failed.pr = pr;
+        failed.gates = gates.to_vec();
+        if round > 0 && !failed.round_counted {
+            failed.fix_rounds = failed.fix_rounds.saturating_add(1);
+            failed.round_counted = true;
+        }
+        self.failed_check = Some(failed);
+    }
+
+    pub(crate) fn start_fix_round(&mut self) {
+        if let Some(failed) = self.failed_check.as_mut() {
+            failed.round_counted = false;
+        }
     }
 
     pub(crate) fn failed_own_check(&self, pr: &HostPr) -> bool {

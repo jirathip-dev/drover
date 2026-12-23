@@ -20,7 +20,7 @@ use std::time::Duration;
 
 mod outgoing;
 
-const REPORT: &str = "target/gatekeeper/report.json";
+pub(super) const REPORT: &str = "target/gatekeeper/report.json";
 const RECEIPT: &str = "target/gatekeeper/drover-run.json";
 const STATUS: &str = "target/gatekeeper/drover-runner.status";
 const BODY_ENV: &str = "DROVER_PR_BODY";
@@ -42,7 +42,7 @@ exit "$code"
 "#;
 
 pub(super) enum Finished {
-    Red(String, Option<RemotePass>),
+    Red(String, Vec<String>, Option<RemotePass>),
     Passed(RemotePass, String),
 }
 
@@ -64,7 +64,7 @@ struct Plan {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Judged {
-    red: bool,
+    failed: Vec<String>,
     passed: Vec<String>,
     left: Vec<String>,
 }
@@ -90,10 +90,7 @@ impl Plan {
                 .pointer("/gate/id")
                 .and_then(Value::as_str)
                 .context("unnamed gate")?;
-            ensure!(
-                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
-                "unexpected gate name"
-            );
+            ensure!(is_gate_id(id), "unexpected gate name");
             gates.insert(id.to_string(), row.get("decision") == Some(&json!("run")));
         }
         ensure!(!gates.is_empty(), "Gatekeeper plans no gate");
@@ -121,7 +118,7 @@ impl Plan {
             failed |= matches!(seen, Seen::Red | Seen::WrongHost);
             match seen {
                 _ if id == HYGIENE => {}
-                Seen::Red => judged.red = true,
+                Seen::Red => judged.failed.push(id.into()),
                 Seen::Passed => judged.passed.push(id.into()),
                 Seen::WrongHost | Seen::After => judged.left.push(id.into()),
                 Seen::NotRun => {}
@@ -133,7 +130,11 @@ impl Plan {
     }
 }
 
-fn rows(doc: &Value) -> Result<impl Iterator<Item = &Value>> {
+pub(super) fn is_gate_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+}
+
+pub(super) fn rows(doc: &Value) -> Result<impl Iterator<Item = &Value>> {
     let jobs = doc
         .get("jobs")
         .and_then(Value::as_array)
@@ -186,14 +187,14 @@ fn ran_on(status: &str) -> Result<(String, i64)> {
     Ok((machine.into(), fact("exit").context("no exit code")?.parse()?))
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub(super) fn remove(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
 }
 
-fn read_json(path: &Path, what: &str) -> Result<Value> {
+pub(super) fn read_json(path: &Path, what: &str) -> Result<Value> {
     let raw = std::fs::read(path).with_context(|| format!("no {what} came back"))?;
     serde_json::from_slice(&raw).with_context(|| format!("the {what} is cut short"))
 }
@@ -224,7 +225,7 @@ impl Remote<'_> {
                 .run_checks_limited(cwd, &gate, &env, None, Some(self.clock.left()?))?;
             if !ok {
                 let tail = format!("{tail}\n{HYGIENE} failed on this host, nothing was sent");
-                return Ok(Finished::Red(tail, None));
+                return Ok(Finished::Red(tail, vec![HYGIENE.into()], None));
             }
             here.push(HYGIENE.to_string());
         }
@@ -232,7 +233,8 @@ impl Remote<'_> {
         let mut retries = self.cfg.ci_flaky_retries;
         loop {
             let (judged, machine, tail) = self.once(&plan, &dir.canonicalize()?)?;
-            if judged.red && retries > 0 {
+            let red = !judged.failed.is_empty();
+            if red && retries > 0 {
                 retries = retries.saturating_sub(1);
                 continue;
             }
@@ -244,10 +246,10 @@ impl Remote<'_> {
                 body_digest: super::pr_body::digest(&self.check.body),
                 passed: judged.passed,
                 here,
-                left: if judged.red { Vec::new() } else { judged.left },
+                left: if red { Vec::new() } else { judged.left },
             };
-            return Ok(if judged.red {
-                Finished::Red(tail, Some(pass))
+            return Ok(if red {
+                Finished::Red(tail, judged.failed, Some(pass))
             } else {
                 Finished::Passed(pass, tail)
             });

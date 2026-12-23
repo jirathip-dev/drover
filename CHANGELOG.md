@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `light_fix_checks` under `[repo.<name>]` lets fix lanes of a Gatekeeper repo rerun only the failed gates, the core
+  gates and related tests, and leaves the full check to the official run. After two failed fix rounds in a row the
+  lane runs the full check once. Off by default. `checks-fail` events now list `failed_gates`. See
+  [light checks](docs/configuration.md#light-checks-in-fix-lanes) (#300).
 - The macOS binary of `build-<sha7>` and `v0.x.y` releases is signed with a Developer ID certificate (identifier
   `drover`, hardened runtime) and notarized before `SHA256SUMS` is made. A failure publishes nothing. `staging`
   prereleases stay unsigned (see [contributing](CONTRIBUTING.md#signing-the-macos-binary), #302).

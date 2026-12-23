@@ -38,6 +38,7 @@ fn batch(size: u64) -> Batch {
         errors: 0,
         retry_at: 0,
         tree_checked: false,
+        failed_gates: vec![],
     }
 }
 
@@ -727,6 +728,28 @@ fn a_split_keeps_the_worker_and_its_progress_until_it_ends() -> Result<()> {
     let kinds = order(&rig)?;
     let solo = kinds.iter().position(|k| k == "checks-started");
     assert!(solo > kinds.iter().position(|k| k == "batch-landed"), "{kinds:?}");
+    Ok(())
+}
+
+#[test]
+fn a_batch_hands_its_failed_gates_to_the_culprits_fix_lane() -> Result<()> {
+    let report = r#"{"jobs":[{"gates":[{"id":"rust/test","outcome":{"failed":{"exit":1}}}]}]}"#;
+    let gate =
+        format!("{GATE} || {{ mkdir -p target/gatekeeper; echo '{report}' >target/gatekeeper/report.json; false; }}");
+    let rig = Rig::new(Some(4), &gate)?;
+    let good = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    let bad = rig.reviewed("bad.txt", "x")?;
+    rig.daemon_times(5)?;
+    rig.assert_landed(&good)?;
+    let events = rig.events()?;
+    let red = events.iter().find(|e| e.kind == "batch-checks-fail");
+    let gates = serde_json::json!(["rust/test"]);
+    assert_eq!(red.map(|e| &e.data["failed_gates"]), Some(&gates));
+    let kept = rig.entry(bad)?.workflow.failed_check;
+    assert_eq!(
+        kept.map(|f| (f.gates, f.fix_rounds)),
+        Some((vec!["rust/test".into()], 0))
+    );
     Ok(())
 }
 

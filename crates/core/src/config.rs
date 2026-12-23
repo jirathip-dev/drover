@@ -570,6 +570,9 @@ pub struct RepoConfig {
     pub nightly_cmd: Option<String>,
     #[serde(default = "default_flaky_retries")]
     pub ci_flaky_retries: u32,
+    /// Fix lanes of a Gatekeeper repo rerun the failed gates, the core gates and related tests, not the full check (default: off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light_fix_checks: bool,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
@@ -654,6 +657,7 @@ impl Default for RepoConfig {
             local_nightly: false,
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
+            light_fix_checks: false,
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
             ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),

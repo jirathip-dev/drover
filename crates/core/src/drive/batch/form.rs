@@ -192,6 +192,7 @@ impl BatchCtx<'_> {
             errors: 0,
             retry_at: 0,
             tree_checked: false,
+            failed_gates: Vec::new(),
             members: stack.members.clone(),
         };
         self.save_new(&batch, &stack)?;

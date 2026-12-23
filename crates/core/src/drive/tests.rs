@@ -380,7 +380,9 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
             );
         }
     }
-    let handoff = super::fix_handoff("drover/issue-155", "staging");
+    let cfg = crate::config::RepoConfig::default();
+    let queued = entry(IssueStage::Fix);
+    let handoff = super::fix_check::handoff(&cfg, &queued, 1, "drover/issue-155", std::path::Path::new("/nowhere"));
     let gk_check = crate::needs::gatekeeper_check_cmd();
     let pr_body_flag = format!("--pr-body {}", crate::needs::path(crate::needs::Need::PrBody));
     for required in [
@@ -394,6 +396,68 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
     ] {
         assert!(handoff.contains(required), "missing {required} in {handoff}");
     }
+}
+
+fn light_handoff(check_cmd: &str, light: bool, queued: &QueueEntry) -> String {
+    let cfg = crate::config::RepoConfig {
+        check_cmd: Some(check_cmd.into()),
+        light_fix_checks: light,
+        ..Default::default()
+    };
+    super::fix_check::handoff(&cfg, queued, 7, "drover/issue-12", std::path::Path::new("/nowhere"))
+}
+
+#[test]
+fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
+    let wrapper = &crate::needs::gatekeeper_check_cmd();
+    let body = crate::needs::path(crate::needs::Need::PrBody);
+    let full = format!("{wrapper} --base origin/staging");
+    let mut queued = entry(IssueStage::Fix);
+    let off = light_handoff(wrapper, false, &queued);
+    assert!(off.contains(&full) && !off.contains("--pack core"), "{off}");
+    assert_eq!(light_handoff("just check", true, &queued), off, "no Gatekeeper");
+
+    let unnamed = light_handoff(wrapper, true, &queued);
+    assert!(unnamed.contains("No failed gate is on record"), "{unnamed}");
+    assert!(!unnamed.contains("--gate"), "{unnamed}");
+
+    let gates = ["core/pr-body".to_string(), "rust/test".to_string()];
+    queued.workflow.record_failed_check(7, 1, &gates);
+    assert_eq!(light_handoff(wrapper, false, &queued), off, "setting off");
+    let named = light_handoff(wrapper, true, &queued);
+    for tool in ["core/pr-body", "rust/test"].map(|g| format!("{wrapper} --gate '{g}' --base origin/staging")) {
+        assert!(named.contains(&tool), "missing {tool} in {named}");
+    }
+    for light in [&unnamed, &named] {
+        assert!(light.contains(&format!("{wrapper} --pack core --base origin/staging --pr-body {body}")));
+        assert!(light.contains("Tests related to your change") && light.contains(super::FINISH_TURN));
+        assert!(!light.contains(&full), "{light}");
+    }
+    assert!(light_handoff("gatekeeper check", true, &queued).contains("HEAD) gatekeeper check --pack core"));
+}
+
+#[test]
+fn the_full_check_returns_after_two_failed_fix_rounds_in_a_row() {
+    let wrapper = crate::needs::gatekeeper_check_cmd();
+    let ask = format!("run the full check once: `GATEKEEPER_HEAD=$(git rev-parse HEAD) {wrapper} --base");
+    let asks_full = |queued: &QueueEntry| light_handoff(&wrapper, true, queued).contains(&ask);
+    let mut queued = entry(IssueStage::Fix);
+    let steps = [(0, false), (1, false), (1, false), (2, true), (3, true)];
+    let mut last = 0;
+    for (round, full) in steps {
+        if round != last {
+            queued.workflow.start_fix_round();
+        }
+        last = round;
+        queued.workflow.record_failed_check(7, round, &[]);
+        assert_eq!(asks_full(&queued), full, "round {round}");
+    }
+    queued.workflow.start_fix_round();
+    queued.workflow.record_failed_check(8, 1, &[]);
+    assert!(!asks_full(&queued), "another PR's failures do not count");
+    queued.workflow.start_fix_round();
+    queued.workflow.record_failed_check(7, 1, &[]);
+    assert!(!asks_full(&queued), "a new PR starts over");
 }
 
 #[test]

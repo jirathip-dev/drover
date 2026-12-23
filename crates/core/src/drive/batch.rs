@@ -5,11 +5,9 @@ mod tree;
 pub(crate) use form::Pool;
 pub(crate) use tree::{BatchTree, DIR};
 
-use super::checks::{gate_invocation, Reservation, Work, WORKER_WAIT};
-use super::{
-    pr_body, record_failed_head, record_findings, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost,
-    WorktreeManager,
-};
+use super::checks::{gate_invocation, record_failure, Reservation, Work, WORKER_WAIT};
+use super::fix_check::Report;
+use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
 use crate::check_runner::Runner;
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
@@ -68,6 +66,8 @@ pub(crate) struct Batch {
     good: usize,
     bad: Option<usize>,
     log: String,
+    #[serde(default)]
+    failed_gates: Vec<String>,
     pr: Option<u64>,
     errors: u32,
     retry_at: i64,
@@ -252,7 +252,7 @@ pub(crate) struct BatchCheck {
 
 pub(crate) enum Verdict {
     Green,
-    Red(String),
+    Red(String, Vec<String>),
     HostError(String),
 }
 
@@ -260,7 +260,7 @@ impl Verdict {
     fn word(&self) -> &'static str {
         match self {
             Self::Green => "passed",
-            Self::Red(_) => "failed",
+            Self::Red(..) => "failed",
             Self::HostError(_) => "hit a host error",
         }
     }
@@ -338,8 +338,10 @@ impl BatchCheck {
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let clock = self.runner.limit().map(Clock::start);
         let mut tail = String::new();
+        let mut failed = Vec::new();
         for _ in 0..=cfg.ci_flaky_retries.max(1) {
             let left = clock.as_ref().map(Clock::left).transpose()?;
+            let report = Report::before(&self.cwd);
             let run = tree.check(&self.cwd, &self.command, &env, lease, left)?;
             if run.code == Some(0) {
                 return Ok(Some(Verdict::Green));
@@ -348,8 +350,9 @@ impl BatchCheck {
                 return Ok(Some(Verdict::HostError(cfg.scrub(&fault))));
             }
             tail = run.tail;
+            failed = report.failed_gates(cfg);
         }
-        Ok(Some(Verdict::Red(cfg.scrub(&tail))))
+        Ok(Some(Verdict::Red(cfg.scrub(&tail), failed)))
     }
 
     pub(crate) fn defer_capacity(&self, store: StoreAccess<'_>) -> Result<()> {
@@ -379,9 +382,13 @@ impl BatchCheck {
                         batch.settled_check(s)?;
                         ("batch-checks-pass", "of", json!(batch.members.len()))
                     }
-                    Verdict::Red(tail) => {
+                    Verdict::Red(tail, failed) => {
                         batch.bad = Some(self.count);
                         batch.log.clone_from(&tail);
+                        if let Some(fields) = data.as_object_mut() {
+                            fields.insert("failed_gates".into(), json!(failed));
+                        }
+                        batch.failed_gates = failed;
                         batch.settled_check(s)?;
                         ("batch-checks-fail", "tail", json!(tail))
                     }
@@ -685,8 +692,7 @@ impl BatchCtx<'_> {
                     failed: Some(id.clone()),
                 });
                 e.waiting = Some(format!("checks failed in batch {id}"));
-                record_failed_head(e, &culprit.head);
-                record_findings(e, Some(&culprit.head), &findings);
+                record_failure(e, culprit.pr, &culprit.head, &findings, &batch.failed_gates);
             })?;
             self.event(
                 s,

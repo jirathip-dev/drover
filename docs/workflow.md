@@ -124,7 +124,8 @@ flowchart TD
 ```
 
 - **The lane's own check** lets the lane find and fix failures while it still has the work in hand. Drover does not
-  count it.
+  count it. A repo can make it a short one for fix lanes.
+  See [light checks](configuration.md#light-checks-in-fix-lanes).
 - **The official check** is the run Drover starts itself, on its own host or on another check runner. The result is
   recorded as `drover/checks` on that one commit, so a new commit needs a new run. For a batch, that commit is the
   combined one.
@@ -133,7 +134,7 @@ flowchart TD
 - **The mirror's own CI** runs on the merged commit, on the mirror's host. It can hold back a promotion or a release,
   but it cannot undo the merge.
 
-The full check runs twice because the two runs answer different questions. The lane's run is a claim: it may have
+By default the full check runs twice, because the two runs answer different questions. The lane's run is a claim: it may have
 covered an earlier commit or files that were never pushed. The official run is the proof, started by Drover on
 exactly the commit it will merge.
 

@@ -262,17 +262,20 @@ impl Rig {
     }
 
     pub(super) fn gate_wants_body(&mut self, text: &str) -> Result<()> {
+        let runs = self.dir.join("runs").display().to_string();
+        self.gate_script(&format!(
+            "#!/bin/sh\necho run >> '{runs}'\nwhile [ \"$1\" != --pr-body ]; do shift; done\ngrep -q '{text}' \"$2\"\n"
+        ))
+    }
+
+    pub(super) fn gate_script(&mut self, script: &str) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let run = crate::needs::path(crate::needs::Need::GatekeeperRun);
         let file = self.dir.join("src").join(run);
         std::fs::create_dir_all(file.parent().ok_or_else(|| anyhow!("no gate dir"))?)?;
         std::fs::write(&file, "")?;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
-        let runs = self.dir.join("runs").display().to_string();
-        let script = format!(
-            "#!/bin/sh\necho run >> '{runs}'\nwhile [ \"$1\" != --pr-body ]; do shift; done\ngrep -q '{text}' \"$2\"\n"
-        );
-        self.commit("origin/staging", "staging", run, &script)?;
+        self.commit("origin/staging", "staging", run, script)?;
         self.repo_mut()?.check_cmd = Some(crate::needs::gatekeeper_check_cmd());
         self.restart()
     }

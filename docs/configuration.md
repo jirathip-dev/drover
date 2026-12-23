@@ -141,6 +141,35 @@ until it ends, and only then can the check start again. The daemon does not wait
 remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
 now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
 
+## Light checks in fix lanes
+
+By default a fix lane runs the repo's full check before it finishes, and the official check then runs it again. A
+repo can leave the full run to the official check:
+
+```toml
+[repo.my-repo]
+light_fix_checks = true   # default false
+```
+
+A fix lane then runs, on the exact commit it pushed:
+
+1. Each gate that failed in the last official check, on its own.
+2. The core gates (`--pack core`), which take seconds and include `core/pr-body`.
+3. Tests related to its change, with the repo's own quick command if its instructions name one.
+
+**Two failed fix rounds in a row.** When the official check has failed on two fix rounds of the same PR with no pass
+in between, each later fix lane also runs the full check once, until the official check passes.
+
+**What does not change.** `drover/checks` on the exact commit still decides the merge, and a lane's own check never
+counts for it. A repo whose `check_cmd` does not start with `./.gatekeeper/run check` or `gatekeeper check` keeps the
+full check. A `DROVER_PRIVATE_NAMES=…` prefix that repeats the repo's `private_names` is fine.
+
+**Before you turn it on.** The official check reuses gate results from lanes, so without them it has more to run. Give
+the repo a [remote check runner](#check-runners) or more than one local slot first. Start with one repo and restart the
+daemon after the edit. For a few days compare its failure rate, fix rounds per PR and host load with the days before.
+`checks-fail` and `batch-checks-fail` events list the gates that failed in `failed_gates`, which is empty when no gate
+was named. Turn the setting off again if fix rounds rise.
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays

@@ -456,6 +456,7 @@ fn a_remote_red_uses_a_fix_round_and_a_private_name_never_leaves() -> Result<()>
         red["gates"],
         serde_json::json!({"remote": ["swift/test"], "here": ["core/hygiene"]})
     );
+    assert_eq!(red["failed_gates"], serde_json::json!(["core/pin"]));
     assert_eq!(
         r.count("here check --base origin/staging --pr-body target/gatekeeper/pr-body.md --gate core/hygiene")?,
         1
@@ -467,6 +468,10 @@ fn a_remote_red_uses_a_fix_round_and_a_private_name_never_leaves() -> Result<()>
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Fail));
     assert_eq!(r.count("runners")?, 0);
+    assert_eq!(
+        r.event("checks-fail")?.data["failed_gates"],
+        serde_json::json!(["core/hygiene"])
+    );
 
     let r = Rig::new("runner-name", "pass", |_| {})?;
     let (issue, head) = r.pr("for Quillmoor")?;
