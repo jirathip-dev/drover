@@ -171,7 +171,7 @@ batch_max = 4   # most PRs in one batch; unset or 1 checks and lands every PR al
 remote runner is first in its `check_runners` list. A batch is always checked on this host.
 
 **Order.** With `batch_max` above 1, each PR is reviewed (and verified, when that role is on) at its own head
-before its first check. A PR body the lane left in `.drover/pr-body.md` is published before the review starts, so the
+before its first check. A PR body the lane left in its checkout is published before the review starts, so the
 reviewer reads the current one. Overlap holds and the update before review work as they do without batches.
 A PR that failed its own check is the exception: at that head the check runs again before the next review, and the PR
 joins no batch. A flaky failure can then clear, and a second one with nothing changed asks the owner.

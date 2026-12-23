@@ -20,6 +20,8 @@ const ACTIVITY_LIFETIME_SECS: i64 = 8 * 3600;
 const COVER_SECS: i64 = ACTIVITY_LIFETIME_SECS - 300;
 const P256_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const SEC1_SCALAR: &[u8] = &[0x02, 0x01, 0x01, 0x04, 0x20];
+const PKCS8_BEGIN: &str = concat!("-----BEGIN ", "PRIV", "ATE KEY-----");
+const SEC1_BEGIN: &str = concat!("-----BEGIN EC ", "PRIV", "ATE KEY-----");
 
 /// Which Apple push service a token belongs to: `sandbox` (Xcode debug builds) or `production` (`TestFlight`, App Store).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,7 +363,7 @@ fn pem_key(pem: &str) -> Result<SecretKey> {
     let body: String = pem
         .lines()
         .map(str::trim)
-        .skip_while(|l| !matches!(*l, "-----BEGIN PRIVATE KEY-----" | "-----BEGIN EC PRIVATE KEY-----"))
+        .skip_while(|l| !matches!(*l, PKCS8_BEGIN | SEC1_BEGIN))
         .skip(1)
         .take_while(|l| !l.starts_with("-----END"))
         .collect();

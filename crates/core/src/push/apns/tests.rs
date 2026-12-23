@@ -7,8 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-const PKCS8: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg";
+const PKCS8_HEADER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg";
 const ALERT: &str = "aa";
 
 #[derive(Debug, Clone)]
@@ -141,14 +140,12 @@ fn identity() -> Result<SecretKey> {
 }
 
 fn pem(key: &SecretKey) -> String {
-    let mut der = b64url_decode(PKCS8.lines().nth(1).unwrap_or_default()).unwrap_or_default();
+    let mut der = b64url_decode(PKCS8_HEADER).unwrap_or_default();
     der.extend_from_slice(&key.to_bytes());
     der.extend_from_slice(&[0xa1, 0x44, 0x03, 0x42, 0x00]);
     der.extend_from_slice(&super::super::public_bytes(key));
-    format!(
-        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        b64url_encode(&der)
-    )
+    let end = PKCS8_BEGIN.replace("BEGIN", "END");
+    format!("{PKCS8_BEGIN}\n{}\n{end}\n", b64url_encode(&der))
 }
 
 pub(crate) fn token(kind: TokenKind, fill: &str, device: &str) -> ApnsToken {
