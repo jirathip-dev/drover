@@ -652,8 +652,16 @@ impl Check {
     ) -> Result<bool> {
         let part = self.part();
         if !outcome.network_findings.is_empty() {
-            let delivered =
-                file_har_findings_for_drive(part.repo, cfg, store, host, &outcome.network_findings, actor, report);
+            let delivered = file_har_findings_for_drive(
+                part.repo,
+                cfg,
+                store,
+                host,
+                &outcome.network_findings,
+                actor,
+                report,
+                opened,
+            );
             if let Some(base) = outcome.network_base_sha.as_deref() {
                 store.with(|s| {
                     crate::ratchet::store::record_network_findings_delivered(

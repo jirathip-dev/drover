@@ -2431,6 +2431,7 @@ fn main() -> Result<()> {
     }
 
     pushes.drain_apns();
+    pushes.drain_webhooks();
     Ok(())
 }
 

@@ -110,7 +110,13 @@ impl Watch<'_> {
         u64::try_from(self.now).unwrap_or(0)
     }
 
-    fn harvest_verify_if_needed(&self, entry: &QueueEntry, lane: &LaneInfo, report: &mut DriveReport) {
+    fn harvest_verify_if_needed(
+        &self,
+        entry: &QueueEntry,
+        lane: &LaneInfo,
+        report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
+    ) {
         if (entry.stage == crate::model::IssueStage::Verify
             || lane.role.as_deref() == Some("verify")
             || lane.name.ends_with("-verify"))
@@ -124,13 +130,20 @@ impl Watch<'_> {
                 std::path::Path::new(&lane.cwd),
                 self.actor,
                 report,
+                opened_asks,
             );
         }
     }
 
-    fn release(&self, entry: &mut QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> Result<()> {
+    fn release(
+        &self,
+        entry: &mut QueueEntry,
+        lane: &LaneInfo,
+        report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
+    ) -> Result<()> {
         drop(self.lanes.close_lane(&lane.name));
-        self.harvest_verify_if_needed(entry, lane, report);
+        self.harvest_verify_if_needed(entry, lane, report, opened_asks);
         entry.yield_to_claim();
         entry.lane = None;
         entry.waiting = None;
@@ -144,6 +157,7 @@ impl Watch<'_> {
         lane: &LaneInfo,
         listed: &mut BTreeMap<String, Option<Vec<AccountInfo>>>,
         report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
     ) -> Result<bool> {
         let fallback_agent = if matches!(lane.role.as_deref(), Some("review" | "verify")) {
             self.cfg.review_agent.as_deref().unwrap_or(&self.cfg.agent)
@@ -173,7 +187,7 @@ impl Watch<'_> {
             s.set_active_account(&provider, &to)?;
             s.lane_watch_forget(&lane.name)
         })?;
-        self.release(entry, lane, report)?;
+        self.release(entry, lane, report, opened_asks)?;
         self.store.with(|s| {
             s.append_event(
                 self.repo_name,
@@ -203,7 +217,7 @@ impl Watch<'_> {
     ) -> Result<()> {
         let (issue, repo) = (entry.issue, self.repo_name);
         drop(self.lanes.close_lane(&lane.name));
-        self.harvest_verify_if_needed(entry, lane, report);
+        self.harvest_verify_if_needed(entry, lane, report, opened_asks);
         entry.lane = None;
         entry.updated_at = self.now;
         let prompt = format!(
@@ -267,7 +281,7 @@ impl Watch<'_> {
             }
             StallStep::Respawn | StallStep::Escalate if entry.has_claim() => {
                 self.store.with(|s| s.lane_watch_forget(&lane.name))?;
-                self.release(entry, lane, report)?;
+                self.release(entry, lane, report, opened_asks)?;
                 report.actions.push(format!(
                     "{repo}#{issue}: lane {} silent {silent_secs}s on a claimed issue, closed",
                     lane.name
@@ -282,7 +296,7 @@ impl Watch<'_> {
                     head: entry.head_sha.clone(),
                     respawns,
                 });
-                self.release(entry, lane, report)?;
+                self.release(entry, lane, report, opened_asks)?;
                 report.actions.push(format!(
                     "{repo}#{issue}: lane {} silent {silent_secs}s after a nudge, closed for respawn {respawns}/{}",
                     lane.name, self.cfg.max_rounds
@@ -324,7 +338,7 @@ pub(crate) fn watch_lanes(
             continue;
         };
         if lane.state == "rate-limited" {
-            w.rotate(entry, &lane, &mut listed, report)?;
+            w.rotate(entry, &lane, &mut listed, report, opened_asks)?;
             continue;
         }
         if lane.background {

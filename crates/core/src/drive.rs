@@ -36,6 +36,21 @@ pub struct DriveReport {
     pub recovery_active: bool,
     pub effective_cap: usize,
     pub in_flight: usize,
+    #[serde(skip)]
+    pub(crate) merged: Vec<Merged>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Merged {
+    pub(crate) issue: u64,
+    pub(crate) summary: String,
+}
+
+impl DriveReport {
+    fn landed(&mut self, issue: u64, summary: String) {
+        self.actions.push(summary.clone());
+        self.merged.push(Merged { issue, summary });
+    }
 }
 
 pub trait WorktreeManager: Send + Sync {
@@ -1543,7 +1558,7 @@ fn harvest_missing_lane(
 ) -> Result<()> {
     if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
         if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
-            harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report);
+            harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report, opened_asks);
         }
     }
     entry.lane = None;
@@ -2932,6 +2947,7 @@ pub(crate) fn drive_repo_with_context(
                             &PathBuf::from(&lane.cwd),
                             actor,
                             &mut report,
+                            opened_asks,
                         );
                     }
                     let out = read.unwrap_or_default();
@@ -2993,6 +3009,7 @@ pub(crate) fn drive_repo_with_context(
                             &PathBuf::from(&lane.cwd),
                             actor,
                             &mut report,
+                            opened_asks,
                         );
                     }
                     store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
@@ -4341,6 +4358,7 @@ pub(crate) fn harvest_verify_hars(
     cwd: &Path,
     actor: &str,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) {
     let dirs = crate::har::har_dirs_for_worktree(cwd);
     let analysis_cfg = match crate::ratchet::recipe::resolve(&crate::ratchet::recipe::Dir(cwd), "speed-app") {
@@ -4372,7 +4390,14 @@ pub(crate) fn harvest_verify_hars(
     }
     if !findings.is_empty() {
         drop(file_har_findings_for_drive(
-            repo_name, cfg, store, host, &findings, actor, report,
+            repo_name,
+            cfg,
+            store,
+            host,
+            &findings,
+            actor,
+            report,
+            opened_asks,
         ));
     }
 }
@@ -4385,8 +4410,10 @@ fn file_har_findings_for_drive(
     findings: &[(crate::har::HarFinding, Option<String>)],
     actor: &str,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Vec<String> {
     let res = crate::har::file_findings_best_effort_detailed(repo_name, cfg, store, host, findings, actor);
+    opened_asks.extend(res.opened);
     for err in res.errors {
         report.actions.push(format!("{repo_name}: {err}"));
     }

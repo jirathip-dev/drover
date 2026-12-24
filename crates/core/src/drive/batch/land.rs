@@ -209,13 +209,14 @@ impl BatchCtx<'_> {
             )
         })?;
         for m in &batch.members {
-            report.actions.push(format!(
-                "{}#{}: merged PR #{} ({}) into {integration} with batch PR #{number}",
-                self.repo(),
-                m.issue,
-                m.pr,
-                m.head
-            ));
+            let (repo, issue) = (self.repo(), m.issue);
+            report.landed(
+                issue,
+                format!(
+                    "{repo}#{issue}: merged PR #{} ({}) into {integration} with batch PR #{number}",
+                    m.pr, m.head
+                ),
+            );
         }
         if let Ok(anvil) = crate::host::anvil_host(self.cfg()) {
             for (remote, branch, leak_check) in mirror_targets(self.cfg()) {

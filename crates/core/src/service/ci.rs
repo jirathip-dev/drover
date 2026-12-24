@@ -343,7 +343,7 @@ impl DroverService {
             &mut DriveReport::default(),
         );
         for ask in &opened {
-            self.notify_ask(&repo, ask);
+            self.announce_ask(ask);
         }
         published.map(|()| true)
     }

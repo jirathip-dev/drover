@@ -19,7 +19,7 @@ use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, 
 use crate::schedule::{DriveBudget, Schedule};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
-use crate::webhook;
+use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -309,6 +309,7 @@ pub struct DroverService {
     cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     push_inline: bool,
+    webhooks: Arc<webhook::Sender>,
     apns: Arc<apns::Pusher>,
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
@@ -439,6 +440,7 @@ impl DroverService {
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
+            webhooks: Arc::default(),
             apns,
             drive_lock,
             maintenance: maintenance::Periodic::default(),
@@ -1559,11 +1561,20 @@ impl DroverService {
         Ok(ask)
     }
 
-    fn announce_ask(&self, ask: &AskRecord) {
-        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(ask)) {
-            webhook::dispatch(&cfg_all.webhook, "ask.opened", &ask.repo, &v);
+    pub(crate) fn announce_ask(&self, ask: &AskRecord) {
+        self.send_webhooks(&Event::ask("ask.opened", ask));
+        self.notify_ask(ask);
+    }
+
+    fn send_webhooks(&self, event: &Event<'_>) {
+        if let Ok(cfg) = self.read_cfg() {
+            self.webhooks.dispatch(&cfg.webhook, event, &self.store);
         }
-        self.notify_ask(&ask.repo, ask);
+    }
+
+    /// Finish the webhook events already being sent, waiting at most 10 seconds. Call before the process exits.
+    pub fn drain_webhooks(&self) {
+        self.webhooks.drain();
     }
 
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
@@ -1621,9 +1632,7 @@ impl DroverService {
         } else if ask.kind == crate::ci_guard::CI_EDIT_ASK_KIND {
             drop(self.with_store(|s| crate::ci_guard::apply_ci_edit_ask_answer(s, &ask, actor)));
         }
-        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
-            webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);
-        }
+        self.send_webhooks(&Event::ask("ask.answered", &ask));
         self.apns_refresh();
         self.kick(Some(&ask.repo), "ask answered");
         Ok(ask)
@@ -2049,7 +2058,7 @@ impl DroverService {
             }
         }
         for ask in &opened {
-            self.notify_ask(name, ask);
+            self.announce_ask(ask);
         }
         rep
     }
@@ -2309,22 +2318,8 @@ impl DroverService {
                 Err(e) => rep.actions.push(format!("{name}: ui_dir sync not logged: {e:#}")),
             }
         }
-        for act in &rep.actions {
-            if act.contains("merged PR #") {
-                webhook::dispatch(
-                    &cfg_all.webhook,
-                    "pr.merged",
-                    name,
-                    &serde_json::json!({ "summary": act }),
-                );
-            } else if act.contains("escalated ask") {
-                webhook::dispatch(
-                    &cfg_all.webhook,
-                    "ask.opened",
-                    name,
-                    &serde_json::json!({ "summary": act }),
-                );
-            }
+        for merged in &rep.merged {
+            self.send_webhooks(&Event::merged(name, merged));
         }
         self.push_escalation_alerts(name, &rep, listed_lanes);
         rep

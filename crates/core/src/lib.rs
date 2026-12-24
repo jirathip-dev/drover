@@ -100,6 +100,7 @@ mod tests {
     mod status_projection;
     mod stuck_merge;
     mod update;
+    mod webhook;
     mod workflow;
 
     use crate::config::{Config, ProviderKind, RepoConfig};

@@ -959,7 +959,7 @@ fn answer_ask_webhook_dispatch_is_non_blocking() -> Result<()> {
         webhook: vec![WebhookConfig {
             url: format!("http://{addr}/hook"),
             events: vec!["ask.answered".into()],
-            secret: String::new(),
+            ..WebhookConfig::default()
         }],
         ..Config::default()
     };

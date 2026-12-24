@@ -2068,8 +2068,7 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
 }
 
 #[test]
-fn harvest_verify_hars_uses_speed_app_recipe_and_holds_public_findings_once() -> anyhow::Result<()> {
-    use crate::config::{ProviderKind, RepoConfig};
+fn harvest_verify_hars_uses_speed_app_recipe() -> anyhow::Result<()> {
     use crate::db::{Store, StoreAccess};
     use crate::host::RepoHost;
 
@@ -2090,9 +2089,27 @@ fn harvest_verify_hars_uses_speed_app_recipe_and_holds_public_findings_once() ->
 
     let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
     let mut report = super::DriveReport::default();
-    super::harvest_verify_hars("demo", &cfg, StoreAccess::Direct(&store), &host, &tmp, "t", &mut report);
+    super::harvest_verify_hars(
+        "demo",
+        &cfg,
+        StoreAccess::Direct(&store),
+        &host,
+        &tmp,
+        "t",
+        &mut report,
+        &mut Vec::new(),
+    );
     assert_eq!(host.list_issues(true)?.len(), 1);
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
 
+#[test]
+fn a_held_public_finding_is_reported_and_asked_once() -> anyhow::Result<()> {
+    use crate::config::{ProviderKind, RepoConfig};
+    use crate::db::{Store, StoreAccess};
+
+    let (store, host) = (Store::open_memory()?, FakeHost::new());
     let pub_cfg = RepoConfig {
         provider: ProviderKind::Github,
         slug: "org/pub".into(),
@@ -2104,24 +2121,11 @@ fn harvest_verify_hars_uses_speed_app_recipe_and_holds_public_findings_once() ->
         .map(|f| (f, None))
         .collect();
     let (mut r1, mut r2) = (super::DriveReport::default(), super::DriveReport::default());
-    super::file_har_findings_for_drive(
-        "pub",
-        &pub_cfg,
-        StoreAccess::Direct(&store),
-        &host,
-        &findings,
-        "t",
-        &mut r1,
-    );
-    super::file_har_findings_for_drive(
-        "pub",
-        &pub_cfg,
-        StoreAccess::Direct(&store),
-        &host,
-        &findings,
-        "t",
-        &mut r2,
-    );
+    let mut opened = Vec::new();
+    let store = StoreAccess::Direct(&store);
+    for report in [&mut r1, &mut r2] {
+        super::file_har_findings_for_drive("pub", &pub_cfg, store, &host, &findings, "t", report, &mut opened);
+    }
     assert!(r1
         .actions
         .iter()
@@ -2130,8 +2134,11 @@ fn harvest_verify_hars_uses_speed_app_recipe_and_holds_public_findings_once() ->
         .actions
         .iter()
         .any(|a| a.contains("held public security HAR finding")));
-
-    drop(std::fs::remove_dir_all(&tmp));
+    assert_eq!(
+        opened.len(),
+        findings.len(),
+        "a held finding hands over its ask once: {opened:?}"
+    );
     Ok(())
 }
 

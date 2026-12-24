@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `url_file` and `secret_file` under `[[webhook]]` keep a webhook's address and secret out of `drover.toml`. If a file
+  cannot be used, nothing is sent and a `webhook-skipped` event says why. See
+  [outgoing webhooks](docs/configuration.md#outgoing-webhooks) (#351).
 - Each repo picks its host with `provider` = `anvil`, `github`, `azure` or `forgejo`. On GitHub and Azure, Drover scans
   every commit of a branch for secrets and private names before it pushes, and counts a merge only when the host confirms
   it. `drover move` copies a repo's history to another host once. See
@@ -87,6 +90,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Every new ask sends one `ask.opened` webhook with its id and kind, including asks a drive or a held HAR finding
+  raises. The webhook address no longer shows in the process list, and config errors no longer quote the faulty line,
+  which could hold a secret (#351).
 - A PR body that fails Gatekeeper's `core/pr-body` no longer costs a full check. The impl prompt states the body rules
   and gives a template, Drover runs that one gate when an impl or fix lane ends its turn and again before the full check,
   and a failure goes back to the same lane or to a small lane that corrects only the body. A body update that fails with a
@@ -159,6 +165,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Outgoing webhooks send only the event, repo, issue, ask id and ask kind. Set `full_data = true` on a `[[webhook]]` to
+  get the full record in `data` again (#351).
 - The scheduled GitHub nightly always tests `staging`, whichever branch is GitHub's default, and its job summary
   names the tested branch and commit. A manual run still tests the branch it was started on (#280).
 

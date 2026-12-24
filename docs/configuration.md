@@ -646,6 +646,39 @@ thread, never under the drive lock. A failed alert is not retried; a failed Live
 next drive. The `apns-sent` and `apns-activity` events count what was sent, started, ended and pruned, and never hold
 a token. The endpoints and the relay contract are in the [HTTP API](api.md#ios-pushes-apns).
 
+## Outgoing webhooks
+
+Drover can POST a small event to an address of yours, for example to wake an agent when an ask opens:
+
+```toml
+[[webhook]]
+url_file = "~/.config/drover/hook-url"        # or `url = "https://…"`
+secret_file = "~/.config/drover/hook-secret"  # or `secret = "…"`; without either, events are unsigned
+events = ["ask.opened", "ask.answered"]       # empty or "*" sends every event; the third is "pr.merged"
+# full_data = true                            # also send the full record, texts included (default false)
+```
+
+The default event names what happened and holds no question, answer, option or summary text. Fields that do not
+apply are left out:
+
+```json
+{"event": "ask.opened", "repo": "my-repo", "issue": 42, "ask_id": "q7", "ask_kind": "escalate"}
+```
+
+Look the ask up by its id to read it. Each new ask sends one `ask.opened`, whether a person, an agent or a drive
+opened it. With `full_data = true` the event also has `data`: the whole ask, or `{"summary": "…"}` for `pr.merged`.
+That text can hold client details and words quoted from public issues.
+
+- `url_file` and `secret_file` are read for every event, so a new value needs no restart. `~` is expanded and
+  surrounding whitespace is trimmed. Setting a value and its file together is a config error.
+- If a file is missing, unreadable or empty, nothing is sent and the drive goes on. A `webhook-skipped` event names
+  the file.
+- With a secret, `X-Drover-Signature-256: sha256=<hex>` is the HMAC-SHA256 of the exact body. `X-Drover-Event`
+  repeats the event name.
+- The address and secret are kept out of logs, status, errors and process arguments. Config errors give the line
+  number and never quote the line.
+- An event is sent once, with an 8 second limit. A failed delivery is not retried or recorded.
+
 ## Housekeeping
 
 ```toml

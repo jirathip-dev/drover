@@ -1,7 +1,7 @@
 use crate::config::{ProviderKind, RepoConfig};
 use crate::db::StoreAccess;
 use crate::host::RepoHost;
-use crate::model::HostIssue;
+use crate::model::{AskRecord, HostIssue};
 use crate::service::DroverService;
 use anyhow::{bail, Result};
 use drover_har::analyze::{HarFinding, Unsafe};
@@ -150,7 +150,20 @@ pub fn file_findings(
     let cfg = svc.config_snapshot()?;
     let rcfg = cfg.repo(repo)?.clone();
     let host = svc.host(repo)?;
-    let results = file_findings_with_access(repo, &rcfg, svc.store_access(), host.as_ref(), findings, actor)?;
+    let mut opened = Vec::new();
+    let filed = file_findings_with_access(
+        repo,
+        &rcfg,
+        svc.store_access(),
+        host.as_ref(),
+        findings,
+        actor,
+        &mut opened,
+    );
+    for ask in &opened {
+        svc.announce_ask(ask);
+    }
+    let results = filed?;
     if results.iter().any(|r| r.issue.is_some() && !r.deduped) {
         svc.kick(Some(repo), "har finding queued");
     }
@@ -173,6 +186,7 @@ pub(crate) fn file_findings_with_access(
     host: &dyn RepoHost,
     findings: &[(HarFinding, Option<String>)],
     actor: &str,
+    opened: &mut Vec<AskRecord>,
 ) -> Result<Vec<FiledFinding>> {
     if findings.is_empty() {
         return Ok(Vec::new());
@@ -203,7 +217,7 @@ pub(crate) fn file_findings_with_access(
                 capture_cmd.as_deref(),
             )?);
         } else {
-            out.push(hold_public_finding(repo, rcfg, store, finding, actor)?);
+            out.push(hold_public_finding(&ctx, finding, opened)?);
         }
     }
     Ok(out)
@@ -213,6 +227,7 @@ pub(crate) struct BestEffortFiling {
     pub filed: Vec<FiledFinding>,
     pub delivered_keys: Vec<String>,
     pub errors: Vec<String>,
+    pub opened: Vec<AskRecord>,
 }
 
 fn deliver_best_effort_finding(
@@ -224,7 +239,7 @@ fn deliver_best_effort_finding(
     out: &mut BestEffortFiling,
 ) {
     let outcome = if !may_file_finding(ctx.is_public, finding, all_findings) {
-        hold_public_finding(ctx.repo, ctx.rcfg, ctx.store, finding, ctx.actor)
+        hold_public_finding(ctx, finding, &mut out.opened)
             .map_err(|err| format!("holding HAR finding ({}): {err:#}", finding.kind.kind_slug()))
     } else if let Some(issues) = open_issues.as_mut() {
         file_one_finding(ctx, issues, finding, capture_cmd)
@@ -253,6 +268,7 @@ pub(crate) fn file_findings_best_effort_detailed(
         filed: Vec::new(),
         delivered_keys: Vec::new(),
         errors: Vec::new(),
+        opened: Vec::new(),
     };
     if findings.is_empty() {
         return out;
@@ -403,13 +419,14 @@ fn public_finding_ask_matches(question: &str, dedupe_key: &str) -> bool {
     extract_public_finding_dedupe_key(question) == Some(dedupe_key)
 }
 
-fn hold_public_finding(
-    repo: &str,
-    rcfg: &RepoConfig,
-    store: StoreAccess<'_>,
-    finding: &HarFinding,
-    actor: &str,
-) -> Result<FiledFinding> {
+fn hold_public_finding(ctx: &FileCtx<'_>, finding: &HarFinding, opened: &mut Vec<AskRecord>) -> Result<FiledFinding> {
+    let FileCtx {
+        repo,
+        rcfg,
+        store,
+        actor,
+        ..
+    } = *ctx;
     let dedupe_key = rcfg.scrub(&finding.dedupe_key());
     let question = rcfg.scrub(&format!(
         "PUBLIC_FINDING held off public tracker for `{repo}` ({dedupe_key}): {} on screen `{}` ({}{})",
@@ -424,7 +441,7 @@ fn hold_public_finding(
             .iter()
             .any(|a| a.kind == PUBLIC_FINDING_ASK_KIND && public_finding_ask_matches(&a.question, &dedupe_key));
         if !already_open {
-            drop(s.create_ask(
+            opened.push(s.create_ask(
                 repo,
                 None,
                 PUBLIC_FINDING_ASK_KIND,

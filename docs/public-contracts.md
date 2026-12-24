@@ -615,6 +615,9 @@ it was read.
 Ask alerts are found in the `asks` table rather than sent by each caller, so an ask opened deep inside a drive is
 announced too, and `apns_asks` makes sure only one process does it.
 
+Webhooks and Web Push are sent by the caller: code that opens an ask through the store hands the new record back in
+`opened`, and `DroverService::announce_ask` sends it once. A reused ask is not handed back.
+
 - `DroverService::drive_lock` — Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
 
 **`DroverService::ratchet_run_lock`**

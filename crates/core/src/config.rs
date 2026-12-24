@@ -107,13 +107,92 @@ impl MirrorConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct WebhookConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// File holding the address, instead of `url`. It is read for every event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_file: Option<PathBuf>,
     #[serde(default)]
     pub events: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret: String,
+    /// File holding the signing secret, instead of `secret`. An event is not sent while it cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<PathBuf>,
+    /// Adds the full record as `data`, with question, answer and option texts. Off by default.
+    #[serde(default)]
+    pub full_data: bool,
+}
+
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hide = |text: &str| if text.is_empty() { "" } else { "***" };
+        f.debug_struct("WebhookConfig")
+            .field("url", &hide(&self.url))
+            .field("url_file", &self.url_file)
+            .field("events", &self.events)
+            .field("secret", &hide(&self.secret))
+            .field("secret_file", &self.secret_file)
+            .field("full_data", &self.full_data)
+            .finish()
+    }
+}
+
+impl WebhookConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.url.is_empty() && self.url_file.is_some() {
+            return Err(anyhow!("set url or url_file, not both"));
+        }
+        if !self.secret.is_empty() && self.secret_file.is_some() {
+            return Err(anyhow!("set secret or secret_file, not both"));
+        }
+        if self.url.trim().is_empty() && self.url_file.is_none() {
+            return Err(anyhow!("needs url or url_file"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_url(&self) -> Result<String> {
+        match &self.url_file {
+            Some(file) => read_private_file("url_file", file),
+            None => Ok(self.url.clone()),
+        }
+    }
+
+    pub(crate) fn load_secret(&self) -> Result<Option<String>> {
+        match &self.secret_file {
+            Some(file) => read_private_file("secret_file", file).map(Some),
+            None => Ok(Some(self.secret.clone()).filter(|s| !s.is_empty())),
+        }
+    }
+}
+
+fn read_private_file(key: &str, file: &Path) -> Result<String> {
+    let path = expand_tilde(file);
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {key} {}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("{key} {} is empty", path.display()));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn parse_without_values<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    toml::from_str(raw).map_err(|err| {
+        let said = err.message();
+        let said = if said.starts_with("invalid ") {
+            said.rsplit_once(", expected ")
+                .map_or_else(|| said.to_string(), |(_, wanted)| format!("expected {wanted}"))
+        } else {
+            said.to_string()
+        };
+        match err.span().and_then(|at| raw.get(..at.start)) {
+            Some(before) => anyhow!("line {}: {said}", before.matches('\n').count() + 1),
+            None => anyhow!(said),
+        }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -855,16 +934,10 @@ impl RepoConfig {
     }
 
     pub fn load_token(&self) -> Result<Option<String>> {
-        let Some(p) = &self.token_file else {
-            return Ok(None);
-        };
-        let path = expand_tilde(p);
-        let raw = std::fs::read_to_string(&path).with_context(|| format!("reading token_file {}", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(anyhow!("token_file {} is empty", path.display()));
-        }
-        Ok(Some(trimmed))
+        self.token_file
+            .as_deref()
+            .map(|file| read_private_file("token_file", file))
+            .transpose()
     }
 }
 
@@ -916,7 +989,7 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Self = toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        let mut cfg: Self = parse_without_values(&raw).with_context(|| format!("parsing config {}", path.display()))?;
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
@@ -946,6 +1019,9 @@ impl Config {
         }
         if self.mirror_upload_timeout_secs == 0 {
             return Err(anyhow!("mirror_upload_timeout_secs must be greater than 0"));
+        }
+        for (at, hook) in self.webhook.iter().enumerate() {
+            hook.validate().with_context(|| format!("webhook {}", at + 1))?;
         }
         self.push.apns.validate()?;
         crate::check_runner::validate(self)?;

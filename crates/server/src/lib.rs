@@ -169,6 +169,7 @@ async fn shutdown_signal(service: Arc<DroverService>) {
         tokio::task::spawn_blocking(move || {
             service.drain_check_worker();
             service.drain_apns();
+            service.drain_webhooks();
         })
         .await,
     );

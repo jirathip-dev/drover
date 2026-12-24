@@ -126,9 +126,8 @@ impl LaneCtx<'_> {
                     drop(ah.trigger_mirror(remote, branch, leak_check));
                 }
             }
-            report.actions.push(format!(
-                "{repo}#{issue}: merged PR #{number} ({sha}) into {integration}"
-            ));
+            let landed = format!("{repo}#{issue}: merged PR #{number} ({sha}) into {integration}");
+            report.landed(issue, landed);
             if !moved.is_empty() {
                 report
                     .actions
