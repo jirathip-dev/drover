@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const BRANCH: &str = "drover/issue-1";
 const REBUILD: &str = "echo rebuilt > gen.txt; git add gen.txt";
+const COMMIT: &str = "git -c user.name=t -c user.email=t@t commit -qm mine";
 const LOCK: &str = "touch \"$(git rev-parse --git-path index.lock)\"";
 const DOOMED: &str = "DROVER_TEST_DOOMED_UPDATE";
 
@@ -40,7 +41,10 @@ impl Drop for Clash {
 
 impl Clash {
     fn new(tag: &str, conflicts: &[&str]) -> Result<Self> {
-        let (tmp, seed, work, cfg) = init_git_fixture(&format!("resolve-{tag}"))?;
+        let (tmp, seed, work, mut cfg) = init_git_fixture(&format!("resolve-{tag}"))?;
+        let git_config = crate::tests::test_git_config().display().to_string();
+        cfg.env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+        cfg.env.insert("GIT_CONFIG_GLOBAL".into(), git_config);
         for file in ["gen.txt", "code.txt", "list.txt", "old.txt", "plain.txt"] {
             std::fs::write(seed.join(file), "base\n")?;
         }
@@ -225,7 +229,7 @@ fn a_run_that_takes_over_the_merge_is_refused() -> Result<()> {
     let mut clash = Clash::new("moved", &["gen.txt"])?;
     let moved = "resolve_cmd moved HEAD or ended the merge itself";
     for (cmd, expected) in [
-        (format!("{REBUILD}; git commit -qm mine"), moved),
+        (format!("{REBUILD}; {COMMIT}"), moved),
         ("git merge --abort".into(), moved),
         ("git checkout -qf -B elsewhere".into(), moved),
         (format!("{REBUILD}; {LOCK}"), "index.lock"),

@@ -2414,6 +2414,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!("drover-test-gitconfig-{}", std::process::id()));
             let body = concat!(
                 "[core]\n\tfsync = none\n",
+                "[user]\n\tuseConfigOnly = true\n",
                 "[gc]\n\tauto = 0\n\tautoDetach = false\n",
                 "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
                 "[receive]\n\tautogc = false\n",
@@ -2428,7 +2429,7 @@ mod tests {
     }
 
     #[test]
-    fn test_git_config_disables_detached_maintenance_and_autogc() -> Result<()> {
+    fn test_git_config_disables_detached_maintenance_autogc_and_guessed_identity() -> Result<()> {
         let out = std::process::Command::new("git")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", test_git_config())
@@ -2438,6 +2439,7 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         for expected in [
             "core.fsync=none",
+            "user.useconfigonly=true",
             "gc.auto=0",
             "maintenance.auto=false",
             "receive.autogc=false",
