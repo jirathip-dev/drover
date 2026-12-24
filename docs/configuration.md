@@ -8,11 +8,17 @@ writes a starting one and `drover attach` adds or updates a `[repo.<name>]` tabl
 
 ```toml
 [repo.my-repo]
-provider = "anvil"                  # or "github", "forgejo"
-slug = "my-repo"
+provider = "anvil"                  # or "github", "azure", "forgejo"
+slug = "my-repo"                    # "owner/repo" for GitHub, "org/project/repo" for Azure DevOps
 api_url = "http://127.0.0.1:7781"
 integration = "staging"             # the only branch drover merges into
 check_cmd = "./.gatekeeper/run check"
+required_checks = []                # optional required host CI check names (GitHub/Azure)
+protected_ci_paths = []             # extra CI/policy paths requiring owner approval on host-CI repos
+trusted_authors = []                # authors whose PRs Drover may adopt on remote hosts (besides repo owner & agent)
+drover_push = true                  # default true on GitHub/Azure: agents commit locally, Drover leak-scans & pushes
+poll_ttl_secs = 15                  # ETag/TTL cache window for remote host reads (default 15s)
+host_timeout_secs = 15              # per-request HTTP timeout for host API calls (default 15s)
 max_in_flight = 4
 agent = "claude"                    # or "codex", "antigravity-acp"
 model = "claude-sonnet-4-6"         # optional model override for impl/fix lanes
@@ -297,6 +303,7 @@ an unmet blocker, failed findings or a live lane. No batch forms while landing i
 |---|---|
 | `conflict` | It does not merge into the integration branch. It is considered again once that branch moves. |
 | `law` | It changes the `[law]` gate list. |
+| `ci_edit` | It changes CI or policy files the owner has not approved at this head. |
 | `ratchet` | It belongs to a ratchet job or names one of its ideas, or it makes a `guard = "pr"` metric worse. |
 | `failed_check` | It failed its own check, or it was the PR that broke a batch. |
 | `error` | A ratchet measurement failed, or its batch gave up after host errors or a refused landing. |

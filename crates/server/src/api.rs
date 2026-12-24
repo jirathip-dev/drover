@@ -848,6 +848,12 @@ async fn stream(State(st): State<AppState>) -> Sse<impl tokio_stream::Stream<Ite
     Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
+pub(crate) fn hooks_only_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/hooks/{repo}", post(hook_trigger))
+}
+
 async fn hook_trigger(
     State(st): State<AppState>,
     Path(repo): Path<String>,
@@ -861,22 +867,80 @@ async fn hook_trigger(
         .repo
         .get(&repo)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown repo `{repo}`")))?;
-    if let Some(secret) = rcfg.hook_secret.as_deref().filter(|s| !s.is_empty()) {
-        let sent = headers
-            .get("x-anvil-signature-256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        if !signature_matches(secret, &body, sent) {
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "bad webhook signature".into()));
-        }
-    }
+    verify_webhook_auth(rcfg.provider, rcfg.hook_secret.as_deref(), &headers, &body)?;
     let event = headers
         .get("x-anvil-event")
+        .or_else(|| headers.get("x-github-event"))
+        .or_else(|| headers.get("x-vss-event-type"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    st.service.invalidate_host_cache(&repo);
     st.kicks.kick(Some(&repo));
     Ok(Json(json!({ "accepted": true, "repo": repo, "event": event })))
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn verify_webhook_auth(
+    provider: drover_core::config::ProviderKind,
+    secret_opt: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(), ApiError> {
+    let secret = secret_opt.map(str::trim).filter(|s| !s.is_empty());
+    match provider {
+        drover_core::config::ProviderKind::Anvil => {
+            if let Some(secret) = secret {
+                let sent = headers
+                    .get("x-anvil-signature-256")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if !signature_matches(secret, body, sent) {
+                    return Err(ApiError(StatusCode::UNAUTHORIZED, "bad webhook signature".into()));
+                }
+            }
+            Ok(())
+        }
+        drover_core::config::ProviderKind::Github | drover_core::config::ProviderKind::Forgejo => {
+            let Some(secret) = secret else {
+                return Err(ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "hook_secret must be configured for remote webhooks".into(),
+                ));
+            };
+            let sent = headers
+                .get("x-hub-signature-256")
+                .or_else(|| headers.get("x-anvil-signature-256"))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !signature_matches(secret, body, sent) {
+                return Err(ApiError(StatusCode::UNAUTHORIZED, "bad webhook signature".into()));
+            }
+            Ok(())
+        }
+        drover_core::config::ProviderKind::Azure => {
+            let Some(secret) = secret else {
+                return Err(ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "hook_secret must be configured for Azure webhooks".into(),
+                ));
+            };
+            if let Some(sent) = headers.get("x-drover-webhook-secret").and_then(|v| v.to_str().ok()) {
+                if constant_time_eq(secret, sent) {
+                    return Ok(());
+                }
+            }
+            if let Some(sent) = headers.get("x-hub-signature-256").and_then(|v| v.to_str().ok()) {
+                if signature_matches(secret, body, sent) {
+                    return Ok(());
+                }
+            }
+            Err(ApiError(StatusCode::UNAUTHORIZED, "bad Azure webhook secret".into()))
+        }
+    }
 }
 
 fn signature_matches(secret: &str, body: &[u8], sent: &str) -> bool {
@@ -884,7 +948,7 @@ fn signature_matches(secret: &str, body: &[u8], sent: &str) -> bool {
         "sha256={}",
         drover_core::webhook::hmac_sha256_hex(secret.as_bytes(), body)
     );
-    want.len() == sent.len() && want.bytes().zip(sent.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    constant_time_eq(&want, sent)
 }
 
 async fn ops_mirror_sync(

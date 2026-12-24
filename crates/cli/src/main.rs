@@ -36,6 +36,7 @@ enum CliProvider {
     Anvil,
     Forgejo,
     Github,
+    Azure,
 }
 
 impl From<CliProvider> for ProviderKind {
@@ -44,6 +45,7 @@ impl From<CliProvider> for ProviderKind {
             CliProvider::Anvil => Self::Anvil,
             CliProvider::Forgejo => Self::Forgejo,
             CliProvider::Github => Self::Github,
+            CliProvider::Azure => Self::Azure,
         }
     }
 }
@@ -281,12 +283,40 @@ enum Cmd {
     Serve {
         #[arg(long)]
         bind: Option<String>,
+        #[arg(help = "Optional separate bind address serving ONLY POST /api/v1/hooks/{repo} and GET /api/v1/health")]
+        #[arg(long)]
+        hooks_bind: Option<String>,
         #[arg(help = "Background drive interval in seconds (0 disables automatic ticks)")]
         #[arg(long, default_value_t = 30)]
         drive_secs: u64,
         #[arg(help = "External UI dist directory (e.g. drover-ui/dist); default: `ui_dir` in the config")]
         #[arg(long)]
         ui_dir: Option<PathBuf>,
+    },
+    #[command(about = "One-time leak-scanned migration of a repository between Anvil, GitHub, and Azure DevOps")]
+    Move {
+        repo: String,
+        #[arg(long, help = "Target provider: anvil, github, or azure")]
+        to: String,
+        #[arg(long, help = "Target repository slug (e.g. owner/repo or org/project/repo)")]
+        slug: String,
+        #[arg(long)]
+        api_url: Option<String>,
+        #[arg(long)]
+        web_url: Option<String>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        clone_url: Option<String>,
+        #[arg(long, help = "Perform the migration instead of dry-run")]
+        apply: bool,
+        #[arg(long, help = "Skip already-existing numbers when importing into Anvil")]
+        skip_existing: bool,
+    },
+    #[command(about = "Manage trusted authors for remote hosts (stranger quarantine allowlist)")]
+    Trust {
+        #[command(subcommand)]
+        sub: TrustCmd,
     },
     #[command(about = "Run MCP JSON-RPC server over stdio")]
     Mcp,
@@ -1684,14 +1714,32 @@ fn parse_clap_cli() -> Result<Cli> {
     Ok(Cli::from_arg_matches(&Cli::command().version(version).get_matches())?)
 }
 
+#[derive(Subcommand)]
+enum TrustCmd {
+    #[command(about = "List trusted authors for a repo")]
+    Ls { repo: String },
+    #[command(about = "Trust an author for a repo")]
+    Add { repo: String, author: String },
+    #[command(about = "Remove an author from the trusted allowlist for a repo")]
+    Rm { repo: String, author: String },
+}
+
 #[cold]
 #[inline(never)]
-fn run_serve(svc: Arc<DroverService>, addr: &str, drive_secs: u64, ui_dir: Option<PathBuf>) -> Result<()> {
+fn run_serve(
+    svc: Arc<DroverService>,
+    addr: &str,
+    hooks_bind: Option<&str>,
+    drive_secs: u64,
+    ui_dir: Option<PathBuf>,
+) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting tokio runtime for `drover serve`")?;
-    rt.block_on(drover_server::serve(svc, addr, drive_secs, ui_dir))
+    rt.block_on(drover_server::serve_with_hooks(
+        svc, addr, hooks_bind, drive_secs, ui_dir,
+    ))
 }
 
 fn run_workflow(page: Option<&std::path::Path>) -> Result<()> {
@@ -2259,13 +2307,105 @@ fn main() -> Result<()> {
         Cmd::Drive { repo } => print_json(&svc.drive_now(repo.as_deref(), "cli")?)?,
         Cmd::Serve {
             bind,
+            hooks_bind,
             drive_secs,
             ui_dir,
         } => {
             let addr = bind.unwrap_or(bind_default);
             warn_heavy_bypass(&svc.config_snapshot()?.heavy_bypass);
-            run_serve(svc, &addr, drive_secs, ui_dir.or(ui_dir_default))?;
+            run_serve(svc, &addr, hooks_bind.as_deref(), drive_secs, ui_dir.or(ui_dir_default))?;
         }
+        Cmd::Move {
+            repo,
+            to,
+            slug,
+            api_url,
+            web_url,
+            token_file,
+            clone_url,
+            apply,
+            skip_existing,
+        } => {
+            let target_provider = match to.trim().to_ascii_lowercase().as_str() {
+                "anvil" => drover_core::config::ProviderKind::Anvil,
+                "github" => drover_core::config::ProviderKind::Github,
+                "azure" => drover_core::config::ProviderKind::Azure,
+                "forgejo" => drover_core::config::ProviderKind::Forgejo,
+                other => {
+                    anyhow::bail!("unsupported target provider `{other}` (expected anvil, github, azure, or forgejo)")
+                }
+            };
+            let report = svc.move_repo(&drover_core::migrate::MoveOptions {
+                repo,
+                target_provider,
+                target_slug: slug,
+                target_api_url: api_url,
+                target_web_url: web_url,
+                target_token_file: token_file,
+                target_clone_url: clone_url,
+                apply,
+                skip_existing,
+            })?;
+            emit(json, &report, |r| {
+                println!(
+                    "Move {} ({}:{} -> {}:{}) [{}]",
+                    r.repo,
+                    r.source_provider,
+                    r.source_slug,
+                    r.target_provider,
+                    r.target_slug,
+                    if r.applied { "APPLIED" } else { "DRY-RUN" }
+                );
+                println!(
+                    "  exported: {} issues, {} PRs, {} comments",
+                    r.issues_exported, r.prs_exported, r.comments_exported
+                );
+                println!("  leak scan: {}", r.leak_report.summary());
+                if !r.collisions.is_empty() {
+                    println!("  collisions: {:?}", r.collisions);
+                }
+                if let Some(s) = &r.import_summary {
+                    println!(
+                        "  imported: {} issues ({} skipped), {} PRs ({} skipped), {} comments",
+                        s.issues_imported, s.issues_skipped, s.prs_imported, s.prs_skipped, s.comments_imported
+                    );
+                }
+                for left in &r.not_moved {
+                    println!("  not moved: {left}");
+                }
+                println!("\nSuggested drover.toml block:\n{}", r.config_snippet);
+            })?;
+        }
+        Cmd::Trust { sub } => match sub {
+            TrustCmd::Ls { repo } => {
+                let authors = svc.list_trusted_authors(&repo)?;
+                emit(json, &authors, |list| {
+                    for a in list {
+                        println!("{a}");
+                    }
+                })?;
+            }
+            TrustCmd::Add { repo, author } => {
+                let added = svc.add_trusted_author(&repo, &author, "cli")?;
+                emit(
+                    json,
+                    &serde_json::json!({ "repo": repo, "author": author, "added": added }),
+                    |v| {
+                        println!("{v}");
+                    },
+                )?;
+            }
+            TrustCmd::Rm { repo, author } => {
+                let removed = svc.remove_trusted_author(&repo, &author, "cli")?;
+                emit(
+                    json,
+                    &serde_json::json!({ "repo": repo, "author": author, "removed": removed }),
+                    |v| {
+                        println!("{v}");
+                    },
+                )?;
+            }
+        },
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
         Cmd::Key { sub } => match sub {
             KeyCmd::Create { name } => println!("{}", svc.create_agent_key(&name)?),

@@ -1,4 +1,4 @@
-use super::AnvilHost;
+use crate::host::anvil::AnvilHost;
 use crate::service::OwnerMerge;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -63,32 +63,33 @@ fn checked(runs: &[Check], repo: &str, head: &str) -> bool {
             .all(|c| c.repo == repo && c.sha == head && !c.name.is_empty() && c.state == "pass")
 }
 
-impl AnvilHost {
-    pub(crate) fn owner_pr(&self, r: &OwnerMerge, merged: bool) -> Result<OwnerPr> {
-        let path = format!("/repos/{}/prs/{}", self.repo, r.pr);
-        let pr: OwnerPr = serde_json::from_value(self.request("GET", &path, None)?)?;
-        pr.validate(&self.repo, r, merged)?;
-        Ok(pr)
-    }
+pub(crate) fn owner_pr(host: &AnvilHost, r: &OwnerMerge, merged: bool) -> Result<OwnerPr> {
+    let repo = host.repo_name();
+    let path = format!("/repos/{repo}/prs/{}", r.pr);
+    let pr: OwnerPr = serde_json::from_value(host.request("GET", &path, None)?)?;
+    pr.validate(repo, r, merged)?;
+    Ok(pr)
+}
 
-    pub(crate) fn owner_checks(&self, r: &OwnerMerge) -> Result<()> {
-        let path = format!("/repos/{}/checks/{}", self.repo, r.head);
-        let runs: Vec<Check> = serde_json::from_value(self.request("GET", &path, None)?)?;
-        ensure!(
-            checked(&runs, &self.repo, &r.head),
-            "missing or non-passing checks for this head"
-        );
-        Ok(())
-    }
+pub(crate) fn owner_checks(host: &AnvilHost, r: &OwnerMerge) -> Result<()> {
+    let repo = host.repo_name();
+    let path = format!("/repos/{repo}/checks/{}", r.head);
+    let runs: Vec<Check> = serde_json::from_value(host.request("GET", &path, None)?)?;
+    ensure!(
+        checked(&runs, repo, &r.head),
+        "missing or non-passing checks for this head"
+    );
+    Ok(())
+}
 
-    pub(crate) fn owner_post(&self, r: &OwnerMerge) -> Result<OwnerPr> {
-        let path = format!("/repos/{}/prs/{}/merge-reviewed", self.repo, r.pr);
-        let body = json!({"expected_head": r.head, "actor": r.operator()});
-        let response = self
-            .request("POST", &path, Some(&body))
-            .context("head-pinned Anvil merge unconfirmed")?;
-        let pr: OwnerPr = serde_json::from_value(response)?;
-        pr.validate(&self.repo, r, true)?;
-        Ok(pr)
-    }
+pub(crate) fn owner_post(host: &AnvilHost, r: &OwnerMerge) -> Result<OwnerPr> {
+    let repo = host.repo_name();
+    let path = format!("/repos/{repo}/prs/{}/merge-reviewed", r.pr);
+    let body = json!({"expected_head": r.head, "actor": r.operator()});
+    let response = host
+        .request("POST", &path, Some(&body))
+        .context("head-pinned Anvil merge unconfirmed")?;
+    let pr: OwnerPr = serde_json::from_value(response)?;
+    pr.validate(repo, r, true)?;
+    Ok(pr)
 }

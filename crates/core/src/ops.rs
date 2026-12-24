@@ -160,7 +160,7 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
     let mut results = Vec::new();
     for name in targets {
         let rcfg = cfg_all.repo(&name)?;
-        let ah = AnvilHost::from_config(rcfg)?;
+        let ah = crate::host::anvil_host(rcfg)?;
         let unreadable = rcfg.batch_mirrors && !is_bare_repo(rcfg);
         for m in &rcfg.mirror {
             for br in resolve_mirror_branches(rcfg, &m.branch) {

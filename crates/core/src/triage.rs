@@ -303,12 +303,25 @@ fn on_integration(work_dir: &Path, repo: &str, integration: &str, sha: &str) -> 
     if !bare.exists() {
         bail!("no clone of `{repo}` at {} to check the sha against", bare.display());
     }
-    let status = Command::new("git")
+    drop(
+        Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args([
+                "fetch",
+                "--quiet",
+                "--prune",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ])
+            .output(),
+    );
+    let out = Command::new("git")
         .arg("-C")
         .arg(&bare)
         .args(["merge-base", "--is-ancestor", sha, &format!("origin/{integration}")])
-        .status()?;
-    Ok(status.success())
+        .output()?;
+    Ok(out.status.success())
 }
 
 impl DroverService {
@@ -427,6 +440,15 @@ impl DroverService {
             issue,
             &fold_body(&hi.body, spec, &civil_date(crate::db::Store::now_ts())),
         )?;
+        self.with_store(|s| {
+            if let Some(mut entry) = s.queue_get(repo, issue)? {
+                if entry.workflow.notes.remove(crate::amend::OWNER_NOTES_KEY).is_some() {
+                    entry.updated_at = crate::db::Store::now_ts();
+                    s.queue_save_drive(&entry)?;
+                }
+            }
+            Ok(())
+        })?;
         self.triage_event(
             repo,
             Some(issue),
@@ -472,7 +494,7 @@ impl DroverService {
     fn digest(&self, repo: &str) -> Result<(std::sync::Arc<dyn RepoHost>, HostIssue)> {
         let _ = self.read_cfg()?.repo(repo)?;
         let host = self.host(repo)?;
-        let digest = find_digest(&host.list_issues(true)?, repo)
+        let digest = find_digest(&host.list_all_open_issues()?, repo)
             .ok_or_else(|| anyhow!("`{repo}` has no open `{}` issue", digest_title(repo)))?;
         Ok((host, digest))
     }
@@ -647,7 +669,7 @@ impl DroverService {
     pub fn triage_gather(&self, repo: &str, actor: &str) -> Result<TriageReport> {
         let _ = self.read_cfg()?.repo(repo)?;
         let host = self.host(repo)?;
-        let open = host.list_issues(true)?;
+        let open = host.list_all_open_issues()?;
         let digest_name = digest_title(repo);
         let strays: Vec<&HostIssue> = open
             .iter()

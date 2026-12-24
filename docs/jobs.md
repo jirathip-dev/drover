@@ -122,7 +122,7 @@ paths are not repo paths.
 | Path | Subsystem |
 |---|---|
 | `crates/core/src/drive.rs` | `core::drive` |
-| `crates/core/src/host/github.rs` | `core::host` |
+| `crates/hosts/src/github.rs` | `hosts` |
 | `crates/laws/src/merge/tests.rs` (or any file under a crate's `tests/`) | `laws::tests` |
 | `roles/ratchet.md` | `roles/ratchet.md` |
 

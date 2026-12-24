@@ -1,0 +1,86 @@
+# ADR: Host-agnostic repos (`anvil`, `github`, `azure`, `forgejo`)
+
+Status: **implemented** (pre-merge).
+
+## In short
+
+Every repo chooses its primary forge in `drover.toml` (`provider = "anvil" | "github" | "azure" | "forgejo"`).
+Issues, PRs, and code live in one home with no ongoing two-way sync. Anvil becomes optional; `drover move` performs
+one-time scanned migrations in either direction.
+
+## Crate boundaries
+
+- `crates/hosts` (`drover-hosts`): forge clients (`AnvilHost`, `GithubHost`, `AzureHost`, `ForgejoHost`, `FakeHost`),
+  pooled HTTP/2 transport (`HttpPool`), shared per-repo `HostCache` (ETag/304, adaptive TTL, rate-limit backoff,
+  circuit breaker), and `RepoHost` trait.
+- `crates/leakscan` (`drover-leakscan`): pre-push and pre-migration scanner for secret tokens, private keys, URL
+  credentials, configured `private_names`, and sensitive filenames. File names are scanned like text, also those of
+  empty files, and a NUL byte does not end the scan of a file. Findings never include raw secret values: the leaked
+  part of a file name is shown as `[hidden]`.
+- `crates/core`: orchestration, host-CI/law/CI-edit guards (`ci_guard`), stranger quarantine (`trust`), Drover-owned
+  git push (`git_push`), and one-time migration (`migrate`).
+
+## Latency and rate-limit architecture
+
+1. **Direct pooled HTTP/2.** Remote hosts talk over a shared `reqwest` HTTP/2 pool on a dedicated background Tokio IO
+   thread instead of spawning `gh`/`az` subprocesses per call.
+2. **Batched reads.**
+   - GitHub `list_open_prs` uses a single GraphQL query that fetches open PRs and `statusCheckRollup` together,
+     attaching `checks` directly to `HostPr` so check inspection needs zero extra round trips. A PR with more than 100
+     checks is read again page by page, and a list shorter than its reported total is an error, never a pass.
+   - Azure DevOps batches work items via WIQL + `workitemsbatch` (up to 200 per request) and prefetches PR iterations,
+     statuses and descriptions in parallel over the pool. The PR list cuts a description at 400 characters, so each open
+     PR and each PR `drover move` exports is also read on its own. Only a status posted for the iteration at the PR's head commit counts, so
+     a status service must send `iterationId`. Results of an Azure Pipelines build validation policy count only if they
+     appear as such statuses. Microsoft's docs do not say whether they do, and it is not checked on a live project yet;
+     without them the PR waits as pending and is never merged unchecked.
+3. **Conditional caching & circuit breaking.** `HostCache` stores ETags (`If-None-Match` -> `304 Not Modified` costs
+   zero GitHub quota), enforces per-repo TTLs (`poll_ttl_secs`, default 15s, the same with or without webhooks),
+   keeps entries across reads sent as `POST` (GraphQL, WIQL, `workitemsbatch`), honors `Retry-After` and
+   `X-RateLimit-*` headers, opens a circuit breaker after 3 consecutive failures (30s–120s backoff), and serves cached
+   snapshots up to 120s old during transient outages. This covers the `POST` reads and the batched status reads too:
+   while a host is backed off, no read is sent. Writes such as a merge are still tried.
+4. **Parallel prefetch.** `drive_selected` prefetches all non-paused remote repos concurrently before entering the
+   serial drive loop so slow remote networks never stall local Anvil repos.
+5. **Azure CLI login.** Without a token, Azure requests use `az account get-access-token`. The token is kept until
+   shortly before it expires and replaced early if Azure answers 401 or 203. A failed lookup is tried again after a
+   minute, so a later `az login` needs no restart.
+6. **Optional webhooks.** `POST /api/v1/hooks/{repo}` verifies GitHub HMAC (`X-Hub-Signature-256`) or Azure shared
+   secrets (`X-Drover-Webhook-Secret`), invalidates that repo's `HostCache`, and queues a wakeup. Remote providers
+   refuse unauthenticated hooks (missing `hook_secret` fails closed). `--hooks-bind <addr>` exposes a dedicated
+   hooks-only listener (`POST /api/v1/hooks/{repo}` and `GET /api/v1/health`) without exposing `/api/v1/*`.
+
+## Safety controls on remote hosts
+
+- **Host CI & `[law]`.** On `github` and `azure`, host CI is authoritative by default (`check_cmd` is skipped). Empty
+  checks fail closed (`Pending`); configured `required_checks` must all pass; local `.gatekeeper` `[law]` invariants are
+  still evaluated before merge; and any PR modifying CI/policy files (`.github/workflows/**`, `azure-pipelines*.yml` and
+  `.yaml` in any directory, `.gatekeeper/**`, `.drover/**`, plus `protected_ci_paths`) requires owner approval at that
+  exact head SHA (`ci-edit` ask). Both names of a renamed file count, a failed file lookup holds the merge, and a batch
+  never lands such a PR.
+- **Drover push.** `drover_push` defaults to `true` on `github` and `azure`. Impl, fix and spike agents commit locally
+  without pushing. When a lane ends, Drover scans every commit that is not on the integration branch, plus the title and
+  body of a new PR, with `drover-leakscan`, pushes only if clean, and opens the PR. Commits a lane pushed itself are
+  scanned too: a leak there asks the owner and holds checks, review and merge until a lane has rewritten the branch. If
+  the host fails to create the PR, a later pass opens it. Every later PR title or body edit is scanned too. After a leak
+  block, the next lane is told what leaked and that it must rewrite the commits. Drover pushes a rebased or rewritten
+  branch with `--force-with-lease` pinned to the head on the host, and only if the lane's checkout once had that head,
+  so commits someone else pushed are never replaced. After a push to an existing PR, Drover reads that PR again before
+  it decides anything; if the host still shows the old head, the PR waits for the next tick. The PR body a lane wrote is
+  scanned and published when the lane ends, just before the push, so host CI for the new head sees it.
+- **Azure issue types.** A new work item is an `Issue`. A project without that type (Scrum) gets the default type of its
+  requirement backlog, such as `Product Backlog Item`.
+- **Closing Azure issues.** A work item gets the `Completed` state of its own type (`Done` on Basic and Scrum, `Closed`
+  on Agile and CMMI), read from Azure.
+- **Confirmed merges.** A merge counts only when the host says it landed: Azure must report the PR `completed` at the
+  granted head, because it completes PRs in the background. A timeout, rate limit, server error or unfinished merge is
+  unconfirmed: Drover keeps the merge intent, reads the PR again later and starts no fix lane.
+- **Move.** `drover move` scans all history of every branch and tag, plus issues, PRs and comments, and stops on a leak
+  or a scan error. It pushes exactly the scanned commits, never deletes or overwrites a target branch, and a rerun
+  continues where a failed run stopped. Only Anvil can import PRs, numbers, dates and authors. GitHub review summaries
+  and inline comments are exported as PR comments. The report lists what was not moved, including dates the source does
+  not give and reviews Drover cannot read from Forgejo or Azure.
+- **Stranger quarantine.** Untrusted PRs on remote hosts are silently quarantined by default until
+  explicitly adopted or the author is added via `trusted_authors` / `drover trust add <repo> <author>`. The names
+  `drover` and `owner` are trusted on Anvil only, because anyone could register them elsewhere.
+- **Protected branches.** `main`, `master`, `cfg.integration`, and `promote/*` are rejected as PR head branches.

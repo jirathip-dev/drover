@@ -461,8 +461,18 @@ fn spawn_impl_prompt_adapts_to_provider_kind() -> Result<()> {
     for (provider, expected, forbidden) in [
         (ProviderKind::Anvil, "anvil prs create", "open a pull request targeting"),
         (
-            ProviderKind::Github,
+            ProviderKind::Forgejo,
             "open a pull request targeting",
+            "anvil prs create",
+        ),
+        (
+            ProviderKind::Github,
+            "Do NOT run `git push` or open a PR yourself",
+            "anvil prs create",
+        ),
+        (
+            ProviderKind::Azure,
+            "Do NOT run `git push` or open a PR yourself",
             "anvil prs create",
         ),
     ] {

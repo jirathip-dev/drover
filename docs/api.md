@@ -29,7 +29,7 @@ they feed. Other endpoints are described with their feature: [configuration](con
 ```
 
 - `checks_alone`: why a reviewed PR is checked outside a batch at its current head. It is only set while batching is in
-  effect. `code` is `conflict`, `law`, `ratchet`, `failed_check` or `error`
+  effect. `code` is `conflict`, `law`, `ci_edit`, `ratchet`, `failed_check` or `error`
   ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
 
 ## iOS pushes (APNs)

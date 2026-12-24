@@ -1,6 +1,5 @@
 use super::{
-    attach_issue_labels, close_issue_best_effort, close_rethink_children, mirror_targets, AnvilHost, DriveReport,
-    LaneCtx,
+    attach_issue_labels, close_issue_best_effort, close_rethink_children, mirror_targets, DriveReport, LaneCtx,
 };
 use crate::db::{ExpectedPrState, Store};
 use crate::host::RepoHost;
@@ -8,26 +7,6 @@ use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
 use crate::outbound::SameTree;
 use anyhow::Result;
 use serde_json::json;
-
-impl PendingMerge {
-    pub(super) fn reviewed(pr: &HostPr) -> Self {
-        Self {
-            pr: pr.number,
-            head: pr.head_sha.clone(),
-            branch: pr.head_branch.clone(),
-            base: pr.base_branch.clone(),
-        }
-    }
-
-    fn matches(&self, pr: &HostPr, integration: &str) -> bool {
-        pr.same_repo
-            && self.base == integration
-            && self.pr == pr.number
-            && self.head == pr.head_sha
-            && self.branch == pr.head_branch
-            && self.base == pr.base_branch
-    }
-}
 
 impl LaneCtx<'_> {
     fn refuse_foreign_merge(
@@ -142,7 +121,7 @@ impl LaneCtx<'_> {
         let Some(moved) = result else { return Ok(()) };
         if managed {
             drop(host.comment_issue(issue, &format!("Merged PR #{number} (`{sha}`) into `{integration}`.")));
-            if let Ok(ah) = AnvilHost::from_config(self.cfg) {
+            if let Ok(ah) = crate::host::anvil_host(self.cfg) {
                 for (remote, branch, leak_check) in mirror_targets(self.cfg) {
                     drop(ah.trigger_mirror(remote, branch, leak_check));
                 }

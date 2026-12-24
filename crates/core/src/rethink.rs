@@ -831,6 +831,7 @@ mod tests {
             labels: vec!["bug".into()],
             url: format!("https://fake.local/repo/issues/{number}"),
             created_at: NOW - age_days * DAY,
+            ..HostIssue::default()
         }
     }
 

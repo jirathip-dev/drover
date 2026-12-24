@@ -1,8 +1,6 @@
-use super::{numbers, save_member, show, Batch, BatchCtx, Member, Phase, LANDED_TITLE};
+use super::{save_member, show, Batch, BatchCtx, Member, Phase, LANDED_TITLE};
 use crate::db::Store;
-use crate::drive::{
-    attach_issue_labels, close_rethink_children, land_hold_wait_reason, mirror_targets, AnvilHost, DriveReport,
-};
+use crate::drive::{attach_issue_labels, close_rethink_children, land_hold_wait_reason, mirror_targets, DriveReport};
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
 use crate::model::{HostPr, IssueStage, PendingMerge};
@@ -54,6 +52,9 @@ impl BatchCtx<'_> {
         let pr = self.host.get_pr(m.pr)?;
         if !reviewed_target(&pr, m, &self.cfg().integration) {
             return Ok(Err(format!("changed: PR #{} is not the reviewed one", m.pr)));
+        }
+        if let Some(why) = self.ci_hold(m.issue, &pr)? {
+            return Ok(Err(why));
         }
         let granted = batch_grant(
             &entry,
@@ -115,8 +116,7 @@ impl BatchCtx<'_> {
         let pr = if let Some(pr) = self.open_pr(branch)? {
             pr
         } else {
-            let title = format!("batch: {}", numbers(batch.members.iter().map(|m| m.issue)));
-            let body = batch.body(batch.members.len())?;
+            let (title, body) = batch.pr_text()?;
             self.host.create_pr(&title, &body, branch, &self.cfg().integration)?
         };
         ensure!(
@@ -132,6 +132,10 @@ impl BatchCtx<'_> {
             Gate::Go(_) => {}
             Gate::Hold(why) => return self.note(batch, &why),
             Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
+        }
+        let (title, body) = batch.pr_text()?;
+        if let Err(leak) = crate::git_push::ensure_clean_pr_text(self.cfg(), Some(&title), Some(&body)) {
+            return self.dissolve(batch, &format!("its PR text is unsafe: {leak:#}"), true, report);
         }
         let head = batch.head(batch.members.len())?.to_string();
         let branch = batch.branch()?;
@@ -213,7 +217,7 @@ impl BatchCtx<'_> {
                 m.head
             ));
         }
-        if let Ok(anvil) = AnvilHost::from_config(self.cfg()) {
+        if let Ok(anvil) = crate::host::anvil_host(self.cfg()) {
             for (remote, branch, leak_check) in mirror_targets(self.cfg()) {
                 drop(anvil.trigger_mirror(remote, branch, leak_check));
             }

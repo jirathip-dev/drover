@@ -151,6 +151,24 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS trusted_authors (
+        repo TEXT NOT NULL,
+        author TEXT NOT NULL,
+        added_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, author)
+    );
+
+    CREATE TABLE IF NOT EXISTS ci_edit_approvals (
+        repo TEXT NOT NULL,
+        issue INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        approved INTEGER NOT NULL,
+        decided_by TEXT NOT NULL,
+        decided_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, issue, head_sha)
+    );
+
     CREATE TABLE IF NOT EXISTS land_holds (
         scope TEXT PRIMARY KEY,
         reason TEXT NOT NULL,
@@ -3700,6 +3718,89 @@ fn parse_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AskRecord> {
             serde_json::from_str(images_raw).unwrap_or_default()
         },
     })
+}
+
+impl Store {
+    pub fn list_trusted_authors(&self, repo: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT author FROM trusted_authors WHERE repo = ?1 ORDER BY author ASC")?;
+        let rows = stmt.query_map(params![repo], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn add_trusted_author(&self, repo: &str, author: &str, actor: &str) -> Result<bool> {
+        let clean = author.trim();
+        anyhow::ensure!(!clean.is_empty(), "author name cannot be empty");
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO trusted_authors (repo, author, added_by, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![repo, clean, actor, Self::now_ts()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn remove_trusted_author(&self, repo: &str, author: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM trusted_authors WHERE repo = ?1 AND LOWER(author) = LOWER(?2)",
+            params![repo, author.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub(crate) fn ci_edit_approval(&self, repo: &str, issue: u64, head_sha: &str) -> Result<Option<bool>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT approved FROM ci_edit_approvals WHERE repo = ?1 AND issue = ?2 AND head_sha = ?3",
+                params![repo, i64::try_from(issue)?, head_sha],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(row.map(|v| v != 0))
+    }
+
+    pub(crate) fn record_ci_edit_decision(
+        &self,
+        repo: &str,
+        issue: u64,
+        head_sha: &str,
+        approved: bool,
+        actor: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ci_edit_approvals (repo, issue, head_sha, approved, decided_by, decided_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo, issue, head_sha) DO UPDATE
+               SET approved = excluded.approved, decided_by = excluded.decided_by, decided_at = excluded.decided_at",
+            params![
+                repo,
+                i64::try_from(issue)?,
+                head_sha,
+                i64::from(approved),
+                actor,
+                Self::now_ts()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn has_open_ci_edit_ask(&self, repo: &str, issue: u64, head_sha: &str) -> Result<bool> {
+        let short = crate::ratchet::invariants::short_digest(head_sha);
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM asks WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND status = 'open' AND question LIKE ?4 LIMIT 1",
+                params![
+                    repo,
+                    i64::try_from(issue)?,
+                    crate::ci_guard::CI_EDIT_ASK_KIND,
+                    format!("%{short}%")
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

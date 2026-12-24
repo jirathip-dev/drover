@@ -3,7 +3,6 @@ use super::{commit, Linux, Route};
 use crate::config::{Config, RepoConfig};
 use crate::db::outbound::{Delivery, MirrorTip};
 use crate::db::Store;
-use crate::host::anvil::AnvilHost;
 use crate::ops::bare_branch_sha;
 use crate::service::DroverService;
 use anyhow::{ensure, Context, Result};
@@ -22,7 +21,7 @@ impl Evidence for Local {
         bare_branch_sha(cfg, &cfg.integration)
     }
     fn checks(&self, cfg: &RepoConfig, sha: &str) -> Result<Value> {
-        AnvilHost::from_config(cfg)?.recorded_check(sha)
+        crate::host::anvil_host(cfg)?.recorded_check(sha)
     }
 }
 

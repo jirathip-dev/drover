@@ -201,51 +201,10 @@ impl IssueStage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostIssue {
-    pub number: u64,
-    pub title: String,
-    pub body: String,
-    pub state: String,
-    pub labels: Vec<String>,
-    pub url: String,
-    /// When the issue was opened (unix seconds; 0 when the host did not say).
-    #[serde(default)]
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CheckState {
-    Pending,
-    Pass,
-    Fail,
-    None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostPr {
-    pub number: u64,
-    #[serde(default)]
-    pub issue: Option<u64>,
-    pub title: String,
-    pub body: String,
-    pub state: String,
-    pub head_branch: String,
-    pub head_sha: String,
-    pub base_branch: String,
-    /// Whether the host verified that the PR's head branch belongs to the base repository (not a fork or unknown).
-    #[serde(default)]
-    pub same_repo: bool,
-    pub mergeable: bool,
-    pub draft: bool,
-    pub url: String,
-    #[serde(default)]
-    pub author: Option<String>,
-    /// When the PR was last updated (unix seconds; 0 when the host did not say).
-    #[serde(default)]
-    pub updated_at: i64,
-}
+pub use drover_hosts::model::{
+    CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr, HostComment, HostIssue, HostPr,
+    ImportSummary, PendingMerge, ProviderKind,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneInfo {
@@ -408,14 +367,6 @@ impl QueueEntry {
             failed.then(|| ChecksAlone::new(AloneCode::FailedCheck, "its own check failed at this head"))
         })
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingMerge {
-    pub pr: u64,
-    pub head: String,
-    pub branch: String,
-    pub base: String,
 }
 
 /// Why the merge of one PR head keeps failing, and what Drover does before the next try.
@@ -716,6 +667,7 @@ impl ChecksAlone {
 pub enum AloneCode {
     Conflict,
     Law,
+    CiEdit,
     Ratchet,
     FailedCheck,
     Error,

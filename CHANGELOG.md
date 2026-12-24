@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Each repo picks its host with `provider` = `anvil`, `github`, `azure` or `forgejo`. On GitHub and Azure, Drover scans
+  every commit of a branch for secrets and private names before it pushes, and counts a merge only when the host confirms
+  it. `drover move` copies a repo's history to another host once. See
+  [host-agnostic repos](docs/architecture/multi-host.md) (#337).
 - `queue_items[].batch` and `queue_items[].checks_alone` in the status show which batch a PR is in, or why it is checked
   alone. A new `batch-left-out` event records each PR left out of a batch, with the reason (see
   [the API](docs/api.md#batches-in-the-status), #340).

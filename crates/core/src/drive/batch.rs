@@ -162,6 +162,11 @@ impl Batch {
         }
     }
 
+    fn pr_text(&self) -> Result<(String, String)> {
+        let title = format!("batch: {}", numbers(self.members.iter().map(|m| m.issue)));
+        Ok((title, self.body(self.members.len())?))
+    }
+
     fn body(&self, count: usize) -> Result<String> {
         let head = self.head(count)?;
         let members: Vec<&Member> = self.members.iter().take(count).collect();
@@ -659,6 +664,26 @@ impl BatchCtx<'_> {
         self.worktrees
             .batch_tree()
             .ok_or_else(|| anyhow!("no scratch worktree support"))
+    }
+
+    fn ci_hold(&self, issue: u64, pr: &HostPr) -> Result<Option<String>> {
+        use crate::ci_guard::{ci_edit, CiEdit};
+        let cwd = self.worktrees.issue_worktree(self.repo(), self.cfg(), issue);
+        let edit = ci_edit(
+            self.lane.store,
+            self.cfg(),
+            cwd.as_deref(),
+            self.host,
+            self.repo(),
+            issue,
+            pr,
+        )?;
+        Ok(match edit {
+            CiEdit::Clear => None,
+            CiEdit::Rejected(files) | CiEdit::Unapproved(files) => {
+                Some(format!("edits CI/policy files without owner approval ({files})"))
+            }
+        })
     }
 
     fn event(&self, s: &Store, issue: Option<u64>, kind: &str, data: &serde_json::Value) -> Result<()> {

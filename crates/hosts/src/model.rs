@@ -1,0 +1,370 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Anvil,
+    Forgejo,
+    Github,
+    Azure,
+}
+
+impl ProviderKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anvil => "anvil",
+            Self::Forgejo => "forgejo",
+            Self::Github => "github",
+            Self::Azure => "azure",
+        }
+    }
+
+    #[must_use]
+    pub fn is_remote(self) -> bool {
+        matches!(self, Self::Github | Self::Azure | Self::Forgejo)
+    }
+
+    #[must_use]
+    pub fn uses_host_ci(self) -> bool {
+        matches!(self, Self::Github | Self::Azure)
+    }
+
+    #[must_use]
+    pub fn drover_pushes_by_default(self) -> bool {
+        matches!(self, Self::Github | Self::Azure)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckState {
+    None,
+    Pending,
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRunInfo {
+    pub name: String,
+    pub state: CheckState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub labels: Vec<String>,
+    pub url: String,
+    #[serde(default)]
+    pub created_at: i64,
+    /// Zero when the host does not say.
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostComment {
+    pub id: u64,
+    pub author: String,
+    pub body: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPr {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    #[serde(default)]
+    pub same_repo: bool,
+    pub mergeable: bool,
+    #[serde(default)]
+    pub draft: bool,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Zero when the host does not say.
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<i64>,
+    /// Filled by `list_all_prs` and `get_pr`; a batched read of open PRs leaves it empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<CheckRunInfo>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMerge {
+    pub pr: u64,
+    pub head: String,
+    pub branch: String,
+    pub base: String,
+}
+
+impl PendingMerge {
+    #[must_use]
+    pub fn reviewed(pr: &HostPr) -> Self {
+        Self {
+            pr: pr.number,
+            head: pr.head_sha.clone(),
+            branch: pr.head_branch.clone(),
+            base: pr.base_branch.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, pr: &HostPr, integration: &str) -> bool {
+        pr.same_repo
+            && self.base == integration
+            && self.pr == pr.number
+            && self.head == pr.head_sha
+            && self.branch == pr.head_branch
+            && self.base == pr.base_branch
+    }
+}
+
+#[derive(Debug)]
+pub struct MergeDeferred(pub String);
+
+impl std::fmt::Display for MergeDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeDeferred {}
+
+pub(crate) fn unconfirmed_merge(host: &str, pr: u64, why: &anyhow::Error) -> anyhow::Error {
+    MergeDeferred(format!("{host} did not confirm the merge of PR #{pr}: {why:#}")).into()
+}
+
+#[derive(Debug)]
+pub struct MergeRefused {
+    pub reason: String,
+    pub refresh: bool,
+}
+
+impl std::fmt::Display for MergeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for MergeRefused {}
+
+/// Standalone host connection settings passed from `drover-core` into `drover-hosts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostConfig {
+    pub provider: ProviderKind,
+    pub slug: String,
+    pub api_url: Option<String>,
+    pub web_base: String,
+    pub token: Option<String>,
+    pub poll_ttl_secs: u64,
+    pub timeout_secs: u64,
+}
+
+impl HostConfig {
+    #[must_use]
+    pub fn cache_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.provider.as_str(),
+            self.api_url.as_deref().unwrap_or("default"),
+            self.slug.to_ascii_lowercase()
+        )
+    }
+}
+
+/// Serializable issue/PR history bundle used by `drover move` and Anvil's `/import` endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryBundle {
+    pub source_provider: String,
+    pub source_slug: String,
+    pub issues: Vec<HistoryIssue>,
+    pub prs: Vec<HistoryPr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub labels: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub comments: Vec<HistoryComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPr {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub title: String,
+    pub body: String,
+    pub head_sha: String,
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_sha: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub comments: Vec<HistoryComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub issues_imported: usize,
+    pub issues_skipped: usize,
+    pub prs_imported: usize,
+    pub prs_skipped: usize,
+    pub comments_imported: usize,
+}
+
+/// Evaluate a slice of host check runs against optional `required_checks` (fail-closed).
+#[must_use]
+pub fn evaluate_check_runs(runs: &[CheckRunInfo], required_checks: &[String]) -> CheckState {
+    if !required_checks.is_empty() {
+        let mut any_pending = false;
+        for req in required_checks {
+            let matching: Vec<&CheckRunInfo> = runs.iter().filter(|r| r.name.eq_ignore_ascii_case(req)).collect();
+            if matching.is_empty() {
+                any_pending = true;
+                continue;
+            }
+            if matching.iter().any(|r| r.state == CheckState::Fail) {
+                return CheckState::Fail;
+            }
+            if matching.iter().any(|r| r.state != CheckState::Pass) {
+                any_pending = true;
+            }
+        }
+        return if any_pending {
+            CheckState::Pending
+        } else {
+            CheckState::Pass
+        };
+    }
+
+    if runs.is_empty() {
+        return CheckState::None;
+    }
+    if runs.iter().any(|r| r.state == CheckState::Fail) {
+        return CheckState::Fail;
+    }
+    if runs.iter().any(|r| r.state != CheckState::Pass) {
+        return CheckState::Pending;
+    }
+    CheckState::Pass
+}
+
+/// Evaluate whether `drover/checks` specifically passed (for local `check_cmd` repos, closing #202).
+#[must_use]
+pub fn evaluate_drover_check_runs(runs: &[CheckRunInfo]) -> CheckState {
+    let drover_runs: Vec<&CheckRunInfo> = runs.iter().filter(|r| r.name == "drover/checks").collect();
+    if drover_runs.is_empty() {
+        return CheckState::None;
+    }
+    if drover_runs.iter().any(|r| r.state == CheckState::Fail) {
+        return CheckState::Fail;
+    }
+    if drover_runs.iter().any(|r| r.state != CheckState::Pass) {
+        return CheckState::Pending;
+    }
+    CheckState::Pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(name: &str, state: CheckState) -> CheckRunInfo {
+        CheckRunInfo {
+            name: name.into(),
+            state,
+            conclusion: None,
+            details_url: None,
+        }
+    }
+
+    #[test]
+    fn evaluate_check_runs_fails_closed_on_empty_and_missing_required() {
+        assert_eq!(evaluate_check_runs(&[], &[]), CheckState::None);
+        assert_eq!(
+            evaluate_check_runs(&[run("ci", CheckState::Pass)], &["ci".into(), "lint".into()]),
+            CheckState::Pending
+        );
+        assert_eq!(
+            evaluate_check_runs(
+                &[run("ci", CheckState::Pass), run("lint", CheckState::Fail)],
+                &["ci".into(), "lint".into()]
+            ),
+            CheckState::Fail
+        );
+        assert_eq!(
+            evaluate_check_runs(
+                &[run("ci", CheckState::Pass), run("lint", CheckState::Pass)],
+                &["ci".into(), "lint".into()]
+            ),
+            CheckState::Pass
+        );
+    }
+
+    #[test]
+    fn evaluate_drover_check_runs_ignores_foreign_green_statuses() {
+        let foreign = [run("ci/build", CheckState::Pass)];
+        assert_eq!(evaluate_drover_check_runs(&foreign), CheckState::None);
+        let both = [
+            run("ci/build", CheckState::Pass),
+            run("drover/checks", CheckState::Pass),
+        ];
+        assert_eq!(evaluate_drover_check_runs(&both), CheckState::Pass);
+    }
+}

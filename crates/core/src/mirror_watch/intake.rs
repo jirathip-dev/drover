@@ -3,7 +3,7 @@ mod text;
 use super::{strs, Pass};
 use crate::config::{MirrorConfig, RepoConfig};
 use crate::db::Store;
-use crate::host::anvil::owner::valid_oid;
+use crate::host::owner::valid_oid;
 use crate::model::{resolve_ask_choice, AskRecord, EventRecord};
 use crate::ops::resolve_mirror_branches;
 use crate::service::DroverService;

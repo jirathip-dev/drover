@@ -12,7 +12,11 @@ Every `drover` subcommand. Two global flags go before or after any of them:
 | Command | What it does |
 |---|---|
 | `drover init` | Writes a default config file if there is none |
-| `drover attach <name> --provider anvil\|github\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
+| `drover attach <name> --provider anvil\|github\|azure\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
+| `drover move <repo> --to anvil\|github\|azure\|forgejo --slug <slug> [--apply]` | One-time leak-scanned migration between hosts (dry-run by default; preserves exact numbers/timestamps when moving to Anvil; other targets get issues but no PRs, and the report lists what was not moved; `--clone-url` also pushes branches and tags; safe to rerun) |
+| `drover trust ls <repo>` | List trusted authors for stranger quarantine on a repo |
+| `drover trust add <repo> <author>` | Add a trusted author for stranger quarantine |
+| `drover trust rm <repo> <author>` | Remove a trusted author |
 | `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
 
 `attach` also takes `--api-url`, `--web-url`, `--clone-url`, `--token-file`, `--integration` (default `staging`),
@@ -115,7 +119,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 
 | Command | What it does |
 |---|---|
-| `drover serve [--bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI |
+| `drover serve [--bind addr] [--hooks-bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI; `--hooks-bind` opens an isolated listener serving only `/api/v1/hooks/{repo}` and `/api/v1/health` |
 | `drover mcp` | Runs the MCP server over stdio ([MCP](mcp.md)) |
 | `drover key create <name>` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored |
 | `drover key ls` | Lists keys |

@@ -95,6 +95,12 @@ impl BatchCtx<'_> {
     }
 
     fn involvement(&self, candidate: &Candidate) -> Result<Involvement> {
+        let alone = |code, reason| Ok(Involvement::Alone(ChecksAlone::new(code, reason)));
+        match self.ci_hold(candidate.entry.issue, &candidate.pr) {
+            Ok(None) => {}
+            Ok(Some(edit)) => return alone(AloneCode::CiEdit, format!("it {edit}")),
+            Err(err) => return alone(AloneCode::Error, format!("{err:#}")),
+        }
         let head = &candidate.pr.head_sha;
         let cwd = self.tree()?.checkout(self.repo(), self.cfg(), head)?;
         let store = self.lane.store;

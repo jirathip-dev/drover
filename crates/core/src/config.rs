@@ -4,24 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderKind {
-    Anvil,
-    Forgejo,
-    Github,
-}
-
-impl ProviderKind {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Anvil => "anvil",
-            Self::Forgejo => "forgejo",
-            Self::Github => "github",
-        }
-    }
-}
+pub use drover_hosts::model::ProviderKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MirrorConfig {
@@ -475,6 +458,41 @@ impl PushConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteHostConfig {
+    /// Explicit host check names that must pass before merging on host-CI repos (GitHub/Azure).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checks: Vec<String>,
+    /// Extra repo-relative CI/policy paths that require owner approval before merging on host-CI repos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_ci_paths: Vec<String>,
+    /// Authors whose PRs Drover may adopt on remote hosts (in addition to repo slug owner and agent).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_authors: Vec<String>,
+    /// Have Drover leak-scan, push, and open PRs after impl/fix lanes finish (default: true on GitHub/Azure, false on Anvil/Forgejo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drover_push: Option<bool>,
+    /// Seconds to cache remote host GET/GraphQL reads before revalidating with `ETag` (default: 15).
+    #[serde(default = "default_poll_ttl_secs")]
+    pub poll_ttl_secs: u64,
+    /// Per-request HTTP timeout in seconds when talking to this repo's host (default: 15).
+    #[serde(default = "default_host_timeout_secs")]
+    pub host_timeout_secs: u64,
+}
+
+impl Default for RemoteHostConfig {
+    fn default() -> Self {
+        Self {
+            required_checks: Vec::new(),
+            protected_ci_paths: Vec::new(),
+            trusted_authors: Vec::new(),
+            drover_push: None,
+            poll_ttl_secs: default_poll_ttl_secs(),
+            host_timeout_secs: default_host_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub provider: ProviderKind,
     /// Repo name on Anvil, or `owner/repo` on GitHub / Forgejo.
@@ -623,6 +641,9 @@ pub struct RepoConfig {
     /// Extra draft PR authors eligible for automatic adoption on first `impl` spawn (in addition to the repo slug owner and configured `agent`). Unset uses the default known-agent list; `[]` disables extra draft authors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_adopt_draft_authors: Option<Vec<String>>,
+    /// Remote host CI, quarantine, push, and polling settings (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub remote: RemoteHostConfig,
 }
 
 impl Default for RepoConfig {
@@ -682,8 +703,17 @@ impl Default for RepoConfig {
             mcp: Vec::new(),
             hook_secret: None,
             auto_adopt_draft_authors: None,
+            remote: RemoteHostConfig::default(),
         }
     }
+}
+
+fn default_poll_ttl_secs() -> u64 {
+    15
+}
+
+fn default_host_timeout_secs() -> u64 {
+    15
 }
 
 impl RepoConfig {
@@ -702,12 +732,39 @@ impl RepoConfig {
     }
 
     #[must_use]
+    pub(crate) fn uses_host_ci(&self) -> bool {
+        self.provider.uses_host_ci()
+    }
+
+    #[must_use]
+    pub(crate) fn drover_pushes(&self) -> bool {
+        self.remote
+            .drover_push
+            .unwrap_or_else(|| self.provider.drover_pushes_by_default())
+    }
+
+    fn azure_repo_url(&self) -> String {
+        let base = self
+            .api_url
+            .as_deref()
+            .unwrap_or("https://dev.azure.com")
+            .trim_end_matches('/');
+        let parts: Vec<&str> = self.slug.split('/').filter(|s| !s.is_empty()).collect();
+        match parts.as_slice() {
+            [org, proj, repo] => format!("{base}/{org}/{proj}/_git/{repo}"),
+            [org, proj] => format!("{base}/{org}/{proj}/_git/{proj}"),
+            _ => format!("{base}/{}", self.slug),
+        }
+    }
+
+    #[must_use]
     pub fn web_base(&self) -> String {
         if let Some(u) = &self.web_url {
             return format!("{}/{}", u.trim_end_matches('/'), self.slug);
         }
         match self.provider {
             ProviderKind::Github => format!("https://github.com/{}", self.slug),
+            ProviderKind::Azure => self.azure_repo_url(),
             ProviderKind::Anvil => {
                 let base = self
                     .api_url
@@ -735,6 +792,7 @@ impl RepoConfig {
         }
         match self.provider {
             ProviderKind::Github => format!("https://github.com/{}.git", self.slug),
+            ProviderKind::Azure => self.azure_repo_url(),
             ProviderKind::Anvil => {
                 let repo = self.slug.rsplit('/').next().unwrap_or(&self.slug);
                 home_dir()

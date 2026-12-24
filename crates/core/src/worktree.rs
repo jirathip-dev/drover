@@ -14,11 +14,13 @@ pub struct WorktreePaths {
     pub worktree: PathBuf,
 }
 
+pub(crate) const FETCH_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
+
 pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     git_with_stdin(cfg, args, cwd, Stdio::null())
 }
 
-fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
+pub(crate) fn git_command(cfg: &RepoConfig) -> Result<Command> {
     let mut cmd = Command::new("git");
     if cfg.provider == ProviderKind::Forgejo {
         if let Some(tok) = cfg.load_token()? {
@@ -26,6 +28,11 @@ fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: St
                 .arg(format!("http.extraHeader=Authorization: token {tok}"));
         }
     }
+    Ok(cmd)
+}
+
+fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
+    let mut cmd = git_command(cfg)?;
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -42,8 +49,12 @@ fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: St
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub(crate) fn bare_repo_path(work_dir: &Path, repo_name: &str) -> PathBuf {
+    work_dir.join(repo_name).join("repo.git")
+}
+
 pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<PathBuf> {
-    let bare = work_dir.join(repo_name).join("repo.git");
+    let bare = bare_repo_path(work_dir, repo_name);
     if !bare.exists() {
         if let Some(parent) = bare.parent() {
             std::fs::create_dir_all(parent)?;
@@ -54,7 +65,7 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
     }
     drop(git_with_auth(
         cfg,
-        &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        &["fetch", "--prune", "origin", FETCH_BRANCHES],
         Some(&bare),
     ));
     ensure_lane_excludes(&bare);
@@ -858,6 +869,9 @@ pub(crate) fn update_prepared(cfg: &RepoConfig, update: &Prepared<'_>) -> Result
         head,
         stop,
     } = *update;
+    if crate::git_push::is_forbidden_head_branch(branch, &cfg.integration) {
+        anyhow::bail!("refused to update forbidden head branch `{branch}`");
+    }
     if stop() {
         return Err(Stopped.into());
     }

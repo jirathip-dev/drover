@@ -46,13 +46,19 @@ fn router_with_state(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(
+pub(crate) fn hooks_router_with_state(state: AppState) -> Router {
+    api::hooks_only_router().with_state(state)
+}
+
+pub async fn serve_with_hooks(
     service: Arc<DroverService>,
     bind: &str,
+    hooks_bind: Option<&str>,
     drive_interval_secs: u64,
     ui_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let state = app_state(Arc::clone(&service), ui_dir);
+    let hooks_state = state.clone();
     let (events_tx, kicks) = (state.events_tx.clone(), Arc::clone(&state.kicks));
     let router = router_with_state(state);
     let cfg = service.config_snapshot()?;
@@ -71,66 +77,11 @@ pub async fn serve(
     ));
 
     if drive_interval_secs > 0 {
-        if cfg
-            .repo
-            .values()
-            .any(|repo| repo.outbound_ci.as_ref().is_some_and(|route| route.enabled))
-        {
-            spawn_periodic(&service, &events_tx, Duration::from_mins(1), Some("outbound CI"), |s| {
-                if s.deliver_outbound_ci().is_err() {
-                    eprintln!("outbound CI did not finish, inspect delivery events");
-                }
-            });
-        }
-        if cfg.mirror_push_secs > 0 {
-            spawn_periodic(
-                &service,
-                &events_tx,
-                Duration::from_secs(cfg.mirror_push_secs),
-                None,
-                |s| {
-                    drop(s.sync_mirrors(None, "daemon"));
-                },
-            );
-        }
-        if cfg.mirror_watch_secs > 0 {
-            spawn_periodic(
-                &service,
-                &events_tx,
-                Duration::from_secs(cfg.mirror_watch_secs),
-                Some("mirror watch"),
-                |s| match s.watch_mirrors(None, "daemon") {
-                    Ok(reports) => {
-                        for r in reports.iter().filter(|r| r.status == "error") {
-                            eprintln!(
-                                "mirror watch {} {} {} {}: {}",
-                                r.repo, r.mirror, r.kind, r.target, r.detail
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("mirror watch pass failed: {e:#}"),
-                },
-            );
-        }
-        spawn_periodic(
-            &service,
-            &events_tx,
-            Duration::from_mins(5),
-            Some("housekeeping"),
-            |s| {
-                if let Err(e) = s.housekeep_if_due() {
-                    eprintln!("housekeeping pass failed: {e:#}");
-                }
-            },
-        );
-        spawn_periodic(&service, &events_tx, Duration::from_mins(15), None, |s| {
-            drop(s.run_due_non_ratchet_jobs(false, None, "daemon"));
-        });
-        spawn_periodic(&service, &events_tx, Duration::from_mins(15), None, |s| {
-            drop(s.run_due_ratchet_jobs_if_idle(false, None, "daemon"));
-        });
+        spawn_daemon_timers(&service, &events_tx, &cfg);
     }
-
+    if let Some(hb) = hooks_bind {
+        spawn_hooks_listener(hb, hooks_state).await?;
+    }
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("drover listening on http://{addr}");
@@ -138,6 +89,78 @@ pub async fn serve(
         .with_graceful_shutdown(shutdown_signal(service))
         .await?;
     Ok(())
+}
+
+async fn spawn_hooks_listener(hooks_bind: &str, hooks_state: AppState) -> Result<()> {
+    let hooks_addr: SocketAddr = hooks_bind.parse()?;
+    let hooks_listener = tokio::net::TcpListener::bind(hooks_addr).await?;
+    eprintln!("drover hooks-only listener on http://{hooks_addr}");
+    let hooks_app = hooks_router_with_state(hooks_state);
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(hooks_listener, hooks_app).await {
+            eprintln!("drover hooks listener exited: {err}");
+        }
+    });
+    Ok(())
+}
+
+fn spawn_daemon_timers(
+    service: &Arc<DroverService>,
+    events_tx: &broadcast::Sender<()>,
+    cfg: &drover_core::config::Config,
+) {
+    if cfg
+        .repo
+        .values()
+        .any(|repo| repo.outbound_ci.as_ref().is_some_and(|route| route.enabled))
+    {
+        spawn_periodic(service, events_tx, Duration::from_mins(1), Some("outbound CI"), |s| {
+            if s.deliver_outbound_ci().is_err() {
+                eprintln!("outbound CI did not finish, inspect delivery events");
+            }
+        });
+    }
+    if cfg.mirror_push_secs > 0 {
+        spawn_periodic(
+            service,
+            events_tx,
+            Duration::from_secs(cfg.mirror_push_secs),
+            None,
+            |s| {
+                drop(s.sync_mirrors(None, "daemon"));
+            },
+        );
+    }
+    if cfg.mirror_watch_secs > 0 {
+        spawn_periodic(
+            service,
+            events_tx,
+            Duration::from_secs(cfg.mirror_watch_secs),
+            Some("mirror watch"),
+            |s| match s.watch_mirrors(None, "daemon") {
+                Ok(reports) => {
+                    for r in reports.iter().filter(|r| r.status == "error") {
+                        eprintln!(
+                            "mirror watch {} {} {} {}: {}",
+                            r.repo, r.mirror, r.kind, r.target, r.detail
+                        );
+                    }
+                }
+                Err(e) => eprintln!("mirror watch pass failed: {e:#}"),
+            },
+        );
+    }
+    spawn_periodic(service, events_tx, Duration::from_mins(5), Some("housekeeping"), |s| {
+        if let Err(e) = s.housekeep_if_due() {
+            eprintln!("housekeeping pass failed: {e:#}");
+        }
+    });
+    spawn_periodic(service, events_tx, Duration::from_mins(15), None, |s| {
+        drop(s.run_due_non_ratchet_jobs(false, None, "daemon"));
+    });
+    spawn_periodic(service, events_tx, Duration::from_mins(15), None, |s| {
+        drop(s.run_due_ratchet_jobs_if_idle(false, None, "daemon"));
+    });
 }
 
 async fn shutdown_signal(service: Arc<DroverService>) {
@@ -245,6 +268,20 @@ mod tests {
         )))
     }
 
+    fn test_hook_state(cfg: Config) -> Result<(AppState, Arc<kick::Kicks>)> {
+        let fake_host = FakeHost::new();
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(FakeLaneRunner::new()),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(fake_host.clone())) }),
+        ));
+        let state = app_state(svc, None);
+        let kicks = Arc::clone(&state.kicks);
+        Ok((state, kicks))
+    }
+
     #[tokio::test]
     async fn anvil_webhook_kicks_its_repo_and_checks_the_signature() -> Result<()> {
         let mut cfg = Config::default();
@@ -259,16 +296,7 @@ mod tests {
                 },
             );
         }
-        let fake_host = FakeHost::new();
-        let svc = Arc::new(DroverService::with_components(
-            cfg,
-            Store::open_memory()?,
-            Arc::new(FakeLaneRunner::new()),
-            Arc::new(NoopWorktree),
-            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(fake_host.clone())) }),
-        ));
-        let state = app_state(svc, None);
-        let kicks = Arc::clone(&state.kicks);
+        let (state, kicks) = test_hook_state(cfg)?;
         let app = router_with_state(state);
         let body = r#"{"event":"pr.opened","repo":"signed"}"#;
         let post = |repo: &str, sig: Option<String>| -> Result<Request<Body>> {
@@ -299,6 +327,97 @@ mod tests {
         assert_eq!(
             kicks.take(),
             Some(kick::Target::Repos(["demo", "signed"].map(String::from).into()))
+        );
+        Ok(())
+    }
+
+    fn remote_hook_config() -> Config {
+        let mut cfg = Config::default();
+        for (name, provider, slug, secret) in [
+            ("gh-signed", ProviderKind::Github, "o/r", Some("gh-secret")),
+            ("gh-unsigned", ProviderKind::Github, "o/r2", None),
+            ("az-signed", ProviderKind::Azure, "org/proj/repo", Some("az-secret")),
+        ] {
+            cfg.repo.insert(
+                name.into(),
+                RepoConfig {
+                    provider,
+                    slug: slug.into(),
+                    hook_secret: secret.map(String::from),
+                    ..RepoConfig::default()
+                },
+            );
+        }
+        cfg
+    }
+
+    async fn send_hook(app: &Router, uri: &str, headers: &[(&str, &str)], body: &str) -> Result<StatusCode> {
+        let mut req = Request::builder().method("POST").uri(uri);
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = app.clone().oneshot(req.body(Body::from(body.to_string()))?).await?;
+        Ok(resp.status())
+    }
+
+    #[tokio::test]
+    async fn remote_webhooks_require_secrets_and_hooks_only_router_blocks_admin_api() -> Result<()> {
+        let (state, kicks) = test_hook_state(remote_hook_config())?;
+        let app = hooks_router_with_state(state);
+
+        let admin = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/status").body(Body::empty())?)
+            .await?;
+        assert_eq!(admin.status(), StatusCode::NOT_FOUND);
+        let health = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty())?)
+            .await?;
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let body = r#"{"action":"completed"}"#;
+        let gh_sig = format!(
+            "sha256={}",
+            drover_core::webhook::hmac_sha256_hex(b"gh-secret", body.as_bytes())
+        );
+        assert_eq!(
+            send_hook(&app, "/api/v1/hooks/gh-unsigned", &[], body).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send_hook(
+                &app,
+                "/api/v1/hooks/gh-signed",
+                &[("X-GitHub-Event", "check_suite"), ("X-Hub-Signature-256", &gh_sig)],
+                body
+            )
+            .await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_hook(
+                &app,
+                "/api/v1/hooks/az-signed",
+                &[("X-Drover-Webhook-Secret", "wrong")],
+                body
+            )
+            .await?,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send_hook(
+                &app,
+                "/api/v1/hooks/az-signed",
+                &[("X-Drover-Webhook-Secret", "az-secret")],
+                body
+            )
+            .await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            kicks.take(),
+            Some(kick::Target::Repos(["az-signed", "gh-signed"].map(String::from).into()))
         );
         Ok(())
     }

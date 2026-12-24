@@ -1,5 +1,5 @@
 use super::{
-    auto_adopt_candidates, default_impl_branch, is_first_impl_candidate, linked_pr, match_default_branch_pr,
+    auto_adopt_candidates_trusted, default_impl_branch, is_first_impl_candidate, linked_pr, match_default_branch_pr,
     match_eligible_pr_for_entry, match_pr_for_issue, sync_snapshot_entry, DriveReport, LaneCtx, PrSnapshot,
 };
 use crate::config::RepoConfig;
@@ -59,6 +59,7 @@ fn adopts_once_released(
     issue_labels: &[String],
     prs: &[HostPr],
     entries: &[QueueEntry],
+    trusted: &[String],
 ) -> bool {
     let mut released = entry.clone();
     released.claimed_by = None;
@@ -70,11 +71,12 @@ fn adopts_once_released(
         return false;
     }
     if !is_first_impl_candidate(&released) {
-        return match_eligible_pr_for_entry(&released, cfg, prs, entries).is_some();
+        return match_eligible_pr_for_entry(&released, cfg, prs, entries, trusted).is_some();
     }
     next_pre_impl_stage(&cfg.roles, &cfg.role_labels, issue_labels, &released.workflow.done).is_none()
-        && (!auto_adopt_candidates(&released, cfg, prs, entries).is_empty()
-            || match_default_branch_pr(&released, cfg, prs, entries, &default_impl_branch(&released)).is_some())
+        && (!auto_adopt_candidates_trusted(&released, cfg, prs, entries, trusted).is_empty()
+            || match_default_branch_pr(&released, cfg, prs, entries, &default_impl_branch(&released), trusted)
+                .is_some())
 }
 
 pub(crate) fn closed_on_release(
@@ -82,6 +84,7 @@ pub(crate) fn closed_on_release(
     cfg: &RepoConfig,
     entry: &QueueEntry,
     entries: &[QueueEntry],
+    trusted: &[String],
     force: bool,
 ) -> Result<bool> {
     let name = format!("{}#{}", entry.repo, entry.issue);
@@ -105,7 +108,7 @@ pub(crate) fn closed_on_release(
     let prs = host
         .list_prs(false)
         .map_err(|e| anyhow!("{name}: can't list PRs to release the claim ({e:#})"))?;
-    if adopts_once_released(entry, cfg, &issue.labels, &prs, entries) {
+    if adopts_once_released(entry, cfg, &issue.labels, &prs, entries, trusted) {
         return Ok(false);
     }
     if let Some(pr) = linked_pr(entry.issue, &prs, is_open) {
