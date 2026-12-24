@@ -1,4 +1,4 @@
-use super::{acted, demo_service_with, finish, DummyWorktree};
+use super::{acted, demo_service_with, finish, set_pr_head, DummyWorktree};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
@@ -650,11 +650,7 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
     svc.answer_ask(&ask.id, "approve", "owner")?;
 
     let new_sha = "b".repeat(40);
-    host.with_state(|s| {
-        if let Some(p) = s.prs.get_mut(&pr.number) {
-            p.head_sha = new_sha.clone();
-        }
-    })?;
+    set_pr_head(&host, pr.number, &new_sha)?;
 
     let r_check = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r_check, "checks passed"), "{r_check:?}");

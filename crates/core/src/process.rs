@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -75,10 +76,11 @@ impl Until<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Stderr {
     Capture,
     Discard,
+    Hold(File),
 }
 
 pub(crate) fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
@@ -100,13 +102,23 @@ pub(crate) fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdi
 }
 
 pub(crate) fn run_until(cmd: &mut Command, timeout: Duration, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
+    run_holding(cmd, timeout, stdin, None, stop)
+}
+
+pub(crate) fn run_holding(
+    cmd: &mut Command,
+    timeout: Duration,
+    stdin: Stdio,
+    held: Option<File>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Output> {
     cmd.stdin(stdin);
     let until = Until {
         timeout,
         group: true,
         stop: Some(stop),
     };
-    spawn_and_wait(cmd, &until, Stderr::Capture)
+    spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
 }
 
 pub(crate) fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String> {
@@ -153,6 +165,7 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
     let err_to = match err {
         Stderr::Capture => Stdio::piped(),
         Stderr::Discard => Stdio::null(),
+        Stderr::Hold(file) => file.into(),
     };
     cmd.stdout(Stdio::piped()).stderr(err_to);
     if until.group {

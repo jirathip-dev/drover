@@ -21,8 +21,8 @@ use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConv
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::SpikeCtx;
 use crate::worktree::{
-    branch_facts, ensure_job_worktree, prepare_issue, run_check_command, update_branch, BranchFacts, Change,
-    UpdateOutcome,
+    branch_facts, ensure_job_worktree, prepare_issue, resolve::Prepared, run_check_command, update_branch,
+    update_prepared, BranchFacts, Change, UpdateOutcome,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -109,11 +109,9 @@ pub trait WorktreeManager: Send + Sync {
         repo_name: &str,
         cfg: &RepoConfig,
         issue: u64,
-        _cwd: &Path,
-        branch: &str,
-        head: &str,
+        update: &Prepared<'_>,
     ) -> Result<UpdateOutcome> {
-        self.update(repo_name, cfg, issue, branch, head)
+        self.update(repo_name, cfg, issue, update.branch, update.head)
     }
 
     fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
@@ -259,11 +257,9 @@ impl WorktreeManager for GitWorktreeManager {
         _repo_name: &str,
         cfg: &RepoConfig,
         _issue: u64,
-        cwd: &Path,
-        branch: &str,
-        head: &str,
+        update: &Prepared<'_>,
     ) -> Result<UpdateOutcome> {
-        update_branch(cfg, cwd, branch, head)
+        update_prepared(cfg, update)
     }
 
     fn remote_head(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
@@ -594,6 +590,7 @@ pub(crate) struct LaneCtx<'a> {
     policy_file: Option<&'a Path>,
     pub(crate) store: StoreAccess<'a>,
     accounts: LaneAccounts<'a>,
+    slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
 }
 
 pub(crate) struct SpawnRequest<'a> {
@@ -608,6 +605,10 @@ pub(crate) struct SpawnRequest<'a> {
 }
 
 impl LaneCtx<'_> {
+    fn stopping(&self) -> bool {
+        self.slots.as_ref().is_some_and(|slots| slots.stopping())
+    }
+
     pub(crate) fn prepare(
         &self,
         worktrees: &dyn WorktreeManager,
@@ -1644,6 +1645,7 @@ fn run_update(
     expected_pr: &ExpectedPrState,
     branch: &str,
     (pr_number, head_sha): (u64, String),
+    heavy: Option<&mut HeavySlots>,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
@@ -1656,9 +1658,18 @@ fn run_update(
                 .push(format!("{repo_name}#{}: PR #{pr_number} conflict-resumed", entry.issue));
             return Ok(());
         }
+        Ok(Some(UpdateOutcome::NoCapacity)) => {
+            return hold_update(store, entry, expected_pr, crate::heavy::commands::WAIT);
+        }
+        Err(err) if err.is::<crate::process::Stopped>() => {
+            return hold_update(store, entry, expected_pr, "update stopped with drover, starting over");
+        }
         Ok(Some(outcome)) => Ok(outcome),
         Err(err) => Err(err),
     };
+    if update.as_ref().is_ok_and(UpdateOutcome::ran_resolve_cmd) {
+        heavy.map(HeavySlots::record_check_run);
+    }
     let question = update
         .as_ref()
         .err()
@@ -1729,6 +1740,18 @@ fn ask_about_merge(
     Ok(())
 }
 
+fn hold_update(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
+    waiting: &str,
+) -> Result<()> {
+    entry.waiting = Some(waiting.into());
+    entry.updated_at = Store::now_ts();
+    store.with(|s| s.queue_save_drive_expected(entry, expected_pr))?;
+    Ok(())
+}
+
 fn update_result(
     entry: &mut QueueEntry,
     base: &str,
@@ -1737,7 +1760,7 @@ fn update_result(
     update: Result<UpdateOutcome>,
 ) -> (&'static str, serde_json::Value) {
     match update {
-        Ok(UpdateOutcome::Updated { head, files }) => {
+        Ok(UpdateOutcome::Updated { head, files, rebuilt }) => {
             entry.workflow.update_conflict = None;
             entry.workflow.verify = None;
             entry.workflow.heavy_bypasses = 0;
@@ -1746,16 +1769,18 @@ fn update_result(
             entry.head_sha = Some(head.clone());
             entry.last_verdict = None;
             entry.waiting = None;
-            (
-                "pure-update",
-                json!({"pr": pr_number, "from": head_sha, "to": head, "files": files}),
-            )
+            let mut note = json!({"pr": pr_number, "from": head_sha, "to": head, "files": files});
+            if let Some(fields) = note.as_object_mut().filter(|_| !rebuilt.is_empty()) {
+                fields.insert("rebuilt".into(), json!(rebuilt));
+            }
+            ("pure-update", note)
         }
+        Ok(UpdateOutcome::NoCapacity) => ("update-noop", json!({"pr": pr_number, "head_sha": head_sha})),
         Ok(UpdateOutcome::UpToDate) => {
             stuck_merge::refreshed(entry, head_sha, head_sha);
             ("update-noop", json!({"pr": pr_number, "head_sha": head_sha}))
         }
-        Ok(UpdateOutcome::Conflict { files }) => {
+        Ok(UpdateOutcome::Conflict { files, refused }) => {
             entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
             entry.workflow.merge_retry = None;
             entry.workflow.update_conflict = Some(UpdateConflict {
@@ -1763,10 +1788,11 @@ fn update_result(
                 files: files.clone(),
                 extra: Vec::new(),
             });
-            (
-                "update-conflict",
-                json!({"pr": pr_number, "head_sha": head_sha, "files": files}),
-            )
+            let mut note = json!({"pr": pr_number, "head_sha": head_sha, "files": files});
+            if let (Some(fields), Some(why)) = (note.as_object_mut(), refused) {
+                fields.insert("resolve_error".into(), json!(why));
+            }
+            ("update-conflict", note)
         }
         Err(err) => {
             entry.waiting = Some(format!("update with {base} failed: {err}"));
@@ -2617,6 +2643,7 @@ pub(crate) fn drive_repo_with_context(
         policy_file,
         store,
         accounts,
+        slots: turn.slots.clone(),
     };
     let verify_enabled = cfg.role_enabled("verify");
     let pre_impl_enabled = PreImplStage::ALL
@@ -3572,6 +3599,12 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::Update { pr_number, head_sha } => {
+                let may_build = cfg.resolve_cmd.is_none() || heavy.as_deref().is_none_or(HeavySlots::can_run_check);
+                if !may_build {
+                    turn.waiting.heavy = true;
+                    checks::wait(store, entry, &expected_pr, HEAVY_WAIT, &heavy_tracker)?;
+                    continue;
+                }
                 let branch = pr_branch(matched_pr.as_ref(), entry);
                 run_update(
                     &ctx,
@@ -3582,6 +3615,7 @@ pub(crate) fn drive_repo_with_context(
                     &expected_pr,
                     &branch,
                     (pr_number, head_sha),
+                    heavy.as_deref_mut(),
                     &mut report,
                     opened_asks,
                 )?;

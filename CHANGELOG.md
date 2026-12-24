@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `resolve_cmd` under `[repo.<name>]` rebuilds conflicting generated files when Drover merges the integration branch into
+  a PR, so those conflicts need no fix lane. Drover checks the result and falls back to the fix lane. Off by default (see
+  [configuration](docs/configuration.md#conflicts-in-generated-files), #310).
 - `light_fix_checks` under `[repo.<name>]` lets fix lanes of a Gatekeeper repo rerun only the failed gates, the core
   gates and related tests, and leaves the full check to the official run. After two failed fix rounds in a row the
   lane runs the full check once. Off by default. `checks-fail` events now list `failed_gates`. See

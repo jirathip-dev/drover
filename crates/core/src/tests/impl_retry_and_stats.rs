@@ -1,4 +1,4 @@
-use super::{acted, demo_service, demo_service_with, finish, sample_entry, DummyWorktree};
+use super::{acted, demo_service, demo_service_with, entry, finish, sample_entry, DummyWorktree};
 use crate::config::RepoConfig;
 use crate::db::Store;
 use crate::drive::{impl_retry_backoff_secs, IMPL_FAST_EXIT_SECS};
@@ -10,11 +10,6 @@ use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
-
-fn entry(svc: &DroverService, issue: u64) -> Result<QueueEntry> {
-    svc.with_store_ro(|s| s.queue_get("demo", issue))??
-        .ok_or_else(|| anyhow!("#{issue} missing"))
-}
 
 fn update_entry(svc: &DroverService, issue: u64, f: impl FnOnce(&mut QueueEntry)) -> Result<()> {
     svc.with_store_ro(|s| {

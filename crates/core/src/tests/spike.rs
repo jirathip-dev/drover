@@ -1,4 +1,4 @@
-use super::{acted, demo_service_with, finish, green_pr, sample_entry};
+use super::{acted, demo_service_with, entry, finish, green_pr, sample_entry};
 use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
 use crate::flow::{decide, FlowAction, IssueFacts};
@@ -68,13 +68,6 @@ fn rig(cfg: RepoConfig) -> Result<Rig> {
     let wt = Arc::new(SpikeWorktree::default());
     let (svc, host, lanes) = demo_service_with(cfg, wt.clone())?;
     Ok(Rig { svc, host, lanes, wt })
-}
-
-fn entry(svc: &DroverService, issue: u64) -> Result<QueueEntry> {
-    svc.queue_list(Some("demo"), true)?
-        .into_iter()
-        .find(|e| e.issue == issue)
-        .ok_or_else(|| anyhow!("#{issue} not queued"))
 }
 
 fn roles_spawned(lanes: &FakeLaneRunner) -> Result<Vec<String>> {

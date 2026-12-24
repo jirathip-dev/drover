@@ -1,4 +1,4 @@
-use super::{acted, demo_service_with, finish, green_pr, sample_entry};
+use super::{acted, demo_service_with, finish, green_pr, sample_entry, set_pr_head};
 use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
 use crate::flow::{decide, find_overlap, FlowAction, IssueFacts, Overlap};
@@ -10,8 +10,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod resolve;
+
 fn sha(c: char) -> String {
     c.to_string().repeat(40)
+}
+
+fn updated_to(head: &str, files: &[&str]) -> UpdateOutcome {
+    UpdateOutcome::Updated {
+        head: head.into(),
+        files: strings(files),
+        rebuilt: Vec::new(),
+    }
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -397,10 +407,7 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
 
     let new_head = sha('e');
     wt.set_behind(&pr.head_sha, true)?;
-    wt.set_outcome(UpdateOutcome::Updated {
-        head: new_head.clone(),
-        files: strings(&["src/lib.rs"]),
-    })?;
+    wt.set_outcome(updated_to(&new_head, &["src/lib.rs"]))?;
     assert!(acted(
         &svc.drive_now(Some("demo"), "test")?,
         "pure-update with origin/staging"
@@ -460,6 +467,7 @@ fn drive_turns_update_conflict_into_fix_round_naming_files() -> Result<()> {
     wt.set_behind(&pr.head_sha, true)?;
     wt.set_outcome(UpdateOutcome::Conflict {
         files: strings(&["src/lib.rs"]),
+        refused: None,
     })?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "update-conflict"));
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned fix round 1"));
@@ -491,6 +499,7 @@ fn conflict_repair_stalls_reach_the_limit_across_later_drive_ticks() -> Result<(
     wt.set_behind(&pr.head_sha, true)?;
     wt.set_outcome(UpdateOutcome::Conflict {
         files: strings(&["src/lib.rs"]),
+        refused: None,
     })?;
     assert!(acted(&tick()?, "update-conflict"));
     for attempt in 1..=2 {
@@ -584,10 +593,7 @@ fn a_peer_updated_this_tick_cannot_clear_a_hold_using_its_old_head() -> Result<(
         host.post_commit_status(&pr.head_sha, "success", "drover/checks", "passed")?;
     }
     let updated = sha('f');
-    wt.set_outcome(UpdateOutcome::Updated {
-        head: updated.clone(),
-        files: Vec::new(),
-    })?;
+    wt.set_outcome(updated_to(&updated, &[]))?;
     wt.compatible
         .lock()
         .map_err(|_| anyhow!("poisoned"))?
@@ -721,14 +727,6 @@ pub(super) fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, 
         ..RepoConfig::default()
     };
     Ok((tmp, seed, work, cfg))
-}
-
-fn set_pr_head(host: &crate::host::fake::FakeHost, number: u64, head: &str) -> Result<()> {
-    host.with_state(|s| {
-        if let Some(pr) = s.prs.get_mut(&number) {
-            pr.head_sha = head.into();
-        }
-    })
 }
 
 struct Interrupted {
@@ -1216,7 +1214,7 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     assert!(!facts.contains_key(&unknown));
 
     let wt1 = ensure_issue_worktree(&work, "demo", &cfg, 1, "drover/issue-1")?.worktree;
-    let UpdateOutcome::Updated { head, files } = update_branch(&cfg, &wt1, "drover/issue-1", &clean)? else {
+    let UpdateOutcome::Updated { head, files, .. } = update_branch(&cfg, &wt1, "drover/issue-1", &clean)? else {
         return Err(anyhow!("expected a pushed merge"));
     };
     assert!(files.is_empty(), "{files:?}");
@@ -1234,7 +1232,8 @@ fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     assert_eq!(
         got,
         UpdateOutcome::Conflict {
-            files: strings(&["a.txt"])
+            files: strings(&["a.txt"]),
+            refused: None,
         }
     );
     assert_eq!(git(&wt2, &["status", "--porcelain"])?, "");
@@ -1300,7 +1299,8 @@ fn untracked_antigravity_skill_does_not_mark_worktree_dirty_or_block_update_bran
         !is_dirty(&cfg, &paths.worktree)?,
         "untracked skill file must be ignored"
     );
-    let UpdateOutcome::Updated { head, files } = update_branch(&cfg, &paths.worktree, "drover/issue-102", &pr_head)?
+    let UpdateOutcome::Updated { head, files, .. } =
+        update_branch(&cfg, &paths.worktree, "drover/issue-102", &pr_head)?
     else {
         return Err(anyhow!("expected clean update_branch with untracked skill file"));
     };
@@ -2093,11 +2093,9 @@ impl WorktreeManager for AfterPrepare {
         repo: &str,
         cfg: &RepoConfig,
         issue: u64,
-        cwd: &Path,
-        branch: &str,
-        head: &str,
+        update: &crate::worktree::resolve::Prepared<'_>,
     ) -> Result<UpdateOutcome> {
-        self.0.update_prepared(repo, cfg, issue, cwd, branch, head)
+        self.0.update_prepared(repo, cfg, issue, update)
     }
 
     fn issue_worktree(&self, repo: &str, cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {

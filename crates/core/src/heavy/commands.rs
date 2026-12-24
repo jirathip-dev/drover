@@ -243,6 +243,10 @@ impl Pool {
         self.acquire(self.command("check", Some(issue), "checks"), timeout)
     }
 
+    pub(crate) fn rebuild(&self) -> Result<Option<Permit>> {
+        self.acquire(self.command("check", None, "resolve_cmd"), Duration::ZERO)
+    }
+
     pub(crate) fn job(&self, label: &str) -> Result<Permit> {
         self.acquire(self.command("job", None, label), Duration::from_secs(30))?
             .context(WAIT)

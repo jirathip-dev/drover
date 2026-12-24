@@ -45,7 +45,9 @@ Before posting a status the worker reacquires the drive lock and checks the curr
 body, checkout and queue state. A changed input produces `checks-stale` and a fresh pass. A command
 failure still goes through the normal fix and review process. On `checks-error`, inspect the event for
 an infrastructure error. The reservation is released and the next periodic pass can retry. Graceful
-shutdown drains the current worker. After a hard stop, check for surviving build processes before restarting.
+shutdown drains the current worker and stops a running
+[`resolve_cmd`](configuration.md#conflicts-in-generated-files). After a hard stop, check for surviving build processes
+before restarting.
 
 ## `drover amend <repo> <issue> "<line>" [--replace]`
 

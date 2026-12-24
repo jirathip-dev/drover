@@ -1,17 +1,9 @@
-use super::{acted, answer_stage, demo_service, finish};
+use super::{acted, answer_stage, demo_service, entry, finish};
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
-use crate::model::{IssueStage, QueueEntry};
-use crate::service::DroverService;
+use crate::model::IssueStage;
 use crate::shed::LaneRunner;
 use anyhow::{anyhow, Result};
-
-fn entry(svc: &DroverService, issue: u64) -> Result<QueueEntry> {
-    svc.queue_list(Some("demo"), true)?
-        .into_iter()
-        .find(|e| e.issue == issue)
-        .ok_or_else(|| anyhow!("#{issue} not queued"))
-}
 
 fn spawned(lanes: &crate::shed::FakeLaneRunner, role: &str) -> Result<usize> {
     lanes.with_state(|s| s.spawned.iter().filter(|l| l.role == role).count())

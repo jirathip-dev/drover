@@ -140,7 +140,7 @@ fn write_shim(at: &Path, exec: &str, tmp: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worktree::{run_check_command, run_shell_command};
+    use crate::worktree::{run_check_command, run_shell_command, Bounds};
     use anyhow::Result;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -294,7 +294,7 @@ mod tests {
         script(&owner.join("second").join(CACHE), "echo second")?;
         let path = format!("{0}/first:{0}/second:/usr/bin:/bin", owner.display());
         let env = Env::from([("PATH".into(), path)]);
-        let (ok, plain, _) = run_shell_command(&owner, CACHE, &env, None, None)?;
+        let (ok, plain, _) = run_shell_command(&owner, CACHE, &env, None, &Bounds::default())?;
         assert!(ok == Some(0) && plain.trim() == "second", "{plain}");
         let (ok, out) = run_check_command(&owner, CACHE, &env)?;
         assert!(ok && out.trim() == "second", "{out}");

@@ -1,3 +1,4 @@
+use super::set_pr_head;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{
@@ -1012,11 +1013,7 @@ fn pr_adopt_ask_rejects_claimed_pr_and_stores_live_host_fields() -> Result<()> {
     assert_eq!(find_queue_entry(&svc, i1)?.pr_number, None);
 
     let live_sha = "b".repeat(40);
-    host.with_state(|s| {
-        if let Some(p) = s.prs.get_mut(&pr_b) {
-            p.head_sha.clone_from(&live_sha);
-        }
-    })?;
+    set_pr_head(&host, pr_b, &live_sha)?;
     svc.answer_ask(&ask_id, "2", "owner")?;
     let adopted = find_queue_entry(&svc, i1)?;
     assert_eq!(adopted.stage, IssueStage::Queued);
@@ -1327,11 +1324,7 @@ fn review_verify_checks_and_fix_refuse_wrong_or_dirty_checkout() -> Result<()> {
     let pr = h
         .host
         .create_pr("Adopted PR", "Fixes #1", "ext/adopted-pr", "staging")?;
-    h.host.with_state(|s| {
-        if let Some(p) = s.prs.get_mut(&pr.number) {
-            p.head_sha.clone_from(&sha_a);
-        }
-    })?;
+    set_pr_head(&h.host, pr.number, &sha_a)?;
     h.host.post_commit_status(&sha_a, "success", "drover/checks", "green")?;
     h.svc.queue_add_from_pr("demo", issue.number, pr.number, "cli")?;
 
@@ -1349,11 +1342,7 @@ fn review_verify_checks_and_fix_refuse_wrong_or_dirty_checkout() -> Result<()> {
     assert_waiting_contains(&h.svc, issue.number, &["refused review:", "uncommitted changes"])?;
 
     let sha_b = push_commit(&h.seed, "ext/adopted-pr", None, "feature.txt", "v2\n", "v2")?;
-    h.host.with_state(|s| {
-        if let Some(p) = s.prs.get_mut(&pr.number) {
-            p.head_sha.clone_from(&sha_b);
-        }
-    })?;
+    set_pr_head(&h.host, pr.number, &sha_b)?;
     std::fs::remove_file(wt.join("untracked.txt"))?;
     let _ = crate::worktree::ensure_issue_worktree(&h.work, "demo", &h.rcfg, issue.number, "ext/adopted-pr")?;
     std::fs::write(wt.join("untracked.txt"), "dirty checks\n")?;
@@ -1485,11 +1474,7 @@ fn auto_adopt_body_only_pr_enforces_update_before_review_and_serialize_overlaps(
         .head_sha
         .ok_or_else(|| anyhow!("missing updated head_sha after pure-update"))?;
     assert_ne!(updated_sha1, sha1);
-    h.host.with_state(|s| {
-        if let Some(p) = s.prs.get_mut(&pr1) {
-            p.head_sha.clone_from(&updated_sha1);
-        }
-    })?;
+    set_pr_head(&h.host, pr1, &updated_sha1)?;
 
     let sha2 = push_commit(
         &h.seed,

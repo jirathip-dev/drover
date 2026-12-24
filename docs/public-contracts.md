@@ -382,8 +382,9 @@ Always processes all files in `dir` before returning any error so no raw HAR is 
 - A heavy command lease follows the process that builds. `WorktreeManager::run_checks_limited`,
   `run_check_command_leased` and `Lab::hold_lease` hand a duplicate of the locked lease file to the check or each
   ratchet measure, so the reservation lasts while it and its children run, even when drover exits first. A
-  manager or lab that starts no process ignores the lease. `process::run_group_stdout` and
-  `process::run_until` give their child the stdin they are handed: `/dev/null` or a lease the child must hold.
+  manager or lab that starts no process ignores the lease. `process::run_group_stdout`,
+  `process::run_until` and `process::run_holding` give their child the stdin they are handed: `/dev/null` or a lease
+  the child must hold.
 - `HeavySlots::bypass` — Why lane limits apply although `heavy_commands` is on, one line per shell and flag. Empty
   in command mode and when the setting is off. `Config::heavy_bypass` holds the same list in memory. It is never
   written to the config file.
@@ -794,11 +795,32 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 **`UpdateOutcome::Updated`**
 
 A merge commit was pushed. The PR's new head and the files modified on both the PR and integration since their
-merge base (empty when the two sides changed disjoint files).
+merge base (empty when the two sides changed disjoint files). `rebuilt` names every file `resolve_cmd` changed or
+resolved, and is empty when the merge was clean.
 
 - `UpdateOutcome::UpToDate` — The branch already contains `origin/<integration>`.
 
-- `UpdateOutcome::Conflict` — The merge conflicted in these files and was aborted.
+- `UpdateOutcome::Conflict` — The merge conflicted in these files and was aborted. `refused` says why the result of
+  `resolve_cmd` was not used, and is `None` when the repo sets no command.
+
+- `UpdateOutcome::NoCapacity` — The merge conflicts and `resolve_cmd` found no free heavy command slot. The merge was not
+  started and is tried again on a later pass.
+
+- From before an update merge starts until it is pushed or undone, `drover-resolve` in the checkout's Git directory holds
+  the PR head. This also covers clean merges and repos without `resolve_cmd`. A file left by a stopped Drover is handled
+  on the next pass, before any lane starts. Drover resets the checkout to that head only when the PR branch is checked
+  out there with a merge pending, with one clean, unpushed merge commit on top, or clean at that head with an
+  `index.lock`. Otherwise it removes only the file.
+- Drover locks `drover-resolve` while it updates. `resolve_cmd` and the Git commands of the update inherit the lock, so
+  it lasts while any of them runs, even after Drover is killed. A pass that cannot take the lock keeps the file, changes
+  nothing and lets the PR wait. Once it has the lock, an `index.lock` in the checkout is stale and is removed with the
+  merge.
+- `resolve_cmd` gets the lock on standard error, moves it to file descriptor 9 and sends standard error to standard
+  output. The file is open for reading only, so output of a login profile cannot change it. Standard input stays free
+  for the heavy command lease.
+- `Prepared::stop` turns true when Drover shuts down. The running `resolve_cmd` is then stopped, the checkout is
+  restored and the PR waits with `update stopped with drover, starting over`. No new update starts, and a run that fails
+  during a shutdown never counts as refused.
 
 - Preparation re-lists lanes right before moving, repairing or creating a checkout. An unavailable Shed is
   not evidence of idleness, and a caller without a lane runner may prepare a healthy checkout but never

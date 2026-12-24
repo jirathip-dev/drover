@@ -214,6 +214,60 @@ no extra fetch. It never checks out a branch or changes a lane's index. A new he
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 
+## Conflicts in generated files
+
+Before a review, Drover merges the integration branch into a PR that is behind it (`update_before_review`). A conflict
+aborts that merge and starts a fix lane. When the conflict is only in generated files, a command of the repo can
+rebuild them instead:
+
+```toml
+[repo.my-repo]
+resolve_cmd = "node scripts/regen.mjs --resolve"   # unset (the default): every conflict goes to a fix lane
+resolve_timeout_secs = 300                         # default 300; a run past it counts as failed
+```
+
+The command runs with `sh -lc` in the PR's checkout, in the middle of the merge, with the same environment as the
+check. It must resolve and `git add` the files it owns, then exit 0. It must fail when a conflicted file is not one it
+can rebuild. It must not commit, abort the merge or switch branches.
+
+Drover commits the merge and pushes it only when all of this holds:
+
+- The command exited 0 in time, and no path is unmerged.
+- No conflict marker is left in the files that conflicted.
+- Nothing is left unstaged or untracked. Ignored files are fine.
+- Every other file the command changed was already changed by one side of the merge, or is marked `linguist-generated`
+  in `.gitattributes`. The marks are read from the merge as it was before the command ran.
+
+Otherwise Drover restores the checkout and starts the fix lane with the original list of conflicts. The
+`update-conflict` event then has the reason in `resolve_error`. After a rebuild, `pure-update` lists the files in
+`rebuilt`. The new commit needs its own check and review, like any other update.
+
+Drover does not check that each conflicted file is marked generated. If the command resolves a code file, Drover
+accepts it, so keep that refusal in the command.
+
+The run happens inside the drive pass, and other repos wait for it. Keep the command short. In a `heavy` repo it counts
+toward the build limit. With `heavy_commands` it takes one command slot. Drover first tests in memory whether the merge
+conflicts. If it does and no slot is free, the update waits for a later pass: the merge does not start and the pass
+does not wait. PRs that merge cleanly need no slot. With lane limits, updates of a repo that sets `resolve_cmd` wait
+while no check could start, and a run that finds the slots full uses one of the `max_heavy_checks` passes.
+
+A conflicted PR tries for a slot once per pass and does not queue for it, so commands that do queue can go first. On a
+host that stays full it can wait a long time, with `waiting for heavy command capacity` as its reason. It does not fall
+back to a fix lane, because that lane would need the same slots. Raise `max_heavy_in_flight` if this happens often.
+
+When Drover shuts down, it stops the command, restores the checkout and starts the update again after the restart. If
+Drover is killed instead, the command may still be running. The PR then waits, and no lane starts in its checkout, until
+the command and every process it started have ended. The reason names the lock file they hold. Drover has no time limit
+on such a run, so end it yourself if it hangs, and do not leave a background process behind from the command.
+
+After that, the next pass drops the unfinished merge, or a finished one it had not pushed, removes a leftover
+`index.lock` and starts again. It never drops a merge it did not start. Edits without a pending merge also stay, and
+Drover reports them as [unfinished edits](operations.md#unfinished-edits-before-an-update).
+
+Batches do not use the command. Their members are already reviewed, so a file rebuilt in the combined commit would land
+without a review. A member that conflicts drops out as before. Once the batch lands, that PR is updated on its own,
+where the command runs and the result is reviewed.
+
 ## Batches of reviewed pull requests
 
 When checks are the slow part, several reviewed PRs can share one check run and land together:
@@ -238,11 +292,12 @@ an unmet blocker, failed findings or a live lane, or when it needs a `[law]` or 
 while landing is paused.
 
 **Checking.** Drover merges the picked heads onto the current integration branch in the scratch worktree
-`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own
-path. A failed run is repeated at least once, or `ci_flaky_retries` times if that is higher. Until its checks end,
-a batch gets the check worker before any other PR of the repo, also between the steps of a split and while it pauses
-after a host error. Once a batch check runs or has finished a step, a PR outside the batch waits to merge too, since
-that merge would void the work. The base and every member are compared again right before each check starts.
+`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own path,
+also with [`resolve_cmd`](#conflicts-in-generated-files) set. A failed run is repeated at least once, or
+`ci_flaky_retries` times if that is higher. Until its checks end, a batch gets the check worker before any other PR of
+the repo, also between the steps of a split and while it pauses after a host error. Once a batch check runs or has
+finished a step, a PR outside the batch waits to merge too, since that merge would void the work. The base and every
+member are compared again right before each check starts.
 
 **Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
 is posted on that commit only, never on a member's head. If the integration branch or a member changed since the

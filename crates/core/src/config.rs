@@ -497,6 +497,12 @@ pub struct RepoConfig {
     /// Explicit check command (otherwise auto-detects `.gatekeeper/run` or `.gatekeeper/config.toml`).
     #[serde(default)]
     pub check_cmd: Option<String>,
+    /// Command that resolves and stages conflicted generated files when Drover merges `integration` into a PR. Unset sends every conflict to a fix lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_cmd: Option<String>,
+    /// Seconds one `resolve_cmd` run may take before it counts as failed (default: 300).
+    #[serde(default = "default_resolve_timeout_secs")]
+    pub resolve_timeout_secs: u64,
     /// Where this repo's PR check runs, first choice first: `local`, `runners` (`docs/configuration.md`). Empty is `["local"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_runners: Vec<RunnerName>,
@@ -630,6 +636,8 @@ impl Default for RepoConfig {
             clone_url: None,
             integration: default_integration(),
             check_cmd: None,
+            resolve_cmd: None,
+            resolve_timeout_secs: default_resolve_timeout_secs(),
             check_runners: Vec::new(),
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
@@ -903,6 +911,12 @@ impl Config {
             }
             if r.batch_max == Some(0) {
                 anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
+            }
+            if r.resolve_cmd.as_ref().is_some_and(|cmd| cmd.trim().is_empty()) {
+                anyhow::bail!("repo.{name}.resolve_cmd is empty; remove it to send conflicts to a fix lane");
+            }
+            if r.resolve_timeout_secs == 0 {
+                anyhow::bail!("repo.{name}.resolve_timeout_secs must be greater than 0");
             }
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
@@ -1216,6 +1230,10 @@ fn default_kick_debounce_ms() -> u64 {
 
 fn default_drive_lock_wait_ms() -> u64 {
     30_000
+}
+
+fn default_resolve_timeout_secs() -> u64 {
+    300
 }
 
 fn default_sync_interval() -> String {

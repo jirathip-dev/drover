@@ -230,6 +230,23 @@ mod tests {
         demo_service_with(repo, Arc::new(DummyWorktree { checks_ok: true }))
     }
 
+    fn service_on(
+        cfg: Config,
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        worktrees: Arc<dyn WorktreeManager>,
+        host: &FakeHost,
+    ) -> DroverService {
+        let host = host.clone();
+        DroverService::with_components(
+            cfg,
+            store,
+            lanes,
+            worktrees,
+            Arc::new(move |_| Ok(Box::new(host.clone()))),
+        )
+    }
+
     fn demo_service_with(
         repo: RepoConfig,
         worktrees: Arc<dyn WorktreeManager>,
@@ -250,14 +267,7 @@ mod tests {
             repo: repos,
             ..Config::default()
         };
-        let host_clone = fake_host.clone();
-        let svc = DroverService::with_components(
-            cfg,
-            Store::open_memory()?,
-            fake_lanes.clone(),
-            worktrees,
-            Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
-        );
+        let svc = service_on(cfg, Store::open_memory()?, fake_lanes.clone(), worktrees, &fake_host);
         Ok((svc, fake_host, fake_lanes))
     }
 
@@ -1053,6 +1063,21 @@ mod tests {
         };
         assert_eq!(grant.head().to_string(), sha);
         Ok(())
+    }
+
+    fn entry(svc: &crate::DroverService, issue: u64) -> Result<crate::model::QueueEntry> {
+        svc.queue_list(Some("demo"), true)?
+            .into_iter()
+            .find(|e| e.issue == issue)
+            .ok_or_else(|| anyhow::anyhow!("#{issue} not queued"))
+    }
+
+    fn set_pr_head(host: &crate::host::fake::FakeHost, number: u64, head: &str) -> Result<()> {
+        host.with_state(|s| {
+            if let Some(pr) = s.prs.get_mut(&number) {
+                pr.head_sha = head.into();
+            }
+        })
     }
 
     fn finish(lanes: &FakeLaneRunner, name: &str, output: &str) -> Result<()> {

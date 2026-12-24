@@ -224,6 +224,7 @@ fn a_flaky_gate_blames_nobody() -> Result<()> {
 fn a_member_that_conflicts_is_left_out_and_keeps_its_own_path() -> Result<()> {
     let mut rig = Rig::new(Some(4), GATE)?;
     rig.repo_mut()?.serialize_overlaps = false;
+    rig.repo_mut()?.resolve_cmd = Some("echo one > same.txt; git add same.txt".into());
     rig.restart()?;
     let a = rig.reviewed("same.txt", "one\n")?;
     let clash = rig.reviewed("same.txt", "two\n")?;

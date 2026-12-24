@@ -121,10 +121,8 @@ fn a_diff_excerpt_is_the_prs_diff() {
 
 #[test]
 fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Result<()> {
-    use super::LaneCtx;
     use crate::config::RepoConfig;
     use crate::db::Store;
-    use crate::liveness::LaneAccounts;
     use crate::shed::FakeLaneRunner;
     use std::path::PathBuf;
 
@@ -139,15 +137,7 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
             };
             let lanes = FakeLaneRunner::new();
             let store = Store::open_memory()?;
-            let ctx = LaneCtx {
-                repo_name: "demo",
-                cfg: &cfg,
-                lanes: &lanes,
-                host_tools: &[],
-                policy_file: None,
-                store: crate::db::StoreAccess::Direct(&store),
-                accounts: LaneAccounts::default(),
-            };
+            let ctx = lane_ctx(&cfg, &lanes, &store);
             ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), false)?;
             ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), true)?;
             let spawned = lanes.with_state(|s| s.spawned.clone())?;
@@ -256,6 +246,7 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         policy_file: Some(&policy),
         store: crate::db::StoreAccess::Direct(&store),
         accounts: LaneAccounts::default(),
+        slots: None,
     };
     let text = ctx.conventions("impl", &root);
     drop(std::fs::remove_dir_all(&root));
@@ -888,11 +879,27 @@ fn first_impl_candidate_and_default_branch_pr_matching() {
     );
 }
 
+fn lane_ctx<'a>(
+    cfg: &'a crate::config::RepoConfig,
+    lanes: &'a crate::shed::FakeLaneRunner,
+    store: &'a crate::db::Store,
+) -> super::LaneCtx<'a> {
+    super::LaneCtx {
+        repo_name: "demo",
+        cfg,
+        lanes,
+        host_tools: &[],
+        policy_file: None,
+        store: crate::db::StoreAccess::Direct(store),
+        accounts: crate::liveness::LaneAccounts::default(),
+        slots: None,
+    }
+}
+
 #[test]
 fn resolve_first_impl_adoption_honors_ready_flag() -> anyhow::Result<()> {
     use crate::config::RepoConfig;
-    use crate::db::{ExpectedPrState, Store, StoreAccess};
-    use crate::liveness::LaneAccounts;
+    use crate::db::{ExpectedPrState, Store};
     use crate::shed::FakeLaneRunner;
 
     let cfg = RepoConfig::default();
@@ -900,15 +907,7 @@ fn resolve_first_impl_adoption_honors_ready_flag() -> anyhow::Result<()> {
     store.queue_add("demo", 12, None, None, "t")?;
     let mut e = store.queue_get("demo", 12)?.unwrap();
     let lanes = FakeLaneRunner::new();
-    let ctx = super::LaneCtx {
-        repo_name: "demo",
-        cfg: &cfg,
-        lanes: &lanes,
-        host_tools: &[],
-        policy_file: None,
-        store: StoreAccess::Direct(&store),
-        accounts: LaneAccounts::default(),
-    };
+    let ctx = lane_ctx(&cfg, &lanes, &store);
     let mut ext = unowned_pr("ext");
     ext.number = 70;
     ext.head_branch = "feat/ext-12".into();
@@ -1782,22 +1781,14 @@ fn lane_blocks_worktree_repair_truth_table() {
 
 #[test]
 fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result<()> {
-    use crate::db::{ExpectedPrState, Store, StoreAccess};
+    use crate::db::{ExpectedPrState, Store};
     use crate::shed::FakeLaneRunner;
     use std::collections::HashSet;
 
     let tmp = std::env::temp_dir().join(format!("drover-claim-har-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let (cfg, store, lanes) = (minimal_drive_cfg(), Store::open_memory()?, FakeLaneRunner::new());
-    let lctx = super::LaneCtx {
-        repo_name: "demo",
-        cfg: &cfg,
-        store: StoreAccess::Direct(&store),
-        lanes: &lanes,
-        host_tools: &[],
-        policy_file: None,
-        accounts: crate::liveness::LaneAccounts::default(),
-    };
+    let lctx = lane_ctx(&cfg, &lanes, &store);
     for (issue, role, target, expect_exists) in [
         (1, "verify", IssueStage::Verify, false),
         (2, "impl", IssueStage::Impl, true),

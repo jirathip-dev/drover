@@ -1,4 +1,4 @@
-use super::{sh_git, temp_dir, test_repo_cfg};
+use super::{set_pr_head, sh_git, temp_dir, test_repo_cfg};
 use crate::check_runner::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -347,11 +347,7 @@ impl Rig {
         let pr = self
             .host
             .create_pr("PR", &format!("Fixes #{issue} {body}"), &branch, "staging")?;
-        self.host.with_state(|s| {
-            if let Some(p) = s.prs.get_mut(&pr.number) {
-                p.head_sha.clone_from(&head);
-            }
-        })?;
+        set_pr_head(&self.host, pr.number, &head)?;
         finish(&self.lanes, &format!("drv-demo-{issue}-impl"), "done")?;
         Ok((issue, head))
     }

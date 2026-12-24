@@ -3,7 +3,7 @@ pub(super) mod dirty;
 use super::{record_findings, LaneRunner, RepoConfig, Store, StoreAccess};
 use crate::flow::FlowAction;
 use crate::model::{EventRecord, HostPr, IssueStage, QueueEntry, UpdateConflict};
-use crate::worktree::{broken_checkout, git_with_auth, merge_parent, pending_operation};
+use crate::worktree::{broken_checkout, git_with_auth, merge_parent, pending_operation, resolve};
 use anyhow::{anyhow, ensure, Result};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -55,6 +55,23 @@ pub(super) fn keep_escalation(decided: Option<FlowAction>, routed: FlowAction) -
     }
 }
 
+fn clear_stopped(
+    ctx: &super::LaneCtx<'_>,
+    worktrees: &dyn super::WorktreeManager,
+    entry: &QueueEntry,
+    pr: Option<&HostPr>,
+    lane_live: bool,
+) -> Result<()> {
+    let Some(cwd) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) else {
+        return Ok(());
+    };
+    let Some(started) = resolve::left_at(&cwd).filter(|_| !lane_live) else {
+        return Ok(());
+    };
+    unowned(entry, ctx.lanes, &cwd)?;
+    resolve::recover(ctx.cfg, &cwd, &super::pr_branch(pr, entry), &started)
+}
+
 pub(super) fn route_interrupted(
     ctx: &super::LaneCtx<'_>,
     worktrees: &dyn super::WorktreeManager,
@@ -63,6 +80,11 @@ pub(super) fn route_interrupted(
     lane_live: bool,
     decided: FlowAction,
 ) -> FlowAction {
+    if let Err(err) = clear_stopped(ctx, worktrees, entry, pr, lane_live) {
+        return FlowAction::Wait {
+            reason: format!("cannot clear the update a stopped Drover left: {err}"),
+        };
+    }
     let Some(pr) = pr.filter(|pr| {
         pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo && pr.base_branch == ctx.cfg.integration
     }) else {
@@ -112,8 +134,15 @@ pub(super) fn update_or_resume(
     if cwd.join(".git").exists() {
         unowned(entry, ctx.lanes, &cwd)?;
     }
+    let stop = || ctx.stopping();
+    let update = resolve::Prepared {
+        cwd: &cwd,
+        branch,
+        head,
+        stop: &stop,
+    };
     worktrees
-        .update_prepared(ctx.repo_name, ctx.cfg, entry.issue, &cwd, branch, head)
+        .update_prepared(ctx.repo_name, ctx.cfg, entry.issue, &update)
         .map(Some)
 }
 
