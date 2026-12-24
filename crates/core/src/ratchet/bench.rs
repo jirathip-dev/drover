@@ -58,11 +58,7 @@ fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
             round: 0,
             blocked_by: vec![],
             lane: None,
-            pr_number: if stage == IssueStage::Checking || stage == IssueStage::Review {
-                Some(i + 100)
-            } else {
-                None
-            },
+            pr_number: matches!(stage, IssueStage::Checking | IssueStage::Review).then_some(i + 100),
             pr_url: None,
             pr_draft: false,
             issue_url: None,
@@ -73,6 +69,8 @@ fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
             waiting: None,
             updated_at: 1_700_000_000,
             workflow: WorkflowState::default(),
+            batch: None,
+            checks_alone: None,
         };
         store.queue_upsert(&entry)?;
     }

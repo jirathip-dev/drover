@@ -1,3 +1,4 @@
+mod guards;
 mod recheck;
 mod rig;
 
@@ -19,6 +20,7 @@ fn member(n: u64) -> Member {
         title: format!("Change {n}"),
         body: format!("Fixes #{n}"),
         commit: format!("{:040x}", n * 100),
+        guarded: false,
         commented: false,
         close_failed: false,
         done: false,
@@ -35,6 +37,7 @@ fn batch(size: u64) -> Batch {
         good: 0,
         bad: None,
         log: String::new(),
+        measured: false,
         pr: None,
         errors: 0,
         retry_at: 0,

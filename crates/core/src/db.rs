@@ -3276,6 +3276,8 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         } else {
             json_column(17, workflow_raw)?
         },
+        batch: None,
+        checks_alone: None,
     })
 }
 

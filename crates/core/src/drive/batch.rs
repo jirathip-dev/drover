@@ -14,10 +14,13 @@ use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::host::MergeDeferred;
-use crate::model::{BatchMark, HostPr, IssueStage, QueueEntry};
+use crate::model::{
+    AloneCode, BatchMark, BatchPeer, BatchPlace, BatchState, ChecksAlone, HostPr, IssueStage, QueueEntry,
+};
 use crate::process::{is_timeout, Clock, TimedOut};
+use crate::ratchet::check::{run_guards, run_with_access, Lab, Pr};
 use crate::repo_ctx::RepoConventions;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -51,6 +54,8 @@ pub(crate) struct Member {
     pub(crate) body: String,
     pub(crate) commit: String,
     #[serde(default)]
+    guarded: bool,
+    #[serde(default)]
     commented: bool,
     #[serde(default)]
     close_failed: bool,
@@ -68,6 +73,8 @@ pub(crate) struct Batch {
     good: usize,
     bad: Option<usize>,
     log: String,
+    #[serde(default)]
+    measured: bool,
     #[serde(default)]
     failed_gates: Vec<String>,
     pr: Option<u64>,
@@ -110,6 +117,16 @@ impl Batch {
             "landing"
         } else {
             "batch check"
+        }
+    }
+
+    fn state(&self, note: &str) -> BatchState {
+        if note.starts_with(RUNNING) {
+            BatchState::Checking
+        } else if self.phase == Phase::Landing || self.step() == Step::Land {
+            BatchState::Landing
+        } else {
+            BatchState::Waiting
         }
     }
 
@@ -214,6 +231,11 @@ fn save_member(store: &Store, repo: &str, issue: u64, edit: impl FnOnce(&mut Que
 }
 
 fn show(store: &Store, batch: &Batch, note: &str) -> Result<()> {
+    let state = batch.state(note);
+    let peer = |m: &Member| BatchPeer {
+        issue: m.issue,
+        pr: m.pr,
+    };
     for m in &batch.members {
         let text = batch.wait_text(m.issue, note);
         save_member(store, &batch.repo, m.issue, |e| {
@@ -221,23 +243,62 @@ fn show(store: &Store, batch: &Batch, note: &str) -> Result<()> {
                 e.stage = IssueStage::Checking;
                 e.waiting = Some(text);
             }
+            let old = e.workflow.batch.take();
+            let since = old.filter(|p| p.id == batch.id && p.state == state).map(|p| p.since);
+            e.workflow.batch_mark = None;
+            e.workflow.batch = Some(BatchPlace {
+                id: batch.id.clone(),
+                state,
+                since: since.unwrap_or_else(Store::now_ts),
+                members: batch.members.iter().map(peer).collect(),
+            });
         })?;
     }
     Ok(())
 }
 
-fn release(store: &Store, repo: &str, members: &[Member], alone: bool) -> Result<()> {
+fn release(store: &Store, repo: &str, members: &[Member]) -> Result<()> {
     for m in members {
         save_member(store, repo, m.issue, |e| {
             if e.waiting.as_deref().is_some_and(|w| w.contains(MEMBER_WAIT)) {
                 e.waiting = None;
             }
-            if alone {
-                e.workflow.batch_mark = Some(BatchMark::alone(&m.head));
-            }
+            e.workflow.batch = None;
         })?;
     }
     Ok(())
+}
+
+fn record_left_out(store: &Store, repo: &str, actor: &str, m: &Member, why: &ChecksAlone) -> Result<()> {
+    if store.batch_left_out(repo, m.issue, &m.head, &why.reason)? {
+        return Ok(());
+    }
+    let data = json!({"pr": m.pr, "head_sha": m.head, "code": why.code, "reason": why.reason});
+    store
+        .append_event(repo, Some(m.issue), "batch-left-out", actor, &data)
+        .map(|_| ())
+}
+
+fn check_alone(
+    store: &Store,
+    repo: &str,
+    actor: &str,
+    m: &Member,
+    why: &ChecksAlone,
+    base: Option<&str>,
+) -> Result<()> {
+    save_member(store, repo, m.issue, |e| {
+        e.workflow.batch_mark = Some(BatchMark {
+            base: base.map(String::from),
+            ..BatchMark::alone(&m.head, why.clone())
+        });
+    })?;
+    record_left_out(store, repo, actor, m, why)
+}
+
+fn one_line(why: &str) -> String {
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    why.chars().take(WHY_CHARS).collect()
 }
 
 pub(crate) struct BatchCheck {
@@ -245,6 +306,10 @@ pub(crate) struct BatchCheck {
     pub(crate) id: String,
     pub(crate) lead: u64,
     pub(crate) head: String,
+    base: String,
+    members: Vec<Member>,
+    measured: bool,
+    gate_body: Option<String>,
     count: usize,
     pub(crate) cwd: PathBuf,
     command: String,
@@ -256,6 +321,7 @@ pub(crate) enum Verdict {
     Green,
     Red(String, Vec<String>),
     HostError(String),
+    LeftOut(Vec<(Member, ChecksAlone)>),
 }
 
 impl Verdict {
@@ -264,6 +330,7 @@ impl Verdict {
             Self::Green => "passed",
             Self::Red(..) => "failed",
             Self::HostError(_) => "hit a host error",
+            Self::LeftOut(_) => "left PRs out",
         }
     }
 }
@@ -308,10 +375,12 @@ impl BatchCheck {
     pub(crate) fn run(
         &self,
         cfg: &RepoConfig,
+        store: StoreAccess<'_>,
         worktrees: &dyn WorktreeManager,
+        actor: &str,
         wait: std::time::Duration,
     ) -> Result<Option<Verdict>> {
-        match (self.run_within(cfg, worktrees, wait), self.runner.limit()) {
+        match (self.run_within(cfg, store, worktrees, actor, wait), self.runner.limit()) {
             (Err(err), Some(limit)) if is_timeout(&err) => Ok(Some(Verdict::HostError(TimedOut(limit).to_string()))),
             (ran, _) => ran,
         }
@@ -320,7 +389,9 @@ impl BatchCheck {
     fn run_within(
         &self,
         cfg: &RepoConfig,
+        store: StoreAccess<'_>,
         worktrees: &dyn WorktreeManager,
+        actor: &str,
         wait: std::time::Duration,
     ) -> Result<Option<Verdict>> {
         let tree = worktrees
@@ -339,6 +410,20 @@ impl BatchCheck {
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let clock = self.runner.limit().map(Clock::start);
+        let guards = Guards {
+            check: self,
+            cfg,
+            store,
+            worktrees,
+            tree,
+            actor,
+            lease,
+            clock: clock.as_ref(),
+        };
+        let left_out = guards.members()?;
+        if !left_out.is_empty() {
+            return Ok(Some(Verdict::LeftOut(left_out)));
+        }
         let mut tail = String::new();
         let mut failed = Vec::new();
         for _ in 0..=cfg.ci_flaky_retries.max(1) {
@@ -346,7 +431,7 @@ impl BatchCheck {
             let report = Report::before(&self.cwd);
             let run = tree.check(&self.cwd, &self.command, &env, lease, left)?;
             if run.code == Some(0) {
-                return Ok(Some(Verdict::Green));
+                return guards.combined().map(Some);
             }
             if let Some(fault) = host_fault(&run, &self.cwd) {
                 return Ok(Some(Verdict::HostError(cfg.scrub(&fault))));
@@ -379,13 +464,19 @@ impl BatchCheck {
                 };
                 let mut data = self.event();
                 let (kind, field, value) = match verdict {
+                    Verdict::LeftOut(out) => {
+                        self.leave_out(s, &batch, &out, actor)?;
+                        return Ok(true);
+                    }
                     Verdict::Green => {
                         batch.good = self.count;
+                        batch.measured = true;
                         batch.settled_check(s)?;
                         ("batch-checks-pass", "of", json!(batch.members.len()))
                     }
                     Verdict::Red(tail, failed) => {
                         batch.bad = Some(self.count);
+                        batch.measured = true;
                         batch.log.clone_from(&tail);
                         if let Some(fields) = data.as_object_mut() {
                             fields.insert("failed_gates".into(), json!(failed));
@@ -409,8 +500,109 @@ impl BatchCheck {
         })
     }
 
+    fn leave_out(&self, s: &Store, batch: &Batch, out: &[(Member, ChecksAlone)], actor: &str) -> Result<()> {
+        release(s, &self.repo, &batch.members)?;
+        for (m, why) in out {
+            check_alone(s, &self.repo, actor, m, why, None)?;
+        }
+        s.batch_delete(&self.repo, &self.id)?;
+        let alone = numbers(out.iter().map(|(m, _)| m.issue));
+        let issues: Vec<_> = batch.members.iter().map(|m| m.issue).collect();
+        let data = json!({"batch": self.id, "reason": format!("checked alone: {alone}"), "issues": issues});
+        s.append_event(&self.repo, None, "batch-dissolved", actor, &data)?;
+        Ok(())
+    }
+
+    fn write_body(&self) -> Result<()> {
+        let Some(body) = &self.gate_body else {
+            return Ok(());
+        };
+        let mut warnings = Vec::new();
+        let file = pr_body::Sync::Unchanged.write_gate_file(&self.cwd, body, &mut warnings);
+        ensure!(
+            warnings.is_empty() && self.command.contains(file),
+            "the batch PR body was not written: {}",
+            warnings.join("; ")
+        );
+        Ok(())
+    }
+
     pub(crate) fn event(&self) -> serde_json::Value {
         json!({"batch": self.id, "head_sha": self.head, "prs": self.count})
+    }
+}
+
+struct Guards<'a> {
+    check: &'a BatchCheck,
+    cfg: &'a RepoConfig,
+    store: StoreAccess<'a>,
+    worktrees: &'a dyn WorktreeManager,
+    tree: &'a dyn BatchTree,
+    actor: &'a str,
+    lease: Option<&'a std::fs::File>,
+    clock: Option<&'a Clock>,
+}
+
+impl Guards<'_> {
+    fn lab(&self) -> Result<Option<Box<dyn Lab>>> {
+        let repo = &self.check.repo;
+        let bugs = self.store.with(|s| crate::ratchet::store::fixed_bug_issues(s, repo))?;
+        let Some(mut lab) = self.worktrees.ratchet_lab(self.cfg, &self.check.cwd, bugs) else {
+            return Ok(None);
+        };
+        if let Some(lease) = self.lease {
+            lab.hold_lease(lease.try_clone()?);
+        }
+        if let Some(end) = self.clock.and_then(Clock::end) {
+            lab.finish_by(end);
+        }
+        Ok(Some(lab))
+    }
+
+    fn in_time(&self) -> Result<()> {
+        self.clock.map(Clock::left).transpose().map(|_| ())
+    }
+
+    fn scrubbed(&self, why: &ChecksAlone) -> ChecksAlone {
+        ChecksAlone::new(why.code, one_line(&self.cfg.scrub(&why.reason)))
+    }
+
+    fn members(&self) -> Result<Vec<(Member, ChecksAlone)>> {
+        let check = self.check;
+        let mut left_out = Vec::new();
+        if check.measured || !check.members.iter().any(|m| m.guarded) {
+            return Ok(left_out);
+        }
+        for m in check.members.iter().filter(|m| m.guarded) {
+            self.tree.switch(self.cfg, &check.cwd, &m.head)?;
+            let pr = Pr {
+                repo: &check.repo,
+                issue: m.issue,
+                head_sha: &m.head,
+                body: &m.body,
+            };
+            let outcome = run_with_access(self.store, &pr, self.lab()?.as_deref_mut(), self.actor)?;
+            self.in_time()?;
+            left_out.extend(outcome.checks_alone().map(|why| (m.clone(), self.scrubbed(&why))));
+        }
+        self.tree.switch(self.cfg, &check.cwd, &check.head)?;
+        check.write_body()?;
+        Ok(left_out)
+    }
+
+    fn combined(&self) -> Result<Verdict> {
+        let Some(mut lab) = self.lab()? else {
+            return Ok(Verdict::Green);
+        };
+        let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head);
+        self.in_time()?;
+        if !outcome.refusals.is_empty() {
+            return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Vec::new()));
+        }
+        Ok(outcome.checks_alone().map_or(Verdict::Green, |why| {
+            let why = self.scrubbed(&why);
+            Verdict::LeftOut(self.check.members.iter().map(|m| (m.clone(), why.clone())).collect())
+        }))
     }
 }
 
@@ -427,8 +619,7 @@ impl Batch {
             .saturating_mul(1_i64 << self.errors.saturating_sub(1).min(6))
             .max(least_secs);
         self.retry_at = Store::now_ts().saturating_add(backoff);
-        let why: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
-        let why: String = why.chars().take(WHY_CHARS).collect();
+        let why = one_line(why);
         let note = format!(
             "{} {RETRYING} in {backoff}s (try {} of {MAX_ERRORS}): {why}",
             self.work(),
@@ -573,29 +764,33 @@ impl BatchCtx<'_> {
         overflow: bool,
         turn: &mut DriveTurn,
         report: &mut DriveReport,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let check = match self.prepare_check(batch, overflow, turn.offers.local(), report) {
             Ok(check) => check,
-            Err(err) => return self.host_trouble(batch, &err),
+            Err(err) => return self.host_trouble(batch, &err).map(|()| false),
         };
         if turn.background {
             turn.request = Some(Work::Batch(Box::new(check)));
-            return Ok(());
+            return Ok(false);
         }
         let store = self.lane.store;
         store.with(|s| self.event(s, None, "batch-checks-started", &check.event()))?;
-        match check.run(self.cfg(), self.worktrees, std::time::Duration::ZERO) {
+        match check.run(self.cfg(), store, self.worktrees, self.actor, std::time::Duration::ZERO) {
             Ok(Some(verdict)) => {
                 let kind = verdict.word();
-                if check.publish(verdict, store, self.actor)? {
+                let left_out = matches!(verdict, Verdict::LeftOut(_));
+                let published = check.publish(verdict, store, self.actor)?;
+                if published {
                     report
                         .actions
                         .push(format!("{}: batch {} checks {kind}", self.repo(), batch.id));
                 }
-                Ok(())
+                let form_again = published && left_out;
+                turn.batch_tried &= !form_again;
+                Ok(form_again)
             }
-            Ok(None) => check.defer_capacity(store),
-            Err(err) => self.host_trouble(batch, &err),
+            Ok(None) => check.defer_capacity(store).map(|()| false),
+            Err(err) => self.host_trouble(batch, &err).map(|()| false),
         }
     }
 
@@ -616,7 +811,9 @@ impl BatchCtx<'_> {
             .ok_or_else(|| anyhow!("no check command at {}", short(&head)))?;
         let body = batch.body(count)?;
         let mut warnings = Vec::new();
+        let mut writes_body = false;
         let command = gate_invocation(self.cfg(), &configured, &head, || {
+            writes_body = true;
             pr_body::Sync::Unchanged.write_gate_file(&cwd, &body, &mut warnings)
         });
         let id = &batch.id;
@@ -641,6 +838,10 @@ impl BatchCtx<'_> {
             id: id.clone(),
             lead: batch.members.first().map_or(0, |m| m.issue),
             head,
+            base: batch.base.clone(),
+            members: batch.members.clone(),
+            measured: batch.measured,
+            gate_body: writes_body.then_some(body),
             count,
             cwd,
             command,
@@ -691,15 +892,12 @@ impl BatchCtx<'_> {
         batch.phase = Phase::Landing;
         let id = batch.id.clone();
         self.tx(|s| {
-            release(s, self.repo(), &rest, false)?;
+            release(s, self.repo(), &rest)?;
             save_member(s, self.repo(), culprit.issue, |e| {
                 if e.head_sha.as_deref() != Some(culprit.head.as_str()) {
                     return;
                 }
-                e.workflow.batch_mark = Some(BatchMark {
-                    head: culprit.head.clone(),
-                    failed: Some(id.clone()),
-                });
+                e.workflow.batch_mark = Some(BatchMark::culprit(&culprit.head, &id));
                 e.waiting = Some(format!("checks failed in batch {id}"));
                 record_failure(e, culprit.pr, &culprit.head, &findings, &batch.failed_gates);
             })?;
@@ -729,7 +927,13 @@ impl BatchCtx<'_> {
         let landing = batch.step() == Step::Land;
         let alone = alone || landing && batch.errors > 0;
         self.tx(|s| {
-            release(s, self.repo(), &batch.members, alone)?;
+            release(s, self.repo(), &batch.members)?;
+            if alone {
+                let why = ChecksAlone::new(AloneCode::Error, one_line(why));
+                for m in &batch.members {
+                    check_alone(s, self.repo(), self.actor, m, &why, None)?;
+                }
+            }
             self.event(
                 s,
                 None,

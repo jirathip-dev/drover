@@ -46,6 +46,16 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn batch_left_out(&self, repo: &str, issue: u64, head: &str, reason: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events
+             WHERE repo = ?1 AND issue = ?2 AND kind = 'batch-left-out'
+             AND json_extract(data, '$.head_sha') = ?3 AND json_extract(data, '$.reason') = ?4)",
+            params![repo, i64::try_from(issue)?, head, reason],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn last_verdict_seq(&self, repo: &str, issue: u64) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MAX(seq) FROM events

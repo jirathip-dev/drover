@@ -4344,6 +4344,10 @@ fn build_repo_status(
     all_asks: &[AskRecord],
 ) -> RepoStatus {
     let external_prs = refresh_repo_queue_entries(repo_entries, repo_open_prs, rcfg.paused);
+    let batching = rcfg.batch_limit().is_some();
+    for entry in repo_entries.iter_mut() {
+        entry.show_batch(batching);
+    }
     let (effective_cap, recovery_active) =
         effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, repo_entries);
     let in_flight = repo_entries

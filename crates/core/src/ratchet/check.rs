@@ -9,6 +9,7 @@ use super::verdict::{judge, Refusal};
 use crate::db::Store;
 use crate::db::StoreAccess;
 use crate::har::{self, HarFinding};
+use crate::model::{AloneCode, ChecksAlone};
 use anyhow::Result;
 use std::cell::Cell;
 
@@ -27,6 +28,9 @@ pub trait Lab {
         drop(lease);
     }
     fn finish_by(&mut self, _end: std::time::Instant) {}
+    fn compare_with(&mut self, _base: &str) -> Result<()> {
+        anyhow::bail!("a fixed base is not supported on this lab")
+    }
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(None)
     }
@@ -60,6 +64,21 @@ pub(crate) struct Outcome {
 impl Outcome {
     pub(crate) fn ok(&self) -> bool {
         self.refusals.is_empty() && self.errors.is_empty()
+    }
+
+    pub(crate) fn checks_alone(&self) -> Option<ChecksAlone> {
+        if self.law_change.is_some() {
+            return Some(ChecksAlone::new(AloneCode::Law, LAW_REASON));
+        }
+        if self.refusals.is_empty() {
+            return self.failed_measurement();
+        }
+        let refused: Vec<String> = self.refusals.iter().map(ToString::to_string).collect();
+        Some(ChecksAlone::new(AloneCode::Ratchet, refused.join("; ")))
+    }
+
+    fn failed_measurement(&self) -> Option<ChecksAlone> {
+        (!self.errors.is_empty()).then(|| unmeasured(&self.errors))
     }
 
     pub(crate) fn report(&self) -> String {
@@ -416,14 +435,73 @@ fn scope(store: StoreAccess<'_>, pr: &Pr<'_>) -> Result<Scope> {
     })
 }
 
-pub(crate) fn applies(store: StoreAccess<'_>, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>) -> Result<bool> {
+const LAW_REASON: &str = "it changes the `[law]` gate list";
+
+fn unmeasured(errors: &[String]) -> ChecksAlone {
+    let why = format!("its ratchet part could not be measured: {}", errors.join("; "));
+    ChecksAlone::new(AloneCode::Error, why)
+}
+
+pub(crate) enum Involvement {
+    Free,
+    Guarded,
+    Alone(ChecksAlone),
+}
+
+pub(crate) fn involvement(
+    store: StoreAccess<'_>,
+    pr: &Pr<'_>,
+    lab: Option<&mut (dyn Lab + 'static)>,
+) -> Result<Involvement> {
+    let ratchet = |why: String| Ok(Involvement::Alone(ChecksAlone::new(AloneCode::Ratchet, why)));
     let scope = scope(store, pr)?;
-    if scope.job.is_some() || !matches!(scope.linked, Ok(None)) {
-        return Ok(true);
+    if let Some((job, _)) = scope.job {
+        return ratchet(format!("it is a PR of the ratchet job `{job}`"));
     }
-    let Some(lab) = lab else { return Ok(false) };
+    match scope.linked {
+        Ok(None) => {}
+        Ok(Some((idea, job))) => return ratchet(format!("it is linked to idea #{idea} of the ratchet job `{job}`")),
+        Err(bad) => return ratchet(format!("its `Idea:` link does not count: {bad}")),
+    }
+    let Some(lab) = lab else { return Ok(Involvement::Free) };
     let mut errors = Vec::new();
-    Ok(lab.law_list_change()?.is_some() || !wanted(lab, None, None, &mut errors).is_empty() || !errors.is_empty())
+    match lab.law_list_change() {
+        Ok(None) => {}
+        Ok(Some(_)) => return Ok(Involvement::Alone(ChecksAlone::new(AloneCode::Law, LAW_REASON))),
+        Err(e) => errors.push(format!("the PR's `[law]` gate list: {e:#}")),
+    }
+    let wanted = wanted(lab, None, None, &mut errors);
+    Ok(if !errors.is_empty() {
+        Involvement::Alone(unmeasured(&errors))
+    } else if wanted.is_empty() {
+        Involvement::Free
+    } else {
+        Involvement::Guarded
+    })
+}
+
+pub(crate) fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Outcome {
+    let mut out = Outcome::default();
+    if let Err(e) = lab.compare_with(base) {
+        out.errors.push(format!("the batch base: {e:#}"));
+        return out;
+    }
+    let wanted = wanted(lab, None, None, &mut out.errors);
+    for (job, metric) in &wanted.metrics {
+        match lab.ab(metric) {
+            Ok((before, after)) => out.rows.push(RowAt {
+                row: super::measure::row(job, metric, &before, &after),
+                head_sha: head.to_string(),
+                base_sha: base.to_string(),
+                host: lab.host(),
+            }),
+            Err(e) => out.errors.push(format!("{job} {}: {e:#}", metric.name)),
+        }
+    }
+    let rows: Vec<_> = out.rows.iter().map(|r| r.row.clone()).collect();
+    out.refusals = judge(&rows, None, &Ok(false));
+    out.ran = true;
+    out
 }
 
 pub(crate) fn run_with_access(

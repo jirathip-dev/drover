@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `queue_items[].batch` and `queue_items[].checks_alone` in the status show which batch a PR is in, or why it is checked
+  alone. A new `batch-left-out` event records each PR left out of a batch, with the reason (see
+  [the API](docs/api.md#batches-in-the-status), #340).
 - `resolve_cmd` under `[repo.<name>]` rebuilds conflicting generated files when Drover merges the integration branch into
   a PR, so those conflicts need no fix lane. Drover checks the result and falls back to the fix lane. Off by default (see
   [configuration](docs/configuration.md#conflicts-in-generated-files), #310).
@@ -80,6 +83,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- PRs that change code can join a batch. The `guard = "pr"` ratchet metrics used to send nearly every one of them alone,
+  without a trace. They are now measured on the check worker, for each PR and for the combined commit. A PR left out for
+  a conflict is considered again once the integration branch moves. See
+  [batches](docs/configuration.md#batches-of-reviewed-pull-requests) (#340).
 - A finished impl or fix lane is no longer held for an hour by the git file watcher that Claude Code keeps running.
   Drover now reads the lane's process tree, so a command that runs beside the watcher or an MCP server still holds the
   lane (#328).

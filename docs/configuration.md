@@ -288,11 +288,32 @@ joins no batch. A flaky failure can then clear, and a second one with nothing ch
 
 **Picking.** When the check worker is free, Drover takes the oldest reviews first, up to `batch_max` PRs. It never
 waits for more: one ready PR is checked and landed alone. A PR stays out while it is a draft, has an open ask,
-an unmet blocker, failed findings or a live lane, or when it needs a `[law]` or ratchet decision. No batch forms
-while landing is paused.
+an unmet blocker, failed findings or a live lane. No batch forms while landing is paused.
+
+**Checked alone.** A reviewed PR is checked and landed alone, at that head, for one of these reasons:
+
+| Code | Reason |
+|---|---|
+| `conflict` | It does not merge into the integration branch. It is considered again once that branch moves. |
+| `law` | It changes the `[law]` gate list. |
+| `ratchet` | It belongs to a ratchet job or names one of its ideas, or it makes a `guard = "pr"` metric worse. |
+| `failed_check` | It failed its own check, or it was the PR that broke a batch. |
+| `error` | A ratchet measurement failed, or its batch gave up after host errors or a refused landing. |
+
+A PR that only touches the paths of a [`guard = "pr"` metric](ratchet.md#the-ratchet-check-part) can join a batch.
+Each time a PR is left out, Drover records `batch-left-out` with the PR, head, code and reason, once per head and
+reason, also when no batch forms. That includes a PR that conflicts with an earlier member, which can join the next
+batch. The PR that broke a batch gets `batch-culprit` instead. `drover status --json` shows the
+[same facts](api.md#batches-in-the-status) for each queue entry.
 
 **Checking.** Drover merges the picked heads onto the current integration branch in the scratch worktree
-`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own path,
+`<work_dir>/<repo>/batch` and runs the check command there once. Before that command, the check worker measures the
+`guard = "pr"` metrics of each member at its own head, as it would for a PR checked alone. If one is refused, the batch
+is dissolved, and the other PRs form a new one without it. After the command passes, the same metrics must also pass on
+the combined commit, compared with the integration commit the batch is built on. A refusal there is a failed batch
+check. If that measurement itself fails, no PR is blamed and the members go alone.
+
+A PR that conflicts drops out and keeps its own path,
 also with [`resolve_cmd`](#conflicts-in-generated-files) set. A failed run is repeated at least once, or
 `ci_flaky_retries` times if that is higher. Until its checks end, a batch gets the check worker before any other PR of
 the repo, also between the steps of a split and while it pauses after a host error. Once a batch check runs or has
@@ -318,7 +339,7 @@ least 10 minutes, since that merge may still be running. Each try records `batch
 it retires the batch PR and branch, and each member lands alone.
 
 `drover waiting` names the batch of each member, for example `checks running (in batch 0123456789ab with #7, #9)`.
-The events are `batch-planned`, `batch-checks-started`, `batch-checks-pass`, `batch-checks-fail`, `batch-error`,
+The events are `batch-planned`, `batch-left-out`, `batch-checks-started`, `batch-checks-pass`, `batch-checks-fail`, `batch-error`,
 `batch-stale`, `batch-culprit`, `batch-dissolved`, `batch-landed` and `batch-tree-mismatch`. The last one means
 someone pushed to the integration branch in the moment of the merge, so the landed tree differs from the checked
 one. Hosts offer no merge that pins the base, so Drover compares the base right before the merge and the tree

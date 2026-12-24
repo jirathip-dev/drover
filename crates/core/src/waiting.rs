@@ -312,6 +312,8 @@ mod tests {
             waiting: None,
             updated_at: 100,
             workflow: WorkflowState::default(),
+            batch: None,
+            checks_alone: None,
         }
     }
 

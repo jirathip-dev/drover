@@ -272,7 +272,7 @@ impl DroverService {
 
     fn complete_batch_check(&self, check: &BatchCheck, cfg: &RepoConfig, actor: &str) -> Result<bool> {
         let store = self.store_access();
-        let verdict = match check.run(cfg, self.worktrees.as_ref(), Duration::from_secs(15)) {
+        let verdict = match check.run(cfg, store, self.worktrees.as_ref(), actor, Duration::from_secs(15)) {
             Ok(Some(verdict)) => verdict,
             Ok(None) => {
                 check.defer_capacity(store)?;

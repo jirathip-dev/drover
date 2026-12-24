@@ -1,10 +1,11 @@
-use super::{numbers, release, short, show, Batch, BatchCtx, Member, Phase};
+use super::{check_alone, numbers, one_line, record_left_out, short, show, Batch, BatchCtx, Member, Phase};
 use crate::drive::{checks, is_lane_live_for_entry, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot};
 use crate::flow::{decide, FlowAction};
-use crate::model::{CheckState, HostPr, QueueEntry};
-use crate::ratchet::check::Pr;
+use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, QueueEntry};
+use crate::ratchet::check::{Involvement, Pr};
 use anyhow::Result;
 use serde_json::json;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(crate) struct Pool<'a> {
@@ -22,7 +23,28 @@ struct Candidate {
 }
 
 impl BatchCtx<'_> {
-    fn candidate(&self, issue: u64, pool: &Pool<'_>, prs: &mut PrSnapshot<'_>) -> Result<Option<Candidate>> {
+    fn tip<'c>(&self, known: &'c OnceCell<String>) -> Result<&'c str> {
+        if let Some(sha) = known.get() {
+            return Ok(sha);
+        }
+        let sha = self.tree()?.base(self.repo(), self.cfg())?;
+        Ok(known.get_or_init(|| sha))
+    }
+
+    fn goes_alone(&self, entry: &QueueEntry, head: &str, tip: &OnceCell<String>) -> Result<bool> {
+        let Some(mark) = entry.workflow.batch_mark.as_ref().filter(|m| m.holds(head)) else {
+            return Ok(false);
+        };
+        mark.base.as_deref().map_or(Ok(true), |base| Ok(base == self.tip(tip)?))
+    }
+
+    fn candidate(
+        &self,
+        issue: u64,
+        pool: &Pool<'_>,
+        prs: &mut PrSnapshot<'_>,
+        tip: &OnceCell<String>,
+    ) -> Result<Option<Candidate>> {
         let store = self.lane.store;
         let Some((entry, open_ask)) = store.with(|s| s.queue_get_with_open_ask(self.repo(), issue))? else {
             return Ok(None);
@@ -30,19 +52,14 @@ impl BatchCtx<'_> {
         let Some(pr) = entry.pr_number.and_then(|n| prs.lookup_tracked_pr(n).ok()) else {
             return Ok(None);
         };
-        let alone = entry
-            .workflow
-            .batch_mark
-            .as_ref()
-            .is_some_and(|m| m.head == pr.head_sha);
         let unsettled = entry.workflow.merge_retry.as_ref().is_some_and(|r| r.is_for(&pr));
         let foreign = pr.issue.is_some_and(|n| n != issue);
         if open_ask
-            || alone
             || unsettled
             || foreign
             || checks::is_errored(&entry)
             || pr.base_branch != self.cfg().integration
+            || self.goes_alone(&entry, &pr.head_sha, tip)?
         {
             return Ok(None);
         }
@@ -77,7 +94,7 @@ impl BatchCtx<'_> {
         }))
     }
 
-    fn needs_decision(&self, candidate: &Candidate) -> Result<bool> {
+    fn involvement(&self, candidate: &Candidate) -> Result<Involvement> {
         let head = &candidate.pr.head_sha;
         let cwd = self.tree()?.checkout(self.repo(), self.cfg(), head)?;
         let store = self.lane.store;
@@ -89,7 +106,7 @@ impl BatchCtx<'_> {
             head_sha: head,
             body: &candidate.pr.body,
         };
-        crate::ratchet::check::applies(store, &pr, lab.as_deref_mut())
+        crate::ratchet::check::involvement(store, &pr, lab.as_deref_mut())
     }
 
     fn publish_body(&self, candidate: &mut Candidate, prs: &mut PrSnapshot<'_>, report: &mut DriveReport) {
@@ -125,13 +142,19 @@ impl BatchCtx<'_> {
                 title: c.entry.title.clone().unwrap_or_else(|| c.pr.title.clone()),
                 body: c.pr.body.clone(),
                 commit: String::new(),
+                guarded: false,
                 commented: false,
                 close_failed: false,
                 done: false,
             };
-            if self.needs_decision(&c)? {
-                stack.alone.push((member, "it needs a [law] or ratchet decision"));
-                continue;
+            match self.involvement(&c)? {
+                Involvement::Free => {}
+                Involvement::Guarded => member.guarded = true,
+                Involvement::Alone(why) => {
+                    let reason = one_line(&self.cfg().scrub(&why.reason));
+                    stack.alone.push((member, ChecksAlone::new(why.code, reason)));
+                    continue;
+                }
             }
             let tree = self.tree()?;
             let cwd = tree.checkout(self.repo(), self.cfg(), &at)?;
@@ -142,10 +165,14 @@ impl BatchCtx<'_> {
                     member.commit = commit;
                     stack.members.push(member);
                 }
-                None if stack.members.is_empty() => stack
-                    .alone
-                    .push((member, "it does not merge into the integration branch")),
-                None => stack.later.push((member, "it conflicts with an earlier member")),
+                None if stack.members.is_empty() => {
+                    let why = ChecksAlone::new(AloneCode::Conflict, "it does not merge into the integration branch");
+                    stack.alone.push((member, why));
+                }
+                None => {
+                    let why = ChecksAlone::new(AloneCode::Conflict, "it conflicts with an earlier member");
+                    stack.later.push((member, why));
+                }
             }
         }
         Ok(stack)
@@ -163,21 +190,21 @@ impl BatchCtx<'_> {
         if self.worktrees.batch_tree().is_none() || store.with(|s| s.land_hold_for(self.repo()))?.is_some() {
             return Ok(false);
         }
-        let Some(first) = self.candidate(issue, pool, prs)? else {
+        let tip = OnceCell::new();
+        let Some(first) = self.candidate(issue, pool, prs, &tip)? else {
             return Ok(false);
         };
         let mut picked = vec![first];
         for peer in peers.iter().filter(|n| **n != issue) {
-            picked.extend(self.candidate(*peer, pool, prs)?);
+            picked.extend(self.candidate(*peer, pool, prs, &tip)?);
         }
         if picked.len() < 2 {
             return Ok(false);
         }
         picked.sort_by_key(|c| (c.reviewed, c.entry.position, c.entry.issue));
-        let base = self.tree()?.base(self.repo(), self.cfg())?;
+        let base = self.tip(&tip)?.to_string();
         let stack = self.stack(&base, picked, pool.limit, prs, report)?;
-        let alone: Vec<Member> = stack.alone.iter().map(|(m, _)| m.clone()).collect();
-        self.tx(|s| release(s, self.repo(), &alone, true))?;
+        self.leave_out(&base, &stack)?;
         let Some(top) = stack.members.last().filter(|_| stack.members.len() > 1) else {
             return Ok(true);
         };
@@ -195,6 +222,7 @@ impl BatchCtx<'_> {
             good: 0,
             bad: None,
             log: String::new(),
+            measured: false,
             pr: None,
             errors: 0,
             retry_at: 0,
@@ -212,6 +240,19 @@ impl BatchCtx<'_> {
         Ok(true)
     }
 
+    fn leave_out(&self, base: &str, stack: &Stack) -> Result<()> {
+        self.tx(|s| {
+            for (m, why) in &stack.alone {
+                let until_moved = (why.code == AloneCode::Conflict).then_some(base);
+                check_alone(s, self.repo(), self.actor, m, why, until_moved)?;
+            }
+            for (m, why) in &stack.later {
+                record_left_out(s, self.repo(), self.actor, m, why)?;
+            }
+            Ok(())
+        })
+    }
+
     fn save_new(&self, batch: &Batch, stack: &Stack) -> Result<()> {
         let members: Vec<_> = batch
             .members
@@ -222,7 +263,7 @@ impl BatchCtx<'_> {
             .alone
             .iter()
             .chain(&stack.later)
-            .map(|(m, why)| json!({"issue": m.issue, "pr": m.pr, "reason": why}))
+            .map(|(m, why)| json!({"issue": m.issue, "pr": m.pr, "reason": why.reason}))
             .collect();
         let data = json!({"batch": batch.id, "base_sha": batch.base, "members": members, "left_out": left_out});
         self.tx(|s| {
@@ -236,6 +277,6 @@ impl BatchCtx<'_> {
 #[derive(Default)]
 struct Stack {
     members: Vec<Member>,
-    alone: Vec<(Member, &'static str)>,
-    later: Vec<(Member, &'static str)>,
+    alone: Vec<(Member, ChecksAlone)>,
+    later: Vec<(Member, ChecksAlone)>,
 }

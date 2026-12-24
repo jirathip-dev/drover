@@ -342,6 +342,7 @@ fn finish_entry(store: &Store, repo: &str, m: &Member) -> Result<bool> {
         e.waiting = None;
         e.lane = None;
         e.workflow.batch_mark = None;
+        e.workflow.batch = None;
         e.workflow.merge_landed();
         if e.head_sha.is_none() {
             e.head_sha = Some(m.head.clone());

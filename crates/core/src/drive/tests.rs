@@ -26,6 +26,8 @@ fn entry(stage: IssueStage) -> QueueEntry {
         waiting: None,
         updated_at: 0,
         workflow: WorkflowState::default(),
+        batch: None,
+        checks_alone: None,
     }
 }
 

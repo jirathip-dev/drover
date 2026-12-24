@@ -1,7 +1,36 @@
 # HTTP API
 
-`drover serve` answers `/api/v1`. This page covers the iOS push endpoints and the relay they feed. Other endpoints are
-described with their feature: [configuration](configuration.md), [jobs](jobs.md) and [operations](operations.md).
+`drover serve` answers `/api/v1`. This page covers the batch fields of the status, the iOS push endpoints and the relay
+they feed. Other endpoints are described with their feature: [configuration](configuration.md), [jobs](jobs.md) and
+[operations](operations.md).
+
+## Batches in the status
+
+`GET /api/v1/status` adds two optional fields to an entry of `queue_items` in a repo that
+[batches reviewed PRs](configuration.md#batches-of-reviewed-pull-requests). A field that does not apply is left out.
+
+```json
+{
+  "batch": {
+    "id": "0123456789ab",
+    "state": "checking",
+    "since": 1798000000,
+    "members": [{ "issue": 7, "pr": 70 }, { "issue": 9, "pr": 90 }]
+  }
+}
+```
+
+- `batch`: the batch this PR is in. `members` lists every PR in it, this one included, in landing order.
+- `batch.state`: `waiting` (for the check worker, the next step of a split or a pause after an error), `checking` or
+  `landing`. `since` is when that state began, in Unix seconds.
+
+```json
+{ "checks_alone": { "code": "conflict", "reason": "it does not merge into the integration branch" } }
+```
+
+- `checks_alone`: why a reviewed PR is checked outside a batch at its current head. It is only set while batching is in
+  effect. `code` is `conflict`, `law`, `ratchet`, `failed_check` or `error`
+  ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
 
 ## iOS pushes (APNs)
 

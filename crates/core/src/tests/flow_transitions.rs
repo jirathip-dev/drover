@@ -205,10 +205,7 @@ fn a_pr_that_failed_its_own_check_is_checked_again_before_a_review_at_that_head_
 #[test]
 fn a_batch_culprit_gets_a_fix_round_at_that_head_only() {
     let blamed = |head: &str, round: u32| {
-        let mark = BatchMark {
-            head: head.into(),
-            failed: Some("b1".into()),
-        };
+        let mark = BatchMark::culprit(head, "b1");
         review_first(Some("PASS"), |e| {
             e.round = round;
             e.workflow.batch_mark = Some(mark);
