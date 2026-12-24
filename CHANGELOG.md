@@ -80,6 +80,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A finished impl or fix lane is no longer held for an hour by the git file watcher that Claude Code keeps running.
+  Drover now reads the lane's process tree, so a command that runs beside the watcher or an MCP server still holds the
+  lane (#328).
 - A merge that Anvil refuses or never confirms is no longer retried every minute. A refusal with HTTP 409 updates the PR
   first, and a conflict goes to a fix lane. After an unconfirmed merge, Drover waits and looks whether the PR merged
   before it sends another. After three tries the owner gets one ask. See

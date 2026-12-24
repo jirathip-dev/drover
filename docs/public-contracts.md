@@ -723,7 +723,12 @@ completes, errors, panics, or is never called).
 - `ShedRunner::map_terminal` — A turn that ended is a finished lane, even while Shed reports `running: <command>`
   for a process it left behind: a lazily started MCP server would otherwise hold the lane forever. An impl or fix
   lane is the exception. It stays live with `background` set for up to an hour after its turn ended, unless the
-  process is one of its configured MCP servers. The stall watch does not nudge it meanwhile: a new prompt makes
+  process is a helper: one of its configured MCP servers, or the git file watcher (`fsmonitor--daemon run`) that
+  Claude Code keeps for the whole session. Shed names one process only and cuts its command short, so Drover looks
+  the helper up in the lane's process tree and still holds the lane when anything else runs beside it. A process is
+  an MCP server only if it runs the configured program (directly, as a script, or through `npx` or `uvx`) with exactly
+  the configured arguments, so a command that only mentions them holds the lane. If the tree cannot be read, a lane
+  whose note does not name an MCP server is held. The stall watch does not nudge it meanwhile: a new prompt makes
   Shed count the running process as the agent's own and stop reporting it.
 
 - `LaneRunner::accounts` — `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
