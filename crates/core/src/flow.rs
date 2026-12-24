@@ -221,6 +221,13 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             reason: "parked".into(),
         };
     }
+    if e.is_claimed_at(facts.now) {
+        let by = e.claimed_by.as_deref().unwrap_or("external");
+        let until = e.claimed_until.unwrap_or(facts.now);
+        return FlowAction::Wait {
+            reason: crate::model::claim_wait_reason(by, until),
+        };
+    }
     if facts.open_ask {
         return FlowAction::Wait {
             reason: "waiting on owner ask".into(),
@@ -539,7 +546,7 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
                 Peer {
                     key: key(p),
                     stage: p.stage.law(),
-                    asked: asked.contains(&p.issue),
+                    asked: asked.contains(&p.issue) || p.has_claim(),
                     blocked_on_me: p.blocked_by.contains(&me.issue),
                 },
             )

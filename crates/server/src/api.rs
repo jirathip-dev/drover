@@ -126,6 +126,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/queue/{repo}/reorder", post(queue_reorder))
         .route("/api/v1/queue/{repo}/{issue}/blockers", post(queue_blockers))
         .route("/api/v1/queue/{repo}/{issue}/park", post(queue_park))
+        .route(
+            "/api/v1/queue/{repo}/{issue}/claim",
+            post(queue_claim).delete(queue_unclaim),
+        )
+        .route("/api/v1/queue/{repo}/{issue}/unclaim", post(queue_unclaim))
         .route("/api/v1/lanes", get(lanes_list))
         .route("/api/v1/lanes/{name}/tail", get(lane_tail))
         .route("/api/v1/lanes/{name}/stop", post(lane_stop))
@@ -221,6 +226,24 @@ struct BlockersBody {
 #[derive(Deserialize)]
 struct ParkBody {
     parked: bool,
+    actor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QueueClaimBody {
+    by: String,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    force: bool,
+    actor: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct QueueUnclaimBody {
+    by: Option<String>,
+    #[serde(default)]
+    force: bool,
     actor: Option<String>,
 }
 
@@ -487,6 +510,31 @@ async fn queue_park(
     mut_req(&st, move |svc| {
         let changed = svc.queue_set_parked(&repo, issue, body.parked, actor_or(body.actor.as_deref(), "http"))?;
         Ok(json!({ "ok": true, "parked": body.parked, "changed": changed }))
+    })
+    .await
+}
+
+async fn queue_claim(
+    State(st): State<AppState>,
+    Path((repo, issue)): Path<(String, u64)>,
+    Json(body): Json<QueueClaimBody>,
+) -> JsonRes<drover_core::model::QueueEntry> {
+    mut_req(&st, move |svc| {
+        let actor = actor_or(body.actor.as_deref(), "http");
+        svc.queue_claim(&repo, issue, &body.by, body.ttl_secs, body.force, actor)
+    })
+    .await
+}
+
+async fn queue_unclaim(
+    State(st): State<AppState>,
+    Path((repo, issue)): Path<(String, u64)>,
+    body: Option<Json<QueueUnclaimBody>>,
+) -> JsonRes<drover_core::model::QueueEntry> {
+    let body = body.map_or_default(|Json(b)| b);
+    mut_req(&st, move |svc| {
+        let actor = actor_or(body.actor.as_deref(), "http");
+        svc.queue_unclaim(&repo, issue, body.by.as_deref(), body.force, actor)
     })
     .await
 }

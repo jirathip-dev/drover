@@ -47,27 +47,7 @@ pub(crate) fn format_secs(secs: u64) -> String {
 
 /// Parse a time box: plain seconds, or a number with an `s`, `m` or `h` suffix (`2h`, `90m`). Zero is refused.
 pub fn parse_timebox(raw: &str) -> Result<u64> {
-    let t = raw.trim().to_ascii_lowercase();
-    let (num, mult) = if let Some(n) = t.strip_suffix('h') {
-        (n, 3600)
-    } else if let Some(n) = t.strip_suffix('m') {
-        (n, 60)
-    } else if let Some(n) = t.strip_suffix('s') {
-        (n, 1)
-    } else {
-        (t.as_str(), 1)
-    };
-    let n: u64 = num
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("time box `{raw}` must be seconds or a number with s, m or h (e.g. 2h)"))?;
-    let secs = n
-        .checked_mul(mult)
-        .ok_or_else(|| anyhow::anyhow!("time box `{raw}` is too long"))?;
-    if secs == 0 {
-        anyhow::bail!("time box `{raw}` must be longer than zero");
-    }
-    Ok(secs)
+    crate::model::parse_duration_secs(raw, "time box", "2h")
 }
 
 #[must_use]
@@ -399,6 +379,7 @@ impl SpikeCtx<'_, '_> {
             sp.findings = Some(note);
             sp.head.clone_from(&head);
         }
+        entry.yield_to_claim();
         entry.lane = None;
         entry.waiting = None;
         self.save(entry)?;

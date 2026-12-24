@@ -780,6 +780,9 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 
 - `WaitKind::Parked` — Parked by an ask answer: only the owner brings it back.
 
+- `WaitKind::Claimed` — An outside agent holds the issue's lease, or the lease ended and Drover found a reason not to
+  start its own work: an open or merged PR, a closed issue, or a failed host lookup.
+
 - `WaitKind::OwnerAsk` — An open ask on the issue waits for the owner's answer.
 
 - `WaitKind::Blocked` — A blocker issue has not merged yet.
@@ -889,7 +892,8 @@ values in the harness (6 in fast mode, 13 in deep mode) is complete and sound wh
   antisymmetric and acyclic. A PR never waits on itself, two PRs never wait on each other, and every wait
   chain strictly descends (no deadlock).
 - A PR waits only for a peer queued strictly earlier that can still land: not terminal, parked, waiting on an
-  ask, or blocked on the waiting PR.
+  ask, or blocked on the waiting PR. Drive counts a claimed peer as one waiting on an ask, until its claim is
+  cleared.
 
 ## [`crates/laws/src/public_guard.rs`](../crates/laws/src/public_guard.rs)
 

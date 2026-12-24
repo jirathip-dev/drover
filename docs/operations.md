@@ -239,7 +239,8 @@ MCP (`drover_queue_add` with `spike`) start one too. Design: [architecture/spike
 
 ## `drover triage <verb>`
 
-Issue verbs refuse, naming why, any issue with a live lane, an open PR, an open ask, or the `keep` label:
+Issue verbs refuse, naming why, any issue with a live lane, an open PR, an open ask, an active claim, or the
+`keep` label:
 
 - `close <repo> <issue> --why done|duplicate|superseded --evidence <#N|https URL|sha>`: comments
   `triage: <why>: <evidence>` with how to undo, closes it and dequeues it. `#N` must be another issue or PR the

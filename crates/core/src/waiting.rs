@@ -10,6 +10,7 @@ use std::collections::HashSet;
 pub enum WaitKind {
     RepoPaused,
     Parked,
+    Claimed,
     OwnerAsk,
     Blocked,
     ReviewInProgress,
@@ -29,7 +30,7 @@ impl WaitKind {
     #[must_use]
     pub fn who(self) -> &'static str {
         match self {
-            Self::RepoPaused | Self::Parked | Self::OwnerAsk | Self::LandPaused => "owner",
+            Self::RepoPaused | Self::Parked | Self::Claimed | Self::OwnerAsk | Self::LandPaused => "owner",
             Self::ReviewInProgress => "reviewer",
             Self::LaneWorking => "lane",
             Self::ChecksPending => "ci",
@@ -120,6 +121,29 @@ fn classify(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
         .unwrap_or_else(|| not_moving(entry, facts))
 }
 
+fn claimed_hold(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
+    let (repo, n) = (facts.repo, entry.issue);
+    if entry.is_claimed_at(facts.now) {
+        let by = entry.claimed_by.as_deref().unwrap_or("external");
+        let until = entry.claimed_until.unwrap_or(facts.now);
+        return Some((
+            WaitKind::Claimed,
+            crate::model::claim_wait_reason(by, until),
+            Some(format!("drover queue unclaim {repo} {n}")),
+        ));
+    }
+    if entry.is_claim_expired_at(facts.now) {
+        if let Some(waiting) = entry.waiting.as_deref().filter(|w| w.starts_with("claim expired")) {
+            return Some((
+                WaitKind::Claimed,
+                waiting.to_string(),
+                Some(crate::drive::claim::expired_next_command(repo, n, waiting)),
+            ));
+        }
+    }
+    None
+}
+
 fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     let repo = facts.repo;
     let n = entry.issue;
@@ -132,6 +156,9 @@ fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
             "parked: drive leaves it until it is queued again".into(),
             Some(format!("drover queue rm {repo} {n} && drover queue add {repo} {n}")),
         ));
+    }
+    if let Some(verdict) = claimed_hold(entry, facts) {
+        return Some(verdict);
     }
     let asks: Vec<&AskRecord> = facts.open_asks.iter().filter(|a| a.issue == Some(n)).collect();
     if let Some(first) = asks.first() {
@@ -312,6 +339,8 @@ mod tests {
             waiting: None,
             updated_at: 100,
             workflow: WorkflowState::default(),
+            claimed_by: None,
+            claimed_until: None,
             batch: None,
             checks_alone: None,
         }

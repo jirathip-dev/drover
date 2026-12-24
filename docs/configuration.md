@@ -211,6 +211,7 @@ Before a green PR starts review, Drover tries a local `git merge-tree --write-tr
 eligible PR sharing a changed file, in queue order. A clean result lets it check the next peer. The first
 conflict or inconclusive probe holds review. The probe uses the two exact heads in the bare cache and makes
 no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.
+A PR whose issue is parked, waits on an ask or is claimed by an outside agent holds nobody.
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 

@@ -59,6 +59,7 @@ pub fn version_line() -> String {
 #[cfg(test)]
 mod tests {
     mod apns;
+    mod claims;
     mod drive_concurrency;
     mod events_page;
     mod external_prs;
@@ -152,6 +153,8 @@ mod tests {
             waiting: None,
             updated_at: 0,
             workflow: WorkflowState::default(),
+            claimed_by: None,
+            claimed_until: None,
             batch: None,
             checks_alone: None,
         }

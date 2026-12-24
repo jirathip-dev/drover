@@ -47,7 +47,7 @@ A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also t
 `initialize`, `ping`, `tools/list` and `tools/call`. Notifications get no reply (`202` over HTTP). A tool that
 fails returns its error as text with `isError: true`.
 
-## The 22 tools
+## The 24 tools
 
 | Tool | Arguments (required in **bold**) | Does |
 | --- | --- | --- |
@@ -57,6 +57,8 @@ fails returns its error as text with `isError: true`.
 | `drover_queue_remove` | **`repo`**, **`issue`** | Take an issue off the queue |
 | `drover_queue_reorder` | **`repo`**, **`order`** | Set the repo's queue order (an array of issue numbers, first first) |
 | `drover_queue_set_blockers` | **`repo`**, **`issue`**, **`blockers`** | Set the issues that must merge before this one starts |
+| `drover_queue_claim` | **`repo`**, **`issue`**, **`by`**, `ttl_secs`, `force` | Claim an issue with a lease TTL (default 4h) so Drover does not spawn an impl lane while an outside agent works on it |
+| `drover_queue_unclaim` | **`repo`**, **`issue`**, `by`, `force` | Release a claimed issue back to `queued` so Drover can schedule it, or settle it as `closed` if the host issue is closed. Without `force` it refuses while a merged PR, or an open one Drover won't adopt by itself, exists for the open issue |
 | `drover_lanes_list` | `repo` | Live shed agent lanes |
 | `drover_lane_read` | **`name`**, `lines` | The last `lines` (default 120) of a live or exited lane's output |
 | `drover_asks_list` | `repo`, `open` | Owner asks, issue-level and fleet-wide; `open` defaults to `true` |

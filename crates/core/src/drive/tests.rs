@@ -26,6 +26,8 @@ fn entry(stage: IssueStage) -> QueueEntry {
         waiting: None,
         updated_at: 0,
         workflow: WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
         batch: None,
         checks_alone: None,
     }
@@ -762,6 +764,41 @@ fn pr_snapshot_has_open_pr_and_impl_harvest_refresh() -> anyhow::Result<()> {
     impl_no_pr.issue = 999;
     assert!(!snap2.has_open_pr_for_impl_harvest(&impl_no_pr, &[])?);
     assert_eq!(host.with_state(|s| s.list_open_prs_calls)?, 1);
+    Ok(())
+}
+
+#[test]
+fn an_expired_claim_is_judged_on_a_fresh_pr_list_and_waits_out_failed_lookups() -> anyhow::Result<()> {
+    use super::claim::{open_pr_reason, Expiry, ISSUE_CLOSED};
+    use crate::host::RepoHost;
+    let cfg = crate::config::RepoConfig::default();
+    let host = FakeHost::new();
+    let issue = host.create_issue("Claimed", "", &[])?.number;
+    let mut e = entry(IssueStage::Queued);
+    e.issue = issue;
+    e.pr_number = None;
+    let mut snap = super::PrSnapshot {
+        host: &host,
+        cfg: &cfg,
+        prs: Vec::new(),
+        failed_lookups: std::collections::HashMap::new(),
+        refreshed_after_lanes: true,
+    };
+    assert_eq!(snap.expiry(&e, false)?, Expiry::Release);
+    host.with_state(|s| s.fail_get_issue.insert(issue))?;
+    assert!(snap.expiry(&e, false).is_err());
+    host.with_state(|s| s.fail_get_issue.clear())?;
+    host.with_state(|s| s.fail_list_prs = true)?;
+    assert!(snap.expiry(&e, false).is_err());
+    host.with_state(|s| s.fail_list_prs = false)?;
+
+    let late = host.create_pr("Late", &format!("Closes #{issue}"), "late", "staging")?;
+    assert_eq!(snap.expiry(&e, false)?, Expiry::Hold(open_pr_reason(&late)));
+    host.with_state(|s| s.prs.clear())?;
+    snap.prs.clear();
+    host.close_issue(issue)?;
+    assert_eq!(snap.expiry(&e, false)?, Expiry::Settle);
+    assert_eq!(snap.expiry(&e, true)?, Expiry::Hold(ISSUE_CLOSED.into()));
     Ok(())
 }
 

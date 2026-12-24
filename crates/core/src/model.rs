@@ -299,6 +299,42 @@ impl LaneInfo {
     }
 }
 
+pub(crate) const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;
+
+pub(crate) fn parse_duration_secs(raw: &str, label: &str, example: &str) -> anyhow::Result<u64> {
+    let t = raw.trim().to_ascii_lowercase();
+    let (num, mult) = if let Some(n) = t.strip_suffix('h') {
+        (n, 3600)
+    } else if let Some(n) = t.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = t.strip_suffix('s') {
+        (n, 1)
+    } else {
+        (t.as_str(), 1)
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{label} `{raw}` must be seconds or a number with s, m or h (e.g. {example})"))?;
+    let secs = n
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("{label} `{raw}` is too long"))?;
+    if secs == 0 {
+        anyhow::bail!("{label} `{raw}` must be longer than zero");
+    }
+    Ok(secs)
+}
+
+/// Parse a claim TTL duration (`4h`, `30m`, `3600s`, or plain seconds); refuses zero.
+pub fn parse_claim_ttl(raw: &str) -> anyhow::Result<u64> {
+    parse_duration_secs(raw, "claim TTL", "4h")
+}
+
+#[must_use]
+pub(crate) fn claim_wait_reason(by: &str, until: i64) -> String {
+    format!("claimed by {by} until {}", crate::host::format_utc_timestamp(until))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub repo: String,
@@ -323,6 +359,12 @@ pub struct QueueEntry {
     /// Optional workflow-stage progress (design/architect notes, verify verdict).
     #[serde(default)]
     pub workflow: WorkflowState,
+    /// External actor currently holding a lease claim on this issue, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    /// Unix timestamp (seconds) when the current claim lease expires, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_until: Option<i64>,
     /// The batch this PR is in. Filled in status only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchPlace>,
@@ -332,6 +374,22 @@ pub struct QueueEntry {
 }
 
 impl QueueEntry {
+    /// Whether an external actor holds an unexpired claim on this entry at `now`.
+    #[must_use]
+    pub fn is_claimed_at(&self, now: i64) -> bool {
+        self.claimed_by.is_some() && self.claimed_until.is_some_and(|until| now < until)
+    }
+
+    #[must_use]
+    pub(crate) fn is_claim_expired_at(&self, now: i64) -> bool {
+        self.claimed_by.is_some() && self.claimed_until.is_some_and(|until| now >= until)
+    }
+
+    #[must_use]
+    pub(crate) fn has_claim(&self) -> bool {
+        self.claimed_by.is_some() || self.claimed_until.is_some()
+    }
+
     pub(crate) fn show_batch(&mut self, batching: bool) {
         self.batch.clone_from(&self.workflow.batch);
         self.checks_alone = if batching && self.last_verdict.as_deref() == Some("PASS") {
@@ -1169,6 +1227,12 @@ pub struct FleetIssue {
     pub lane: Option<String>,
     pub blocked_by: Vec<u64>,
     pub waiting: Option<String>,
+    /// External actor currently holding a lease claim on this issue, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    /// Unix timestamp (seconds) when the current claim lease expires, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

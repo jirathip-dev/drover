@@ -128,6 +128,17 @@ pub(crate) fn civil_date(ts: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Format unix timestamp (seconds) as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn format_utc_timestamp(ts: i64) -> String {
+    let date = civil_date(ts);
+    let secs = ts.rem_euclid(86_400);
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{date}T{h:02}:{m:02}:{s:02}Z")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{civil_date, collect_pages, days_from_civil, parse_rfc3339, parse_timestamp, pr_edit_payload};

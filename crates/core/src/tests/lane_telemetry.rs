@@ -58,6 +58,8 @@ fn queue_entry(repo: &str, issue: u64, position: i64, stage: IssueStage) -> Queu
         waiting: None,
         updated_at: 0,
         workflow: WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
         batch: None,
         checks_alone: None,
     }

@@ -59,6 +59,8 @@ pub struct FakeState {
     pub pr_checks_calls: usize,
     /// Optional cap on the number of most-recent PRs returned by `list_prs`, simulating a bounded host page.
     pub list_prs_limit: Option<usize>,
+    /// Number of times `list_prs` was invoked on this fake host.
+    pub list_prs_calls: usize,
     /// Number of times `list_open_prs` was invoked on this fake host.
     pub list_open_prs_calls: usize,
 }
@@ -185,7 +187,11 @@ impl RepoHost for FakeHost {
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
-        if self.with_state(|s| s.fail_list_prs)? {
+        let failed = self.with_state(|s| {
+            s.list_prs_calls += 1;
+            s.fail_list_prs
+        })?;
+        if failed {
             return Err(anyhow!("fake PR listing failed"));
         }
         self.with_state(|s| {

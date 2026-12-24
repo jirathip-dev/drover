@@ -497,3 +497,36 @@ fn a_silent_spike_lane_is_never_nudged_or_respawned() -> Result<()> {
     assert_eq!(entry(&r.svc, issue.number)?.stage, IssueStage::Spike);
     Ok(())
 }
+
+#[test]
+fn bug_333_a_claimed_spike_restarts_after_a_kill_and_keeps_a_finished_note() -> Result<()> {
+    for finished in [false, true] {
+        let r = rig(RepoConfig::default())?;
+        let issue = r.host.create_issue("Try gadget streaming", "Q", &[])?.number;
+        r.svc.queue_add_spike("demo", issue, None, "test")?;
+        r.svc.drive_now(Some("demo"), "test")?;
+        r.svc.queue_claim("demo", issue, "t3-code", None, true, "test")?;
+        let out = if finished { note(&[], false) } else { "killed".into() };
+        finish(&r.lanes, "drv-demo-1-spike", &out)?;
+        r.svc.drive_now(Some("demo"), "test")?;
+        let held = r
+            .svc
+            .with_store(|s| s.queue_get("demo", issue))?
+            .ok_or_else(|| anyhow!("missing"))?;
+        let spike = held.workflow.spike.ok_or_else(|| anyhow!("not a spike"))?;
+        assert_eq!((held.stage, held.lane), (IssueStage::Queued, None));
+        assert_eq!(
+            (spike.findings.is_some(), spike.started_at.is_some()),
+            (finished, finished)
+        );
+        r.svc.queue_unclaim("demo", issue, None, false, "test")?;
+        let reports = r.svc.drive_now(Some("demo"), "test")?;
+        let next = if finished {
+            "escalated ask"
+        } else {
+            "spawned spike lane"
+        };
+        assert!(acted(&reports, next), "{reports:?}");
+    }
+    Ok(())
+}

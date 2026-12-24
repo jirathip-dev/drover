@@ -52,6 +52,8 @@ fn make_entry(repo: &str, issue: u64, stage: IssueStage) -> QueueEntry {
         waiting: None,
         updated_at: 1_700_000_000,
         workflow: WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
         batch: None,
         checks_alone: None,
     }

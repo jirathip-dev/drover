@@ -82,6 +82,16 @@ fn overlap_holds_only_behind_an_earlier_live_peer_sharing_files() {
     }
     let asked: HashSet<u64> = [2].into_iter().collect();
     assert_eq!(find_overlap(&me, &entries, &files, &asked), None);
+    for until in [i64::MAX, 1] {
+        let mut claimed = early.clone();
+        claimed.claimed_by = Some("t3-code".into());
+        claimed.claimed_until = Some(until);
+        assert_eq!(
+            find_overlap(&me, &[me.clone(), claimed], &files, &none),
+            None,
+            "{until}"
+        );
+    }
     let mut blocked = early;
     blocked.blocked_by = vec![5];
     assert_eq!(find_overlap(&me, &[me.clone(), blocked], &files, &none), None);
@@ -542,6 +552,26 @@ fn seed_shared_file(
         wt.set_behind(&pr.head_sha, false)?;
     }
     Ok((first, second))
+}
+
+#[test]
+fn bug_333_a_claimed_pr_never_holds_the_review_of_a_later_one() -> Result<()> {
+    for expired in [false, true] {
+        let wt = Arc::new(ScriptedWorktree::default());
+        let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+        seed_shared_file(&svc, &host, &lanes, &wt)?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.queue_claim("demo", 1, "t3-code", None, true, "test")?;
+        if expired {
+            super::claims::expire(&svc, 1)?;
+        }
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "spawned review lane drv-demo-2-review"), "{expired}");
+        assert!(!acted(&reports, "drv-demo-1-review"), "{expired}");
+        let held = super::claims::entry(&svc, 1)?;
+        assert_eq!(held.claimed_by.as_deref(), Some("t3-code"), "{expired}");
+    }
+    Ok(())
 }
 
 #[test]

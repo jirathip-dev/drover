@@ -491,6 +491,25 @@ fn a_hold_after_the_check_keeps_the_batch_until_it_lifts() -> Result<()> {
 }
 
 #[test]
+fn a_member_claimed_after_the_check_is_not_landed() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive()?;
+    rig.svc()?
+        .queue_claim("demo", issues[1], "t3-code", None, true, "cli")?;
+    let actions = rig.drive_times(3)?;
+    assert!(
+        actions.iter().any(|a| a.contains("is claimed by t3-code")),
+        "{actions:?}"
+    );
+    let claimed = rig.entry(issues[1])?;
+    assert_eq!(claimed.claimed_by.as_deref(), Some("t3-code"));
+    assert_ne!(claimed.stage, IssueStage::Merged);
+    assert!(!rig.files()?.contains("b.txt"));
+    Ok(())
+}
+
+#[test]
 fn a_batch_needs_every_enabled_verdict() -> Result<()> {
     let mut rig = Rig::new(Some(4), GATE)?;
     rig.repo_mut()?.roles.push("verify".into());

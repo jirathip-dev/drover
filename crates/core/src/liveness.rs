@@ -131,6 +131,7 @@ impl Watch<'_> {
     fn release(&self, entry: &mut QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> Result<()> {
         drop(self.lanes.close_lane(&lane.name));
         self.harvest_verify_if_needed(entry, lane, report);
+        entry.yield_to_claim();
         entry.lane = None;
         entry.waiting = None;
         entry.updated_at = self.now;
@@ -263,6 +264,15 @@ impl Watch<'_> {
                 ));
                 json!({"lane": lane.name, "action": "nudge", "silent_secs": silent_secs,
                        "error": sent.err().map(|e| format!("{e:#}"))})
+            }
+            StallStep::Respawn | StallStep::Escalate if entry.has_claim() => {
+                self.store.with(|s| s.lane_watch_forget(&lane.name))?;
+                self.release(entry, lane, report)?;
+                report.actions.push(format!(
+                    "{repo}#{issue}: lane {} silent {silent_secs}s on a claimed issue, closed",
+                    lane.name
+                ));
+                json!({"lane": lane.name, "action": "close", "silent_secs": silent_secs})
             }
             StallStep::Respawn => {
                 let respawns = watch.respawns.saturating_add(1);

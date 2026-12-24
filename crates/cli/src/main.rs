@@ -234,7 +234,7 @@ enum Cmd {
         wip_days: u64,
     },
     #[command(
-        about = "Safe issue and follow-up-digest hygiene; never touches an issue with a live lane, open PR, open ask or `keep`"
+        about = "Safe issue and follow-up-digest hygiene; never touches an issue with a live lane, open PR, open ask, active claim or `keep`"
     )]
     Triage {
         #[command(subcommand)]
@@ -686,6 +686,35 @@ enum QueueCmd {
         repo: String,
         issue: u64,
         blockers: Vec<u64>,
+    },
+    #[command(about = "Claim an issue with a lease TTL for an outside agent")]
+    Claim {
+        repo: String,
+        issue: u64,
+        #[arg(long, help = "Actor name holding the claim (e.g. t3-code, claude, owner)")]
+        by: String,
+        #[arg(long, help = "Lease duration (`4h`, `30m`, `3600s`, or seconds); default: 4h", value_parser = drover_core::model::parse_claim_ttl)]
+        ttl: Option<u64>,
+        #[arg(
+            long,
+            help = "Override an existing claim, active Drover stage or open PR; a running lane keeps working, so end it after claiming (`shed kill <lane>`)"
+        )]
+        force: bool,
+    },
+    #[command(about = "Release a claimed issue back to queued, or settle it as closed if the host issue is closed")]
+    Unclaim {
+        repo: String,
+        issue: u64,
+        #[arg(
+            long,
+            help = "Actor releasing the claim (refused if held by another actor unless --force)"
+        )]
+        by: Option<String>,
+        #[arg(
+            long,
+            help = "Release even if claimed by another actor, or if a merged PR (or an open one Drover won't adopt) exists for it"
+        )]
+        force: bool,
     },
 }
 
@@ -1512,8 +1541,18 @@ fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
             } else {
                 format!(" external_prs={}", r.external_prs.len())
             };
+            let claimed = snap
+                .queue_items
+                .iter()
+                .filter(|it| it.repo == r.name && it.is_claimed_at(snap.now))
+                .count();
+            let claimed_str = if claimed == 0 {
+                String::new()
+            } else {
+                format!(" claimed={claimed}")
+            };
             println!(
-                "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{ext}",
+                "{:<14} {:<7} {:<24} in_flight={}/{}{} queued={} asks={}{claimed_str}{ext}",
                 r.name,
                 r.provider,
                 r.slug,
@@ -1523,6 +1562,16 @@ fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
                 r.queued,
                 r.open_asks
             );
+        }
+        let active_claims: Vec<_> = snap
+            .queue_items
+            .iter()
+            .filter(|it| it.is_claimed_at(snap.now))
+            .collect();
+        for it in &active_claims {
+            let by = it.claimed_by.as_deref().unwrap_or("external");
+            let until = drover_core::host::format_utc_timestamp(it.claimed_until.unwrap_or(snap.now));
+            println!("claim {} #{} by={by} until={until}", it.repo, it.issue);
         }
         println!(
             "lanes={} open_asks={} recent_events={}",
@@ -1534,10 +1583,21 @@ fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
 }
 
 fn run_queue_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bool) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
     emit(json, &svc.queue_list(repo, all)?, |items| {
         for it in items {
+            let claim = match (it.claimed_by.as_deref(), it.claimed_until) {
+                (Some(by), Some(until)) => {
+                    let ts = drover_core::host::format_utc_timestamp(until);
+                    let suffix = if now >= until { " (expired)" } else { "" };
+                    format!(" claimed_by={by} until={ts}{suffix}")
+                }
+                _ => String::new(),
+            };
             println!(
-                "{} #{} [{}] pr={:?} blockers={:?} {}",
+                "{} #{} [{}] pr={:?} blockers={:?}{claim} {}",
                 it.repo,
                 it.issue,
                 it.stage.as_str(),
@@ -1816,6 +1876,30 @@ fn main() -> Result<()> {
             QueueCmd::Blockers { repo, issue, blockers } => {
                 svc.queue_set_blockers(&repo, issue, &blockers, "cli")?;
                 println!("updated blockers for {repo} #{issue}");
+            }
+            QueueCmd::Claim {
+                repo,
+                issue,
+                by,
+                ttl,
+                force,
+            } => {
+                let item = svc.queue_claim(&repo, issue, &by, ttl, force, "cli")?;
+                emit(json, &item, |it| {
+                    let until = it.claimed_until.map_or_default(drover_core::host::format_utc_timestamp);
+                    println!(
+                        "{} #{} claimed by {} until {until}",
+                        it.repo,
+                        it.issue,
+                        it.claimed_by.as_deref().unwrap_or(&by)
+                    );
+                })?;
+            }
+            QueueCmd::Unclaim { repo, issue, by, force } => {
+                let item = svc.queue_unclaim(&repo, issue, by.as_deref(), force, "cli")?;
+                emit(json, &item, |it| {
+                    println!("{} #{} unclaimed [{}]", it.repo, it.issue, it.stage.as_str());
+                })?;
             }
         },
         Cmd::Issues { sub } => match sub {
@@ -3099,5 +3183,92 @@ mod tests {
                 "expected None fallback for {fallback:?}"
             );
         }
+    }
+
+    #[test]
+    fn queue_claim_cli_parses_flags_and_durations() {
+        let default_claim = Cli::try_parse_from(["drover", "queue", "claim", "demo", "333", "--by", "t3-code"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            default_claim,
+            Some(Cmd::Queue {
+                sub: super::QueueCmd::Claim {
+                    ref repo,
+                    issue: 333,
+                    ref by,
+                    ttl: None,
+                    force: false,
+                }
+            }) if repo == "demo" && by == "t3-code"
+        ));
+
+        let custom_claim = Cli::try_parse_from([
+            "drover", "queue", "claim", "demo", "333", "--by", "claude", "--ttl", "30m", "--force",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            custom_claim,
+            Some(Cmd::Queue {
+                sub: super::QueueCmd::Claim {
+                    issue: 333,
+                    ttl: Some(1800),
+                    force: true,
+                    ..
+                }
+            })
+        ));
+
+        let secs_claim = Cli::try_parse_from([
+            "drover", "queue", "claim", "demo", "333", "--by", "owner", "--ttl", "3600",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            secs_claim,
+            Some(Cmd::Queue {
+                sub: super::QueueCmd::Claim { ttl: Some(3600), .. }
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["drover", "queue", "claim", "demo", "333", "--by", "owner", "--ttl", "0"]).is_err()
+        );
+    }
+
+    #[test]
+    fn queue_unclaim_cli_parses_flags() {
+        let unclaim = Cli::try_parse_from([
+            "drover", "queue", "unclaim", "demo", "333", "--by", "t3-code", "--force",
+        ])
+        .ok()
+        .map(|c| c.cmd);
+        assert!(matches!(
+            unclaim,
+            Some(Cmd::Queue {
+                sub: super::QueueCmd::Unclaim {
+                    ref repo,
+                    issue: 333,
+                    by: Some(ref actor),
+                    force: true,
+                }
+            }) if repo == "demo" && actor == "t3-code"
+        ));
+
+        let bare_unclaim = Cli::try_parse_from(["drover", "queue", "unclaim", "demo", "333"])
+            .ok()
+            .map(|c| c.cmd);
+        assert!(matches!(
+            bare_unclaim,
+            Some(Cmd::Queue {
+                sub: super::QueueCmd::Unclaim {
+                    issue: 333,
+                    by: None,
+                    force: false,
+                    ..
+                }
+            })
+        ));
     }
 }

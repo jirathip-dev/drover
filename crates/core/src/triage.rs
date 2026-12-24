@@ -1,6 +1,6 @@
 use crate::drive::match_pr_for_issue;
 use crate::host::{civil_date, days_from_civil, RepoHost};
-use crate::model::{AskRecord, HostIssue, HostPr, LaneInfo, QueueEntry};
+use crate::model::{claim_wait_reason, AskRecord, HostIssue, HostPr, LaneInfo, QueueEntry};
 use crate::rethink::{digest_line, digest_title};
 use crate::service::DroverService;
 use anyhow::{anyhow, bail, Result};
@@ -60,6 +60,7 @@ pub(crate) struct Live<'a> {
     pub(crate) entries: &'a [QueueEntry],
     pub(crate) open_prs: &'a [HostPr],
     pub(crate) open_asks: &'a [AskRecord],
+    pub(crate) now: i64,
 }
 
 pub(crate) struct LiveFacts {
@@ -76,6 +77,7 @@ impl LiveFacts {
             entries: &self.entries,
             open_prs: &self.open_prs,
             open_asks: &self.open_asks,
+            now: crate::db::Store::now_ts(),
         }
     }
 }
@@ -109,6 +111,13 @@ pub(crate) fn protection(issue: &HostIssue, live: &Live<'_>) -> Option<String> {
     }
     if let Some(ask) = live.open_asks.iter().find(|a| a.issue == Some(n)) {
         return Some(format!("waits on open ask {}", ask.id));
+    }
+    if let Some(entry) = live.entries.iter().find(|e| e.issue == n && e.is_claimed_at(live.now)) {
+        let by = entry.claimed_by.as_deref().unwrap_or("external");
+        return Some(format!(
+            "is {}",
+            claim_wait_reason(by, entry.claimed_until.unwrap_or(live.now))
+        ));
     }
     None
 }

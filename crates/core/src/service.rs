@@ -148,6 +148,28 @@ struct CachedStatusJson {
     tail_offset: Option<usize>,
 }
 
+fn build_fleet_issue(name: &str, paused: bool, hi: HostIssue, q: Option<&QueueEntry>) -> FleetIssue {
+    FleetIssue {
+        repo: name.to_string(),
+        paused,
+        number: hi.number,
+        title: hi.title,
+        body: hi.body,
+        state: hi.state,
+        labels: hi.labels,
+        url: hi.url,
+        queued: q.is_some(),
+        stage: q.map(|x| x.stage),
+        round: q.map_or(0, |x| x.round),
+        pr_number: q.and_then(|x| x.pr_number),
+        lane: q.and_then(|x| x.lane.clone()),
+        blocked_by: q.map_or_else(Vec::new, |x| x.blocked_by.clone()),
+        waiting: q.and_then(|x| x.waiting.clone()),
+        claimed_by: q.and_then(|x| x.claimed_by.clone()),
+        claimed_until: q.and_then(|x| x.claimed_until),
+    }
+}
+
 fn configured_providers_of(cfg: &Config) -> Arc<[String]> {
     let set: BTreeSet<String> = cfg
         .repo
@@ -1261,6 +1283,87 @@ impl DroverService {
         })
     }
 
+    /// Claim an issue with a lease TTL for an external agent; creates the queue row if not yet queued.
+    pub fn queue_claim(
+        &self,
+        repo: &str,
+        issue: u64,
+        by: &str,
+        ttl_secs: Option<u64>,
+        force: bool,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let _ = self.read_cfg()?.repo(repo)?;
+        let host = self.host(repo)?;
+        let prs = host
+            .list_prs(false)
+            .map_err(|e| anyhow!("{repo}#{issue}: can't list PRs to rule out a PR number ({e:#})"))?;
+        if let Some(pr) = prs.iter().find(|p| p.number == issue) {
+            return Err(anyhow!(
+                "{repo}#{issue} is a pull request ({}), not an issue: claim the issue it fixes",
+                pr.url
+            ));
+        }
+        let hi = host
+            .get_issue(issue)
+            .map_err(|e| anyhow!("{repo}#{issue}: no such issue on the host ({e:#})"))?;
+        let open_ready_pr = crate::drive::linked_pr(issue, &prs, |p| p.state.eq_ignore_ascii_case("open") && !p.draft)
+            .map(|p| p.number);
+        self.with_store_projected(|s| {
+            let (entry, ev) = s.queue_claim_with_event(
+                repo,
+                issue,
+                Some(&hi.title),
+                Some(&hi.url),
+                by,
+                ttl_secs,
+                force,
+                open_ready_pr,
+                actor,
+            )?;
+            Ok((
+                entry.clone(),
+                Some(ProjectionDelta::QueueUpserted {
+                    entry,
+                    event: Some(ev),
+                    complete: true,
+                }),
+            ))
+        })
+    }
+
+    /// Release an external-agent claim lease back to `queued`, or settle the entry as `closed` if the host issue is closed.
+    pub fn queue_unclaim(
+        &self,
+        repo: &str,
+        issue: u64,
+        by: Option<&str>,
+        force: bool,
+        actor: &str,
+    ) -> Result<QueueEntry> {
+        let cfg = self.read_cfg()?;
+        let (claimed, entries) =
+            self.with_read_store(|s| Ok((s.queue_get(repo, issue)?, s.queue_list(Some(repo), false)?)))?;
+        let claimed = claimed.ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
+        claimed.check_unclaim(by.map(str::trim).filter(|b| !b.is_empty()), force)?;
+        let host = self.host(repo)?;
+        let issue_closed =
+            crate::drive::claim::closed_on_release(host.as_ref(), cfg.repo(repo)?, &claimed, &entries, force)?;
+        let entry = self.with_store_projected(|s| {
+            let (entry, ev) = s.queue_unclaim_with_event(repo, issue, by, force, issue_closed, actor)?;
+            Ok((
+                entry.clone(),
+                Some(ProjectionDelta::QueueUpserted {
+                    entry,
+                    event: Some(ev),
+                    complete: true,
+                }),
+            ))
+        })?;
+        self.kick(Some(repo), "claim released");
+        Ok(entry)
+    }
+
     /// Park or unpark a queued issue; see [`Store::queue_set_parked`].
     pub fn queue_set_parked(&self, repo: &str, issue: u64, parked: bool, actor: &str) -> Result<bool> {
         let _ = self.read_cfg()?.repo(repo)?;
@@ -1590,23 +1693,7 @@ impl DroverService {
         for (name, paused, list) in results {
             for hi in list {
                 let q = qmap.get(&(name.clone(), hi.number));
-                out.push(FleetIssue {
-                    repo: name.clone(),
-                    paused,
-                    number: hi.number,
-                    title: hi.title,
-                    body: hi.body,
-                    state: hi.state,
-                    labels: hi.labels,
-                    url: hi.url,
-                    queued: q.is_some(),
-                    stage: q.map(|x| x.stage),
-                    round: q.map_or(0, |x| x.round),
-                    pr_number: q.and_then(|x| x.pr_number),
-                    lane: q.and_then(|x| x.lane.clone()),
-                    blocked_by: q.map_or_else(Vec::new, |x| x.blocked_by.clone()),
-                    waiting: q.and_then(|x| x.waiting.clone()),
-                });
+                out.push(build_fleet_issue(&name, paused, hi, q));
             }
         }
         out.sort_by(|a, b| {

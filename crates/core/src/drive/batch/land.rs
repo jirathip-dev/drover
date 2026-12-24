@@ -31,6 +31,9 @@ impl BatchCtx<'_> {
         if ask {
             return Ok(Err("waits on an owner ask".into()));
         }
+        if let Some(by) = entry.claimed_by.as_deref() {
+            return Ok(Err(format!("is claimed by {by}")));
+        }
         if entry.stage != IssueStage::Checking || entry.lane.is_some() || entry.pr_number != Some(m.pr) {
             return Ok(Err(format!("is now {}", entry.stage.as_str())));
         }

@@ -278,6 +278,21 @@ fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, raw: &Value) -> 
             svc.queue_set_blockers(a.req_str("repo")?, a.req_u64("issue")?, &a.opt_u64s("blockers"), actor)?;
             Ok(json!({ "ok": true }))
         }
+        "drover_queue_claim" => to_val(svc.queue_claim(
+            a.req_str("repo")?,
+            a.req_u64("issue")?,
+            a.req_str("by")?,
+            a.opt_u64("ttl_secs"),
+            a.opt_bool("force", false),
+            actor,
+        )?),
+        "drover_queue_unclaim" => to_val(svc.queue_unclaim(
+            a.req_str("repo")?,
+            a.req_u64("issue")?,
+            a.opt_str("by"),
+            a.opt_bool("force", false),
+            actor,
+        )?),
         "drover_lanes_list" => to_val(svc.list_lanes(a.opt_str("repo"))?),
         "drover_lane_read" => {
             let lane = a.req_str("name")?;
@@ -353,6 +368,9 @@ struct Param(&'static str, ParamTy, bool, &'static str);
 const fn req(name: &'static str, ty: ParamTy) -> Param {
     Param(name, ty, true, "")
 }
+const fn req_d(name: &'static str, ty: ParamTy, desc: &'static str) -> Param {
+    Param(name, ty, true, desc)
+}
 const fn opt(name: &'static str, ty: ParamTy) -> Param {
     Param(name, ty, false, "")
 }
@@ -412,6 +430,27 @@ const TOOL_SPECS: &[ToolSpec] = {
             "drover_queue_set_blockers",
             "Set dependency blocker issue numbers for a queued issue.",
             &[req("repo", Str), req("issue", Int), req("blockers", IntArr)],
+        ),
+        ToolSpec(
+            "drover_queue_claim",
+            "Claim an issue with a lease TTL so Drover does not spawn an autonomous impl lane while an outside agent works on it.",
+            &[
+                req("repo", Str),
+                req("issue", Int),
+                req_d("by", Str, "Actor name holding the claim (e.g. t3-code, claude, owner)"),
+                opt_d("ttl_secs", Int, "Lease duration in seconds (default: 14400 / 4h)"),
+                opt_d("force", Bool, "Override an existing claim, active Drover stage or open PR; does not stop a running lane"),
+            ],
+        ),
+        ToolSpec(
+            "drover_queue_unclaim",
+            "Release a claimed issue back to queued so Drover can schedule it, or settle it as closed if the host issue is closed.",
+            &[
+                req("repo", Str),
+                req("issue", Int),
+                opt_d("by", Str, "Actor releasing the claim (refused if held by another actor unless force is true)"),
+                opt_d("force", Bool, "Release even if claimed by another actor, or if a merged PR (or an open one Drover won't adopt) exists for it"),
+            ],
         ),
         ToolSpec("drover_lanes_list", "List active shed agent lanes.", &[opt("repo", Str)]),
         ToolSpec(

@@ -35,6 +35,33 @@ impl WorktreeManager for BenchWorktree {
     }
 }
 
+fn bench_queue_entry(name: &str, i: u64, stage: IssueStage) -> QueueEntry {
+    QueueEntry {
+        repo: name.to_string(),
+        issue: i,
+        position: i64::try_from(i).unwrap_or(0),
+        stage,
+        round: 0,
+        blocked_by: vec![],
+        lane: None,
+        pr_number: (stage == IssueStage::Checking || stage == IssueStage::Review).then_some(i + 100),
+        pr_url: None,
+        pr_draft: false,
+        issue_url: None,
+        title: Some(format!("Bench issue {name}#{i}")),
+        head_sha: None,
+        failed_heads: vec![],
+        last_verdict: None,
+        waiting: None,
+        updated_at: 1_700_000_000,
+        workflow: WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
+        batch: None,
+        checks_alone: None,
+    }
+}
+
 fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
     const STAGES: [IssueStage; 5] = [
         IssueStage::Queued,
@@ -50,29 +77,7 @@ fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
             let idx = usize::try_from(i).unwrap_or(0) % STAGES.len();
             STAGES.get(idx).copied().unwrap_or(IssueStage::Merged)
         };
-        let entry = QueueEntry {
-            repo: name.to_string(),
-            issue: i,
-            position: i64::try_from(i).unwrap_or(0),
-            stage,
-            round: 0,
-            blocked_by: vec![],
-            lane: None,
-            pr_number: matches!(stage, IssueStage::Checking | IssueStage::Review).then_some(i + 100),
-            pr_url: None,
-            pr_draft: false,
-            issue_url: None,
-            title: Some(format!("Bench issue {name}#{i}")),
-            head_sha: None,
-            failed_heads: vec![],
-            last_verdict: None,
-            waiting: None,
-            updated_at: 1_700_000_000,
-            workflow: WorkflowState::default(),
-            batch: None,
-            checks_alone: None,
-        };
-        store.queue_upsert(&entry)?;
+        store.queue_upsert(&bench_queue_entry(name, i, stage))?;
     }
     for e in 0_u64..100 {
         store.append_event(

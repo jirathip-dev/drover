@@ -2309,4 +2309,135 @@ mod tests {
             .any(|e| e.kind == "note" && e.issue == Some(42)));
         Ok(())
     }
+
+    fn claim_test_service() -> Result<(Arc<DroverService>, FakeHost)> {
+        let mut cfg = Config::default();
+        cfg.repo.insert(
+            "demo".into(),
+            RepoConfig {
+                provider: ProviderKind::Forgejo,
+                slug: "example/demo".into(),
+                check_cmd: Some("cargo test".into()),
+                max_in_flight: 2,
+                ..RepoConfig::default()
+            },
+        );
+        let host = FakeHost::new();
+        let host_clone = host.clone();
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(FakeLaneRunner::new()),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host_clone.clone())) }),
+        ));
+        Ok((svc, host))
+    }
+
+    async fn call_mcp_tool(app: &Router, token: &str, name: &str, arguments: Value) -> Result<Value> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(payload.to_string()))?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        Ok(serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 65536).await?,
+        )?)
+    }
+
+    #[tokio::test]
+    async fn http_claim_and_unclaim_endpoints_work() -> Result<()> {
+        let (svc, host) = claim_test_service()?;
+        let i1 = host.create_issue("HTTP claimed issue", "body", &[])?;
+        let (app, _) = build_router(svc);
+
+        let (code, claimed) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/queue/demo/{}/claim", i1.number),
+            Some(json!({ "by": "t3-code", "ttl_secs": 900 })),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{claimed}");
+        assert_eq!(claimed.get("claimed_by").and_then(Value::as_str), Some("t3-code"));
+        assert!(claimed.get("claimed_until").and_then(Value::as_i64).is_some());
+
+        let (dup_code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/queue/demo/{}/claim", i1.number),
+            Some(json!({ "by": "other-agent" })),
+        )
+        .await?;
+        assert_eq!(dup_code, StatusCode::BAD_REQUEST);
+
+        let (wrong_code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/queue/demo/{}/unclaim", i1.number),
+            Some(json!({ "by": "other-agent" })),
+        )
+        .await?;
+        assert_eq!(wrong_code, StatusCode::BAD_REQUEST);
+
+        let (del_code, unclaimed) =
+            call(&app, "DELETE", &format!("/api/v1/queue/demo/{}/claim", i1.number), None).await?;
+        assert_eq!(del_code, StatusCode::OK, "{unclaimed}");
+        assert!(unclaimed.get("claimed_by").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_claim_and_unclaim_tools_work() -> Result<()> {
+        let (svc, host) = claim_test_service()?;
+        let issue = host.create_issue("MCP claimed issue", "body", &[])?;
+        let token = svc.create_agent_key("t3-code")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let body = call_mcp_tool(
+            &app,
+            &token,
+            "drover_queue_claim",
+            json!({ "repo": "demo", "issue": issue.number, "by": "t3-code", "ttl_secs": 1800 }),
+        )
+        .await?;
+        assert_eq!(body.pointer("/result/isError").and_then(Value::as_bool), Some(false));
+        let text = body
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let claimed_val: Value = serde_json::from_str(text)?;
+        assert_eq!(claimed_val.get("claimed_by").and_then(Value::as_str), Some("t3-code"));
+
+        let body2 = call_mcp_tool(
+            &app,
+            &token,
+            "drover_queue_unclaim",
+            json!({ "repo": "demo", "issue": issue.number, "by": "t3-code" }),
+        )
+        .await?;
+        assert_eq!(body2.pointer("/result/isError").and_then(Value::as_bool), Some(false));
+        let items = svc.queue_list(Some("demo"), false)?;
+        assert_eq!(
+            items
+                .iter()
+                .find(|e| e.issue == issue.number)
+                .and_then(|e| e.claimed_by.as_deref()),
+            None
+        );
+        Ok(())
+    }
 }

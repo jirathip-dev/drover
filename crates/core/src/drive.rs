@@ -304,16 +304,23 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
 /// Strictly match an OPEN same-repo PR to an issue: 1.
 #[must_use]
 pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
-    let open_prs: Vec<&HostPr> = prs
-        .iter()
-        .filter(|p| p.state.eq_ignore_ascii_case("open") && p.same_repo)
-        .collect();
+    find_pr_for_issue(issue, prs, |p| p.state.eq_ignore_ascii_case("open") && p.same_repo)
+}
 
-    if let Some(pr) = open_prs.iter().find(|p| p.issue == Some(issue)) {
+#[must_use]
+pub(crate) fn linked_pr(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> bool) -> Option<HostPr> {
+    find_pr_for_issue(issue, prs, &wanted)
+        .or_else(|| prs.iter().find(|p| wanted(p) && pr_links_issue(p, issue)).cloned())
+}
+
+fn find_pr_for_issue(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> bool) -> Option<HostPr> {
+    let found: Vec<&HostPr> = prs.iter().filter(|p| wanted(p)).collect();
+
+    if let Some(pr) = found.iter().find(|p| p.issue == Some(issue)) {
         return Some((*pr).clone());
     }
 
-    let unowned: Vec<&HostPr> = open_prs.into_iter().filter(|p| p.issue.is_none()).collect();
+    let unowned: Vec<&HostPr> = found.into_iter().filter(|p| p.issue.is_none()).collect();
 
     let branch_markers = [
         format!("issue-{issue}"),
@@ -1041,6 +1048,12 @@ fn count_failed_lane_round(
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
     let stage = entry.stage.as_str();
+    if entry.has_claim() {
+        let ended = json!({"lane": lane_name, "stage": stage, "note": why, "claimed_by": entry.claimed_by});
+        let ended = ("lane-ended", ended);
+        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[ended], actor))?;
+        return Ok(());
+    }
     entry.round = entry.round.saturating_add(1);
     if entry.round < max_rounds {
         store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[event], actor))?;
@@ -1255,6 +1268,13 @@ struct PrSnapshot<'a> {
 }
 
 impl PrSnapshot<'_> {
+    fn refresh(&mut self) -> Result<()> {
+        self.prs = self.host.list_open_prs()?;
+        self.failed_lookups.clear();
+        self.refreshed_after_lanes = true;
+        Ok(())
+    }
+
     fn lookup_tracked_pr(&mut self, pr_number: u64) -> std::result::Result<HostPr, String> {
         if let Some(pr) = self.prs.iter().find(|p| p.number == pr_number) {
             return Ok(pr.clone());
@@ -1322,9 +1342,7 @@ impl PrSnapshot<'_> {
             return Ok(true);
         }
         if entry.stage == IssueStage::Impl && !self.refreshed_after_lanes {
-            self.prs = self.host.list_open_prs()?;
-            self.failed_lookups.clear();
-            self.refreshed_after_lanes = true;
+            self.refresh()?;
             return self.has_open_pr(entry, entries);
         }
         Ok(false)
@@ -2026,6 +2044,7 @@ fn resolve_first_impl_adoption(
 
 fn is_first_impl_candidate(entry: &QueueEntry) -> bool {
     entry.workflow.spike.is_none()
+        && !entry.has_claim()
         && entry.pr_number.is_none()
         && entry.stage == IssueStage::Queued
         && entry.round == 0
@@ -2140,7 +2159,11 @@ fn count_in_flight(entries: &[QueueEntry]) -> usize {
 }
 
 fn tracked_pr_to_hydrate(entry: &QueueEntry, asked: &HashSet<u64>) -> Option<u64> {
-    if !entry.stage.is_terminal() && entry.stage != IssueStage::Parked && !asked.contains(&entry.issue) {
+    if !entry.stage.is_terminal()
+        && entry.stage != IssueStage::Parked
+        && !entry.has_claim()
+        && !asked.contains(&entry.issue)
+    {
         entry.pr_number
     } else {
         None
@@ -2353,7 +2376,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
         return DispatchClass::NonHeavy;
     }
     let open_ask = plan.asked.contains(&entry.issue);
-    let hold_wait = entry.stage == IssueStage::Parked || open_ask;
+    let hold_wait = entry.stage == IssueStage::Parked || open_ask || entry.is_claimed_at(plan.now);
     let lane_live = is_lane_live_for_entry(entry, plan.lanes_known, plan.lane_by_name);
     if hold_wait || lane_live || !unresolved_blockers(entry, plan.done_issues).is_empty() {
         return DispatchClass::NonHeavy;
@@ -2713,9 +2736,7 @@ pub(crate) fn drive_repo_with_context(
                 .iter()
                 .any(|e| matches!(e.stage, IssueStage::Impl | IssueStage::Fix))
             {
-                pr_snapshot.prs = host.list_open_prs()?;
-                pr_snapshot.failed_lookups.clear();
-                pr_snapshot.refreshed_after_lanes = true;
+                pr_snapshot.refresh()?;
             }
         }
 
@@ -2730,7 +2751,7 @@ pub(crate) fn drive_repo_with_context(
                 continue;
             };
             let Some(lane) = lane_by_name.get(&lane_name) else {
-                if lanes_known {
+                if lanes_known && !ctx.end_claimed_lane(entry, &lane_name, actor, &mut report)? {
                     harvest_missing_lane(
                         repo_name,
                         cfg,
@@ -2773,6 +2794,13 @@ pub(crate) fn drive_repo_with_context(
             }
             entry.lane = None;
             entry.updated_at = Store::now_ts();
+            let has_findings = entry.workflow.spike.is_some()
+                && read
+                    .as_deref()
+                    .is_ok_and(|out| crate::spike::extract_findings(out).is_some());
+            if !has_findings && ctx.end_claimed_lane(entry, &lane_name, actor, &mut report)? {
+                continue;
+            }
             match harvest_kind(entry.stage, entry.workflow.spike.is_some()) {
                 HarvestKind::Spike => {
                     let (out, why) = match &read {
@@ -3015,14 +3043,23 @@ pub(crate) fn drive_repo_with_context(
         };
         let entry = &mut fresh;
         turn.serial_busy |= turn.spawned && !cfg.serial.is_empty();
+        if entry.stage.is_terminal()
+            || ctx.claim_holds(
+                entry,
+                open_ask,
+                &mut pr_snapshot,
+                &mut snapshot_entries,
+                actor,
+                &mut report,
+            )?
+        {
+            continue;
+        }
         let loaded_stage = entry.stage;
         let loaded_pr_draft = entry.pr_draft;
         let loaded_heavy_bypasses = entry.workflow.heavy_bypasses;
         let mut expected_pr = ExpectedPrState::from_entry(entry);
         let mut had_pr = entry.pr_number.is_some();
-        if entry.stage.is_terminal() {
-            continue;
-        }
 
         let is_spike = entry.workflow.spike.is_some();
         let hold_wait = entry.stage == IssueStage::Parked || open_ask;
@@ -4146,6 +4183,7 @@ fn file_har_findings_for_drive(
 
 pub(crate) mod batch;
 pub(crate) mod checks;
+pub(crate) mod claim;
 mod fix_check;
 mod landing;
 mod pr_body;

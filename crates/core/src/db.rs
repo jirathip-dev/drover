@@ -6,10 +6,11 @@ use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::mirror_watch::intake;
 use crate::model::{
-    allocate_fresh_branch, is_park_answer, match_offered_adopt_pr, offered_adopt_prs, resolve_ask_choice, AgentKeyInfo,
-    AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem, SpikeDecision, SpikeState,
-    WorkflowState, APPROVE_STAGE_OPTION, FLEET_SCOPE, MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION,
-    RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
+    allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
+    resolve_ask_choice, AgentKeyInfo, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
+    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE,
+    MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS,
+    ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
 };
 use crate::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -25,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +74,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         waiting TEXT,
         updated_at INTEGER NOT NULL,
         workflow TEXT NOT NULL DEFAULT '{}',
+        claimed_by TEXT,
+        claimed_until INTEGER,
         PRIMARY KEY (repo, issue)
     );
     CREATE INDEX IF NOT EXISTS idx_queue_order ON queue_items (repo, position ASC);
@@ -313,6 +316,8 @@ impl Store {
             if user_ver < SCHEMA_VERSION {
                 add_column_if_missing(&conn, "queue_items", "workflow", "TEXT NOT NULL DEFAULT '{}'")?;
                 add_column_if_missing(&conn, "queue_items", "pr_draft", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "queue_items", "claimed_by", "TEXT")?;
+                add_column_if_missing(&conn, "queue_items", "claimed_until", "INTEGER")?;
                 add_column_if_missing(&conn, "asks", "drive_owned", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
                 add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1000,8 +1005,10 @@ impl Store {
         self.in_immediate_tx(|s| {
             s.ensure_pr_untracked_by_others(repo, issue, pr)?;
             let wait_text = pr.draft.then(|| format!("PR #{} is draft", pr.number));
-            if let Some(existing) = s.queue_get(repo, issue)? {
+            let released_claim = if let Some(existing) = s.queue_get(repo, issue)? {
+                let prev_claim = existing.claimed_by.clone().zip(existing.claimed_until);
                 s.queue_adopt_into_existing(existing, title, issue_url, pr, now)?;
+                prev_claim
             } else {
                 s.queue_insert_adopted_pr(
                     repo,
@@ -1013,6 +1020,22 @@ impl Store {
                     wait_text.as_deref(),
                     actor,
                     now,
+                )?;
+                None
+            };
+            if let Some((prev_by, prev_until)) = released_claim {
+                s.append_event(
+                    repo,
+                    Some(issue),
+                    "unclaimed",
+                    actor,
+                    &serde_json::json!({
+                        "actor": actor,
+                        "claimed_by": prev_by,
+                        "claimed_until": prev_until,
+                        "reason": "from-pr",
+                        "pr": pr.number,
+                    }),
                 )?;
             }
             s.append_event(
@@ -1043,6 +1066,7 @@ impl Store {
                 return Ok(false);
             };
             if fresh.stage != IssueStage::Queued
+                || fresh.has_claim()
                 || fresh.pr_number.is_some()
                 || fresh.lane.is_some()
                 || fresh.waiting.as_deref() == Some("starting lane")
@@ -1232,7 +1256,8 @@ impl Store {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let mut stmt = self.conn.prepare_cached(
             "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                    claimed_by, claimed_until
              FROM queue_items WHERE repo = ?1 AND issue = ?2",
         )?;
         stmt.query_row(params![repo, issue_i64], parse_queue_row)
@@ -1246,7 +1271,8 @@ impl Store {
             (Some(r), true) => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                            claimed_by, claimed_until
                      FROM queue_items WHERE repo = ?1 ORDER BY position ASC, issue ASC",
                 )?;
                 let rows = stmt.query_map(params![r], parse_queue_row)?;
@@ -1257,7 +1283,8 @@ impl Store {
             (Some(r), false) => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                            claimed_by, claimed_until
                      FROM queue_items WHERE repo = ?1 AND stage NOT IN ('merged', 'closed')
                      ORDER BY position ASC, issue ASC",
                 )?;
@@ -1269,7 +1296,8 @@ impl Store {
             (None, true) => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                            claimed_by, claimed_until
                      FROM queue_items ORDER BY repo ASC, position ASC, issue ASC",
                 )?;
                 let rows = stmt.query_map([], parse_queue_row)?;
@@ -1280,7 +1308,8 @@ impl Store {
             (None, false) => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                            issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                            claimed_by, claimed_until
                      FROM queue_items WHERE stage NOT IN ('merged', 'closed')
                      ORDER BY repo ASC, position ASC, issue ASC",
                 )?;
@@ -1300,7 +1329,8 @@ impl Store {
     ) -> Result<Vec<QueueEntry>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
+                    issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                    claimed_by, claimed_until
              FROM queue_items
              WHERE repo = ?1
                AND (stage NOT IN ('merged', 'closed') OR lane IS NOT NULL OR (stage = 'merged' AND waiting = ?2))
@@ -1420,8 +1450,9 @@ impl Store {
             .prepare_cached(
                 "INSERT INTO queue_items (
                 repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
-                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
+                claimed_by, claimed_until
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(repo, issue) DO UPDATE SET
                 position = excluded.position,
                 stage = excluded.stage,
@@ -1438,7 +1469,9 @@ impl Store {
                 last_verdict = excluded.last_verdict,
                 waiting = excluded.waiting,
                 updated_at = excluded.updated_at,
-                workflow = excluded.workflow",
+                workflow = excluded.workflow,
+                claimed_by = excluded.claimed_by,
+                claimed_until = excluded.claimed_until",
             )?
             .execute(params![
                 entry.repo,
@@ -1459,6 +1492,8 @@ impl Store {
                 entry.waiting,
                 entry.updated_at,
                 workflow,
+                entry.claimed_by,
+                entry.claimed_until,
             ])?;
         Ok(())
     }
@@ -1567,6 +1602,10 @@ impl Store {
         if fresh.stage == IssueStage::Parked && !matches!(entry.stage, IssueStage::Parked | IssueStage::Merged) {
             return Ok(false);
         }
+        let now = Self::now_ts();
+        if fresh.is_claimed_at(now) && !entry.is_claimed_at(now) && entry.stage != IssueStage::Merged {
+            return Ok(false);
+        }
         let pr_changed =
             entry.pr_number != fresh.pr_number || entry.workflow.pr_head_branch != fresh.workflow.pr_head_branch;
         let other_owner = if pr_changed {
@@ -1624,7 +1663,9 @@ impl Store {
                 last_verdict = ?13,
                 waiting = ?14,
                 updated_at = ?15,
-                workflow = ?16
+                workflow = ?16,
+                claimed_by = CASE WHEN ?17 THEN NULL ELSE claimed_by END,
+                claimed_until = CASE WHEN ?17 THEN NULL ELSE claimed_until END
              WHERE repo = ?1 AND issue = ?2",
             params![
                 entry.repo,
@@ -1643,6 +1684,7 @@ impl Store {
                 entry.waiting.as_deref(),
                 entry.updated_at,
                 workflow_json,
+                entry.stage.is_terminal(),
             ],
         )?;
         Ok(updated > 0)
@@ -1661,7 +1703,11 @@ impl Store {
             let Some(fresh) = s.queue_get(repo, issue)? else {
                 return Ok(None);
             };
-            if fresh.stage != expected_stage || fresh.lane.is_some() || !expected_pr.matches(&fresh) {
+            if fresh.stage != expected_stage
+                || fresh.lane.is_some()
+                || fresh.is_claimed_at(Self::now_ts())
+                || !expected_pr.matches(&fresh)
+            {
                 return Ok(None);
             }
             if s.has_open_ask(repo, issue)? {
@@ -1757,7 +1803,11 @@ impl Store {
             let Some(mut fresh) = s.queue_get(&entry.repo, entry.issue)? else {
                 return Ok(false);
             };
-            if fresh.stage != expected_stage || !expected_pr.matches(&fresh) {
+            if fresh.stage != expected_stage
+                || !expected_pr.matches(&fresh)
+                || fresh.claimed_by != entry.claimed_by
+                || fresh.claimed_until != entry.claimed_until
+            {
                 return Ok(false);
             }
             if require_open_ask && !s.has_open_ask(&entry.repo, entry.issue)? {
@@ -2144,6 +2194,291 @@ impl Store {
             entry.waiting = waiting;
             entry.updated_at = now;
             Ok((true, Some(entry), Some(ev)))
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "claim helper mirrors queue_add_from_pr metadata plus lease params"
+    )]
+    pub(crate) fn queue_claim_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        by: &str,
+        ttl_secs: Option<u64>,
+        force: bool,
+        open_ready_pr: Option<u64>,
+        actor: &str,
+    ) -> Result<(QueueEntry, EventRecord)> {
+        let by = by.trim();
+        if by.is_empty() {
+            return Err(anyhow!("claim actor (`by`) must not be empty"));
+        }
+        let ttl_secs = ttl_secs.unwrap_or(DEFAULT_CLAIM_TTL_SECS);
+        if ttl_secs == 0 {
+            return Err(anyhow!("claim TTL must be greater than zero"));
+        }
+        let ttl_i64 = i64::try_from(ttl_secs).map_err(|_| anyhow!("claim TTL is too large"))?;
+        let now = Self::now_ts();
+        let claimed_until = now
+            .checked_add(ttl_i64)
+            .ok_or_else(|| anyhow!("claim TTL overflows timestamp"))?;
+        let wait_text = claim_wait_reason(by, claimed_until);
+        self.in_immediate_tx(|s| {
+            if let Some(existing) = s.queue_get(repo, issue)? {
+                return s.queue_claim_existing(
+                    existing,
+                    title,
+                    issue_url,
+                    by,
+                    ttl_secs,
+                    claimed_until,
+                    &wait_text,
+                    force,
+                    open_ready_pr,
+                    actor,
+                    now,
+                );
+            }
+            if !force {
+                if let Some(pr) = open_ready_pr {
+                    return Err(anyhow!(
+                        "{repo}#{issue} already has open PR #{pr} on the host; pass --force to override"
+                    ));
+                }
+            }
+            s.queue_claim_insert(
+                repo,
+                issue,
+                title,
+                issue_url,
+                by,
+                ttl_secs,
+                claimed_until,
+                &wait_text,
+                force,
+                actor,
+                now,
+            )
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper splits queue_claim_with_event for readability"
+    )]
+    fn queue_claim_existing(
+        &self,
+        mut existing: QueueEntry,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        by: &str,
+        ttl_secs: u64,
+        claimed_until: i64,
+        wait_text: &str,
+        force: bool,
+        open_ready_pr: Option<u64>,
+        actor: &str,
+        now: i64,
+    ) -> Result<(QueueEntry, EventRecord)> {
+        let same_actor = existing.claimed_by.as_deref() == Some(by);
+        validate_claim_existing(&existing, same_actor, force, open_ready_pr, now)?;
+        if existing.title.is_none() {
+            existing.title = title.map(ToString::to_string);
+        }
+        if existing.issue_url.is_none() {
+            existing.issue_url = issue_url.map(ToString::to_string);
+        }
+        if !same_actor
+            && force
+            && existing.lane.is_none()
+            && existing.pr_number.is_none()
+            && !matches!(existing.stage, IssueStage::Parked | IssueStage::WaitingAsk)
+        {
+            existing.stage = IssueStage::Queued;
+        }
+        existing.claimed_by = Some(by.to_string());
+        existing.claimed_until = Some(claimed_until);
+        existing.waiting = Some(wait_text.to_string());
+        existing.updated_at = now;
+        self.queue_upsert(&existing)?;
+        let ev = self.append_event(
+            &existing.repo,
+            Some(existing.issue),
+            "claimed",
+            actor,
+            &serde_json::json!({
+                "actor": actor,
+                "claimed_by": by,
+                "claimed_until": claimed_until,
+                "ttl_secs": ttl_secs,
+                "renewed": same_actor,
+                "forced": force,
+                "created": false,
+            }),
+        )?;
+        Ok((existing, ev))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper splits queue_claim_with_event for readability"
+    )]
+    fn queue_claim_insert(
+        &self,
+        repo: &str,
+        issue: u64,
+        title: Option<&str>,
+        issue_url: Option<&str>,
+        by: &str,
+        ttl_secs: u64,
+        claimed_until: i64,
+        wait_text: &str,
+        force: bool,
+        actor: &str,
+        now: i64,
+    ) -> Result<(QueueEntry, EventRecord)> {
+        let issue_i64 = i64::try_from(issue).unwrap_or(0);
+        let max_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        let pos = max_pos + 10;
+        self.conn.execute(
+            "INSERT INTO queue_items (
+                repo, issue, position, stage, title, issue_url, waiting, updated_at, claimed_by, claimed_until
+             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                repo,
+                issue_i64,
+                pos,
+                title,
+                issue_url,
+                wait_text,
+                now,
+                by,
+                claimed_until,
+            ],
+        )?;
+        let ev = self.append_event(
+            repo,
+            Some(issue),
+            "claimed",
+            actor,
+            &serde_json::json!({
+                "actor": actor,
+                "claimed_by": by,
+                "claimed_until": claimed_until,
+                "ttl_secs": ttl_secs,
+                "renewed": false,
+                "forced": force,
+                "created": true,
+            }),
+        )?;
+        let entry = self
+            .queue_get(repo, issue)?
+            .ok_or_else(|| anyhow!("queue item missing after claim insert"))?;
+        Ok((entry, ev))
+    }
+
+    pub(crate) fn queue_unclaim_with_event(
+        &self,
+        repo: &str,
+        issue: u64,
+        by: Option<&str>,
+        force: bool,
+        issue_closed: bool,
+        actor: &str,
+    ) -> Result<(QueueEntry, EventRecord)> {
+        let req_by = by.map(str::trim).filter(|s| !s.is_empty());
+        let now = Self::now_ts();
+        self.in_immediate_tx(|s| {
+            let mut existing = s
+                .queue_get(repo, issue)?
+                .ok_or_else(|| anyhow!("{repo}#{issue} is not queued"))?;
+            existing.check_unclaim(req_by, force)?;
+            let (prev_by, prev_until) = (existing.claimed_by.clone(), existing.claimed_until);
+            let settled = s.end_claim(&mut existing, issue_closed, now)?;
+            s.queue_upsert(&existing)?;
+            let ev = s.append_event(
+                repo,
+                Some(issue),
+                "unclaimed",
+                actor,
+                &serde_json::json!({
+                    "actor": actor,
+                    "claimed_by": prev_by,
+                    "claimed_until": prev_until,
+                    "by": req_by,
+                    "forced": force,
+                    "issue_closed": settled,
+                }),
+            )?;
+            Ok((existing, ev))
+        })
+    }
+
+    fn end_claim(&self, entry: &mut QueueEntry, issue_closed: bool, now: i64) -> Result<bool> {
+        let idle = !entry.stage.is_terminal()
+            && entry.lane.is_none()
+            && !matches!(entry.stage, IssueStage::Parked | IssueStage::WaitingAsk);
+        let settled = issue_closed && idle && !self.has_open_ask(&entry.repo, entry.issue)?;
+        entry.claimed_by = None;
+        entry.claimed_until = None;
+        entry.waiting = settled.then(|| "issue closed on the host".into());
+        if settled {
+            entry.stage = IssueStage::Closed;
+        } else if idle && entry.pr_number.is_none() {
+            entry.stage = IssueStage::Queued;
+        }
+        entry.updated_at = now;
+        Ok(settled)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "expiry rechecks the holder and deadline it was decided on"
+    )]
+    pub(crate) fn queue_expire_claim(
+        &self,
+        repo: &str,
+        issue: u64,
+        expected_by: &str,
+        expected_until: i64,
+        now: i64,
+        issue_closed: bool,
+        actor: &str,
+    ) -> Result<Option<QueueEntry>> {
+        self.in_immediate_tx(|s| {
+            let Some(mut fresh) = s.queue_get(repo, issue)? else {
+                return Ok(None);
+            };
+            if fresh.claimed_by.as_deref() != Some(expected_by)
+                || fresh.claimed_until != Some(expected_until)
+                || now < expected_until
+            {
+                return Ok(None);
+            }
+            if s.end_claim(&mut fresh, issue_closed, now)? != issue_closed {
+                return Ok(None);
+            }
+            s.queue_upsert(&fresh)?;
+            s.append_event(
+                repo,
+                Some(issue),
+                "claim-expired",
+                actor,
+                &serde_json::json!({
+                    "claimed_by": expected_by,
+                    "claimed_until": expected_until,
+                    "issue_closed": issue_closed,
+                }),
+            )?;
+            Ok(Some(fresh))
         })
     }
 
@@ -3019,6 +3354,52 @@ fn build_recent_done_item(raw: RecentDoneRaw) -> Option<RecentDoneItem> {
     })
 }
 
+fn validate_claim_existing(
+    existing: &QueueEntry,
+    same_actor: bool,
+    force: bool,
+    open_ready_pr: Option<u64>,
+    now: i64,
+) -> Result<()> {
+    let (repo, issue) = (&existing.repo, existing.issue);
+    if existing.stage.is_terminal() {
+        return Err(anyhow!("{repo}#{issue} is already {}", existing.stage.as_str()));
+    }
+    if same_actor || force {
+        return Ok(());
+    }
+    if existing.is_claimed_at(now) {
+        let other = existing.claimed_by.as_deref().unwrap_or("unknown");
+        let until = crate::host::format_utc_timestamp(existing.claimed_until.unwrap_or(now));
+        return Err(anyhow!(
+            "{repo}#{issue} is already claimed by {other} until {until}; pass --force to override"
+        ));
+    }
+    if existing.lane.is_some() || existing.waiting.as_deref() == Some("starting lane") {
+        return Err(anyhow!(
+            "{repo}#{issue} has an active {} lane; pass --force to override",
+            existing.stage.as_str()
+        ));
+    }
+    if existing.stage.is_in_flight() {
+        return Err(anyhow!(
+            "{repo}#{issue} is already in active Drover stage `{}`; pass --force to override",
+            existing.stage.as_str()
+        ));
+    }
+    if let Some(pr) = existing.pr_number.filter(|_| !existing.pr_draft) {
+        return Err(anyhow!(
+            "{repo}#{issue} already tracks open PR #{pr}; pass --force to override"
+        ));
+    }
+    if let Some(pr) = open_ready_pr {
+        return Err(anyhow!(
+            "{repo}#{issue} already has open PR #{pr} on the host; pass --force to override"
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_entry_adoptable(entry: &QueueEntry, pr: &HostPr) -> Result<()> {
     if !pr.same_repo {
         return Err(anyhow!(
@@ -3064,17 +3445,22 @@ fn ensure_entry_adoptable(entry: &QueueEntry, pr: &HostPr) -> Result<()> {
 
 fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> Result<()> {
     ensure_entry_adoptable(entry, pr)?;
+    let had_claim = entry.has_claim();
+    entry.claimed_by = None;
+    entry.claimed_until = None;
     let pr_changed = entry.pr_number != Some(pr.number);
     let head_changed = entry.head_sha.as_deref() != Some(pr.head_sha.as_str());
-    if pr_changed || head_changed {
-        entry.last_verdict = None;
-        entry.workflow.verify = None;
-        entry.workflow.update_conflict = None;
-        entry.workflow.notes.remove(LAST_FAILURE_NOTE);
-        entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
-        if pr_changed {
-            entry.round = 0;
-            entry.failed_heads.clear();
+    if pr_changed || head_changed || had_claim {
+        if pr_changed || head_changed {
+            entry.last_verdict = None;
+            entry.workflow.verify = None;
+            entry.workflow.update_conflict = None;
+            entry.workflow.notes.remove(LAST_FAILURE_NOTE);
+            entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
+            if pr_changed {
+                entry.round = 0;
+                entry.failed_heads.clear();
+            }
         }
         if !matches!(entry.stage, IssueStage::Parked | IssueStage::WaitingAsk) {
             entry.stage = IssueStage::Queued;
@@ -3090,7 +3476,7 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
     entry.workflow.declined_prs.retain(|&n| n != pr.number);
     entry.workflow.clear_impl_retry();
     let draft_wait = pr.draft.then(|| format!("PR #{} is draft", pr.number));
-    if entry.stage != IssueStage::Parked && (pr_changed || head_changed || draft_wait.is_some()) {
+    if entry.stage != IssueStage::Parked && (pr_changed || head_changed || draft_wait.is_some() || had_claim) {
         entry.waiting = draft_wait;
     }
     entry.updated_at = now;
@@ -3276,6 +3662,8 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         } else {
             json_column(17, workflow_raw)?
         },
+        claimed_by: r.get(18)?,
+        claimed_until: r.get(19)?,
         batch: None,
         checks_alone: None,
     })

@@ -573,3 +573,47 @@ fn antigravity_lanes_look_up_and_rotate_antigravity_acp_accounts() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn bug_333_a_silent_or_rate_limited_lane_on_a_claimed_issue_is_closed_without_an_ask() -> Result<()> {
+    for limited in [false, true] {
+        let (svc, host, lanes) = demo_service(RepoConfig {
+            max_rounds: 1,
+            ..RepoConfig::default()
+        })?;
+        let issue = host.create_issue("Quiet", "AC: done", &[])?.number;
+        svc.queue_add("demo", issue, "test")?;
+        svc.drive_now(Some("demo"), "test")?;
+        svc.queue_claim("demo", issue, "t3-code", None, true, "test")?;
+        if limited {
+            lanes.with_state(|s| {
+                s.accounts
+                    .insert("claude".into(), vec![acct("a", "at_limit"), acct("b", "signed_in")])
+            })?;
+            rate_limit(&lanes, "a")?;
+        } else {
+            svc.drive_now(Some("demo"), "test")?;
+            backdate(&svc, 1300)?;
+            assert!(acted(&svc.drive_now(Some("demo"), "test")?, "nudged"));
+            backdate(&svc, 1300)?;
+        }
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        let why = if limited {
+            "rotated"
+        } else {
+            "on a claimed issue, closed"
+        };
+        assert!(acted(&reports, why), "{reports:?}");
+        let entry = svc
+            .with_store_ro(|s| s.queue_get("demo", issue))??
+            .ok_or_else(|| anyhow!("entry gone"))?;
+        assert_eq!(
+            (entry.stage, entry.lane),
+            (IssueStage::Queued, None),
+            "limited={limited}"
+        );
+        assert!(svc.list_asks(Some("demo"), true)?.is_empty(), "limited={limited}");
+        assert_eq!(spawned(&lanes)?, 1);
+    }
+    Ok(())
+}
