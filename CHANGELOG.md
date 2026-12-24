@@ -87,6 +87,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A PR body that fails Gatekeeper's `core/pr-body` no longer costs a full check. The impl prompt states the body rules
+  and gives a template, Drover runs that one gate when an impl or fix lane ends its turn and again before the full check,
+  and a failure goes back to the same lane or to a small lane that corrects only the body. A body update that fails with a
+  temporary host error is tried again, and no check starts against the old body meanwhile. Repos without the gate are
+  unchanged. See [the PR body gate](docs/configuration.md#the-pr-body-gate) (#344).
 - PRs that change code can join a batch. The `guard = "pr"` ratchet metrics used to send nearly every one of them alone,
   without a trace. They are now measured on the check worker, for each PR and for the combined commit. A PR left out for
   a conflict is considered again once the integration branch moves. See

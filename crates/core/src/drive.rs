@@ -774,13 +774,18 @@ impl LaneCtx<'_> {
     }
 }
 
-pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue: u64) -> String {
+fn anvil_prs_url(cfg: &RepoConfig) -> String {
     let base = cfg
         .api_url
         .as_deref()
         .unwrap_or("http://127.0.0.1:7781")
         .trim_end_matches('/');
     let repo = cfg.slug.rsplit('/').next().unwrap_or(&cfg.slug);
+    format!("{base}/api/v1/repos/{repo}/prs")
+}
+
+pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue: u64) -> String {
+    let api = anvil_prs_url(cfg);
     let body = json!({
         "head_branch": branch,
         "base_branch": cfg.integration,
@@ -791,9 +796,28 @@ pub(crate) fn anvil_pr_howto(cfg: &RepoConfig, branch: &str, title: &str, issue:
     .to_string()
     .replace('\'', "'\\''");
     format!(
-        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with `anvil prs create` (head `{branch}`, base `{}`, `--issue {issue}`) or its API:\n`curl -sS -X POST {base}/api/v1/repos/{repo}/prs -H 'Content-Type: application/json' -d '{body}'`\nKeep `\"issue\": {issue}` so Anvil links the PR to the issue. Exit cleanly once the PR is created.",
+        "When finished, run tests, commit and `git push -u origin {branch}`, then open the PR on Anvil with `anvil prs create` (head `{branch}`, base `{}`, `--issue {issue}`) or its API:\n`curl -sS -X POST {api} -H 'Content-Type: application/json' -d '{body}'`\nKeep `\"issue\": {issue}` so Anvil links the PR to the issue. Exit cleanly once the PR is created.",
         cfg.integration
     )
+}
+
+fn impl_pr_howto(cfg: &RepoConfig, cwd: &Path, branch: &str, title: &str, issue: u64) -> String {
+    if let Some(howto) = body_gate::impl_howto(cfg, cwd, branch, title, issue) {
+        howto
+    } else if cfg.drover_pushes() {
+        format!(
+            "When finished, run tests and commit your changes on `{branch}`. \
+             Do NOT run `git push` or open a PR yourself: Drover will leak-scan your commits, push `{branch}`, and open the PR targeting `{}` referencing `Fixes #{issue}`.",
+            cfg.integration
+        )
+    } else if cfg.provider == ProviderKind::Anvil {
+        anvil_pr_howto(cfg, branch, title, issue)
+    } else {
+        format!(
+            "When finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{issue}`.",
+            cfg.integration
+        )
+    }
 }
 
 fn pr_body_howto() -> String {
@@ -1366,7 +1390,8 @@ impl PrSnapshot<'_> {
     ) -> (pr_body::Sync, Vec<String>) {
         let mut warnings = Vec::new();
         let failed = entry.workflow.failed_input.as_ref();
-        let (sync, refused) = pr_body::sync_for_check(ctx.cfg, self.host, cwd, pr, failed, &mut warnings);
+        let retry = body_gate::Gate::find(ctx.cfg, cwd).is_some();
+        let (sync, refused) = pr_body::sync_for_check(ctx.cfg, self.host, cwd, pr, failed, retry, &mut warnings);
         pr_body::record(ctx.store, ctx.repo_name, entry.issue, actor, &sync, pr.number, report);
         pr_body::report_warnings(ctx.repo_name, entry.issue, warnings, report);
         pr.body = sync.body(&pr.body).to_string();
@@ -2747,6 +2772,12 @@ pub(crate) fn drive_repo_with_context(
         actor,
     };
 
+    let early = body_gate::Early {
+        ctx: &ctx,
+        worktrees,
+        actor,
+    };
+
     let batch_ctx = batch::BatchCtx {
         lane: &ctx,
         host,
@@ -2815,6 +2846,7 @@ pub(crate) fn drive_repo_with_context(
         }
 
         let harvest_entries = entries.clone();
+        let mut asked_lanes = Vec::new();
         for entry in &mut entries {
             let Some(lane_name) = entry.lane.clone() else {
                 continue;
@@ -2843,6 +2875,10 @@ pub(crate) fn drive_repo_with_context(
                 continue;
             };
             if lane.is_live() {
+                continue;
+            }
+            if early.keeps_lane(entry, lane, &mut pr_snapshot, &harvest_entries, &mut report)? {
+                asked_lanes.push(lane_name);
                 continue;
             }
             let tail_lines = harvest_tail_lines(entry.stage);
@@ -2968,6 +3004,12 @@ pub(crate) fn drive_repo_with_context(
             return Ok(Some(report));
         }
         pr_snapshot.reread_pushed();
+
+        for name in &asked_lanes {
+            if let Some(lane) = lane_by_name.get_mut(name) {
+                lane.state = "working".into();
+            }
+        }
 
         let watch = Watch {
             repo_name,
@@ -3511,20 +3553,7 @@ pub(crate) fn drive_repo_with_context(
                     stage_notes_section(entry),
                     lane_push::leak_section(entry, &cfg.integration)
                 );
-                let pr_howto = if cfg.drover_pushes() {
-                    format!(
-                        "When finished, run tests and commit your changes on `{branch}`. \
-                         Do NOT run `git push` or open a PR yourself: Drover will leak-scan your commits, push `{branch}`, and open the PR targeting `{}` referencing `Fixes #{}`.",
-                        cfg.integration, entry.issue
-                    )
-                } else if cfg.provider == ProviderKind::Anvil {
-                    anvil_pr_howto(cfg, &branch, &title, entry.issue)
-                } else {
-                    format!(
-                        "When finished, run tests, push `{branch}`, and open a pull request targeting `{}` referencing `Fixes #{}`.",
-                        cfg.integration, entry.issue
-                    )
-                };
+                let pr_howto = impl_pr_howto(cfg, &cwd, &branch, &title, entry.issue);
                 let pr_body_note = pr_body_howto();
                 let finish_turn = finish_turn(cfg);
                 let prompt = format!(
@@ -3704,17 +3733,54 @@ pub(crate) fn drive_repo_with_context(
                         continue;
                     }
                 }
-                yield_after_check = slots.as_deref().is_some_and(HeavySlots::allows_overflow);
-                let consumed_overflow_check = slots.as_deref_mut().is_some_and(HeavySlots::record_check_run);
-                record_heavy_fast_check(&mut heavy_tracker, fast_path_pr && slots.is_some(), entry);
                 let Some(pr) = matched_pr.as_mut() else {
                     continue;
                 };
+                if let Some(reason) = body_gate::holds_push(entry, pr, &cwd) {
+                    checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                    continue;
+                }
                 let (body_sync, refused) = pr_snapshot.publish_body(&ctx, &cwd, entry, pr, actor, &mut report);
-                if finishing && !checks::finishes(entry, &head_sha, &cfg.integration, &pr.body) {
+                let finished = finishing && checks::finishes(entry, &head_sha, &cfg.integration, &pr.body);
+                match early.before_check(
+                    entry,
+                    &expected_pr,
+                    pr,
+                    &cwd,
+                    &body_sync,
+                    finished,
+                    &mut report,
+                    opened_asks,
+                )? {
+                    body_gate::Step::Check => {}
+                    body_gate::Step::Wait => continue,
+                    body_gate::Step::Fix(output) => {
+                        let fix = body_gate::fix_action(entry, pr);
+                        let gated = match heavy.as_deref() {
+                            Some(slots) => slots.gate(fix),
+                            None => fix,
+                        };
+                        turn.waiting.heavy |= matches!(gated, FlowAction::Wait { .. });
+                        if let FlowAction::Wait { reason } = turn.serial_gate(gated) {
+                            checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                            continue;
+                        }
+                        let spawned =
+                            early.spawn_fix(entry, &expected_pr, pr, &cwd, &output, &done_issues, &mut report)?;
+                        if let Some(lane_name) = spawned {
+                            hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                            turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
+                        }
+                        continue;
+                    }
+                }
+                if finishing && !finished {
                     remaining.push_front(issue);
                     continue;
                 }
+                yield_after_check = slots.as_deref().is_some_and(HeavySlots::allows_overflow);
+                let consumed_overflow_check = slots.as_deref_mut().is_some_and(HeavySlots::record_check_run);
+                record_heavy_fast_check(&mut heavy_tracker, fast_path_pr && slots.is_some(), entry);
                 let mut body_warnings = Vec::new();
                 let effective_cmd = checks::gate_invocation(cfg, &base_check_cmd, &head_sha, || {
                     body_sync.write_gate_file(&cwd, &pr.body, &mut body_warnings)
@@ -4342,6 +4408,7 @@ fn file_har_findings_for_drive(
 }
 
 pub(crate) mod batch;
+pub(crate) mod body_gate;
 pub(crate) mod checks;
 pub(crate) mod claim;
 mod fix_check;

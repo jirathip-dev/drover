@@ -17,6 +17,7 @@ use model::{
 use serde_json::Value;
 
 pub use cache::{invalidate_shared_cache, HostCache};
+pub use http::is_temporary;
 pub use model::{evaluate_check_runs, evaluate_drover_check_runs};
 pub use time::{civil_date, days_from_civil, format_utc_timestamp, parse_rfc3339, parse_timestamp};
 
@@ -168,9 +169,48 @@ mod test_http;
 mod tests {
     use super::model::{HostConfig, MergeDeferred, ProviderKind};
     use super::test_http::{merge_of, serve, NO_ANSWER};
-    use super::{build_host, collect_pages, pr_edit_payload};
+    use super::{build_host, collect_pages, is_temporary, pr_edit_payload, RepoHost};
     use anyhow::{Context, Result};
     use serde_json::json;
+
+    fn host_at(provider: ProviderKind, base: String) -> Result<Box<dyn RepoHost>> {
+        build_host(&HostConfig {
+            provider,
+            slug: "o/r".into(),
+            api_url: Some(base),
+            web_base: "https://example.com/o/r".into(),
+            token: Some("test-token".into()),
+            poll_ttl_secs: 60,
+            timeout_secs: 5,
+        })
+    }
+
+    #[test]
+    fn only_a_passing_error_on_a_pr_edit_is_temporary_on_every_host() -> Result<()> {
+        for provider in [
+            ProviderKind::Anvil,
+            ProviderKind::Forgejo,
+            ProviderKind::Github,
+            ProviderKind::Azure,
+        ] {
+            for (status, body, temporary) in [
+                (NO_ANSWER, "", true),
+                (429, "slow down", true),
+                (503, "the upstream failed (HTTP 404)", true),
+                (422, "HTTP 503: the timeout field timed out", false),
+                (403, "not permitted", false),
+            ] {
+                let (base, _) = serve(move |_| (status, body.to_string()))?;
+                let edited = host_at(provider, base)?.edit_pr(7, None, Some("new"));
+                let error = edited.err().context("the edit was believed")?;
+                assert_eq!(is_temporary(&error), temporary, "{provider:?} HTTP {status}: {error:#}");
+            }
+        }
+        let limited = anyhow::anyhow!("GitHub rate-limited (HTTP 403): wait");
+        assert!(is_temporary(&limited));
+        assert!(!is_temporary(&anyhow::anyhow!("host refused editing PR #2")));
+        Ok(())
+    }
 
     #[test]
     fn a_merge_with_no_clear_answer_is_unconfirmed_on_every_remote_host() -> Result<()> {
@@ -178,15 +218,7 @@ mod tests {
         for provider in [ProviderKind::Github, ProviderKind::Azure, ProviderKind::Forgejo] {
             for (status, body) in [(NO_ANSWER, ""), (429, "slow down"), (502, "bad gateway")] {
                 let (base, seen) = serve(move |_| (status, body.to_string()))?;
-                let host = build_host(&HostConfig {
-                    provider,
-                    slug: "o/r".into(),
-                    api_url: Some(base),
-                    web_base: "https://example.com/o/r".into(),
-                    token: Some("test-token".into()),
-                    poll_ttl_secs: 60,
-                    timeout_secs: 5,
-                })?;
+                let host = host_at(provider, base)?;
                 let error = host.merge_pr(&target, &grant).err().context("the merge was believed")?;
                 assert!(error.is::<MergeDeferred>(), "{provider:?} HTTP {status}: {error:#}");
                 assert_eq!(seen.count("/7"), 1, "{provider:?} sent the merge again");

@@ -17,6 +17,8 @@ pub(crate) const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
 pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
 pub(crate) const RETRY_STUCK_MERGE_OPTION: &str = "Retry the merge";
 pub(crate) const MERGE_ASK_KIND: &str = "merge-stuck";
+pub(crate) const RETRY_BODY_OPTION: &str = "Try the PR body again";
+pub(crate) const BODY_ASK_KIND: &str = "pr-body-stuck";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
 pub(crate) const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
 
@@ -447,6 +449,8 @@ pub struct WorkflowState {
     pub checked_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failed_check: Option<FailedCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) body_gate: Option<BodyGate>,
     /// Check runners that could not finish this head's check, each left out until its time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_skips: Vec<RunnerSkip>,
@@ -536,6 +540,31 @@ pub(crate) struct FailedCheck {
     round_counted: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct BodyGate {
+    pub(crate) pr: u64,
+    pub(crate) requests: u32,
+    pub(crate) failed: Option<BodyFailure>,
+    pub(crate) asked: Option<BodyAsk>,
+    pub(crate) push_tries: u32,
+    pub(crate) push_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BodyFailure {
+    pub(crate) head: String,
+    pub(crate) body_digest: String,
+    pub(crate) output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BodyAsk {
+    pub(crate) lane: String,
+    pub(crate) turn_ended: Option<i64>,
+    pub(crate) sent_at: i64,
+}
+
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
@@ -561,6 +590,14 @@ impl WorkflowState {
             failed.round_counted = true;
         }
         self.failed_check = Some(failed);
+    }
+
+    pub(crate) fn body_gate_for(&mut self, pr: u64) -> &mut BodyGate {
+        let kept = self.body_gate.take().filter(|g| g.pr == pr);
+        self.body_gate.insert(kept.unwrap_or(BodyGate {
+            pr,
+            ..BodyGate::default()
+        }))
     }
 
     pub(crate) fn start_fix_round(&mut self) {

@@ -10,7 +10,8 @@ pub(crate) const GATE_DIR: &str = "target/gatekeeper/";
 pub(crate) const GATE_SEEN: &str = "target/gatekeeper/pr-body.seen.md";
 pub(crate) const LIVE_GATE_BODY: &str = "target/gatekeeper/pr-body.live.md";
 pub(crate) const FAILED_BODY: &str = "target/gatekeeper/pr-body.failed.md";
-const HUMANS_HEADING: &str = "## For humans";
+pub(crate) const EARLY_BODY: &str = "target/gatekeeper/pr-body.early.md";
+pub(super) const HUMANS_HEADING: &str = "## For humans";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneBody {
@@ -89,12 +90,32 @@ fn legacy_recheck(entry: &crate::model::QueueEntry, pr: &crate::model::HostPr) -
     entry.failed_heads.contains(&pr.head_sha) && !entry.workflow.checked_input.as_ref().is_some_and(|c| c.matches(pr))
 }
 
+fn is_stale(cwd: &Path, found: &LaneBody, failure: Option<&crate::model::FailedInput>, live: &str) -> bool {
+    failure.is_some_and(|f| {
+        f.refused.contains(&fingerprint(cwd, found)) || (digest(&found.body) == f.body_digest && f.body_digest != live)
+    })
+}
+
+pub(super) fn unpublished(
+    cwd: &Path,
+    pr: &crate::model::HostPr,
+    previous: Option<&crate::model::FailedInput>,
+) -> Option<String> {
+    let failure = previous.filter(|f| f.matches(pr));
+    let live = digest(&pr.body);
+    candidates(cwd)
+        .into_iter()
+        .find(|found| digest(&found.body) != live && !is_stale(cwd, found, failure, &live))
+        .map(|found| found.body)
+}
+
 pub(super) fn sync_for_check(
     cfg: &crate::config::RepoConfig,
     host: &dyn RepoHost,
     cwd: &Path,
     pr: &crate::model::HostPr,
     previous: Option<&crate::model::FailedInput>,
+    retry: bool,
     warnings: &mut Vec<String>,
 ) -> (Sync, Vec<String>) {
     let failure = previous.filter(|f| f.matches(pr));
@@ -102,11 +123,8 @@ pub(super) fn sync_for_check(
     let mut held = Vec::new();
     let mut fresh = None;
     for found in candidates(cwd) {
-        let body = digest(&found.body);
-        let stale = failure.is_some_and(|f| {
-            f.refused.contains(&fingerprint(cwd, &found)) || (body == f.body_digest && f.body_digest != live)
-        });
-        if body == live {
+        let stale = is_stale(cwd, &found, failure, &live);
+        if digest(&found.body) == live {
             spend(cwd, &found, false, warnings);
         } else if !stale {
             fresh = fresh.or(Some(found));
@@ -114,7 +132,7 @@ pub(super) fn sync_for_check(
             held.push(fingerprint(cwd, &found));
         }
     }
-    let sync = sync_found(cfg, host, cwd, pr.number, &pr.body, fresh, warnings);
+    let sync = sync_found(cfg, host, cwd, pr.number, &pr.body, fresh, retry, warnings);
     if let Sync::Failed {
         pending: Some(left), ..
     } = &sync
@@ -140,7 +158,7 @@ fn read_trimmed(cwd: &Path, rel: &str) -> Option<String> {
         .map(|b| b.trim().to_string())
 }
 
-fn write(cwd: &Path, rel: &str, body: &str) -> std::io::Result<()> {
+pub(super) fn write(cwd: &Path, rel: &str, body: &str) -> std::io::Result<()> {
     let path = cwd.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -251,20 +269,24 @@ pub(crate) enum Sync {
         error: String,
         pending: Option<String>,
     },
+    Deferred {
+        from: LaneBody,
+        error: String,
+    },
 }
 
 impl Sync {
     pub(crate) fn body<'a>(&'a self, live: &'a str) -> &'a str {
         match self {
             Self::Pushed(b) => &b.body,
-            Self::Unchanged | Self::Failed { .. } => live,
+            Self::Unchanged | Self::Failed { .. } | Self::Deferred { .. } => live,
         }
     }
 
     pub(crate) fn gate_file(&self) -> &'static str {
         match self {
-            Self::Failed { from, .. } if from.source == GATE_BODY => LIVE_GATE_BODY,
-            Self::Unchanged | Self::Pushed(_) | Self::Failed { .. } => GATE_BODY,
+            Self::Failed { from, .. } | Self::Deferred { from, .. } if from.source == GATE_BODY => LIVE_GATE_BODY,
+            Self::Unchanged | Self::Pushed(_) | Self::Failed { .. } | Self::Deferred { .. } => GATE_BODY,
         }
     }
 
@@ -299,7 +321,7 @@ impl Sync {
 #[cfg(test)]
 pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
     let cfg = crate::config::RepoConfig::default();
-    sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), warnings)
+    sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), false, warnings)
 }
 
 fn sync_found(
@@ -309,6 +331,7 @@ fn sync_found(
     pr_number: u64,
     live: &str,
     found: Option<LaneBody>,
+    retry: bool,
     warnings: &mut Vec<String>,
 ) -> Sync {
     let Some(found) = found else {
@@ -324,11 +347,16 @@ fn sync_found(
         return Sync::Unchanged;
     }
     let clean = crate::git_push::ensure_clean_pr_text(cfg, None, Some(&found.body));
+    let scanned = clean.is_ok();
     match clean.and_then(|()| host.edit_pr(pr_number, None, Some(&found.body))) {
         Ok(()) => {
             spend(cwd, &found, false, warnings);
             Sync::Pushed(found)
         }
+        Err(e) if retry && scanned && crate::host::is_temporary(&e) => Sync::Deferred {
+            from: found,
+            error: format!("{e:#}"),
+        },
         Err(e) => {
             let pending = (!spend(cwd, &found, true, warnings)).then(|| fingerprint(cwd, &found));
             Sync::Failed {
@@ -369,6 +397,14 @@ pub(super) fn record(
             format!(
                 "PR #{pr_number} body update from {} failed: {error} (kept in {FAILED_BODY}; write the file again \
                  to retry)",
+                from.source
+            ),
+        ),
+        Sync::Deferred { from, error } => (
+            "pr-body-sync-failed",
+            json!({"pr": pr_number, "source": from.source, "error": error, "retry": true}),
+            format!(
+                "PR #{pr_number} body update from {} failed: {error} (it is tried again)",
                 from.source
             ),
         ),
