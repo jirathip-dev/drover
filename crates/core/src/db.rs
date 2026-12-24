@@ -8,7 +8,7 @@ use crate::mirror_watch::intake;
 use crate::model::{
     allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
     resolve_ask_choice, AgentKeyInfo, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
-    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE,
+    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, BODY_ASK_KIND, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE,
     MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS,
     ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
 };
@@ -2875,6 +2875,9 @@ impl Store {
         self.apply_spike_answer(&mut entry, ask, resolved, actor, events)?;
         if drive_owned && ask.kind == MERGE_ASK_KIND {
             entry.workflow.merge_retry = None;
+        }
+        if drive_owned && ask.kind == BODY_ASK_KIND {
+            entry.workflow.body_gate = None;
         }
         if is_park_answer(resolved) {
             entry.stage = IssueStage::Parked;

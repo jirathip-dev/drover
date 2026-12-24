@@ -152,7 +152,7 @@ impl HttpPool {
             .recv_timeout(deadline + Duration::from_secs(5))
             .unwrap_or_else(|_| {
                 (0..count)
-                    .map(|_| Err(anyhow!("HTTP batch timed out after {}s", deadline.as_secs())))
+                    .map(|_| Err(Outage(format!("HTTP batch timed out after {}s", deadline.as_secs())).into()))
                     .collect()
             })
     }
@@ -178,6 +178,23 @@ impl std::fmt::Display for Outage {
 }
 
 impl std::error::Error for Outage {}
+
+fn answered_status(error: &str) -> Option<(u16, bool)> {
+    let (before, rest) = error.split_once("HTTP ")?;
+    let status = rest.get(..3)?.parse().ok()?;
+    Some((status, before.ends_with("rate-limited (")))
+}
+
+/// Whether the host may accept the same request later: it did not answer, was too busy, or had an internal error.
+#[must_use]
+pub fn is_temporary(err: &anyhow::Error) -> bool {
+    let unanswered = err
+        .chain()
+        .any(|cause| cause.is::<Outage>() || cause.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_builder()));
+    unanswered
+        || answered_status(&err.to_string())
+            .is_some_and(|(status, limited)| limited || matches!(status, 408 | 425 | 429 | 500..=599))
+}
 
 pub(crate) fn ensure_ready(cache: &HostCache) -> Result<()> {
     match cache.backoff_reason(monotonic_now()) {
@@ -287,7 +304,7 @@ async fn run_batch(
         handles.push(tokio::spawn(async move {
             match tokio::time::timeout(deadline, send_one(&c, req)).await {
                 Ok(outcome) => outcome,
-                Err(_) => Err(anyhow!("HTTP request timed out after {}s", deadline.as_secs())),
+                Err(_) => Err(Outage(format!("HTTP request timed out after {}s", deadline.as_secs())).into()),
             }
         }));
     }

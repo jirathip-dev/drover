@@ -1,4 +1,4 @@
-use super::{checks, finish_turn, pr_body, remote};
+use super::{body_gate, checks, finish_turn, pr_body, remote};
 use crate::config::RepoConfig;
 use crate::model::QueueEntry;
 use crate::repo_ctx::RepoConventions;
@@ -44,6 +44,7 @@ impl Report {
 pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &str, cwd: &Path) -> String {
     let body = pr_body::LANE_BODY;
     let light = light_steps(cfg, entry, pr, cwd);
+    let gated = body_gate::lane_note(cfg, cwd);
     let steps = light.unwrap_or_else(|| full_steps(&cfg.integration));
     let commit_step = if cfg.drover_pushes() {
         format!(
@@ -55,13 +56,13 @@ pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &st
     format!(
         "{commit_step}\n\
          Update the full PR body in `{body}` with the current SHA (`git rev-parse HEAD`) and test evidence. \
-         Preserve the issue link and human summary. Leave this file uncommitted for Drover to publish before checks.\n\
+         Preserve the issue link and human summary. Leave this file uncommitted for Drover to publish before checks.{gated}\n\
          {steps} {} Report the final SHA and results, or the exact blocker.",
         finish_turn(cfg)
     )
 }
 
-fn gate_run(tool: &str, only: &str, integration: &str) -> String {
+pub(super) fn gate_run(tool: &str, only: &str, integration: &str) -> String {
     let body = pr_body::LANE_BODY;
     format!("`GATEKEEPER_HEAD=$(git rev-parse HEAD) {tool}{only} --base origin/{integration} --pr-body {body}`")
 }

@@ -14,8 +14,8 @@ pub use drover_hosts::model::{
     HostIssue, HostPr, ImportSummary, MergeDeferred, MergeRefused, PendingMerge,
 };
 pub use drover_hosts::{
-    civil_date, collect_pages, days_from_civil, format_utc_timestamp, invalidate_shared_cache, parse_rfc3339,
-    parse_timestamp, prefetch_open_prs, RepoHost,
+    civil_date, collect_pages, days_from_civil, format_utc_timestamp, invalidate_shared_cache, is_temporary,
+    parse_rfc3339, parse_timestamp, prefetch_open_prs, RepoHost,
 };
 
 pub(crate) fn host_config(cfg: &RepoConfig) -> Result<HostConfig> {

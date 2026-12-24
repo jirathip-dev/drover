@@ -176,6 +176,34 @@ daemon after the edit. For a few days compare its failure rate, fix rounds per P
 `checks-fail` and `batch-checks-fail` events list the gates that failed in `failed_gates`, which is empty when no gate
 was named. Turn the setting off again if fix rounds rise.
 
+## The PR body gate
+
+This applies to a repo whose `.gatekeeper/config.toml` has the `core` pack and does not turn `core/pr-body` off. It needs
+no setting, and works with any `check_cmd` and check runner.
+
+- **New PRs.** The impl prompt states the body rules, gives a template to fill in, and asks the lane to run the gate on
+  its body at the pushed commit before it opens the PR. With `drover_push` the lane checks the body at its last commit
+  instead, and Drover opens the PR with it.
+- **When an impl or fix lane ends its turn**, Drover runs `core/pr-body` alone on the body it would publish. If the gate
+  fails and the lane is still open, Drover sends it the gate's output. A lane whose commits Drover still has to push is
+  not asked, because the next step covers it.
+- **Before the official check**, Drover publishes the lane's body and runs the gate alone again. If it fails, the check
+  does not start. A small fix lane corrects only the body and uses no fix round.
+
+GitHub and Azure repos get only the first part, because their own CI runs the checks and Drover starts none.
+
+Drover also refuses a `## For humans` section that is empty or still holds the template text. It never writes the head
+SHA into a body, because the SHA is the lane's evidence that it tested that commit.
+
+**Limits.** After three requests without a passing body, or five failed tries to update the body on the host, the owner
+gets one ask. `Try the PR body again` starts the count over. The tries wait 30 seconds longer each time.
+
+**What does not change.** `drover/checks` on the exact commit still decides the merge, and still includes
+`core/pr-body`. If the host cannot run the early gate, that is no failed check: the official check starts and decides.
+
+The events are `pr-body-asked`, `pr-body-gate-fail` and `pr-body-gate-error`. A `spawn-fix` event for a lane that
+corrects only the body has `body_only`, and a `pr-body-sync-failed` event that is tried again has `retry`.
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays

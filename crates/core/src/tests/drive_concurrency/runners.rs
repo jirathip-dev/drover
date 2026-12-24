@@ -32,6 +32,11 @@ if [ -z "${ON_MACHINE:-}" ]; then
   echo "here $*" >>"$ctl/log"
   [ -n "${DROVER_PRIVATE_NAMES:-}" ] || exit 9
   case "$*" in
+    *core/pr-body*)
+      code=0 seen='{"passed":{}}'
+      grep -q "For humans" target/gatekeeper/pr-body.early.md || code=1 seen='{"failed":{"exit":1}}'
+      printf '{"jobs":[{"gates":[{"id":"core/pr-body","outcome":%s}]}]}' "$seen" >target/gatekeeper/report.json
+      exit $code ;;
     *core/hygiene*) [ ! -f "$ctl/hygiene-red" ] ;;
     *) [ ! -f "$ctl/here-red" ] || exit 1; [ ! -p "$ctl/here" ] || read -r _ <"$ctl/here" ;;
   esac
@@ -437,6 +442,27 @@ fn a_remote_pass_counts_for_the_commit_and_keeps_private_names_here() -> Result<
     assert_eq!(pass["gates"]["here"], serde_json::json!(["core/hygiene"]));
     assert_eq!(pass["gates"]["remote"], serde_json::json!(["core/pin", "swift/test"]));
     assert_eq!(r.event("checks-started")?.data["runner"], "runners");
+    Ok(())
+}
+
+#[test]
+fn a_bad_body_is_corrected_here_before_a_remote_runner_starts() -> Result<()> {
+    let r = Rig::new("runner-body", "pass", |_| {})?;
+    let (issue, head) = r.pr("evidence")?;
+    let wt = r.dir.join(format!("wt-{issue}"));
+    let config = wt.join(".gatekeeper/config.toml");
+    let pinned = std::fs::read_to_string(&config)?;
+    std::fs::write(&config, format!("packs = [\"core\"]\n{pinned}"))?;
+    sh_git(&wt, &["update-index", "--assume-unchanged", ".gatekeeper/config.toml"])?;
+    r.tick()?;
+    assert_eq!((r.count("runners")?, r.state(&head)?), (0, None));
+    let lane = format!("drv-demo-{issue}-fix");
+    assert_eq!(r.entry(issue)?.lane.as_deref(), Some(lane.as_str()));
+    std::fs::create_dir_all(wt.join(".drover"))?;
+    std::fs::write(wt.join(".drover/pr-body.md"), "## For humans\nAdds it.")?;
+    finish(&r.lanes, &lane, "done")?;
+    r.tick()?;
+    assert_eq!((r.count("runners")?, r.state(&head)?), (1, Some(CheckState::Pass)));
     Ok(())
 }
 

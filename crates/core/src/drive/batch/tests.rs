@@ -1031,6 +1031,46 @@ fn a_batch_landing_its_checked_files_records_evidence_for_its_own_pr() -> Result
 }
 
 #[test]
+fn a_member_whose_body_fails_the_gate_gets_a_body_lane_instead_of_a_batch() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    rig.gate_script(
+        "#!/bin/sh\ncase \"$*\" in *--gate*) ;; *) exit 0 ;; esac\n\
+         while [ \"$1\" != --pr-body ]; do shift; done\n\
+         code=0 seen='{\"passed\":{}}'\n\
+         grep -q '## For humans' \"$2\" || code=1 seen='{\"failed\":{\"exit\":1}}'\n\
+         printf '{\"jobs\":[{\"gates\":[{\"id\":\"core/pr-body\",\"outcome\":%s}]}]}' \"$seen\" >target/gatekeeper/report.json\n\
+         exit $code\n",
+    )?;
+    let config = crate::needs::path(crate::needs::Need::GatekeeperConfig);
+    rig.commit("origin/staging", "staging", config, "packs = [\"core\"]\n")?;
+    rig.commit("origin/staging", "staging", ".gitignore", "target/\n")?;
+    let bad = rig.reviewed("a.txt", "a")?;
+    let good = [rig.reviewed("b.txt", "b")?, rig.reviewed("c.txt", "c")?];
+    rig.leave_body(bad, "no section")?;
+    for issue in good {
+        rig.leave_body(issue, "## For humans\nAdds a file.")?;
+    }
+    rig.drive()?;
+    let events = rig.events()?;
+    let planned = events
+        .iter()
+        .find(|e| e.kind == "batch-planned")
+        .ok_or_else(|| anyhow::anyhow!("no batch"))?;
+    let members = planned.data["members"].as_array().map_or(0, Vec::len);
+    assert_eq!(members, good.len(), "{}", planned.data);
+    rig.drive_times(3)?;
+    let events = rig.events()?;
+    let fixes: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "spawn-fix")
+        .map(|e| e.issue)
+        .collect();
+    assert_eq!(fixes, [Some(bad)]);
+    assert_eq!(rig.count("pr-body-gate-fail")?, 1, "the failure is judged once");
+    Ok(())
+}
+
+#[test]
 fn a_batch_with_an_unapproved_ci_edit_never_lands() -> Result<()> {
     let mut rig = Rig::new(Some(4), GATE)?;
     rig.reviewed("one", "one")?;

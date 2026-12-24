@@ -1,5 +1,5 @@
 use super::{check_alone, numbers, one_line, record_left_out, short, show, Batch, BatchCtx, Member, Phase};
-use crate::drive::{checks, is_lane_live_for_entry, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot};
+use crate::drive::{body_gate, checks, is_lane_live_for_entry, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot};
 use crate::flow::{decide, FlowAction};
 use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
@@ -58,6 +58,7 @@ impl BatchCtx<'_> {
             || unsettled
             || foreign
             || checks::is_errored(&entry)
+            || entry.workflow.body_gate.as_ref().is_some_and(|g| g.push_tries > 0)
             || pr.base_branch != self.cfg().integration
             || self.goes_alone(&entry, &pr.head_sha, tip)?
         {
@@ -115,12 +116,27 @@ impl BatchCtx<'_> {
         crate::ratchet::check::involvement(store, &pr, lab.as_deref_mut())
     }
 
-    fn publish_body(&self, candidate: &mut Candidate, prs: &mut PrSnapshot<'_>, report: &mut DriveReport) {
+    fn publish_body(
+        &self,
+        candidate: &mut Candidate,
+        prs: &mut PrSnapshot<'_>,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
         let Candidate { entry, pr, .. } = candidate;
         let cwd = self.worktrees.issue_worktree(self.repo(), self.cfg(), entry.issue);
-        if let Some(cwd) = cwd.filter(|p| p.is_dir()) {
-            prs.publish_body(self.lane, &cwd, entry, pr, self.actor, report);
+        let Some(cwd) = cwd.filter(|p| p.is_dir()) else {
+            return Ok(true);
+        };
+        let (sync, _) = prs.publish_body(self.lane, &cwd, entry, pr, self.actor, report);
+        if matches!(sync, pr_body::Sync::Deferred { .. }) {
+            return Ok(false);
         }
+        let early = body_gate::Early {
+            ctx: self.lane,
+            worktrees: self.worktrees,
+            actor: self.actor,
+        };
+        early.fits_batch(entry, pr, &cwd)
     }
 
     fn stack(
@@ -137,7 +153,9 @@ impl BatchCtx<'_> {
             if stack.members.len() >= limit {
                 break;
             }
-            self.publish_body(&mut c, prs, report);
+            if !self.publish_body(&mut c, prs, report)? {
+                continue;
+            }
             let issue = c.entry.issue;
             let branch = c.pr.head_branch.clone();
             let mut member = Member {
