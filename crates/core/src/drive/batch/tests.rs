@@ -4,7 +4,9 @@ mod rig;
 
 use super::{host_fault, member_notes, Batch, CheckRun, Member, Phase, Step};
 use crate::check_runner::RunnerName;
+use crate::config::ProviderKind;
 use crate::db::Store;
+use crate::host::RepoHost;
 use crate::model::IssueStage;
 use anyhow::{anyhow, ensure, Result};
 use rig::{git, Crash, Rig, GATE};
@@ -487,6 +489,25 @@ fn a_hold_after_the_check_keeps_the_batch_until_it_lifts() -> Result<()> {
     rig.drive()?;
     rig.assert_landed(&issues)?;
     assert_eq!(rig.runs(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_member_claimed_after_the_check_is_not_landed() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive()?;
+    rig.svc()?
+        .queue_claim("demo", issues[1], "t3-code", None, true, "cli")?;
+    let actions = rig.drive_times(3)?;
+    assert!(
+        actions.iter().any(|a| a.contains("is claimed by t3-code")),
+        "{actions:?}"
+    );
+    let claimed = rig.entry(issues[1])?;
+    assert_eq!(claimed.claimed_by.as_deref(), Some("t3-code"));
+    assert_ne!(claimed.stage, IssueStage::Merged);
+    assert!(!rig.files()?.contains("b.txt"));
     Ok(())
 }
 
@@ -1006,5 +1027,65 @@ fn a_batch_landing_its_checked_files_records_evidence_for_its_own_pr() -> Result
         same.data["tree"],
         git(&rig.host.origin, &["rev-parse", "refs/heads/staging^{tree}"])?.as_str()
     );
+    Ok(())
+}
+
+#[test]
+fn a_batch_with_an_unapproved_ci_edit_never_lands() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    rig.reviewed("one", "one")?;
+    let workflow = ".github/workflows/ci.yml";
+    let edits = rig.reviewed(workflow, "on: push\n")?;
+    let pr = rig.entry(edits)?.pr_number.ok_or_else(|| anyhow!("no PR"))?;
+    rig.host
+        .fake
+        .with_state(|s| s.changed_files.insert(pr, vec![workflow.to_string()]))?;
+    rig.drive()?;
+    assert_eq!(rig.count("batch-checks-pass")?, 1, "{:?}", rig.kinds()?);
+    assert!(rig.merged_prs()?.is_empty(), "landed before the switch");
+    rig.repo_mut()?.provider = ProviderKind::Github;
+    rig.restart()?;
+    rig.drive()?;
+    let events = rig.events()?;
+    let dissolved = events.iter().find(|e| e.kind == "batch-dissolved");
+    let reason = dissolved
+        .and_then(|e| e.data.get("reason")?.as_str())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("edits CI/policy files without owner approval"),
+        "{reason} {:?}",
+        rig.kinds()?
+    );
+    assert_eq!(rig.merged_prs()?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_pr_creation_is_retried_without_another_impl_lane() -> Result<()> {
+    let mut rig = Rig::new(None, GATE)?;
+    rig.repo_mut()?.provider = ProviderKind::Github;
+    rig.restart()?;
+    let issue = rig.host.fake.create_issue("Widget", "", &[])?.number;
+    rig.svc()?.queue_add("demo", issue, "test")?;
+    rig.drive()?;
+    let lane = rig.entry(issue)?.lane.ok_or_else(|| anyhow!("no impl lane"))?;
+    let cwd = rig.cfg.work_dir.join(format!("demo/issue-{issue}"));
+    std::fs::write(cwd.join("widget"), "done\n")?;
+    git(&cwd, &["add", "widget"])?;
+    git(&cwd, &["commit", "-q", "-m", "widget"])?;
+    rig.host.fake.with_state(|s| s.fail_create_pr = true)?;
+    rig.lanes.finish_lane(&lane, 0, "done")?;
+    let actions = rig.drive()?;
+    assert!(
+        actions.iter().any(|a| a.contains("failed: host unavailable")),
+        "{actions:?}"
+    );
+
+    rig.host.fake.with_state(|s| s.fail_create_pr = false)?;
+    rig.edit(issue, |e| e.workflow.impl_retry_after = Some(0))?;
+    rig.drive_times(2)?;
+    assert_eq!(rig.host.fake.list_open_prs()?.len(), 1);
+    assert_eq!(rig.count("spawn-impl")?, 1);
+    assert!(rig.entry(issue)?.pr_number.is_some());
     Ok(())
 }

@@ -88,6 +88,8 @@ fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
         waiting: None,
         updated_at: 0,
         workflow: WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
         batch: None,
         checks_alone: None,
     }

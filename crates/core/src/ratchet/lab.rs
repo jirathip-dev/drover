@@ -436,7 +436,7 @@ impl Lab for GitLab {
     }
 }
 
-fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::LawGate> {
+pub(crate) fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::LawGate> {
     let Ok(listing) = git_raw(
         dir,
         &[

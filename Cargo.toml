@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/laws", "crates/har", "crates/core", "crates/server", "crates/cli"]
+members = ["crates/laws", "crates/leakscan", "crates/har", "crates/hosts", "crates/core", "crates/server", "crates/cli"]
 resolver = "2"
 
 [workspace.package]
@@ -44,9 +44,12 @@ anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 drover-laws = { path = "crates/laws" }
+drover-leakscan = { path = "crates/leakscan" }
+drover-hosts = { path = "crates/hosts" }
 drover-core = { path = "crates/core" }
 drover-har = { path = "crates/har" }
 drover-server = { path = "crates/server" }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "http2"] }
 farrier-service = "0.1"
 hkdf = "0.13.0"
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "std"] }

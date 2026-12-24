@@ -47,6 +47,8 @@ fn entry(issue: u64, stage: IssueStage, lane: Option<&str>) -> QueueEntry {
         waiting: None,
         updated_at: 0,
         workflow: crate::model::WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
         batch: None,
         checks_alone: None,
     }
@@ -66,8 +68,8 @@ fn pr(number: u64, head: &str) -> HostPr {
         mergeable: true,
         draft: false,
         author: None,
-        updated_at: 0,
         url: String::new(),
+        ..HostPr::default()
     }
 }
 
@@ -278,7 +280,7 @@ fn clean_service(origin: &Path, work: &Path) -> Result<(DroverService, Arc<FakeL
                     state: state.into(),
                     labels: vec![],
                     url: String::new(),
-                    created_at: 0,
+                    ..crate::model::HostIssue::default()
                 },
             );
         }

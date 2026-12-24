@@ -262,7 +262,8 @@ Strictly match an OPEN same-repo PR to an issue:
 - `refresh` turns the next merge decision into the ordinary update, which owns the checks for local edits, conflicts
   and fix rounds. A failed update clears it and is named in the reason.
 - A PR known to conflict is never sent to the host again. If its update fails too, the tries still run out.
-- `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged".
+- `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
+  returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
 
 ## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
 
@@ -436,6 +437,8 @@ infrequent jobs (the daily `rethink`) that must see the whole history, never a p
 Every open PR of the repo across all host pages. Used by drive adoption and external PR status so older
 open PRs are never hidden behind newer closed PRs or a single-page listing cap.
 
+- `RepoHost::list_all_prs` — Every PR, open and closed, each with its full body. Costly: only for `drover move`.
+
 **`RepoHost::edit_pr`**
 
 Edit PR `pr_number` in one request: its title when `title` is given, its body when `body` is. A field not
@@ -446,6 +449,8 @@ given is not sent, so the host keeps it as it is.
 - `RepoHost::confirmed_merge_commit` — The commit a PR landed as, only when the host confirms that exact merge: same
   repo, PR, head, branch and base. `None` otherwise. Only Anvil answers it.
 - `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
+- `RepoHost::list_pr_comments` returns the PR's conversation and, where the adapter reads them, its reviews.
+- `RepoHost::unread_history` names what `drover move` cannot read from that host, in words for the move report.
 
 ## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
 
@@ -780,6 +785,9 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 
 - `WaitKind::Parked` — Parked by an ask answer: only the owner brings it back.
 
+- `WaitKind::Claimed` — An outside agent holds the issue's lease, or the lease ended and Drover found a reason not to
+  start its own work: an open or merged PR, a closed issue, or a failed host lookup.
+
 - `WaitKind::OwnerAsk` — An open ask on the issue waits for the owner's answer.
 
 - `WaitKind::Blocked` — A blocker issue has not merged yet.
@@ -889,7 +897,8 @@ values in the harness (6 in fast mode, 13 in deep mode) is complete and sound wh
   antisymmetric and acyclic. A PR never waits on itself, two PRs never wait on each other, and every wait
   chain strictly descends (no deadlock).
 - A PR waits only for a peer queued strictly earlier that can still land: not terminal, parked, waiting on an
-  ask, or blocked on the waiting PR.
+  ask, or blocked on the waiting PR. Drive counts a claimed peer as one waiting on an ask, until its claim is
+  cleared.
 
 ## [`crates/laws/src/public_guard.rs`](../crates/laws/src/public_guard.rs)
 

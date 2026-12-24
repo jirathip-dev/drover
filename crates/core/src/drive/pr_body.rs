@@ -36,7 +36,18 @@ pub(super) fn status(
     busy: bool,
 ) -> crate::model::CheckState {
     use crate::model::CheckState;
-    let checks = host.pr_checks(pr).unwrap_or(CheckState::None);
+    let checks = if cfg.uses_host_ci() {
+        let runs = host.pr_check_runs(pr).unwrap_or_default();
+        match crate::host::evaluate_check_runs(&runs, &cfg.remote.required_checks) {
+            CheckState::None => CheckState::Pending,
+            other => other,
+        }
+    } else if cfg.check_cmd.is_some() {
+        let runs = host.pr_check_runs(pr).unwrap_or_default();
+        crate::host::evaluate_drover_check_runs(&runs)
+    } else {
+        host.pr_checks(pr).unwrap_or(CheckState::None)
+    };
     if checks != CheckState::Fail
         || busy
         || cfg.provider != crate::config::ProviderKind::Anvil
@@ -79,6 +90,7 @@ fn legacy_recheck(entry: &crate::model::QueueEntry, pr: &crate::model::HostPr) -
 }
 
 pub(super) fn sync_for_check(
+    cfg: &crate::config::RepoConfig,
     host: &dyn RepoHost,
     cwd: &Path,
     pr: &crate::model::HostPr,
@@ -102,7 +114,7 @@ pub(super) fn sync_for_check(
             held.push(fingerprint(cwd, &found));
         }
     }
-    let sync = sync_found(host, cwd, pr.number, &pr.body, fresh, warnings);
+    let sync = sync_found(cfg, host, cwd, pr.number, &pr.body, fresh, warnings);
     if let Sync::Failed {
         pending: Some(left), ..
     } = &sync
@@ -223,6 +235,13 @@ fn spend(cwd: &Path, found: &LaneBody, keep: bool, warnings: &mut Vec<String>) -
     }
 }
 
+pub(super) fn spend_opened(cwd: &Path, opened: &str, warnings: &mut Vec<String>) {
+    let lane = candidates(cwd).into_iter().find(|found| found.source == LANE_BODY);
+    if let Some(found) = lane.filter(|found| opened.trim().ends_with(&found.body)) {
+        spend(cwd, &found, false, warnings);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Sync {
     Unchanged,
@@ -279,10 +298,12 @@ impl Sync {
 
 #[cfg(test)]
 pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
-    sync_found(host, cwd, pr_number, live, untried(cwd), warnings)
+    let cfg = crate::config::RepoConfig::default();
+    sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), warnings)
 }
 
 fn sync_found(
+    cfg: &crate::config::RepoConfig,
     host: &dyn RepoHost,
     cwd: &Path,
     pr_number: u64,
@@ -302,7 +323,8 @@ fn sync_found(
         spend(cwd, &found, false, warnings);
         return Sync::Unchanged;
     }
-    match host.edit_pr(pr_number, None, Some(&found.body)) {
+    let clean = crate::git_push::ensure_clean_pr_text(cfg, None, Some(&found.body));
+    match clean.and_then(|()| host.edit_pr(pr_number, None, Some(&found.body))) {
         Ok(()) => {
             spend(cwd, &found, false, warnings);
             Sync::Pushed(found)
@@ -424,6 +446,21 @@ mod tests {
         assert_eq!(lane_body(&dir, "## For humans\nsame"), None);
         put(&dir, LANE_BODY, "## For humans\nsame")?;
         assert_eq!(lane_body(&dir, "\n## For humans\nsame\n"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_with_a_secret_never_reaches_the_host() -> Result<()> {
+        let dir = worktree("leak")?;
+        let host = FakeHost::new();
+        let pr = host.create_pr("t", "Fixes #1", "drover/issue-1", "staging")?;
+        let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
+        put(&dir, LANE_BODY, &format!("Fixes #1\n{secret}"))?;
+        let leaky = sync(&host, &dir, pr.number, &pr.body, &mut Vec::new());
+        assert!(
+            matches!(&leaky, Sync::Failed { error, .. } if error.contains("in PR body:2") && !error.contains(&secret))
+        );
+        assert!(host.with_state(|s| s.pr_edits.is_empty())?);
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 pub mod amend;
 mod check_runner;
+pub mod ci_guard;
 pub mod clean;
 pub mod config;
 pub mod db;
@@ -8,6 +9,7 @@ pub mod doctor;
 pub mod drive;
 pub mod flow;
 mod git;
+pub mod git_push;
 pub mod har;
 pub mod heavy;
 pub mod host;
@@ -15,6 +17,7 @@ pub(crate) mod hotspots;
 pub mod lessons;
 pub mod liveness;
 mod lockfile;
+pub mod migrate;
 pub mod mirror_watch;
 pub mod model;
 pub(crate) mod needs;
@@ -35,6 +38,7 @@ pub mod setup_scan;
 pub mod signal;
 pub mod timer;
 pub mod triage;
+pub mod trust;
 pub(crate) mod ui_sync;
 pub mod waiting;
 pub mod webhook;
@@ -59,6 +63,7 @@ pub fn version_line() -> String {
 #[cfg(test)]
 mod tests {
     mod apns;
+    mod claims;
     mod drive_concurrency;
     mod events_page;
     mod external_prs;
@@ -71,6 +76,7 @@ mod tests {
     mod job_lanes;
     mod jobs_api;
     mod lane_telemetry;
+    mod leak_retry;
     mod liveness;
     mod mirror_capacity;
     mod mirror_intake;
@@ -152,6 +158,8 @@ mod tests {
             waiting: None,
             updated_at: 0,
             workflow: WorkflowState::default(),
+            claimed_by: None,
+            claimed_until: None,
             batch: None,
             checks_alone: None,
         }
@@ -202,8 +210,8 @@ mod tests {
             mergeable: true,
             draft: false,
             author: None,
-            updated_at: 0,
             url: "https://example/50".into(),
+            ..HostPr::default()
         };
 
         let action = decide(
@@ -809,8 +817,8 @@ mod tests {
             mergeable: true,
             draft: false,
             author: None,
-            updated_at: 0,
             url: format!("https://anvil.local/prs/{number}"),
+            ..HostPr::default()
         };
 
         let prs = vec![
@@ -1002,8 +1010,8 @@ mod tests {
             mergeable: true,
             draft: false,
             author: None,
-            updated_at: 0,
             url: "https://example/70".into(),
+            ..HostPr::default()
         }
     }
 

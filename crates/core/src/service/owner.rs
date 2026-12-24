@@ -1,8 +1,8 @@
 use super::{DriveReport, DroverService, IssueStage, ProjectionDelta, QueueEntry, RepoConfig, Store};
 use crate::config::ProviderKind;
 use crate::drive::{close_issue_best_effort, close_rethink_children, findings_section, mirror_targets};
-use crate::host::anvil::owner::{valid_oid, OwnerPr};
 use crate::host::anvil::AnvilHost;
+use crate::host::owner::{valid_oid, OwnerPr};
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
 use crate::outbound::SameTree;
@@ -192,7 +192,7 @@ impl OwnerMerge {
 impl DroverService {
     fn owner_ready(&self, r: &OwnerMerge, cfg: &RepoConfig, host: &AnvilHost) -> Result<Ready> {
         let entry = self.with_store(|s| r.ready(cfg, s))?;
-        let pr = host.owner_pr(r, false)?;
+        let pr = crate::host::owner::owner_pr(host, r, false)?;
         ensure!(
             entry.workflow.pr_head_branch.as_deref() == Some(&pr.head_branch),
             "head branch missing or changed"
@@ -232,7 +232,7 @@ impl DroverService {
         }
         let issue = host.get_issue(r.issue)?;
         ensure!(issue.number == r.issue && issue.state == "open", "issue is not open");
-        host.owner_checks(r)?;
+        crate::host::owner::owner_checks(host, r)?;
         Ok(Ready { entry, issue, pr })
     }
 
@@ -251,7 +251,7 @@ impl DroverService {
     ) -> Result<OwnerReceipt> {
         let all = self.read_cfg()?;
         let cfg = all.repo(&r.repo)?;
-        let host = AnvilHost::from_config(cfg)?;
+        let host = crate::host::anvil_host(cfg)?;
         let mut data = r.data(cfg);
         let drive_guard = self.drive_guard(None)?;
         let preflight = (|| {
@@ -312,10 +312,9 @@ impl DroverService {
         ready: &Ready,
         data: &Value,
     ) -> Result<(QueueEntry, Option<String>, bool)> {
-        let confirmed = host
-            .owner_post(r)
+        let confirmed = crate::host::owner::owner_post(host, r)
             .map(|p| (p, false))
-            .or_else(|_| host.owner_pr(r, true).map(|p| (p, true)));
+            .or_else(|_| crate::host::owner::owner_pr(host, r, true).map(|p| (p, true)));
         let result = confirmed.and_then(|(merged, reconciled)| {
             ensure!(
                 merged.head_branch == ready.pr.head_branch,

@@ -1,0 +1,18 @@
+[package]
+name = "drover-leakscan"
+description = "Shared secret and private-name leak scanner for git diffs, trees, and issue/PR history"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true

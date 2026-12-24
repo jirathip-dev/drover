@@ -162,7 +162,7 @@ const INSTRUCTIONS: &str = "An interrupted integration merge is still in progres
     Inspect git status and the unmerged index. Keep existing resolutions and finish this merge in place. \
     Do not abort, reset, stash, start another merge or discard edits. Stop if HEAD, the branch or the merge \
     parent no longer matches. Resolve only the conflict files, stage them explicitly, review the staged diff \
-    and commit the merge before testing and pushing. If the reason names files edited outside the conflict, \
+    and commit the merge before testing. If the reason names files edited outside the conflict, \
     review each one with git status and git diff AUTO_MERGE. Keep every such edit, and commit it only when it \
     clearly belongs to this change. Leave an edit that does not belong uncommitted and name the file in your \
     final message: Drover asks the owner about it. If one is unclear, stop and name the file.";

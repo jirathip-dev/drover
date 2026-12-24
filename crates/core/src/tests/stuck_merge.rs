@@ -387,3 +387,24 @@ fn bug_314_a_conflicting_pr_that_cannot_be_updated_reaches_the_owner() -> Result
     assert!(rig.count("update-failed")? <= 3);
     Ok(())
 }
+
+#[test]
+fn bug_337_a_merge_that_times_out_keeps_its_intent_and_starts_no_fix_lane() -> Result<()> {
+    let rig = Rig::new(demo_service(RepoConfig::default())?)?;
+    let timeout = "GitHub did not confirm the merge of PR #2: HTTP request timed out after 17s";
+    rig.host.with_state(|s| s.defer_merge = Some(timeout.into()))?;
+    let spawned = rig.lanes.with_state(|s| s.spawned.len())?;
+    for _ in 0..3 {
+        rig.tick()?;
+    }
+    let entry = rig.entry()?;
+    let pending = entry
+        .workflow
+        .pending_merge
+        .ok_or_else(|| anyhow!("the merge intent is gone"))?;
+    assert_eq!((pending.pr, pending.head), (rig.pr.number, rig.pr.head_sha.clone()));
+    assert_ne!(entry.stage, IssueStage::Fix);
+    assert_eq!(rig.lanes.with_state(|s| s.spawned.len())?, spawned);
+    assert_eq!((rig.merge_calls()?, rig.count("merge-failed")?), (1, 0));
+    Ok(())
+}

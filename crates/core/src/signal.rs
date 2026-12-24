@@ -180,7 +180,7 @@ impl DroverService {
         let (repo, source, key, text) = validate_inputs(req)?;
         let paused = self.read_cfg()?.repo(repo)?.paused;
         let host = self.host(repo)?;
-        let open_issues = host.list_issues(true)?;
+        let open_issues = host.list_all_open_issues()?;
         if let Some(existing) = open_issues
             .iter()
             .filter(|i| i.state == "open" && body_matches_signal(&i.body, source, key))

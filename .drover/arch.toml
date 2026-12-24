@@ -4,24 +4,34 @@ paths = ["crates/laws/**"]
 may_use = []
 
 [[layer]]
+name = "leakscan"
+paths = ["crates/leakscan/**"]
+may_use = ["laws"]
+
+[[layer]]
 name = "har"
 paths = ["crates/har/**"]
 may_use = ["laws"]
 
 [[layer]]
+name = "hosts"
+paths = ["crates/hosts/**"]
+may_use = ["laws", "har"]
+
+[[layer]]
 name = "core"
 paths = ["crates/core/**"]
-may_use = ["laws", "har"]
+may_use = ["laws", "leakscan", "har", "hosts"]
 
 [[layer]]
 name = "server"
 paths = ["crates/server/**"]
-may_use = ["laws", "har", "core"]
+may_use = ["laws", "leakscan", "har", "hosts", "core"]
 
 [[layer]]
 name = "cli"
 paths = ["crates/cli/**"]
-may_use = ["laws", "har", "core", "server"]
+may_use = ["laws", "leakscan", "har", "hosts", "core", "server"]
 
 [comments]
 policy = "strict"

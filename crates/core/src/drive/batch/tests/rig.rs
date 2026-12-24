@@ -141,8 +141,14 @@ impl RepoHost for GitHost {
     fn pr_diff(&self, number: u64) -> Result<String> {
         self.fake.pr_diff(number)
     }
+    fn pr_changed_files(&self, number: u64) -> Result<Vec<String>> {
+        self.fake.pr_changed_files(number)
+    }
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
         self.fake.pr_checks(pr)
+    }
+    fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<crate::model::CheckRunInfo>> {
+        self.fake.pr_check_runs(pr)
     }
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
         self.crash

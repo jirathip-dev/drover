@@ -1,12 +1,14 @@
 use crate::config::RepoConfig;
+use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::ops::{claude_worktree_is_live, claude_worktrees, is_live_cwd, prune_git_worktrees, remove_worktree_dir};
 use crate::service::DroverService;
-use crate::worktree::git_with_auth;
+use crate::worktree::{git_with_auth, FETCH_BRANCHES};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub(crate) const ISSUE_BRANCH_PREFIX: &str = "drover/issue-";
@@ -392,6 +394,19 @@ impl DroverService {
         }
     }
 
+    fn fetched_open_prs(
+        &self,
+        repo: &str,
+        rcfg: &RepoConfig,
+        bare: &Path,
+    ) -> std::result::Result<(Arc<dyn RepoHost>, Vec<HostPr>), String> {
+        git_with_auth(rcfg, &["fetch", "--prune", "origin", FETCH_BRANCHES], Some(bare))
+            .map_err(|e| format!("fetch failed, so none are judged: {e:#}"))?;
+        let host = self.host(repo).map_err(|e| format!("no host: {e:#}"))?;
+        let prs = host.list_prs(true).map_err(|e| format!("can't list open PRs: {e:#}"))?;
+        Ok((host, prs))
+    }
+
     fn clean_branches(
         &self,
         repo: &str,
@@ -404,30 +419,10 @@ impl DroverService {
         apply: bool,
         rep: &mut CleanReport,
     ) {
-        if let Err(e) = git_with_auth(
-            rcfg,
-            &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-            Some(bare),
-        ) {
-            rep.held.push(item(
-                repo,
-                "remote branches",
-                format!("fetch failed, so none are judged: {e:#}"),
-            ));
-            return;
-        }
-        let host = match self.host(repo) {
-            Ok(h) => h,
-            Err(e) => {
-                rep.held.push(item(repo, "remote branches", format!("no host: {e:#}")));
-                return;
-            }
-        };
-        let open_prs = match host.list_prs(true) {
-            Ok(prs) => prs,
-            Err(e) => {
-                rep.held
-                    .push(item(repo, "remote branches", format!("can't list open PRs: {e:#}")));
+        let (host, open_prs) = match self.fetched_open_prs(repo, rcfg, bare) {
+            Ok(found) => found,
+            Err(why) => {
+                rep.held.push(item(repo, "remote branches", why));
                 return;
             }
         };

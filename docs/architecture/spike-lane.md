@@ -83,7 +83,8 @@ different path through the statechart. A mode keeps that path in one place.
 ### 7. Hard rules still apply
 
 The spike runs under the same hook guard as every lane: no `main` or production, no secrets, no containers. Its
-prompt limits pushes to the lane's own `wip/spike-*` ref. The hook guard lives outside drover, so drover does not
+prompt limits pushes to the lane's own `wip/spike-*` ref. On a `drover_push` repo the lane only commits, and drover
+scans and pushes the branch when the lane ends. The hook guard lives outside drover, so drover does not
 enforce that ref itself. What drover does enforce is that a `wip/spike-*` head is never reviewed or merged.
 
 ## Board and thread

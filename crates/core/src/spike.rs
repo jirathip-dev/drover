@@ -1,7 +1,8 @@
 use crate::db::Store;
 use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, SpawnRequest, WorktreeManager};
+use crate::git_push::{scan_and_push_branch, PrStep, PushOutcome};
 use crate::host::RepoHost;
-use crate::model::{IssueStage, LaneInfo, QueueEntry};
+use crate::model::{IssueStage, LaneInfo, QueueEntry, SpikeState};
 use anyhow::Result;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -47,27 +48,7 @@ pub(crate) fn format_secs(secs: u64) -> String {
 
 /// Parse a time box: plain seconds, or a number with an `s`, `m` or `h` suffix (`2h`, `90m`). Zero is refused.
 pub fn parse_timebox(raw: &str) -> Result<u64> {
-    let t = raw.trim().to_ascii_lowercase();
-    let (num, mult) = if let Some(n) = t.strip_suffix('h') {
-        (n, 3600)
-    } else if let Some(n) = t.strip_suffix('m') {
-        (n, 60)
-    } else if let Some(n) = t.strip_suffix('s') {
-        (n, 1)
-    } else {
-        (t.as_str(), 1)
-    };
-    let n: u64 = num
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("time box `{raw}` must be seconds or a number with s, m or h (e.g. 2h)"))?;
-    let secs = n
-        .checked_mul(mult)
-        .ok_or_else(|| anyhow::anyhow!("time box `{raw}` is too long"))?;
-    if secs == 0 {
-        anyhow::bail!("time box `{raw}` must be longer than zero");
-    }
-    Ok(secs)
+    crate::model::parse_duration_secs(raw, "time box", "2h")
 }
 
 #[must_use]
@@ -75,19 +56,26 @@ pub(crate) fn prompt(
     entry: &QueueEntry,
     title: &str,
     body: &str,
-    branch: &str,
-    timebox_secs: u64,
+    spike: &SpikeState,
+    drover_pushes: bool,
     sections: &str,
 ) -> String {
-    let (repo, issue, tb) = (&entry.repo, entry.issue, format_secs(timebox_secs));
+    let branch = &spike.branch;
+    let (keep, last) = if drover_pushes {
+        ("Commit any prototype code that helps answer the question, but do NOT run `git push`: Drover will leak-scan \
+and push it after you finish. Never push it yourself".to_string(), "last commit sha")
+    } else {
+        (format!("Commit and `git push -u origin {branch}` any prototype code that helps answer the question. Never push \
+another branch"), "last pushed sha")
+    };
+    let (repo, issue, tb) = (&entry.repo, entry.issue, format_secs(spike.timebox_secs));
     format!(
         "Run a time-boxed spike for {repo}#{issue} ({title}). A spike is throwaway research: its deliverable is an \
 answer to the question in the issue, never merged code.\n\n\
 Question (issue description):\n{body}\n{sections}\n\
 Rules:\n\
 - Time box: {tb}. drover tells you when it is up; then wrap up at once.\n\
-- Work on branch `{branch}` only. Commit and `git push -u origin {branch}` any prototype code that helps answer the \
-question. Never push another branch, never open a PR, never merge.\n\
+- Work on branch `{branch}` only. {keep}, never open a PR, never merge.\n\
 - No gates, review or CI are needed. The hard rules still apply: no main or production, no secrets, no containers.\n\n\
 End with your findings note as your final message, in exactly this shape, then exit (drover posts it on the issue and \
 asks the owner to promote or drop the spike):\n\n\
@@ -95,16 +83,17 @@ asks the owner to promote or drop the spike):\n\n\
 ### Question\n<the question, in one or two lines>\n\
 ### Answer\n<what you found>\n\
 ### Recommendation\n<what to do next, and why>\n\
-### Prototype\n`{branch}` at <last pushed sha>, and what it shows\n\
+### Prototype\n`{branch}` at <{last}>, and what it shows\n\
 ### Proposed issues\n- <issue title> :: <one-line spec>\n\
 ADR needed: yes|no\n"
     )
 }
 
 #[must_use]
-pub(crate) fn wrapup_text(branch: &str) -> String {
+pub(crate) fn wrapup_text(branch: &str, drover_pushes: bool) -> String {
+    let verb = if drover_pushes { "Commit" } else { "Push" };
     format!(
-        "Time is up for this spike. Push what you have to `{branch}` now, then write the `{FINDINGS_HEADING}` note \
+        "Time is up for this spike. {verb} what you have to `{branch}` now, then write the `{FINDINGS_HEADING}` note \
 as your final message and stop."
     )
 }
@@ -340,7 +329,7 @@ impl SpikeCtx<'_, '_> {
             target_stage: IssueStage::Spike,
             expected_pr: crate::db::ExpectedPrState::from_entry(entry),
             role: SPIKE_ROLE,
-            prompt: prompt(entry, &title, &body, &spike.branch, spike.timebox_secs, &sections),
+            prompt: prompt(entry, &title, &body, &spike, self.lane.cfg.drover_pushes(), &sections),
             cwd,
             reviewer: false,
             actor: self.actor,
@@ -372,6 +361,25 @@ impl SpikeCtx<'_, '_> {
         Ok(true)
     }
 
+    fn push_prototype(&self, issue: u64, branch: &str) -> Option<String> {
+        let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
+        let cwd = self
+            .worktrees
+            .issue_worktree(repo, cfg, issue)
+            .filter(|cwd| cfg.drover_pushes() && cwd.exists())?;
+        match scan_and_push_branch(&cwd, cfg, self.host, issue, None, branch, PrStep::Keep) {
+            Ok(PushOutcome::LeakBlocked { report, published }) => {
+                let place = if published { "already on the host" } else { "not pushed" };
+                Some(format!(
+                    "The leak scan found {} in the prototype ({place}).",
+                    report.summary()
+                ))
+            }
+            Ok(_) => None,
+            Err(err) => Some(cfg.scrub(&format!("Drover could not push the prototype: {err:#}"))),
+        }
+    }
+
     pub(crate) fn finish(
         &self,
         entry: &mut QueueEntry,
@@ -383,6 +391,7 @@ impl SpikeCtx<'_, '_> {
             return Ok(());
         };
         let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
+        let problem = self.push_prototype(entry.issue, &branch);
         let head = self.worktrees.remote_head(repo, cfg, &branch).ok().flatten();
         let (note, by) = if let Some(note) = out.and_then(extract_findings) {
             (note, "lane")
@@ -394,11 +403,20 @@ impl SpikeCtx<'_, '_> {
             "{note}\n\n{}",
             prototype_line(&cfg.web_base(), &branch, head.as_deref())
         );
+        let note = match problem {
+            Some(problem) => format!(
+                "{note}
+
+{problem}"
+            ),
+            None => note,
+        };
         let posted = self.host.comment_issue(entry.issue, &note);
         if let Some(sp) = entry.workflow.spike.as_mut() {
             sp.findings = Some(note);
             sp.head.clone_from(&head);
         }
+        entry.yield_to_claim();
         entry.lane = None;
         entry.waiting = None;
         self.save(entry)?;
@@ -457,7 +475,7 @@ impl SpikeCtx<'_, '_> {
                     report,
                 )?;
             } else if elapsed >= spike.timebox_secs && spike.wrapup_at.is_none() {
-                let sent = lanes.send_lane(&lane_name, &wrapup_text(&spike.branch));
+                let sent = lanes.send_lane(&lane_name, &wrapup_text(&spike.branch, cfg.drover_pushes()));
                 if let Some(sp) = entry.workflow.spike.as_mut() {
                     sp.wrapup_at = Some(now);
                 }

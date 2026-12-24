@@ -1,6 +1,6 @@
 use super::{idle, unowned, FlowAction, HostPr, IssueStage, Path, QueueEntry};
 use crate::db::ExpectedPrState;
-use crate::drive::{prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
+use crate::drive::{lane_push, prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
 use crate::flow::{fix_or_escalate, IssueFacts};
 use crate::model::{name_files, PARK_OPTION, RETRY_MERGE_OPTION};
 use crate::worktree::{
@@ -194,7 +194,7 @@ fn unpublished(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -
         "checkout or published head changed"
     );
     ensure!(
-        git(&["merge-base", "HEAD", &pr.head_sha])?.trim() == pr.head_sha,
+        lane_push::has_leak(entry) || git(&["merge-base", "HEAD", &pr.head_sha])?.trim() == pr.head_sha,
         "the branch diverged from the PR head"
     );
     let lanes = ["impl", "fix"].map(|role| crate::shed::default_lane_name(&entry.repo, entry.issue, role));
@@ -222,8 +222,15 @@ fn publish(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> Re
         tried < PUBLISH_ATTEMPTS,
         "{UNPUBLISHED} after {tried} lanes were asked to push them"
     );
+    let work = if lane_push::has_leak(entry) {
+        "Rewrite them as the leak scan section below says, keep every other change, and run the checks."
+    } else if ctx.cfg.drover_pushes() {
+        "Run the checks and fix any failure in new commits. Never reset, rebase, amend, stash or discard this work."
+    } else {
+        "Run the checks, fix any failure in new commits and push the branch. Never reset, rebase, amend, stash or discard this work."
+    };
     let reason = format!(
-        "{PUBLISH} The last lane ended with local commits on top of the PR head that were never pushed. Review `git log {}..HEAD`, run the checks, fix any failure in new commits and push the branch. Never reset, rebase, amend, stash or discard this work. Stop if ownership or HEAD changes unexpectedly.",
+        "{PUBLISH} The last lane ended with local commits that are not on the PR head. Review `git log {}..HEAD`. {work} Stop if ownership or HEAD changes unexpectedly.",
         pr.head_sha
     );
     Ok(fix_or_escalate(facts, pr, reason, "has unpushed local commits"))

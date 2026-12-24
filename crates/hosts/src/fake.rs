@@ -1,9 +1,30 @@
-use crate::host::RepoHost;
-use crate::model::{CheckState, HostIssue, HostPr, PendingMerge};
+use crate::model::{
+    evaluate_check_runs, CheckRunInfo, CheckState, HistoryBundle, HostComment, HostIssue, HostPr, ImportSummary,
+    MergeDeferred, MergeRefused, PendingMerge,
+};
+use crate::RepoHost;
 use anyhow::{anyhow, Result};
 use drover_laws::merge::MayMerge;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_ts() -> i64 {
+    i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())).unwrap_or(0)
+}
+
+fn drover_runs(state: Option<CheckState>) -> Vec<CheckRunInfo> {
+    match state {
+        None | Some(CheckState::None) => Vec::new(),
+        Some(state) => vec![CheckRunInfo {
+            name: "drover/checks".into(),
+            state,
+            conclusion: None,
+            details_url: None,
+        }],
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct FakeState {
@@ -11,56 +32,58 @@ pub struct FakeState {
     pub issues: BTreeMap<u64, HostIssue>,
     pub prs: BTreeMap<u64, HostPr>,
     pub diffs: BTreeMap<u64, String>,
+    pub changed_files: BTreeMap<u64, Vec<String>>,
     pub checks: BTreeMap<String, CheckState>,
+    pub check_runs: BTreeMap<String, Vec<CheckRunInfo>>,
     pub comments: Vec<(u64, String)>,
+    pub issue_comments: BTreeMap<u64, Vec<HostComment>>,
+    pub pr_comments: BTreeMap<u64, Vec<HostComment>>,
     pub merged_prs: Vec<(u64, String)>,
-    /// Issues whose `get_issue` fails, as a host outage would.
     pub fail_get_issue: BTreeSet<u64>,
-    /// PRs whose `get_pr` fails, as a host outage would.
     pub fail_get_pr: BTreeSet<u64>,
-    /// Issues whose `close_issue` fails, as a host outage would.
     pub fail_close_issue: BTreeSet<u64>,
-    /// Titles whose `create_issue` fails, as a host outage would.
     pub fail_create_issue: BTreeSet<String>,
-    /// `create_issue` fails for titles containing this.
     pub fail_issue_title: Option<String>,
-    /// When set, `list_prs` fails, as a host outage would.
     pub fail_list_prs: bool,
-    /// Issues whose `edit_issue_body` fails, as a host outage would.
     pub fail_edit_issue: BTreeSet<u64>,
-    /// PRs whose `edit_pr` fails, as an Anvil without PR edit would.
     pub fail_update_pr: BTreeSet<u64>,
-    /// Every PR edit, in order: PR number, new title and new body (each if given).
     pub pr_edits: Vec<(u64, Option<String>, Option<String>)>,
-    /// PRs whose `mark_pr_ready` fails, as a host error or unsupported endpoint would.
     pub fail_mark_ready: BTreeSet<u64>,
-    /// PRs whose `mark_pr_ready` returns `Ok(())` without clearing `draft`, simulating a host that quietly ignores it.
     pub ignore_mark_ready: BTreeSet<u64>,
-    /// PR numbers marked ready for review via `mark_pr_ready`, in order.
     pub marked_ready: Vec<u64>,
-    /// The host can close a PR without merging it.
     pub closes_prs: bool,
     pub defer_merge: Option<String>,
     pub refuse_merge: Option<String>,
-    /// `merge_pr` answers like a stale PR head: the PR needs the integration branch first.
     pub stale_merge: Option<String>,
-    /// Number of `merge_pr` calls observed.
     pub merge_calls: usize,
     pub lose_merge_response: bool,
-    /// When set, `create_issue` files the issue and then fails, as a lost response would.
     pub lose_create_response: bool,
-    /// The commit each merged PR landed as.
     pub merge_commits: BTreeMap<u64, String>,
-    /// When set, `post_commit_status` fails, as a host outage would.
     pub fail_commit_status: bool,
-    /// When set, `merge_pr` fails with this error, as a merge conflict would.
     pub fail_merge: Option<String>,
-    /// Number of `pr_checks` calls observed.
     pub pr_checks_calls: usize,
-    /// Optional cap on the number of most-recent PRs returned by `list_prs`, simulating a bounded host page.
     pub list_prs_limit: Option<usize>,
-    /// Number of times `list_open_prs` was invoked on this fake host.
+    pub fail_create_pr: bool,
+    pub fail_comment_lists: bool,
+    pub fail_changed_files: bool,
+    pub no_import: bool,
+    pub list_prs_calls: usize,
     pub list_open_prs_calls: usize,
+    pub cache_invalidations: usize,
+    pub origin: Option<PathBuf>,
+    pub imported_bundles: Vec<HistoryBundle>,
+}
+
+impl FakeState {
+    fn read_heads(&mut self) {
+        let Some(origin) = &self.origin else { return };
+        for pr in self.prs.values_mut() {
+            let branch = Path::new("refs/heads").join(&pr.head_branch);
+            if let Ok(head) = std::fs::read_to_string(origin.join(branch)) {
+                pr.head_sha = head.trim().to_string();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -112,6 +135,15 @@ impl RepoHost for FakeHost {
         })?
     }
 
+    fn list_issue_comments(&self, number: u64) -> Result<Vec<HostComment>> {
+        self.with_state(|s| {
+            if s.fail_comment_lists {
+                return Err(anyhow!("host unavailable listing comments of #{number}"));
+            }
+            Ok(s.issue_comments.get(&number).cloned().unwrap_or_default())
+        })?
+    }
+
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
         self.with_state(|s| {
             if s.fail_create_issue.contains(title) {
@@ -129,7 +161,10 @@ impl RepoHost for FakeHost {
                 state: "open".into(),
                 labels: labels.to_vec(),
                 url: format!("https://fake.local/repo/issues/{n}"),
-                created_at: crate::db::Store::now_ts(),
+                created_at: now_ts(),
+                updated_at: now_ts(),
+                closed_at: None,
+                author: Some("owner".into()),
             };
             s.issues.insert(n, issue.clone());
             if s.lose_create_response {
@@ -142,6 +177,14 @@ impl RepoHost for FakeHost {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         self.with_state(|s| {
             s.comments.push((number, body.to_string()));
+            let entry = s.issue_comments.entry(number).or_default();
+            let id = u64::try_from(entry.len() + 1).unwrap_or(1);
+            entry.push(HostComment {
+                id,
+                author: "drover".into(),
+                body: body.to_string(),
+                created_at: now_ts(),
+            });
         })
     }
 
@@ -164,6 +207,7 @@ impl RepoHost for FakeHost {
             }
             if let Some(i) = s.issues.get_mut(&number) {
                 i.state = "closed".into();
+                i.closed_at = Some(now_ts());
             }
             Ok(())
         })?
@@ -185,7 +229,11 @@ impl RepoHost for FakeHost {
     }
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
-        if self.with_state(|s| s.fail_list_prs)? {
+        let failed = self.with_state(|s| {
+            s.list_prs_calls += 1;
+            s.fail_list_prs
+        })?;
+        if failed {
             return Err(anyhow!("fake PR listing failed"));
         }
         self.with_state(|s| {
@@ -214,6 +262,7 @@ impl RepoHost for FakeHost {
             return Err(anyhow!("fake PR listing failed"));
         }
         self.with_state(|s| {
+            s.read_heads();
             s.prs
                 .values()
                 .filter(|p| p.state.eq_ignore_ascii_case("open"))
@@ -227,6 +276,7 @@ impl RepoHost for FakeHost {
             if s.fail_get_pr.contains(&number) {
                 return Err(anyhow!("host unavailable fetching PR #{number}"));
             }
+            s.read_heads();
             s.prs
                 .get(&number)
                 .cloned()
@@ -234,8 +284,15 @@ impl RepoHost for FakeHost {
         })?
     }
 
+    fn list_pr_comments(&self, number: u64) -> Result<Vec<HostComment>> {
+        self.with_state(|s| s.pr_comments.get(&number).cloned().unwrap_or_default())
+    }
+
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
         self.with_state(|s| {
+            if s.fail_create_pr {
+                return Err(anyhow!("host unavailable creating a PR"));
+            }
             let n = s.next_number.max(1);
             s.next_number = n + 1;
             let sha = format!("{n:040x}");
@@ -253,11 +310,19 @@ impl RepoHost for FakeHost {
                 draft: false,
                 url: format!("https://fake.local/repo/pulls/{n}"),
                 author: None,
-                updated_at: crate::db::Store::now_ts(),
+                created_at: now_ts(),
+                updated_at: now_ts(),
+                merged_at: None,
+                labels: Vec::new(),
+                checks: None,
             };
             s.prs.insert(n, pr.clone());
-            pr
-        })
+            Ok(pr)
+        })?
+    }
+
+    fn invalidate_cache(&self) {
+        drop(self.with_state(|s| s.cache_invalidations += 1));
     }
 
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
@@ -293,7 +358,7 @@ impl RepoHost for FakeHost {
                 .ok_or_else(|| anyhow!("PR #{pr_number} not found"))?;
             if !ignore {
                 pr.draft = false;
-                pr.updated_at = crate::db::Store::now_ts();
+                pr.updated_at = now_ts();
             }
             s.marked_ready.push(pr_number);
             Ok(())
@@ -319,14 +384,39 @@ impl RepoHost for FakeHost {
         })
     }
 
+    fn pr_changed_files(&self, number: u64) -> Result<Vec<String>> {
+        self.with_state(|s| {
+            if s.fail_changed_files {
+                return Err(anyhow!("host unavailable listing files of PR #{number}"));
+            }
+            Ok(s.changed_files.get(&number).cloned().unwrap_or_default())
+        })?
+    }
+
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
         self.with_state(|s| {
             s.pr_checks_calls += 1;
+            if let Some(runs) = s.check_runs.get(&pr.head_sha) {
+                return evaluate_check_runs(runs, &[]);
+            }
             s.checks.get(&pr.head_sha).copied().unwrap_or(CheckState::None)
         })
     }
 
-    fn post_commit_status(&self, sha: &str, state: &str, _context: &str, _description: &str) -> Result<()> {
+    fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<CheckRunInfo>> {
+        self.with_state(|s| {
+            s.pr_checks_calls += 1;
+            if let Some(runs) = s.check_runs.get(&pr.head_sha) {
+                return runs.clone();
+            }
+            if let Some(runs) = &pr.checks {
+                return runs.clone();
+            }
+            drover_runs(s.checks.get(&pr.head_sha).copied())
+        })
+    }
+
+    fn post_commit_status(&self, sha: &str, state: &str, context: &str, _description: &str) -> Result<()> {
         let cs = match state {
             "success" => CheckState::Pass,
             "failure" | "error" => CheckState::Fail,
@@ -337,7 +427,20 @@ impl RepoHost for FakeHost {
             if s.fail_commit_status {
                 return Err(anyhow!("commit status rejected"));
             }
-            s.checks.insert(sha.to_string(), cs);
+            let earlier = s.checks.insert(sha.to_string(), cs);
+            if context != "drover/checks" || s.check_runs.contains_key(sha) {
+                let runs = s
+                    .check_runs
+                    .entry(sha.to_string())
+                    .or_insert_with(|| drover_runs(earlier));
+                runs.retain(|r| r.name != context);
+                runs.push(CheckRunInfo {
+                    name: context.to_string(),
+                    state: cs,
+                    conclusion: Some(state.to_string()),
+                    details_url: None,
+                });
+            }
             Ok(())
         })?
     }
@@ -350,13 +453,13 @@ impl RepoHost for FakeHost {
         let pr_number = target.pr;
         self.with_state(|s| s.merge_calls += 1)?;
         if let Some(reason) = self.with_state(|s| s.defer_merge.clone())? {
-            return Err(super::MergeDeferred(reason).into());
+            return Err(MergeDeferred(reason).into());
         }
         if let Some(reason) = self.with_state(|s| s.refuse_merge.clone())? {
-            return Err(super::MergeRefused { reason, refresh: false }.into());
+            return Err(MergeRefused { reason, refresh: false }.into());
         }
         if let Some(reason) = self.with_state(|s| s.stale_merge.clone())? {
-            return Err(super::MergeRefused { reason, refresh: true }.into());
+            return Err(MergeRefused { reason, refresh: true }.into());
         }
         if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
             return Err(anyhow!("{err}"));
@@ -367,7 +470,7 @@ impl RepoHost for FakeHost {
             }
             s.merged_prs.push((pr_number, grant.head().to_string()));
             if s.lose_merge_response {
-                return Err(super::MergeDeferred("lost merge response".into()).into());
+                return Err(MergeDeferred("lost merge response".into()).into());
             }
             Ok(())
         })?
@@ -375,5 +478,23 @@ impl RepoHost for FakeHost {
 
     fn confirmed_merge_commit(&self, target: &PendingMerge) -> Result<Option<String>> {
         self.with_state(|s| s.merge_commits.get(&target.pr).cloned())
+    }
+
+    fn import_history(&self, bundle: &HistoryBundle, _skip_existing: bool) -> Result<Option<ImportSummary>> {
+        self.with_state(|s| {
+            if s.no_import {
+                return None;
+            }
+            let summary = ImportSummary {
+                issues_imported: bundle.issues.len(),
+                issues_skipped: 0,
+                prs_imported: bundle.prs.len(),
+                prs_skipped: 0,
+                comments_imported: bundle.issues.iter().map(|i| i.comments.len()).sum::<usize>()
+                    + bundle.prs.iter().map(|p| p.comments.len()).sum::<usize>(),
+            };
+            s.imported_bundles.push(bundle.clone());
+            Some(summary)
+        })
     }
 }

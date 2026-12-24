@@ -1599,7 +1599,12 @@ fn stored_fresh_impl_branch_draft_pr_by_non_owner_is_tracked_after_impl_harvest(
     svc.queue_add("demo", issue.number, "owner")?;
 
     let _pr_a = host.create_pr("Candidate A", "Fixes #1", "drover/issue-1", "staging")?;
-    let _pr_b = host.create_pr("Candidate B", "Closes #1", "ext/candidate-b", "staging")?;
+    let pr_b = host.create_pr("Candidate B", "Closes #1", "ext/candidate-b", "staging")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr_b.number) {
+            p.author = Some("some-org".into());
+        }
+    })?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     let ask = svc
         .list_asks(Some("demo"), true)?
@@ -1815,7 +1820,7 @@ fn auto_adopt_draft_authors_respects_per_repo_config() {
         draft: true,
         url: String::new(),
         author: Some(author.into()),
-        updated_at: 0,
+        ..crate::model::HostPr::default()
     };
 
     let custom = RepoConfig {

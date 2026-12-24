@@ -12,7 +12,11 @@ Every `drover` subcommand. Two global flags go before or after any of them:
 | Command | What it does |
 |---|---|
 | `drover init` | Writes a default config file if there is none |
-| `drover attach <name> --provider anvil\|github\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
+| `drover attach <name> --provider anvil\|github\|azure\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
+| `drover move <repo> --to anvil\|github\|azure\|forgejo --slug <slug> [--apply]` | One-time leak-scanned migration between hosts (dry-run by default; preserves exact numbers/timestamps when moving to Anvil; other targets get issues but no PRs, and the report lists what was not moved; `--clone-url` also pushes branches and tags; safe to rerun) |
+| `drover trust ls <repo>` | List trusted authors for stranger quarantine on a repo |
+| `drover trust add <repo> <author>` | Add a trusted author for stranger quarantine |
+| `drover trust rm <repo> <author>` | Remove a trusted author |
 | `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
 
 `attach` also takes `--api-url`, `--web-url`, `--clone-url`, `--token-file`, `--integration` (default `staging`),
@@ -35,6 +39,8 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover queue resume-conflict <repo> <issue> [--apply]` | Previews an interrupted integration merge. With `--apply`, restores its [fix request](operations.md#resuming-an-interrupted-merge) after verifying ownership and Git state |
 | `drover queue reorder <repo> <issue>...` | Sets the repo's queue order, first issue first |
 | `drover queue blockers <repo> <issue> <blocker>...` | Sets the issues that must merge before this one starts |
+| `drover queue claim <repo> <issue> --by <actor> [--ttl <duration>] [--force]` | Claims an issue with a lease TTL (default `4h`) so Drover does not spawn an impl lane while an outside agent works on it; same actor renews the lease. `--force` overrides another claim, an active stage or an open PR, but does not stop a running lane, which works alongside the claimant and makes `queue add --from-pr` fail until it ends. To take over, claim first, then run `shed kill <lane>`: if the issue has no PR, the next drive returns it to `queued`, frees its slot and counts no failed attempt. After the lease ends, Drover holds the issue while a PR for it is open or merged, closes the entry if the issue is closed on the host, and otherwise returns it to `queued` |
+| `drover queue unclaim <repo> <issue> [--by <actor>] [--force]` | Releases a claimed issue back to `queued`, or settles it as `closed` if the issue is closed on the host. Reads the host first, and fails without changing anything if that read fails. `--force` is needed when `--by` names another actor than the holder, and when the issue is still open but has a merged PR, or an open one Drover won't adopt by itself, since releasing it would start a second lane on the same work. Drover won't adopt a fork, most drafts, a PR another queued issue tracks, or any PR for a spike or before a due design or architect lane. After a failed impl lane it also passes over a PR linked only by `Closes #N`, and after the owner asked for a fresh PR, any PR not on the issue's own branch. Hand such a PR off with `queue add --from-pr` where that accepts it |
 | `drover issues ls <repo> [--all]` | Issues on the repo's host; open ones unless `--all` |
 | `drover issues new <repo> --title t [--body b] [--label l]... [--enqueue]` | Files an issue on the host, and queues it with `--enqueue` |
 | `drover prs ls <repo> [--all]` | Pull requests on the host |
@@ -113,7 +119,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 
 | Command | What it does |
 |---|---|
-| `drover serve [--bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI |
+| `drover serve [--bind addr] [--hooks-bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI; `--hooks-bind` opens an isolated listener serving only `/api/v1/hooks/{repo}` and `/api/v1/health` |
 | `drover mcp` | Runs the MCP server over stdio ([MCP](mcp.md)) |
 | `drover key create <name>` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored |
 | `drover key ls` | Lists keys |

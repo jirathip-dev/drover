@@ -1,0 +1,221 @@
+pub mod anvil;
+pub mod azure;
+pub mod cache;
+pub mod fake;
+pub mod forgejo;
+pub mod github;
+pub mod http;
+pub mod model;
+pub mod time;
+
+use anyhow::Result;
+use drover_laws::merge::MayMerge;
+use model::{
+    CheckRunInfo, CheckState, HistoryBundle, HostComment, HostConfig, HostIssue, HostPr, ImportSummary, PendingMerge,
+    ProviderKind,
+};
+use serde_json::Value;
+
+pub use cache::{invalidate_shared_cache, HostCache};
+pub use model::{evaluate_check_runs, evaluate_drover_check_runs};
+pub use time::{civil_date, days_from_civil, format_utc_timestamp, parse_rfc3339, parse_timestamp};
+
+pub trait RepoHost: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>>;
+    fn list_all_open_issues(&self) -> Result<Vec<HostIssue>> {
+        self.list_issues(true)
+    }
+    fn list_all_issues(&self) -> Result<Vec<HostIssue>> {
+        self.list_issues(false)
+    }
+    fn get_issue(&self, number: u64) -> Result<HostIssue>;
+    fn list_issue_comments(&self, _number: u64) -> Result<Vec<HostComment>> {
+        Ok(Vec::new())
+    }
+    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue>;
+    fn comment_issue(&self, number: u64, body: &str) -> Result<()>;
+    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()>;
+    fn close_issue(&self, number: u64) -> Result<()>;
+    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()>;
+
+    fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>>;
+    fn list_open_prs(&self) -> Result<Vec<HostPr>> {
+        self.list_prs(true)
+    }
+    fn list_all_prs(&self) -> Result<Vec<HostPr>> {
+        self.list_prs(false)
+    }
+    fn get_pr(&self, number: u64) -> Result<HostPr>;
+    fn list_pr_comments(&self, _number: u64) -> Result<Vec<HostComment>> {
+        Ok(Vec::new())
+    }
+    fn unread_history(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr>;
+    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()>;
+    fn mark_pr_ready(&self, pr_number: u64) -> Result<()>;
+    fn close_pr(&self, _pr_number: u64) -> Result<bool> {
+        Ok(false)
+    }
+    fn pr_diff(&self, number: u64) -> Result<String>;
+    fn pr_changed_files(&self, number: u64) -> Result<Vec<String>> {
+        anyhow::bail!("{} cannot list the files of PR #{number}", self.provider_name())
+    }
+    fn pr_checks(&self, pr: &HostPr) -> Result<CheckState>;
+    fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<CheckRunInfo>> {
+        if let Some(runs) = &pr.checks {
+            return Ok(runs.clone());
+        }
+        let state = self.pr_checks(pr)?;
+        if state == CheckState::None {
+            return Ok(Vec::new());
+        }
+        Ok(vec![CheckRunInfo {
+            name: "host/checks".into(),
+            state,
+            conclusion: None,
+            details_url: None,
+        }])
+    }
+    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()>;
+    fn merge_pr(&self, target: &PendingMerge, grant: &MayMerge) -> Result<()>;
+    fn merge_commit(&self, _pr_number: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn confirmed_merge_commit(&self, _target: &PendingMerge) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn invalidate_cache(&self) {}
+    fn import_history(&self, _bundle: &HistoryBundle, _skip_existing: bool) -> Result<Option<ImportSummary>> {
+        Ok(None)
+    }
+}
+
+pub fn build_host(cfg: &HostConfig) -> Result<Box<dyn RepoHost>> {
+    match cfg.provider {
+        ProviderKind::Anvil => Ok(Box::new(anvil::AnvilHost::from_config(cfg)?)),
+        ProviderKind::Forgejo => Ok(Box::new(forgejo::ForgejoHost::from_config(cfg)?)),
+        ProviderKind::Github => Ok(Box::new(github::GithubHost::from_config(cfg)?)),
+        ProviderKind::Azure => Ok(Box::new(azure::AzureHost::from_config(cfg)?)),
+    }
+}
+
+/// Prefetch `list_open_prs` concurrently across multiple remote hosts so the serial drive loop hits warm caches in <1 ms.
+pub fn prefetch_open_prs(configs: &[HostConfig], max_parallel: usize) {
+    if configs.is_empty() {
+        return;
+    }
+    let limit = max_parallel.clamp(1, 8);
+    let mut handles = Vec::new();
+    for chunk in configs.chunks(limit) {
+        for cfg in chunk {
+            let cfg = cfg.clone();
+            handles.push(std::thread::spawn(move || {
+                if let Ok(host) = build_host(&cfg) {
+                    drop(host.list_open_prs());
+                }
+            }));
+        }
+        for h in handles.drain(..) {
+            drop(h.join());
+        }
+    }
+}
+
+pub(crate) fn pr_edit_payload(title: Option<&str>, body: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(b) = body {
+        obj.insert("body".into(), Value::from(b));
+    }
+    if let Some(t) = title {
+        obj.insert("title".into(), Value::from(t));
+    }
+    Value::Object(obj)
+}
+
+pub(crate) fn map_rest_comment(id: u64, author: Option<String>, body: Option<String>, created_at: &str) -> HostComment {
+    HostComment {
+        id,
+        author: author.unwrap_or_default(),
+        body: body.unwrap_or_default(),
+        created_at: parse_rfc3339(created_at).unwrap_or(0),
+    }
+}
+
+pub fn collect_pages<T>(key: impl Fn(&T) -> u64, mut fetch: impl FnMut(u32) -> Result<Vec<T>>) -> Result<Vec<T>> {
+    let mut out: Vec<T> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut page = 1u32;
+    loop {
+        let items = fetch(page)?;
+        let fresh: Vec<T> = items.into_iter().filter(|i| seen.insert(key(i))).collect();
+        if fresh.is_empty() {
+            return Ok(out);
+        }
+        out.extend(fresh);
+        page = page
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("host listing has too many pages"))?;
+    }
+}
+
+#[cfg(test)]
+mod test_http;
+
+#[cfg(test)]
+mod tests {
+    use super::model::{HostConfig, MergeDeferred, ProviderKind};
+    use super::test_http::{merge_of, serve, NO_ANSWER};
+    use super::{build_host, collect_pages, pr_edit_payload};
+    use anyhow::{Context, Result};
+    use serde_json::json;
+
+    #[test]
+    fn a_merge_with_no_clear_answer_is_unconfirmed_on_every_remote_host() -> Result<()> {
+        let (target, grant) = merge_of(7, &"b".repeat(40))?;
+        for provider in [ProviderKind::Github, ProviderKind::Azure, ProviderKind::Forgejo] {
+            for (status, body) in [(NO_ANSWER, ""), (429, "slow down"), (502, "bad gateway")] {
+                let (base, seen) = serve(move |_| (status, body.to_string()))?;
+                let host = build_host(&HostConfig {
+                    provider,
+                    slug: "o/r".into(),
+                    api_url: Some(base),
+                    web_base: "https://example.com/o/r".into(),
+                    token: Some("test-token".into()),
+                    poll_ttl_secs: 60,
+                    timeout_secs: 5,
+                })?;
+                let error = host.merge_pr(&target, &grant).err().context("the merge was believed")?;
+                assert!(error.is::<MergeDeferred>(), "{provider:?} HTTP {status}: {error:#}");
+                assert_eq!(seen.count("/7"), 1, "{provider:?} sent the merge again");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pr_edit_sends_the_title_only_when_given() {
+        assert_eq!(pr_edit_payload(None, Some("b")), json!({ "body": "b" }));
+        assert_eq!(
+            pr_edit_payload(Some("t"), Some("")),
+            json!({ "body": "", "title": "t" })
+        );
+        assert_eq!(pr_edit_payload(Some("t"), None), json!({ "title": "t" }));
+    }
+
+    #[test]
+    fn collects_every_page_past_the_first_hundred() -> Result<()> {
+        let all: Vec<u32> = (1..=230).collect();
+        let pages = |page: u32| -> Result<Vec<u32>> {
+            let start = usize::try_from(page.saturating_sub(1))?.saturating_mul(50);
+            Ok(all.iter().skip(start).take(50).copied().collect())
+        };
+        let key = |n: &u32| u64::from(*n);
+        assert_eq!(collect_pages(key, pages)?, all);
+        assert_eq!(collect_pages(key, |_| Ok(vec![1, 2, 3]))?, vec![1, 2, 3]);
+        assert!(collect_pages(key, |_| -> Result<Vec<u32>> { Err(anyhow::anyhow!("down")) }).is_err());
+        Ok(())
+    }
+}

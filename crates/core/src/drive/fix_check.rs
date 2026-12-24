@@ -1,4 +1,4 @@
-use super::{checks, pr_body, remote, FINISH_TURN};
+use super::{checks, finish_turn, pr_body, remote};
 use crate::config::RepoConfig;
 use crate::model::QueueEntry;
 use crate::repo_ctx::RepoConventions;
@@ -45,11 +45,19 @@ pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &st
     let body = pr_body::LANE_BODY;
     let light = light_steps(cfg, entry, pr, cwd);
     let steps = light.unwrap_or_else(|| full_steps(&cfg.integration));
+    let commit_step = if cfg.drover_pushes() {
+        format!(
+            "Commit on `{branch}` (do NOT run `git push`: Drover will leak-scan and push `{branch}` after you finish)."
+        )
+    } else {
+        format!("Commit and push to `{branch}`. Before finishing, check the exact pushed HEAD.")
+    };
     format!(
-        "Commit and push to `{branch}`. Before finishing, check the exact pushed HEAD.\n\
+        "{commit_step}\n\
          Update the full PR body in `{body}` with the current SHA (`git rev-parse HEAD`) and test evidence. \
          Preserve the issue link and human summary. Leave this file uncommitted for Drover to publish before checks.\n\
-         {steps} {FINISH_TURN} Report the final SHA and results, or the exact blocker."
+         {steps} {} Report the final SHA and results, or the exact blocker.",
+        finish_turn(cfg)
     )
 }
 
@@ -62,7 +70,7 @@ fn full_steps(integration: &str) -> String {
     let run = gate_run(&crate::needs::gatekeeper_check_cmd(), "", integration);
     format!(
         "Run the repo's check command. For Gatekeeper use {run}. Fix failures locally, including \
-         core/duplication, rust/complexity, core/test-health and core/pr-body. After any new push, refresh \
+         core/duplication, rust/complexity, core/test-health and core/pr-body. After any new commit, refresh \
          the SHA and rerun checks until green."
     )
 }
@@ -89,7 +97,7 @@ fn light_steps(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> Opt
     let end = if rounds >= FULL_CHECK_AFTER {
         format!(
             "4. The official check failed on the last {rounds} fix rounds, so once steps 1 to 3 pass, run the full \
-             check once: {}. If it fails, fix what it names, push, and repeat steps 1 to 3 plus one `--gate` run \
+             check once: {}. If it fails, fix what it names, commit, and repeat steps 1 to 3 plus one `--gate` run \
              for each gate it named. Do not run the full check a second time.",
             run("")
         )
@@ -102,7 +110,7 @@ fn light_steps(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> Opt
          2. The cheap core gates: {core}. They cover core/pr-body, core/duplication, core/test-health, \
          core/test-sleeps and core/ratchet.\n\
          3. Tests related to your change, with the repo's own quick command if its instructions name one.\n\
-         Fix failures locally. After any new push, refresh the SHA and repeat these steps until they pass.\n\
+         Fix failures locally. After any new commit, refresh the SHA and repeat these steps until they pass.\n\
          {end}"
     ))
 }

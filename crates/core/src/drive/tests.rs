@@ -26,6 +26,8 @@ fn entry(stage: IssueStage) -> QueueEntry {
         waiting: None,
         updated_at: 0,
         workflow: WorkflowState::default(),
+        claimed_by: None,
+        claimed_until: None,
         batch: None,
         checks_alone: None,
     }
@@ -45,8 +47,8 @@ fn unowned_pr(title: &str) -> HostPr {
         mergeable: true,
         draft: false,
         author: None,
-        updated_at: 0,
         url: "https://anvil.local/prs/90".into(),
+        ..HostPr::default()
     }
 }
 
@@ -249,6 +251,7 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         store: crate::db::StoreAccess::Direct(&store),
         accounts: LaneAccounts::default(),
         slots: None,
+        trusted_authors: &[],
     };
     let text = ctx.conventions("impl", &root);
     drop(std::fs::remove_dir_all(&root));
@@ -336,7 +339,7 @@ fn open_pr_facts_respects_config_flags_terminal_stages_and_pr_number() {
         serialize_overlaps: false,
         ..RepoConfig::default()
     };
-    assert!(open_pr_facts("demo", &off, &entries, &prs, &wt).is_empty());
+    assert!(open_pr_facts("demo", &off, &entries, &prs, &[], &wt).is_empty());
 
     for (upd, ser) in [(true, false), (false, true)] {
         let cfg = RepoConfig {
@@ -344,7 +347,7 @@ fn open_pr_facts_respects_config_flags_terminal_stages_and_pr_number() {
             serialize_overlaps: ser,
             ..RepoConfig::default()
         };
-        let got = open_pr_facts("demo", &cfg, &entries, &prs, &wt);
+        let got = open_pr_facts("demo", &cfg, &entries, &prs, &[], &wt);
         assert_eq!(got.len(), 1, "upd={upd} ser={ser} got={got:?}");
         assert_eq!(
             got.get(&12)
@@ -427,6 +430,39 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
         assert!(!light.contains(&full), "{light}");
     }
     assert!(light_handoff("gatekeeper check", true, &queued).contains("HEAD) gatekeeper check --pack core"));
+}
+
+#[test]
+fn bug_337_a_fix_lane_is_never_told_to_push_when_drover_pushes() {
+    let wrapper = crate::needs::gatekeeper_check_cmd();
+    let mut queued = entry(IssueStage::Fix);
+    for _ in 0..3 {
+        queued.workflow.record_failed_check(7, 1, &["core/pr-body".to_string()]);
+        queued.workflow.start_fix_round();
+    }
+    for light in [false, true] {
+        for (provider, drover_push) in [
+            (crate::model::ProviderKind::Github, None),
+            (crate::model::ProviderKind::Azure, None),
+            (crate::model::ProviderKind::Forgejo, Some(true)),
+        ] {
+            let mut cfg = crate::config::RepoConfig {
+                provider,
+                check_cmd: Some(wrapper.clone()),
+                light_fix_checks: light,
+                ..Default::default()
+            };
+            cfg.remote.drover_push = drover_push;
+            let cwd = std::path::Path::new("/nowhere");
+            let handoff = super::fix_check::handoff(&cfg, &queued, 7, "drover/issue-12", cwd);
+            let ban = "(do NOT run `git push`: Drover will leak-scan and push `drover/issue-12` after you finish)";
+            assert!(
+                handoff.contains(ban) && handoff.contains(super::FINISH_TURN_NO_PUSH),
+                "{handoff}"
+            );
+            assert!(!handoff.replace(ban, "").contains("push"), "{handoff}");
+        }
+    }
 }
 
 #[test]
@@ -564,13 +600,14 @@ fn match_eligible_pr_for_entry_and_auto_adopt_rules() {
         &skip_entry,
         &cfg,
         &[foreign_default.clone(), wrong_branch.clone()],
+        &[],
         &[]
     )
     .is_none());
     let mut own_default = foreign_default;
     own_default.issue = Some(12);
     assert_eq!(
-        super::match_eligible_pr_for_entry(&skip_entry, &cfg, &[wrong_branch.clone(), own_default], &[])
+        super::match_eligible_pr_for_entry(&skip_entry, &cfg, &[wrong_branch.clone(), own_default], &[], &[])
             .map(|p| p.number),
         Some(1)
     );
@@ -581,15 +618,15 @@ fn match_eligible_pr_for_entry_and_auto_adopt_rules() {
     custom_foreign.number = 3;
     custom_foreign.head_branch = "custom/b".into();
     custom_foreign.issue = Some(99);
-    assert!(super::match_eligible_pr_for_entry(&custom, &cfg, &[custom_foreign.clone()], &[]).is_none());
+    assert!(super::match_eligible_pr_for_entry(&custom, &cfg, &[custom_foreign.clone()], &[], &[]).is_none());
     assert_eq!(
-        super::match_eligible_pr_for_entry(&custom, &cfg, &[wrong_branch.clone()], &[]).map(|p| p.number),
+        super::match_eligible_pr_for_entry(&custom, &cfg, &[wrong_branch.clone()], &[], &[]).map(|p| p.number),
         Some(2)
     );
     let mut custom_unowned = custom_foreign;
     custom_unowned.issue = None;
     assert_eq!(
-        super::match_eligible_pr_for_entry(&custom, &cfg, &[wrong_branch, custom_unowned], &[]).map(|p| p.number),
+        super::match_eligible_pr_for_entry(&custom, &cfg, &[wrong_branch, custom_unowned], &[], &[]).map(|p| p.number),
         Some(3)
     );
 
@@ -726,9 +763,11 @@ fn pr_snapshot_has_open_pr_and_impl_harvest_refresh() -> anyhow::Result<()> {
     let mut snap = super::PrSnapshot {
         host: &host,
         cfg: &cfg,
+        trusted_authors: &[],
         prs: vec![closed],
         failed_lookups: HashMap::new(),
         refreshed_after_lanes: false,
+        pushed: Vec::new(),
     };
 
     let mut e = entry(IssueStage::Impl);
@@ -744,9 +783,11 @@ fn pr_snapshot_has_open_pr_and_impl_harvest_refresh() -> anyhow::Result<()> {
     let mut snap2 = super::PrSnapshot {
         host: &host,
         cfg: &cfg,
+        trusted_authors: &[],
         prs: Vec::new(),
         failed_lookups: HashMap::new(),
         refreshed_after_lanes: false,
+        pushed: Vec::new(),
     };
     let mut fix_no_pr = entry(IssueStage::Fix);
     fix_no_pr.pr_number = None;
@@ -762,6 +803,43 @@ fn pr_snapshot_has_open_pr_and_impl_harvest_refresh() -> anyhow::Result<()> {
     impl_no_pr.issue = 999;
     assert!(!snap2.has_open_pr_for_impl_harvest(&impl_no_pr, &[])?);
     assert_eq!(host.with_state(|s| s.list_open_prs_calls)?, 1);
+    Ok(())
+}
+
+#[test]
+fn an_expired_claim_is_judged_on_a_fresh_pr_list_and_waits_out_failed_lookups() -> anyhow::Result<()> {
+    use super::claim::{open_pr_reason, Expiry, ISSUE_CLOSED};
+    use crate::host::RepoHost;
+    let cfg = crate::config::RepoConfig::default();
+    let host = FakeHost::new();
+    let issue = host.create_issue("Claimed", "", &[])?.number;
+    let mut e = entry(IssueStage::Queued);
+    e.issue = issue;
+    e.pr_number = None;
+    let mut snap = super::PrSnapshot {
+        host: &host,
+        cfg: &cfg,
+        trusted_authors: &[],
+        prs: Vec::new(),
+        failed_lookups: std::collections::HashMap::new(),
+        refreshed_after_lanes: true,
+        pushed: Vec::new(),
+    };
+    assert_eq!(snap.expiry(&e, false)?, Expiry::Release);
+    host.with_state(|s| s.fail_get_issue.insert(issue))?;
+    assert!(snap.expiry(&e, false).is_err());
+    host.with_state(|s| s.fail_get_issue.clear())?;
+    host.with_state(|s| s.fail_list_prs = true)?;
+    assert!(snap.expiry(&e, false).is_err());
+    host.with_state(|s| s.fail_list_prs = false)?;
+
+    let late = host.create_pr("Late", &format!("Closes #{issue}"), "late", "staging")?;
+    assert_eq!(snap.expiry(&e, false)?, Expiry::Hold(open_pr_reason(&late)));
+    host.with_state(|s| s.prs.clear())?;
+    snap.prs.clear();
+    host.close_issue(issue)?;
+    assert_eq!(snap.expiry(&e, false)?, Expiry::Settle);
+    assert_eq!(snap.expiry(&e, true)?, Expiry::Hold(ISSUE_CLOSED.into()));
     Ok(())
 }
 
@@ -872,11 +950,11 @@ fn first_impl_candidate_and_default_branch_pr_matching() {
     foreign.number = 10;
     foreign.head_branch = "drover/issue-12".into();
     foreign.issue = Some(99);
-    assert!(super::match_default_branch_pr(&clean, &cfg, &[foreign.clone()], &[], "drover/issue-12").is_none());
+    assert!(super::match_default_branch_pr(&clean, &cfg, &[foreign.clone()], &[], "drover/issue-12", &[]).is_none());
     let mut mine = foreign;
     mine.issue = Some(12);
     assert_eq!(
-        super::match_default_branch_pr(&clean, &cfg, &[mine], &[], "drover/issue-12").map(|p| p.number),
+        super::match_default_branch_pr(&clean, &cfg, &[mine], &[], "drover/issue-12", &[]).map(|p| p.number),
         Some(10)
     );
 }
@@ -895,6 +973,7 @@ fn lane_ctx<'a>(
         store: crate::db::StoreAccess::Direct(store),
         accounts: crate::liveness::LaneAccounts::default(),
         slots: None,
+        trusted_authors: &[],
     }
 }
 
@@ -991,16 +1070,16 @@ fn heavy_tick_tracker_and_planned_matched_pr() {
     ext_pr.issue = Some(12);
     let q = entry(IssueStage::Queued);
     assert_eq!(
-        super::planned_matched_pr(&q, &cfg, &[def_pr.clone()], &[]).map(|p| p.number),
+        super::planned_matched_pr(&q, &cfg, &[def_pr.clone()], &[], &[]).map(|p| p.number),
         Some(11)
     );
-    assert!(super::planned_matched_pr(&q, &cfg, &[ext_pr.clone()], &[]).is_none());
-    assert!(super::planned_matched_pr(&q, &cfg, &[def_pr.clone(), ext_pr], &[]).is_none());
+    assert!(super::planned_matched_pr(&q, &cfg, &[ext_pr.clone()], &[], &[]).is_none());
+    assert!(super::planned_matched_pr(&q, &cfg, &[def_pr.clone(), ext_pr], &[], &[]).is_none());
     let mut unlinked_def = def_pr;
     unlinked_def.issue = None;
     unlinked_def.title = "plain".into();
     assert_eq!(
-        super::planned_matched_pr(&q, &cfg, &[unlinked_def], &[]).map(|p| p.number),
+        super::planned_matched_pr(&q, &cfg, &[unlinked_def], &[], &[]).map(|p| p.number),
         Some(11)
     );
 }
@@ -1079,6 +1158,7 @@ fn classify_heavy_case(
         done_issues: &empty_done,
         pr_facts: &empty_facts,
         pr_files: &small_files,
+        trusted_authors: &[],
         verify_enabled: false,
         in_flight,
         effective_cap: 2,
@@ -1867,9 +1947,11 @@ fn pr_body_howto_and_misc_harvest_helpers() -> anyhow::Result<()> {
     let mut snap = super::PrSnapshot {
         host: &host,
         cfg: &cfg,
+        trusted_authors: &[],
         prs: vec![pr],
         failed_lookups: std::collections::HashMap::new(),
         refreshed_after_lanes: true,
+        pushed: Vec::new(),
     };
     let mut tracked = entry(IssueStage::Impl);
     tracked.pr_number = Some(55);
@@ -1901,9 +1983,11 @@ fn harvest_impl_or_fix_clears_retry_only_for_impl_with_open_pr() -> anyhow::Resu
         let mut snap = super::PrSnapshot {
             host: &host,
             cfg: &cfg,
+            trusted_authors: &[],
             prs: vec![pr.clone()],
             failed_lookups: std::collections::HashMap::new(),
             refreshed_after_lanes: true,
+            pushed: Vec::new(),
         };
         let (mut report, mut asks) = (super::DriveReport::default(), Vec::new());
         super::harvest_impl_or_fix(
@@ -1951,9 +2035,11 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
         let mut snap = super::PrSnapshot {
             host: &host,
             cfg: &cfg,
+            trusted_authors: &[],
             prs: Vec::new(),
             failed_lookups: std::collections::HashMap::new(),
             refreshed_after_lanes: true,
+            pushed: Vec::new(),
         };
         let (mut report, mut asks) = (super::DriveReport::default(), Vec::new());
         super::harvest_missing_lane(
@@ -2046,5 +2132,132 @@ fn harvest_verify_hars_uses_speed_app_recipe_and_holds_public_findings_once() ->
         .any(|a| a.contains("held public security HAR finding")));
 
     drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
+    let mut main_pr = unowned_pr("Fixes #12");
+    main_pr.head_branch = "main".into();
+    assert!(match_pr_for_issue(12, &[main_pr.clone()]).is_none());
+
+    let mut master_pr = unowned_pr("Fixes #12");
+    master_pr.head_branch = "master".into();
+    assert!(match_pr_for_issue(12, &[master_pr]).is_none());
+
+    let mut staging_pr = unowned_pr("Fixes #12");
+    staging_pr.head_branch = "staging".into();
+    let entry = crate::model::QueueEntry {
+        repo: "demo".into(),
+        issue: 12,
+        position: 1,
+        stage: crate::model::IssueStage::Queued,
+        round: 0,
+        blocked_by: vec![],
+        lane: None,
+        pr_number: None,
+        pr_url: None,
+        pr_draft: false,
+        issue_url: None,
+        title: None,
+        head_sha: None,
+        failed_heads: vec![],
+        last_verdict: None,
+        waiting: None,
+        claimed_by: None,
+        claimed_until: None,
+        updated_at: 0,
+        workflow: crate::model::WorkflowState::default(),
+        batch: None,
+        checks_alone: None,
+    };
+    let cfg = crate::config::RepoConfig::default();
+    assert_eq!(
+        super::auto_adopt_candidates(&entry, &cfg, &[main_pr, staging_pr], &[]).len(),
+        0
+    );
+}
+
+fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
+    crate::model::CheckRunInfo {
+        name: name.into(),
+        state: crate::model::CheckState::Pass,
+        conclusion: Some("SUCCESS".into()),
+        details_url: None,
+    }
+}
+
+#[test]
+fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none() -> anyhow::Result<()> {
+    use crate::host::RepoHost;
+    let host = FakeHost::new();
+    let pr = host.create_pr("Fix #1", "Fixes #1", "drover/issue-1", "staging")?;
+    host.with_state(|s| {
+        s.check_runs
+            .insert(pr.head_sha.clone(), vec![check_run_pass("foreign/ci")])
+    })?;
+    let mut e = entry(IssueStage::Impl);
+    (e.issue, e.pr_number, e.pr_url, e.head_sha) =
+        (1, Some(pr.number), Some(pr.url.clone()), Some(pr.head_sha.clone()));
+    let local_cfg = crate::config::RepoConfig {
+        provider: crate::config::ProviderKind::Anvil,
+        check_cmd: Some("true".into()),
+        ..crate::config::RepoConfig::default()
+    };
+    let wt = StubWt(std::collections::HashMap::new());
+    assert_eq!(
+        super::pr_body::status(&local_cfg, &host, &wt, &e, &pr, false),
+        crate::model::CheckState::None
+    );
+
+    let gh_cfg = crate::config::RepoConfig {
+        provider: crate::config::ProviderKind::Github,
+        slug: "o/r".into(),
+        remote: crate::config::RemoteHostConfig {
+            required_checks: vec!["ci".into(), "lint".into()],
+            ..crate::config::RemoteHostConfig::default()
+        },
+        ..crate::config::RepoConfig::default()
+    };
+    let gh_host = FakeHost::new();
+    let gh_pr = gh_host.create_pr("Fix #2", "Fixes #2", "drover/issue-2", "staging")?;
+    assert_eq!(
+        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
+        crate::model::CheckState::Pending
+    );
+    gh_host.with_state(|s| {
+        s.check_runs.insert(
+            gh_pr.head_sha.clone(),
+            vec![check_run_pass("ci"), check_run_pass("lint")],
+        )
+    })?;
+    assert_eq!(
+        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
+        crate::model::CheckState::Pass
+    );
+    Ok(())
+}
+
+#[test]
+fn bug_337_a_refresh_keeps_waiting_for_a_pushed_head_until_the_host_shows_it() -> anyhow::Result<()> {
+    let host = FakeHost::new();
+    let cfg = crate::config::RepoConfig::default();
+    let pr = crate::host::RepoHost::create_pr(&host, "Fix", "Fixes #12", "drover/issue-12", "staging")?;
+    let mut snap = super::PrSnapshot {
+        host: &host,
+        cfg: &cfg,
+        trusted_authors: &[],
+        prs: vec![pr.clone()],
+        failed_lookups: std::collections::HashMap::new(),
+        refreshed_after_lanes: false,
+        pushed: vec![(pr.number, "b".repeat(40))],
+    };
+    for _ in 0..2 {
+        snap.refresh()?;
+        assert!(snap.lookup_tracked_pr(pr.number).is_err());
+    }
+    host.with_state(|s| s.prs.values_mut().for_each(|p| p.head_sha = "b".repeat(40)))?;
+    snap.refresh()?;
+    assert!(snap.lookup_tracked_pr(pr.number).is_ok() && snap.pushed.is_empty());
     Ok(())
 }
