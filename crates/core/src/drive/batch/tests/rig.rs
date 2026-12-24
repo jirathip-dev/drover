@@ -10,29 +10,15 @@ use crate::model::{
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
+pub(super) use crate::tests::test_git as git;
 use anyhow::{anyhow, ensure, Result};
 use drover_laws::merge::MayMerge;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(super) const GATE: &str = "! ls bad* 2>/dev/null";
-
-pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(args)
-        .current_dir(dir)
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
 
 #[derive(Default)]
 pub(super) struct Crash {
@@ -186,6 +172,10 @@ impl RepoHost for GitHost {
             answer
         })
     }
+    fn confirmed_merge_commit(&self, target: &PendingMerge) -> Result<Option<String>> {
+        ensure!(self.fake.get_pr(target.pr)?.state == "merged", "not merged");
+        git(&self.origin, &["rev-parse", &format!("refs/heads/{}", target.base)]).map(Some)
+    }
 }
 
 pub(super) struct Rig {
@@ -272,17 +262,20 @@ impl Rig {
     }
 
     pub(super) fn gate_wants_body(&mut self, text: &str) -> Result<()> {
+        let runs = self.dir.join("runs").display().to_string();
+        self.gate_script(&format!(
+            "#!/bin/sh\necho run >> '{runs}'\nwhile [ \"$1\" != --pr-body ]; do shift; done\ngrep -q '{text}' \"$2\"\n"
+        ))
+    }
+
+    pub(super) fn gate_script(&mut self, script: &str) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let run = crate::needs::path(crate::needs::Need::GatekeeperRun);
         let file = self.dir.join("src").join(run);
         std::fs::create_dir_all(file.parent().ok_or_else(|| anyhow!("no gate dir"))?)?;
         std::fs::write(&file, "")?;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
-        let runs = self.dir.join("runs").display().to_string();
-        let script = format!(
-            "#!/bin/sh\necho run >> '{runs}'\nwhile [ \"$1\" != --pr-body ]; do shift; done\ngrep -q '{text}' \"$2\"\n"
-        );
-        self.commit("origin/staging", "staging", run, &script)?;
+        self.commit("origin/staging", "staging", run, script)?;
         self.repo_mut()?.check_cmd = Some(crate::needs::gatekeeper_check_cmd());
         self.restart()
     }

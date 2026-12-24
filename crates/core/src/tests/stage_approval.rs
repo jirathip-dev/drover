@@ -1,11 +1,11 @@
-use super::{acted, answer_stage, demo_service, demo_service_with, finish, stage_ask};
+use super::{acted, answer_stage, demo_service, demo_service_with, entry, finish, stage_ask};
 use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
-use crate::model::{IssueStage, QueueEntry};
+use crate::model::IssueStage;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,13 +37,6 @@ fn tmpdir(name: &str) -> Result<PathBuf> {
 
 fn roles(items: &[&str]) -> Vec<String> {
     items.iter().map(ToString::to_string).collect()
-}
-
-fn entry(svc: &DroverService, issue: u64) -> Result<QueueEntry> {
-    svc.queue_list(Some("demo"), true)?
-        .into_iter()
-        .find(|e| e.issue == issue)
-        .ok_or_else(|| anyhow!("#{issue} not queued"))
 }
 
 fn last_prompt(lanes: &FakeLaneRunner, role: &str) -> Result<String> {

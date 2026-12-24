@@ -229,6 +229,11 @@ Strictly match an OPEN same-repo PR to an issue:
   round. The fix round clears `failed`.
 - `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
   and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+- `WorkflowState::failed_check` holds the gates the last official check of one PR failed and how many fix rounds in a row
+  failed it. A pass clears it, another PR starts over, and a round counts once however often its check is repeated.
+- `failed_gates` on `checks-fail` and `batch-checks-fail` comes from the Gatekeeper report of that run only. The old
+  report is removed before each run. A missing or unreadable report, or a failure outside the gates such as a ratchet,
+  gives an empty list and never changes the result.
 - Batch branches and PRs titled `MERGED via #` are never adopted, and are not listed as external PRs.
 
 - `Batch::good` and `Batch::bad` count members from the front: the first `good` passed together, the first `bad`
@@ -242,6 +247,17 @@ Strictly match an OPEN same-repo PR to an issue:
 - `BatchTree::push` — Refuses to move a branch that exists at another commit.
 - `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
 
+## [`crates/core/src/drive/stuck_merge.rs`](../crates/core/src/drive/stuck_merge.rs)
+
+- `WorkflowState::merge_retry` counts for one PR and head. An update Drover makes at that head moves it
+  to the new head with its count; at any other head it is ignored.
+- `unconfirmed` keeps `pending_merge`, so a merge that lands late is still credited to Drover. Before anything else
+  is sent, the PR is read from the host again.
+- `refresh` turns the next merge decision into the ordinary update, which owns the checks for local edits, conflicts
+  and fix rounds. A failed update clears it and is named in the reason.
+- A PR known to conflict is never sent to the host again. If its update fails too, the tries still run out.
+- `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged".
+
 ## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
 
 - A fix lane can exit in the middle of merging the integration branch. Only a known, interrupted Drover
@@ -250,6 +266,16 @@ Strictly match an OPEN same-repo PR to an issue:
   first. An editor may take the checkout after routing, and an update resets the branch, so it is checked
   again right before the update.
 - No live lane may work on the issue or inside its checkout. An unavailable lane list fails closed.
+- Edits outside the recorded conflict are listed in `UpdateConflict::extra` and in the `conflict-resumed` event.
+  They are never changed here. Dispatch accepts the listed files or fewer. An edit that arrives later is
+  recorded in a new `conflict-resumed` event before a lane starts, so the lane is always told about it.
+- `Unresumable` marks a merge or history that cannot be verified, or a PR head that moved after the merge started.
+  Only a person can move it on, so it opens an owner ask. Lane, store and preparation errors, and a queue entry
+  that changed during the drive, can clear by themselves and only wait.
+- A pending merge goes to recovery before any action that needs the checkout: fix, checks, review or verification.
+  Otherwise a moved head that already contains the integration tip would be refused on every drive with no ask.
+  A merge of the PR on the host does not need the checkout and is not held back.
+- An owner ask that is due stays an ask when the checkout blocks the update. It then includes the blocking reason.
 
 ## [`crates/core/src/drive/repair/dirty.rs`](../crates/core/src/drive/repair/dirty.rs)
 
@@ -266,6 +292,11 @@ Strictly match an OPEN same-repo PR to an issue:
   merge, since merge recovery would carry it along.
 - Interrupted-merge recovery rebuilds a merge only from a recorded conflict. An in-place recovery lane starts
   from local edits instead, so a merge it leaves behind cannot be verified and the issue waits.
+- After the owner answers an interrupted-merge ask, a checkout that still blocks the PR opens the ask again with
+  the reason, until a new lane starts or the issue is requeued. A live lane in the checkout only waits.
+- A fix lane that resumed an interrupted merge may push it and leave edits uncommitted. Its push moves the PR head, so
+  the edits no longer match a known fix and cannot return to a lane. When they block an update, checks or review, the
+  owner is asked and the files are named, whether they were there before the lane or not.
 - A checkout that is gone entirely is rebuilt from local `branch` in the bare mirror, which resets it, so that
   branch must not hold commits no remote has.
 - A clean checkout may still have a live editor or local commits, on its branch or a detached `HEAD`. Normal
@@ -351,8 +382,9 @@ Always processes all files in `dir` before returning any error so no raw HAR is 
 - A heavy command lease follows the process that builds. `WorktreeManager::run_checks_limited`,
   `run_check_command_leased` and `Lab::hold_lease` hand a duplicate of the locked lease file to the check or each
   ratchet measure, so the reservation lasts while it and its children run, even when drover exits first. A
-  manager or lab that starts no process ignores the lease. `process::run_group_stdout` and
-  `process::run_until` give their child the stdin they are handed: `/dev/null` or a lease the child must hold.
+  manager or lab that starts no process ignores the lease. `process::run_group_stdout`,
+  `process::run_until` and `process::run_holding` give their child the stdin they are handed: `/dev/null` or a lease
+  the child must hold.
 - `HeavySlots::bypass` — Why lane limits apply although `heavy_commands` is on, one line per shell and flag. Empty
   in command mode and when the setting is off. `Config::heavy_bypass` holds the same list in memory. It is never
   written to the config file.
@@ -404,6 +436,9 @@ Edit PR `pr_number` in one request: its title when `title` is given, its body wh
 given is not sent, so the host keeps it as it is.
 
 - `RepoHost::mark_pr_ready` — Mark a draft PR ready for review on the host.
+- `RepoHost::merge_commit` — The commit a PR landed as, or `None` when it has not merged or the host does not say.
+- `RepoHost::confirmed_merge_commit` — The commit a PR landed as, only when the host confirms that exact merge: same
+  repo, PR, head, branch and base. `None` otherwise. Only Anvil answers it.
 - `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
 
 ## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
@@ -427,6 +462,17 @@ given is not sent, so the host keeps it as it is.
   the local copy of the branch GitHub lists it under. With `nightly_tested_branch`, only `schedule` is trusted. A
   pull request from a fork can reuse the branch and workflow names.
   Without a local branch to compare with, nothing is filed.
+
+## [`crates/core/src/mirror_watch/intake.rs`](../crates/core/src/mirror_watch/intake.rs)
+
+- An intake ask has no `issue`: a GitHub number must never match an issue on the repo's own host, where an open
+  ask holds the queue entry. The ask and its `mirror-intake-asked` event are written in one transaction.
+- Issue text is kept in the ask's question only. Events, pass reports and parse errors never quote it.
+- `mirror-intake-copying` and `mirror-intake-commenting` are written before the outside call. A retry that finds
+  one looks for the earlier result first, by the marker line in a copy or by our own comment on GitHub.
+- The copy is made only from text whose digest matches the one the owner was asked about.
+- For a fix that landed in a batch, the commit comes from the event's `batch_pr`. The member PR never merges.
+- Every copied line is quoted and `<!--` is escaped, so outside text cannot forge a drover marker.
 
 ## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
 
@@ -469,6 +515,12 @@ projections such as `StatusSnapshot` to be served without deep-cloning every ele
   GitHub owner and repository names compare case-insensitively. Check the
   index for assume-unchanged, skip-worktree and unmerged entries because
   a clean status can conceal edits.
+- Carry a PR head's check to its merge commit only when both have the same full
+  Git tree ID. `outbound-same-tree` records `pr`, `checked_sha`, `merge_sha`,
+  `tree`, `passed` and `source_seq`, the event number of the check. The verdict
+  is read again at delivery, so a later failure of that head replaces a pass.
+  It is display evidence only and never a check on the merge commit.
+- `outbound-ci` events name the commit whose check they report in `checked_sha`.
 - Linux routes require a persistent database. In-memory fixtures can
   validate their configuration without dispatching work.
 
@@ -671,7 +723,12 @@ completes, errors, panics, or is never called).
 - `ShedRunner::map_terminal` — A turn that ended is a finished lane, even while Shed reports `running: <command>`
   for a process it left behind: a lazily started MCP server would otherwise hold the lane forever. An impl or fix
   lane is the exception. It stays live with `background` set for up to an hour after its turn ended, unless the
-  process is one of its configured MCP servers. The stall watch does not nudge it meanwhile: a new prompt makes
+  process is a helper: one of its configured MCP servers, or the git file watcher (`fsmonitor--daemon run`) that
+  Claude Code keeps for the whole session. Shed names one process only and cuts its command short, so Drover looks
+  the helper up in the lane's process tree and still holds the lane when anything else runs beside it. A process is
+  an MCP server only if it runs the configured program (directly, as a script, or through `npx` or `uvx`) with exactly
+  the configured arguments, so a command that only mentions them holds the lane. If the tree cannot be read, a lane
+  whose note does not name an MCP server is held. The stall watch does not nudge it meanwhile: a new prompt makes
   Shed count the running process as the agent's own and stop reporting it.
 
 - `LaneRunner::accounts` — `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
@@ -743,11 +800,32 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 **`UpdateOutcome::Updated`**
 
 A merge commit was pushed. The PR's new head and the files modified on both the PR and integration since their
-merge base (empty when the two sides changed disjoint files).
+merge base (empty when the two sides changed disjoint files). `rebuilt` names every file `resolve_cmd` changed or
+resolved, and is empty when the merge was clean.
 
 - `UpdateOutcome::UpToDate` — The branch already contains `origin/<integration>`.
 
-- `UpdateOutcome::Conflict` — The merge conflicted in these files and was aborted.
+- `UpdateOutcome::Conflict` — The merge conflicted in these files and was aborted. `refused` says why the result of
+  `resolve_cmd` was not used, and is `None` when the repo sets no command.
+
+- `UpdateOutcome::NoCapacity` — The merge conflicts and `resolve_cmd` found no free heavy command slot. The merge was not
+  started and is tried again on a later pass.
+
+- From before an update merge starts until it is pushed or undone, `drover-resolve` in the checkout's Git directory holds
+  the PR head. This also covers clean merges and repos without `resolve_cmd`. A file left by a stopped Drover is handled
+  on the next pass, before any lane starts. Drover resets the checkout to that head only when the PR branch is checked
+  out there with a merge pending, with one clean, unpushed merge commit on top, or clean at that head with an
+  `index.lock`. Otherwise it removes only the file.
+- Drover locks `drover-resolve` while it updates. `resolve_cmd` and the Git commands of the update inherit the lock, so
+  it lasts while any of them runs, even after Drover is killed. A pass that cannot take the lock keeps the file, changes
+  nothing and lets the PR wait. Once it has the lock, an `index.lock` in the checkout is stale and is removed with the
+  merge.
+- `resolve_cmd` gets the lock on standard error, moves it to file descriptor 9 and sends standard error to standard
+  output. The file is open for reading only, so output of a login profile cannot change it. Standard input stays free
+  for the heavy command lease.
+- `Prepared::stop` turns true when Drover shuts down. The running `resolve_cmd` is then stopped, the checkout is
+  restored and the PR waits with `update stopped with drover, starting over`. No new update starts, and a run that fails
+  during a shutdown never counts as refused.
 
 - Preparation re-lists lanes right before moving, repairing or creating a checkout. An unavailable Shed is
   not evidence of idleness, and a caller without a lane runner may prepare a healthy checkout but never

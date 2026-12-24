@@ -12,6 +12,23 @@ fn scratch(name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn is_running(pid: &str) -> Result<bool> {
+    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output()?;
+    let said = String::from_utf8_lossy(&ps.stderr);
+    anyhow::ensure!(said.trim().is_empty(), "ps could not look up {pid}: {}", said.trim());
+    let stat = String::from_utf8_lossy(&ps.stdout);
+    let stat = stat.trim();
+    Ok(!stat.is_empty() && !stat.starts_with('Z'))
+}
+
+pub(super) fn stops_soon(pid: &str) -> Result<bool> {
+    let stopped = lockfile::wait_within(Duration::from_secs(5), || is_running(pid).map(|on| (!on).then_some(())))?;
+    if stopped.is_none() {
+        drop(Command::new("kill").args(["-KILL", pid]).status());
+    }
+    Ok(stopped.is_some())
+}
+
 #[test]
 fn run_capture_returns_both_streams_and_status() -> Result<()> {
     let out = run_capture(
@@ -44,8 +61,7 @@ fn run_group_kills_background_children_when_the_child_exits() -> Result<()> {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
     let pid = std::fs::read_to_string(&pidfile)?.trim().to_string();
-    let alive = Command::new("kill").args(["-0", &pid]).status()?.success();
-    assert!(!alive, "background child {pid} outlived the group");
+    assert!(stops_soon(&pid)?, "background child {pid} outlived the group");
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }

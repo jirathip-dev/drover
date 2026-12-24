@@ -36,7 +36,7 @@ Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
 local bare clone path. Mirror sync skips a branch whose push receipt is current, and pushes again when the
 receipt is over a day old or the forge reported a different tip.
-The [outbound CI pilot](outbound-ci.md) documents exact-commit status publication and
+The [outbound CI pilot](outbound-ci.md) documents status publication for checked commits and
 the separate Linux runner. Both are disabled by default.
 
 ### Nightlies that test another branch
@@ -55,6 +55,33 @@ The `nightly` watch then reads only scheduled runs listed under `main` (or under
 branch) and reports them against `staging`. Manual runs and older runs listed under `staging` are ignored. Until
 the first scheduled run finishes, the watch reports `pending`. `GET /api/v1/jobs` shows the same runs. Set it
 together with the default branch switch. Without it, each mirrored branch reports the runs listed under it.
+
+## Issues from a GitHub mirror
+
+```toml
+[[repo.my-repo.mirror]]
+remote_url = "https://github.com/owner/my-repo.git"
+branch = "*"
+issue_intake = true          # default false: no GitHub issue is read
+issue_intake_max_asks = 5    # default: open asks about single issues, for this mirror
+```
+
+With `issue_intake` on, each mirror watch pass (`mirror_watch_secs`, or `drover mirror-watch` to run one now) does
+three things through the `gh` CLI:
+
+1. **Ask.** Each new open issue gets one `mirror-intake` ask with its title, author, link and a short quoted
+   excerpt. Pull requests are ignored. The options are `Copy` and `Skip`. Once `issue_intake_max_asks` of these are
+   open, all further issues share one ask, `Ask one by one` or `Skip all`. The first pass covers the issues that are
+   already open.
+2. **Copy.** The pass after you answer `Copy` files the issue on the repo's own host with the text quoted, a link
+   to the original and its author. It is not queued: use `drover queue add`. If the author edited the issue after
+   the ask, drover asks again.
+3. **Comment.** When the copy's PR has merged and GitHub shows that commit on a mirrored branch, drover posts one
+   comment on the GitHub issue with a link to the commit. It never closes the issue. A comment that contains one of
+   the repo's `private_names` or looks like a secret is refused, and the pass reports the error.
+
+A GitHub error is reported and changes nothing, so the next pass tries again. The events hold issue numbers, never
+the outside text. Agents see these asks without the text over MCP and in a lane's CLI, and can't answer them there.
 
 ## Check runners
 
@@ -114,6 +141,35 @@ until it ends, and only then can the check start again. The daemon does not wait
 remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
 now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
 
+## Light checks in fix lanes
+
+By default a fix lane runs the repo's full check before it finishes, and the official check then runs it again. A
+repo can leave the full run to the official check:
+
+```toml
+[repo.my-repo]
+light_fix_checks = true   # default false
+```
+
+A fix lane then runs, on the exact commit it pushed:
+
+1. Each gate that failed in the last official check, on its own.
+2. The core gates (`--pack core`), which take seconds and include `core/pr-body`.
+3. Tests related to its change, with the repo's own quick command if its instructions name one.
+
+**Two failed fix rounds in a row.** When the official check has failed on two fix rounds of the same PR with no pass
+in between, each later fix lane also runs the full check once, until the official check passes.
+
+**What does not change.** `drover/checks` on the exact commit still decides the merge, and a lane's own check never
+counts for it. A repo whose `check_cmd` does not start with `./.gatekeeper/run check` or `gatekeeper check` keeps the
+full check. A `DROVER_PRIVATE_NAMES=…` prefix that repeats the repo's `private_names` is fine.
+
+**Before you turn it on.** The official check reuses gate results from lanes, so without them it has more to run. Give
+the repo a [remote check runner](#check-runners) or more than one local slot first. Start with one repo and restart the
+daemon after the edit. For a few days compare its failure rate, fix rounds per PR and host load with the days before.
+`checks-fail` and `batch-checks-fail` events list the gates that failed in `failed_gates`, which is empty when no gate
+was named. Turn the setting off again if fix rounds rise.
+
 ## Event-driven drive
 
 `drover serve` runs a drive tick as soon as something happens, not only on the `--drive-secs` timer (which stays
@@ -158,6 +214,60 @@ no extra fetch. It never checks out a branch or changes a lane's index. A new he
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 
+## Conflicts in generated files
+
+Before a review, Drover merges the integration branch into a PR that is behind it (`update_before_review`). A conflict
+aborts that merge and starts a fix lane. When the conflict is only in generated files, a command of the repo can
+rebuild them instead:
+
+```toml
+[repo.my-repo]
+resolve_cmd = "node scripts/regen.mjs --resolve"   # unset (the default): every conflict goes to a fix lane
+resolve_timeout_secs = 300                         # default 300; a run past it counts as failed
+```
+
+The command runs with `sh -lc` in the PR's checkout, in the middle of the merge, with the same environment as the
+check. It must resolve and `git add` the files it owns, then exit 0. It must fail when a conflicted file is not one it
+can rebuild. It must not commit, abort the merge or switch branches.
+
+Drover commits the merge and pushes it only when all of this holds:
+
+- The command exited 0 in time, and no path is unmerged.
+- No conflict marker is left in the files that conflicted.
+- Nothing is left unstaged or untracked. Ignored files are fine.
+- Every other file the command changed was already changed by one side of the merge, or is marked `linguist-generated`
+  in `.gitattributes`. The marks are read from the merge as it was before the command ran.
+
+Otherwise Drover restores the checkout and starts the fix lane with the original list of conflicts. The
+`update-conflict` event then has the reason in `resolve_error`. After a rebuild, `pure-update` lists the files in
+`rebuilt`. The new commit needs its own check and review, like any other update.
+
+Drover does not check that each conflicted file is marked generated. If the command resolves a code file, Drover
+accepts it, so keep that refusal in the command.
+
+The run happens inside the drive pass, and other repos wait for it. Keep the command short. In a `heavy` repo it counts
+toward the build limit. With `heavy_commands` it takes one command slot. Drover first tests in memory whether the merge
+conflicts. If it does and no slot is free, the update waits for a later pass: the merge does not start and the pass
+does not wait. PRs that merge cleanly need no slot. With lane limits, updates of a repo that sets `resolve_cmd` wait
+while no check could start, and a run that finds the slots full uses one of the `max_heavy_checks` passes.
+
+A conflicted PR tries for a slot once per pass and does not queue for it, so commands that do queue can go first. On a
+host that stays full it can wait a long time, with `waiting for heavy command capacity` as its reason. It does not fall
+back to a fix lane, because that lane would need the same slots. Raise `max_heavy_in_flight` if this happens often.
+
+When Drover shuts down, it stops the command, restores the checkout and starts the update again after the restart. If
+Drover is killed instead, the command may still be running. The PR then waits, and no lane starts in its checkout, until
+the command and every process it started have ended. The reason names the lock file they hold. Drover has no time limit
+on such a run, so end it yourself if it hangs, and do not leave a background process behind from the command.
+
+After that, the next pass drops the unfinished merge, or a finished one it had not pushed, removes a leftover
+`index.lock` and starts again. It never drops a merge it did not start. Edits without a pending merge also stay, and
+Drover reports them as [unfinished edits](operations.md#unfinished-edits-before-an-update).
+
+Batches do not use the command. Their members are already reviewed, so a file rebuilt in the combined commit would land
+without a review. A member that conflicts drops out as before. Once the batch lands, that PR is updated on its own,
+where the command runs and the result is reviewed.
+
 ## Batches of reviewed pull requests
 
 When checks are the slow part, several reviewed PRs can share one check run and land together:
@@ -182,11 +292,12 @@ an unmet blocker, failed findings or a live lane, or when it needs a `[law]` or 
 while landing is paused.
 
 **Checking.** Drover merges the picked heads onto the current integration branch in the scratch worktree
-`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own
-path. A failed run is repeated at least once, or `ci_flaky_retries` times if that is higher. Until its checks end,
-a batch gets the check worker before any other PR of the repo, also between the steps of a split and while it pauses
-after a host error. Once a batch check runs or has finished a step, a PR outside the batch waits to merge too, since
-that merge would void the work. The base and every member are compared again right before each check starts.
+`<work_dir>/<repo>/batch` and runs the check command there once. A PR that conflicts drops out and keeps its own path,
+also with [`resolve_cmd`](#conflicts-in-generated-files) set. A failed run is repeated at least once, or
+`ci_flaky_retries` times if that is higher. Until its checks end, a batch gets the check worker before any other PR of
+the repo, also between the steps of a split and while it pauses after a host error. Once a batch check runs or has
+finished a step, a PR outside the batch waits to merge too, since that merge would void the work. The base and every
+member are compared again right before each check starts.
 
 **Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
 is posted on that commit only, never on a member's head. If the integration branch or a member changed since the
@@ -201,7 +312,8 @@ be recorded counts as a host error. The same batch is checked again after a paus
 doubles. After five host errors in a row its PRs are checked one by one.
 
 A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
-unconfirmed merge, is retried with the same pauses and the same limit. Each try records `batch-error`, and
+unconfirmed merge, is retried with the same pauses and the same limit. After an unconfirmed merge the pause is at
+least 10 minutes, since that merge may still be running. Each try records `batch-error`, and
 `drover waiting` shows the reason. After the fifth, Drover first asks whether the batch PR merged after all. If not,
 it retires the batch PR and branch, and each member lands alone.
 

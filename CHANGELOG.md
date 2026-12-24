@@ -8,6 +8,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `resolve_cmd` under `[repo.<name>]` rebuilds conflicting generated files when Drover merges the integration branch into
+  a PR, so those conflicts need no fix lane. Drover checks the result and falls back to the fix lane. Off by default (see
+  [configuration](docs/configuration.md#conflicts-in-generated-files), #310).
+- `light_fix_checks` under `[repo.<name>]` lets fix lanes of a Gatekeeper repo rerun only the failed gates, the core
+  gates and related tests, and leaves the full check to the official run. After two failed fix rounds in a row the
+  lane runs the full check once. Off by default. `checks-fail` events now list `failed_gates`. See
+  [light checks](docs/configuration.md#light-checks-in-fix-lanes) (#300).
+- The macOS binary of `build-<sha7>` and `v0.x.y` releases is signed with a Developer ID certificate (identifier
+  `drover`, hardened runtime) and notarized before `SHA256SUMS` is made. A failure publishes nothing. `staging`
+  prereleases stay unsigned (see [contributing](CONTRIBUTING.md#signing-the-macos-binary), #302).
+- Outbound CI can show a passing PR check on the squash merge that landed it, when both commits have the same Git
+  tree. The status says that the same files were checked before the merge. It is for display only and old merges are
+  not backfilled. See [squash merges with the same files](docs/outbound-ci.md#squash-merges-with-the-same-files) (#298).
+- A [workflow page](docs/workflow.md) shows how an issue becomes a merge and what each check is for. `drover workflow`
+  prints its main diagram, which a test keeps in step with the code (#296).
+- Set `issue_intake = true` on a GitHub mirror to get one owner ask per new GitHub issue. Approved issues are copied
+  to the repo's own host as quoted text, unqueued, and get one comment when the fix is on the mirror (#278).
 - `batch_max` under `[repo.<name>]` checks and lands several reviewed PRs together, with one check on their combined
   tree. A failed batch is split to find the PR that broke it, and only that PR gets a fix round. Off by default (see
   [configuration](docs/configuration.md#batches-of-reviewed-pull-requests), #294).
@@ -63,6 +80,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A finished impl or fix lane is no longer held for an hour by the git file watcher that Claude Code keeps running.
+  Drover now reads the lane's process tree, so a command that runs beside the watcher or an MCP server still holds the
+  lane (#328).
+- A merge that Anvil refuses or never confirms is no longer retried every minute. A refusal with HTTP 409 updates the PR
+  first, and a conflict goes to a fix lane. After an unconfirmed merge, Drover waits and looks whether the PR merged
+  before it sends another. After three tries the owner gets one ask. See
+  [reviewed merges](docs/operations.md#anvil-reviewed-merges) (#314).
+- `drover self-update` no longer fails on the first build with a new code signature. When launchd refuses the restart
+  with `OS_REASON_CODESIGNING`, the job is registered again from its own plist and checked once more. The two commands
+  for a [manual repair](docs/commands.md#services-and-self-update) are documented (#323).
+- An interrupted integration merge with edits outside the recorded conflict returns to a fix lane that is told which
+  files they are. If that merge or its history cannot be verified, or the PR head moved since it started, the owner is
+  now asked, and asked again if finished work is still not pushed after the answer. The owner is also asked, with the
+  file names, when that fix lane ends and leaves edits uncommitted. A merge left by an in-place recovery lane still
+  waits for someone to finish it. An unchanged update failure is recorded once instead of on every drive
+  (#305).
 - With `heavy_commands`, login and non-login zsh, bash and sh started from a lane now find the build wrappers after your
   own profile has run. Drover checks each shell first. If one bypasses the wrappers, lane limits stay in effect and
   the reason is reported once. `heavy_shells` sets which shells to check. `drover heavy status` shows when the config file

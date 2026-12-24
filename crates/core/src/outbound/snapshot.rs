@@ -31,7 +31,7 @@ fn eligible(cfg: &RepoConfig) -> Result<()> {
     Ok(())
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .args([
             "--no-optional-locks",

@@ -1,4 +1,5 @@
 use super::Store;
+use crate::outbound::SameTree;
 use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
@@ -13,16 +14,23 @@ pub(crate) struct MirrorTip<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Check {
+    pub seq: i64,
+    pub passed: bool,
+    pub head: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Delivery {
     pub repo: String,
     pub destination: String,
     pub sha: String,
-    pub check: Option<(i64, bool)>,
+    pub check: Option<Check>,
 }
 
 impl Delivery {
     fn seq(&self) -> i64 {
-        self.check.map_or(0, |c| c.0)
+        self.check.as_ref().map_or(0, |c| c.seq)
     }
 
     fn event(&self, db: &Store, phase: &str, id: Option<u64>, passed: Option<bool>, url: Option<&str>) -> Result<()> {
@@ -33,7 +41,8 @@ impl Delivery {
             "daemon",
             &json!({
                 "operation":if self.check.is_some(){"drover/checks"}else{"linux-compat"},
-                "sha":self.sha,"phase":phase,"source_seq":self.seq(),"run_id":id,"passed":passed,"log_url":url
+                "sha":self.sha,"phase":phase,"source_seq":self.seq(),
+                "checked_sha":self.check.as_ref().map(|c| &c.head),"run_id":id,"passed":passed,"log_url":url
             }),
         )?;
         Ok(())
@@ -67,7 +76,65 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn checked_event(&self, repo: &str, sha: &str) -> Result<Option<(i64, bool)>> {
+    pub(crate) fn checked_event(&self, repo: &str, sha: &str) -> Result<Option<Check>> {
+        let own = self.own_check(repo, sha)?;
+        if own.is_some() {
+            return Ok(own);
+        }
+        let source = self
+            .conn
+            .query_row(
+                "SELECT json_extract(data,'$.pr'),json_extract(data,'$.checked_sha')
+                 FROM events WHERE repo=?1 AND kind='outbound-same-tree' AND json_extract(data,'$.merge_sha')=?2
+                 ORDER BY seq DESC LIMIT 1",
+                params![repo, sha],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        match source {
+            Some((pr, head)) => self.pr_check(repo, pr, &head),
+            None => Ok(None),
+        }
+    }
+
+    fn pr_check(&self, repo: &str, pr: u64, head: &str) -> Result<Option<Check>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq,kind IN ('checks-pass','batch-checks-pass') FROM events
+                 WHERE repo=?1 AND kind IN ('checks-pass','checks-fail','batch-checks-pass','batch-checks-fail')
+                 AND json_extract(data,'$.head_sha')=?2 AND (
+                    (kind IN ('checks-pass','checks-fail') AND issue IS NOT NULL AND json_extract(data,'$.pr')=?3)
+                    OR (kind IN ('batch-checks-pass','batch-checks-fail') AND issue IS NULL))
+                 ORDER BY seq DESC LIMIT 1",
+                params![repo, head, pr],
+                |r| {
+                    Ok(Check {
+                        seq: r.get(0)?,
+                        passed: r.get(1)?,
+                        head: head.into(),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn record_same_tree(&self, repo: &str, issue: Option<u64>, actor: &str, same: &SameTree) -> Result<()> {
+        let Some(check) = self.pr_check(repo, same.pr, &same.checked)?.filter(|c| c.passed) else {
+            return Ok(());
+        };
+        self.append_event(
+            repo,
+            issue,
+            "outbound-same-tree",
+            actor,
+            &json!({"pr":same.pr,"checked_sha":same.checked,"merge_sha":same.merge,"tree":same.tree,
+                "passed":check.passed,"source_seq":check.seq}),
+        )?;
+        Ok(())
+    }
+
+    fn own_check(&self, repo: &str, sha: &str) -> Result<Option<Check>> {
         Ok(self
             .conn
             .query_row(
@@ -82,7 +149,13 @@ impl Store {
                     AND json_extract(data,'$.base_sha')<>?2))
              ORDER BY seq DESC LIMIT 1",
                 params![repo, sha],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(Check {
+                        seq: r.get(0)?,
+                        passed: r.get(1)?,
+                        head: sha.into(),
+                    })
+                },
             )
             .optional()?)
     }
@@ -110,8 +183,8 @@ impl Store {
     }
 
     pub(crate) fn can_send(&self, d: &Delivery, now: i64, limit: u8) -> Result<bool> {
-        if let Some((seq, passed)) = d.check {
-            if seq <= 0 || self.checked_event(&d.repo, &d.sha)? != d.check {
+        if let Some(check) = &d.check {
+            if check.seq <= 0 || self.checked_event(&d.repo, &d.sha)? != d.check {
                 return Ok(false);
             }
             let last = self
@@ -123,7 +196,9 @@ impl Store {
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
                 )
                 .optional()?;
-            return Ok(last.is_none_or(|(prev, state, result)| prev < seq && state == "done" && passed != result));
+            return Ok(
+                last.is_none_or(|(prev, state, result)| prev < check.seq && state == "done" && check.passed != result)
+            );
         }
         if limit == 0 || self.active_linux(&d.repo)?.is_some() {
             return Ok(false);
@@ -150,7 +225,14 @@ impl Store {
             db.conn.execute(
                 "INSERT INTO outbound_ci(repo,destination,sha,source_seq,started,state,passed)
                 VALUES(?1,?2,?3,?4,?5,'reserved',?6)",
-                params![d.repo, d.destination, d.sha, d.seq(), now, d.check.map(|c| c.1)],
+                params![
+                    d.repo,
+                    d.destination,
+                    d.sha,
+                    d.seq(),
+                    now,
+                    d.check.as_ref().map(|c| c.passed)
+                ],
             )?;
             d.event(db, "reserved", None, None, None)?;
             Ok(true)
@@ -167,7 +249,7 @@ impl Store {
                 params![phase, id, d.repo, d.destination, d.sha, d.seq()],
             )?;
             ensure!(n == 1, "unexpected delivery acknowledgement");
-            d.event(db, phase, Some(id), d.check.map(|c| c.1), log_url)
+            d.event(db, phase, Some(id), d.check.as_ref().map(|c| c.passed), log_url)
         })
     }
 

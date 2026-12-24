@@ -1,4 +1,4 @@
-use super::finish;
+use super::{finish, set_pr_head};
 use crate::amend::OWNER_NOTES_KEY;
 use crate::config::{Config, ProviderKind, PushConfig, RepoConfig, WebhookConfig};
 use crate::db::Store;

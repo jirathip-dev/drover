@@ -43,6 +43,9 @@ run with the owner's shell, credentials and git identity. Know what it does and 
 
 - Lanes are agents with a shell in a per-issue worktree. Treat an issue body, a PR comment and a repo's
   `.drover/` files as instructions to an agent, and attach only repos you trust.
+- With `issue_intake`, text from public GitHub issues reaches a lane only after the owner approved a copy, and the
+  copy marks it as quoted from outside. Until then agents see the ask without its text over MCP and in a lane's
+  CLI. The local HTTP API has no caller identity, so a lane that calls it directly is not stopped.
 - Claude lanes get only the MCP servers listed in the repo's `mcp`, never the owner's global ones.
 - Host tokens are read from `token_file` paths, not stored in `drover.toml`. Words in a repo's `private_names` are
   passed to its checks as `$DROVER_PRIVATE_NAMES` and scrubbed from stored lane logs.

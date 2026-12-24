@@ -106,8 +106,8 @@ pub(crate) fn jobs(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Vec<Job>
     Ok(jobs)
 }
 
-pub(crate) fn serve_service(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Service> {
-    Ok(Service::new(serve_job(cfg, cfg_path, exe)?, &Env::host()?))
+pub(crate) fn serve_service(env: &Env, cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Service> {
+    Ok(Service::new(serve_job(cfg, cfg_path, exe)?, env))
 }
 
 fn files_word(f: Files) -> &'static str {
@@ -180,7 +180,7 @@ pub fn install(cfg: &Config, cfg_path: &Path, exe: &Path, force: bool) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::BackupConfig;
     use farrier_service::{Platform, Runner};
@@ -223,17 +223,20 @@ mod tests {
                 _ => (true, String::new()),
             })
         };
-        let env = Env {
+        (launchd_env(home, Runner(Arc::new(run))), calls)
+    }
+
+    pub(crate) fn launchd_env(home: &Path, runner: Runner) -> Env {
+        Env {
             platform: Platform::Launchd,
             home: home.to_path_buf(),
             config_home: home.join(".config"),
             uid: 501,
             tools: "/usr/bin:/bin".into(),
             backoff: Duration::ZERO,
-            runner: Some(Runner(Arc::new(run))),
+            runner: Some(runner),
             limit: Duration::from_secs(5),
-        };
-        (env, calls)
+        }
     }
 
     fn cfg(home: &Path, backup: bool) -> Config {

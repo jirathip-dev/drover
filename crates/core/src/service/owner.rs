@@ -5,6 +5,7 @@ use crate::host::anvil::owner::{valid_oid, OwnerPr};
 use crate::host::anvil::AnvilHost;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
+use crate::outbound::SameTree;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -146,6 +147,7 @@ impl OwnerMerge {
         &self,
         s: &Store,
         prepared: &Ready,
+        same: Option<&SameTree>,
         mut data: Value,
         merged: &OwnerPr,
         reconciled: bool,
@@ -170,6 +172,9 @@ impl OwnerMerge {
             fields.insert("title".into(), json!(e.title));
             fields.insert("labels".into(), json!(prepared.issue.labels));
             self.event(s, "merged", &data)?;
+            if let Some(same) = same {
+                s.record_same_tree(&self.repo, Some(self.issue), self.operator(), same)?;
+            }
             crate::ratchet::store::on_merge(
                 s,
                 &self.repo,
@@ -284,7 +289,7 @@ impl DroverService {
                 follow_up: Vec::new(),
             });
         }
-        let (mut entry, merge_sha, reconciled) = self.confirm_owner_merge(&host, r, &ready, &data)?;
+        let (mut entry, merge_sha, reconciled) = self.confirm_owner_merge(cfg, &host, r, &ready, &data)?;
         self.invalidate_open_prs_cache(&r.repo);
         drop(drive_guard);
         let follow_up = self.owner_follow_up(cfg, &host, r, &mut entry)?;
@@ -301,6 +306,7 @@ impl DroverService {
 
     fn confirm_owner_merge(
         &self,
+        cfg: &RepoConfig,
         host: &AnvilHost,
         r: &OwnerMerge,
         ready: &Ready,
@@ -315,7 +321,12 @@ impl DroverService {
                 merged.head_branch == ready.pr.head_branch,
                 "branch mismatch in Anvil receipt"
             );
-            let entry = self.with_store(|s| r.commit_result(s, ready, data.clone(), &merged, reconciled))?;
+            let same = merged
+                .merge_sha
+                .as_deref()
+                .and_then(|sha| SameTree::compare(cfg, r.pr, &r.head, sha));
+            let entry =
+                self.with_store(|s| r.commit_result(s, ready, same.as_ref(), data.clone(), &merged, reconciled))?;
             Ok((entry, merged.merge_sha, reconciled))
         });
         match result {

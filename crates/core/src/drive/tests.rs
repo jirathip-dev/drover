@@ -121,10 +121,8 @@ fn a_diff_excerpt_is_the_prs_diff() {
 
 #[test]
 fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Result<()> {
-    use super::LaneCtx;
     use crate::config::RepoConfig;
     use crate::db::Store;
-    use crate::liveness::LaneAccounts;
     use crate::shed::FakeLaneRunner;
     use std::path::PathBuf;
 
@@ -139,15 +137,7 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
             };
             let lanes = FakeLaneRunner::new();
             let store = Store::open_memory()?;
-            let ctx = LaneCtx {
-                repo_name: "demo",
-                cfg: &cfg,
-                lanes: &lanes,
-                host_tools: &[],
-                policy_file: None,
-                store: crate::db::StoreAccess::Direct(&store),
-                accounts: LaneAccounts::default(),
-            };
+            let ctx = lane_ctx(&cfg, &lanes, &store);
             ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), false)?;
             ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), true)?;
             let spawned = lanes.with_state(|s| s.spawned.clone())?;
@@ -256,6 +246,7 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         policy_file: Some(&policy),
         store: crate::db::StoreAccess::Direct(&store),
         accounts: LaneAccounts::default(),
+        slots: None,
     };
     let text = ctx.conventions("impl", &root);
     drop(std::fs::remove_dir_all(&root));
@@ -380,7 +371,9 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
             );
         }
     }
-    let handoff = super::fix_handoff("drover/issue-155", "staging");
+    let cfg = crate::config::RepoConfig::default();
+    let queued = entry(IssueStage::Fix);
+    let handoff = super::fix_check::handoff(&cfg, &queued, 1, "drover/issue-155", std::path::Path::new("/nowhere"));
     let gk_check = crate::needs::gatekeeper_check_cmd();
     let pr_body_flag = format!("--pr-body {}", crate::needs::path(crate::needs::Need::PrBody));
     for required in [
@@ -394,6 +387,68 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
     ] {
         assert!(handoff.contains(required), "missing {required} in {handoff}");
     }
+}
+
+fn light_handoff(check_cmd: &str, light: bool, queued: &QueueEntry) -> String {
+    let cfg = crate::config::RepoConfig {
+        check_cmd: Some(check_cmd.into()),
+        light_fix_checks: light,
+        ..Default::default()
+    };
+    super::fix_check::handoff(&cfg, queued, 7, "drover/issue-12", std::path::Path::new("/nowhere"))
+}
+
+#[test]
+fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
+    let wrapper = &crate::needs::gatekeeper_check_cmd();
+    let body = crate::needs::path(crate::needs::Need::PrBody);
+    let full = format!("{wrapper} --base origin/staging");
+    let mut queued = entry(IssueStage::Fix);
+    let off = light_handoff(wrapper, false, &queued);
+    assert!(off.contains(&full) && !off.contains("--pack core"), "{off}");
+    assert_eq!(light_handoff("just check", true, &queued), off, "no Gatekeeper");
+
+    let unnamed = light_handoff(wrapper, true, &queued);
+    assert!(unnamed.contains("No failed gate is on record"), "{unnamed}");
+    assert!(!unnamed.contains("--gate"), "{unnamed}");
+
+    let gates = ["core/pr-body".to_string(), "rust/test".to_string()];
+    queued.workflow.record_failed_check(7, 1, &gates);
+    assert_eq!(light_handoff(wrapper, false, &queued), off, "setting off");
+    let named = light_handoff(wrapper, true, &queued);
+    for tool in ["core/pr-body", "rust/test"].map(|g| format!("{wrapper} --gate '{g}' --base origin/staging")) {
+        assert!(named.contains(&tool), "missing {tool} in {named}");
+    }
+    for light in [&unnamed, &named] {
+        assert!(light.contains(&format!("{wrapper} --pack core --base origin/staging --pr-body {body}")));
+        assert!(light.contains("Tests related to your change") && light.contains(super::FINISH_TURN));
+        assert!(!light.contains(&full), "{light}");
+    }
+    assert!(light_handoff("gatekeeper check", true, &queued).contains("HEAD) gatekeeper check --pack core"));
+}
+
+#[test]
+fn the_full_check_returns_after_two_failed_fix_rounds_in_a_row() {
+    let wrapper = crate::needs::gatekeeper_check_cmd();
+    let ask = format!("run the full check once: `GATEKEEPER_HEAD=$(git rev-parse HEAD) {wrapper} --base");
+    let asks_full = |queued: &QueueEntry| light_handoff(&wrapper, true, queued).contains(&ask);
+    let mut queued = entry(IssueStage::Fix);
+    let steps = [(0, false), (1, false), (1, false), (2, true), (3, true)];
+    let mut last = 0;
+    for (round, full) in steps {
+        if round != last {
+            queued.workflow.start_fix_round();
+        }
+        last = round;
+        queued.workflow.record_failed_check(7, round, &[]);
+        assert_eq!(asks_full(&queued), full, "round {round}");
+    }
+    queued.workflow.start_fix_round();
+    queued.workflow.record_failed_check(8, 1, &[]);
+    assert!(!asks_full(&queued), "another PR's failures do not count");
+    queued.workflow.start_fix_round();
+    queued.workflow.record_failed_check(7, 1, &[]);
+    assert!(!asks_full(&queued), "a new PR starts over");
 }
 
 #[test]
@@ -824,11 +879,27 @@ fn first_impl_candidate_and_default_branch_pr_matching() {
     );
 }
 
+fn lane_ctx<'a>(
+    cfg: &'a crate::config::RepoConfig,
+    lanes: &'a crate::shed::FakeLaneRunner,
+    store: &'a crate::db::Store,
+) -> super::LaneCtx<'a> {
+    super::LaneCtx {
+        repo_name: "demo",
+        cfg,
+        lanes,
+        host_tools: &[],
+        policy_file: None,
+        store: crate::db::StoreAccess::Direct(store),
+        accounts: crate::liveness::LaneAccounts::default(),
+        slots: None,
+    }
+}
+
 #[test]
 fn resolve_first_impl_adoption_honors_ready_flag() -> anyhow::Result<()> {
     use crate::config::RepoConfig;
-    use crate::db::{ExpectedPrState, Store, StoreAccess};
-    use crate::liveness::LaneAccounts;
+    use crate::db::{ExpectedPrState, Store};
     use crate::shed::FakeLaneRunner;
 
     let cfg = RepoConfig::default();
@@ -836,15 +907,7 @@ fn resolve_first_impl_adoption_honors_ready_flag() -> anyhow::Result<()> {
     store.queue_add("demo", 12, None, None, "t")?;
     let mut e = store.queue_get("demo", 12)?.unwrap();
     let lanes = FakeLaneRunner::new();
-    let ctx = super::LaneCtx {
-        repo_name: "demo",
-        cfg: &cfg,
-        lanes: &lanes,
-        host_tools: &[],
-        policy_file: None,
-        store: StoreAccess::Direct(&store),
-        accounts: LaneAccounts::default(),
-    };
+    let ctx = lane_ctx(&cfg, &lanes, &store);
     let mut ext = unowned_pr("ext");
     ext.number = 70;
     ext.head_branch = "feat/ext-12".into();
@@ -1117,6 +1180,7 @@ fn sync_matched_pr_metadata_invalidation_rules() {
     e.workflow.update_conflict = Some(UpdateConflict {
         head: sha1.clone(),
         files: vec!["a.rs".into()],
+        extra: Vec::new(),
     });
     record_findings(&mut e, Some(&sha1), "note");
 
@@ -1717,22 +1781,14 @@ fn lane_blocks_worktree_repair_truth_table() {
 
 #[test]
 fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result<()> {
-    use crate::db::{ExpectedPrState, Store, StoreAccess};
+    use crate::db::{ExpectedPrState, Store};
     use crate::shed::FakeLaneRunner;
     use std::collections::HashSet;
 
     let tmp = std::env::temp_dir().join(format!("drover-claim-har-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
     let (cfg, store, lanes) = (minimal_drive_cfg(), Store::open_memory()?, FakeLaneRunner::new());
-    let lctx = super::LaneCtx {
-        repo_name: "demo",
-        cfg: &cfg,
-        store: StoreAccess::Direct(&store),
-        lanes: &lanes,
-        host_tools: &[],
-        policy_file: None,
-        accounts: crate::liveness::LaneAccounts::default(),
-    };
+    let lctx = lane_ctx(&cfg, &lanes, &store);
     for (issue, role, target, expect_exists) in [
         (1, "verify", IssueStage::Verify, false),
         (2, "impl", IssueStage::Impl, true),

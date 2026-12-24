@@ -111,3 +111,53 @@ fn a_body_left_after_the_recheck_passed_is_not_published_unchecked() -> Result<(
     assert_eq!(rig.member_pr(issue)?.body, checked);
     Ok(())
 }
+
+#[test]
+fn a_fix_lane_gets_the_failed_gates_and_the_full_check_after_two_failed_rounds() -> Result<()> {
+    let mut rig = anvil(None, "false")?;
+    let red = r#"{"jobs":[{"gates":[{"id":"core/pin","outcome":{"passed":{}}},{"id":"rust/test","outcome":{"failed":{"exit":1}}},
+        {"id":"rust/deep","outcome":"over-budget"},{"id":"x'; y","outcome":{"failed":{}}},{"id":"local/acme","outcome":{"failed":{}}}]}]}"#;
+    let report = rig.dir.join("report.json");
+    std::fs::write(&report, red)?;
+    let repo = rig.repo_mut()?;
+    (repo.light_fix_checks, repo.max_rounds) = (true, 5);
+    repo.private_names = vec!["acme".into()];
+    rig.commit("origin/staging", "staging", ".gitignore", "target/\n")?;
+    rig.gate_script(&format!(
+        "#!/bin/sh\nmkdir -p target/gatekeeper\ncp '{}' target/gatekeeper/report.json\nexit 1\n",
+        report.display()
+    ))?;
+    let issue = rig.reviewed("a.txt", "a")?;
+    let branch = format!("drover/issue-{issue}");
+    let mut seen = Vec::new();
+    for round in 1..=3 {
+        rig.drive_times(2)?;
+        assert_eq!(rig.entry(issue)?.round, round);
+        let events = rig.events()?;
+        let fail = events
+            .iter()
+            .rfind(|e| e.kind == "checks-fail")
+            .map(|e| e.data["failed_gates"].clone());
+        let prompt = rig
+            .lanes
+            .with_state(|s| s.spawned.last().map_or_default(|l| l.prompt.clone()))?;
+        let named = ["rust/deep", "rust/test"].map(|g| prompt.contains(&format!("--gate '{g}' --base")));
+        seen.push((fail, named, prompt.contains("run the full check once")));
+        if round == 2 {
+            std::fs::remove_file(&report)?;
+        }
+        rig.commit(&format!("origin/{branch}"), &branch, &format!("fix-{round}"), "x")?;
+        end_lanes(&rig)?;
+    }
+    let both = Some(serde_json::json!(["rust/deep", "rust/test"]));
+    let none = Some(serde_json::json!([]));
+    assert_eq!(
+        seen,
+        [
+            (both.clone(), [true; 2], false),
+            (both, [true; 2], false),
+            (none, [false; 2], true)
+        ]
+    );
+    Ok(())
+}

@@ -62,14 +62,12 @@ fn unique_temp_db(label: &str) -> std::path::PathBuf {
 }
 
 fn projection_service(cfg: Config, store: Store) -> DroverService {
-    let host = FakeHost::new();
-    DroverService::with_components(
-        cfg,
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
-    )
+    projection_service_on(cfg, store, &FakeHost::new())
+}
+
+fn projection_service_on(cfg: Config, store: Store, host: &FakeHost) -> DroverService {
+    let (lanes, trees) = (FakeLaneRunner::new(), DummyWorktree { checks_ok: true });
+    super::service_on(cfg, store, Arc::new(lanes), Arc::new(trees), host)
 }
 
 #[test]
@@ -164,7 +162,6 @@ fn status_projection_invalidates_across_connections_on_file_backed_db() -> Resul
 #[test]
 fn status_projection_invalidates_on_config_open_prs_and_done_hours() -> Result<()> {
     let host = FakeHost::new();
-    let host_for_factory = host.clone();
     let cfg = make_config(&["alpha"]);
     let store = Store::open_memory()?;
     let mut merged = make_entry("alpha", 7, IssueStage::Merged);
@@ -172,13 +169,7 @@ fn status_projection_invalidates_on_config_open_prs_and_done_hours() -> Result<(
     store.queue_upsert(&merged)?;
     store.append_event("alpha", Some(7), "merged", "bot", &serde_json::json!({"pr": 70}))?;
 
-    let svc = DroverService::with_components(
-        cfg,
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(cfg, store, &host);
 
     let with_24h = svc.status_with_done_hours(24)?;
     assert_eq!(with_24h.recent_done.len(), 1);
@@ -195,17 +186,8 @@ fn status_projection_invalidates_on_config_open_prs_and_done_hours() -> Result<(
     let names: Vec<&str> = after_replace.repos.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["alpha", "gamma"]);
 
-    let svc_no_cache = DroverService::with_components(
-        make_config(&["alpha"]),
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new({
-            let h = host.clone();
-            move |_| Ok(Box::new(h.clone()))
-        }),
-    )
-    .with_open_prs_cache_ttl_for_test(Duration::ZERO);
+    let svc_no_cache = projection_service_on(make_config(&["alpha"]), Store::open_memory()?, &host)
+        .with_open_prs_cache_ttl_for_test(Duration::ZERO);
     let before = svc_no_cache.status()?;
     assert!(before.repos.first().is_some_and(|r| r.external_prs.is_empty()));
     let _ = host.create_pr("External PR", "", "feat/ext", "staging")?;
@@ -225,14 +207,7 @@ fn shared_slice_json_round_trip_matches_vec() -> Result<()> {
     let decoded: SharedSlice<u64> = serde_json::from_str(&shared_json)?;
     assert_eq!(decoded, shared);
 
-    let host = FakeHost::new();
-    let svc = DroverService::with_components(
-        make_config(&["alpha"]),
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
-    );
+    let svc = projection_service(make_config(&["alpha"]), Store::open_memory()?);
     let snap = svc.status()?;
     let encoded = serde_json::to_string(&snap)?;
     let decoded_snap: StatusSnapshot = serde_json::from_str(&encoded)?;
@@ -303,7 +278,6 @@ fn drive_unblocks_sole_blocked_issue_when_blocker_is_merged() -> Result<()> {
     let host = FakeHost::new();
     let i1 = host.create_issue("Blocker", "body", &[])?;
     let i2 = host.create_issue("Dependent", "body", &[])?;
-    let host_for_factory = host.clone();
 
     let store = Store::open_memory()?;
     store.queue_upsert(&make_entry("alpha", i1.number, IssueStage::Merged))?;
@@ -311,13 +285,7 @@ fn drive_unblocks_sole_blocked_issue_when_blocker_is_merged() -> Result<()> {
     dep.blocked_by = vec![i1.number];
     store.queue_upsert(&dep)?;
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha"]),
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha"]), store, &host);
 
     let reports = svc.drive_now(Some("alpha"), "bot")?;
     assert_eq!(reports.len(), 1);
@@ -335,7 +303,6 @@ fn drive_unblocks_sole_blocked_issue_when_blocker_is_merged() -> Result<()> {
 fn drive_idle_fast_path_reports_cap_and_populates_open_prs_cache() -> Result<()> {
     let host = FakeHost::new();
     let _ = host.create_pr("External PR", "", "feat/ext", "staging")?;
-    let host_for_factory = host.clone();
 
     let store = Store::open_memory()?;
     store.queue_upsert(&make_entry("alpha", 1, IssueStage::Merged))?;
@@ -344,13 +311,7 @@ fn drive_idle_fast_path_reports_cap_and_populates_open_prs_cache() -> Result<()>
     if let Some(rcfg) = cfg.repo.get_mut("alpha") {
         rcfg.max_in_flight = 3;
     }
-    let svc = DroverService::with_components(
-        cfg,
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(cfg, store, &host);
 
     let reports = svc.drive_now(Some("alpha"), "bot")?;
     let rep = reports.first().ok_or_else(|| anyhow!("missing drive report"))?;
@@ -376,15 +337,8 @@ fn write_through_queue_mutations_avoid_rebuilds_and_match_fresh() -> Result<()> 
     let i1 = host.create_issue("First", "body", &[])?;
     let i2 = host.create_issue("Second", "body", &[])?;
     let i3 = host.create_issue("Spike", "body", &[])?;
-    let host_for_factory = host.clone();
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha", "beta"]),
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha", "beta"]), Store::open_memory()?, &host);
 
     assert!(svc.status()?.queue_items.is_empty());
     assert_eq!(svc.status_projection_rebuilds(), 1);
@@ -422,15 +376,8 @@ fn write_through_queue_mutations_avoid_rebuilds_and_match_fresh() -> Result<()> 
 fn write_through_ask_and_event_mutations_avoid_rebuilds_and_match_fresh() -> Result<()> {
     let host = FakeHost::new();
     let i1 = host.create_issue("First", "body", &[])?;
-    let host_for_factory = host.clone();
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha", "beta"]),
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha", "beta"]), Store::open_memory()?, &host);
 
     let _ = svc.status()?;
     assert_eq!(svc.status_projection_rebuilds(), 1);
@@ -478,15 +425,8 @@ fn file_backed_write_through_and_external_writer_soundness() -> Result<()> {
     let db_path = unique_temp_db("write-through-wal");
     let host = FakeHost::new();
     let i1 = host.create_issue("First", "body", &[])?;
-    let host_for_factory = host.clone();
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha"]),
-        Store::open(&db_path)?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha"]), Store::open(&db_path)?, &host);
 
     let _ = svc.status()?;
     assert_eq!(svc.status_projection_rebuilds(), 1);
@@ -534,13 +474,7 @@ fn merged_event_falls_back_to_rebuild_and_updates_recent_done() -> Result<()> {
     entry.pr_number = Some(70);
     store.queue_upsert(&entry)?;
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha"]),
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha"]), store, &host);
 
     let before = svc.status()?;
     assert_eq!(svc.status_projection_rebuilds(), 1);
@@ -558,15 +492,8 @@ fn merged_event_falls_back_to_rebuild_and_updates_recent_done() -> Result<()> {
 fn status_json_reuses_bytes_splices_now_and_invalidates_on_mutation() -> Result<()> {
     let host = FakeHost::new();
     let i1 = host.create_issue("JSON cached", "body", &[])?;
-    let host_for_factory = host.clone();
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha"]),
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha"]), Store::open_memory()?, &host);
 
     let b1 = svc.status_json()?;
     let b2 = svc.status_json()?;
@@ -604,18 +531,11 @@ fn status_json_reuses_bytes_splices_now_and_invalidates_on_mutation() -> Result<
 fn noop_open_prs_cache_refresh_preserves_projection() -> Result<()> {
     let host = FakeHost::new();
     let _ = host.create_pr("External PR", "", "feat/ext", "staging")?;
-    let host_for_factory = host.clone();
 
     let store = Store::open_memory()?;
     store.queue_upsert(&make_entry("alpha", 1, IssueStage::Merged))?;
 
-    let svc = DroverService::with_components(
-        make_config(&["alpha"]),
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = projection_service_on(make_config(&["alpha"]), store, &host);
 
     let s1 = svc.status()?;
     assert_eq!(svc.status_projection_rebuilds(), 1);
@@ -637,13 +557,7 @@ fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
     if let Some(r) = cfg.repo.get_mut("alpha") {
         r.heavy = true;
     }
-    let svc = DroverService::with_components(
-        cfg,
-        Store::open(&db_path)?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
-    );
+    let svc = projection_service_on(cfg, Store::open(&db_path)?, &host);
 
     let idle: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
     assert_eq!((idle.heavy.active, idle.heavy_in_flight), (0, 0));

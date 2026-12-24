@@ -46,6 +46,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
 | `drover drive [--repo r]` | Runs one drive tick now: spawn lanes, sync checks, harvest reviews, merge verified PRs |
 | `drover waiting [--repo r]` | Why each queued or in-flight issue waits, who it waits on, and the command that moves it ([operations](operations.md#drover-waiting---repo-r)) |
+| `drover workflow [--write page]` | Prints the [workflow diagram](workflow.md) as Mermaid; `--write` rewrites the generated block in a page |
 | `drover amend <repo> <issue> "<line>" [--replace]` | An owner note on a queued or in-flight issue: its body, every later prompt, and its live lane ([operations](operations.md#drover-amend-repo-issue-line---replace)) |
 | `drover signal <repo> --source s --key k --text t [--issue] [--queue] [--severity crash\|error\|warn]` | Records an inbound signal (Beacon Signals Hub): dedupes open issues via `<!-- drover-signal: s/k -->`, auto-queues crashes/`--queue` at the front when unpaused (`queued #N`), or opens a `signal` owner ask (`issue #N`) |
 
@@ -104,7 +105,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover bench wall [--prep cmd] [--clean-rust-workspace] [--pm-install] [--pm-script s] [-- cmd...]` | Measures a build or test command's wall-clock duration in milliseconds for `speed-build` recipes |
 | `drover mirror-check <repo> --head <sha> --base <main-sha> --pr-body <file>` | Runs the existing snapshot gate once in an independent detached clone for [outbound evidence](outbound-ci.md). Requires an enabled status route. No status or merge is granted by this command. |
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
-| `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, and publishes releases |
+| `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, publishes releases, and raises [intake asks](configuration.md#issues-from-a-github-mirror) for new GitHub issues |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |
 | `drover backup stream` | Streams `drover.db` (and `extra_dbs`) to object storage with Litestream |
 
@@ -143,13 +144,36 @@ tested commit and lists each gate's result. Scheduled checks keep their own work
 After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-aarch64-apple-darwin`,
 `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. A push to `main` publishes `build-<sha7>`; a push to
 `staging` publishes the prerelease `build-staging-<sha7>`. A `v0.x.y` tag on a commit of `main` publishes the same
-files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores. `self-update`:
+files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores.
+
+The macOS binary in `build-<sha7>` and `v0.x.y` releases is signed with the owner's Developer ID certificate (identifier
+`drover`, hardened runtime) and notarized by Apple before `SHA256SUMS` is made. If either step fails, nothing is
+published. Prereleases from `staging` are not signed this way: they carry only the linker's ad-hoc signature.
+[Contributing](../CONTRIBUTING.md#signing-the-macos-binary) lists the secrets and how to check a download.
+
+`drover self-update`:
 
 1. downloads the build to `drover.new`;
 2. checks the file against `SHA256SUMS`, and that its `--version` names the expected commit;
 3. keeps the old binary as `drover.old` and swaps the new one in with one rename;
 4. restarts `dev.drover.serve`. If the service does not answer `/api/v1/health` with the new commit in time, the
    old binary is put back.
+
+On macOS, launchd keeps the signature rule of the binary it first started. When a build is signed differently, such as
+the first Developer ID build after an unsigned one, launchd refuses it with `OS_REASON_CODESIGNING`. Only for that
+reason, `self-update` registers the job again from its own plist and checks health once more. If that fails too, the old
+binary is put back and registered. If the plist is missing, the job is not unloaded.
+
+To repair a refused service by hand, run these two commands. If the second one fails with an input/output error, the old
+job is still stopping: wait a few seconds and run it again.
+
+```sh
+launchctl bootout gui/$(id -u)/dev.drover.serve
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.drover.serve.plist
+```
+
+The installed version does the update, so a version without this repair puts the old binary back instead. To move such a
+version to a signed build, run `drover self-update --no-restart` and then the two commands.
 
 A build that is not published yet is reported as waiting, not as an error. The config for it is under
 [`[self_update]`](configuration.md#self-update-and-the-ui).

@@ -1,7 +1,9 @@
 use super::*;
+use farrier_service::Runner;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const NEW: &str = "2222222222222222222222222222222222222222";
@@ -14,6 +16,7 @@ struct Fake {
     loaded: bool,
     healthy: bool,
     restarts: Cell<usize>,
+    launchd: Option<(ServeJob, Arc<Mutex<Launchd>>)>,
 }
 
 impl Fake {
@@ -26,6 +29,7 @@ impl Fake {
             loaded: true,
             healthy: true,
             restarts: Cell::new(0),
+            launchd: None,
         }
     }
 
@@ -73,11 +77,25 @@ impl World for Fake {
 
     fn restart_serve(&self) -> Result<()> {
         self.restarts.set(self.restarts.get() + 1);
-        Ok(())
+        self.launchd.as_ref().map_or(Ok(()), |(job, _)| job.restart())
+    }
+
+    fn signature_refused(&self) -> Result<bool> {
+        let job = self.launchd.as_ref();
+        job.map_or(Ok(false), |(job, _)| job.signature_refused())
+    }
+
+    fn reregister_serve(&self) -> Result<()> {
+        self.launchd.as_ref().map_or(Ok(()), |(job, _)| job.reregister())
+    }
+
+    fn restore_serve(&self) -> Result<()> {
+        self.launchd.as_ref().map_or(Ok(()), |(job, _)| job.restore())
     }
 
     fn wait_healthy(&self, sha: &str) -> Result<()> {
-        if self.healthy {
+        let launchd = self.launchd.as_ref();
+        if self.healthy && launchd.is_none_or(|(_, l)| l.lock().unwrap().running) {
             Ok(())
         } else {
             Err(anyhow!("no healthy serve on {sha}"))
@@ -324,4 +342,129 @@ fn health_reads_the_sha_field() {
     assert!(json_body("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}")
         .and_then(|v| named_sha(&v))
         .is_err());
+}
+
+const REFUSED: &str = "OS_REASON_CODESIGNING";
+const PLIST: &str = "Library/LaunchAgents/dev.drover.serve.plist";
+
+#[derive(Default)]
+struct Launchd {
+    exe: PathBuf,
+    loaded: bool,
+    leaving: usize,
+    rule: Option<String>,
+    running: bool,
+    reason: &'static str,
+    new_never_starts: Option<&'static str>,
+    calls: Vec<String>,
+}
+
+impl Launchd {
+    fn spawn(&mut self) -> (bool, String) {
+        let signature = std::fs::read_to_string(&self.exe).unwrap();
+        let rule = self.rule.get_or_insert_with(|| signature.clone());
+        let failure = self.new_never_starts.filter(|_| signature == line(NEW));
+        let failure = failure.or((*rule != signature).then_some(REFUSED));
+        self.running = failure.is_none();
+        self.reason = failure.unwrap_or(self.reason);
+        (true, String::new())
+    }
+
+    fn answer(&mut self, args: &[String]) -> (bool, String) {
+        let verb = args[0].as_str();
+        if verb != "print" {
+            self.calls.push(verb.into());
+        } else if self.leaving > 0 {
+            self.leaving -= 1;
+            self.loaded = self.leaving > 0;
+        }
+        match verb {
+            "print" if self.loaded => {
+                let pid = if self.running { "\tpid = 42\n" } else { "" };
+                (true, format!("{pid}\tlast exit reason = {}\n", self.reason))
+            }
+            "bootout" if self.loaded => {
+                (self.leaving, self.running, self.rule) = (3, false, None);
+                (false, "36: Operation now in progress".into())
+            }
+            "bootstrap" if !self.loaded && Path::new(&args[2]).is_file() => {
+                self.loaded = true;
+                self.spawn()
+            }
+            "kickstart" if self.loaded && self.leaving == 0 => self.spawn(),
+            _ => (false, format!("{verb} failed")),
+        }
+    }
+}
+
+fn launchd_bed(name: &str, new_never_starts: Option<&'static str>) -> (Bed, Fake, Arc<Mutex<Launchd>>) {
+    let b = bed(name);
+    let plist = b.dir.join(PLIST);
+    std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    std::fs::write(&plist, "hand-written").unwrap();
+    let state = Arc::new(Mutex::new(Launchd {
+        exe: b.exe.clone(),
+        loaded: true,
+        rule: Some(line(OLD)),
+        running: true,
+        reason: "OS_REASON_SIGNAL",
+        new_never_starts,
+        ..Launchd::default()
+    }));
+    let shared = Arc::clone(&state);
+    let run = move |_: &str, args: &[String], _: Duration| Ok(shared.lock().unwrap().answer(args));
+    let env = crate::timer::tests::launchd_env(&b.dir, Runner(Arc::new(run)));
+    let job = ServeJob::new(env, &b.cfg, &b.dir.join("drover.toml"), &b.exe).unwrap();
+    let f = Fake {
+        launchd: Some((job, Arc::clone(&state))),
+        ..Fake::new()
+    };
+    f.publish("build-2222222", asset(), line(NEW).as_bytes(), None);
+    (b, f, state)
+}
+
+#[test]
+fn only_a_signature_refusal_registers_the_job_again_and_serve_always_ends_up_running() {
+    let repair = ["kickstart", "bootout", "bootstrap"];
+    let repair_twice = ["kickstart", "bootout", "bootstrap", "bootout", "bootstrap"];
+    let restart_twice = ["kickstart", "kickstart"];
+    for (name, new_never_starts, healthy, plist, calls, said) in [
+        ("repaired", None, true, true, &repair[..], "healthy on 2222222"),
+        ("refused-again", Some(REFUSED), true, true, &repair_twice, "rolled back"),
+        ("repaired-unhealthy", None, false, true, &repair_twice, "rolled back"),
+        ("no-plist", None, true, false, &restart_twice, "serve.plist is missing"),
+        (
+            "crash",
+            Some("OS_REASON_DYLD"),
+            true,
+            true,
+            &restart_twice,
+            "rolled back",
+        ),
+    ] {
+        let (b, mut f, state) = launchd_bed(name, new_never_starts);
+        f.healthy = healthy;
+        if !plist {
+            state.lock().unwrap().reason = REFUSED;
+            std::fs::remove_file(b.dir.join(PLIST)).unwrap();
+        }
+        let rep = update(&f, &b.cfg, &b.opts());
+        let last = rep.lines.last().unwrap();
+        assert!(last.contains(said) && !last.contains("failed too"), "{name}: {last}");
+        assert_eq!(rep.ok, name == "repaired", "{name}");
+        assert_eq!(b.live(), line(if rep.ok { NEW } else { OLD }), "{name}");
+        assert_eq!(rep.lines.iter().any(|l| l.contains(REFUSED)), name != "crash", "{name}");
+        let kept = std::fs::read_to_string(b.dir.join(PLIST));
+        assert_eq!(kept.ok().as_deref(), plist.then_some("hand-written"), "{name}");
+        let l = state.lock().unwrap();
+        assert!(l.loaded && l.running, "{name}");
+        assert_eq!(l.calls, calls, "{name}");
+    }
+}
+
+#[test]
+fn a_running_job_that_still_names_an_old_refusal_is_not_refused() {
+    let old = format!("\tlast exit reason = {REFUSED}\n");
+    assert!(serve_job::refused_for_signature(&old));
+    assert!(!serve_job::refused_for_signature(&format!("\tpid = 42\n{old}")));
 }

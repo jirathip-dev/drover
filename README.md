@@ -59,7 +59,8 @@ against the release's `SHA256SUMS` and then kept current by `drover self-update`
 - **`build-<sha7>`**: every promotion to `main`, named by its commit. `drover self-update` follows these and ignores
   `v0.x.y`, so it can move you past the milestone you installed. `build-staging-<sha7>` are prereleases from `staging`.
 
-Each release carries `drover-aarch64-apple-darwin`, `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
+Each release carries `drover-aarch64-apple-darwin`, `drover-x86_64-unknown-linux-gnu` and `SHA256SUMS`. The macOS
+binary is signed and notarized, except in `staging` prereleases.
 
 ```sh
 gh release download --repo jirathip-dev/drover --pattern 'drover-aarch64-apple-darwin' --pattern SHA256SUMS
@@ -99,6 +100,7 @@ drover key create my-agent                                # a Bearer key for MCP
 drover serve                                              # API, event stream, /mcp and the UI on 127.0.0.1:7780
 ```
 
+How an issue becomes a merge, in one diagram: [docs/workflow.md](docs/workflow.md).
 Every command: [docs/commands.md](docs/commands.md). The config file: [docs/configuration.md](docs/configuration.md).
 Everything else: [docs/README.md](docs/README.md).
 

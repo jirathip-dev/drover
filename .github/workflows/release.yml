@@ -9,6 +9,9 @@ name: release
 # #281: a v0.x.y tag on a commit of main publishes the same assets as a milestone release. ci/release.py refuses a tag
 # that is not on main, differs from the crate version or has no CHANGELOG.md section (its notes). A tag push runs the
 # tagged commit's copy of this file. The newest v0.x is Latest; build-<sha7> takes Latest only while there is none.
+# #302: ci/release-sign.sh signs and notarizes the macOS binary of main builds and milestones before SHA256SUMS is made.
+# The script comes from this file's commit, since the built commit can be older. Staging prereleases stay ad-hoc signed.
+# Only that step gets the five Apple secrets; pull requests never run this file.
 on:
   push:
     tags: ['v*']
@@ -83,6 +86,22 @@ jobs:
           cargo build --release --locked -p drover --target "$TARGET"
           mkdir -p dist
           cp "target/$TARGET/release/drover" "dist/drover-$TARGET"
+      - if: matrix.target == 'aarch64-apple-darwin' && (env.TAG != '' || env.BRANCH == 'main')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: signing
+          sparse-checkout: ci/release-sign.sh
+          sparse-checkout-cone-mode: false
+      - name: sign and notarize
+        if: matrix.target == 'aarch64-apple-darwin' && (env.TAG != '' || env.BRANCH == 'main')
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: sh signing/ci/release-sign.sh "dist/drover-$TARGET"
       - name: version names the commit
         run: |
           said=$("dist/drover-$TARGET" --version)

@@ -1,4 +1,5 @@
 use super::batch::BatchCheck;
+use super::fix_check::Report;
 use super::remote::{where_ran, Finished, ReadingLab, Remote};
 use super::{
     file_har_findings_for_drive, record_failed_head, record_findings, DriveReport, ExpectedPrState, RepoHost, Store,
@@ -167,6 +168,12 @@ pub(super) fn wait(
     Ok(())
 }
 
+pub(super) fn gatekeeper_in(command: &str) -> Option<String> {
+    [crate::needs::gatekeeper_check_cmd(), "gatekeeper check".into()]
+        .into_iter()
+        .find(|tool| command.starts_with(tool))
+}
+
 pub(super) fn gate_invocation(
     cfg: &RepoConfig,
     configured: &str,
@@ -174,9 +181,7 @@ pub(super) fn gate_invocation(
     body_file: impl FnOnce() -> &'static str,
 ) -> String {
     let command = super::pr_body::gate_command(cfg, configured);
-    let wrapper = crate::needs::gatekeeper_check_cmd();
-    let gate = command.starts_with(&wrapper) || command.starts_with("gatekeeper check");
-    if !gate || command.contains("--pr-body") {
+    if gatekeeper_in(&command).is_none() || command.contains("--pr-body") {
         return command;
     }
     let body = body_file();
@@ -240,6 +245,7 @@ impl ErrorMarker {
 pub(crate) struct ResultAtHead {
     ok: bool,
     tail: String,
+    failed_gates: Vec<String>,
     ratchet: Option<Outcome>,
     remote: Option<RemotePass>,
 }
@@ -279,14 +285,37 @@ fn gates(pass: &RemotePass) -> serde_json::Value {
     json!({"remote": pass.passed, "here": here})
 }
 
-fn verdict(pr: u64, head: &str, tail: &str, runner: RunnerName, remote: Option<&RemotePass>) -> serde_json::Value {
-    match remote {
+fn verdict(
+    pr: u64,
+    head: &str,
+    tail: &str,
+    runner: RunnerName,
+    remote: Option<&RemotePass>,
+    failed_gates: Option<&[String]>,
+) -> serde_json::Value {
+    let mut data = match remote {
         Some(pass) => json!({
             "pr": pr, "head_sha": head, "tail": tail,
             "runner": pass.runner, "machine": pass.machine, "gates": gates(pass),
         }),
         None => json!({"pr": pr, "head_sha": head, "tail": tail, "runner": runner}),
+    };
+    if let (Some(fields), Some(failed)) = (data.as_object_mut(), failed_gates) {
+        fields.insert("failed_gates".into(), json!(failed));
     }
+    data
+}
+
+fn failure_message(cfg: &RepoConfig, command: &str, tail: &str) -> String {
+    let command = cfg.scrub(command);
+    format!("Check command `{command}` failed:\n```\n{}\n```", tail.trim())
+}
+
+pub(super) fn record_failure(entry: &mut QueueEntry, pr: u64, head: &str, message: &str, gates: &[String]) {
+    record_failed_head(entry, head);
+    record_findings(entry, Some(head), message);
+    let round = entry.round;
+    entry.workflow.record_failed_check(pr, round, gates);
 }
 
 impl Check {
@@ -383,7 +412,7 @@ impl Check {
             clock: Clock::start(limit),
         };
         match remote.run() {
-            Ok(Finished::Red(tail, ran)) => Ok(Self::done(cfg, false, &tail, None, ran)),
+            Ok(Finished::Red(tail, failed, ran)) => Ok(Self::done(cfg, false, &tail, failed, None, ran)),
             Ok(Finished::Passed(pass, tail)) => self.after_remote(cfg, store, worktrees, actor, pass, &tail),
             Err(err) if err.downcast_ref::<Stopped>().is_some() => Ok(Ran::Held(Held::Stopped)),
             Err(err) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
@@ -394,7 +423,14 @@ impl Check {
         }
     }
 
-    fn done(cfg: &RepoConfig, ok: bool, tail: &str, ratchet: Option<Outcome>, remote: Option<RemotePass>) -> Ran {
+    fn done(
+        cfg: &RepoConfig,
+        ok: bool,
+        tail: &str,
+        failed_gates: Vec<String>,
+        ratchet: Option<Outcome>,
+        remote: Option<RemotePass>,
+    ) -> Ran {
         let mut tail = tail.to_string();
         if let Some(pass) = &remote {
             tail = format!("{tail}\n{}", where_ran(pass));
@@ -402,6 +438,7 @@ impl Check {
         Ran::Done(Box::new(ResultAtHead {
             ok,
             tail: cfg.scrub(&tail),
+            failed_gates,
             ratchet,
             remote,
         }))
@@ -430,7 +467,7 @@ impl Check {
             return Ok(Ran::Held(Held::Here(pass)));
         }
         let (ok, tail) = with_ratchet(&outcome, tail.into());
-        Ok(Self::done(cfg, ok, &tail, Some(outcome), Some(pass)))
+        Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
     }
 
     fn run_here(
@@ -465,9 +502,14 @@ impl Check {
         );
         let clock = self.runner.limit().map(Clock::start);
         let left = || clock.as_ref().map(Clock::left).transpose();
-        let once = || worktrees.run_checks_limited(&self.cwd, &command, &env, lease, left()?);
-        let (mut ok, mut tail) = if command.is_empty() {
-            (true, String::new())
+        let once = || -> Result<_> {
+            let report = Report::before(&self.cwd);
+            let (ok, tail) = worktrees.run_checks_limited(&self.cwd, &command, &env, lease, left()?)?;
+            let failed = if ok { Vec::new() } else { report.failed_gates(cfg) };
+            Ok((ok, tail, failed))
+        };
+        let (mut ok, mut tail, mut failed) = if command.is_empty() {
+            (true, String::new(), Vec::new())
         } else {
             once()?
         };
@@ -475,7 +517,7 @@ impl Check {
             if ok {
                 break;
             }
-            (ok, tail) = once()?;
+            (ok, tail, failed) = once()?;
         }
         let ratchet = if ok {
             let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
@@ -493,7 +535,7 @@ impl Check {
         } else {
             None
         };
-        Ok(Self::done(cfg, ok, &tail, ratchet, remote.cloned()))
+        Ok(Self::done(cfg, ok, &tail, failed, ratchet, remote.cloned()))
     }
 
     pub(crate) fn hold(&self, held: Held, entry: &mut QueueEntry) -> (&'static str, serde_json::Value) {
@@ -638,7 +680,13 @@ impl Check {
             Some(outcome) => self.deliver(cfg, store, host, outcome, actor, opened, report)?,
             None => false,
         };
-        let ResultAtHead { ok, tail, remote, .. } = result;
+        let ResultAtHead {
+            ok,
+            tail,
+            failed_gates,
+            remote,
+            ..
+        } = result;
         let checked_input = (cfg.provider == crate::config::ProviderKind::Anvil).then(|| self.failure(cfg));
         let Self {
             mut entry,
@@ -652,11 +700,11 @@ impl Check {
         entry.workflow.checked_input = checked_input;
         let state = if ok { "success" } else { "failure" };
         let desc = if ok { "checks passed" } else { "checks failed" };
-        if !ok {
-            record_failed_head(&mut entry, &head);
-            let command = cfg.scrub(&command);
-            let message = format!("Check command `{command}` failed:\n```\n{}\n```", tail.trim());
-            record_findings(&mut entry, Some(&head), &message);
+        if ok {
+            entry.workflow.failed_check = None;
+        } else {
+            let message = failure_message(cfg, &command, &tail);
+            record_failure(&mut entry, pr, &head, &message, &failed_gates);
         }
         entry.stage = IssueStage::Checking;
         entry.head_sha = Some(head.clone());
@@ -673,16 +721,10 @@ impl Check {
         host.post_commit_status(&head, state, "drover/checks", desc)?;
         let saved = store.with(|s| s.queue_save_drive_expected(&entry, expected))?;
         if saved {
-            let data = verdict(pr, &head, &tail, runner.name, remote.as_ref());
-            store.with(|s| {
-                s.append_event(
-                    &entry.repo,
-                    Some(entry.issue),
-                    if ok { "checks-pass" } else { "checks-fail" },
-                    actor,
-                    &data,
-                )
-            })?;
+            let failed = (!ok).then_some(failed_gates.as_slice());
+            let data = verdict(pr, &head, &tail, runner.name, remote.as_ref(), failed);
+            let kind = if ok { "checks-pass" } else { "checks-fail" };
+            store.with(|s| s.append_event(&entry.repo, Some(entry.issue), kind, actor, &data))?;
             report
                 .actions
                 .push(format!("{}#{}: PR #{pr} {desc}", entry.repo, entry.issue));

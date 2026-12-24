@@ -1,10 +1,13 @@
 pub(crate) mod check_env;
+pub(crate) mod resolve;
 
 use crate::config::{ProviderKind, RepoConfig};
+use crate::process::Stopped;
 use anyhow::{anyhow, ensure, Context, Result};
+use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub struct WorktreePaths {
     pub bare: PathBuf,
@@ -12,6 +15,10 @@ pub struct WorktreePaths {
 }
 
 pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    git_with_stdin(cfg, args, cwd, Stdio::null())
+}
+
+fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
     let mut cmd = Command::new("git");
     if cfg.provider == ProviderKind::Forgejo {
         if let Some(tok) = cfg.load_token()? {
@@ -23,7 +30,7 @@ pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>)
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().context("running git")?;
+    let out = cmd.stdin(stdin).output().context("running git")?;
     if !out.status.success() {
         return Err(anyhow!(
             "git {} failed ({}): {}",
@@ -408,20 +415,44 @@ pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String
 }
 
 pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
+    Ok(!edited_files(cfg, cwd)?.is_empty() || merge_parent(cfg, cwd)?.is_some())
+}
+
+pub(crate) fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> {
     let lane_body = format!(":(top,exclude){}", crate::drive::LANE_PR_BODY);
     let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
     let args = [
         "status",
         "--porcelain",
+        "--no-renames",
+        "-z",
         "--",
         ":/",
         lane_body.as_str(),
         gate_dir.as_str(),
     ];
     let status = git_with_auth(cfg, &args, Some(cwd))?;
-    Ok(!status.trim().is_empty() || merge_parent(cfg, cwd)?.is_some())
+    Ok(status
+        .split_terminator('\0')
+        .map(|line| line.get(3..).unwrap_or(line).to_owned())
+        .collect())
 }
 
+fn untracked_files(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
+    let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
+    let args = [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        ":/",
+        &gate_dir,
+    ];
+    git_with_auth(cfg, &args, Some(cwd))
+}
+
+const INDEX_LOCK: &str = "index.lock";
 const PENDING_OPERATIONS: [&str; 7] = [
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -429,7 +460,7 @@ const PENDING_OPERATIONS: [&str; 7] = [
     "rebase-merge",
     "sequencer",
     "BISECT_START",
-    "index.lock",
+    INDEX_LOCK,
 ];
 
 pub(crate) fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
@@ -507,7 +538,7 @@ pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> R
 pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, None)?;
+    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, &Bounds::default())?;
     Ok((code == Some(0), stdout, cfg.scrub(&tail)))
 }
 
@@ -529,20 +560,38 @@ pub(crate) fn run_check_command_leased(
     lease: Option<&std::fs::File>,
     limit: Option<std::time::Duration>,
 ) -> Result<(bool, String)> {
-    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease, limit)?;
+    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease, &Bounds::within(limit))?;
     Ok((code == Some(0), tail))
 }
+
+#[derive(Default)]
+pub(crate) struct Bounds<'a> {
+    limit: Option<std::time::Duration>,
+    stop: Option<&'a dyn Fn() -> bool>,
+    hold: Option<&'a std::fs::File>,
+}
+
+impl Bounds<'_> {
+    pub(crate) fn within(limit: Option<std::time::Duration>) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+}
+
+const HOLD_FD: u8 = 9;
 
 pub(crate) fn run_check_command_code(
     cwd: &Path,
     check_cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
-    limit: Option<std::time::Duration>,
+    bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String)> {
     let mut check_env = env.clone();
     let _scratch = check_env::prepare(&mut check_env, cwd)?;
-    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, limit)?;
+    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, bounds)?;
     Ok((code, tail))
 }
 
@@ -551,17 +600,21 @@ fn run_shell_command(
     cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
-    limit: Option<std::time::Duration>,
+    bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String, String)> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
-    let (stdin, script) = crate::heavy::commands::leased_shell(&check_script(cmd), lease)?;
+    let (stdin, mut script) = crate::heavy::commands::leased_shell(&check_script(cmd), lease)?;
+    let held = bounds.hold.map(std::fs::File::try_clone).transpose()?;
+    if held.is_some() {
+        script = format!("exec {HOLD_FD}<&2 2>&1\n{script}");
+    }
     let mut sh = Command::new("sh");
     sh.args(["-lc", &script])
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
         .current_dir(cwd);
-    let out = match limit {
-        Some(limit) => crate::process::run_until(&mut sh, limit, stdin, &|| false),
+    let out = match bounds.limit {
+        Some(limit) => crate::process::run_holding(&mut sh, limit, stdin, held, bounds.stop.unwrap_or(&|| false)),
         None => sh.stdin(stdin).output().map_err(Into::into),
     }
     .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
@@ -603,9 +656,27 @@ pub struct BranchFacts {
 /// Result of merging `origin/<integration>` into a PR branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    Updated { head: String, files: Vec<String> },
+    Updated {
+        head: String,
+        files: Vec<String>,
+        rebuilt: Vec<String>,
+    },
     UpToDate,
-    Conflict { files: Vec<String> },
+    Conflict {
+        files: Vec<String>,
+        refused: Option<String>,
+    },
+    NoCapacity,
+}
+
+impl UpdateOutcome {
+    pub(crate) fn ran_resolve_cmd(&self) -> bool {
+        match self {
+            Self::Updated { rebuilt, .. } => !rebuilt.is_empty(),
+            Self::Conflict { refused, .. } => refused.is_some(),
+            Self::UpToDate | Self::NoCapacity => false,
+        }
+    }
 }
 
 pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &str, later: &str) -> bool {
@@ -615,17 +686,42 @@ pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &st
     {
         return false;
     }
+    merge_tree(&work_dir.join(repo_name).join("repo.git"), earlier, later) == Some(0)
+}
+
+pub(crate) fn conflicts_with_integration(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    head: &str,
+) -> Result<bool> {
+    ensure!(
+        head.parse::<drover_laws::merge::Sha>().is_ok(),
+        "invalid PR head `{head}`"
+    );
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let tip = format!("refs/remotes/origin/{}", cfg.integration);
+    match merge_tree(&bare, &tip, head) {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => anyhow::bail!("git merge-tree could not compare {head} with {tip}"),
+    }
+}
+
+fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
+    let git_dir = if dir.join(".git").exists() { ".git" } else { "." };
     Command::new("git")
-        .current_dir(work_dir.join(repo_name).join("repo.git"))
-        .env("GIT_DIR", ".")
+        .current_dir(dir)
+        .env("GIT_DIR", git_dir)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["merge-tree", "--write-tree", "--quiet", earlier, later])
+        .args(["merge-tree", "--write-tree", "--quiet", ours, theirs])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .ok()
+        .and_then(|status| status.code())
 }
 
 pub(crate) fn branch_facts(
@@ -706,47 +802,114 @@ fn ensure_resettable(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn merge_into_head(cfg: &RepoConfig, cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
+fn committer(cfg: &RepoConfig, cwd: &Path) -> Vec<&'static str> {
     let is_set = |key| git_with_auth(cfg, &["config", "--get", key], Some(cwd)).is_ok_and(|s| !s.trim().is_empty());
-    let mut cmd = Vec::new();
-    if !(is_set("user.name") && is_set("user.email")) {
-        cmd.extend(["-c", "user.name=drover", "-c", "user.email=drover@localhost"]);
+    if is_set("user.name") && is_set("user.email") {
+        Vec::new()
+    } else {
+        vec!["-c", "user.name=drover", "-c", "user.email=drover@localhost"]
     }
+}
+
+fn abort_merge(cfg: &RepoConfig, cwd: &Path) {
+    drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
+}
+
+fn start_merge(cfg: &RepoConfig, cwd: &Path, args: &[&str], stdin: Stdio) -> Result<Vec<String>> {
+    let mut cmd = committer(cfg, cwd);
     cmd.extend(["merge", "--no-edit"]);
     cmd.extend(args);
-    let Err(err) = git_with_auth(cfg, &cmd, Some(cwd)) else {
+    let Err(err) = git_with_stdin(cfg, &cmd, Some(cwd), stdin) else {
         return Ok(Vec::new());
     };
     let files = git_with_auth(cfg, &["diff", "--name-only", "-z", "--diff-filter=U"], Some(cwd)).unwrap_or_default();
-    drop(git_with_auth(cfg, &["merge", "--abort"], Some(cwd)));
     if files.is_empty() {
+        abort_merge(cfg, cwd);
         return Err(err);
     }
     Ok(files.split_terminator('\0').map(ToString::to_string).collect())
 }
 
+pub(crate) fn merge_into_head(cfg: &RepoConfig, cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let files = start_merge(cfg, cwd, args, Stdio::null())?;
+    if !files.is_empty() {
+        abort_merge(cfg, cwd);
+    }
+    Ok(files)
+}
+
 pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
+    let stop = &|| false;
+    update_prepared(
+        cfg,
+        &Prepared {
+            cwd,
+            branch,
+            head,
+            stop,
+        },
+    )
+}
+
+pub(crate) fn update_prepared(cfg: &RepoConfig, update: &Prepared<'_>) -> Result<UpdateOutcome> {
+    let Prepared {
+        cwd,
+        branch,
+        head,
+        stop,
+    } = *update;
+    if stop() {
+        return Err(Stopped.into());
+    }
     ensure_resettable(cfg, cwd, branch)?;
     git_with_auth(cfg, &["checkout", "-B", branch, head], Some(cwd))?;
     let base = format!("origin/{}", cfg.integration);
-    let shared_files = shared_changed_files(cfg, cwd, &base, head);
+    let slot = resolve::slot(cfg, cwd, &base)?;
+    if matches!(slot, Slot::Full) {
+        return Ok(UpdateOutcome::NoCapacity);
+    }
+    let merging = Merging::begin(cfg, *update)?;
+    let outcome = merge_and_push(&merging, &base, &slot);
+    if matches!(outcome, Ok(UpdateOutcome::Updated { .. } | UpdateOutcome::UpToDate)) {
+        merging.finish()?;
+    } else {
+        merging.undo()?;
+    }
+    outcome
+}
+
+fn merge_and_push(merging: &Merging<'_>, base: &str, slot: &Slot) -> Result<UpdateOutcome> {
+    let cfg = merging.cfg;
+    let Prepared {
+        cwd,
+        branch,
+        head,
+        stop,
+    } = merging.update;
+    let shared_files = shared_changed_files(cfg, cwd, base, head);
     let msg = format!("Merge {base} into {branch}");
-    let files = merge_into_head(cfg, cwd, &["-m", &msg, &base])?;
+    let files = start_merge(cfg, cwd, &["-m", &msg, base], merging.held()?)?;
+    let mut rebuilt = Vec::new();
     if !files.is_empty() {
-        return Ok(UpdateOutcome::Conflict { files });
+        let resolved = cfg.resolve_cmd.as_ref().map(|cmd| merging.resolve(cmd, &files, slot));
+        match resolved {
+            Some(Ok(changed)) => rebuilt = changed,
+            Some(Err(_)) if stop() => return Err(Stopped.into()),
+            refused => {
+                let refused = refused.and_then(Result::err);
+                return Ok(UpdateOutcome::Conflict { files, refused });
+            }
+        }
     }
     let new_head = checked_out_head(cfg, cwd)?;
     if new_head.eq_ignore_ascii_case(head) {
         return Ok(UpdateOutcome::UpToDate);
     }
-    git_with_auth(
-        cfg,
-        &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
-        Some(cwd),
-    )?;
+    merging.git(&["push", "origin", &format!("HEAD:refs/heads/{branch}")])?;
     Ok(UpdateOutcome::Updated {
         head: new_head,
         files: shared_files,
+        rebuilt,
     })
 }
 

@@ -179,10 +179,13 @@ pub fn handle_request(svc: &Arc<DroverService>, actor: &str, req: &RpcRequest) -
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let (text, is_error) = match call_tool(svc, actor, name, &args) {
-                Ok(val) => (
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
-                    false,
-                ),
+                Ok(mut val) => {
+                    drover_core::mirror_watch::intake::withhold(&mut val);
+                    (
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                        false,
+                    )
+                }
                 Err(err) => (format!("error: {err}"), true),
             };
             RpcResponse::ok(
@@ -289,7 +292,11 @@ fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, raw: &Value) -> 
             &a.opt_strs("options"),
             actor,
         )?),
-        "drover_ask_answer" => to_val(svc.answer_ask(a.req_str("id")?, a.req_str("choice")?, actor)?),
+        "drover_ask_answer" => {
+            let id = a.req_str("id")?;
+            svc.check_agent_may_answer(id)?;
+            to_val(svc.answer_ask(id, a.req_str("choice")?, actor)?)
+        }
         "drover_events" => to_val(svc.recent_events(a.opt_str("repo"), a.opt_usize("limit", 40).min(500))?),
         "drover_issues_list" => to_val(svc.list_issues(a.req_str("repo")?, a.opt_bool("open", true))?),
         "drover_issue_create" => to_val(svc.create_issue(
@@ -422,7 +429,7 @@ const TOOL_SPECS: &[ToolSpec] = {
             "Create an owner ask (issue-scoped or repo-wide/fleet when issue is omitted).",
             &[req("repo", Str), opt("issue", Int), opt("kind", Str), req("question", Str), opt("options", StrArr)],
         ),
-        ToolSpec("drover_ask_answer", "Answer an open ask by ID.", &[req("id", Str), req("choice", Str)]),
+        ToolSpec("drover_ask_answer", "Answer an open ask by ID. Asks about issues from a GitHub mirror are left to the owner.", &[req("id", Str), req("choice", Str)]),
         ToolSpec("drover_events", "Read recent workflow events.", &[opt("repo", Str), opt("limit", Int)]),
         ToolSpec(
             "drover_issues_list",
@@ -456,7 +463,7 @@ const TOOL_SPECS: &[ToolSpec] = {
         ),
         ToolSpec(
             "drover_mirror_watch",
-            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, and publish GitHub Releases where `publish_releases = true`.",
+            "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, publish GitHub Releases where `publish_releases = true`, and raise owner asks for new GitHub issues where `issue_intake = true`.",
             &[opt("repo", Str)],
         ),
         ToolSpec(
@@ -484,7 +491,9 @@ pub fn tool_definitions() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_stdio_io_with_timeout, tool_definitions, STDIO_RATCHET_DRAIN_TIMEOUT};
+    use super::{
+        handle_request, serve_stdio_io_with_timeout, tool_definitions, RpcRequest, STDIO_RATCHET_DRAIN_TIMEOUT,
+    };
     use anyhow::Result;
     use drover_core::config::{Config, ProviderKind, RepoConfig, ScheduledJobConfig};
     use drover_core::db::Store;
@@ -493,7 +502,7 @@ mod tests {
     use drover_core::host::RepoHost;
     use drover_core::shed::FakeLaneRunner;
     use drover_core::DroverService;
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::io::{self, Cursor, Write};
     use std::path::{Path, PathBuf};
@@ -639,6 +648,37 @@ mod tests {
             Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
         ));
         Ok((root, wt, svc))
+    }
+
+    #[test]
+    fn agents_cannot_read_or_answer_an_intake_ask() -> Result<()> {
+        let svc = Arc::new(DroverService::with_components(
+            speed_app_only_config(),
+            Store::open_memory()?,
+            Arc::new(FakeLaneRunner::new()),
+            Arc::new(GatedStdioWorktree::new(PathBuf::new(), false)),
+            Arc::new(|_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(FakeHost::new())) }),
+        ));
+        let options = ["Copy".to_string(), "Skip".to_string()];
+        let ask = svc.create_ask("demo", None, "mirror-intake", "outside words", &options, "test")?;
+        let call = |name: &str, args: Value| {
+            let req = RpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(1.into()),
+                method: "tools/call".into(),
+                params: json!({ "name": name, "arguments": args }),
+            };
+            handle_request(&svc, "mcp:agent", &req).map_or_default(|r| json!(r).to_string())
+        };
+        for tool in ["drover_status", "drover_asks_list", "drover_events"] {
+            let seen = call(tool, json!({}));
+            assert!(seen.contains("withheld from agents"), "{tool}: {seen}");
+            assert!(!seen.contains("outside words"), "{tool}: {seen}");
+        }
+        let refused = call("drover_ask_answer", json!({ "id": ask.id, "choice": "Copy" }));
+        assert!(refused.contains("only the owner"), "{refused}");
+        assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 1);
+        Ok(())
     }
 
     #[test]

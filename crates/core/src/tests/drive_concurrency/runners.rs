@@ -1,4 +1,4 @@
-use super::{sh_git, temp_dir, test_repo_cfg};
+use super::{set_pr_head, sh_git, temp_dir, test_repo_cfg};
 use crate::check_runner::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -347,11 +347,7 @@ impl Rig {
         let pr = self
             .host
             .create_pr("PR", &format!("Fixes #{issue} {body}"), &branch, "staging")?;
-        self.host.with_state(|s| {
-            if let Some(p) = s.prs.get_mut(&pr.number) {
-                p.head_sha.clone_from(&head);
-            }
-        })?;
+        set_pr_head(&self.host, pr.number, &head)?;
         finish(&self.lanes, &format!("drv-demo-{issue}-impl"), "done")?;
         Ok((issue, head))
     }
@@ -456,6 +452,7 @@ fn a_remote_red_uses_a_fix_round_and_a_private_name_never_leaves() -> Result<()>
         red["gates"],
         serde_json::json!({"remote": ["swift/test"], "here": ["core/hygiene"]})
     );
+    assert_eq!(red["failed_gates"], serde_json::json!(["core/pin"]));
     assert_eq!(
         r.count("here check --base origin/staging --pr-body target/gatekeeper/pr-body.md --gate core/hygiene")?,
         1
@@ -467,6 +464,10 @@ fn a_remote_red_uses_a_fix_round_and_a_private_name_never_leaves() -> Result<()>
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Fail));
     assert_eq!(r.count("runners")?, 0);
+    assert_eq!(
+        r.event("checks-fail")?.data["failed_gates"],
+        serde_json::json!(["core/hygiene"])
+    );
 
     let r = Rig::new("runner-name", "pass", |_| {})?;
     let (issue, head) = r.pr("for Quillmoor")?;

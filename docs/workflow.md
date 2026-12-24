@@ -1,0 +1,180 @@
+# Workflow
+
+How a queued issue becomes a merge. `staging` stands for the repo's integration branch. The word in brackets is the
+stage that `drover queue ls` and `drover waiting` show.
+
+<!-- workflow diagram: generated from crates/core/src/workflow.rs, do not edit -->
+```mermaid
+flowchart TD
+    Queued["Queued<br/>(queued)"]
+    Write["Lane writes the code and opens a PR<br/>(impl)"]
+    Plan["Design or architect lane writes notes<br/>(design, architect)"]
+    Spike["Spike lane looks for an answer<br/>(spike)"]
+    Base{"Behind staging or conflicting?"}
+    Update["Drover merges staging into the PR"]
+    Check["Official check<br/>(checking)"]
+    Rounds{"Fix rounds left?"}
+    Review["Independent review<br/>(review)"]
+    Merge["Merge into staging<br/>(ready-to-merge, merged)"]
+    Verify["Second review<br/>(verify)"]
+    Fix["Fix lane<br/>(fix)"]
+    Ask["Ask the owner<br/>(waiting-ask)"]
+    Parked["Parked<br/>(parked)"]
+    Closed["Closed without a merge<br/>(closed)"]
+    Queued -->|a slot is free, blockers done| Write
+    Queued -->|asks for a plan first| Plan
+    Queued -->|queued as a spike| Spike
+    Queued -->|already has a PR| Base
+    Plan -->|notes ready| Write
+    Write -->|PR open| Base
+    Base -->|behind| Update
+    Base -->|up to date| Check
+    Base -->|conflict| Rounds
+    Update -->|new commit| Base
+    Check -->|pass| Review
+    Check -->|pass, but staging moved| Update
+    Check -->|fail or conflict| Rounds
+    Review -->|pass| Merge
+    Review -->|pass, second review on| Verify
+    Review -->|fail or conflict| Rounds
+    Review -->|no verdict, and staging moved| Update
+    Verify -->|pass| Merge
+    Verify -->|fail or conflict| Rounds
+    Merge -->|conflict| Rounds
+    Rounds -->|yes| Fix
+    Rounds -->|no| Ask
+    Fix -->|new commit| Base
+    Fix -->|no new commit, check still green| Review
+    Ask -->|another round| Fix
+    Ask -->|park| Parked
+    Ask -->|spike: promote or drop| Closed
+    Spike -->|findings ready| Ask
+```
+<!-- end of workflow diagram -->
+
+A lane that ends without a result starts again at the same step. If that keeps happening, Drover asks the owner.
+
+## Step by step
+
+When something looks stuck, run `drover waiting`. It says why each issue waits, who has to act and, when there is
+one, the command that moves it. The limits and switches behind each step are in [Configuration](configuration.md).
+
+| Step | What happens | What it waits for | When it is stuck |
+|---|---|---|---|
+| Queued | Nothing yet. An issue queued from an existing PR joins at the "behind or conflicting" question. | A free slot in the repo, and every blocker merged or closed | `waiting` names the blockers, including one nobody queued |
+| Design or architect lane | Optional. A lane writes notes for the code lane and touches no code. | The lane, then usually the owner's approval | Answer the ask |
+| Code lane | A lane works in its own checkout, pushes a branch and opens a PR. | The lane; in repos with big builds, also a build slot | Read it with `drover lanes tail <name>` |
+| Behind or conflicting? | Drover compares the PR with `staging`. It asks this again after every new commit. | Nothing | A draft PR, or one from a fork, stops here and `waiting` says so |
+| Update | Drover merges `staging` into the PR itself, with no lane. A repo command can [rebuild conflicting generated files](configuration.md#conflicts-in-generated-files). The new commit needs a new check. | A clean, unused checkout | See [unfinished edits](operations.md#unfinished-edits-before-an-update) |
+| Official check | Drover runs the repo's check command on the exact PR commit. | Its turn. By default checks run one at a time on the Drover host, where big builds may also need a slot. A repo can use other check runners (see below) | `checks running` is normal. `waiting` names the runners a check waits for, or says why none can take it. For an error see [local checks](operations.md#local-checks-during-a-daemon-drive) or [check runners](configuration.md#check-runners) |
+| Independent review | A separate lane reads the PR and answers pass or fail. | The lane, or an earlier PR that changes the same files (see below) | Read the review lane |
+| Second review | Optional (`verify`). Another lane tests the PR against the issue's acceptance criteria. | The lane | Read the verify lane |
+| Merge | Drover merges the reviewed commit and no other. The stage stays `review` or `verify` until it lands. | A landing hold, if one is set, or the pause after a failed merge. After three failed tries it asks you | `drover land status`, then `drover land resume`. For a failed merge see [reviewed merges](operations.md#anvil-reviewed-merges) |
+| Fix lane | A lane gets the failure or conflict and pushes a new commit, which starts again from the top of the loop. | The lane, and a build slot as for the code lane | Read the fix lane |
+| Ask the owner | Drover stops and asks when the fix rounds are used up, or at once when a fix changed neither the code nor the PR description and the check failed again. | Your answer | `drover asks ls`, then `drover asks answer` |
+| Parked | Drover leaves the issue alone. | You | `waiting` prints the command that queues it again |
+
+## Around the main path
+
+- **Design and architect lanes** run before the code when the repo turns them on and the issue has the matching label.
+  The owner can approve the notes, ask for changes or park the issue.
+  See [design and architect stages](configuration.md#design-and-architect-stages).
+- **Second review** (`verify`) runs only in repos that turn the role on. A merge then needs both reviews to pass on
+  the same commit.
+- **Spikes** answer a question instead of shipping code. They have a time limit and never get a PR, a check, a review
+  or a merge. A spike ends with a findings note, and the owner promotes it into new issues or drops it.
+  See [spikes](operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h).
+- **Overlap holds**: when two PRs change the same files and may not merge cleanly together, the later one passes its
+  check and then waits for the earlier one to land before its review.
+  See [overlapping pull requests](configuration.md#overlapping-pull-requests).
+- **Batches** are off by default. With `batch_max` above 1, the reviews come before the first check. Drover then checks
+  several reviewed PRs once on their combined commit and merges that commit. If the check fails, it finds the PR that
+  broke it, and only that PR goes to a fix lane. The diagram shows the default order.
+  See [batches](configuration.md#batches-of-reviewed-pull-requests).
+- **Check runners** are the places an official check can run. The default is the Drover host alone. A repo can list
+  other machines in order of preference, and each runner can be set to take more than one check at once. A check goes
+  to the first runner in the list with a free slot. If a runner is unavailable or gives no verdict, the next one gets
+  the check. That is not a failed check and uses no fix round. If no runner is left, the issue waits. Batches are
+  always checked on the Drover host, and none form while another machine is the repo's first choice.
+  See [check runners](configuration.md#check-runners).
+- **A paused repo** starts nothing: no lanes, checks, reviews, merges or scheduled jobs. Lanes already running carry
+  on, and Drover saves the result of each one that ends. Mirrors are still pushed. To hold only merges, use
+  `drover land pause` instead.
+
+Outside this loop:
+
+- **Promotion to `main`** is the owner's step. Drover never merges an issue's PR into `main`.
+  See [tested snapshots](commands.md#tested-snapshots).
+- **Mirrors** copy branches to another host after a merge. They never decide one.
+- **Releases** are built by the mirror's own workflows, from what is already merged.
+
+## Checks
+
+Only the official check can block a merge. The reviews are a separate requirement.
+
+```mermaid
+flowchart TD
+    L["Lane's own check, before it hands over"] --> O["Official check: drover/checks on the exact PR commit"]
+    O -->|fail| F["No merge: fix lane or owner"]
+    O -->|"pass, and the reviews pass"| M["Merge into staging"]
+    M --> C["Mirror's own CI, where the repo has one"]
+    M --> N["Nightly jobs"]
+    C -->|fail| B["Reported after the merge, which stays"]
+    N -->|fail| B
+```
+
+- **The lane's own check** lets the lane find and fix failures while it still has the work in hand. Drover does not
+  count it. A repo can make it a short one for fix lanes.
+  See [light checks](configuration.md#light-checks-in-fix-lanes).
+- **The official check** is the run Drover starts itself, on its own host or on another check runner. The result is
+  recorded as `drover/checks` on that one commit, so a new commit needs a new run. For a batch, that commit is the
+  combined one.
+- **Nightly jobs** run slower checks on code that is already merged. A trusted red run files a bug.
+  See [jobs](jobs.md).
+- **The mirror's own CI** runs on the merged commit, on the mirror's host. It can hold back a promotion or a release,
+  but it cannot undo the merge.
+
+By default the full check runs twice, because the two runs answer different questions. The lane's run is a claim: it may have
+covered an earlier commit or files that were never pushed. The official run is the proof, started by Drover on
+exactly the commit it will merge.
+
+"Heavy" is not a kind of check. It marks repos whose builds are big, and limits how many of those builds run at the
+same time. A heavy repo runs the same checks and may wait longer for them.
+See [heavy build slots](configuration.md#heavy-build-slots).
+
+### What a public mirror shows
+
+Nothing from Drover by default. A result belongs to one commit, and the merge makes a new one that the official check
+never ran on. With status publishing on, the mirror can still say that the same files passed before the merge.
+
+```mermaid
+flowchart TD
+    P["PR commit passes the official check"] --> S["Squash merge makes a new commit on staging"]
+    S --> M["Mirror pushes staging"]
+    M --> C["The mirror's own CI runs, where the repo has one"]
+    M --> T{"Status publishing on for this repo?"}
+    T -->|"no, the default"| X["The mirror shows no Drover result"]
+    T -->|yes| E{"Result recorded for the exact commit at the tip?"}
+    E -->|yes| G["The mirror shows drover/checks, pass or fail"]
+    E -->|"no, the usual case"| F{"Did Drover record at the merge that the files equal the checked PR commit?"}
+    F -->|yes| H["The mirror shows drover/checks: same files, checked before the merge"]
+    F -->|no| X
+```
+
+The "same files" status is for display only. It names the PR commit that was checked, does not claim that the merge
+commit was, and counts for no merge or promotion. If a newer check of that PR commit fails later, the status turns red.
+See [squash merges with the same files](outbound-ci.md#squash-merges-with-the-same-files).
+
+A merged commit gets its own result only when someone checks that exact commit, normally as part of a promotion.
+[Outbound CI](outbound-ci.md) explains how to turn publishing on and record such a result.
+
+## Changing this page
+
+The first diagram is generated from the table in `crates/core/src/workflow.rs`. A test compares that table with what
+`flow::decide` really does and fails when either one has a move the other lacks. After changing the table, run:
+
+```sh
+cargo run -p drover -- workflow --write docs/workflow.md
+```
+
+The rest of the page, including the two check diagrams, is written by hand.

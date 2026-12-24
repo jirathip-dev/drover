@@ -35,8 +35,15 @@ impl BatchCtx<'_> {
             .batch_mark
             .as_ref()
             .is_some_and(|m| m.head == pr.head_sha);
+        let unsettled = entry.workflow.merge_retry.as_ref().is_some_and(|r| r.is_for(&pr));
         let foreign = pr.issue.is_some_and(|n| n != issue);
-        if open_ask || alone || foreign || checks::is_errored(&entry) || pr.base_branch != self.cfg().integration {
+        if open_ask
+            || alone
+            || unsettled
+            || foreign
+            || checks::is_errored(&entry)
+            || pr.base_branch != self.cfg().integration
+        {
             return Ok(None);
         }
         let facts = IssueFacts {
@@ -192,6 +199,7 @@ impl BatchCtx<'_> {
             errors: 0,
             retry_at: 0,
             tree_checked: false,
+            failed_gates: Vec::new(),
             members: stack.members.clone(),
         };
         self.save_new(&batch, &stack)?;

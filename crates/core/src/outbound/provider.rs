@@ -1,4 +1,5 @@
 use super::{Linux, Provider, Route};
+use crate::db::outbound::Check;
 use crate::process::run_capture;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -77,13 +78,22 @@ impl Remote<'_> {
     pub(super) fn preflight(&self, linux: &Linux) -> Result<()> {
         self.route.provider.adapter().preflight(self, linux)
     }
-    pub(super) fn publish(&self, sha: &str, passed: bool) -> Result<u64> {
-        let description = if passed {
-            "Verified checks passed"
+    pub(super) fn publish(&self, sha: &str, check: &Check) -> Result<u64> {
+        let description = if check.head == sha {
+            let result = if check.passed { "passed" } else { "failed" };
+            format!("Verified checks {result}")
         } else {
-            "Verified checks failed"
+            let short = check.head.get(..7).context("invalid checked commit")?;
+            if check.passed {
+                format!("Same files passed checks before the merge, at commit {short}")
+            } else {
+                format!("Same files failed a later check, at commit {short}")
+            }
         };
-        self.route.provider.adapter().publish(self, sha, passed, description)
+        self.route
+            .provider
+            .adapter()
+            .publish(self, sha, check.passed, &description)
     }
     fn status_with_context(&self, path: &str, body: &Value) -> Result<u64> {
         let context = body.get("context").context("missing status context")?;

@@ -1,4 +1,4 @@
-use super::{acted, demo_service, demo_service_with, finish, sample_entry, DummyWorktree};
+use super::{acted, demo_service, demo_service_with, entry, finish, sample_entry, DummyWorktree};
 use crate::config::RepoConfig;
 use crate::drive::{findings_section, record_findings};
 use crate::host::RepoHost;
@@ -253,9 +253,7 @@ fn flaky_checks_retry_succeeds_on_retry_and_stops_when_budget_exhausted() -> Res
     assert_eq!(reports.first().map(|r| r.repo.as_str()), Some("demo"));
     assert!(acted(&reports, "checks passed"), "{reports:?}");
     assert_eq!(wt_pass.calls.load(Ordering::SeqCst), 2);
-    let e_pass = svc
-        .with_store(|s| s.queue_get("demo", issue.number))?
-        .ok_or_else(|| anyhow!("missing"))?;
+    let e_pass = entry(&svc, issue.number)?;
     assert!(e_pass.waiting.is_none(), "waiting={:?}", e_pass.waiting);
 
     let wt_fail = Arc::new(FlakyWt {
@@ -279,7 +277,7 @@ fn flaky_checks_retry_succeeds_on_retry_and_stops_when_budget_exhausted() -> Res
     Ok(())
 }
 
-fn ready_for_merge(
+pub(super) fn ready_for_merge(
     svc: &crate::service::DroverService,
     host: &crate::host::fake::FakeHost,
     title: &str,
@@ -359,9 +357,7 @@ fn unrelated_merged_pr_never_inherits_pending_merge_evidence() -> Result<()> {
             assert!(!events.iter().any(|e| e.kind == "merged"));
             let open = host.with_state(|s| s.issues.get(&n).is_some_and(|i| i.state == "open"))?;
             assert!(open, "foreign merge closed the issue");
-            let entry = svc
-                .with_store(|s| s.queue_get("demo", n))?
-                .ok_or_else(|| anyhow!("missing entry"))?;
+            let entry = entry(&svc, n)?;
             assert_ne!(entry.stage, IssueStage::Merged);
             assert_eq!(entry.pr_number, Some(pr.number), "{mismatch}");
             let wait = if mismatch == "repo" {
@@ -382,9 +378,7 @@ fn a_manual_merge_after_a_definite_refusal_gets_no_drover_credit() -> Result<()>
     add_better_row(&svc, n, &pr.head_sha)?;
     host.with_state(|s| s.refuse_merge = Some("Anvil merge refused (HTTP 405)".into()))?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "HTTP 405"));
-    let entry = svc
-        .with_store(|s| s.queue_get("demo", n))?
-        .ok_or_else(|| anyhow!("missing entry"))?;
+    let entry = entry(&svc, n)?;
     assert_eq!(entry.workflow.pending_merge, None);
     svc.drive_now(Some("demo"), "test")?;
     let refused = svc.recent_events(Some("demo"), 40)?;
@@ -555,9 +549,7 @@ fn closed_pr_clears_link_and_shed_outage_preserves_live_lane() -> Result<()> {
     svc.with_store(|s| s.queue_upsert(&e1))?;
     let r1 = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r1, "spawned impl lane"), "{r1:?}");
-    let reloaded = svc
-        .with_store(|s| s.queue_get("demo", i1.number))?
-        .ok_or_else(|| anyhow!("missing"))?;
+    let reloaded = entry(&svc, i1.number)?;
     assert!(reloaded.pr_number.is_none());
 
     let i2 = host.create_issue("Shed down", "AC", &[])?;
@@ -569,9 +561,7 @@ fn closed_pr_clears_link_and_shed_outage_preserves_live_lane() -> Result<()> {
     let before = lanes.with_state(|s| s.spawned.len())?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(lanes.with_state(|s| s.spawned.len())?, before);
-    let reloaded2 = svc
-        .with_store(|s| s.queue_get("demo", i2.number))?
-        .ok_or_else(|| anyhow!("missing"))?;
+    let reloaded2 = entry(&svc, i2.number)?;
     assert_eq!(reloaded2.waiting.as_deref(), Some("lane working (impl)"));
     Ok(())
 }
@@ -619,9 +609,7 @@ fn drive_skips_pr_checks_on_hold_wait_or_closed_pr_and_invalidates_verdict_on_he
     svc.with_store(|s| s.queue_upsert(&e4))?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(host.with_state(|s| s.pr_checks_calls)?, 1);
-    let after = svc
-        .with_store(|s| s.queue_get("demo", i4.number))?
-        .ok_or_else(|| anyhow!("missing"))?;
+    let after = entry(&svc, i4.number)?;
     assert!(after.last_verdict.is_none());
     Ok(())
 }

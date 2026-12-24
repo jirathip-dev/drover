@@ -61,7 +61,7 @@ fails returns its error as text with `isError: true`.
 | `drover_lane_read` | **`name`**, `lines` | The last `lines` (default 120) of a live or exited lane's output |
 | `drover_asks_list` | `repo`, `open` | Owner asks, issue-level and fleet-wide; `open` defaults to `true` |
 | `drover_ask_create` | **`repo`**, **`question`**, `issue`, `kind`, `options` | Open an ask on an issue, or repo-wide without `issue`; `kind` defaults to `owner` |
-| `drover_ask_answer` | **`id`**, **`choice`** | Answer an open ask |
+| `drover_ask_answer` | **`id`**, **`choice`** | Answer an open ask; `mirror-intake` asks are refused, only the owner answers those |
 | `drover_events` | `repo`, `limit` | Recent workflow events; `limit` defaults to 40, at most 500 |
 | `drover_issues_list` | **`repo`**, `open` | Issues on the repo's host; `open` defaults to `true` |
 | `drover_issue_create` | **`repo`**, **`title`**, `body`, `labels`, `enqueue` | File an issue on the host, and queue it with `enqueue` |
@@ -69,7 +69,7 @@ fails returns its error as text with `isError: true`.
 | `drover_pr_diff` | **`repo`**, **`pr`** | A pull request's unified diff |
 | `drover_repo_pause` | **`repo`**, **`paused`** | Pause or resume scheduling for a repo |
 | `drover_mirror_sync` | `repo` | Push the configured external mirrors after a leak check |
-| `drover_mirror_watch` | `repo` | Read GitHub Actions runs on mirrors, file a `nightly` bug for a red run, publish releases |
+| `drover_mirror_watch` | `repo` | Read GitHub Actions runs on mirrors, file a `nightly` bug for a red run, publish releases, raise [intake asks](configuration.md#issues-from-a-github-mirror) |
 | `drover_housekeep` | | Prune finished or idle issue worktrees and keep them under `worktree_budget_gb` |
 | `drover_jobs_run` | `repo`, `force` | Run the due jobs now; `force` runs them all, even in paused repos |
 | `drover_drive` | `repo` | Run one drive tick now: sync checks, harvest reviews, spawn lanes, merge verified PRs |

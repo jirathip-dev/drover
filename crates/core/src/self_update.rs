@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod serve_job;
+use serve_job::ServeJob;
+
 /// What `drover self-update` was asked to do.
 #[derive(Debug, Clone)]
 pub struct UpdateOpts {
@@ -36,6 +39,9 @@ pub(crate) trait World {
     fn in_git(&self, dir: &Path) -> bool;
     fn serve_loaded(&self) -> Result<bool>;
     fn restart_serve(&self) -> Result<()>;
+    fn signature_refused(&self) -> Result<bool>;
+    fn reregister_serve(&self) -> Result<()>;
+    fn restore_serve(&self) -> Result<()>;
     fn wait_healthy(&self, sha: &str) -> Result<()>;
 }
 
@@ -159,7 +165,18 @@ fn restart_checked(world: &dyn World, head: &str, exe: &Path, old: &Path, rep: &
         return Ok(());
     }
     let short = head.get(..7).unwrap_or(head);
-    let checked = world.restart_serve().and_then(|()| world.wait_healthy(head));
+    let mut checked = world.restart_serve().and_then(|()| world.wait_healthy(head));
+    let refused = checked.is_err() && world.signature_refused().unwrap_or(false);
+    if refused {
+        rep.lines.push(format!(
+            "= launchd refused {} for its new signature (OS_REASON_CODESIGNING): registering the job again",
+            crate::timer::SERVE
+        ));
+        checked = world
+            .reregister_serve()
+            .context("registering the job again failed")
+            .and_then(|()| world.wait_healthy(head));
+    }
     let Err(e) = checked else {
         rep.lines
             .push(format!("✓ restarted {}: healthy on {short}", crate::timer::SERVE));
@@ -169,9 +186,12 @@ fn restart_checked(world: &dyn World, head: &str, exe: &Path, old: &Path, rep: &
         return Err(e.context("the new serve is not healthy and there is no old binary to roll back to"));
     }
     std::fs::rename(old, exe).with_context(|| format!("rolling {} back", exe.display()))?;
-    let back = world
-        .restart_serve()
-        .map_or_else(|r| format!("; its restart failed too: {r:#}"), |()| String::new());
+    let restarted = if refused {
+        world.restore_serve()
+    } else {
+        world.restart_serve()
+    };
+    let back = restarted.map_or_else(|r| format!("; its restart failed too: {r:#}"), |()| String::new());
     Err(e.context(format!(
         "the new serve is not healthy: rolled back to the old binary{back}"
     )))
@@ -259,6 +279,11 @@ impl Host<'_> {
     fn run(&self, cmd: &mut Command, what: &str) -> Result<String> {
         crate::process::run_ok(cmd, self.timeout(), what)
     }
+
+    fn serve(&self) -> Result<ServeJob> {
+        let env = farrier_service::Env::host()?;
+        ServeJob::new(env, self.cfg, self.cfg_path, &self.opts.exe)
+    }
 }
 
 impl World for Host<'_> {
@@ -290,13 +315,23 @@ impl World for Host<'_> {
     }
 
     fn serve_loaded(&self) -> Result<bool> {
-        let svc = crate::timer::serve_service(self.cfg, self.cfg_path, &self.opts.exe)?;
-        Ok(svc.status()?.loaded)
+        self.serve()?.loaded()
     }
 
     fn restart_serve(&self) -> Result<()> {
-        crate::timer::serve_service(self.cfg, self.cfg_path, &self.opts.exe)?.restart()?;
-        Ok(())
+        self.serve()?.restart()
+    }
+
+    fn signature_refused(&self) -> Result<bool> {
+        self.serve()?.signature_refused()
+    }
+
+    fn reregister_serve(&self) -> Result<()> {
+        self.serve()?.reregister()
+    }
+
+    fn restore_serve(&self) -> Result<()> {
+        self.serve()?.restore()
     }
 
     fn wait_healthy(&self, sha: &str) -> Result<()> {

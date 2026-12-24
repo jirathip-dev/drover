@@ -3,6 +3,7 @@ mod rig;
 
 use super::{host_fault, member_notes, Batch, CheckRun, Member, Phase, Step};
 use crate::check_runner::RunnerName;
+use crate::db::Store;
 use crate::model::IssueStage;
 use anyhow::{anyhow, ensure, Result};
 use rig::{git, Crash, Rig, GATE};
@@ -38,6 +39,7 @@ fn batch(size: u64) -> Batch {
         errors: 0,
         retry_at: 0,
         tree_checked: false,
+        failed_gates: vec![],
     }
 }
 
@@ -222,6 +224,7 @@ fn a_flaky_gate_blames_nobody() -> Result<()> {
 fn a_member_that_conflicts_is_left_out_and_keeps_its_own_path() -> Result<()> {
     let mut rig = Rig::new(Some(4), GATE)?;
     rig.repo_mut()?.serialize_overlaps = false;
+    rig.repo_mut()?.resolve_cmd = Some("echo one > same.txt; git add same.txt".into());
     rig.restart()?;
     let a = rig.reviewed("same.txt", "one\n")?;
     let clash = rig.reviewed("same.txt", "two\n")?;
@@ -537,8 +540,30 @@ fn a_lost_merge_answer_is_confirmed_and_never_merged_twice() -> Result<()> {
 }
 
 #[test]
-fn a_push_racing_the_merge_is_reported_as_a_tree_mismatch() -> Result<()> {
+fn bug_314_a_batch_waits_for_an_unanswered_merge_before_it_sends_another() -> Result<()> {
     let rig = Rig::new(Some(4), GATE)?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive()?;
+    rig.host
+        .fake
+        .with_state(|s| s.defer_merge = Some("merge unconfirmed".into()))?;
+    rig.drive()?;
+    rig.edit_batches(|b| assert!(b.retry_at >= Store::now_ts() + 590, "{}", b.retry_at))?;
+    let sent = rig.host.fake.with_state(|s| {
+        s.defer_merge = None;
+        s.merge_calls
+    })?;
+    assert_eq!(sent, 1);
+    rig.edit_batches(|b| b.retry_at = 0)?;
+    rig.drive_times(2)?;
+    rig.assert_landed(&issues)?;
+    Ok(())
+}
+
+#[test]
+fn a_push_racing_the_merge_is_reported_as_a_tree_mismatch() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    publish_checks(&mut rig)?;
     let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
     let moved = rig.commit("origin/staging", "next", "other.txt", "o")?;
     let origin = rig.host.origin.clone();
@@ -551,6 +576,7 @@ fn a_push_racing_the_merge_is_reported_as_a_tree_mismatch() -> Result<()> {
     rig.drive_times(2)?;
     rig.assert_landed(&issues)?;
     assert_eq!(rig.count("batch-tree-mismatch")?, 1);
+    assert_eq!(rig.count("outbound-same-tree")?, 0);
     Ok(())
 }
 
@@ -725,6 +751,28 @@ fn a_split_keeps_the_worker_and_its_progress_until_it_ends() -> Result<()> {
     let kinds = order(&rig)?;
     let solo = kinds.iter().position(|k| k == "checks-started");
     assert!(solo > kinds.iter().position(|k| k == "batch-landed"), "{kinds:?}");
+    Ok(())
+}
+
+#[test]
+fn a_batch_hands_its_failed_gates_to_the_culprits_fix_lane() -> Result<()> {
+    let report = r#"{"jobs":[{"gates":[{"id":"rust/test","outcome":{"failed":{"exit":1}}}]}]}"#;
+    let gate =
+        format!("{GATE} || {{ mkdir -p target/gatekeeper; echo '{report}' >target/gatekeeper/report.json; false; }}");
+    let rig = Rig::new(Some(4), &gate)?;
+    let good = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    let bad = rig.reviewed("bad.txt", "x")?;
+    rig.daemon_times(5)?;
+    rig.assert_landed(&good)?;
+    let events = rig.events()?;
+    let red = events.iter().find(|e| e.kind == "batch-checks-fail");
+    let gates = serde_json::json!(["rust/test"]);
+    assert_eq!(red.map(|e| &e.data["failed_gates"]), Some(&gates));
+    let kept = rig.entry(bad)?.workflow.failed_check;
+    assert_eq!(
+        kept.map(|f| (f.gates, f.fix_rounds)),
+        Some((vec!["rust/test".into()], 0))
+    );
     Ok(())
 }
 
@@ -918,5 +966,42 @@ fn an_error_after_the_check_ran_counts_as_a_try_and_pauses_the_batch() -> Result
     rig.daemon_times(2)?;
     rig.assert_landed(&issues)?;
     assert_eq!((rig.runs(), rig.count("batch-planned")?), (2, 1));
+    Ok(())
+}
+
+fn publish_checks(rig: &mut Rig) -> Result<()> {
+    rig.repo_mut()?.outbound_ci = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "provider": "github", "project": "example/demo", "publish_checks": true
+    }))?);
+    rig.restart()
+}
+
+#[test]
+fn a_batch_landing_its_checked_files_records_evidence_for_its_own_pr() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    publish_checks(&mut rig)?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive_times(3)?;
+    rig.assert_landed(&issues)?;
+    let events = rig.events()?;
+    let same = events
+        .iter()
+        .filter(|e| e.kind == "outbound-same-tree")
+        .collect::<Vec<_>>();
+    let [same] = same.as_slice() else {
+        anyhow::bail!("expected one evidence event")
+    };
+    let landed = events
+        .iter()
+        .find(|e| e.kind == "batch-landed")
+        .ok_or_else(|| anyhow!("no landing"))?;
+    let tip = git(&rig.host.origin, &["rev-parse", "refs/heads/staging"])?;
+    assert_eq!(same.data["pr"], landed.data["pr"]);
+    assert_eq!(same.data["checked_sha"], landed.data["head_sha"]);
+    assert_eq!(same.data["merge_sha"], tip.as_str());
+    assert_eq!(
+        same.data["tree"],
+        git(&rig.host.origin, &["rev-parse", "refs/heads/staging^{tree}"])?.as_str()
+    );
     Ok(())
 }

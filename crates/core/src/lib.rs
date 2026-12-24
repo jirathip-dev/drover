@@ -41,6 +41,7 @@ pub mod webhook;
 pub use service::DroverService;
 pub mod shed;
 pub mod spike;
+pub mod workflow;
 pub mod worktree;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.
@@ -72,6 +73,7 @@ mod tests {
     mod lane_telemetry;
     mod liveness;
     mod mirror_capacity;
+    mod mirror_intake;
     mod mirror_nightly;
     mod mirror_tested_branch;
     mod mirror_trust;
@@ -89,7 +91,9 @@ mod tests {
     mod stage_rounds;
     mod status_accounts;
     mod status_projection;
+    mod stuck_merge;
     mod update;
+    mod workflow;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
@@ -226,6 +230,23 @@ mod tests {
         demo_service_with(repo, Arc::new(DummyWorktree { checks_ok: true }))
     }
 
+    fn service_on(
+        cfg: Config,
+        store: Store,
+        lanes: Arc<dyn LaneRunner>,
+        worktrees: Arc<dyn WorktreeManager>,
+        host: &FakeHost,
+    ) -> DroverService {
+        let host = host.clone();
+        DroverService::with_components(
+            cfg,
+            store,
+            lanes,
+            worktrees,
+            Arc::new(move |_| Ok(Box::new(host.clone()))),
+        )
+    }
+
     fn demo_service_with(
         repo: RepoConfig,
         worktrees: Arc<dyn WorktreeManager>,
@@ -246,14 +267,7 @@ mod tests {
             repo: repos,
             ..Config::default()
         };
-        let host_clone = fake_host.clone();
-        let svc = DroverService::with_components(
-            cfg,
-            Store::open_memory()?,
-            fake_lanes.clone(),
-            worktrees,
-            Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
-        );
+        let svc = service_on(cfg, Store::open_memory()?, fake_lanes.clone(), worktrees, &fake_host);
         Ok((svc, fake_host, fake_lanes))
     }
 
@@ -1049,6 +1063,21 @@ mod tests {
         };
         assert_eq!(grant.head().to_string(), sha);
         Ok(())
+    }
+
+    fn entry(svc: &crate::DroverService, issue: u64) -> Result<crate::model::QueueEntry> {
+        svc.queue_list(Some("demo"), true)?
+            .into_iter()
+            .find(|e| e.issue == issue)
+            .ok_or_else(|| anyhow::anyhow!("#{issue} not queued"))
+    }
+
+    fn set_pr_head(host: &crate::host::fake::FakeHost, number: u64, head: &str) -> Result<()> {
+        host.with_state(|s| {
+            if let Some(pr) = s.prs.get_mut(&number) {
+                pr.head_sha = head.into();
+            }
+        })
     }
 
     fn finish(lanes: &FakeLaneRunner, name: &str, output: &str) -> Result<()> {
@@ -2364,12 +2393,28 @@ mod tests {
         }
     }
 
+    pub(crate) fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", test_git_config())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     pub(crate) fn test_git_config() -> &'static Path {
         static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         CFG.get_or_init(|| {
             let path = std::env::temp_dir().join(format!("drover-test-gitconfig-{}", std::process::id()));
             let body = concat!(
                 "[core]\n\tfsync = none\n",
+                "[user]\n\tuseConfigOnly = true\n",
                 "[gc]\n\tauto = 0\n\tautoDetach = false\n",
                 "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
                 "[receive]\n\tautogc = false\n",
@@ -2384,7 +2429,7 @@ mod tests {
     }
 
     #[test]
-    fn test_git_config_disables_detached_maintenance_and_autogc() -> Result<()> {
+    fn test_git_config_disables_detached_maintenance_autogc_and_guessed_identity() -> Result<()> {
         let out = std::process::Command::new("git")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", test_git_config())
@@ -2394,6 +2439,7 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         for expected in [
             "core.fsync=none",
+            "user.useconfigonly=true",
             "gc.auto=0",
             "maintenance.auto=false",
             "receive.autogc=false",

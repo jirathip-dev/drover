@@ -48,6 +48,12 @@ pub struct MirrorConfig {
     /// Tag prefixes whose releases are marked as prereleases (e.g. `["build-staging-"]`); none by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prerelease_prefixes: Vec<String>,
+    /// Raise an owner ask for each new issue on this GitHub mirror, and copy the approved ones to the repo's own host. Off by default.
+    #[serde(default)]
+    pub issue_intake: bool,
+    /// Most intake asks about single issues that may be open at once for this mirror (default 5). Further issues share one ask.
+    #[serde(default = "default_issue_intake_max_asks")]
+    pub issue_intake_max_asks: usize,
 }
 
 const MIRROR_WATCHES: [&str; 2] = ["push", "nightly"];
@@ -96,6 +102,23 @@ impl MirrorConfig {
         }
         if self.prerelease_prefixes.iter().any(String::is_empty) {
             return Err(anyhow!("{at}: prerelease_prefixes has an empty prefix"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_intake(&self, repo: &str, rcfg: &RepoConfig) -> Result<()> {
+        if !self.issue_intake {
+            return Ok(());
+        }
+        let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
+        let Some(slug) = crate::mirror_watch::github_slug(&self.remote_url) else {
+            return Err(anyhow!("{at}: issue_intake needs a GitHub mirror"));
+        };
+        if rcfg.provider == ProviderKind::Github && rcfg.slug.eq_ignore_ascii_case(&slug) {
+            return Err(anyhow!("{at}: issue_intake would copy the repo's issues onto itself"));
+        }
+        if self.issue_intake_max_asks == 0 {
+            return Err(anyhow!("{at}: issue_intake_max_asks must be greater than 0"));
         }
         Ok(())
     }
@@ -474,6 +497,12 @@ pub struct RepoConfig {
     /// Explicit check command (otherwise auto-detects `.gatekeeper/run` or `.gatekeeper/config.toml`).
     #[serde(default)]
     pub check_cmd: Option<String>,
+    /// Command that resolves and stages conflicted generated files when Drover merges `integration` into a PR. Unset sends every conflict to a fix lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_cmd: Option<String>,
+    /// Seconds one `resolve_cmd` run may take before it counts as failed (default: 300).
+    #[serde(default = "default_resolve_timeout_secs")]
+    pub resolve_timeout_secs: u64,
     /// Where this repo's PR check runs, first choice first: `local`, `runners` (`docs/configuration.md`). Empty is `["local"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_runners: Vec<RunnerName>,
@@ -547,6 +576,9 @@ pub struct RepoConfig {
     pub nightly_cmd: Option<String>,
     #[serde(default = "default_flaky_retries")]
     pub ci_flaky_retries: u32,
+    /// Fix lanes of a Gatekeeper repo rerun the failed gates, the core gates and related tests, not the full check (default: off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light_fix_checks: bool,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
@@ -604,6 +636,8 @@ impl Default for RepoConfig {
             clone_url: None,
             integration: default_integration(),
             check_cmd: None,
+            resolve_cmd: None,
+            resolve_timeout_secs: default_resolve_timeout_secs(),
             check_runners: Vec::new(),
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
@@ -631,6 +665,7 @@ impl Default for RepoConfig {
             local_nightly: false,
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
+            light_fix_checks: false,
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
             ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
@@ -860,6 +895,7 @@ impl Config {
         for (name, r) in &self.repo {
             for m in &r.mirror {
                 m.validate(name)?;
+                m.validate_intake(name, r)?;
             }
             if r.batch_mirrors && (self.mirror_push_secs == 0 || r.provider != ProviderKind::Anvil) {
                 anyhow::bail!("batched mirrors require Anvil and a periodic mirror worker");
@@ -875,6 +911,12 @@ impl Config {
             }
             if r.batch_max == Some(0) {
                 anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
+            }
+            if r.resolve_cmd.as_ref().is_some_and(|cmd| cmd.trim().is_empty()) {
+                anyhow::bail!("repo.{name}.resolve_cmd is empty; remove it to send conflicts to a fix lane");
+            }
+            if r.resolve_timeout_secs == 0 {
+                anyhow::bail!("repo.{name}.resolve_timeout_secs must be greater than 0");
             }
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
@@ -1150,6 +1192,10 @@ fn default_agent() -> String {
     "claude".into()
 }
 
+fn default_issue_intake_max_asks() -> usize {
+    5
+}
+
 fn default_mirror_push_secs() -> u64 {
     3600
 }
@@ -1184,6 +1230,10 @@ fn default_kick_debounce_ms() -> u64 {
 
 fn default_drive_lock_wait_ms() -> u64 {
     30_000
+}
+
+fn default_resolve_timeout_secs() -> u64 {
+    300
 }
 
 fn default_sync_interval() -> String {

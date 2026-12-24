@@ -963,15 +963,7 @@ fn housekeep_defers_to_drive_and_protects_both_sides_of_a_ratchet() -> Result<()
     let lock_path = tmp.join("drive.lock");
     let lock = std::fs::File::create(&lock_path)?;
     lock.try_lock()?;
-    let lanes = Arc::new(FakeLaneRunner::new());
-    let svc = DroverService::with_components(
-        cfg.clone(),
-        Store::open_memory()?,
-        lanes,
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
-    )
-    .with_drive_lock_for_test(lock_path);
+    let svc = budget_service(cfg.clone(), Store::open_memory()?).with_drive_lock_for_test(lock_path);
     let held = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
     assert!(held.removed_worktrees.is_empty() && held.removed_caches.is_empty());
     assert_eq!(last_housekeep(&svc)?, "busy");
@@ -1010,13 +1002,7 @@ fn housekeep_holds_local_work_on_both_orphan_and_budget_paths() -> Result<()> {
     std::fs::create_dir_all(&unknown)?;
     let store = Store::open_memory()?;
     store.queue_add("demo", 4, None, None, "test")?;
-    let svc = DroverService::with_components(
-        cfg,
-        store,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
-    );
+    let svc = budget_service(cfg, store);
     let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
     assert_eq!(report.held.len(), 5, "{report:?}");
     assert_eq!(report.removed_worktrees, Vec::<String>::new());
@@ -1454,14 +1440,7 @@ fn housekeeping_surfaces_drive_lock_faults_instead_of_reporting_busy() -> Result
     let wt = cache_fixture(&cfg, "issue-7-ratchet-base")?;
     let unusable = tmp.join("drive.lock");
     std::fs::create_dir_all(&unusable)?;
-    let svc = DroverService::with_components(
-        cfg,
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
-    )
-    .with_drive_lock_for_test(unusable);
+    let svc = budget_service(cfg, Store::open_memory()?).with_drive_lock_for_test(unusable);
     let err = svc
         .housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})
         .err()

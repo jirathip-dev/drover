@@ -1407,11 +1407,36 @@ impl DroverService {
             let (ask, event) = s.create_ask_with_event(repo, issue, kind, question, options, actor)?;
             Ok((ask.clone(), Some(ProjectionDelta::AskCreated { ask, event })))
         })?;
-        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
-            webhook::dispatch(&cfg_all.webhook, "ask.opened", repo, &v);
-        }
-        self.notify_ask(repo, &ask);
+        self.announce_ask(&ask);
         Ok(ask)
+    }
+
+    pub(crate) fn create_ask_with_state(
+        &self,
+        repo: &str,
+        kind: &str,
+        question: &str,
+        options: &[String],
+        actor: &str,
+        state_kind: &str,
+        state: impl FnOnce(&str) -> serde_json::Value,
+    ) -> Result<AskRecord> {
+        let ask = self.with_store(|s| {
+            s.in_immediate_tx(|s| {
+                let (ask, _) = s.create_ask_with_event(repo, None, kind, question, options, actor)?;
+                s.append_event(repo, None, state_kind, actor, &state(&ask.id))?;
+                Ok(ask)
+            })
+        })?;
+        self.announce_ask(&ask);
+        Ok(ask)
+    }
+
+    fn announce_ask(&self, ask: &AskRecord) {
+        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(ask)) {
+            webhook::dispatch(&cfg_all.webhook, "ask.opened", &ask.repo, &v);
+        }
+        self.notify_ask(&ask.repo, ask);
     }
 
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
@@ -1445,6 +1470,7 @@ impl DroverService {
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
+        self.check_intake_choice(id, choice)?;
         let adopted_pr = self.validate_pr_adopt_ask_choice(id, choice)?;
         let ask = self.with_store_projected(|s| {
             let (ask, updated_queue, events) = s.answer_ask_with_pr_delta(id, choice, actor, adopted_pr.as_ref())?;
@@ -2289,7 +2315,7 @@ impl DroverService {
         crate::ops::sync_mirrors(self, repo, actor)
     }
 
-    /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs and publish releases.
+    /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs, publish releases and take in issues.
     pub fn watch_mirrors(
         &self,
         repo: Option<&str>,

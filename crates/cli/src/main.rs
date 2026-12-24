@@ -108,6 +108,15 @@ enum Cmd {
     },
     #[command(about = "Show fleet status across all attached repos")]
     Status,
+    #[command(about = "Print the diagram of how an issue becomes a merge, as Mermaid")]
+    Workflow {
+        #[arg(
+            long,
+            value_name = "PAGE",
+            help = "Rewrite the generated diagram block in this page instead"
+        )]
+        write: Option<PathBuf>,
+    },
     #[command(about = "Manage the issue queue")]
     Queue {
         #[command(subcommand)]
@@ -176,7 +185,9 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
-    #[command(about = "Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases")]
+    #[command(
+        about = "Watch GitHub mirrors: file `nightly` bugs for red Actions runs, publish releases, take in issues"
+    )]
     MirrorWatch {
         #[arg(long)]
         repo: Option<String>,
@@ -812,8 +823,18 @@ fn parse_ratchet_lang(raw: Option<&str>) -> Result<Option<drover_core::ratchet::
     Ok(Some(lang))
 }
 
+fn in_managed_lane() -> bool {
+    std::env::var_os("DROVER_MANAGED_LANE").is_some()
+}
+
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(val)?);
+    if in_managed_lane() {
+        let mut val = serde_json::to_value(val)?;
+        drover_core::mirror_watch::intake::withhold(&mut val);
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(val)?);
+    }
     Ok(())
 }
 
@@ -1529,7 +1550,12 @@ fn run_queue_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bo
 }
 
 fn run_asks_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bool) -> Result<()> {
-    emit(json, &svc.list_asks(repo, !all)?, |asks| {
+    let mut asks = svc.list_asks(repo, !all)?;
+    if in_managed_lane() {
+        asks.iter_mut()
+            .for_each(drover_core::mirror_watch::intake::withhold_ask);
+    }
+    emit(json, &asks, |asks| {
         for a in asks {
             let scope = a.issue.map_or_else(|| "fleet".into(), |n| format!("#{n}"));
             println!("{} {} {} [{}] {}", a.id, a.repo, scope, a.kind, a.question);
@@ -1606,6 +1632,17 @@ fn run_serve(svc: Arc<DroverService>, addr: &str, drive_secs: u64, ui_dir: Optio
         .build()
         .context("starting tokio runtime for `drover serve`")?;
     rt.block_on(drover_server::serve(svc, addr, drive_secs, ui_dir))
+}
+
+fn run_workflow(page: Option<&std::path::Path>) -> Result<()> {
+    if let Some(path) = page {
+        let text = std::fs::read_to_string(path)?;
+        std::fs::write(path, drover_core::workflow::rewrite(&text)?)?;
+        println!("Rewrote the diagram in {}", path.display());
+    } else {
+        println!("{}", drover_core::workflow::diagram());
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -1697,6 +1734,7 @@ fn main() -> Result<()> {
                 },
         } => return run_ratchet_invariants(&root, &kind, lang.as_deref(), evidence.as_deref(), json),
         Cmd::Bench { ref sub } => return run_bench(sub, json),
+        Cmd::Workflow { write } => return run_workflow(write.as_deref()),
         _ => {}
     }
 
@@ -1748,6 +1786,9 @@ fn main() -> Result<()> {
                 emit(json, &conflict, |c| {
                     let state = if apply { "queued" } else { "eligible (dry run)" };
                     println!("{repo} #{issue}: {state} at {} ({} files)", c.head, c.files.len());
+                    if !c.extra.is_empty() {
+                        println!("also edited outside the conflict: {}", c.extra.join(", "));
+                    }
                 })?;
             }
             QueueCmd::Ls { repo, all } => run_queue_ls_cmd(&svc, repo.as_deref(), all, json)?,
@@ -1846,7 +1887,12 @@ fn main() -> Result<()> {
                 kind,
                 options,
             } => print_json(&svc.create_ask(&repo, issue, &kind, &question, &options, "cli")?)?,
-            AsksCmd::Answer { id, choice } => print_json(&svc.answer_ask(&id, &choice, "cli")?)?,
+            AsksCmd::Answer { id, choice } => {
+                if in_managed_lane() {
+                    svc.check_agent_may_answer(&id)?;
+                }
+                print_json(&svc.answer_ask(&id, &choice, "cli")?)?;
+            }
         },
         Cmd::Signal {
             repo,
@@ -2155,6 +2201,7 @@ fn main() -> Result<()> {
         | Cmd::Attach { .. }
         | Cmd::Lessons { .. }
         | Cmd::Bench { .. }
+        | Cmd::Workflow { .. }
         | Cmd::SelfUpdate { .. }
         | Cmd::Timer { .. } => {}
     }
