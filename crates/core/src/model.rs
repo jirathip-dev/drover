@@ -323,6 +323,33 @@ pub struct QueueEntry {
     /// Optional workflow-stage progress (design/architect notes, verify verdict).
     #[serde(default)]
     pub workflow: WorkflowState,
+    /// The batch this PR is in. Filled in status only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchPlace>,
+    /// Why this reviewed PR takes its own check while its repo batches. Filled in status only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_alone: Option<ChecksAlone>,
+}
+
+impl QueueEntry {
+    pub(crate) fn show_batch(&mut self, batching: bool) {
+        self.batch.clone_from(&self.workflow.batch);
+        self.checks_alone = if batching && self.last_verdict.as_deref() == Some("PASS") {
+            self.checked_alone()
+        } else {
+            None
+        };
+    }
+
+    fn checked_alone(&self) -> Option<ChecksAlone> {
+        let head = self.head_sha.as_deref()?;
+        let failed = |f: &FailedInput| Some(f.pr) == self.pr_number && f.head == head;
+        let mark = self.workflow.batch_mark.as_ref().filter(|m| m.head == head);
+        mark.and_then(|m| m.why.clone()).or_else(|| {
+            let failed = self.workflow.failed_input.as_ref().is_some_and(failed);
+            failed.then(|| ChecksAlone::new(AloneCode::FailedCheck, "its own check failed at this head"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +470,8 @@ pub struct WorkflowState {
     /// What a batch learned about one head: it takes its own check, and may need a fix round first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_mark: Option<BatchMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) batch: Option<BatchPlace>,
     /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_branch: Option<String>,
@@ -600,14 +629,83 @@ pub struct BatchMark {
     pub head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+    /// Missing on marks from before #340, which are decided again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<ChecksAlone>,
+    /// Integration commit the head conflicted with. The mark ends once that branch moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+/// Why a reviewed PR is checked outside a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksAlone {
+    pub code: AloneCode,
+    pub reason: String,
+}
+
+impl ChecksAlone {
+    pub(crate) fn new(code: AloneCode, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AloneCode {
+    Conflict,
+    Law,
+    Ratchet,
+    FailedCheck,
+    Error,
+}
+
+/// The batch a PR is in, and since when (unix seconds) it is in this state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchPlace {
+    pub id: String,
+    pub state: BatchState,
+    pub since: i64,
+    pub members: Vec<BatchPeer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchState {
+    Waiting,
+    Checking,
+    Landing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchPeer {
+    pub issue: u64,
+    pub pr: u64,
 }
 
 impl BatchMark {
-    pub(crate) fn alone(head: &str) -> Self {
+    pub(crate) fn alone(head: &str, why: ChecksAlone) -> Self {
         Self {
             head: head.to_string(),
             failed: None,
+            why: Some(why),
+            base: None,
         }
+    }
+
+    pub(crate) fn culprit(head: &str, batch: &str) -> Self {
+        let why = ChecksAlone::new(AloneCode::FailedCheck, format!("it failed the check of batch {batch}"));
+        Self {
+            failed: Some(batch.to_string()),
+            ..Self::alone(head, why)
+        }
+    }
+
+    pub(crate) fn holds(&self, head: &str) -> bool {
+        self.head == head && (self.failed.is_some() || self.why.is_some())
     }
 
     pub(crate) fn failed_at(&self, head: &str) -> Option<&str> {

@@ -15,6 +15,7 @@ pub(crate) const DIR: &str = "batch";
 pub trait BatchTree {
     fn base(&self, repo: &str, cfg: &RepoConfig) -> Result<String>;
     fn checkout(&self, repo: &str, cfg: &RepoConfig, commit: &str) -> Result<PathBuf>;
+    fn switch(&self, cfg: &RepoConfig, cwd: &Path, commit: &str) -> Result<()>;
     fn merge(&self, cfg: &RepoConfig, cwd: &Path, head: &str, message: &str) -> Result<Option<String>>;
     fn check(
         &self,
@@ -62,6 +63,10 @@ impl BatchTree for GitWorktreeManager {
             Some(&bare),
         )?;
         Ok(wt)
+    }
+
+    fn switch(&self, cfg: &RepoConfig, cwd: &Path, commit: &str) -> Result<()> {
+        reset(cfg, cwd, commit)
     }
 
     fn merge(&self, cfg: &RepoConfig, cwd: &Path, head: &str, message: &str) -> Result<Option<String>> {

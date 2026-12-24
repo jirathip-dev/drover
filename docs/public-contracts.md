@@ -226,7 +226,13 @@ Strictly match an OPEN same-repo PR to an issue:
 - A host error never counts as a failed check. Exit codes of a killed process, a missing worktree, and full-disk or
   missing gate log lines in the output are host errors.
 - `WorkflowState::batch_mark` holds for one head: that head is checked alone, and `failed` also asks for a fix
-  round. The fix round clears `failed`.
+  round. The fix round clears `failed`. A mark with `base` ends once the integration branch leaves that commit. A mark
+  with neither `why` nor `failed` was written before #340 and is ignored, so the PR is decided again.
+- `guard = "pr"` rows are measured by the check worker, never while the batch forms. Every guarded member must pass at
+  its own head before the first check, and every commit that counts as passed must pass them against `Batch::base`. A
+  host error before that point leaves the members unmeasured.
+- `QueueEntry::batch` and `QueueEntry::checks_alone` are filled in the status only and are never stored. Other readers
+  of the queue get `None`.
 - `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
   and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
 - `WorkflowState::failed_check` holds the gates the last official check of one PR failed and how many fix rounds in a row
@@ -555,6 +561,9 @@ or `bug`-labelled issues from drover's event log) are counted.
 - `Lab::ab` — Base and head values of `metric`, interleaved.
 
 - `Lab::ab_network` — Base and head rows + scrubbed base and head HARs for a `[network]` table, interleaved.
+
+- `Lab::compare_with` — Use commit `base` instead of the merge base from now on. Default: an error, so a lab that cannot do
+  it never passes a batch on the wrong base.
 
 - `Lab::law_list_change` — Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
 

@@ -47,6 +47,8 @@ fn entry(issue: u64, stage: IssueStage, lane: Option<&str>) -> QueueEntry {
         waiting: None,
         updated_at: 0,
         workflow: crate::model::WorkflowState::default(),
+        batch: None,
+        checks_alone: None,
     }
 }
 

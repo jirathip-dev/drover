@@ -342,6 +342,12 @@ impl Lab for GitLab {
         self.deadline = self.deadline.min(end);
     }
 
+    fn compare_with(&mut self, base: &str) -> Result<()> {
+        self.base = Some(base.to_string());
+        self.base_dir = None;
+        Ok(())
+    }
+
     fn base_sha(&mut self) -> Result<String> {
         if let Some(sha) = &self.base {
             return Ok(sha.clone());

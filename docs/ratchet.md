@@ -85,6 +85,9 @@ PR's merge base beside the head (`<worktree>-ratchet-base`), reads each recipe *
 the recipe it is judged by), and runs each metric `runs` times interleaved, base then head. Each metric's medians
 and band (`max(noise_pct, base IQR / median)`) are a `ratchet-row` event; a rerun at the same trees reuses it.
 
+In a [batch](configuration.md#batches-of-reviewed-pull-requests), `guard = "pr"` metrics are measured for each PR at its
+own head and again on the combined commit. A PR of a ratchet job, or one that names an idea, never joins a batch.
+
 A refusal makes the check red, so it comes back as an ordinary fix round with the refusal in its findings:
 
 | Refusal | When |

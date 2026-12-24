@@ -8,7 +8,7 @@ The focused docs for drover, reviewed in pull requests like the code. Start with
 - [Commands](commands.md): every CLI command, the background service and self-update.
 - [Configuration](configuration.md): `drover.toml`, repos, stages, heavy build slots, stalled lanes and account
   rotation, self-update, Web Push and iOS pushes.
-- [HTTP API](api.md): the iOS push endpoints, their payloads and the relay contract.
+- [HTTP API](api.md): the batch fields of the status, the iOS push endpoints, their payloads and the relay contract.
 - [MCP server](mcp.md): the stdio and HTTP transports, agent keys and the 22 tools.
 - [Operations](operations.md): `doctor`, `waiting`, `amend`, `land`, `clean`, `triage` and `lessons` in depth.
 - [Jobs](jobs.md): job timers and lanes, and the built-in `nightly`, `rethink` and `hotspots` jobs.

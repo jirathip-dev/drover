@@ -3000,7 +3000,9 @@ pub(crate) fn drive_repo_with_context(
                 match batch_ctx.admit(&held, issue, turn, heavy.as_deref_mut(), disk_wait, &mut report)? {
                     batch::Admit::Run(overflow) => {
                         yield_after_check = heavy.as_deref().is_some_and(HeavySlots::allows_overflow);
-                        batch_ctx.dispatch(&held, overflow, turn, &mut report)?;
+                        if batch_ctx.dispatch(&held, overflow, turn, &mut report)? {
+                            held.requeue(&mut remaining);
+                        }
                     }
                     batch::Admit::Requeue => held.requeue(&mut remaining),
                     batch::Admit::Wait => {}
