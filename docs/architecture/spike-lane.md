@@ -55,6 +55,18 @@ different path through the statechart. A mode keeps that path in one place.
 - If the lane ends, by itself or by force, without a findings note, drover writes the note itself. That note contains
   the question (from the issue body), "no answer reached in the time box", the last pushed commit on the branch, and
   the lane's last output summary. **The note and the ask are always written.**
+- The note is read from the lane's own messages, each whole, not from a tail of its output (#365). A tool call or a plan
+  update splits a message, so later messages that hold missing sections are joined on. If only part of a note is found,
+  drover posts that part and says the findings were cut off. If the output cannot be read, the note says the answer is
+  unknown. Neither recommends dropping the spike.
+- A later `## Spike findings` note with its own answer, recommendation and ADR line replaces the earlier one, even when it
+  proposes nothing: the lane may have changed its conclusion. A later message that has only some of these and leaves out
+  the proposed issues does not replace a fuller note.
+- A `## Spike findings` heading at the start of a line comes first. One glued to the text before it counts only when there
+  is no such heading. A heading quoted inside a note does not start a new one, unless a section of the note repeats
+  after it.
+- What the lane says between the proposals and the ADR line is quoted in the note, and its bullets are not filed. If the
+  note ends inside the proposals, later messages with ` :: ` items are joined on.
 - A spike lane is never respawned on a stall or a quota stop. The time box replaces those retries.
 
 ### 4. End: findings note and one ask
@@ -69,8 +81,15 @@ different path through the statechart. A mode keeps that path in one place.
 
 ### 5. Promote
 
-- drover files the **first 5** proposed issues as new issues in the same repo (from the owner's 2026-12-03 amendment).
-  If there are more than 5, the rest are listed in the note and not filed.
+- drover files **every** proposed issue as a new issue. The owner's 2026-12-03 amendment capped this at 5; #365 lifted
+  the cap, because a note with 10 proposals lost half of them.
+- Proposals may be grouped under subheadings or group bullets. Only another section of the note or the ADR line ends the
+  list. Bullets indented under a proposal are its details and go into that issue's body. A bullet without a spec whose
+  nested items have a ` :: ` spec is a group: the nested items are filed, not the bullet. A nested item with only a dash
+  (` — `) is a detail, because details often use one. A bullet that says only "None" files nothing.
+- An issue from a group names the group in its body. Only an exact repeat (same group, title and spec) is filed once.
+- A proposal can name another repo (`- drover: <title> :: <spec>`), by its name in the config or its slug. It is filed
+  there when that repo is attached. Otherwise it is filed in the spike's repo and the promote comment says so.
 - Each new issue's body links back to the spike issue and to the prototype branch "for reference only". A new issue is
   never queued automatically. The owner queues the ones they want.
 - If the note says "ADR needed", the first filed issue is an architect-labelled ADR issue.

@@ -752,9 +752,18 @@ pub struct SpikeState {
     /// The owner's promote-or-drop answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<SpikeDecision>,
-    /// Issues filed so far by a promote, so a retried promote never files one twice.
+    /// Issues a promote filed so far in the spike's own repo, so a retried promote never files one twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filed: Vec<u64>,
+    /// Issues a promote filed in other attached repos, as `<repo>#<number>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_elsewhere: Vec<String>,
+    /// `findings` is only what was left of the lane's note: its start is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_off: bool,
+    /// Posting `findings` on the issue failed, so all or part of it is only here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unposted: bool,
 }
 
 /// This `head` leaves batches alone; `failed` names the batch whose red check it caused.

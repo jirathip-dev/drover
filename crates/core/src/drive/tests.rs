@@ -1304,10 +1304,6 @@ fn harvest_tail_lines_kind_and_verify_har_triggers() {
     use crate::model::LaneInfo;
 
     assert_eq!(super::harvest_tail_lines(IssueStage::Design), 400);
-    assert_eq!(
-        super::harvest_tail_lines(IssueStage::Spike),
-        crate::spike::FINDINGS_TAIL_LINES
-    );
     assert_eq!(super::harvest_tail_lines(IssueStage::Impl), 120);
     assert_eq!(super::harvest_kind(IssueStage::Spike, true), super::HarvestKind::Spike);
     assert_eq!(super::harvest_kind(IssueStage::Spike, false), super::HarvestKind::Other);

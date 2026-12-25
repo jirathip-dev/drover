@@ -2102,6 +2102,10 @@ impl DroverService {
             disk_wait,
             &mut opened,
             Some(&mut open_prs_snapshot),
+            crate::spike::Fleet {
+                repos: Some(&cfg_all.repo),
+                open: &|other| self.host(other),
+            },
         );
         if rep.is_ok() {
             if let Some(prs) = open_prs_snapshot {

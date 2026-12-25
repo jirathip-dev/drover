@@ -453,6 +453,10 @@ infrequent jobs (the daily `rethink`) that must see the whole history, never a p
 
 - `RepoHost::reopen_issue` — Open a closed issue again. Default: an error that says this host cannot. Only
   bundles use it, for an issue that closed when it was bundled and then left the bundle or was not finished by its PR.
+- `RepoHost::comment_max_bytes` — The longest comment the host takes, in bytes, or `None` when it has no limit that
+  matters. GitHub refuses a comment over 65,536 characters, so its value stays just under that.
+- `RepoHost::comment_issue_in_parts` — `comment_issue` for a text of any length: over the host's limit it is split at
+  line ends into numbered comments. It stops at the first one that fails, so an error can leave some parts posted.
 - `RepoHost::add_labels` — Add `labels` to the issue, keeping the ones it has.
 
 **`RepoHost::list_open_prs`**
@@ -753,6 +757,11 @@ completes, errors, panics, or is never called).
   while the old files are still being deleted.
 
 ## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
+
+- `LaneRunner::lane_messages` — Every message the lane's agent wrote, each whole and oldest first, without prompts,
+  tool calls or subagent text. Shed's plain text of a lane joins all messages of a turn with nothing between them, so a
+  heading can end up in the middle of a line (#365). A tool call or a plan update starts a new message, so one note can
+  span several. Empty when the lane keeps no transcript.
 
 - `LaneRunner::stop_lane` — Gracefully stop a drover-owned lane (cancel the active ACP turn, or signal a non-ACP process).
 

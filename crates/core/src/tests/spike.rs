@@ -1,5 +1,6 @@
 use super::{acted, demo_service_with, entry, finish, green_pr, sample_entry};
-use crate::config::RepoConfig;
+use crate::config::{Config, RepoConfig};
+use crate::db::Store;
 use crate::drive::WorktreeManager;
 use crate::flow::{decide, FlowAction, IssueFacts};
 use crate::heavy::action_needs_slot;
@@ -230,8 +231,18 @@ fn a_finished_spike_posts_its_note_and_never_checks_reviews_or_merges_a_pr() -> 
     Ok(())
 }
 
+fn assert_names_the_spike(body: &str) {
+    assert!(body.starts_with("spec for One"), "{body}");
+    assert!(body.contains("Seeded by spike #1"), "{body}");
+    assert!(
+        body.contains("for reference only: start fresh from `staging`"),
+        "{body}"
+    );
+    assert!(body.contains(HEAD), "{body}");
+}
+
 #[test]
-fn promote_files_the_first_five_proposed_issues_fresh_and_closes_the_spike() -> Result<()> {
+fn promote_files_every_proposed_issue_fresh_and_closes_the_spike() -> Result<()> {
     let r = rig(RepoConfig::default())?;
     let titles = ["One", "Two", "Three", "Four", "Five", "Six"];
     let issue = run_spike_to_ask(&r, &note(&titles, true))?;
@@ -246,7 +257,7 @@ fn promote_files_the_first_five_proposed_issues_fresh_and_closes_the_spike() -> 
     assert_eq!(entry(&r.svc, issue)?.workflow.spike.map(|s| s.filed.len()), Some(2));
     r.host.with_state(|s| s.fail_create_issue.clear())?;
     let reports = r.svc.drive_now(Some("demo"), "test")?;
-    assert!(acted(&reports, "spike promoted, filed 5 issue(s)"), "{reports:?}");
+    assert!(acted(&reports, "spike promoted, filed 7 issue(s)"), "{reports:?}");
 
     let (issues, comments) = r.host.with_state(|s| (s.issues.clone(), s.comments.clone()))?;
     let filed: Vec<&str> = issues
@@ -254,33 +265,31 @@ fn promote_files_the_first_five_proposed_issues_fresh_and_closes_the_spike() -> 
         .filter(|i| i.number != issue)
         .map(|i| i.title.as_str())
         .collect();
-    assert_eq!(filed, ["ADR: Try gadget streaming", "One", "Two", "Three", "Four"]);
+    assert_eq!(
+        filed,
+        [
+            "ADR: Try gadget streaming",
+            "One",
+            "Two",
+            "Three",
+            "Four",
+            "Five",
+            "Six"
+        ]
+    );
     let adr = issues
         .values()
         .find(|i| i.title.starts_with("ADR:"))
         .ok_or_else(|| anyhow!("no ADR"))?;
     assert_eq!(adr.labels, ["architect"]);
-    let one = issues
-        .values()
-        .find(|i| i.title == "One")
-        .ok_or_else(|| anyhow!("no One"))?;
-    assert!(one.body.starts_with("spec for One"), "{}", one.body);
-    assert!(one.body.contains("Seeded by spike #1"), "{}", one.body);
-    assert!(
-        one.body.contains("for reference only: start fresh from `staging`"),
-        "{}",
-        one.body
-    );
-    assert!(one.body.contains(HEAD), "{}", one.body);
+    let one = issues.values().find(|i| i.title == "One");
+    assert_names_the_spike(one.map_or("", |i| i.body.as_str()));
     let summary = comments
         .iter()
         .find(|(_, c)| c.starts_with("**Spike promoted.**"))
         .ok_or_else(|| anyhow!("no promote comment"))?;
-    assert!(
-        summary.1.contains("- Five :: spec for Five\n- Six :: spec for Six"),
-        "{}",
-        summary.1
-    );
+    assert!(summary.1.contains("#2, #3, #4, #5, #6, #7, #8."), "{}", summary.1);
+    assert!(!summary.1.contains("Filed here, because"), "{}", summary.1);
 
     let queued: Vec<u64> = r.svc.queue_list(Some("demo"), true)?.iter().map(|e| e.issue).collect();
     assert_eq!(queued, [issue]);
@@ -539,6 +548,334 @@ fn bug_333_a_claimed_spike_restarts_after_a_kill_and_keeps_a_finished_note() -> 
             "spawned spike lane"
         };
         assert!(acted(&reports, next), "{reports:?}");
+    }
+    Ok(())
+}
+
+fn findings_after(r: &Rig, speak: impl FnOnce(&Rig) -> Result<()>) -> Result<(u64, String)> {
+    let issue = r.host.create_issue("Try gadget streaming", "Q?", &[])?.number;
+    r.svc.queue_add_spike("demo", issue, None, "test")?;
+    r.svc.drive_now(Some("demo"), "test")?;
+    speak(r)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "(written by lane)"), "{reports:?}");
+    let findings = entry(&r.svc, issue)?.workflow.spike.and_then(|s| s.findings);
+    Ok((issue, findings.ok_or_else(|| anyhow!("no findings"))?))
+}
+
+#[test]
+fn bug_365_a_note_longer_than_the_read_window_is_found_and_parsed_in_full() -> Result<()> {
+    let answer: Vec<String> = (0..12_000).map(|n| format!("finding {n}")).collect();
+    let long = note(&["One", "Two"], true).replace("Yes, with a buffer.", &answer.join("\n"));
+    let long = long.trim_start_matches("chatter before the note\n");
+    let r = rig(RepoConfig::default())?;
+    let (issue, findings) = findings_after(&r, |r| {
+        r.lanes.with_state(|s| {
+            let said = vec!["Pushing now.".to_string(), long.to_string(), "Pushed.".to_string()];
+            s.messages.insert("drv-demo-1-spike".into(), said)
+        })?;
+        finish(&r.lanes, "drv-demo-1-spike", &format!("Pushing now.{long}Pushed."))
+    })?;
+    assert!(findings.starts_with(long.trim()), "{}", findings.len());
+    assert!(!findings.contains("Pushed."));
+    answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promoted, filed 3 issue(s)"), "{reports:?}");
+    Ok(())
+}
+
+#[test]
+fn bug_365_a_cut_off_note_is_kept_and_never_becomes_no_answer() -> Result<()> {
+    let whole = note(&["One"], false);
+    let (_, left) = whole.split_once("with a").ok_or_else(|| anyhow!("no answer"))?;
+    let r = rig(RepoConfig::default())?;
+    let (issue, findings) = findings_after(&r, |r| finish(&r.lanes, "drv-demo-1-spike", left))?;
+    assert!(findings.contains("the findings were cut off"), "{findings}");
+    assert!(findings.contains(left.trim()), "{findings}");
+    assert!(
+        !findings.contains("No answer reached") && !findings.contains("Drop it"),
+        "{findings}"
+    );
+    let asks = r.svc.list_asks(Some("demo"), true)?;
+    assert!(
+        asks.iter().any(|a| a.question.contains("its findings were cut off")),
+        "{asks:?}"
+    );
+    answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promoted, filed 1 issue(s)"), "{reports:?}");
+    Ok(())
+}
+
+#[test]
+fn bug_365_promote_files_grouped_and_cut_off_proposals() -> Result<()> {
+    let list = "- One :: spec for One\n- Two :: spec for Two";
+    let grouped = note(&["One", "Two"], false).replace(list, &format!("**Backend**\n{list}\n\n**UI**\n- Three :: s"));
+    let cut = format!("{list}\n**ADR needed: no**");
+    for (said, want) in [(grouped, vec!["One", "Two", "Three"]), (cut, vec!["One", "Two"])] {
+        let r = rig(RepoConfig::default())?;
+        let issue = run_spike_to_ask(&r, &said)?;
+        answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+        r.svc.drive_now(Some("demo"), "test")?;
+        let filed: Vec<String> = issue_titles(&r.host)?.into_iter().skip(1).collect();
+        assert_eq!(filed, want, "{said}");
+    }
+    Ok(())
+}
+
+fn issue_titles(host: &FakeHost) -> Result<Vec<String>> {
+    host.with_state(|s| s.issues.values().map(|i| i.title.clone()).collect())
+}
+
+fn rig_with_other(name: &str) -> Result<(Rig, FakeHost)> {
+    let (home, other) = (FakeHost::new(), FakeHost::new());
+    let lanes = Arc::new(FakeLaneRunner::new());
+    let repo = |slug: &str, integration: &str| RepoConfig {
+        slug: slug.into(),
+        integration: integration.into(),
+        ..RepoConfig::default()
+    };
+    let cfg = Config {
+        repo: BTreeMap::from([
+            ("demo".to_string(), repo("example/demo", "staging")),
+            (
+                name.to_string(),
+                RepoConfig {
+                    private_names: vec!["Initech".into()],
+                    ..repo("example/widgets", "develop")
+                },
+            ),
+        ]),
+        ..Config::default()
+    };
+    let hosts = (home.clone(), other.clone());
+    let svc = DroverService::with_components(
+        cfg,
+        Store::open_memory()?,
+        lanes.clone(),
+        Arc::new(SpikeWorktree::default()),
+        Arc::new(move |cfg| {
+            let host = if cfg.slug == "example/widgets" {
+                &hosts.1
+            } else {
+                &hosts.0
+            };
+            Ok(Box::new(host.clone()))
+        }),
+    );
+    let rig = Rig {
+        svc,
+        host: home,
+        lanes,
+        wt: Arc::new(SpikeWorktree::default()),
+    };
+    Ok((rig, other))
+}
+
+#[test]
+fn bug_365_a_proposed_issue_is_filed_in_the_attached_repo_it_names() -> Result<()> {
+    let (r, other) = rig_with_other("widgets")?;
+    let titles = [
+        "widgets: api: add health for Initech",
+        "demo: show health",
+        "docs: explain health",
+        "example/widgets: push health",
+    ];
+    let issue = run_spike_to_ask(&r, &note(&titles, false))?;
+    other.with_state(|s| s.fail_create_issue.insert("push health".into()))?;
+    answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promote paused"), "{reports:?}");
+    other.with_state(|s| s.fail_create_issue.clear())?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promoted, filed 4 issue(s)"), "{reports:?}");
+
+    assert_eq!(
+        issue_titles(&r.host)?,
+        ["Try gadget streaming", "show health", "docs: explain health"]
+    );
+    assert_eq!(issue_titles(&other)?, ["api: add health for ***", "push health"]);
+    let body = other.with_state(|s| s.issues.values().next().map(|i| i.body.clone()))?;
+    let body = body.ok_or_else(|| anyhow!("no issue"))?;
+    assert!(body.contains("Seeded by spike demo#1."), "{body}");
+    assert!(
+        body.contains("in demo is for reference only: start fresh from `develop`"),
+        "{body}"
+    );
+    assert!(!body.contains("Initech"), "{body}");
+
+    let comments = r.host.with_state(|s| s.comments.clone())?;
+    let (_, summary) = comments
+        .iter()
+        .find(|(_, c)| c.starts_with("**Spike promoted.**"))
+        .ok_or_else(|| anyhow!("no promote comment"))?;
+    assert!(summary.contains("widgets#1, #2, #3, widgets#2."), "{summary}");
+    assert!(
+        summary.contains("not a repo attached to drover:\n- #3 (`docs`)\n"),
+        "{summary}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bug_365_the_adr_is_filed_in_the_spikes_repo_even_when_a_repo_is_named_adr() -> Result<()> {
+    let (r, other) = rig_with_other("adr")?;
+    let issue = run_spike_to_ask(&r, &note(&["One"], true))?;
+    answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promoted, filed 2 issue(s)"), "{reports:?}");
+    assert_eq!(
+        issue_titles(&r.host)?,
+        ["Try gadget streaming", "ADR: Try gadget streaming", "One"]
+    );
+    assert_eq!(issue_titles(&other)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn bug_365_a_note_split_by_a_tool_call_is_posted_and_promoted_whole() -> Result<()> {
+    let r = rig(RepoConfig::default())?;
+    let (issue, findings) = findings_after(&r, |r| {
+        let whole = note(&["One"], true);
+        let (start, end) = whole
+            .split_once("### Recommendation")
+            .ok_or_else(|| anyhow!("no recommendation"))?;
+        let said = vec![start.to_string(), format!("### Recommendation{end}"), "Pushed.".into()];
+        r.lanes
+            .with_state(|s| s.messages.insert("drv-demo-1-spike".into(), said))?;
+        finish(&r.lanes, "drv-demo-1-spike", &whole)
+    })?;
+    assert!(findings.contains("### Recommendation\nBuild it."), "{findings}");
+    answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promoted, filed 2 issue(s)"), "{reports:?}");
+    Ok(())
+}
+
+#[test]
+fn bug_365_a_note_that_quotes_its_own_heading_is_posted_and_promoted_whole() -> Result<()> {
+    let whole = note(&["One", "Two", "Three"], true);
+    let whole = whole.trim_start_matches("chatter before the note\n");
+    let answer = "Yes, with a buffer.";
+    let quoted = [
+        "The lane must end with ## Spike findings",
+        "> ## Spike findings",
+        "  ## Spike findings",
+    ]
+    .map(|quote| whole.replace(answer, &format!("{answer}\n{quote}")));
+    let in_a_proposal = whole.replace("spec for Two", "must end with ## Spike findings");
+    for said in quoted.into_iter().chain([in_a_proposal]) {
+        let r = rig(RepoConfig::default())?;
+        let (issue, findings) = findings_after(&r, |r| {
+            r.lanes
+                .with_state(|s| s.messages.insert("drv-demo-1-spike".into(), vec![said.clone()]))?;
+            finish(&r.lanes, "drv-demo-1-spike", &said)
+        })?;
+        assert!(findings.starts_with(said.trim()), "{findings}");
+        let comments = r.host.with_state(|s| s.comments.clone())?;
+        assert!(comments.iter().any(|(_, c)| c.contains(said.trim())), "{comments:?}");
+        let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+        assert!(ask.question.contains(answer), "{}", ask.question);
+        answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+        r.svc.drive_now(Some("demo"), "test")?;
+        let filed: Vec<String> = issue_titles(&r.host)?.into_iter().skip(1).collect();
+        assert_eq!(filed, ["ADR: Try gadget streaming", "One", "Two", "Three"], "{said}");
+    }
+    Ok(())
+}
+
+#[test]
+fn bug_365_a_reversed_conclusion_is_what_the_owner_sees_and_promotes() -> Result<()> {
+    let r = rig(RepoConfig::default())?;
+    let (issue, findings) = findings_after(&r, |r| {
+        let first = note(&["One", "Two"], true);
+        let reversed = "## Spike findings\n### Answer\nNo, the buffer overflows.\n### Recommendation\nStop here.\n\
+ADR needed: no\nNothing is left to propose.";
+        let said = vec![first.clone(), reversed.to_string()];
+        r.lanes
+            .with_state(|s| s.messages.insert("drv-demo-1-spike".into(), said))?;
+        finish(&r.lanes, "drv-demo-1-spike", &first)
+    })?;
+    assert!(!findings.contains("Build it."), "{findings}");
+    let asks = asks(&r.svc, true)?;
+    assert!(
+        asks.iter()
+            .any(|a| a.question.contains("No, the buffer overflows.") && a.question.contains("Stop here.")),
+        "{asks:?}"
+    );
+    answer_spike_ask(&r.svc, issue, SPIKE_PROMOTE_OPTION)?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "spike promoted, filed 0 issue(s)"), "{reports:?}");
+    Ok(())
+}
+
+#[test]
+fn bug_365_a_note_over_the_hosts_comment_limit_is_posted_in_parts() -> Result<()> {
+    let r = rig(RepoConfig::default())?;
+    r.host.with_state(|s| s.comment_max_bytes = Some(400))?;
+    let answer: Vec<String> = (0..100).map(|n| format!("finding {n}.")).collect();
+    let long = note(&["One"], false).replace("Yes, with a buffer.", &answer.join("\n"));
+    let issue = run_spike_to_ask(&r, &long)?;
+    let comments = r.host.with_state(|s| s.comments.clone())?;
+    let posted: Vec<&str> = comments
+        .iter()
+        .filter(|(n, _)| *n == issue)
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert!(posted.len() > 2, "{posted:?}");
+    assert!(posted.first().is_some_and(|c| c.starts_with("## Spike findings\n")));
+    let text = posted.join("\n");
+    assert!(
+        answer.iter().all(|line| text.contains(line)) && text.contains(HEAD),
+        "{text}"
+    );
+    let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+    assert!(ask.question.contains("The full findings note is on the issue"));
+    Ok(())
+}
+
+#[test]
+fn bug_365_an_ask_says_when_the_note_could_not_be_posted() -> Result<()> {
+    let r = rig(RepoConfig::default())?;
+    r.host.with_state(|s| s.fail_comment_issue.insert(1))?;
+    let issue = r.host.create_issue("Try gadget streaming", "Q?", &[])?.number;
+    r.svc.queue_add_spike("demo", issue, None, "test")?;
+    r.svc.drive_now(Some("demo"), "test")?;
+    finish(&r.lanes, "drv-demo-1-spike", &note(&["One"], false))?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "posting them on the issue failed"), "{reports:?}");
+    let findings = entry(&r.svc, issue)?.workflow.spike.and_then(|s| s.findings);
+    assert!(findings.is_some_and(|f| f.contains("Yes, with a buffer.")));
+    let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+    assert!(
+        ask.question.contains("could not post the full findings note")
+            && !ask.question.contains("note is on the issue"),
+        "{}",
+        ask.question
+    );
+    Ok(())
+}
+
+#[test]
+fn bug_365_the_prompts_own_template_is_never_taken_for_a_note() -> Result<()> {
+    for (said, by) in [
+        ("still looking".to_string(), "written by drover"),
+        (note(&["One"], false), "written by lane"),
+    ] {
+        let r = rig(RepoConfig::default())?;
+        let issue = r.host.create_issue("Try gadget streaming", "Q?", &[])?.number;
+        r.svc.queue_add_spike("demo", issue, None, "test")?;
+        r.svc.drive_now(Some("demo"), "test")?;
+        let prompt = r.lanes.with_state(|s| s.spawned.first().map(|l| l.prompt.clone()))?;
+        let prompt = prompt.ok_or_else(|| anyhow!("no lane"))?;
+        assert!(prompt.contains("- other-repo: <issue title>"), "{prompt}");
+        let text = format!("> {prompt}\n[tool] ls (completed)\n{said}");
+        finish(&r.lanes, "drv-demo-1-spike", &text)?;
+        let reports = r.svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, by), "{reports:?}");
+        let findings = entry(&r.svc, issue)?.workflow.spike.and_then(|s| s.findings);
+        let findings = findings.ok_or_else(|| anyhow!("no findings"))?;
+        assert!(!findings.contains("<the short answer first"), "{findings}");
     }
     Ok(())
 }

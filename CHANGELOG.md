@@ -114,6 +114,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A finished spike's findings are no longer lost. Drover reads the lane's messages whole, so a note is found when the lane
+  wrote something before it, a note split by a tool call is joined again, and a long note keeps its end. A note over GitHub's
+  comment limit is posted in parts. A note whose start is missing is posted as "cut off", never as "No answer reached".
+  Promote now files every proposed issue, not only the first 5, and files one that names another
+  attached repo (`- drover: ...`) in that repo. Proposals grouped under subheadings are all filed, each naming its group,
+  and details indented under a proposal stay in its issue. A later note with its own conclusion replaces the first.
+  See [spikes](docs/operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h) (#365).
 - Every new ask sends one `ask.opened` webhook with its id and kind, including asks a drive or a held HAR finding
   raises. The webhook address no longer shows in the process list, and config errors no longer quote the faulty line,
   which could hold a secret (#351).
