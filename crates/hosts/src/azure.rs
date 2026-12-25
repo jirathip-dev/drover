@@ -244,7 +244,7 @@ impl AzureHost {
         }
     }
 
-    fn completed_state(&self, number: u64) -> Result<String> {
+    fn state_in(&self, number: u64, category: &str) -> Result<String> {
         let item: AzWorkItem = self.get(&format!("/_apis/wit/workitems/{number}?api-version={API_VERSION}"))?;
         let kind = item
             .fields
@@ -254,9 +254,25 @@ impl AzureHost {
             "/_apis/wit/workitemtypes/{}/states?api-version={API_VERSION}",
             encode(&kind)
         ))?;
-        let done = states.value.into_iter().find(|s| s.category == "Completed");
-        done.map(|s| s.name)
-            .with_context(|| format!("Azure DevOps lists no completed state for work items of type `{kind}`"))
+        let found = states.value.into_iter().find(|s| s.category == category);
+        found.map(|s| s.name).with_context(|| {
+            format!(
+                "Azure DevOps lists no {} state for work items of type `{kind}`",
+                category.to_ascii_lowercase()
+            )
+        })
+    }
+
+    fn move_issue_to(&self, number: u64, category: &str) -> Result<()> {
+        let state = self.state_in(number, category)?;
+        let ops = json!([{ "op": "replace", "path": "/fields/System.State", "value": state }]);
+        let _: Value = self.request_json(
+            "PATCH",
+            &format!("/_apis/wit/workitems/{number}?api-version={API_VERSION}"),
+            "application/json-patch+json",
+            Some(&ops),
+        )?;
+        Ok(())
     }
 
     fn new_issue_type(&self) -> Result<&str> {
@@ -607,15 +623,11 @@ impl RepoHost for AzureHost {
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
-        let state = self.completed_state(number)?;
-        let ops = json!([{ "op": "replace", "path": "/fields/System.State", "value": state }]);
-        let _: Value = self.request_json(
-            "PATCH",
-            &format!("/_apis/wit/workitems/{number}?api-version={API_VERSION}"),
-            "application/json-patch+json",
-            Some(&ops),
-        )?;
-        Ok(())
+        self.move_issue_to(number, "Completed")
+    }
+
+    fn reopen_issue(&self, number: u64) -> Result<()> {
+        self.move_issue_to(number, "Proposed")
     }
 
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
@@ -1372,13 +1384,16 @@ mod tests {
     }
 
     #[test]
-    fn closing_an_issue_uses_the_completed_state_of_its_type() -> Result<()> {
+    fn closing_and_reopening_an_issue_use_the_states_of_its_type() -> Result<()> {
         let agile: &[(&str, &str)] = &[("New", "Proposed"), ("Resolved", "Resolved"), ("Closed", "Completed")];
         let basic: &[(&str, &str)] = &[("To Do", "Proposed"), ("Doing", "InProgress"), ("Done", "Completed")];
-        for (kind, states, want) in [
-            ("User Story", agile, Some("Closed")),
-            ("Issue", basic, Some("Done")),
-            ("Issue", &[], None),
+        for (kind, states, reopen, want) in [
+            ("User Story", agile, false, Some("Closed")),
+            ("Issue", basic, false, Some("Done")),
+            ("Issue", &[], false, None),
+            ("User Story", agile, true, Some("New")),
+            ("Issue", basic, true, Some("To Do")),
+            ("Issue", &[], true, None),
         ] {
             let (base, seen) = serve(move |request| {
                 let list = states
@@ -1393,8 +1408,13 @@ mod tests {
                 };
                 (200, body.to_string())
             })?;
-            let closed = host_at(base)?.close_issue(12);
-            assert_eq!(closed.is_ok(), want.is_some(), "{closed:?}");
+            let host = host_at(base)?;
+            let moved = if reopen {
+                host.reopen_issue(12)
+            } else {
+                host.close_issue(12)
+            };
+            assert_eq!(moved.is_ok(), want.is_some(), "{moved:?}");
             assert_eq!(seen.count("PATCH "), usize::from(want.is_some()));
             assert_eq!(seen.count(&format!("/workitemtypes/{}/states?", encode(kind))), 1);
         }

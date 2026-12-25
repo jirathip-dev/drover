@@ -1,4 +1,6 @@
 use super::rig::{Rig, GATE};
+use super::Phase;
+use crate::host::RepoHost;
 use crate::model::{AloneCode, BatchMark, BatchState, IssueStage, QueueEntry};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -305,5 +307,46 @@ fn a_failed_own_check_is_the_reason_shown() -> Result<()> {
     assert_eq!(shown_code(&rig, issue)?, Some(AloneCode::FailedCheck));
     rig.edit(issue, |e| e.last_verdict = None)?;
     assert_eq!(shown_code(&rig, issue)?, None);
+    Ok(())
+}
+
+fn reviewed_bundle(rig: &Rig) -> Result<(u64, [u64; 2])> {
+    let bundle = rig.reviewed("bundle.txt", "both")?;
+    let host = &rig.host.fake;
+    let issues = [host.create_issue("One", "", &[])?, host.create_issue("Two", "", &[])?];
+    rig.svc()?.with_store(|s| {
+        s.bundle_form(&crate::db::NewBundle {
+            repo: "demo",
+            filed: &host.get_issue(bundle)?,
+            issues: &issues,
+            keep_open: true,
+            undo: "",
+            actor: "test",
+        })
+    })?;
+    Ok((bundle, issues.map(|i| i.number)))
+}
+
+#[test]
+fn an_issue_taken_out_of_a_batched_bundle_never_lands_with_the_batch() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let (bundle, [one, two]) = reviewed_bundle(&rig)?;
+    let other = rig.reviewed("other.txt", "other")?;
+    rig.drive()?;
+    assert_eq!(members(&rig)?, [bundle, other], "{:?}", rig.kinds()?);
+    let leave = |n: u64| rig.svc()?.triage_unbundle("demo", bundle, &[n], None, None, "test");
+
+    rig.edit_batches(|b| b.phase = Phase::Landing)?;
+    let refused = leave(two).err().map_or_default(|e| e.to_string());
+    assert!(refused.contains("being merged"), "{refused}");
+    rig.edit_batches(|b| b.phase = Phase::Checking)?;
+    leave(two)?;
+
+    let actions = rig.drive_times(4)?;
+    assert!(!rig.files()?.contains("bundle.txt"), "{actions:?}");
+    assert_eq!(rig.entry(bundle)?.stage, IssueStage::Fix, "{actions:?}");
+    assert_eq!(rig.entry(other)?.stage, IssueStage::Merged, "{actions:?}");
+    let left = rig.svc()?.with_store(|s| s.bundle_members("demo", bundle))?;
+    assert_eq!(left.iter().map(|m| m.issue).collect::<Vec<_>>(), [one]);
     Ok(())
 }

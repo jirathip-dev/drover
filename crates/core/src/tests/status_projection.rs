@@ -56,6 +56,7 @@ fn make_entry(repo: &str, issue: u64, stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        bundle: None,
     }
 }
 

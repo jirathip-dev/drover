@@ -130,6 +130,10 @@ impl Batch {
         }
     }
 
+    pub(crate) fn lands(&self, issue: u64) -> bool {
+        matches!(self.phase, Phase::Landing | Phase::Settling) && self.members.iter().any(|m| m.issue == issue)
+    }
+
     fn holds(&self, issue: u64) -> bool {
         self.active() && self.members.iter().any(|m| m.issue == issue)
     }

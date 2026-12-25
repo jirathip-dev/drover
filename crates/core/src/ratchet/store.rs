@@ -582,7 +582,7 @@ pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
     let mut bugs = BTreeSet::new();
     for e in events {
         let Some(issue) = e.issue else { continue };
-        if e.kind == "merged" {
+        if e.kind == "merged" || e.kind == crate::bundle::CLOSED_EVENT {
             merged.insert(issue);
         }
         if event_marks_bug(e) {
@@ -593,9 +593,10 @@ pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
 }
 
 pub(crate) fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
-    Ok(fixed_bug_issues_in(
-        &store.events_of_kinds(repo, &["merged", "queued", FILED])?,
-    ))
+    Ok(fixed_bug_issues_in(&store.events_of_kinds(
+        repo,
+        &["merged", crate::bundle::CLOSED_EVENT, "queued", FILED],
+    )?))
 }
 
 fn ideas_in(events: &[EventRecord]) -> Ideas {

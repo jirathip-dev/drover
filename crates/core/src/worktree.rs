@@ -719,6 +719,43 @@ pub(crate) fn conflicts_with_integration(
     }
 }
 
+pub(crate) fn changed_lines(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<usize> {
+    ensure!(
+        head.parse::<drover_laws::merge::Sha>().is_ok(),
+        "invalid PR head `{head}`"
+    );
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let range = format!("origin/{}...{head}", cfg.integration);
+    let stat = git_with_auth(cfg, &["diff", "--numstat", "--no-renames", &range], Some(&bare))?;
+    Ok(stat.lines().map(numstat_lines).fold(0, usize::saturating_add))
+}
+
+fn numstat_lines(line: &str) -> usize {
+    let mut cells = line.splitn(3, '\t');
+    let mut count = || cells.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0);
+    let changed = count().saturating_add(count());
+    let file = cells
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if LOCKFILES.contains(&file) {
+        0
+    } else {
+        changed
+    }
+}
+
+const LOCKFILES: [&str; 5] = [
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Package.resolved",
+];
+
 fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
     let git_dir = if dir.join(".git").exists() { ".git" } else { "." };
     Command::new("git")
@@ -1077,6 +1114,37 @@ mod job_worktree_tests {
         let next = commit(&src, "two")?;
         let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
         assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_lines_count_the_branch_alone_without_lockfiles() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("drover-changed-lines-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("app"))?;
+        git(&src, &["init", "-q", "-b", "staging"])?;
+        std::fs::write(src.join("a.txt"), "one\ntwo\nthree\n")?;
+        git(&src, &["add", "."])?;
+        commit(&src, "base")?;
+        git(&src, &["checkout", "-q", "-b", "drover/issue-9"])?;
+        std::fs::write(src.join("a.txt"), "one\n2\nthree\n")?;
+        std::fs::write(src.join("b.txt"), "new\nlines\n")?;
+        std::fs::write(src.join("app/pnpm-lock.yaml"), "x\n".repeat(500))?;
+        git(&src, &["add", "."])?;
+        let head = commit(&src, "work")?;
+        git(&src, &["checkout", "-q", "staging"])?;
+        std::fs::write(src.join("c.txt"), "later\n".repeat(50))?;
+        git(&src, &["add", "."])?;
+        commit(&src, "someone else's work")?;
+        let cfg = RepoConfig {
+            clone_url: Some(src.to_string_lossy().into_owned()),
+            ..RepoConfig::default()
+        };
+
+        assert_eq!(changed_lines(&root.join("work"), "demo", &cfg, &head)?, 4);
+        assert!(changed_lines(&root.join("work"), "demo", &cfg, "--output=x").is_err());
         drop(std::fs::remove_dir_all(&root));
         Ok(())
     }

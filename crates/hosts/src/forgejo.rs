@@ -167,6 +167,12 @@ impl ForgejoHost {
         false
     }
 
+    fn set_issue_state(&self, number: u64, state: &str) -> Result<()> {
+        let payload = json!({ "state": state });
+        let _: Value = self.request_json("PATCH", &format!("/issues/{number}"), Some(&payload))?;
+        Ok(())
+    }
+
     fn map_pr(&self, r: FjPr) -> HostPr {
         let url = if r.html_url.is_empty() {
             format!("{}/pulls/{}", self.web_base, r.number)
@@ -284,9 +290,11 @@ impl RepoHost for ForgejoHost {
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
-        let payload = json!({ "state": "closed" });
-        let _: Value = self.request_json("PATCH", &format!("/issues/{number}"), Some(&payload))?;
-        Ok(())
+        self.set_issue_state(number, "closed")
+    }
+
+    fn reopen_issue(&self, number: u64) -> Result<()> {
+        self.set_issue_state(number, "open")
     }
 
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {

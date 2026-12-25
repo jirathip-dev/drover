@@ -1,3 +1,4 @@
+use crate::bundle::Member;
 use crate::drive::match_pr_for_issue;
 use crate::host::{civil_date, days_from_civil, RepoHost};
 use crate::model::{claim_wait_reason, AskRecord, HostIssue, HostPr, LaneInfo, QueueEntry};
@@ -53,6 +54,9 @@ pub struct TriageReport {
     pub changed: Vec<String>,
     /// Issues left alone, each with why.
     pub left: Vec<String>,
+    /// What undoes it, for a verb that can be undone in one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
 }
 
 pub(crate) struct Live<'a> {
@@ -60,23 +64,26 @@ pub(crate) struct Live<'a> {
     pub(crate) entries: &'a [QueueEntry],
     pub(crate) open_prs: &'a [HostPr],
     pub(crate) open_asks: &'a [AskRecord],
+    pub(crate) bundled: &'a [Member],
     pub(crate) now: i64,
 }
 
 pub(crate) struct LiveFacts {
-    lanes: Vec<LaneInfo>,
-    entries: Vec<QueueEntry>,
+    pub(crate) lanes: Vec<LaneInfo>,
+    pub(crate) entries: Vec<QueueEntry>,
     open_prs: Vec<HostPr>,
     open_asks: Vec<AskRecord>,
+    bundled: Vec<Member>,
 }
 
 impl LiveFacts {
-    fn live(&self) -> Live<'_> {
+    pub(crate) fn live(&self) -> Live<'_> {
         Live {
             lanes: &self.lanes,
             entries: &self.entries,
             open_prs: &self.open_prs,
             open_asks: &self.open_asks,
+            bundled: &self.bundled,
             now: crate::db::Store::now_ts(),
         }
     }
@@ -119,7 +126,7 @@ pub(crate) fn protection(issue: &HostIssue, live: &Live<'_>) -> Option<String> {
             claim_wait_reason(by, entry.claimed_until.unwrap_or(live.now))
         ));
     }
-    None
+    crate::bundle::protects(live.bundled, n)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,19 +332,25 @@ fn on_integration(work_dir: &Path, repo: &str, integration: &str, sha: &str) -> 
 }
 
 impl DroverService {
-    fn triage_live_facts(&self, repo: &str, host: &dyn RepoHost) -> Result<LiveFacts> {
+    pub(crate) fn triage_live_facts(&self, repo: &str, host: &dyn RepoHost) -> Result<LiveFacts> {
         let lanes = self
             .lane_runner()
             .list_lanes(Some(repo))
             .map_err(|e| anyhow!("can't list lanes, so triage can't tell which issues are live: {e:#}"))?;
         let prs = host.list_prs(true)?;
-        let (entries, asks) =
-            self.with_store(|s| Ok((s.queue_list(Some(repo), false)?, s.list_asks(Some(repo), true)?)))?;
+        let (entries, asks, bundled) = self.with_store(|s| {
+            Ok((
+                s.queue_list(Some(repo), false)?,
+                s.list_asks(Some(repo), true)?,
+                s.bundles_open(repo)?,
+            ))
+        })?;
         Ok(LiveFacts {
             lanes,
             entries,
             open_prs: prs,
             open_asks: asks,
+            bundled,
         })
     }
 
@@ -423,6 +436,7 @@ impl DroverService {
             repo: repo.into(),
             changed,
             left: vec![],
+            undo: None,
         })
     }
 
@@ -461,6 +475,7 @@ impl DroverService {
             repo: repo.into(),
             changed: vec![format!("#{issue}: folded {amendments} amendment(s) into the spec")],
             left: vec![],
+            undo: None,
         })
     }
 
@@ -488,6 +503,7 @@ impl DroverService {
             repo: repo.into(),
             changed: vec![format!("#{issue}: labelled {}", labels.join(", "))],
             left: vec![],
+            undo: None,
         })
     }
 
@@ -516,6 +532,7 @@ impl DroverService {
             repo: repo.into(),
             changed: vec![format!("#{}: dropped duplicate `{gone}`", digest.number)],
             left: vec![],
+            undo: None,
         })
     }
 
@@ -541,6 +558,7 @@ impl DroverService {
                 .map(|l| format!("#{}: dropped `{l}`", digest.number))
                 .collect(),
             left: vec![],
+            undo: None,
         })
     }
 
@@ -662,6 +680,7 @@ impl DroverService {
             repo: repo.into(),
             changed: vec![changed],
             left: vec![],
+            undo: None,
         })
     }
 

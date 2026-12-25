@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `drover triage bundle` files one issue for 2 to 6 small, related ones, so they are built, checked, reviewed and merged
+  once. With `--keep-open` the originals close when the bundle's PR merges. `drover triage unbundle` undoes it or takes
+  one issue out. `auto_bundle` under `[repo.<name>]` lets the scheduled triage job do this; it is off by default. See
+  [bundles](docs/operations.md#bundles) and [configuration](docs/configuration.md#bundles-of-small-issues) (#355).
 - `url_file` and `secret_file` under `[[webhook]]` keep a webhook's address and secret out of `drover.toml`. If a file
   cannot be used, nothing is sent and a `webhook-skipped` event says why. See
   [outgoing webhooks](docs/configuration.md#outgoing-webhooks) (#351).

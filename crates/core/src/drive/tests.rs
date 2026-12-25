@@ -30,6 +30,7 @@ fn entry(stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        bundle: None,
     }
 }
 
@@ -2177,6 +2178,7 @@ fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
         workflow: crate::model::WorkflowState::default(),
         batch: None,
         checks_alone: None,
+        bundle: None,
     };
     let cfg = crate::config::RepoConfig::default();
     assert_eq!(

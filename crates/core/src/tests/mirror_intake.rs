@@ -132,14 +132,19 @@ fn assert_nothing_started(svc: &DroverService, lanes: &FakeLaneRunner) -> Result
 }
 
 fn merged_copy(rcfg: RepoConfig, gh: &Gh, merged: &Value) -> Result<DroverService> {
+    let (svc, copy) = copied(rcfg, gh)?;
+    svc.append_event("demo", Some(copy), "merged", "test", merged)?;
+    Ok(svc)
+}
+
+fn copied(rcfg: RepoConfig, gh: &Gh) -> Result<(DroverService, u64)> {
     let (svc, host, _) = demo_service(rcfg)?;
     pass(&svc, gh)?;
     answer(&svc, "Copy")?;
     pass(&svc, gh)?;
     let copy = copies(&host)?.pop().context("no copy")?;
     host.with_state(|s| s.merge_commits.insert(77, SHA.into()))?;
-    svc.append_event("demo", Some(copy.number), "merged", "test", merged)?;
-    Ok(svc)
+    Ok((svc, copy.number))
 }
 
 #[test]
@@ -405,6 +410,31 @@ fn a_fix_that_landed_in_a_batch_links_the_batch_commit() -> Result<()> {
     let comments = gh.set(|s| s.comments.clone())?;
     assert!(comments.iter().all(|(n, text)| *n == 12 && text.contains(SHA)));
     assert_eq!(comments.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_fix_that_landed_in_a_bundle_links_the_commit_of_the_bundle() -> Result<()> {
+    for (merged, lands) in [
+        (Some(json!({ "pr": 77 })), true),
+        (Some(json!({ "pr": 5, "batch": "b1", "batch_pr": 77 })), true),
+        (Some(json!({ "pr": 5, "merge_sha": SHA })), true),
+        (None, false),
+    ] {
+        let gh = Gh::with_issues([12])?;
+        gh.set(|s| s.on_mirror = true)?;
+        let (svc, copy) = copied(repo(true), &gh)?;
+        if let Some(data) = &merged {
+            svc.append_event("demo", Some(90), "merged", "test", data)?;
+        }
+        let closed = json!({ "bundle": 90, "pr": 5, "closed": true });
+        svc.append_event("demo", Some(copy), crate::bundle::CLOSED_EVENT, "test", &closed)?;
+        let want = if lands { "commented" } else { "pending" };
+        assert_eq!(statuses(&pass(&svc, &gh)?), [want], "{merged:?}");
+        let comments = gh.set(|s| s.comments.clone())?;
+        assert_eq!(comments.len(), usize::from(lands));
+        assert!(comments.iter().all(|(n, text)| *n == 12 && text.contains(SHA)));
+    }
     Ok(())
 }
 

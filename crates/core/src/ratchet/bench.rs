@@ -59,6 +59,7 @@ fn bench_queue_entry(name: &str, i: u64, stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        bundle: None,
     }
 }
 

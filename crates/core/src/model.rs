@@ -332,6 +332,44 @@ pub struct QueueEntry {
     /// Why this reviewed PR takes its own check while its repo batches. Filled in status only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_alone: Option<ChecksAlone>,
+    /// The issues this bundle holds. Filled in status and queue listings only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleLink>,
+}
+
+/// One issue of a bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundledIssue {
+    pub issue: u64,
+    pub title: String,
+    /// Whether it still waits for the bundle to merge.
+    pub open: bool,
+}
+
+/// How an issue belongs to a bundle: `of` its issues, or `in` the bundle that builds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "kebab-case")]
+pub enum BundleLink {
+    Of { issues: Vec<BundledIssue> },
+    In { bundle: u64, open: bool },
+}
+
+impl BundleLink {
+    pub(crate) fn is_unsettled(&self) -> bool {
+        matches!(self, Self::Of { issues } if issues.iter().any(|i| i.open))
+    }
+}
+
+impl std::fmt::Display for BundleLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Of { issues } => {
+                write!(f, "bundle of")?;
+                issues.iter().try_for_each(|i| write!(f, " #{}", i.issue))
+            }
+            Self::In { bundle, .. } => write!(f, "in bundle #{bundle}"),
+        }
+    }
 }
 
 impl QueueEntry {
@@ -485,6 +523,8 @@ pub struct WorkflowState {
     pub batch_mark: Option<BatchMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) batch: Option<BatchPlace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) taken_out: Option<TakenOut>,
     /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_branch: Option<String>,
@@ -565,11 +605,53 @@ pub(crate) struct BodyAsk {
     pub(crate) sent_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TakenOut {
+    pub(crate) issues: Vec<u64>,
+    pub(crate) why: String,
+    #[serde(default)]
+    pub(crate) sent: bool,
+}
+
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
 impl WorkflowState {
+    pub(crate) fn still_holds(&self) -> Option<&TakenOut> {
+        self.taken_out.as_ref().filter(|t| !t.sent)
+    }
+
+    pub(crate) fn told_to_take_out(&mut self) {
+        if let Some(gone) = self.taken_out.as_mut() {
+            gone.sent = true;
+        }
+    }
+
+    pub(crate) fn take_out(&mut self, issues: &[u64], why: &str) {
+        let earlier = self.still_holds().cloned();
+        let (mut all, mut reasons) = earlier.map_or_else(Default::default, |t| (t.issues, vec![t.why]));
+        all.extend(issues.iter().filter(|n| !all.contains(n)).copied().collect::<Vec<_>>());
+        reasons.push(why.to_string());
+        reasons.dedup();
+        self.taken_out = Some(TakenOut {
+            issues: all,
+            why: reasons.join("; "),
+            sent: false,
+        });
+    }
+
+    pub(crate) fn keep_taken_out(&mut self, saved: Option<&TakenOut>) {
+        let sent = self.taken_out.take().filter(|t| t.sent);
+        self.taken_out = saved.cloned().map(|t| {
+            let told = sent.is_some_and(|s| s.issues == t.issues);
+            TakenOut {
+                sent: t.sent || told,
+                ..t
+            }
+        });
+    }
+
     pub(crate) fn forget_runners(&mut self) {
         self.runner_skips.clear();
         self.remote_pass = None;
@@ -1222,6 +1304,9 @@ pub struct FleetIssue {
     /// Unix timestamp (seconds) when the current claim lease expires, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_until: Option<i64>,
+    /// The bundle this issue is in, or the issues it bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

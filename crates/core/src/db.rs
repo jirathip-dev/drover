@@ -1,6 +1,9 @@
 mod apns;
 mod batch;
+mod bundle;
 pub(crate) mod outbound;
+
+pub(crate) use bundle::{NewBundle, TakeOut};
 
 use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::flow::{stage_feedback_key, PreImplStage};
@@ -329,6 +332,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(apns::SCHEMA)?;
         conn.execute_batch(batch::SCHEMA)?;
+        conn.execute_batch(bundle::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {
@@ -832,6 +836,7 @@ impl Store {
             if let Some(existing) = s.queue_get(repo, issue)? {
                 return Ok((existing, None));
             }
+            s.ensure_not_bundled(repo, issue)?;
             let pos = if front {
                 let min_pos: Option<i64> = s.conn.query_row(
                     "SELECT MIN(position) FROM queue_items WHERE repo = ?1 AND stage NOT IN ('merged', 'closed')",
@@ -972,6 +977,7 @@ impl Store {
                     existing.stage.as_str()
                 ));
             }
+            s.ensure_not_bundled(repo, issue)?;
             let max_pos: i64 = s.conn.query_row(
                 "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
                 params![repo],
@@ -1153,6 +1159,15 @@ impl Store {
                 pr.head_branch
             ));
         }
+        let mut active = self.queue_list(Some(repo), false)?;
+        self.show_bundles(Some(repo), &mut active)?;
+        if let Some(bundle) = crate::bundle::building(issue, pr, &active) {
+            return Err(anyhow!(
+                "PR #{} (`{}`) belongs to the bundle {repo}#{bundle}",
+                pr.number,
+                pr.head_branch
+            ));
+        }
         Ok(())
     }
 
@@ -1190,6 +1205,7 @@ impl Store {
         actor: &str,
         now: i64,
     ) -> Result<()> {
+        self.ensure_not_bundled(repo, issue)?;
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let pr_i64 = i64::try_from(pr.number).unwrap_or(0);
         let max_pos: i64 = self.conn.query_row(
@@ -1366,7 +1382,9 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT issue FROM queue_items
              WHERE repo = ?1 AND stage IN ('merged', 'closed')
-               AND (stage != 'merged' OR waiting IS NULL OR waiting != ?2)",
+               AND (stage != 'merged' OR waiting IS NULL OR waiting != ?2)
+               AND NOT EXISTS (SELECT 1 FROM bundle_issues b
+                               WHERE b.repo = queue_items.repo AND b.bundle = queue_items.issue AND b.state = 'in')",
         )?;
         let rows = stmt.query_map(params![repo, follow_through_waiting], |r| r.get::<_, i64>(0))?;
         let mut out = HashSet::new();
@@ -1375,6 +1393,7 @@ impl Store {
                 out.insert(n);
             }
         }
+        out.extend(self.bundle_done(repo)?);
         Ok(out)
     }
 
@@ -1651,6 +1670,7 @@ impl Store {
             return Ok(false);
         }
         let mut workflow = entry.workflow.clone();
+        workflow.keep_taken_out(fresh.workflow.taken_out.as_ref());
         if entry.stage.is_terminal() || matches!(entry.stage, IssueStage::WaitingAsk | IssueStage::Parked) {
             workflow.stall_retry = None;
         }
@@ -2088,6 +2108,7 @@ impl Store {
             .prepare_cached("DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2")?
             .execute(params![repo, issue_i64])?;
         let ev = if n > 0 {
+            self.bundle_blockers(repo, issue, &[])?;
             Some(self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?)
         } else {
             None
@@ -2130,12 +2151,24 @@ impl Store {
         actor: &str,
     ) -> Result<(QueueEntry, EventRecord)> {
         self.in_immediate_tx(|s| {
+            let written = s.queue_write_blockers(repo, issue, blockers, actor)?;
+            s.ensure_no_bundle_loop(repo, issue)?;
+            Ok(written)
+        })
+    }
+
+    fn queue_write_blockers(
+        &self,
+        repo: &str,
+        issue: u64,
+        blockers: &[u64],
+        actor: &str,
+    ) -> Result<(QueueEntry, EventRecord)> {
+        self.in_immediate_tx(|s| {
             let Some(mut entry) = s.queue_get(repo, issue)? else {
                 return Err(anyhow!("{repo}#{issue} is not queued"));
             };
-            let mut normalized = blockers.to_vec();
-            normalized.sort_unstable();
-            normalized.dedup();
+            let normalized = s.bundle_blockers(repo, issue, blockers)?;
             let now = Self::now_ts();
             let issue_i64 = i64::try_from(issue).unwrap_or(0);
             s.conn
@@ -2359,6 +2392,7 @@ impl Store {
         actor: &str,
         now: i64,
     ) -> Result<(QueueEntry, EventRecord)> {
+        self.ensure_not_bundled(repo, issue)?;
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let max_pos: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(position), 0) FROM queue_items WHERE repo = ?1",
@@ -3687,6 +3721,7 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         claimed_until: r.get(19)?,
         batch: None,
         checks_alone: None,
+        bundle: None,
     })
 }
 

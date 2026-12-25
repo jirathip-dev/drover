@@ -38,6 +38,9 @@ pub trait RepoHost: Send + Sync {
     fn comment_issue(&self, number: u64, body: &str) -> Result<()>;
     fn edit_issue_body(&self, number: u64, body: &str) -> Result<()>;
     fn close_issue(&self, number: u64) -> Result<()>;
+    fn reopen_issue(&self, number: u64) -> Result<()> {
+        anyhow::bail!("{} cannot reopen issue #{number}", self.provider_name())
+    }
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()>;
 
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>>;

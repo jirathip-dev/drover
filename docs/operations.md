@@ -259,6 +259,57 @@ Digest verbs edit the repo's open `follow-ups: <repo>` issue (the one `rethink` 
 - `gather <repo>`: folds every open issue titled `follow-up …` into the digest (made if missing) as a dated line,
   closing it; protected ones are listed and left.
 
+### Bundles
+
+`bundle <repo> <n> <n>… --title <title> --spec FILE [--keep-open]` files one issue for 2 to 6 small, related open
+issues. They are then built on one branch, with one check and one review for the whole change.
+
+- **The bundle issue** holds the spec and each issue's title and text. It takes the earliest queue place of its
+  issues, all their labels and owner notes, and every blocker outside the bundle. Issues that waited on one of them
+  now wait on the bundle, and so does a blocker you set on a bundled issue later. An issue that closed with its bundle
+  counts as done.
+- **The bundled issues** leave the queue. With `--keep-open` they stay open and close when the bundle's PR merges.
+  Without it they close at once. Either way, an issue the PR body names, by number or link, without a closing word such
+  as `Fixes`, or lists under `Not fixed`, is not done: after the merge it goes back to the queue, reopened if it closed
+  with its bundle. A closing word covers a list joined by commas or `and`, up to the end of the sentence.
+- **Refused**, with nothing changed: a closed issue, one the other triage verbs would not touch, one that has been
+  started or is in another bundle, and one that needs its own run. That last group is any issue with an `architect` or
+  `design` stage, a rethink or ratchet issue, and one whose title or label has a `bundle_never` word. No bundle is filed
+  while `bundle_max_waiting` finished PRs wait for a check or review.
+- **Undo**: the command prints `drover triage unbundle <repo> <bundle>`. It gives each issue its old place, notes and
+  blockers, reopens the ones the bundle closed, and closes the bundle issue. A bundle that was started can be undone
+  too, but not while a lane works on it, somebody has claimed it, or its PR is open, merging or merged. That includes a
+  PR drover has not recorded yet. Taking out the last issue is the same as an undo. A parked bundle can be undone while
+  its PR is open, since Anvil can't close a PR: the PR stays on the host and none of the issues adopts it. An open ask
+  about the bundle is answered with "Park issue". `drover queue rm` refuses a bundle and names this command.
+- **One issue out**: `drover triage unbundle <repo> <bundle> <n> --why "too large"` puts that issue back in the queue
+  alone, also while the bundle is being built. If the issue closed when it was bundled, it is reopened. With
+  `--keep-open`, an issue somebody closed since then must be reopened on the host first. The lane that builds the
+  bundle is told to do this for an issue that turns out large or blocked. Once work on the bundle has started, its
+  review no longer counts and its PR can't merge until a new lane is told to take the issue's change out. Then the PR
+  is checked and reviewed again. A lane that is already running gets a message, but the PR still gets that round of its
+  own, whatever the lane pushes. This also holds for a PR drover has not recorded yet. Only the bundle's own lane skips
+  the round, for an issue it takes out itself. The command is refused while the PR is being merged.
+- **The PR of a bundle** is never adopted for another issue, also when its body still says `Fixes` for an issue that
+  was taken out. `drover queue add <repo> <n> --from-pr <pr>` refuses it too.
+- **Bundle issue closed on the host**: drover starts no lane for it, and the next drive pass settles it. This waits
+  while a lane works on the bundle, a claim holds it or its PR is open.
+  - With a merged PR that closes the bundle issue or comes from its branch, its issues close as after any merge, also
+    when an outside agent merged it under a claim.
+  - Without one, its issues that are still open go back to the queue. The ones closed on the host stay closed and are
+    not built. A comment on each says how to queue it alone.
+- **Waiting on a bundle**: an issue that waits on a bundle starts only after every issue of the bundle is settled. If the
+  host refuses to close or reopen one, it keeps waiting while drover tries again. When an issue leaves the bundle, what
+  waited on it waits on that issue again, also when the waiting issue is in another bundle. An issue told to wait on the
+  bundle itself waits on each issue that leaves it. A blocker that would make a bundle wait on itself is refused, and the
+  refusal names the `unbundle` command.
+- **Size**: a bundle's PR over `bundle_max_lines` goes to a fix round before its check and before its review. After
+  `max_rounds` the owner is asked.
+
+`drover queue ls` and `drover waiting` show a bundle's issues, and the [API](api.md#bundles) links them in both
+directions. The scheduled `triage` job can file bundles too, once `auto_bundle` is
+[turned on](configuration.md#bundles-of-small-issues).
+
 ## `drover lessons check [--root .] [--run]`
 
 Lints `.drover/rules.md` and every `.drover/lessons/<kebab-case>.md`: each `- ` rule line ends

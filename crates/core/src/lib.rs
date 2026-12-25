@@ -1,4 +1,5 @@
 pub mod amend;
+pub mod bundle;
 mod check_runner;
 pub mod ci_guard;
 pub mod clean;
@@ -64,6 +65,7 @@ pub fn version_line() -> String {
 mod tests {
     mod apns;
     mod body_gate;
+    mod bundle;
     mod claims;
     mod drive_concurrency;
     mod events_page;
@@ -164,6 +166,7 @@ mod tests {
             claimed_until: None,
             batch: None,
             checks_alone: None,
+            bundle: None,
         }
     }
 

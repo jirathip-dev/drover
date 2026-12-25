@@ -49,12 +49,12 @@ impl Receiver {
         let (tx, got) = mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(received) = stream.map_err(Into::into).and_then(receive) else {
-                    continue;
-                };
+                let Ok(mut stream) = stream else { continue };
+                let Ok(received) = receive(&stream) else { continue };
                 if tx.send(received).is_err() {
                     return;
                 }
+                drop(stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
             }
         });
         Ok(Self { url, got })
@@ -73,7 +73,7 @@ impl Receiver {
     }
 }
 
-fn receive(mut stream: TcpStream) -> Result<Received> {
+fn receive(stream: &TcpStream) -> Result<Received> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let (mut head, mut line) = (String::new(), String::new());
@@ -87,7 +87,6 @@ fn receive(mut stream: TcpStream) -> Result<Received> {
     };
     let len = received.header("content-length").context("no length")?.parse()?;
     reader.take(len).read_to_string(&mut received.body)?;
-    stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
     Ok(received)
 }
 

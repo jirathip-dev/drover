@@ -1,6 +1,6 @@
 use super::{save_member, show, Batch, BatchCtx, Member, Phase, LANDED_TITLE};
 use crate::db::Store;
-use crate::drive::{attach_issue_labels, close_rethink_children, land_hold_wait_reason, mirror_targets, DriveReport};
+use crate::drive::{attach_issue_labels, follow_through_merge, land_hold_wait_reason, mirror_targets, DriveReport};
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
 use crate::model::{HostPr, IssueStage, PendingMerge};
@@ -301,7 +301,7 @@ impl BatchCtx<'_> {
         self.retire_pr(&pr, &format!("{LANDED_TITLE}{number}: "), &note)?;
         let entry = self.lane.store.with(|s| s.queue_get(self.repo(), m.issue))?;
         if let Some(mut entry) = entry.filter(|e| e.stage == IssueStage::Merged) {
-            close_rethink_children(
+            follow_through_merge(
                 self.repo(),
                 self.lane.store,
                 self.host,

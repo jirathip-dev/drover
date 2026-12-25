@@ -82,9 +82,10 @@ three things through the `gh` CLI:
 2. **Copy.** The pass after you answer `Copy` files the issue on the repo's own host with the text quoted, a link
    to the original and its author. It is not queued: use `drover queue add`. If the author edited the issue after
    the ask, drover asks again.
-3. **Comment.** When the copy's PR has merged and GitHub shows that commit on a mirrored branch, drover posts one
-   comment on the GitHub issue with a link to the commit. It never closes the issue. A comment that contains one of
-   the repo's `private_names` or looks like a secret is refused, and the pass reports the error.
+3. **Comment.** When the copy's PR, or the PR of the bundle that holds the copy, has merged and GitHub shows that
+   commit on a mirrored branch, drover posts one comment on the GitHub issue with a link to the commit. It never
+   closes the issue. A comment that contains one of the repo's `private_names` or looks like a secret is refused, and
+   the pass reports the error.
 
 A GitHub error is reported and changes nothing, so the next pass tries again. The events hold issue numbers, never
 the outside text. Agents see these asks without the text over MCP and in a lane's CLI, and can't answer them there.
@@ -383,6 +384,34 @@ right after it.
 
 Setting it back to `1` dissolves a batch that has no batch PR yet, even one that has passed its check. The
 scratch worktree is kept for the next batch, and can be deleted while no batch check runs.
+
+## Bundles of small issues
+
+[`drover triage bundle`](operations.md#bundles) builds small related issues as one PR. These keys go under
+`[repo.<name>]`:
+
+```toml
+[repo.app]
+auto_bundle = false       # let the scheduled triage job file bundles (off by default)
+bundle_max_lines = 800    # most changed lines in a bundle's PR; 0 turns the limit off
+bundle_max_waiting = 3    # finished PRs waiting at which no new bundle is filed; 0 turns it off
+bundle_never = ["security", "production"]   # replaces the default list
+```
+
+- `auto_bundle`: with it on, the repo's `triage` job (a job named `triage` or with `kind = "triage"`) gets a bundling
+  step. It may take 2 to 5 issues, only ones already in the queue, never one that has a branch or was in a bundle before.
+  The issues always stay open until the bundle merges. With it off, a bundle from that job is refused. Other lanes can
+  never bundle.
+- `bundle_max_lines`: added plus removed lines against the integration branch, without lockfiles and binary files. The
+  limit ends when only one issue is left in the bundle.
+- `bundle_max_waiting`: counts open, finished PRs that still need a check, a review or a fix. It holds for bundles you
+  file by hand too.
+- `bundle_never`: whole words, in any letter case, that keep an issue out of every bundle when its title or a label has
+  them. The default is `security`, `vulnerability`, `cve`, `secret`, `secrets`, `production`, `prod`, `deploy`,
+  `rollout`, `design first` and `plan first`.
+
+A bundle is unrelated to a [batch](#batches-of-reviewed-pull-requests): a bundle is one PR for several issues, a batch
+checks several PRs together.
 
 ## Heavy build slots
 

@@ -1,6 +1,6 @@
 # HTTP API
 
-`drover serve` answers `/api/v1`. This page covers the batch fields of the status, the iOS push endpoints and the relay
+`drover serve` answers `/api/v1`. This page covers the batch and bundle fields, the iOS push endpoints and the relay
 they feed. Other endpoints are described with their feature: [configuration](configuration.md), [jobs](jobs.md) and
 [operations](operations.md).
 
@@ -31,6 +31,24 @@ they feed. Other endpoints are described with their feature: [configuration](con
 - `checks_alone`: why a reviewed PR is checked outside a batch at its current head. It is only set while batching is in
   effect. `code` is `conflict`, `law`, `ci_edit`, `ratchet`, `failed_check` or `error`
   ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
+
+## Bundles
+
+`bundle` links a [bundle](operations.md#bundles) and its issues. It is left out when an issue has no link. It is on the
+entries of `queue_items` in the status, `GET /api/v1/queue`, `GET /api/v1/issues` and the rows of `drover waiting --json`.
+
+```json
+{ "bundle": { "is": "of", "issues": [{ "issue": 7, "title": "Align the icons", "open": true }] } }
+```
+
+- `is: "of"`: this issue is a bundle. `issues[].open` is `true` while that issue waits for the bundle to merge.
+
+```json
+{ "bundle": { "is": "in", "bundle": 12, "open": true } }
+```
+
+- `is: "in"`: this issue is built by bundle `bundle`. It has no queue entry of its own, so this form appears only in
+  `GET /api/v1/issues`.
 
 ## iOS pushes (APNs)
 

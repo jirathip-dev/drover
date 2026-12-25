@@ -137,6 +137,15 @@ impl AnvilHost {
         })
     }
 
+    fn set_issue_state(&self, number: u64, state: &str) -> Result<()> {
+        let _ = self.request(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.repo),
+            Some(&json!({ "state": state, "actor": "drover" })),
+        )?;
+        Ok(())
+    }
+
     fn parse_pr(&self, v: &Value) -> Result<HostPr> {
         let p: AnvilPr = serde_json::from_value(v.clone()).context("parsing anvil PR JSON")?;
         let author = p.author.or(p.actor).filter(|s| !s.trim().is_empty());
@@ -272,12 +281,11 @@ impl RepoHost for AnvilHost {
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
-        let _ = self.request(
-            "PATCH",
-            &format!("/repos/{}/issues/{number}", self.repo),
-            Some(&json!({ "state": "closed", "actor": "drover" })),
-        )?;
-        Ok(())
+        self.set_issue_state(number, "closed")
+    }
+
+    fn reopen_issue(&self, number: u64) -> Result<()> {
+        self.set_issue_state(number, "open")
     }
 
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
