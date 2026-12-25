@@ -7,6 +7,7 @@ pub use drover_hosts::anvil;
 pub use drover_hosts::azure;
 pub use drover_hosts::cache;
 pub use drover_hosts::fake;
+pub(crate) use drover_hosts::fetch;
 pub use drover_hosts::forgejo;
 pub use drover_hosts::github;
 pub use drover_hosts::model::{

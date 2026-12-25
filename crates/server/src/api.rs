@@ -63,7 +63,7 @@ fn actor_or<'a>(actor: Option<&'a str>, default: &'static str) -> &'a str {
     actor.unwrap_or(default)
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     st: &AppState,
     f: impl FnOnce(&Arc<DroverService>) -> T + Send + 'static,
 ) -> Result<T, ApiError> {

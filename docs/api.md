@@ -1,8 +1,8 @@
 # HTTP API
 
-`drover serve` answers `/api/v1`. This page covers what needs the owner, the batch and bundle fields, the iOS push endpoints
-and the relay they feed. Other endpoints are described with their feature: [configuration](configuration.md), [jobs](jobs.md) and
-[operations](operations.md).
+`drover serve` answers `/api/v1`. This page covers what needs the owner, the batch and bundle fields, the pets, the iOS push
+endpoints and the relay they feed. Other endpoints are described with their feature: [configuration](configuration.md),
+[jobs](jobs.md) and [operations](operations.md).
 
 ## What needs you
 
@@ -83,6 +83,62 @@ entries of `queue_items` in the status, `GET /api/v1/queue`, `GET /api/v1/issues
 
 - `is: "in"`: this issue is built by bundle `bundle`. It has no queue entry of its own, so this form appears only in
   `GET /api/v1/issues`.
+
+## Pets
+
+One pet for each agent, the same on every device. Drover keeps the files in `pets/` next to its `state_db`, and the
+choices in the database.
+
+| Call | Does |
+| --- | --- |
+| `GET /api/v1/pets` | Lists the pets, the pet each agent uses and the default for any other agent. |
+| `GET /api/v1/pets/{id}/sheet` | The picture, PNG or WebP. |
+| `PUT /api/v1/pets/agents/{agent}` | Body `{ "pet": "horse" }`. Answers with the new list. |
+| `POST /api/v1/pets` | Adds a pet and answers with its entry. |
+| `DELETE /api/v1/pets/{id}` | Removes an added pet and answers with the new list. Its agents go back to their default. |
+
+```json
+{
+  "pets": [{ "id": "horse", "name": "Horse", "rows": 9, "sheet": "/api/v1/pets/horse/sheet?v=0123456789abcdef" }],
+  "agents": { "antigravity": "drop", "claude": "horse", "codex": "horse" },
+  "default": "horse"
+}
+```
+
+- `sheet`: use it as it is. It changes when the picture changes, and can be cached for good.
+- `agents`: the installed pet to show, with defaults filled in. For an agent that is not listed, show `default`. Drop
+  `-acp` from a lane's `acp` value to get the agent name; `PUT` accepts both forms.
+- Defaults: `claude` uses `clawd`, `codex` uses `codex`, `antigravity` uses `drop`, and any other agent uses `horse`. A
+  default that is not installed becomes `horse`.
+- Built in: `horse`, `sheepdog`, `drop` and `bunny`. They cannot be removed or replaced.
+
+### Adding a pet
+
+Send `{ "url": "..." }` as `application/json`, or the zip itself as `application/zip` (not a multipart form). The link is
+a direct link to a zip, or a pet page on codex-pets.net. Drover downloads it once.
+
+The zip holds exactly two files at its top level: `pet.json` and one still `.png` or `.webp` picture.
+
+- `pet.json` needs `id`: 1 to 64 of `a-z`, `0-9`, `-` and `_`, but not `agents`, which is part of an API path.
+  `displayName` and `spritesheetPath` are optional.
+- The picture is 8 columns of 192 x 208 cells: 1536 x 1872 (9 rows) or 1536 x 2288 (11 rows).
+- The zip and the picture may each be 16 MiB, and a download may take 30 seconds and 5 redirects.
+- A link, and every redirect, must lead to a public address. Private, loopback and tailnet addresses are refused.
+
+| Status | Why |
+| --- | --- |
+| 400 | The file or link was refused. `error` says why, and nothing is kept. |
+| 404 | There is no such pet. |
+| 409 | A pet with this id exists, or the pet is built in. |
+| 413 | The upload is too large. |
+| 415 | The body is neither JSON nor a zip. |
+| 502 | The link did not answer with a file. |
+
+### Placing a pet by hand
+
+Make a folder in `pets/` named after the id (for example `pets/clawd/`) with `pet.json` and the picture in it. The same
+size and type rules apply. It shows at the next `GET /api/v1/pets`, without a restart. `drover doctor` names each pet that
+cannot be shown and says why.
 
 ## iOS pushes (APNs)
 

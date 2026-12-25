@@ -33,6 +33,7 @@ mod apns;
 pub(crate) mod ci;
 mod maintenance;
 mod owner;
+mod pets;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
 const OPEN_PRS_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -340,6 +341,7 @@ pub struct DroverService {
     job_lane_lock: Mutex<()>,
     job_lane_gen: AtomicU64,
     job_locks_root: Option<PathBuf>,
+    pets: crate::pets::Shelf,
 }
 
 fn build_drive_turns<'a>(
@@ -434,6 +436,7 @@ impl DroverService {
         job_locks_root: Option<PathBuf>,
     ) -> Self {
         let store = Arc::new(Mutex::new(store));
+        let pets = crate::pets::Shelf::new(read_store_path.as_deref());
         let apns = Arc::new(apns::Pusher::new(Arc::clone(&store), Arc::clone(&lanes)));
         Self {
             config: RwLock::new(ConfigState::new(config)),
@@ -471,6 +474,7 @@ impl DroverService {
             job_lane_lock: Mutex::new(()),
             job_lane_gen: AtomicU64::new(0),
             job_locks_root,
+            pets,
         }
     }
 

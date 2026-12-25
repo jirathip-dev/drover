@@ -26,6 +26,7 @@ pub(crate) mod needs;
 pub mod needs_you;
 pub mod ops;
 pub mod outbound;
+pub mod pets;
 mod process;
 pub mod push;
 pub mod ratchet;

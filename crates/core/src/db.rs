@@ -4,6 +4,7 @@ mod batch;
 mod bundle;
 mod needs_you;
 pub(crate) mod outbound;
+mod pets;
 
 pub(crate) use bundle::{NewBundle, TakeOut};
 
@@ -338,6 +339,7 @@ impl Store {
         conn.execute_batch(batch::SCHEMA)?;
         conn.execute_batch(bundle::SCHEMA)?;
         conn.execute_batch(needs_you::SCHEMA)?;
+        conn.execute_batch(pets::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {

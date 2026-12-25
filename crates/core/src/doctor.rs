@@ -460,6 +460,20 @@ pub(crate) fn setup_gap_checks(setup: &crate::setup_scan::SetupSnapshot) -> Vec<
     out
 }
 
+pub(crate) fn pet_checks(dir: &Path) -> Vec<Check> {
+    crate::pets::broken_pets(dir)
+        .into_iter()
+        .map(|(name, why)| {
+            Check::new(
+                format!("pet {name}"),
+                Status::Warn,
+                format!("not shown: {why}"),
+                Some(format!("fix or remove {}", dir.join(&name).display())),
+            )
+        })
+        .collect()
+}
+
 fn heavy_command_check(cfg: &Config) -> Option<Check> {
     if !cfg.heavy_commands {
         return None;
@@ -493,6 +507,7 @@ pub(crate) fn run_with_setup(
             .map(|name| worktree_check(name, &cfg.work_dir.join(name), entries)),
     );
     checks.extend(setup_gap_checks(setup));
+    checks.extend(pet_checks(&crate::pets::pets_dir(&cfg.state_db)));
     DoctorReport { checks }
 }
 

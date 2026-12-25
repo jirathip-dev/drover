@@ -68,6 +68,21 @@
   pass, a failure or a fix round. Stop a run before offering its check to the
   next runner.
 
+## Pets
+
+- Every added pet is untrusted. The whole zip is checked in memory before
+  anything is written, and Drover writes its own `pet.json` instead of keeping
+  the one it was sent. Only a picture that passes the size and type check again
+  is served, never another file.
+- The address check covers every address a name resolves to, and the connection
+  is pinned to those addresses. Checking the name alone would let a second DNS
+  answer lead to this machine.
+- An added pet never replaces another one. Otherwise a stranger's file could
+  take the place of a pet the owner put in the folder.
+- Unpacking stops after 1024 blocks plus one for each 64 bytes of the declared
+  size. A block can add nothing, so the size limit alone would let a small zip
+  keep a worker busy.
+
 ## [`crates/cli/tests/cli/workspace.rs`](../crates/cli/tests/cli/workspace.rs)
 
 - `.gatekeeper/config.toml` turns `rust/doctest` off, so no lib crate may pay for an empty `rustdoc --test`

@@ -1003,6 +1003,7 @@ mod tests {
         let mut cfg = Config {
             work_dir: work_dir.clone(),
             derived_data_max_age_hours: 0,
+            min_free_disk_gb: Some(0),
             ..Config::default()
         };
         cfg.repo.insert("plush".into(), RepoConfig::default());

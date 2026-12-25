@@ -3,6 +3,7 @@
 pub mod api;
 mod kick;
 pub mod mcp;
+mod pets;
 pub mod ui;
 
 use anyhow::Result;
@@ -42,6 +43,7 @@ fn router_with_state(state: AppState) -> Router {
     Router::new()
         .merge(api::router())
         .merge(mcp::router())
+        .merge(pets::router())
         .merge(ui::router())
         .with_state(state)
 }

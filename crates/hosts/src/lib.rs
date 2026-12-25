@@ -2,6 +2,7 @@ pub mod anvil;
 pub mod azure;
 pub mod cache;
 pub mod fake;
+pub mod fetch;
 pub mod forgejo;
 pub mod github;
 pub mod http;

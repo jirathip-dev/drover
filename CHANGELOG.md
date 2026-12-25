@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   mockups the lane saved in `docs/design/spike-<N>/`. Drover keeps copies until the ask is settled, so they stay visible
   after the worktree is cleaned up. See [spikes](docs/operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h)
   (#366).
+- Drover keeps the pets the apps show for each agent, and which agent uses which. `/api/v1/pets` lists them, chooses one
+  for an agent, adds one from a link or a zip, and removes one. Horse, Sheepdog, Drop and Bunny are built in. Added pets
+  are checked and only their picture is ever served. See [the API](docs/api.md#pets) (#369).
 - `drover triage bundle` files one issue for 2 to 6 small, related ones, so they are built, checked, reviewed and merged
   once. With `--keep-open` the originals close when the bundle's PR merges. `drover triage unbundle` undoes it or takes
   one issue out. `auto_bundle` under `[repo.<name>]` lets the scheduled triage job do this; it is off by default. See
