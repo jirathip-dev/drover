@@ -1428,6 +1428,34 @@ impl Store {
         })
     }
 
+    pub(crate) fn queue_remember_cloud_left(&self, repo: &str, issue: Option<u64>, left: &str) -> Result<()> {
+        self.in_immediate_tx(|s| {
+            let entry = issue.map(|n| s.queue_get(repo, n)).transpose()?.flatten();
+            let Some(mut entry) = entry else { return Ok(()) };
+            crate::cloud::close::remember_left(&mut entry, left);
+            entry.workflow.cloud_unclosed = None;
+            s.queue_upsert(&entry)
+        })
+    }
+
+    pub(crate) fn queue_kill_unclosed(&self, lane: &str, note: &str, actor: &str) -> Result<()> {
+        self.in_immediate_tx(|s| {
+            let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
+                return Ok(());
+            };
+            let Some(mut entry) = s.queue_get(&repo, issue)? else {
+                return Ok(());
+            };
+            let before = crate::cloud::close::mark_unclosed(&mut entry, true, note.into());
+            s.queue_upsert(&entry)?;
+            if before.is_none() {
+                let data = serde_json::json!({"lane": lane, "note": note});
+                s.append_event(&repo, Some(issue), "cloud-unclosed", actor, &data)?;
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn queue_stop_lane(&self, lane: &str, actor: &str) -> Result<Option<StoppedLane>> {
         self.in_immediate_tx(|s| {
             let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {

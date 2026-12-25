@@ -1060,7 +1060,7 @@ impl crate::shed::LaneRunner for GatedLanes {
     fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
         self.inner.read_lane(name, lines)
     }
-    fn close_lane(&self, name: &str) -> Result<()> {
+    fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
         if let Some(gate) = &self.close_gate {
             gate.hit()?;
         }

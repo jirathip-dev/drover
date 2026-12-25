@@ -371,8 +371,8 @@ pub(crate) fn ensure_job_worktree(
 
 fn configure_lane_hygiene(bare: &Path, wt: &Path) {
     let claude_dir = wt.join(".claude");
-    if std::fs::create_dir_all(&claude_dir).is_ok() {
-        let settings_path = claude_dir.join("settings.local.json");
+    let settings_path = claude_dir.join("settings.local.json");
+    if crate::git_push::is_plain_inside(wt, &settings_path) && std::fs::create_dir_all(&claude_dir).is_ok() {
         let mut obj = std::fs::read_to_string(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
@@ -995,6 +995,16 @@ mod hygiene_tests {
         ] {
             assert_eq!(exclude.lines().filter(|l| l.trim() == file).count(), 1, "{file}");
         }
+        let host_file = root.join("host.json");
+        std::fs::write(&host_file, "host only")?;
+        std::fs::remove_file(wt.join(".claude/settings.local.json"))?;
+        std::os::unix::fs::symlink(&host_file, wt.join(".claude/settings.local.json"))?;
+        configure_lane_hygiene(&bare, &wt);
+        assert_eq!(
+            std::fs::read_to_string(&host_file)?,
+            "host only",
+            "a committed link is not followed"
+        );
         drop(std::fs::remove_dir_all(&root));
         Ok(())
     }

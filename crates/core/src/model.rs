@@ -208,6 +208,16 @@ pub use drover_hosts::model::{
     ImportSummary, PendingMerge, ProviderKind,
 };
 
+/// A cloud lane that Drover tried to close and still tracks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudUnclosed {
+    /// Why the last try failed.
+    pub note: String,
+    /// Drover ended the lane in the middle of its work, so its commits are not a finished result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneInfo {
     pub name: String,
@@ -251,6 +261,9 @@ pub struct LaneInfo {
     /// The lane's turn ended while a task it started still runs, so it stays live for a limited time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// The lane runs on a throwaway cloud VM instead of this host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud: bool,
 }
 
 impl LaneInfo {
@@ -546,6 +559,15 @@ pub struct WorkflowState {
     /// Unix timestamp (seconds) when the current or last `impl` lane was spawned, used to detect quick exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_started_at: Option<i64>,
+    /// The last lane ran on a cloud VM, so Drover pushes its commits and opens the PR on every host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_lane: bool,
+    /// The issue had its one lane on a cloud VM, so every later lane runs on this host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_tried: bool,
+    /// Set while Shed has not confirmed that a cloud lane's commits came back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_unclosed: Option<CloudUnclosed>,
     /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
@@ -693,6 +715,13 @@ impl WorkflowState {
 
     pub(crate) fn failed_own_check(&self, pr: &HostPr) -> bool {
         self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
+    }
+
+    pub(crate) fn lane_started(&mut self, cloud: bool) {
+        self.stall_retry = None;
+        self.cloud_lane = cloud;
+        self.cloud_tried |= cloud;
+        self.cloud_unclosed = None;
     }
 
     pub(crate) fn clear_impl_retry(&mut self) {

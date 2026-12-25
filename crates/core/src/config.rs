@@ -1,4 +1,5 @@
 use crate::check_runner::{RunnerConfig, RunnerName};
+use crate::cloud::CloudConfig;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -385,6 +386,9 @@ pub struct Config {
     /// `[check_runner.<name>]`: each check runner's switch, allowed repos, concurrency and time limit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_runner: BTreeMap<RunnerName, RunnerConfig>,
+    /// `[cloud]`: repos whose lanes may run on a throwaway cloud VM, through Shed.
+    #[serde(default, skip_serializing_if = "CloudConfig::is_unset")]
+    pub cloud: CloudConfig,
     #[serde(default)]
     pub repo: BTreeMap<String, RepoConfig>,
 }
@@ -1046,6 +1050,7 @@ impl Default for Config {
             self_update: SelfUpdateConfig::default(),
             service: ServiceConfig::default(),
             check_runner: BTreeMap::new(),
+            cloud: CloudConfig::default(),
             repo: BTreeMap::new(),
         }
     }
@@ -1101,6 +1106,7 @@ impl Config {
         }
         self.push.apns.validate()?;
         crate::check_runner::validate(self)?;
+        crate::cloud::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {

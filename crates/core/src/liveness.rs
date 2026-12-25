@@ -1,3 +1,4 @@
+use crate::cloud::close::Closing;
 use crate::db::{LaneWatch, PendingDriveAsk, StoreAccess};
 use crate::drive::DriveReport;
 use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, StallRetry, PARK_OPTION};
@@ -135,6 +136,26 @@ impl Watch<'_> {
         }
     }
 
+    fn close(
+        &self,
+        entry: &mut QueueEntry,
+        lane: &LaneInfo,
+        report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
+    ) -> Result<bool> {
+        let closing = Closing {
+            repo_name: self.repo_name,
+            cfg: self.cfg,
+            store: self.store,
+            lanes: self.lanes,
+            actor: self.actor,
+        };
+        let Some(ended) = closing.close(entry, lane, true, report)? else {
+            return Ok(false);
+        };
+        Ok(!ended.left_commits() || !closing.settle(entry, &lane.name, &ended, report, opened_asks)?)
+    }
+
     fn release(
         &self,
         entry: &mut QueueEntry,
@@ -142,7 +163,6 @@ impl Watch<'_> {
         report: &mut DriveReport,
         opened_asks: &mut Vec<AskRecord>,
     ) -> Result<()> {
-        drop(self.lanes.close_lane(&lane.name));
         self.harvest_verify_if_needed(entry, lane, report, opened_asks);
         entry.yield_to_claim();
         entry.lane = None;
@@ -183,6 +203,9 @@ impl Watch<'_> {
         let Some(to) = next_account(&order, current.as_deref(), accounts, self.now_u64()) else {
             return Ok(false);
         };
+        if !self.close(entry, lane, report, opened_asks)? {
+            return Ok(false);
+        }
         self.store.with(|s| {
             s.set_active_account(&provider, &to)?;
             s.lane_watch_forget(&lane.name)
@@ -216,7 +239,6 @@ impl Watch<'_> {
         opened_asks: &mut Vec<AskRecord>,
     ) -> Result<()> {
         let (issue, repo) = (entry.issue, self.repo_name);
-        drop(self.lanes.close_lane(&lane.name));
         self.harvest_verify_if_needed(entry, lane, report, opened_asks);
         entry.lane = None;
         entry.updated_at = self.now;
@@ -247,6 +269,23 @@ impl Watch<'_> {
         Ok(())
     }
 
+    fn nudge(
+        &self,
+        entry: &QueueEntry,
+        lane: &LaneInfo,
+        silent_secs: i64,
+        report: &mut DriveReport,
+    ) -> Result<serde_json::Value> {
+        let sent = self.lanes.send_lane(&lane.name, NUDGE_TEXT);
+        self.store.with(|s| s.lane_watch_set(&lane.name, self.now, true))?;
+        report.actions.push(format!(
+            "{}#{}: lane {} silent {silent_secs}s, nudged",
+            self.repo_name, entry.issue, lane.name
+        ));
+        Ok(json!({"lane": lane.name, "action": "nudge", "silent_secs": silent_secs,
+                  "error": sent.err().map(|e| format!("{e:#}"))}))
+    }
+
     fn check_stall(
         &self,
         entry: &mut QueueEntry,
@@ -266,20 +305,14 @@ impl Watch<'_> {
             .store
             .with(|s| s.lane_watch_observe(&lane.name, &fp, self.now, timeout))?;
         let step = stall_step(&watch, self.now, self.cfg.stall_timeout_secs, self.cfg.max_rounds);
+        if matches!(step, StallStep::Respawn | StallStep::Escalate) && !self.close(entry, lane, report, opened_asks)? {
+            return Ok(());
+        }
         let silent_secs = self.now.saturating_sub(watch.changed_at);
         let (issue, repo) = (entry.issue, self.repo_name);
         let action = match step {
             StallStep::Fine => return Ok(()),
-            StallStep::Nudge => {
-                let sent = self.lanes.send_lane(&lane.name, NUDGE_TEXT);
-                self.store.with(|s| s.lane_watch_set(&lane.name, self.now, true))?;
-                report.actions.push(format!(
-                    "{repo}#{issue}: lane {} silent {silent_secs}s, nudged",
-                    lane.name
-                ));
-                json!({"lane": lane.name, "action": "nudge", "silent_secs": silent_secs,
-                       "error": sent.err().map(|e| format!("{e:#}"))})
-            }
+            StallStep::Nudge => self.nudge(entry, lane, silent_secs, report)?,
             StallStep::Respawn | StallStep::Escalate if entry.has_claim() => {
                 self.store.with(|s| s.lane_watch_forget(&lane.name))?;
                 self.release(entry, lane, report, opened_asks)?;
@@ -339,7 +372,10 @@ pub(crate) fn watch_lanes(
             continue;
         };
         if lane.state == "rate-limited" {
-            w.rotate(entry, &lane, &mut listed, report, opened_asks)?;
+            let shed_picks_account = lane.cloud && w.cfg.account.is_none();
+            if !shed_picks_account {
+                w.rotate(entry, &lane, &mut listed, report, opened_asks)?;
+            }
             continue;
         }
         if lane.background {

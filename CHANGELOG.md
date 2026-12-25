@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Impl lanes of listed repos can run on a throwaway cloud VM through Shed 0.4.0, with `[cloud]` in `drover.toml`. Drover
+  scans the prompt and the commits for private names first, falls back to this host when a VM does not start, and pushes
+  and opens the PR itself. Off by default. See [cloud lanes](docs/configuration.md#cloud-lanes) (#327).
 - Lanes now carry `model_name` beside `model`: the model's name on the agent's own menu, such as `Opus 5.6` for `opus`.
   It works the same for every provider and is left out when Shed gives no name. See
   [the API](docs/api.md#the-model-of-a-lane) (#375).
@@ -114,6 +117,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A link committed to a branch can no longer lead Drover to a file outside the worktree when it reads or writes the PR body
+  or a lane's Claude settings (#327).
 - A pause or resume over stdio MCP now reaches the running server, and fails with a clear message if the server does not
   confirm it. Any pause changes only that repo's `paused` value in `drover.toml`, so it no longer undoes newer edits.
   Stdio tools such as `drover_drive` follow a pause made after their process started. Restart `drover serve` and open

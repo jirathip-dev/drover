@@ -1859,7 +1859,7 @@ pub(crate) fn finish_job_lane(
     let repo = lane.repo.as_deref().unwrap_or("drover");
     let raw = lanes.read_lane(&lane.name, 120).unwrap_or_default();
     if cfg.is_some_and(|r| r.paused) {
-        if !close_paused_lane(lanes, repo, lane).unwrap_or(false) {
+        if !close_paused_lane(lanes, repo, lane).is_ok_and(|closed| closed.is_some()) {
             return Ok(false);
         }
     } else if lanes.close_lane(&lane.name).is_err() {

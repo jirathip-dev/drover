@@ -143,8 +143,8 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
             let lanes = FakeLaneRunner::new();
             let store = Store::open_memory()?;
             let ctx = lane_ctx(&cfg, &lanes, &store);
-            ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), false)?;
-            ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), true)?;
+            ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), None, false)?;
+            ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), None, true)?;
             let spawned = lanes.with_state(|s| s.spawned.clone())?;
             let impl_effort = spawned.first().and_then(|sp| sp.effort.clone());
             let review_effort = spawned.get(1).and_then(|sp| sp.effort.clone());
@@ -252,6 +252,7 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         store: crate::db::StoreAccess::Direct(&store),
         accounts: LaneAccounts::default(),
         slots: None,
+        cloud: false,
         trusted_authors: &[],
     };
     let text = ctx.conventions("impl", &root);
@@ -974,6 +975,7 @@ fn lane_ctx<'a>(
         store: crate::db::StoreAccess::Direct(store),
         accounts: crate::liveness::LaneAccounts::default(),
         slots: None,
+        cloud: false,
         trusted_authors: &[],
     }
 }
@@ -1303,8 +1305,9 @@ fn sync_matched_pr_metadata_invalidation_rules() {
 fn harvest_tail_lines_kind_and_verify_har_triggers() {
     use crate::model::LaneInfo;
 
-    assert_eq!(super::harvest_tail_lines(IssueStage::Design), 400);
-    assert_eq!(super::harvest_tail_lines(IssueStage::Impl), 120);
+    assert_eq!(super::harvest_tail_lines(IssueStage::Design, false), 400);
+    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, false), 120);
+    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, true), 400);
     assert_eq!(super::harvest_kind(IssueStage::Spike, true), super::HarvestKind::Spike);
     assert_eq!(super::harvest_kind(IssueStage::Spike, false), super::HarvestKind::Other);
     assert_eq!(
@@ -1885,6 +1888,7 @@ fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result
             role,
             cwd,
             prompt: "p".into(),
+            cloud_prompt: None,
             reviewer: false,
             actor: "t",
         };

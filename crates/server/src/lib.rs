@@ -2051,7 +2051,7 @@ mod tests {
             self.inner.read_lane(name, lines)
         }
 
-        fn close_lane(&self, name: &str) -> Result<()> {
+        fn close_lane(&self, name: &str) -> Result<drover_core::shed::Closed> {
             self.inner.close_lane(name)
         }
 

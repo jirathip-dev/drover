@@ -290,7 +290,10 @@ impl DroverService {
             let mut it = item(lrepo, lane.name.clone(), why);
             if apply {
                 match self.lane_runner().close_lane(&lane.name) {
-                    Ok(()) => {
+                    Ok(closed) => {
+                        if let Some(note) = closed.note {
+                            it.why = format!("{}; {note}", it.why);
+                        }
                         if (lane.role.as_deref() == Some("verify") || lane.name.ends_with("-verify"))
                             && !lane.cwd.is_empty()
                         {

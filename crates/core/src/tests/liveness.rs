@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 const LANE: &str = "drv-demo-1-impl";
 
-fn backdate(svc: &DroverService, secs: i64) -> Result<()> {
+pub(super) fn backdate(svc: &DroverService, secs: i64) -> Result<()> {
     svc.with_store_ro(|s| s.lane_watch_backdate(LANE, secs))?
 }
 
@@ -37,7 +37,7 @@ fn spawned(lanes: &FakeLaneRunner) -> Result<usize> {
     lanes.with_state(|s| s.spawned.len())
 }
 
-fn acct(name: &str, state: &str) -> AccountInfo {
+pub(super) fn acct(name: &str, state: &str) -> AccountInfo {
     AccountInfo {
         name: name.into(),
         state: state.into(),

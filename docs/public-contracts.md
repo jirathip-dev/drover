@@ -787,6 +787,18 @@ completes, errors, panics, or is never called).
   whose note does not name an MCP server is held. The stall watch does not nudge it meanwhile: a new prompt makes
   Shed count the running process as the agent's own and stop reporting it.
 
+- `LaneRunner::spawn_cloud_lane` — Starts a lane on a throwaway cloud VM through Shed, with Shed's own fallback off, so
+  the caller starts a local lane with its usual prompt, account and environment. It never replaces a live lane: if the
+  VM is ready only after the wait ended, Shed finds the name taken and deletes the VM. After an error no cloud lane is
+  left under the name. Closing a cloud lane waits up to 3 minutes, because Shed first copies the commits back.
+
+- `LaneRunner::close_lane` and `LaneRunner::kill_lane` — For a cloud lane, an error means that Shed has not confirmed
+  the copy of its commits: the lane is still there and the caller tries again. `Closed` with `partial` means that the
+  lane is gone and its branch may lack commits, so the caller must not treat the branch as finished. `unfinished` means
+  that the commits are back but the agent did not end its last turn by itself (a kill, a usage limit, an expired login),
+  so they are no finished result either. `gone` means that Shed no longer had the lane, so nothing is known about its
+  commits. `note` is Shed's own text.
+
 - `LaneRunner::accounts` — `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
 
 **`LaneRunner::all_accounts`**

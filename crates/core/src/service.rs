@@ -303,6 +303,7 @@ struct LaneTarget {
     issue: Option<u64>,
     role: Option<String>,
     cwd: Option<PathBuf>,
+    cloud: bool,
 }
 
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
@@ -373,7 +374,9 @@ impl DroverService {
         let config_state_db = config.state_db.clone();
         let job_locks_root = Some(job_locks_dir(&config.work_dir));
         let lanes: Arc<dyn LaneRunner> = Arc::new(
-            ShedRunner::new(config.shed_socket.clone()).sharing_tmp_bases(config.state_db.with_extension("lane-tmp")),
+            ShedRunner::new(config.shed_socket.clone())
+                .sharing_tmp_bases(config.state_db.with_extension("lane-tmp"))
+                .vm_ttl(config.cloud.vm_ttl()),
         );
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
             work_dir: config.work_dir.clone(),
@@ -1461,7 +1464,11 @@ impl DroverService {
             ));
         }
         let mut target = self.resolve_lane_target(name);
-        self.lanes.kill_lane(name)?;
+        let closed = match self.lanes.kill_lane(name) {
+            Err(err) if target.cloud => return Err(self.kill_unclosed(name, &target, err, actor)),
+            closed => closed?,
+        };
+        let cfg_all = self.read_cfg()?.clone();
         if target.cwd.is_some() {
             self.cleanup_terminated_lane_hars(name, &target);
         }
@@ -1472,19 +1479,37 @@ impl DroverService {
                 target.issue.get_or_insert(q_issue);
             }
             let repo_name = target.repo.as_deref().unwrap_or("drover");
-            s.append_event(
-                repo_name,
-                target.issue,
-                "lane-killed",
-                actor,
-                &serde_json::json!({"lane": name, "action": "kill"}),
-            )?;
+            let note = closed.note.as_ref().map(|n| match cfg_all.repo.get(repo_name) {
+                Some(cfg) => cfg.scrub(n),
+                None => n.clone(),
+            });
+            if let Some(left) = note.as_deref().filter(|_| closed.partial) {
+                s.queue_remember_cloud_left(repo_name, target.issue, left)?;
+            }
+            let mut data = serde_json::json!({"lane": name, "action": "kill"});
+            if let Some((fields, note)) = data.as_object_mut().zip(note) {
+                fields.insert("left_behind".into(), note.into());
+            }
+            s.append_event(repo_name, target.issue, "lane-killed", actor, &data)?;
             Ok(())
         });
         if target.cwd.is_none() {
             self.cleanup_terminated_lane_hars(name, &target);
         }
         store_res
+    }
+
+    fn kill_unclosed(&self, name: &str, target: &LaneTarget, err: anyhow::Error, actor: &str) -> anyhow::Error {
+        let note = format!("{err:#}");
+        let saved = self.read_cfg().and_then(|cfg| {
+            let repo = target.repo.as_ref().and_then(|r| cfg.repo.get(r));
+            let note = repo.map_or_else(|| cfg.scrub_all(&note), |r| r.scrub(&note));
+            self.with_store(|s| s.queue_kill_unclosed(name, &note, actor))
+        });
+        match saved {
+            Ok(()) => err,
+            Err(unsaved) => err.context(format!("the kill was not recorded ({unsaved:#})")),
+        }
     }
 
     fn resolve_lane_target(&self, name: &str) -> LaneTarget {
@@ -1494,6 +1519,7 @@ impl DroverService {
                 target.repo = lane.repo;
                 target.issue = lane.issue;
                 target.role = lane.role;
+                target.cloud = lane.cloud;
                 if !lane.cwd.is_empty() {
                     target.cwd = Some(PathBuf::from(lane.cwd));
                 }
@@ -2132,6 +2158,7 @@ impl DroverService {
             turn.offers = Offers::new(&cfg_all, name, cfg, &active);
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
+            turn.cloud = cfg_all.cloud.allows(name);
             turn.retry_cursor = self.ci.retry_cursor(name);
             let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
             if let (Some(svc), Some(work)) = (daemon, turn.request.take()) {

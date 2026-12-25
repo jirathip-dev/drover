@@ -1,5 +1,6 @@
 use crate::ask_images::{self, DESIGN_IMAGES_DIR};
 use crate::check_runner::{Need, Offers, Pick};
+use crate::cloud;
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, PendingDriveAsk, Store, StoreAccess};
 use crate::flow::{
@@ -658,6 +659,7 @@ pub(crate) struct LaneCtx<'a> {
     pub(crate) store: StoreAccess<'a>,
     accounts: LaneAccounts<'a>,
     slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
+    cloud: bool,
     trusted_authors: &'a [String],
 }
 
@@ -668,11 +670,35 @@ pub(crate) struct SpawnRequest<'a> {
     pub(crate) role: &'a str,
     pub(crate) cwd: PathBuf,
     pub(crate) prompt: String,
+    pub(crate) cloud_prompt: Option<String>,
     pub(crate) reviewer: bool,
     pub(crate) actor: &'a str,
 }
 
+struct Started {
+    lane: String,
+    cloud: bool,
+    stayed: Option<String>,
+}
+
+fn mark_cloud(mut data: serde_json::Value, cloud: bool) -> serde_json::Value {
+    if let Some(fields) = data.as_object_mut().filter(|_| cloud) {
+        fields.insert("cloud".into(), json!(true));
+    }
+    data
+}
+
 impl LaneCtx<'_> {
+    fn closing<'b>(&'b self, actor: &'b str) -> cloud::close::Closing<'b> {
+        cloud::close::Closing {
+            repo_name: self.repo_name,
+            cfg: self.cfg,
+            store: self.store,
+            lanes: self.lanes,
+            actor,
+        }
+    }
+
     fn stopping(&self) -> bool {
         self.slots.as_ref().is_some_and(|slots| slots.stopping())
     }
@@ -699,16 +725,40 @@ impl LaneCtx<'_> {
         Ok(cwd)
     }
 
-    pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
+    fn conventions_with(&self, host_tools: &str, cwd: &Path) -> String {
         format!(
-            "{}{}{}",
+            "{}{host_tools}{}",
             RepoConventions::load(cwd).prompt_section(),
-            host_tools_prompt_section(self.host_tools, self.repo_name, role, &self.cfg.host_tools_skip, cwd),
             policy_prompt_section(self.policy_file),
         )
     }
 
-    fn spawn(&self, issue: u64, role: &str, cwd: PathBuf, prompt: String, reviewer: bool) -> Result<String> {
+    pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
+        let tools = host_tools_prompt_section(self.host_tools, self.repo_name, role, &self.cfg.host_tools_skip, cwd);
+        self.conventions_with(&tools, cwd)
+    }
+
+    fn start_in_cloud(&self, spec: &SpawnSpec, prompt: String) -> Result<()> {
+        cloud::may_leave(self.cfg, &spec.cwd, &prompt)?;
+        let there = SpawnSpec {
+            prompt,
+            account: self.cfg.account.as_ref().and(spec.account.clone()),
+            env: BTreeMap::new(),
+            ..spec.clone()
+        };
+        self.lanes.spawn_cloud_lane(&there, &cloud::upstream(self.cfg))?;
+        Ok(())
+    }
+
+    fn spawn(
+        &self,
+        issue: u64,
+        role: &str,
+        cwd: PathBuf,
+        prompt: String,
+        cloud_prompt: Option<String>,
+        reviewer: bool,
+    ) -> Result<Started> {
         let cfg = self.cfg;
         let (agent, model, effort) = if reviewer {
             (
@@ -730,7 +780,7 @@ impl LaneCtx<'_> {
                 crate::har::resolve_verify_har_dir(&cwd).display().to_string(),
             );
         }
-        self.lanes.spawn_lane(&SpawnSpec {
+        let spec = SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
             issue,
@@ -743,8 +793,26 @@ impl LaneCtx<'_> {
             prompt,
             env,
             mcp_servers,
-        })?;
-        Ok(name)
+        };
+        let mut stayed = None;
+        if let Some(prompt) = cloud_prompt {
+            match self.start_in_cloud(&spec, prompt) {
+                Ok(()) => {
+                    return Ok(Started {
+                        lane: name,
+                        cloud: true,
+                        stayed,
+                    })
+                }
+                Err(why) => stayed = Some(cfg.scrub(&format!("{why:#}"))),
+            }
+        }
+        self.lanes.spawn_lane(&spec)?;
+        Ok(Started {
+            lane: name,
+            cloud: false,
+            stayed,
+        })
     }
 
     pub(crate) fn claim_and_spawn<S: std::hash::BuildHasher>(
@@ -769,8 +837,16 @@ impl LaneCtx<'_> {
             return Ok(None);
         };
         let cwd_for_cleanup = (req.role == "verify").then(|| req.cwd.clone());
-        let lane_name = match self.spawn(entry.issue, req.role, req.cwd, req.prompt, req.reviewer) {
-            Ok(name) => name,
+        let started = self.spawn(
+            entry.issue,
+            req.role,
+            req.cwd,
+            req.prompt,
+            req.cloud_prompt,
+            req.reviewer,
+        );
+        let (lane_name, cloud, stayed) = match started {
+            Ok(started) => (started.lane, started.cloud, started.stayed),
             Err(err) => {
                 drop(self.store.with(|s| {
                     s.queue_release_spawn(
@@ -786,31 +862,33 @@ impl LaneCtx<'_> {
         };
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
-        entry.workflow.stall_retry = None;
+        entry.workflow.lane_started(cloud);
         entry.updated_at = Store::now_ts();
         prepare_commit(entry);
-        let ev = make_event(&lane_name);
+        let ev = make_event(&lane_name).map(|(kind, data)| (kind, mark_cloud(data, cloud)));
         let commit_res = self.store.with(|s| {
             let ev_ref = ev.as_ref().map(|(k, v)| (k.as_str(), v));
             s.queue_commit_spawn(entry, &req.expected_pr, ev_ref, req.actor)
         });
-        match commit_res {
-            Ok(true) => Ok(Some(lane_name)),
-            Ok(false) => {
-                drop(self.lanes.close_lane(&lane_name));
-                if let Some(cwd) = cwd_for_cleanup {
-                    crate::har::clear_har_files(&cwd);
-                }
-                Ok(None)
-            }
-            Err(err) => {
-                drop(self.lanes.close_lane(&lane_name));
-                if let Some(cwd) = cwd_for_cleanup {
-                    crate::har::clear_har_files(&cwd);
-                }
-                Err(err)
+        if !matches!(commit_res, Ok(true)) {
+            drop(self.lanes.close_lane(&lane_name));
+            if let Some(cwd) = cwd_for_cleanup {
+                crate::har::clear_har_files(&cwd);
             }
         }
+        if !commit_res? {
+            return Ok(None);
+        }
+        self.record_fallback(entry.issue, &lane_name, stayed, req.actor)?;
+        Ok(Some(lane_name))
+    }
+
+    fn record_fallback(&self, issue: u64, lane: &str, stayed: Option<String>, actor: &str) -> Result<()> {
+        let Some(reason) = stayed else { return Ok(()) };
+        let data = json!({"lane": lane, "reason": reason});
+        self.store
+            .with(|s| s.append_event(self.repo_name, Some(issue), "cloud-fallback", actor, &data))?;
+        Ok(())
     }
 }
 
@@ -1530,6 +1608,7 @@ fn harvest_impl_or_fix(
     } else {
         if entry.stage == IssueStage::Impl && has_open_pr {
             entry.workflow.clear_impl_retry();
+            cloud::close::forget_left(entry);
         }
         (None, None)
     };
@@ -2226,8 +2305,9 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
     (pr_just_opened, pr_changed)
 }
 
-fn harvest_tail_lines(stage: IssueStage) -> usize {
+fn harvest_tail_lines(stage: IssueStage, cloud: bool) -> usize {
     match stage {
+        _ if cloud => 400,
         IssueStage::Design | IssueStage::Architect => 400,
         _ => 120,
     }
@@ -2643,15 +2723,24 @@ fn paused_entries(
     for (&name, &lane) in &idle {
         if lane.issue == Some(0) {
             crate::ops::finish_job_lane(Some(cfg), lanes, store, lane, actor)?;
-        } else if !tracked.contains(name) && close_paused_lane(lanes, repo, lane)? {
+        } else if !tracked.contains(name) {
+            let closed = match close_paused_lane(lanes, repo, lane) {
+                Err(_) if lane.cloud => None,
+                closed => closed?,
+            };
+            let Some(closed) = closed else { continue };
+            let left = closed.note.map(|n| cfg.scrub(&n));
             store.with(|s| {
                 s.lane_watch_forget(name)?;
+                if let Some(left) = left.as_deref().filter(|_| closed.partial) {
+                    s.queue_remember_cloud_left(repo, lane.issue, left)?;
+                }
                 s.append_event(
                     repo,
                     lane.issue,
                     "lane-ended",
                     actor,
-                    &json!({"lane": name, "state": lane.state, "reason": "paused"}),
+                    &json!({"lane": name, "state": lane.state, "reason": "paused", "left_behind": left}),
                 )
             })?;
         }
@@ -2671,6 +2760,7 @@ pub(crate) struct DriveTurn {
     pub(crate) checking: Vec<checks::Reservation>,
     pub(crate) offers: Offers,
     pub(crate) slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
+    pub(crate) cloud: bool,
     pub(crate) retry_cursor: Option<u64>,
     pub(crate) request: Option<checks::Work>,
     batching: bool,
@@ -2785,6 +2875,7 @@ pub(crate) fn drive_repo_with_context(
         store,
         accounts,
         slots: turn.slots.clone(),
+        cloud: turn.cloud,
         trusted_authors: &trusted_authors,
     };
     let verify_enabled = cfg.role_enabled("verify");
@@ -2879,11 +2970,16 @@ pub(crate) fn drive_repo_with_context(
 
         let harvest_entries = entries.clone();
         let mut asked_lanes = Vec::new();
+        let mut unclosed_lanes = Vec::new();
+        let closing = ctx.closing(actor);
         for entry in &mut entries {
             let Some(lane_name) = entry.lane.clone() else {
                 continue;
             };
             let Some(lane) = lane_by_name.get(&lane_name) else {
+                if lanes_known && closing.settle_missing(entry, &lane_name, &mut report, opened_asks)? {
+                    continue;
+                }
                 if lanes_known && !ctx.end_claimed_lane(entry, &lane_name, actor, &mut report)? {
                     let push = lane_push::LanePush { ctx: &ctx, host, actor };
                     if push.harvest_missing(entry, &lane_name, worktrees, &mut pr_snapshot, &mut report, opened_asks)? {
@@ -2918,9 +3014,14 @@ pub(crate) fn drive_repo_with_context(
                 crate::spike::read_findings(lanes, &lane_name, cfg).map(|f| found.insert(f).tail.clone())
             } else {
                 lanes
-                    .read_lane(&lane_name, harvest_tail_lines(entry.stage))
+                    .read_lane(&lane_name, harvest_tail_lines(entry.stage, lane.cloud))
                     .map(|out| cfg.scrub(&out))
             };
+            let text = read.as_deref().ok();
+            let cloud_body = lane
+                .cloud
+                .then(|| cloud::read_pr_body(lanes, &lane_name, cfg, text))
+                .flatten();
             let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
                 ask_images::list(Path::new(&lane.cwd), DESIGN_IMAGES_DIR)
                     .iter()
@@ -2932,15 +3033,21 @@ pub(crate) fn drive_repo_with_context(
             if entry.stage == IssueStage::Impl {
                 pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
             }
-            if cfg.paused {
-                if read.is_err() && lane.state != "gone" && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix) {
-                    continue;
-                }
-                if !close_paused_lane(lanes, repo_name, lane)? {
-                    continue;
-                }
-            } else {
-                drop(lanes.close_lane(&lane_name));
+            let keeps_unread = cfg.paused && !matches!(entry.stage, IssueStage::Impl | IssueStage::Fix);
+            if keeps_unread && read.is_err() && lane.state != "gone" {
+                continue;
+            }
+            let Some(ended) = closing.close(entry, lane, false, &mut report)? else {
+                unclosed_lanes.push(lane_name);
+                continue;
+            };
+            if closing.settle(entry, &lane_name, &ended, &mut report, opened_asks)? {
+                continue;
+            }
+            if let Some(body) = cloud_body {
+                let mut warnings = Vec::new();
+                pr_body::keep(Path::new(&lane.cwd), &body, &mut warnings);
+                pr_body::report_warnings(repo_name, entry.issue, warnings, &mut report);
             }
             entry.lane = None;
             entry.updated_at = Store::now_ts();
@@ -3042,9 +3149,10 @@ pub(crate) fn drive_repo_with_context(
         }
         pr_snapshot.reread_pushed();
 
-        for name in &asked_lanes {
+        for name in asked_lanes.iter().chain(&unclosed_lanes) {
             if let Some(lane) = lane_by_name.get_mut(name) {
                 lane.state = "working".into();
+                lane.background |= unclosed_lanes.contains(name);
             }
         }
 
@@ -3401,7 +3509,7 @@ pub(crate) fn drive_repo_with_context(
         }
         let decided = decide(&facts, can_start_new, &done_issues);
         let decided = stuck_merge::route(&facts, decided);
-        let decided = lane_push::fix_leak(cfg, &facts, decided);
+        let decided = lane_push::fix_leak(&facts, decided);
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
@@ -3545,6 +3653,7 @@ pub(crate) fn drive_repo_with_context(
                     role,
                     cwd,
                     prompt,
+                    cloud_prompt: None,
                     reviewer: false,
                     actor,
                 };
@@ -3566,6 +3675,12 @@ pub(crate) fn drive_repo_with_context(
                 }
             }
             FlowAction::SpawnImpl => {
+                if ctx
+                    .closing(actor)
+                    .holds_leftover(entry, &lane_by_name, &mut report, opened_asks)?
+                {
+                    continue;
+                }
                 let branch = resolve_impl_branch(
                     repo_name,
                     cfg,
@@ -3588,20 +3703,34 @@ pub(crate) fn drive_repo_with_context(
                     .or_else(|| entry.title.clone())
                     .unwrap_or_else(|| format!("Issue #{}", entry.issue));
                 let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
-                let conv_section = format!(
+                let notes = format!(
                     "{}{}{}{}",
-                    ctx.conventions("impl", &cwd),
                     stage_notes_section(entry),
+                    cloud::close::left_section(entry),
                     crate::bundle::builder_note(&ctx, entry)?,
-                    lane_push::leak_section(entry, &cfg.integration)
+                    lane_push::leak_section(entry, cfg)
                 );
                 let pr_howto = impl_pr_howto(cfg, &cwd, &branch, &title, entry.issue);
                 let pr_body_note = pr_body_howto();
                 let finish_turn = finish_turn(cfg);
-                let prompt = format!(
-                    "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conv_section}\n{pr_howto}\n{finish_turn}\n{pr_body_note}",
-                    entry.issue, cfg.integration
+                let ask = |conventions: &str, how: &str| {
+                    format!(
+                        "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conventions}{notes}\n{how}",
+                        entry.issue, cfg.integration
+                    )
+                };
+                let prompt = ask(
+                    &ctx.conventions("impl", &cwd),
+                    &format!("{pr_howto}\n{finish_turn}\n{pr_body_note}"),
                 );
+                let cloud_prompt = (ctx.cloud && cloud::fits("impl", cfg, entry)).then(|| {
+                    let rules = body_gate::cloud_rules(cfg, &cwd, entry.issue);
+                    let howto = cloud::howto(rules.as_deref(), &branch, &cfg.integration, entry.issue);
+                    ask(
+                        &ctx.conventions_with("", &cwd),
+                        &format!("{howto}\n{FINISH_TURN_NO_PUSH}"),
+                    )
+                });
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
                     target_stage: IssueStage::Impl,
@@ -3609,6 +3738,7 @@ pub(crate) fn drive_repo_with_context(
                     role: "impl",
                     cwd,
                     prompt,
+                    cloud_prompt,
                     reviewer: false,
                     actor,
                 };
@@ -3936,6 +4066,7 @@ pub(crate) fn drive_repo_with_context(
                     role: "review",
                     cwd,
                     prompt,
+                    cloud_prompt: None,
                     reviewer: true,
                     actor,
                 };
@@ -4004,6 +4135,7 @@ pub(crate) fn drive_repo_with_context(
                     role: "verify",
                     cwd,
                     prompt,
+                    cloud_prompt: None,
                     reviewer: true,
                     actor,
                 };
@@ -4061,7 +4193,7 @@ pub(crate) fn drive_repo_with_context(
                 let failure_notes = format!(
                     "{}{}",
                     findings_section(entry, &head_sha),
-                    lane_push::leak_section(entry, &cfg.integration)
+                    lane_push::leak_section(entry, cfg)
                 );
                 let prompt = format!(
                     "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}{}\nFix the issue and run tests. {}",
@@ -4078,6 +4210,7 @@ pub(crate) fn drive_repo_with_context(
                     role: "fix",
                     cwd,
                     prompt,
+                    cloud_prompt: None,
                     reviewer: false,
                     actor,
                 };
@@ -4304,7 +4437,7 @@ pub(crate) fn drive_repo_with_context(
                         "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}{}\n{}",
                         entry.issue,
                         cfg.integration,
-                        lane_push::leak_section(entry, &cfg.integration),
+                        lane_push::leak_section(entry, cfg),
                         ctx.conventions("fix", &cwd),
                         fix_check::handoff(cfg, entry, pr_number, &branch, &cwd),
                     );
@@ -4315,6 +4448,7 @@ pub(crate) fn drive_repo_with_context(
                         role: "fix",
                         cwd,
                         prompt,
+                        cloud_prompt: None,
                         reviewer: false,
                         actor,
                     };

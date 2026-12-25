@@ -98,9 +98,9 @@ impl Gate {
         fix_check::gate_run(&self.tool, &format!(" --gate {GATE}"), &cfg.integration)
     }
 
-    fn rules(&self, cfg: &RepoConfig, issue: u64) -> String {
+    fn rules(&self, cfg: &RepoConfig, drover_pushes: bool, issue: u64) -> String {
         let (file, humans) = (pr_body::LANE_BODY, pr_body::HUMANS_HEADING);
-        let (last, before, later) = if cfg.drover_pushes() {
+        let (last, before, later) = if drover_pushes {
             ("your last commit", "you end your turn", "commit")
         } else {
             ("the push", "you open the PR", "push")
@@ -176,8 +176,12 @@ pub(super) fn lane_note(cfg: &RepoConfig, cwd: &Path) -> String {
     })
 }
 
+pub(super) fn cloud_rules(cfg: &RepoConfig, cwd: &Path, issue: u64) -> Option<String> {
+    Gate::in_repo(cfg, cwd).map(|gate| gate.rules(cfg, true, issue))
+}
+
 pub(super) fn impl_howto(cfg: &RepoConfig, cwd: &Path, branch: &str, title: &str, issue: u64) -> Option<String> {
-    let rules = Gate::in_repo(cfg, cwd)?.rules(cfg, issue);
+    let rules = Gate::in_repo(cfg, cwd)?.rules(cfg, cfg.drover_pushes(), issue);
     let file = pr_body::LANE_BODY;
     if cfg.drover_pushes() {
         return Some(format!(
@@ -526,6 +530,7 @@ impl Early<'_> {
             role: "fix",
             cwd: cwd.to_path_buf(),
             prompt,
+            cloud_prompt: None,
             reviewer: false,
             actor: self.actor,
         };

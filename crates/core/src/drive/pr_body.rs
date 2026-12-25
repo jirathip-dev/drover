@@ -1,5 +1,6 @@
 use super::DriveReport;
 use crate::db::StoreAccess;
+use crate::git_push::{folder_stays_inside, is_plain_inside};
 use crate::host::RepoHost;
 use serde_json::json;
 use std::path::Path;
@@ -153,17 +154,45 @@ pub(super) fn gate_command(cfg: &crate::config::RepoConfig, configured: &str) ->
 }
 
 fn read_trimmed(cwd: &Path, rel: &str) -> Option<String> {
-    std::fs::read_to_string(cwd.join(rel))
-        .ok()
-        .map(|b| b.trim().to_string())
+    let path = cwd.join(rel);
+    let raw = is_plain_inside(cwd, &path).then(|| std::fs::read_to_string(&path).ok());
+    raw.flatten().map(|b| b.trim().to_string())
+}
+
+fn leads_out() -> std::io::Error {
+    std::io::Error::other("it is a link out of the worktree")
 }
 
 pub(super) fn write(cwd: &Path, rel: &str, body: &str) -> std::io::Result<()> {
     let path = cwd.join(rel);
+    if !is_plain_inside(cwd, &path) {
+        return Err(leads_out());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, body)
+}
+
+fn discard(cwd: &Path, rel: &str, warnings: &mut Vec<String>) {
+    let path = cwd.join(rel);
+    let gone = if folder_stays_inside(cwd, &path) {
+        std::fs::remove_file(&path)
+    } else {
+        Err(leads_out())
+    };
+    match gone {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => warnings.push(format!("{rel} not removed ({e})")),
+        Ok(()) | Err(_) => {}
+    }
+}
+
+pub(super) fn keep(cwd: &Path, body: &str, warnings: &mut Vec<String>) {
+    if let Err(err) = write(cwd, LANE_BODY, body) {
+        warnings.push(format!(
+            "the cloud lane's PR body could not be written to {LANE_BODY}: {err}"
+        ));
+    }
 }
 
 fn modified(cwd: &Path, rel: &str) -> Option<std::time::SystemTime> {
@@ -302,17 +331,14 @@ impl Sync {
                     warnings.push(format!(
                         "{GATE_SEEN} not written ({e}): the gate reads {LIVE_GATE_BODY}"
                     ));
-                    match std::fs::remove_file(cwd.join(GATE_BODY)) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => warnings.push(format!("{GATE_BODY} not removed ({e})")),
-                    }
+                    discard(cwd, GATE_BODY, warnings);
                     rel = LIVE_GATE_BODY;
                 }
             }
         }
         if let Err(e) = write(cwd, rel, body) {
             warnings.push(format!("{rel} not written for the gate ({e})"));
+            discard(cwd, rel, warnings);
         }
         rel
     }
@@ -419,7 +445,10 @@ pub(super) fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::{record, sync, untried, LaneBody, Sync, FAILED_BODY, GATE_BODY, GATE_SEEN, LANE_BODY, LIVE_GATE_BODY};
+    use super::{
+        read_trimmed, record, sync, untried, write, LaneBody, Sync, EARLY_BODY, FAILED_BODY, GATE_BODY, GATE_SEEN,
+        LANE_BODY, LIVE_GATE_BODY,
+    };
     use crate::db::{Store, StoreAccess};
     use crate::drive::DriveReport;
     use crate::host::fake::FakeHost;
@@ -449,6 +478,34 @@ mod tests {
         assert_eq!(lane_body(&dir, "Fixes #1"), None);
         put(&dir, LANE_BODY, "  \n")?;
         assert_eq!(lane_body(&dir, "Fixes #1"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_file_that_links_out_is_never_read_or_written() -> Result<()> {
+        let outside = ScratchDir::new("body-host")?;
+        let host_file = outside.join("file.md");
+        let text = "## For humans\nhost only";
+        for rel in [LANE_BODY, GATE_BODY, GATE_SEEN, LIVE_GATE_BODY, FAILED_BODY, EARLY_BODY] {
+            let dir = worktree("body-link")?;
+            std::fs::write(&host_file, text)?;
+            std::os::unix::fs::symlink(&host_file, dir.join(rel))?;
+            assert_eq!(read_trimmed(&dir, rel), None, "{rel}");
+            assert!(write(&dir, rel, "new").is_err(), "{rel}");
+            let mut warnings = Vec::new();
+            Sync::Unchanged.write_gate_file(&dir, "live", &mut warnings);
+            assert_eq!(untried(&dir), None, "{rel}");
+            assert_eq!(std::fs::read_to_string(&host_file)?, text, "{rel}");
+        }
+        let dir = ScratchDir::new("body-link-dir")?;
+        std::fs::remove_file(&host_file)?;
+        std::os::unix::fs::symlink(&*outside, dir.join("target"))?;
+        std::os::unix::fs::symlink(outside.join("gone"), dir.join(".drover"))?;
+        let mut warnings = Vec::new();
+        Sync::Unchanged.write_gate_file(&dir, "live", &mut warnings);
+        assert!(warnings.iter().any(|w| w.contains("link out")), "{warnings:?}");
+        assert!(write(&dir, LANE_BODY, "new").is_err());
+        assert_eq!(std::fs::read_dir(&*outside)?.count(), 0, "no folder is made outside");
         Ok(())
     }
 

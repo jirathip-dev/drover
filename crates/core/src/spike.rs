@@ -855,6 +855,7 @@ impl SpikeCtx<'_, '_> {
             role: SPIKE_ROLE,
             prompt: prompt(entry, &title, &body, &spike, self.lane.cfg.drover_pushes(), &sections),
             cwd,
+            cloud_prompt: None,
             reviewer: false,
             actor: self.actor,
         };
