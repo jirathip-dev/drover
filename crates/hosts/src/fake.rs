@@ -42,6 +42,7 @@ pub struct FakeState {
     pub fail_get_issue: BTreeSet<u64>,
     pub fail_get_pr: BTreeSet<u64>,
     pub fail_close_issue: BTreeSet<u64>,
+    pub fail_reopen_issue: BTreeSet<u64>,
     pub fail_create_issue: BTreeSet<String>,
     pub fail_issue_title: Option<String>,
     pub fail_list_prs: bool,
@@ -209,6 +210,19 @@ impl RepoHost for FakeHost {
             if let Some(i) = s.issues.get_mut(&number) {
                 i.state = "closed".into();
                 i.closed_at = Some(now_ts());
+            }
+            Ok(())
+        })?
+    }
+
+    fn reopen_issue(&self, number: u64) -> Result<()> {
+        self.with_state(|s| {
+            if s.fail_reopen_issue.contains(&number) {
+                return Err(anyhow!("host unavailable reopening issue #{number}"));
+            }
+            if let Some(i) = s.issues.get_mut(&number) {
+                i.state = "open".into();
+                i.closed_at = None;
             }
             Ok(())
         })?

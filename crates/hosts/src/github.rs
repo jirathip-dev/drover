@@ -196,6 +196,15 @@ impl GithubHost {
         Ok((resp.status, resp.body))
     }
 
+    fn set_issue_state(&self, number: u64, state: &str) -> Result<()> {
+        let _: Value = self.rest_json(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", self.slug),
+            Some(&json!({ "state": state })),
+        )?;
+        Ok(())
+    }
+
     fn rest_json<T: for<'de> Deserialize<'de>>(&self, method: &str, path: &str, body: Option<&Value>) -> Result<T> {
         if method == "GET" {
             let raw = self.rest_get_cached(path, "application/vnd.github+json")?;
@@ -516,12 +525,11 @@ impl RepoHost for GithubHost {
     }
 
     fn close_issue(&self, number: u64) -> Result<()> {
-        let _: Value = self.rest_json(
-            "PATCH",
-            &format!("/repos/{}/issues/{number}", self.slug),
-            Some(&json!({ "state": "closed" })),
-        )?;
-        Ok(())
+        self.set_issue_state(number, "closed")
+    }
+
+    fn reopen_issue(&self, number: u64) -> Result<()> {
+        self.set_issue_state(number, "open")
     }
 
     fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
@@ -1141,6 +1149,9 @@ mod tests {
             2,
             "a write still clears the cache"
         );
+        host.reopen_issue(1)?;
+        assert_eq!(seen.count("PATCH /repos/o/r/issues/1"), 2);
+        assert_eq!((seen.count(r#""closed""#), seen.count(r#""open""#)), (1, 1));
         Ok(())
     }
 

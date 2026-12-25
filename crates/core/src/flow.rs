@@ -1,5 +1,5 @@
 use crate::model::{
-    CheckState, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, ONE_MORE_ROUND_OPTION,
+    CheckState, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, TakenOut, ONE_MORE_ROUND_OPTION,
     PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
 };
 use drover_laws::flow_guard::{is_spike_branch, recovery_cap, round_outcome, start_work_gate, RoundOutcome, StartGate};
@@ -287,6 +287,9 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
         };
     }
 
+    if let Some(gone) = e.workflow.still_holds() {
+        return drop_taken_out(facts, pr, gone);
+    }
     if let Some(conflict) = e
         .workflow
         .update_conflict
@@ -418,12 +421,17 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
 
 fn checks_failed(facts: &IssueFacts, pr: &HostPr, reason: String) -> FlowAction {
     let e = &facts.entry;
-    match round_outcome(e.round, facts.max_rounds) {
+    let question = format!(
+        "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
+        e.repo, e.issue, pr.number, e.round
+    );
+    fix_or_ask(facts, pr, reason, question)
+}
+
+fn fix_or_ask(facts: &IssueFacts, pr: &HostPr, reason: String, question: String) -> FlowAction {
+    match round_outcome(facts.entry.round, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {
-            question: format!(
-                "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
-                e.repo, e.issue, pr.number, e.round
-            ),
+            question,
             options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
         },
         RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
@@ -433,6 +441,31 @@ fn checks_failed(facts: &IssueFacts, pr: &HostPr, reason: String) -> FlowAction 
             reason,
         },
     }
+}
+
+pub(crate) fn over_bundle_limit(
+    facts: &IssueFacts,
+    pr: &HostPr,
+    lines: usize,
+    max: usize,
+    reason: String,
+) -> FlowAction {
+    let e = &facts.entry;
+    let question = format!(
+        "{}#{} (PR #{}) is a bundle that still changes {lines} lines after {} rounds, over `bundle_max_lines` ({max}). Raise that limit, take an issue out with `drover triage unbundle`, or choose below.",
+        e.repo, e.issue, pr.number, e.round
+    );
+    fix_or_ask(facts, pr, reason, question)
+}
+
+fn drop_taken_out(facts: &IssueFacts, pr: &HostPr, gone: &TakenOut) -> FlowAction {
+    let e = &facts.entry;
+    let issues = crate::bundle::hashes(gone.issues.iter().copied());
+    let question = format!(
+        "{}#{} (PR #{}) still holds the change for {issues}, taken out of the bundle ({}), after {} rounds — how should we proceed?",
+        e.repo, e.issue, pr.number, gone.why, e.round
+    );
+    fix_or_ask(facts, pr, crate::bundle::left_note(&gone.issues, &gone.why), question)
 }
 
 pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
@@ -652,6 +685,9 @@ pub(crate) fn batch_grant(
 }
 
 fn entry_verdicts(e: &QueueEntry, verify: bool) -> Vec<Verdict> {
+    if e.workflow.still_holds().is_some() {
+        return Vec::new();
+    }
     let review = parse_verdict(e.head_sha.as_deref(), e.last_verdict.as_deref(), REVIEW_STAGE);
     let verify = e
         .workflow

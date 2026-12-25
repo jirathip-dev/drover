@@ -377,7 +377,7 @@ fn reopen_unrecognized_law_ask(svc: &DroverService, ask: &AskRecord, issue: u64,
         )?))
     });
     match reopened {
-        Ok(Some(created)) => svc.notify_ask(&ask.repo, &created),
+        Ok(Some(created)) => svc.announce_ask(&created),
         Ok(None) => {}
         Err(err) => {
             drop(svc.append_event(

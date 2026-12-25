@@ -388,8 +388,8 @@ impl DroverService {
         self.apns.drain();
     }
 
-    pub(crate) fn notify_ask(&self, repo: &str, ask: &AskRecord) {
-        self.push_notify(repo, PushMessage::for_ask(ask));
+    pub(super) fn notify_ask(&self, ask: &AskRecord) {
+        self.push_notify(&ask.repo, PushMessage::for_ask(ask));
         self.apns_refresh();
     }
 

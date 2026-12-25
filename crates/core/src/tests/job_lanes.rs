@@ -114,6 +114,20 @@ fn due_agent_jobs_take_turns_one_lane_per_repo() -> Result<()> {
 }
 
 #[test]
+fn the_triage_job_is_told_to_bundle_only_with_auto_bundle_on() -> Result<()> {
+    for on in [true, false] {
+        let mut cfg = three_jobs(3);
+        cfg.bundle.auto_bundle = on;
+        cfg.job.retain(|name, _| name == "triage");
+        let (svc, _host, lanes) = demo_service(cfg)?;
+        svc.run_due_jobs(false, Some("demo"), "test")?;
+        let told = lanes.with_state(|s| s.spawned.iter().any(|l| l.prompt.contains("drover triage bundle demo")))?;
+        assert_eq!(told, on);
+    }
+    Ok(())
+}
+
+#[test]
 fn max_job_lanes_lets_more_jobs_run_at_once() -> Result<()> {
     let (svc, _host, _lanes) = demo_service(three_jobs(2))?;
     let reports = svc.run_due_jobs(false, Some("demo"), "test")?;

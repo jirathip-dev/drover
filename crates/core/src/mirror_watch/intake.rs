@@ -1,6 +1,7 @@
 mod text;
 
 use super::{strs, Pass};
+use crate::bundle::CLOSED_EVENT;
 use crate::config::{MirrorConfig, RepoConfig};
 use crate::db::Store;
 use crate::host::owner::valid_oid;
@@ -245,6 +246,14 @@ fn copy_body(slug: &str, mirror: &str, issue: &GhIssue, ask: &str) -> String {
     )
 }
 
+fn landing(events: &[EventRecord], issue: u64) -> Option<&EventRecord> {
+    let last = |n: u64| events.iter().rev().find(|e| e.issue == Some(n));
+    let event = last(issue)?;
+    let bundle = event.data.get("bundle").and_then(Value::as_u64);
+    let of_bundle = bundle.filter(|_| event.kind == CLOSED_EVENT).and_then(last);
+    Some(of_bundle.unwrap_or(event))
+}
+
 fn check_outgoing(rcfg: &RepoConfig, comment: &str) -> Result<()> {
     ensure!(
         rcfg.scrub(comment) == comment,
@@ -422,9 +431,11 @@ impl Pass<'_> {
         if waiting.is_empty() {
             return Ok(());
         }
-        let merged = self.svc.with_store(|s| s.events_of_kinds(self.repo, &["merged"]))?;
+        let merged = self
+            .svc
+            .with_store(|s| s.events_of_kinds(self.repo, &["merged", CLOSED_EVENT]))?;
         for (number, copy, retry) in waiting {
-            let Some(event) = merged.iter().rev().find(|e| e.issue == Some(copy)) else {
+            let Some(event) = landing(&merged, copy) else {
                 continue;
             };
             let done = match self.fix_on_mirror(rcfg, m, slug, event) {

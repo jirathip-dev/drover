@@ -2404,12 +2404,15 @@ struct PreparedAgentJob {
 }
 
 fn prepare_custom_agent_job(ctx: &JobRunCtx<'_>, jname: &str, jcfg: &ScheduledJobConfig) -> Result<PreparedAgentJob> {
-    let prompt = jcfg.prompt.clone().unwrap_or_else(|| {
+    let mut prompt = jcfg.prompt.clone().unwrap_or_else(|| {
         format!(
             "Run scheduled `{}` job (`{}`) for repository `{}` on `{}`. File clear, actionable Anvil issues for real findings and exit cleanly.",
             jname, jcfg.kind, ctx.name, ctx.rcfg.integration
         )
     });
+    if crate::bundle::is_triage_job(jname, &jcfg.kind) {
+        prompt.push_str(&crate::bundle::job_note(ctx.name, ctx.rcfg));
+    }
     let (agent, model, effort) = resolve_job_agent(ctx.rcfg, jcfg);
     let cwd = ctx.svc.prepare_job_worktree(ctx.name, ctx.rcfg, jname)?;
     let mcp_servers = lane_mcp_servers(&cwd, &ctx.rcfg.mcp)?;

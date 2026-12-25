@@ -1,6 +1,6 @@
 use super::{DriveReport, DroverService, IssueStage, ProjectionDelta, QueueEntry, RepoConfig, Store};
 use crate::config::ProviderKind;
-use crate::drive::{close_issue_best_effort, close_rethink_children, findings_section, mirror_targets};
+use crate::drive::{close_issue_best_effort, findings_section, follow_through_merge, mirror_targets};
 use crate::host::anvil::AnvilHost;
 use crate::host::owner::{valid_oid, OwnerPr};
 use crate::host::RepoHost;
@@ -87,6 +87,10 @@ impl OwnerMerge {
             "an automated merge is unconfirmed, let the next drive reconcile it"
         );
         ensure!(
+            e.workflow.still_holds().is_none(),
+            "the PR still holds the change for an issue taken out of its bundle"
+        );
+        ensure!(
             e.last_verdict.is_none()
                 && findings_section(e, &self.head).is_empty()
                 && !e.failed_heads.contains(&self.head),
@@ -110,10 +114,13 @@ impl OwnerMerge {
         if let Some(refusal) = crate::ratchet::invariants::merge_law_refusal(s, &self.repo, self.issue, &self.head)? {
             anyhow::bail!(refusal);
         }
+        let bundled = s.bundle_done(&self.repo)?;
         for &dep in &e.blocked_by {
             ensure!(
-                s.queue_get(&self.repo, dep)?
-                    .is_some_and(|d| d.stage == IssueStage::Merged),
+                bundled.contains(&dep)
+                    || s.queue_get(&self.repo, dep)?
+                        .is_some_and(|d| d.stage == IssueStage::Merged)
+                        && s.bundle_members(&self.repo, dep)?.is_empty(),
                 "unresolved dependency"
             );
         }
@@ -350,7 +357,7 @@ impl DroverService {
     ) -> Result<Vec<String>> {
         let mut report = DriveReport::default();
         close_issue_best_effort(host, self.store_access(), r.operator(), entry, &mut report)?;
-        close_rethink_children(
+        follow_through_merge(
             &r.repo,
             self.store_access(),
             host,

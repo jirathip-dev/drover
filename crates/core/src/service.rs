@@ -10,8 +10,8 @@ use crate::host::{build_host, civil_date, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::{
-    AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, DashboardStats, EventRecord, ExternalPrInfo, FleetIssue,
-    HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
+    AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, BundleLink, DashboardStats, EventRecord, ExternalPrInfo,
+    FleetIssue, HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
     StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
 use crate::push::apns::Warning;
@@ -19,7 +19,7 @@ use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, 
 use crate::schedule::{DriveBudget, Schedule};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
-use crate::webhook;
+use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -137,6 +137,16 @@ enum ProjectionDelta {
     },
 }
 
+impl ProjectionDelta {
+    fn entry_mut(&mut self) -> Option<&mut QueueEntry> {
+        match self {
+            Self::QueueUpserted { entry, .. } => Some(entry),
+            Self::AskAnswered { updated_queue, .. } => updated_queue.as_mut(),
+            Self::AppendEvent(_) | Self::QueueRemoved { .. } | Self::AskCreated { .. } => None,
+        }
+    }
+}
+
 struct CachedStatusJson {
     proj_gen: u64,
     done_hours: u64,
@@ -148,7 +158,13 @@ struct CachedStatusJson {
     tail_offset: Option<usize>,
 }
 
-fn build_fleet_issue(name: &str, paused: bool, hi: HostIssue, q: Option<&QueueEntry>) -> FleetIssue {
+fn build_fleet_issue(
+    name: &str,
+    paused: bool,
+    hi: HostIssue,
+    q: Option<&QueueEntry>,
+    bundle: Option<BundleLink>,
+) -> FleetIssue {
     FleetIssue {
         repo: name.to_string(),
         paused,
@@ -167,6 +183,7 @@ fn build_fleet_issue(name: &str, paused: bool, hi: HostIssue, q: Option<&QueueEn
         waiting: q.and_then(|x| x.waiting.clone()),
         claimed_by: q.and_then(|x| x.claimed_by.clone()),
         claimed_until: q.and_then(|x| x.claimed_until),
+        bundle,
     }
 }
 
@@ -309,6 +326,7 @@ pub struct DroverService {
     cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     push_inline: bool,
+    webhooks: Arc<webhook::Sender>,
     apns: Arc<apns::Pusher>,
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
@@ -439,6 +457,7 @@ impl DroverService {
             cached_vapid_key: RwLock::new(None),
             push_transport: Arc::new(CurlTransport),
             push_inline: false,
+            webhooks: Arc::default(),
             apns,
             drive_lock,
             maintenance: maintenance::Periodic::default(),
@@ -486,7 +505,11 @@ impl DroverService {
             .unwrap_or_else(PoisonError::into_inner)
             .is_some();
         let pre_writer_ver = if has_proj { Some(writer.state_version()?) } else { None };
-        let (res, delta) = f(&writer)?;
+        let (res, mut delta) = f(&writer)?;
+        if let Some(entry) = delta.as_mut().and_then(ProjectionDelta::entry_mut) {
+            let repo = entry.repo.clone();
+            writer.show_bundles(Some(&repo), std::iter::once(entry))?;
+        }
         if let (Some(pre_ver), Some(delta)) = (pre_writer_ver, delta) {
             self.try_apply_projection_delta(&writer, pre_ver, delta);
         }
@@ -571,6 +594,10 @@ impl DroverService {
             .find(|r| r.name == repo_name)
             .cloned()
             .ok_or_else(|| anyhow!("repo `{repo_name}` missing after update"))
+    }
+
+    pub(crate) fn worktree_manager(&self) -> &dyn WorktreeManager {
+        self.worktrees.as_ref()
     }
 
     pub(crate) fn lane_runner(&self) -> &dyn LaneRunner {
@@ -1021,7 +1048,11 @@ impl DroverService {
     }
 
     pub fn queue_list(&self, repo: Option<&str>, include_terminal: bool) -> Result<Vec<QueueEntry>> {
-        self.with_read_store(|s| s.queue_list(repo, include_terminal))
+        self.with_read_store(|s| {
+            let mut entries = s.queue_list(repo, include_terminal)?;
+            s.show_bundles(repo, &mut entries)?;
+            Ok(entries)
+        })
     }
 
     /// Recently merged issues within the past `done_hours` hours, newest first.
@@ -1225,11 +1256,14 @@ impl DroverService {
         let mut rows = Vec::new();
         for name in targets {
             let rcfg = cfg_all.repo(&name)?;
-            let (entries, asks, hold) = self.with_read_store(|s| {
+            let (entries, asks, hold, bundled_done) = self.with_read_store(|s| {
+                let mut entries = s.queue_list(Some(&name), true)?;
+                s.show_bundles(Some(&name), &mut entries)?;
                 Ok((
-                    s.queue_list(Some(&name), true)?,
+                    entries,
                     s.list_asks(Some(&name), true)?,
                     s.land_hold_for(&name)?,
+                    s.bundle_done(&name)?,
                 ))
             })?;
             let (effective_cap, recovery_active) =
@@ -1244,6 +1278,7 @@ impl DroverService {
                 configured_cap: rcfg.max_in_flight,
                 recovery_active,
                 land_hold: hold.as_ref(),
+                bundled_done,
                 now,
             };
             rows.extend(entries.iter().filter_map(|e| waiting::explain(e, &facts)));
@@ -1269,6 +1304,7 @@ impl DroverService {
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
         self.with_store_projected(|s| {
+            crate::bundle::refuse_removal(repo, issue, &s.bundle_members(repo, issue)?)?;
             let (removed, event) = s.queue_remove_with_event(repo, issue, actor)?;
             let delta = removed.then(|| ProjectionDelta::QueueRemoved {
                 repo: repo.to_string(),
@@ -1559,11 +1595,20 @@ impl DroverService {
         Ok(ask)
     }
 
-    fn announce_ask(&self, ask: &AskRecord) {
-        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(ask)) {
-            webhook::dispatch(&cfg_all.webhook, "ask.opened", &ask.repo, &v);
+    pub(crate) fn announce_ask(&self, ask: &AskRecord) {
+        self.send_webhooks(&Event::ask("ask.opened", ask));
+        self.notify_ask(ask);
+    }
+
+    fn send_webhooks(&self, event: &Event<'_>) {
+        if let Ok(cfg) = self.read_cfg() {
+            self.webhooks.dispatch(&cfg.webhook, event, &self.store);
         }
-        self.notify_ask(&ask.repo, ask);
+    }
+
+    /// Finish the webhook events already being sent, waiting at most 10 seconds. Call before the process exits.
+    pub fn drain_webhooks(&self) {
+        self.webhooks.drain();
     }
 
     pub fn list_asks(&self, repo: Option<&str>, open_only: bool) -> Result<Vec<AskRecord>> {
@@ -1621,9 +1666,7 @@ impl DroverService {
         } else if ask.kind == crate::ci_guard::CI_EDIT_ASK_KIND {
             drop(self.with_store(|s| crate::ci_guard::apply_ci_edit_ask_answer(s, &ask, actor)));
         }
-        if let (Ok(cfg_all), Ok(v)) = (self.read_cfg(), serde_json::to_value(&ask)) {
-            webhook::dispatch(&cfg_all.webhook, "ask.answered", &ask.repo, &v);
-        }
+        self.send_webhooks(&Event::ask("ask.answered", &ask));
         self.apns_refresh();
         self.kick(Some(&ask.repo), "ask answered");
         Ok(ask)
@@ -1692,7 +1735,8 @@ impl DroverService {
             }
             None => cfg_all.repo.iter().map(|(k, v)| (k.clone(), v.paused)).collect(),
         };
-        let queue_entries = self.with_read_store(|s| s.queue_list(repo, false))?;
+        let (queue_entries, links) =
+            self.with_read_store(|s| Ok((s.queue_list(repo, false)?, s.bundle_links(repo)?)))?;
         let mut qmap: std::collections::HashMap<(String, u64), QueueEntry> = std::collections::HashMap::new();
         for q in queue_entries {
             qmap.insert((q.repo.clone(), q.issue), q);
@@ -1719,7 +1763,8 @@ impl DroverService {
         for (name, paused, list) in results {
             for hi in list {
                 let q = qmap.get(&(name.clone(), hi.number));
-                out.push(build_fleet_issue(&name, paused, hi, q));
+                let bundle = links.get(&(name.clone(), hi.number)).cloned();
+                out.push(build_fleet_issue(&name, paused, hi, q, bundle));
             }
         }
         out.sort_by(|a, b| {
@@ -2049,7 +2094,7 @@ impl DroverService {
             }
         }
         for ask in &opened {
-            self.notify_ask(name, ask);
+            self.announce_ask(ask);
         }
         rep
     }
@@ -2309,22 +2354,8 @@ impl DroverService {
                 Err(e) => rep.actions.push(format!("{name}: ui_dir sync not logged: {e:#}")),
             }
         }
-        for act in &rep.actions {
-            if act.contains("merged PR #") {
-                webhook::dispatch(
-                    &cfg_all.webhook,
-                    "pr.merged",
-                    name,
-                    &serde_json::json!({ "summary": act }),
-                );
-            } else if act.contains("escalated ask") {
-                webhook::dispatch(
-                    &cfg_all.webhook,
-                    "ask.opened",
-                    name,
-                    &serde_json::json!({ "summary": act }),
-                );
-            }
+        for merged in &rep.merged {
+            self.send_webhooks(&Event::merged(name, merged));
         }
         self.push_escalation_alerts(name, &rep, listed_lanes);
         rep
@@ -4438,6 +4469,7 @@ fn build_status_projection(
     let recent_events = store.recent_events(None, 30)?;
     let recent_done = store.recent_done_at(None, key.done_hours, now)?;
     let mut all_queue = store.queue_list(None, false)?;
+    store.show_bundles(None, &mut all_queue)?;
     let repos = build_repo_statuses(cfg_all, &mut all_queue, open_prs_by_repo, &all_asks);
     let active_accounts = store.all_active_accounts()?;
     let window_secs = i64::try_from(key.done_hours).unwrap_or(i64::MAX).saturating_mul(3600);

@@ -276,7 +276,7 @@ pub(crate) fn adopt(cfg: &Config, path: &Path) -> Result<Option<(Config, Vec<Str
         return Ok(None);
     }
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
-    let found: Choices = toml::from_str(&raw).context("parsing the check runner settings")?;
+    let found: Choices = crate::config::parse_without_values(&raw).context("parsing the check runner settings")?;
     let shared = found.check_runner != cfg.check_runner;
     let choice = |name: &str| found.repo.get(name).map_or_else(Vec::new, |c| c.check_runners.clone());
     let changed: Vec<String> = cfg

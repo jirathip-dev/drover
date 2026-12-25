@@ -36,6 +36,21 @@ pub struct DriveReport {
     pub recovery_active: bool,
     pub effective_cap: usize,
     pub in_flight: usize,
+    #[serde(skip)]
+    pub(crate) merged: Vec<Merged>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Merged {
+    pub(crate) issue: u64,
+    pub(crate) summary: String,
+}
+
+impl DriveReport {
+    fn landed(&mut self, issue: u64, summary: String) {
+        self.actions.push(summary.clone());
+        self.merged.push(Merged { issue, summary });
+    }
 }
 
 pub trait WorktreeManager: Send + Sync {
@@ -81,6 +96,10 @@ pub trait WorktreeManager: Send + Sync {
 
     fn conflicts_with_integration(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    fn changed_lines(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<Option<usize>> {
+        Ok(None)
     }
 
     fn ratchet_lab(
@@ -229,6 +248,10 @@ impl WorktreeManager for GitWorktreeManager {
         crate::worktree::conflicts_with_integration(&self.work_dir, repo_name, cfg, head)
     }
 
+    fn changed_lines(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<usize>> {
+        crate::worktree::changed_lines(&self.work_dir, repo_name, cfg, head).map(Some)
+    }
+
     fn ratchet_lab(
         &self,
         cfg: &RepoConfig,
@@ -316,6 +339,20 @@ pub(crate) fn linked_pr(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> 
         .or_else(|| prs.iter().find(|p| wanted(p) && pr_links_issue(p, issue)).cloned())
 }
 
+pub(crate) fn unrecorded_pr(entry: &QueueEntry, prs: &[HostPr]) -> Option<HostPr> {
+    let wanted = |p: &HostPr| {
+        p.state.eq_ignore_ascii_case("open")
+            && p.same_repo
+            && !crate::git_push::is_forbidden_head_branch(&p.head_branch, "")
+            && !entry.workflow.declined_prs.contains(&p.number)
+    };
+    let own = default_impl_branch(entry);
+    prs.iter()
+        .find(|p| wanted(p) && p.head_branch == own)
+        .cloned()
+        .or_else(|| linked_pr(entry.issue, prs, wanted))
+}
+
 fn find_pr_for_issue(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> bool) -> Option<HostPr> {
     let found: Vec<&HostPr> = prs.iter().filter(|p| wanted(p)).collect();
 
@@ -344,7 +381,7 @@ fn find_pr_for_issue(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> boo
         .map(|p| (*p).clone())
 }
 
-const CLOSING_KEYWORDS: [&str; 9] = [
+pub(crate) const CLOSING_KEYWORDS: [&str; 9] = [
     "closes", "closed", "close", "fixes", "fixed", "fix", "resolves", "resolved", "resolve",
 ];
 
@@ -415,7 +452,7 @@ fn is_pr_tracked_by_other(issue: u64, pr: &HostPr, entries: &[QueueEntry]) -> bo
         !e.stage.is_terminal()
             && e.issue != issue
             && (e.pr_number == Some(pr.number) || e.workflow.pr_head_branch.as_deref() == Some(pr.head_branch.as_str()))
-    })
+    }) || crate::bundle::building(issue, pr, entries).is_some()
 }
 
 fn is_own_impl_branch(entry: &QueueEntry, pr: &HostPr) -> bool {
@@ -495,7 +532,9 @@ fn match_eligible_pr_for_entry(
 
 fn sync_snapshot_entry(snapshot_entries: &mut [QueueEntry], updated: &QueueEntry) {
     if let Some(slot) = snapshot_entries.iter_mut().find(|e| e.issue == updated.issue) {
+        let bundle = slot.bundle.take();
         *slot = updated.clone();
+        slot.bundle = bundle;
     }
 }
 
@@ -1543,7 +1582,7 @@ fn harvest_missing_lane(
 ) -> Result<()> {
     if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
         if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
-            harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report);
+            harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report, opened_asks);
         }
     }
     entry.lane = None;
@@ -1592,7 +1631,7 @@ const DESIGN_IMAGES_DIR: &str = "docs/design";
     clippy::too_many_arguments,
     reason = "drive-loop helper threads the store, host and report it updates"
 )]
-pub(crate) fn close_rethink_children(
+pub(crate) fn follow_through_merge(
     repo_name: &str,
     store: StoreAccess<'_>,
     host: &dyn RepoHost,
@@ -1601,6 +1640,7 @@ pub(crate) fn close_rethink_children(
     actor: &str,
     report: &mut DriveReport,
 ) -> Result<()> {
+    crate::bundle::on_merged(repo_name, store, host, entry.issue, pr_number, actor, report)?;
     let notes: Vec<&str> = ["architect", ARCHITECT_NOT_FIXED_NOTE]
         .iter()
         .filter_map(|k| entry.workflow.notes.get(*k).map(String::as_str))
@@ -2355,6 +2395,7 @@ fn pre_merge_aborted(
         || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
         || fresh.head_sha.as_deref() != Some(head_sha)
         || open_ask_now
+        || fresh.workflow.still_holds().is_some()
         || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
 }
 
@@ -2798,9 +2839,13 @@ pub(crate) fn drive_repo_with_context(
 
         if !cfg.paused {
             turn.batching = batch_ctx.advance(&turn.checking, &mut report)? || cfg.batch_limit().is_some();
+            crate::bundle::settle(repo_name, store, host, actor, &mut report)?;
         }
-        let mut entries =
-            store.with(|s| s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING))?;
+        let mut entries = store.with(|s| {
+            let mut listed = s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING)?;
+            s.show_bundles(Some(repo_name), &mut listed)?;
+            Ok(listed)
+        })?;
         if !cfg.paused && entries.is_empty() {
             let initial_prs = host.list_open_prs()?;
             store.with(Store::lane_watch_prune)?;
@@ -2932,6 +2977,7 @@ pub(crate) fn drive_repo_with_context(
                             &PathBuf::from(&lane.cwd),
                             actor,
                             &mut report,
+                            opened_asks,
                         );
                     }
                     let out = read.unwrap_or_default();
@@ -2993,6 +3039,7 @@ pub(crate) fn drive_repo_with_context(
                             &PathBuf::from(&lane.cwd),
                             actor,
                             &mut report,
+                            opened_asks,
                         );
                     }
                     store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
@@ -3027,7 +3074,7 @@ pub(crate) fn drive_repo_with_context(
 
         for entry in entries.iter_mut().filter(|e| follow_through_pending(e)) {
             if let Some(pr_number) = entry.pr_number {
-                close_rethink_children(repo_name, store, host, entry, pr_number, actor, &mut report)?;
+                follow_through_merge(repo_name, store, host, entry, pr_number, actor, &mut report)?;
             }
         }
 
@@ -3365,6 +3412,8 @@ pub(crate) fn drive_repo_with_context(
         let decided = decide(&facts, can_start_new, &done_issues);
         let decided = stuck_merge::route(&facts, decided);
         let decided = lane_push::fix_leak(cfg, &facts, decided);
+        let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
+        let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
@@ -3548,9 +3597,10 @@ pub(crate) fn drive_repo_with_context(
                     .unwrap_or_else(|| format!("Issue #{}", entry.issue));
                 let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
                 let conv_section = format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
                     ctx.conventions("impl", &cwd),
                     stage_notes_section(entry),
+                    crate::bundle::builder_note(&ctx, entry)?,
                     lane_push::leak_section(entry, &cfg.integration)
                 );
                 let pr_howto = impl_pr_howto(cfg, &cwd, &branch, &title, entry.issue);
@@ -3577,6 +3627,7 @@ pub(crate) fn drive_repo_with_context(
                     |e| {
                         e.waiting = None;
                         e.title = Some(title);
+                        e.workflow.told_to_take_out();
                         e.workflow.impl_started_at = Some(Store::now_ts());
                         e.workflow.impl_retry_after = None;
                         e.workflow.heavy_bypasses = 0;
@@ -3879,10 +3930,11 @@ pub(crate) fn drive_repo_with_context(
                     pr_snapshot.publish_body(&ctx, &cwd, entry, pr, actor, &mut report);
                 }
                 let prompt = format!(
-                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
                     review_guidance(entry.round, cfg.max_rounds),
                     ctx.conventions("rev", &cwd),
+                    crate::bundle::reviewer_note(&ctx, host, entry.issue)?,
                     diff_excerpt(host, pr_number),
                 );
                 let req = SpawnRequest {
@@ -3947,9 +3999,10 @@ pub(crate) fn drive_repo_with_context(
                     har_dir.display()
                 );
                 let prompt = format!(
-                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{har_note}\n\nIssue description:\n{body}\n{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{har_note}\n\nIssue description:\n{body}\n{}{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
                     ctx.conventions("verify", &cwd),
+                    crate::bundle::reviewer_note(&ctx, host, entry.issue)?,
                     diff_excerpt(host, pr_number),
                 );
                 let req = SpawnRequest {
@@ -4019,9 +4072,10 @@ pub(crate) fn drive_repo_with_context(
                     lane_push::leak_section(entry, &cfg.integration)
                 );
                 let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}\nFix the issue and run tests. {}",
+                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}{}\nFix the issue and run tests. {}",
                     entry.issue,
                     owner_notes_section(entry),
+                    crate::bundle::builder_note(&ctx, entry)?,
                     ctx.conventions("fix", &cwd),
                     fix_check::handoff(cfg, entry, pr_number, &branch, &cwd),
                 );
@@ -4050,6 +4104,7 @@ pub(crate) fn drive_repo_with_context(
                         if let Some(mark) = e.workflow.batch_mark.as_mut() {
                             mark.failed = None;
                         }
+                        e.workflow.told_to_take_out();
                         e.workflow.heavy_bypasses = 0;
                         e.waiting = Some(reason.clone());
                     },
@@ -4341,6 +4396,7 @@ pub(crate) fn harvest_verify_hars(
     cwd: &Path,
     actor: &str,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) {
     let dirs = crate::har::har_dirs_for_worktree(cwd);
     let analysis_cfg = match crate::ratchet::recipe::resolve(&crate::ratchet::recipe::Dir(cwd), "speed-app") {
@@ -4372,7 +4428,14 @@ pub(crate) fn harvest_verify_hars(
     }
     if !findings.is_empty() {
         drop(file_har_findings_for_drive(
-            repo_name, cfg, store, host, &findings, actor, report,
+            repo_name,
+            cfg,
+            store,
+            host,
+            &findings,
+            actor,
+            report,
+            opened_asks,
         ));
     }
 }
@@ -4385,8 +4448,10 @@ fn file_har_findings_for_drive(
     findings: &[(crate::har::HarFinding, Option<String>)],
     actor: &str,
     report: &mut DriveReport,
+    opened_asks: &mut Vec<AskRecord>,
 ) -> Vec<String> {
     let res = crate::har::file_findings_best_effort_detailed(repo_name, cfg, store, host, findings, actor);
+    opened_asks.extend(res.opened);
     for err in res.errors {
         report.actions.push(format!("{repo_name}: {err}"));
     }

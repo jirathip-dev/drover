@@ -51,6 +51,7 @@ fn entry(issue: u64, stage: IssueStage, lane: Option<&str>) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        bundle: None,
     }
 }
 

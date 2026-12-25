@@ -445,6 +445,31 @@ enum TriageCmd {
     },
     #[command(about = "Gather stray `follow-up …` issues into the follow-ups digest")]
     Gather { repo: String },
+    #[command(
+        about = "File one issue for 2 to 6 small open issues, so they are built, checked, reviewed and merged once"
+    )]
+    Bundle {
+        repo: String,
+        #[arg(required = true)]
+        issues: Vec<u64>,
+        #[arg(long)]
+        title: String,
+        #[arg(help = "A file with the bundle's spec; each issue's title and text are added under it")]
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(help = "Keep the issues open until the bundle's PR merges, instead of closing them now")]
+        #[arg(long)]
+        keep_open: bool,
+    },
+    #[command(about = "Put issues of a bundle back in the queue alone; with no issue, undo the whole bundle")]
+    Unbundle {
+        repo: String,
+        bundle: u64,
+        issues: Vec<u64>,
+        #[arg(help = "Why they leave, such as `too large` or `blocked`")]
+        #[arg(long)]
+        why: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -882,6 +907,10 @@ fn parse_ratchet_lang(raw: Option<&str>) -> Result<Option<drover_core::ratchet::
     Ok(Some(lang))
 }
 
+fn managed_lane() -> Option<String> {
+    std::env::var_os("DROVER_MANAGED_LANE").map(|name| name.to_string_lossy().into_owned())
+}
+
 fn in_managed_lane() -> bool {
     std::env::var_os("DROVER_MANAGED_LANE").is_some()
 }
@@ -1016,6 +1045,9 @@ fn print_triage(rep: &TriageReport, json: bool) -> Result<()> {
         }
         for l in &r.left {
             println!("{} left {}", r.repo, l);
+        }
+        if let Some(undo) = &r.undo {
+            println!("undo: `{undo}`");
         }
     })
 }
@@ -1612,6 +1644,10 @@ fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
     })
 }
 
+fn bundle_tag(link: Option<&drover_core::model::BundleLink>) -> String {
+    link.map_or_else(String::new, |l| format!(" [{l}]"))
+}
+
 fn run_queue_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bool) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1627,12 +1663,13 @@ fn run_queue_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: bo
                 _ => String::new(),
             };
             println!(
-                "{} #{} [{}] pr={:?} blockers={:?}{claim} {}",
+                "{} #{} [{}] pr={:?} blockers={:?}{claim}{} {}",
                 it.repo,
                 it.issue,
                 it.stage.as_str(),
                 it.pr_number,
                 it.blocked_by,
+                bundle_tag(it.bundle.as_ref()),
                 it.title.as_deref().unwrap_or_default()
             );
         }
@@ -2082,9 +2119,10 @@ fn main() -> Result<()> {
             for r in rows {
                 let next = r.next.as_deref().map_or_else(String::new, |n| format!(" → {n}"));
                 println!(
-                    "{} #{} {}: {} ({}, {}){next}",
+                    "{} #{}{} {}: {} ({}, {}){next}",
                     r.repo,
                     r.issue,
+                    bundle_tag(r.bundle.as_ref()),
                     r.who,
                     r.why,
                     r.stage.as_str(),
@@ -2182,6 +2220,35 @@ fn main() -> Result<()> {
                 TriageCmd::Age { repo, days } => svc.triage_age(&repo, days, "cli")?,
                 TriageCmd::Promote { repo, line } => svc.triage_promote(&repo, &line, "cli")?,
                 TriageCmd::Gather { repo } => svc.triage_gather(&repo, "cli")?,
+                TriageCmd::Bundle {
+                    repo,
+                    issues,
+                    title,
+                    spec,
+                    keep_open,
+                } => {
+                    let text = std::fs::read_to_string(&spec).with_context(|| format!("--spec {}", spec.display()))?;
+                    let lane = managed_lane();
+                    let ask = drover_core::bundle::BundleAsk {
+                        repo: &repo,
+                        issues: &issues,
+                        title: &title,
+                        spec: &text,
+                        keep_open,
+                        lane: lane.as_deref(),
+                    };
+                    svc.triage_bundle(&ask, lane.as_deref().unwrap_or("cli"))?
+                }
+                TriageCmd::Unbundle {
+                    repo,
+                    bundle,
+                    issues,
+                    why,
+                } => {
+                    let lane = managed_lane();
+                    let actor = lane.as_deref().unwrap_or("cli");
+                    svc.triage_unbundle(&repo, bundle, &issues, why.as_deref(), lane.as_deref(), actor)?
+                }
             };
             print_triage(&rep, json)?;
         }
@@ -2431,6 +2498,7 @@ fn main() -> Result<()> {
     }
 
     pushes.drain_apns();
+    pushes.drain_webhooks();
     Ok(())
 }
 

@@ -242,6 +242,7 @@ fn window_items(issues: &[HostIssue], followups: &[(String, i64)], now: i64) -> 
                 && i.created_at > 0
                 && !i.title.starts_with(TITLE_PREFIX)
                 && !i.title.starts_with(DIGEST_PREFIX)
+                && !crate::bundle::is_bundle_body(&i.body)
                 && !listed_nums.contains(&i.number)
         })
         .map(|i| Item {
@@ -361,7 +362,7 @@ impl Filing<'_> {
         let store = lock(self.store)?;
         store.queue_add(repo, rethink.number, Some(&rethink.title), Some(&rethink.url), actor)?;
         for &child in children {
-            if self.busy(child) {
+            if self.busy(child) || store.bundle_holding(repo, child)?.is_some() {
                 report.left_alone.push(child);
                 continue;
             }

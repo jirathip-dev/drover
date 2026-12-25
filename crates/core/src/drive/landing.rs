@@ -1,6 +1,4 @@
-use super::{
-    attach_issue_labels, close_issue_best_effort, close_rethink_children, mirror_targets, DriveReport, LaneCtx,
-};
+use super::{attach_issue_labels, close_issue_best_effort, follow_through_merge, mirror_targets, DriveReport, LaneCtx};
 use crate::db::{ExpectedPrState, Store};
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
@@ -126,9 +124,8 @@ impl LaneCtx<'_> {
                     drop(ah.trigger_mirror(remote, branch, leak_check));
                 }
             }
-            report.actions.push(format!(
-                "{repo}#{issue}: merged PR #{number} ({sha}) into {integration}"
-            ));
+            let landed = format!("{repo}#{issue}: merged PR #{number} ({sha}) into {integration}");
+            report.landed(issue, landed);
             if !moved.is_empty() {
                 report
                     .actions
@@ -138,6 +135,6 @@ impl LaneCtx<'_> {
             report.actions.push(format!("{repo}#{issue}: marked merged"));
         }
         close_issue_best_effort(host, self.store, actor, entry, report)?;
-        close_rethink_children(repo, self.store, host, entry, number, actor, report)
+        follow_through_merge(repo, self.store, host, entry, number, actor, report)
     }
 }

@@ -206,6 +206,7 @@ function renderBody() {
       const issueUrl = it.issue_url || (base ? `${base}/issues/${it.issue}` : "");
       const prLink = it.pr_number ? (base ? `<a href="${esc(base)}/pulls/${it.pr_number}" target="_blank" rel="noreferrer">PR #${it.pr_number}</a>` : `PR #${it.pr_number}`) : "";
       const blockers = (it.blocked_by || []).length ? `<span class="badge warn">blocked by ${it.blocked_by.map(b => `#${b}`).join(", ")}</span>` : "";
+      const bundled = it.bundle?.is === "of" ? it.bundle.issues.map(b => `<div class="meta" style="margin:6px 0 0 14px">${base ? `<a href="${esc(base)}/issues/${b.issue}" target="_blank" rel="noreferrer">#${b.issue}</a>` : `#${b.issue}`} <span>${esc(b.title)}</span></div>`).join("") : "";
       return `
         <div class="card">
           <div class="row">
@@ -223,6 +224,7 @@ function renderBody() {
             </div>
           </div>
           ${it.waiting ? `<div class="meta" style="color:var(--err);margin-top:6px">${esc(it.waiting)}</div>` : ""}
+          ${bundled}
         </div>`;
     }).join("");
     return;

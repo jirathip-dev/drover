@@ -1,6 +1,6 @@
 use crate::drive::LAND_HOLD_WAIT;
 use crate::flow::{is_repeated_failure, unresolved_blockers};
-use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
+use crate::model::{AskRecord, BundleLink, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -59,6 +59,9 @@ pub struct WaitRow {
     pub next: Option<String>,
     /// Seconds since the entry last changed.
     pub age_secs: i64,
+    /// The issues this one bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleLink>,
 }
 
 /// One repo's facts every row of it is judged against.
@@ -74,6 +77,8 @@ pub struct RepoFacts<'a> {
     pub configured_cap: usize,
     pub recovery_active: bool,
     pub land_hold: Option<&'a LandHold>,
+    /// Issues that landed with a bundle, so they have no entry of their own.
+    pub bundled_done: HashSet<u64>,
     pub now: i64,
 }
 
@@ -88,8 +93,9 @@ impl RepoFacts<'_> {
     fn done(&self) -> HashSet<u64> {
         self.entries
             .iter()
-            .filter(|e| e.stage.is_terminal())
+            .filter(|e| e.stage.is_terminal() && !holds_bundle(e))
             .map(|e| e.issue)
+            .chain(self.bundled_done.iter().copied())
             .collect()
     }
 }
@@ -110,6 +116,7 @@ pub(crate) fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitR
         why,
         next,
         age_secs: facts.now.saturating_sub(entry.updated_at).max(0),
+        bundle: entry.bundle.clone(),
     })
 }
 
@@ -119,6 +126,10 @@ fn classify(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     held(entry, facts)
         .or_else(|| in_progress(entry, facts))
         .unwrap_or_else(|| not_moving(entry, facts))
+}
+
+fn holds_bundle(entry: &QueueEntry) -> bool {
+    entry.bundle.as_ref().is_some_and(BundleLink::is_unsettled)
 }
 
 fn claimed_hold(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
@@ -151,10 +162,15 @@ fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
         return Some((WaitKind::RepoPaused, format!("repo `{repo}` is paused"), None));
     }
     if entry.stage == IssueStage::Parked {
+        let next = if holds_bundle(entry) {
+            format!("drover triage unbundle {repo} {n}")
+        } else {
+            format!("drover queue rm {repo} {n} && drover queue add {repo} {n}")
+        };
         return Some((
             WaitKind::Parked,
             "parked: drive leaves it until it is queued again".into(),
-            Some(format!("drover queue rm {repo} {n} && drover queue add {repo} {n}")),
+            Some(next),
         ));
     }
     if let Some(verdict) = claimed_hold(entry, facts) {
@@ -343,6 +359,7 @@ mod tests {
             claimed_until: None,
             batch: None,
             checks_alone: None,
+            bundle: None,
         }
     }
 

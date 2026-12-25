@@ -185,6 +185,8 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::remote_head` — The commit remote branch `branch` points at, or `None` when it does not exist. Default: none.
 
+- `WorktreeManager::changed_lines` — Added plus removed lines of `head` since its merge base with the integration branch, without lockfiles. Default: not known, so the size limit of a bundle does not apply.
+
 - `WorktreeManager::batch_tree` — Scratch worktree operations for `batch_max`. Default: none, so every PR is checked alone.
 
 - `WorktreeManager::issue_worktree` — Existing local worktree path for `issue`, if known, without running git or network commands.
@@ -228,6 +230,10 @@ Strictly match an OPEN same-repo PR to an issue:
 - `WorkflowState::batch_mark` holds for one head: that head is checked alone, and `failed` also asks for a fix
   round. The fix round clears `failed`. A mark with `base` ends once the integration branch leaves that commit. A mark
   with neither `why` nor `failed` was written before #340 and is ignored, so the PR is decided again.
+- `WorkflowState::taken_out` holds for every head until it is `sent`: an issue left the bundle, but the PR may still have
+  its change. No verdict counts until then and the next step is a fix round. Starting a fix or impl lane, whose prompt
+  names the issue, sets `sent`. Only `drover triage unbundle` writes the mark, and a drive pass that loaded the entry
+  earlier can't remove it.
 - `guard = "pr"` rows are measured by the check worker, never while the batch forms. Every guarded member must pass at
   its own head before the first check, and every commit that counts as passed must pass them against `Batch::base`. A
   host error before that point leaves the members unmeasured.
@@ -430,6 +436,8 @@ Capacity and admission checks stay immediate.
 Every issue of the repo, open and closed, however many pages that is. Costly on a big repo: only for
 infrequent jobs (the daily `rethink`) that must see the whole history, never a per-tick path.
 
+- `RepoHost::reopen_issue` — Open a closed issue again. Default: an error that says this host cannot. Only
+  bundles use it, for an issue that closed when it was bundled and then left the bundle or was not finished by its PR.
 - `RepoHost::add_labels` — Add `labels` to the issue, keeping the ones it has.
 
 **`RepoHost::list_open_prs`**
@@ -614,6 +622,9 @@ it was read.
 
 Ask alerts are found in the `asks` table rather than sent by each caller, so an ask opened deep inside a drive is
 announced too, and `apns_asks` makes sure only one process does it.
+
+Webhooks and Web Push are sent by the caller: code that opens an ask through the store hands the new record back in
+`opened`, and `DroverService::announce_ask` sends it once. A reused ask is not handed back.
 
 - `DroverService::drive_lock` — Advisory lock file serializing `drive_now` across processes (CLI vs daemon). `None` skips locking.
 
