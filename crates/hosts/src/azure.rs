@@ -6,6 +6,7 @@ use crate::http::{
     cached_get_with, ensure_ready, guarded_read, is_rate_limited, rate_limit_wait, trim_err, HttpPool, HttpRequest,
     HttpResponse,
 };
+use crate::login::process_env;
 use crate::model::{
     evaluate_check_runs, unconfirmed_merge, CheckRunInfo, CheckState, HostComment, HostConfig, HostIssue, HostPr,
     MergeDeferred, MergeRefused, PendingMerge,
@@ -40,6 +41,10 @@ pub struct AzureHost {
 
 impl AzureHost {
     pub fn from_config(cfg: &HostConfig) -> Result<Self> {
+        Self::with_env(cfg, process_env)
+    }
+
+    fn with_env(cfg: &HostConfig, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let parts: Vec<&str> = cfg.slug.split('/').filter(|s| !s.is_empty()).collect();
         let (org, project, repo) = match parts.as_slice() {
             [o, p, r] => ((*o).to_string(), (*p).to_string(), (*r).to_string()),
@@ -60,13 +65,14 @@ impl AzureHost {
         } else {
             cfg.web_base.clone()
         };
+        let auth = AzureAuth::resolve(&api_base, cfg.token.as_deref(), env)?;
         Ok(Self {
             api_base,
             web_base,
             org,
             project,
             repo,
-            auth: AzureAuth::resolve(cfg.token.as_deref()),
+            auth,
             cache: shared_cache(&cfg.cache_key()),
             poll_ttl: Duration::from_secs(cfg.poll_ttl_secs.max(1)),
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
@@ -1255,6 +1261,48 @@ mod tests {
         })?;
         host.cache = Arc::new(HostCache::new());
         Ok((host, seen))
+    }
+
+    #[test]
+    fn a_custom_server_gets_only_the_token_from_its_file() -> Result<()> {
+        let (base, seen) = serve(|request| (200, answer(request).to_string()))?;
+        let build = |url: Option<&str>, token: Option<&str>, in_env: bool| {
+            let cfg = HostConfig {
+                provider: ProviderKind::Azure,
+                slug: "org/proj/logins".into(),
+                api_url: url.map(str::to_string),
+                web_base: String::new(),
+                token: token.map(str::to_string),
+                poll_ttl_secs: 60,
+                timeout_secs: 5,
+            };
+            AzureHost::with_env(&cfg, |_| in_env.then(|| "env-pat".to_string()))
+        };
+        for url in [
+            base.as_str(),
+            "https://ado.example.com/tfs",
+            "https://dev.azure.com.evil.example",
+            "https://dev.azure.com@evil.example",
+        ] {
+            for in_env in [true, false] {
+                let error = build(Some(url), None, in_env).err();
+                let error = error.with_context(|| format!("{url} got a login"))?;
+                assert!(error.to_string().contains("token_file"), "{url}: {error:#}");
+            }
+        }
+        assert_eq!(seen.count(""), 0, "nothing was sent");
+
+        let pat = |pat: &str| format!("Basic {}", crate::http::b64_encode(format!(":{pat}").as_bytes()));
+        build(Some(&base), Some("file-pat"), true)?.get_pr(7).ok();
+        assert_eq!((seen.count(""), seen.count(&pat("file-pat"))), (1, 1));
+        let clear = build(Some("http://ado.example.com"), Some("file-pat"), true).err();
+        assert!(clear.is_some_and(|e| e.to_string().contains("https://")));
+
+        for url in [None, Some("https://dev.azure.com/")] {
+            assert_eq!(build(url, None, true)?.auth.header(0), Some(pat("env-pat")));
+            assert!(matches!(build(url, None, false)?.auth, AzureAuth::Cli(_)));
+        }
+        Ok(())
     }
 
     fn host_at(base: String) -> Result<AzureHost> {

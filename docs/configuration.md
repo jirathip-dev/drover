@@ -42,6 +42,22 @@ processes do not overwrite each other. See [stdio and a running server](mcp.md#s
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with
 `strictMcpConfig`.
 
+### Host logins
+
+`token_file` is the path of a file that holds the repo's API token, readable only by you. Without it, a `github` or
+`azure` repo uses a login of this machine, but only one that belongs to the server in `api_url`:
+
+| Server | Login without `token_file` |
+|---|---|
+| `api.github.com` (the default) | `GITHUB_TOKEN`, `GH_TOKEN`, then `gh`'s login for github.com |
+| Another GitHub server | Only `gh`'s login for that server (`gh auth login --hostname <host>`) |
+| `dev.azure.com` (the default) | `AZURE_DEVOPS_EXT_PAT`, `AZDO_PAT`, then `az login` |
+| Another Azure DevOps server | None: set `token_file` |
+
+If no login fits another server, Drover reports an error that names `token_file` and sends nothing. The same holds for
+`drover move`, which takes `--token-file`. For these two providers `api_url` must start with `https://`, unless it points
+to this machine.
+
 ## Outbound mirrors and checks
 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a

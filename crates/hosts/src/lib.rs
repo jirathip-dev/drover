@@ -7,6 +7,7 @@ pub mod fetch;
 pub mod forgejo;
 pub mod github;
 pub mod http;
+mod login;
 pub mod model;
 pub mod time;
 

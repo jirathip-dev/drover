@@ -48,9 +48,10 @@ run with the owner's shell, credentials and git identity. Know what it does and 
   copy marks it as quoted from outside. Until then agents see the ask without its text over MCP and in a lane's
   CLI. The local HTTP API has no caller identity, so a lane that calls it directly is not stopped.
 - Claude lanes get only the MCP servers listed in the repo's `mcp`, never the owner's global ones.
-- Host tokens are read from `token_file` paths, not stored in `drover.toml`. A webhook's address and secret can be
-  too, with `url_file` and `secret_file`. Words in a repo's `private_names` are passed to its checks as
-  `$DROVER_PRIVATE_NAMES` and scrubbed from stored lane logs.
+- Host tokens are read from `token_file` paths, not stored in `drover.toml`. Without one, a GitHub or Azure repo uses
+  only a login that belongs to its server ([host logins](docs/configuration.md#host-logins)). A webhook's address and
+  secret can be read from files too, with `url_file` and `secret_file`. Words in a repo's `private_names` are passed to
+  its checks as `$DROVER_PRIVATE_NAMES` and scrubbed from stored lane logs.
 - `drover mirror-sync` runs a leak check before pushing a branch to a public remote. It is a safety net, not a
   secret scanner: keep secrets out of the repo.
 - Backups (`drover backup stream`) are encrypted with SSE-C; keep the key outside the backed-up files.

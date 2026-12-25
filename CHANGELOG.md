@@ -122,6 +122,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A `github` or `azure` repo with its own `api_url` and no `token_file` no longer gets the owner's github.com or Azure
+  cloud login. The environment variables and `az` are used only for `api.github.com` and `dev.azure.com`. Another GitHub
+  server gets only the login `gh` holds for that server, and another Azure DevOps server needs a `token_file`. Without
+  one, Drover stops before it sends anything. It also refuses to send these tokens over `http://` to another machine, or
+  to a next page on another address. See [host logins](docs/configuration.md#host-logins) (#356).
 - A link committed to a branch can no longer lead Drover to a file outside the worktree when it reads or writes the PR body
   or a lane's Claude settings (#327).
 - A pause or resume over stdio MCP now reaches the running server, and fails with a clear message if the server does not

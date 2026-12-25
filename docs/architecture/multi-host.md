@@ -42,7 +42,7 @@ one-time scanned migrations in either direction.
    while a host is backed off, no read is sent. Writes such as a merge are still tried.
 4. **Parallel prefetch.** `drive_selected` prefetches all non-paused remote repos concurrently before entering the
    serial drive loop so slow remote networks never stall local Anvil repos.
-5. **Azure CLI login.** Without a token, Azure requests use `az account get-access-token`. The token is kept until
+5. **Azure CLI login.** Without a token, requests to `dev.azure.com` use `az account get-access-token`. The token is kept until
    shortly before it expires and replaced early if Azure answers 401 or 203. A failed lookup is tried again after a
    minute, so a later `az login` needs no restart.
 6. **Optional webhooks.** `POST /api/v1/hooks/{repo}` verifies GitHub HMAC (`X-Hub-Signature-256`) or Azure shared
@@ -52,6 +52,9 @@ one-time scanned migrations in either direction.
 
 ## Safety controls on remote hosts
 
+- **Logins stay with their server.** `crates/hosts/src/login.rs` compares the parsed host of `api_url`, never a string
+  prefix. Logins from the environment, `gh`'s github.com account and `az` go only to `api.github.com` and
+  `dev.azure.com`. See [host logins](../configuration.md#host-logins).
 - **Host CI & `[law]`.** On `github` and `azure`, host CI is authoritative by default (`check_cmd` is skipped). Empty
   checks fail closed (`Pending`); configured `required_checks` must all pass; local `.gatekeeper` `[law]` invariants are
   still evaluated before merge; and any PR modifying CI/policy files (`.github/workflows/**`, `azure-pipelines*.yml` and
