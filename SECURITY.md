@@ -19,7 +19,8 @@ run with the owner's shell, credentials and git identity. Know what it does and 
 - Expose it only on loopback or on a private network you trust, such as a tailnet or a VPN, restricted to your own
   devices. Never bind it to a public interface or put it behind a public reverse proxy.
 - MCP over HTTP (`/mcp`) needs a Bearer agent key (`drover key create`). Only the key's sha256 is stored, a key is
-  shown once, and `drover key revoke` ends it at once. Every MCP call is logged under the key's name.
+  shown once, and `drover key revoke` ends it at once. Every change made over MCP is logged under the key's name. Give an
+  agent that only watches a `--read-only` key.
 - Inbound webhooks (`/api/v1/hooks/{repo}`) are checked against `X-Anvil-Signature-256` (HMAC-SHA256 over the
   raw body) when the repo sets `hook_secret`; set one whenever the port is reachable by anything but the forge.
 

@@ -154,6 +154,10 @@ impl WebhookConfig {
         Ok(())
     }
 
+    pub(crate) fn wants(&self, event: &str) -> bool {
+        self.events.is_empty() || self.events.iter().any(|e| e == "*" || e == event)
+    }
+
     pub(crate) fn load_url(&self) -> Result<String> {
         match &self.url_file {
             Some(file) => read_private_file("url_file", file),
@@ -1163,6 +1167,12 @@ impl Config {
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
+    }
+
+    pub(crate) fn scrub_all(&self, text: &str) -> String {
+        let mut names: Vec<String> = self.repo.values().flat_map(|r| r.private_names.clone()).collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
+        scrub_names(text, &names)
     }
 
     pub(crate) fn stuck_lane_limit(&self, repo: &str) -> Option<i64> {

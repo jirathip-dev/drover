@@ -815,7 +815,12 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
   silence is unknown.
 - The mirror rule is shared with the owner ask of #317. That ask uses the kind `mirror-failing`, and it is left out
   while the same repo has a mirror item.
+- An `id` is listed once. When two mirror entries give the same `id`, the item that began first is kept.
 - Items hold no remote credentials and no text from a GitHub mirror issue, so agents get the same answer as the owner.
+- `needs_you.*` events are recorded in the state database before they are sent, so a crash can lose one but never repeats
+  one. A pass reads that record before it builds its answer and saves only if the record is still the same. Otherwise a
+  slow pass, in this process or another, could clear or reopen an item from an old answer.
+- A missing item clears only when the source it comes from was read.
 
 ## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
 

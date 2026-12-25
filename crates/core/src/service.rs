@@ -1449,6 +1449,12 @@ impl DroverService {
         self.lanes.read_lane(name, lines)
     }
 
+    /// Like [`Self::read_lane_tail`], with the private names of every repo masked.
+    pub fn read_lane_tail_scrubbed(&self, name: &str, lines: usize) -> Result<String> {
+        let tail = self.read_lane_tail(name, lines)?;
+        Ok(self.read_cfg()?.scrub_all(&tail))
+    }
+
     /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
@@ -1599,9 +1605,10 @@ impl DroverService {
     pub(crate) fn announce_ask(&self, ask: &AskRecord) {
         self.send_webhooks(&Event::ask("ask.opened", ask));
         self.notify_ask(ask);
+        self.announce_needs_you();
     }
 
-    fn send_webhooks(&self, event: &Event<'_>) {
+    pub(crate) fn send_webhooks(&self, event: &Event<'_>) {
         if let Ok(cfg) = self.read_cfg() {
             self.webhooks.dispatch(&cfg.webhook, event, &self.store);
         }
@@ -1676,6 +1683,7 @@ impl DroverService {
         self.send_webhooks(&Event::ask("ask.answered", &ask));
         self.apns_refresh();
         self.kick(Some(&ask.repo), "ask answered");
+        self.announce_needs_you();
         Ok(ask)
     }
 
@@ -2181,6 +2189,7 @@ impl DroverService {
             let detail = serde_json::json!({ "error": format!("{err:#}") });
             drop(self.append_event("drover", None, "lane-progress-failed", actor, &detail));
         }
+        self.announce_needs_you();
         Ok(reports)
     }
 
@@ -2485,11 +2494,11 @@ impl DroverService {
         }
     }
 
-    pub fn create_agent_key(&self, name: &str) -> Result<String> {
-        self.with_store(|s| s.create_agent_key(name))
+    pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
+        self.with_store(|s| s.create_agent_key(name, read_only))
     }
 
-    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
         self.with_read_store(|s| s.verify_agent_key(token))
     }
 
@@ -2528,7 +2537,9 @@ impl DroverService {
     }
 
     pub fn sync_mirrors(&self, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::MirrorSyncResult>> {
-        crate::ops::sync_mirrors(self, repo, actor)
+        let synced = crate::ops::sync_mirrors(self, repo, actor);
+        self.announce_needs_you();
+        synced
     }
 
     /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs, publish releases and take in issues.

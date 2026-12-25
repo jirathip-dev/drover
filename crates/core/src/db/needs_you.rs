@@ -1,5 +1,5 @@
 use super::Store;
-use crate::needs_you::{LaneProgress, PushFailure};
+use crate::needs_you::{LaneProgress, NeedItem, PushFailure};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
@@ -13,6 +13,10 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lane_progress (
     CREATE TABLE IF NOT EXISTS disk_block (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         since INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS needs_you_told (
+        id TEXT PRIMARY KEY,
+        item TEXT NOT NULL
     );";
 
 impl Store {
@@ -82,6 +86,33 @@ impl Store {
             .query_row([], |r| r.get(0))
             .optional()
             .map_err(Into::into)
+    }
+
+    pub(crate) fn needs_you_told(&self) -> Result<Vec<NeedItem>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT item FROM needs_you_told ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub(crate) fn needs_you_tell(&self, told: &[NeedItem], opened: &[NeedItem], cleared: &[NeedItem]) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            if s.needs_you_told()? != told {
+                return Ok(false);
+            }
+            for item in cleared {
+                s.conn
+                    .prepare_cached("DELETE FROM needs_you_told WHERE id = ?1")?
+                    .execute(params![item.id])?;
+            }
+            for item in opened {
+                s.conn
+                    .prepare_cached("INSERT INTO needs_you_told (id, item) VALUES (?1, ?2)")?
+                    .execute(params![item.id, serde_json::to_string(item)?])?;
+            }
+            Ok(true)
+        })
     }
 
     pub(crate) fn mirror_failures(&self, repo: &str, remote: &str, branch: &str) -> Result<Vec<PushFailure>> {

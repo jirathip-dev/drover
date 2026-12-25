@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,7 +110,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         name TEXT PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL,
-        revoked_at INTEGER
+        revoked_at INTEGER,
+        read_only INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS followup_seen (
@@ -351,6 +352,7 @@ impl Store {
                 add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
                 add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "agent_keys", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
         }
@@ -3101,26 +3103,27 @@ impl Store {
         Ok(owned.flatten().is_some_and(|o| o != 0))
     }
 
-    pub fn create_agent_key(&self, name: &str) -> Result<String> {
+    pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
         let now = Self::now_ts();
         let raw_token = generate_token(name, now);
         let hash = hash_token(&raw_token);
         self.conn.execute(
-            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
-             VALUES (?1, ?2, ?3, NULL)
-             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at, revoked_at = NULL",
-            params![name, hash, now],
+            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at, read_only)
+             VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at,
+                revoked_at = NULL, read_only = excluded.read_only",
+            params![name, hash, now, read_only],
         )?;
         Ok(raw_token)
     }
 
-    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
         let hash = hash_token(token);
         self.conn
             .query_row(
-                "SELECT name FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
+                "SELECT name, created_at, revoked_at, read_only FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
                 params![hash],
-                |r| r.get(0),
+                agent_key,
             )
             .optional()
             .map_err(Into::into)
@@ -3129,14 +3132,8 @@ impl Store {
     pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, created_at, revoked_at FROM agent_keys ORDER BY name ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(AgentKeyInfo {
-                name: r.get(0)?,
-                created_at: r.get(1)?,
-                revoked_at: r.get(2)?,
-            })
-        })?;
+            .prepare("SELECT name, created_at, revoked_at, read_only FROM agent_keys ORDER BY name ASC")?;
+        let rows = stmt.query_map([], agent_key)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -3682,6 +3679,15 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
         kind: r.get(4)?,
         actor: r.get(5)?,
         data,
+    })
+}
+
+fn agent_key(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentKeyInfo> {
+    Ok(AgentKeyInfo {
+        name: r.get(0)?,
+        created_at: r.get(1)?,
+        revoked_at: r.get(2)?,
+        read_only: r.get(3)?,
     })
 }
 

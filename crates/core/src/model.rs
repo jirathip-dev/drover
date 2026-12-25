@@ -928,6 +928,8 @@ pub struct AgentKeyInfo {
     pub name: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// The key can list and read over MCP and is refused by every tool that changes something.
+    pub read_only: bool,
 }
 
 /// An open PR on a repo's host not currently tracked by any active `queue_items` row (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).

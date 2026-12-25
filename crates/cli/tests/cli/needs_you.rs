@@ -71,3 +71,33 @@ fn the_cli_and_the_stdio_mcp_server_give_the_service_answer() -> Result<()> {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn a_key_is_read_only_only_when_asked() -> Result<()> {
+    let dir = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("drover-key-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    seeded(&dir)?;
+    for args in [
+        &["key", "create", "agent"][..],
+        &["key", "create", "watcher", "--read-only"],
+    ] {
+        assert!(drover(&dir, args).output()?.status.success());
+    }
+    let keys: Value = serde_json::from_slice(&drover(&dir, &["--json", "key", "ls"]).output()?.stdout)?;
+    let access: Vec<_> = keys
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|k| k.get("read_only"))
+        .collect();
+    assert_eq!(access, [Some(&json!(false)), Some(&json!(true))], "{keys}");
+    let text = String::from_utf8(drover(&dir, &["key", "ls"]).output()?.stdout)?;
+    assert!(
+        text.contains("access=full") && text.contains("access=read-only"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

@@ -1,3 +1,5 @@
+mod events;
+
 use crate::config::{Config, MirrorConfig, ProviderKind};
 use crate::db::Store;
 use crate::liveness::{fingerprint, TAIL_LINES};
@@ -10,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const MIRROR_ASK_KIND: &str = "mirror-failing";
 
+const DISK_ID: &str = "stuck-lane:disk";
 const FAILED_PUSHES: usize = 3;
 const TITLE_CHARS: usize = 200;
 const INTAKE_TITLE: &str = "Issues from the GitHub mirror wait for your decision";
@@ -194,11 +197,22 @@ impl Answer<'_> {
     }
 
     fn missing(&mut self, source: NeedSource, repo: Option<&str>, detail: String) {
-        self.unreadable.push(Unreadable {
+        let entry = Unreadable {
             source,
             repo: repo.map(ToOwned::to_owned),
             detail,
-        });
+        };
+        if !self.unreadable.contains(&entry) {
+            self.unreadable.push(entry);
+        }
+    }
+
+    fn list(&mut self, item: NeedItem) {
+        match self.items.iter_mut().find(|i| i.id == item.id) {
+            Some(listed) if item.since < listed.since => *listed = item,
+            Some(_) => {}
+            None => self.items.push(item),
+        }
     }
 
     fn agent(&self, repo: &str, lane: Option<&LaneInfo>) -> Option<String> {
@@ -228,7 +242,7 @@ impl Answer<'_> {
                 let lane = entry.as_ref().and_then(|e| e.lane.as_deref());
                 let lane = lane.and_then(|name| lanes.iter().find(|l| l.name == name));
                 let agent = ask.issue.and_then(|_| self.agent(&ask.repo, lane));
-                self.items.push(ask_item(ask, entry.and_then(|e| e.pr_number), agent));
+                self.list(ask_item(ask, entry.and_then(|e| e.pr_number), agent));
             }
         }
         mirror_asks
@@ -251,7 +265,7 @@ impl Answer<'_> {
                 LaneState::Unknown(detail) => self.missing(NeedSource::Lanes, Some(repo), detail),
                 LaneState::Stuck(since) => {
                     let entry = queue.iter().find(|e| e.lane.as_ref() == Some(&lane.name));
-                    self.items.push(NeedItem {
+                    self.list(NeedItem {
                         id: format!("stuck-lane:{}", lane.name),
                         kind: NeedKind::StuckLane,
                         repo: repo.to_string(),
@@ -305,8 +319,8 @@ impl Answer<'_> {
         }
         let since = self.svc.with_read_store(Store::disk_block_since);
         let since = self.read(NeedSource::Queue, None, since).unwrap_or(first);
-        self.items.push(NeedItem {
-            id: "stuck-lane:disk".into(),
+        self.list(NeedItem {
+            id: DISK_ID.into(),
             kind: NeedKind::StuckLane,
             repo: FLEET_SCOPE.into(),
             issue: None,
@@ -344,7 +358,7 @@ impl Answer<'_> {
             ),
             MirrorState::Failing { since, leak } => {
                 let why = if leak { "is refused by the leak scan" } else { "keeps failing" };
-                self.items.push(NeedItem {
+                self.list(NeedItem {
                     id: format!("mirror:{repo}:{branch}:{place}"),
                     kind: NeedKind::Mirror,
                     repo: repo.to_string(),
@@ -362,7 +376,7 @@ impl Answer<'_> {
         for ask in asks {
             let listed = |i: &NeedItem| i.kind == NeedKind::Mirror && i.repo == ask.repo;
             if !self.items.iter().any(listed) && !is_paused(self.cfg, &ask.repo) {
-                self.items.push(ask_item(ask, None, None));
+                self.list(ask_item(ask, None, None));
             }
         }
     }

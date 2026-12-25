@@ -63,6 +63,33 @@ impl RpcResponse {
     }
 }
 
+/// Who sent a request, and whether the key it came with can only read.
+pub struct Caller {
+    pub actor: String,
+    pub read_only: bool,
+}
+
+impl Caller {
+    #[must_use]
+    pub fn full(actor: &str) -> Self {
+        Self {
+            actor: actor.into(),
+            read_only: false,
+        }
+    }
+
+    fn can_use(&self, tool: &ToolSpec) -> bool {
+        !self.read_only || tool.1 == Effect::Reads
+    }
+
+    fn check(&self, name: &str) -> Result<()> {
+        if self.read_only && !TOOL_SPECS.iter().any(|t| t.0 == name && self.can_use(t)) {
+            anyhow::bail!("`{name}` is refused: this agent key can only read");
+        }
+        Ok(())
+    }
+}
+
 pub fn router() -> Router<AppState> {
     Router::new().route("/mcp", post(mcp_http))
 }
@@ -86,16 +113,19 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r);
-    let key_name = match verified {
-        Ok(Some(name)) => name,
+    let key = match verified {
+        Ok(Some(key)) => key,
         Ok(None) => return json_err(StatusCode::UNAUTHORIZED, "invalid or revoked agent key"),
         Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
     let svc = Arc::clone(&st.service);
-    let actor = format!("mcp:{key_name}");
-    let is_mutation = req.method == "tools/call";
-    let res = tokio::task::spawn_blocking(move || handle_request(&svc, &actor, &req)).await;
+    let is_mutation = req.method == "tools/call" && !key.read_only;
+    let caller = Caller {
+        actor: format!("mcp:{}", key.name),
+        read_only: key.read_only,
+    };
+    let res = tokio::task::spawn_blocking(move || handle_request(&svc, &caller, &req)).await;
     if is_mutation {
         st.notify();
     }
@@ -125,6 +155,7 @@ fn serve_stdio_io_with_timeout<R: BufRead, W: Write>(
     writer: &mut W,
     drain_timeout: std::time::Duration,
 ) -> Result<()> {
+    let caller = Caller::full("mcp:stdio");
     let mut res = Ok(());
     for line in reader.lines() {
         let line = match line {
@@ -139,7 +170,7 @@ fn serve_stdio_io_with_timeout<R: BufRead, W: Write>(
             continue;
         }
         let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
-            Ok(req) => handle_request(svc, "mcp:stdio", &req),
+            Ok(req) => handle_request(svc, &caller, &req),
             Err(e) => Some(RpcResponse::err(None, -32700, format!("parse error: {e}"))),
         };
         if let Some(r) = resp {
@@ -159,7 +190,7 @@ fn serve_stdio_io_with_timeout<R: BufRead, W: Write>(
     res
 }
 
-pub fn handle_request(svc: &Arc<DroverService>, actor: &str, req: &RpcRequest) -> Option<RpcResponse> {
+pub fn handle_request(svc: &Arc<DroverService>, caller: &Caller, req: &RpcRequest) -> Option<RpcResponse> {
     if req.method.starts_with("notifications/") {
         return None;
     }
@@ -174,11 +205,11 @@ pub fn handle_request(svc: &Arc<DroverService>, actor: &str, req: &RpcRequest) -
             }),
         ),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => RpcResponse::ok(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => RpcResponse::ok(id, json!({ "tools": tool_definitions(caller) })),
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (text, is_error) = match call_tool(svc, actor, name, &args) {
+            let (text, is_error) = match call_tool(svc, caller, name, &args) {
                 Ok(mut val) => {
                     drover_core::mirror_watch::intake::withhold(&mut val);
                     (
@@ -247,7 +278,9 @@ fn to_val<T: Serialize>(v: T) -> Result<Value> {
     Ok(serde_json::to_value(v)?)
 }
 
-fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, raw: &Value) -> Result<Value> {
+fn call_tool(svc: &Arc<DroverService>, caller: &Caller, name: &str, raw: &Value) -> Result<Value> {
+    caller.check(name)?;
+    let actor = caller.actor.as_str();
     let a = Args(raw);
     match name {
         "drover_status" => to_val(svc.status()?),
@@ -295,8 +328,13 @@ fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, raw: &Value) -> 
         )?),
         "drover_lanes_list" => to_val(svc.list_lanes(a.opt_str("repo"))?),
         "drover_lane_read" => {
-            let lane = a.req_str("name")?;
-            Ok(json!({ "name": lane, "tail": svc.read_lane_tail(lane, a.opt_usize("lines", 120))? }))
+            let (lane, lines) = (a.req_str("name")?, a.opt_usize("lines", 120));
+            let tail = if caller.read_only {
+                svc.read_lane_tail_scrubbed(lane, lines)?
+            } else {
+                svc.read_lane_tail(lane, lines)?
+            };
+            Ok(json!({ "name": lane, "tail": tail }))
         }
         "drover_needs_you" => to_val(svc.needs_you()?),
         "drover_asks_list" => to_val(svc.list_asks(a.opt_str("repo"), a.opt_bool("open", true))?),
@@ -379,13 +417,19 @@ const fn opt_d(name: &'static str, ty: ParamTy, desc: &'static str) -> Param {
     Param(name, ty, false, desc)
 }
 
-struct ToolSpec(&'static str, &'static str, &'static [Param]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Reads,
+    Changes,
+}
+
+struct ToolSpec(&'static str, Effect, &'static str, &'static [Param]);
 
 impl ToolSpec {
     fn to_json(&self) -> Value {
         let mut props = serde_json::Map::new();
         let mut required = Vec::new();
-        for p in self.2 {
+        for p in self.3 {
             props.insert(p.0.into(), p.1.schema(p.3));
             if p.2 {
                 required.push(Value::String(p.0.into()));
@@ -397,25 +441,29 @@ impl ToolSpec {
             schema.insert("required".into(), Value::Array(required));
         }
         schema.insert("properties".into(), Value::Object(props));
-        json!({ "name": self.0, "description": self.1, "inputSchema": Value::Object(schema) })
+        json!({ "name": self.0, "description": self.2, "inputSchema": Value::Object(schema) })
     }
 }
 
 const TOOL_SPECS: &[ToolSpec] = {
+    use Effect::{Changes, Reads};
     use ParamTy::{Bool, Int, IntArr, Str, StrArr};
     &[
         ToolSpec(
             "drover_status",
+            Reads,
             "Get fleet status across all attached repos: in-flight counts, effective caps, active lanes, open asks (including fleet-wide asks), and recent events.",
             &[],
         ),
         ToolSpec(
             "drover_queue_list",
+            Reads,
             "List queued and in-flight issues across all repos or a specific repo.",
             &[opt("repo", Str), opt_d("all", Bool, "Include merged/failed terminal entries")],
         ),
         ToolSpec(
             "drover_queue_add",
+            Changes,
             "Enqueue an issue from the repo host (Forgejo or GitHub) into Drover. With `from_pr`, adopt an existing open same-repo PR targeting integration. With `spike`, run it as a time-boxed spike: one lane on `wip/spike-<slug>` with no gates, review or PR, ending in a findings note and a promote-or-drop ask.",
             &[
                 req("repo", Str),
@@ -425,15 +473,17 @@ const TOOL_SPECS: &[ToolSpec] = {
                 opt_d("spike_timebox_secs", Int, "Spike time box in seconds (default: the repo's spike_timebox_secs, 2h)"),
             ],
         ),
-        ToolSpec("drover_queue_remove", "Remove an issue from the Drover queue.", &[req("repo", Str), req("issue", Int)]),
-        ToolSpec("drover_queue_reorder", "Set queue priority order for a repo.", &[req("repo", Str), req("order", IntArr)]),
+        ToolSpec("drover_queue_remove", Changes, "Remove an issue from the Drover queue.", &[req("repo", Str), req("issue", Int)]),
+        ToolSpec("drover_queue_reorder", Changes, "Set queue priority order for a repo.", &[req("repo", Str), req("order", IntArr)]),
         ToolSpec(
             "drover_queue_set_blockers",
+            Changes,
             "Set dependency blocker issue numbers for a queued issue.",
             &[req("repo", Str), req("issue", Int), req("blockers", IntArr)],
         ),
         ToolSpec(
             "drover_queue_claim",
+            Changes,
             "Claim an issue with a lease TTL so Drover does not spawn an autonomous impl lane while an outside agent works on it.",
             &[
                 req("repo", Str),
@@ -445,6 +495,7 @@ const TOOL_SPECS: &[ToolSpec] = {
         ),
         ToolSpec(
             "drover_queue_unclaim",
+            Changes,
             "Release a claimed issue back to queued so Drover can schedule it, or settle it as closed if the host issue is closed.",
             &[
                 req("repo", Str),
@@ -453,76 +504,90 @@ const TOOL_SPECS: &[ToolSpec] = {
                 opt_d("force", Bool, "Release even if claimed by another actor, or if a merged PR (or an open one Drover won't adopt) exists for it"),
             ],
         ),
-        ToolSpec("drover_lanes_list", "List active shed agent lanes.", &[opt("repo", Str)]),
+        ToolSpec("drover_lanes_list", Reads, "List active shed agent lanes.", &[opt("repo", Str)]),
         ToolSpec(
             "drover_lane_read",
+            Reads,
             "Read recent terminal output from an active or exited lane.",
             &[req("name", Str), opt("lines", Int)],
         ),
         ToolSpec(
             "drover_needs_you",
+            Reads,
             "Everything that needs the owner: open asks, stuck lanes and failing mirrors. `ok` is false when there is any, or when a source could not be read.",
             &[],
         ),
         ToolSpec(
             "drover_asks_list",
+            Reads,
             "List open (or all) owner asks across all repos, including repo-level/fleet asks.",
             &[opt("repo", Str), opt("open", Bool)],
         ),
         ToolSpec(
             "drover_ask_create",
+            Changes,
             "Create an owner ask (issue-scoped or repo-wide/fleet when issue is omitted).",
             &[req("repo", Str), opt("issue", Int), opt("kind", Str), req("question", Str), opt("options", StrArr)],
         ),
-        ToolSpec("drover_ask_answer", "Answer an open ask by ID. Asks about issues from a GitHub mirror are left to the owner.", &[req("id", Str), req("choice", Str)]),
-        ToolSpec("drover_events", "Read recent workflow events.", &[opt("repo", Str), opt("limit", Int)]),
+        ToolSpec("drover_ask_answer", Changes, "Answer an open ask by ID. Asks about issues from a GitHub mirror are left to the owner.", &[req("id", Str), req("choice", Str)]),
+        ToolSpec("drover_events", Reads, "Read recent workflow events.", &[opt("repo", Str), opt("limit", Int)]),
         ToolSpec(
             "drover_issues_list",
+            Reads,
             "List issues directly from the attached Forgejo or GitHub host.",
             &[req("repo", Str), opt("open", Bool)],
         ),
         ToolSpec(
             "drover_issue_create",
+            Changes,
             "Create a new issue on the attached Forgejo or GitHub host, optionally enqueueing it.",
             &[req("repo", Str), req("title", Str), opt("body", Str), opt("labels", StrArr), opt("enqueue", Bool)],
         ),
         ToolSpec(
             "drover_prs_list",
+            Reads,
             "List pull requests from the attached Forgejo or GitHub host.",
             &[req("repo", Str), opt("open", Bool)],
         ),
         ToolSpec(
             "drover_pr_diff",
+            Reads,
             "Fetch unified diff for a pull request from the host.",
             &[req("repo", Str), req("pr", Int)],
         ),
         ToolSpec(
             "drover_repo_pause",
+            Changes,
             "Pause or resume autonomous workflow scheduling for an attached repository.",
             &[req("repo", Str), req("paused", Bool)],
         ),
         ToolSpec(
             "drover_mirror_sync",
+            Changes,
             "Push configured external git mirrors (GitHub, GitLab, Azure) with leak checking.",
             &[opt("repo", Str)],
         ),
         ToolSpec(
             "drover_mirror_watch",
+            Changes,
             "Read GitHub Actions runs on watched GitHub mirrors, file a `nightly` bug for a red workflow on a mirrored staging/main branch, publish GitHub Releases where `publish_releases = true`, and raise owner asks for new GitHub issues where `issue_intake = true`.",
             &[opt("repo", Str)],
         ),
         ToolSpec(
             "drover_housekeep",
+            Changes,
             "Prune completed/idle issue worktrees and enforce worktree_budget_gb.",
             &[],
         ),
         ToolSpec(
             "drover_jobs_run",
+            Changes,
             "Run due scheduled jobs (local_nightly, rethink, hotspots, shrink, triage, deps, advisory, security) across active repos.",
             &[opt("repo", Str), opt("force", Bool)],
         ),
         ToolSpec(
             "drover_drive",
+            Changes,
             "Run one immediate workflow drive tick (sync checks, harvest reviews, spawn lanes, merge verified PRs).",
             &[opt("repo", Str)],
         ),
@@ -530,14 +595,19 @@ const TOOL_SPECS: &[ToolSpec] = {
 };
 
 #[must_use]
-pub fn tool_definitions() -> Vec<Value> {
-    TOOL_SPECS.iter().map(ToolSpec::to_json).collect()
+pub fn tool_definitions(caller: &Caller) -> Vec<Value> {
+    TOOL_SPECS
+        .iter()
+        .filter(|t| caller.can_use(t))
+        .map(ToolSpec::to_json)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_request, serve_stdio_io_with_timeout, tool_definitions, RpcRequest, STDIO_RATCHET_DRAIN_TIMEOUT,
+        handle_request, serve_stdio_io_with_timeout, tool_definitions, Caller, Effect, RpcRequest,
+        STDIO_RATCHET_DRAIN_TIMEOUT, TOOL_SPECS,
     };
     use anyhow::Result;
     use drover_core::config::{Config, ProviderKind, RepoConfig, ScheduledJobConfig};
@@ -558,17 +628,98 @@ mod tests {
 
     #[test]
     fn docs_name_the_tool_count() {
-        let heading = format!("## The {} tools", tool_definitions().len());
+        let heading = format!("## The {} tools", TOOL_SPECS.len());
         assert!(MCP_DOC.contains(&heading), "docs/mcp.md lacks `{heading}`");
     }
 
     #[test]
-    fn docs_list_every_tool() {
-        for tool in tool_definitions() {
-            let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
-            let row = format!("| `{name}` |");
-            assert!(MCP_DOC.contains(&row), "docs/mcp.md has no row for `{name}`");
+    fn docs_list_every_tool_and_whether_it_only_reads() {
+        for tool in TOOL_SPECS {
+            let (name, allowed) = (tool.0, if tool.1 == Effect::Reads { "yes" } else { "no" });
+            let row = format!("| `{name}` | {allowed} |");
+            assert!(MCP_DOC.contains(&row), "docs/mcp.md lacks `{row}`");
         }
+    }
+
+    fn watcher() -> Caller {
+        Caller {
+            actor: "mcp:watcher".into(),
+            read_only: true,
+        }
+    }
+
+    fn quiet_service(cfg: Config, lanes: FakeLaneRunner) -> Result<Arc<DroverService>> {
+        Ok(Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(lanes),
+            Arc::new(GatedStdioWorktree::new(PathBuf::new(), false)),
+            Arc::new(|_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(FakeHost::new())) }),
+        )))
+    }
+
+    fn call(svc: &Arc<DroverService>, caller: &Caller, name: &str, args: &Value) -> String {
+        let req = RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(1.into()),
+            method: "tools/call".into(),
+            params: json!({ "name": name, "arguments": args }),
+        };
+        handle_request(svc, caller, &req).map_or_default(|r| json!(r).to_string())
+    }
+
+    #[test]
+    fn a_read_only_key_gets_only_the_tools_that_change_nothing() -> Result<()> {
+        let svc = quiet_service(speed_app_only_config(), FakeLaneRunner::new())?;
+        let ask = svc.create_ask("demo", None, "owner", "Go?", &["Yes".into()], "test")?;
+        let state = || -> Result<Value> {
+            Ok(json!([
+                svc.recent_events(None, 500)?,
+                svc.list_asks(None, false)?,
+                svc.queue_list(None, true)?,
+                svc.config_snapshot()?
+            ]))
+        };
+        let before = state()?;
+        let args = json!({
+            "repo": "demo", "issue": 1, "pr": 1, "id": ask.id, "choice": "Yes", "question": "?", "title": "t", "by": "w",
+            "paused": true, "order": [1], "blockers": [2], "name": "drv-demo-1-impl", "force": true,
+        });
+        let listed: Vec<Value> = tool_definitions(&watcher())
+            .iter()
+            .filter_map(|t| t.get("name").cloned())
+            .collect();
+        for tool in TOOL_SPECS {
+            let reads = tool.1 == Effect::Reads;
+            assert_eq!(listed.contains(&json!(tool.0)), reads, "{}", tool.0);
+            let said = call(&svc, &watcher(), tool.0, &args);
+            assert_eq!(said.contains("this agent key can only read"), !reads, "{said}");
+            assert_eq!(state()?, before, "{} changed something", tool.0);
+        }
+        assert!(call(&svc, &watcher(), "drover_unlisted", &args).contains("can only read"));
+        assert_eq!(tool_definitions(&Caller::full("mcp:agent")).len(), TOOL_SPECS.len());
+        assert!(call(&svc, &Caller::full("mcp:agent"), "drover_ask_answer", &args).contains("answered"));
+        Ok(())
+    }
+
+    #[test]
+    fn lane_text_for_a_read_only_key_hides_the_private_names_of_every_repo() -> Result<()> {
+        let mut cfg = speed_app_only_config();
+        for (repo, name) in [("demo", "Globex"), ("other", "Globex Corp")] {
+            cfg.repo.entry(repo.into()).or_default().private_names = vec![name.into()];
+        }
+        let lanes = FakeLaneRunner::new();
+        lanes.with_state(|s| {
+            s.tails
+                .insert("drv-demo-1-impl".into(), "for GLOBEX corp and globex".into())
+        })?;
+        let svc = quiet_service(cfg, lanes)?;
+        let args = json!({ "name": "drv-demo-1-impl" });
+        let shown = call(&svc, &watcher(), "drover_lane_read", &args);
+        assert!(shown.contains("for *** and ***"), "{shown}");
+        let full = call(&svc, &Caller::full("mcp:agent"), "drover_lane_read", &args);
+        assert!(full.contains("for GLOBEX corp and globex"), "{full}");
+        Ok(())
     }
 
     struct GatedStdioWorktree {
@@ -697,30 +848,21 @@ mod tests {
 
     #[test]
     fn agents_cannot_read_or_answer_an_intake_ask() -> Result<()> {
-        let svc = Arc::new(DroverService::with_components(
-            speed_app_only_config(),
-            Store::open_memory()?,
-            Arc::new(FakeLaneRunner::new()),
-            Arc::new(GatedStdioWorktree::new(PathBuf::new(), false)),
-            Arc::new(|_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(FakeHost::new())) }),
-        ));
+        let svc = quiet_service(speed_app_only_config(), FakeLaneRunner::new())?;
         let options = ["Copy".to_string(), "Skip".to_string()];
         let ask = svc.create_ask("demo", None, "mirror-intake", "outside words", &options, "test")?;
-        let call = |name: &str, args: Value| {
-            let req = RpcRequest {
-                jsonrpc: Some("2.0".into()),
-                id: Some(1.into()),
-                method: "tools/call".into(),
-                params: json!({ "name": name, "arguments": args }),
-            };
-            handle_request(&svc, "mcp:agent", &req).map_or_default(|r| json!(r).to_string())
-        };
+        let agent = Caller::full("mcp:agent");
         for tool in ["drover_status", "drover_asks_list", "drover_events"] {
-            let seen = call(tool, json!({}));
+            let seen = call(&svc, &agent, tool, &json!({}));
             assert!(seen.contains("withheld from agents"), "{tool}: {seen}");
             assert!(!seen.contains("outside words"), "{tool}: {seen}");
         }
-        let refused = call("drover_ask_answer", json!({ "id": ask.id, "choice": "Copy" }));
+        let refused = call(
+            &svc,
+            &agent,
+            "drover_ask_answer",
+            &json!({ "id": ask.id, "choice": "Copy" }),
+        );
         assert!(refused.contains("only the owner"), "{refused}");
         assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 1);
         Ok(())

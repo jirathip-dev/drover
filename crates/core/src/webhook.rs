@@ -2,6 +2,7 @@ use crate::config::WebhookConfig;
 use crate::db::Store;
 use crate::drive::Merged;
 use crate::model::AskRecord;
+use crate::needs_you::NeedItem;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -56,7 +57,7 @@ pub(crate) struct Event<'a> {
     name: &'static str,
     repo: &'a str,
     issue: Option<u64>,
-    ask: Option<&'a AskRecord>,
+    labels: Vec<(&'static str, &'a str)>,
     data: Value,
 }
 
@@ -66,7 +67,7 @@ impl<'a> Event<'a> {
             name,
             repo: &ask.repo,
             issue: ask.issue,
-            ask: Some(ask),
+            labels: vec![("ask_id", &ask.id), ("ask_kind", &ask.kind)],
             data: json!(ask),
         }
     }
@@ -76,8 +77,18 @@ impl<'a> Event<'a> {
             name: "pr.merged",
             repo,
             issue: Some(merged.issue),
-            ask: None,
+            labels: Vec::new(),
             data: json!({ "summary": merged.summary }),
+        }
+    }
+
+    pub(crate) fn need(name: &'static str, item: &'a NeedItem) -> Self {
+        Self {
+            name,
+            repo: &item.repo,
+            issue: item.issue,
+            labels: vec![("id", &item.id), ("kind", item.kind.as_str())],
+            data: json!(item),
         }
     }
 
@@ -88,9 +99,8 @@ impl<'a> Event<'a> {
         if let Some(issue) = self.issue {
             fields.insert("issue".into(), json!(issue));
         }
-        if let Some(ask) = self.ask {
-            fields.insert("ask_id".into(), json!(ask.id));
-            fields.insert("ask_kind".into(), json!(ask.kind));
+        for (key, value) in &self.labels {
+            fields.insert((*key).into(), json!(value));
         }
         if full_data {
             fields.insert("data".into(), self.data.clone());
@@ -122,7 +132,7 @@ impl Sender {
 
     pub(crate) fn dispatch(self: &Arc<Self>, hooks: &[WebhookConfig], event: &Event<'_>, store: &Arc<Mutex<Store>>) {
         for hook in hooks {
-            if !hook.events.is_empty() && !hook.events.iter().any(|e| e == "*" || e == event.name) {
+            if !hook.wants(event.name) {
                 continue;
             }
             let (hook, body) = (hook.clone(), event.body(hook.full_data));

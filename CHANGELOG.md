@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Webhooks can send `needs_you.opened` and `needs_you.cleared`, once each per item and not again after a restart. A
+  webhook without an `events` filter gets them too. See
+  [watch what needs you](docs/configuration.md#watch-what-needs-you) (#368).
+- `drover key create <name> --read-only` makes an agent key that can list and read over MCP. Tools that change something
+  are left out of its `tools/list` and refused, and private names are masked in the lane output it reads. See
+  [read-only keys](docs/mcp.md#read-only-keys) (#368).
 - `drover needs-you`, `GET /api/v1/needs-you` and the MCP tool `drover_needs_you` give one answer to what needs the
   owner: open asks, lanes without progress for 8 hours (`stuck_lane_secs`) and mirrors that keep failing. A source that
   cannot be read is named and is never reported as fine. `mirror-failed` events now include the cause of a failed

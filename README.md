@@ -28,7 +28,7 @@ all drive the same core.
 - **Any forge, any agent.** Repos can live on Anvil, GitHub or Forgejo. Lanes run through shed, so Claude Code,
   Codex or any other ACP agent can do the work, and drover rotates to another signed-in account when one hits
   its limit.
-- **Built for agents on both sides.** [22 MCP tools](docs/mcp.md) (stdio, or Streamable HTTP with revocable
+- **Built for agents on both sides.** [25 MCP tools](docs/mcp.md) (stdio, or Streamable HTTP with revocable
   per-agent keys) let an orchestrating agent queue work, read lanes, answer asks and drive the fleet.
 - **Keeps itself current.** `drover self-update` installs the newest build after checking its `SHA256SUMS`,
   restarts the background service and rolls back if the new build does not come up.

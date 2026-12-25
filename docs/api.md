@@ -30,13 +30,14 @@ endpoints and the relay they feed. Other endpoints are described with their feat
 | `ask` | An open owner ask, except in a paused repo. `title` is the first line of the question. For an ask about issues from a GitHub mirror it is a fixed text, because that question quotes people from outside | The ask is answered |
 | `stuck-lane` | A live lane without progress for [`stuck_lane_secs`](configuration.md#stuck-lanes), 8 hours by default. This includes job lanes and lanes of a paused repo | The lane shows new output or ends |
 | `stuck-lane`, id `stuck-lane:disk` | A full disk keeps Drover from starting a lane. One item for the whole fleet, with `repo` set to `*` | There is room again, or no lane waits for it |
-| `mirror` | Three failed pushes in a row for one repo, remote and branch, or one push refused by the leak scan. A paused repo counts too | A push of that branch to that remote succeeds |
+| `mirror` | Three failed pushes in a row for one repo, remote and branch, or one push refused by the leak scan. A paused repo counts too. Entries that push the same branch to the same place, such as `*` and `main` or an SSH and an HTTPS address, are one item | A push of that branch to that remote succeeds, for every address that failed |
 
 A push that timed out may still have landed, so it does not count as a failure. When it leaves three or more pushes in a
 row without a success, and fewer than three of them are real failures, the mirror is listed under `unreadable`.
 
 To follow changes, read the event stream `GET /api/v1/stream` and ask again after each `update` event. Asks answered
 over HTTP send one at once. Lanes, mirrors and changes made with the CLI show up with the next drive or mirror pass.
+To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for `needs_you.opened` and `needs_you.cleared`.
 
 ## Batches in the status
 

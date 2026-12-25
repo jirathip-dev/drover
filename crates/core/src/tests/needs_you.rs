@@ -335,6 +335,36 @@ fn pushes_that_only_timed_out_are_unknown_not_failing() -> Result<()> {
 }
 
 #[test]
+fn mirror_entries_for_the_same_place_are_one_item() -> Result<()> {
+    let (svc, _) = mirrored()?;
+    let ssh = "git@git.example.com:acme/demo.git";
+    edit(&svc, |r| r.mirror = vec![mirror(REMOTE), mirror(ssh), mirror(REMOTE)])?;
+    for _ in 0..3 {
+        failed(&svc, "main", REMOTE, TIMEOUT)?;
+    }
+    let unknown = svc.needs_you()?;
+    assert_eq!(ids(&unknown), Vec::<&str>::new());
+    assert_eq!(sources(&unknown), [NeedSource::Mirrors]);
+    pushed(&svc, "main", REMOTE)?;
+    failed(&svc, "main", ssh, LEAK)?;
+    svc.with_store(|s| s.shift_event_timestamps_for_test(-HOUR))?;
+    let began = svc.needs_you()?.items.first().map(|i| i.since);
+    failed(&svc, "main", REMOTE, LEAK)?;
+    let answer = svc.needs_you()?;
+    assert_eq!(ids(&answer), ["mirror:demo:main:git.example.com/acme/demo"]);
+    assert_eq!(
+        answer.items.first().map(|i| i.since),
+        began,
+        "the earliest start counts"
+    );
+    pushed(&svc, "main", REMOTE)?;
+    assert_eq!(svc.needs_you()?, answer, "the other address still fails");
+    pushed(&svc, "main", ssh)?;
+    assert_clear(&svc.needs_you()?);
+    Ok(())
+}
+
+#[test]
 fn a_mirror_ask_is_not_counted_next_to_its_mirror() -> Result<()> {
     let (svc, _) = mirrored()?;
     let open = ask(&svc, None, MIRROR_ASK_KIND, "The mirror fails")?;

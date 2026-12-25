@@ -514,7 +514,7 @@ mod tests {
         let req = serde_json::from_value(json!({
             "id": 1, "method": "tools/call", "params": { "name": "drover_needs_you", "arguments": {} }
         }))?;
-        let answer = json!(mcp::handle_request(&svc, "mcp:agent", &req));
+        let answer = json!(mcp::handle_request(&svc, &mcp::Caller::full("mcp:agent"), &req));
         let text = answer.pointer("/result/content/0/text").and_then(Value::as_str);
         let mcp: Value = serde_json::from_str(text.unwrap_or_default())?;
         assert_eq!(mcp, http);
@@ -621,7 +621,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_http_enforces_bearer_key_and_dispatches_tools() -> Result<()> {
         let svc = test_service()?;
-        let token = svc.create_agent_key("t3-code")?;
+        let token = svc.create_agent_key("t3-code", false)?;
         let (app, _) = build_router(Arc::clone(&svc));
 
         let payload = json!({
@@ -2543,6 +2543,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_only_key_reads_over_http_and_changes_nothing() -> Result<()> {
+        let (svc, host) = claim_test_service()?;
+        let issue = host.create_issue("Watched issue", "body", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        let token = svc.create_agent_key("watcher", true)?;
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut ticks = events_tx.subscribe();
+        let failed = |body: &Value| body.pointer("/result/isError").and_then(Value::as_bool);
+        let read = call_mcp_tool(&app, &token, "drover_needs_you", json!({})).await?;
+        assert_eq!(failed(&read), Some(false), "{read}");
+        let args = json!({ "repo": "demo", "issue": issue.number });
+        let refused = call_mcp_tool(&app, &token, "drover_queue_remove", args.clone()).await?;
+        assert_eq!(failed(&refused), Some(true), "{refused}");
+        assert_eq!(svc.queue_list(Some("demo"), false)?.len(), 1);
+        assert!(ticks.try_recv().is_err(), "reading changes nothing");
+
+        let full = svc.create_agent_key("watcher", false)?;
+        let removed = call_mcp_tool(&app, &full, "drover_queue_remove", args).await?;
+        assert_eq!(failed(&removed), Some(false), "{removed}");
+        ticks.try_recv()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_claim_and_unclaim_endpoints_work() -> Result<()> {
         let (svc, host) = claim_test_service()?;
         let i1 = host.create_issue("HTTP claimed issue", "body", &[])?;
@@ -2588,7 +2612,7 @@ mod tests {
     async fn mcp_claim_and_unclaim_tools_work() -> Result<()> {
         let (svc, host) = claim_test_service()?;
         let issue = host.create_issue("MCP claimed issue", "body", &[])?;
-        let token = svc.create_agent_key("t3-code")?;
+        let token = svc.create_agent_key("t3-code", false)?;
         let (app, _) = build_router(Arc::clone(&svc));
 
         let body = call_mcp_tool(

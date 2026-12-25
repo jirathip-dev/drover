@@ -124,7 +124,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 |---|---|
 | `drover serve [--bind addr] [--hooks-bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI; `--hooks-bind` opens an isolated listener serving only `/api/v1/hooks/{repo}` and `/api/v1/health` |
 | `drover mcp` | Runs the MCP server over stdio ([MCP](mcp.md)) |
-| `drover key create <name>` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored |
+| `drover key create <name> [--read-only]` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored. With `--read-only` it can [list and read only](mcp.md#read-only-keys) |
 | `drover key ls` | Lists keys |
 | `drover key revoke <name>` | Revokes a key at once |
 

@@ -865,9 +865,18 @@ enum AsksCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    Create { name: String },
+    Create {
+        name: String,
+        #[arg(
+            long,
+            help = "The key can list and read, and is refused by every tool that changes something"
+        )]
+        read_only: bool,
+    },
     Ls,
-    Revoke { name: String },
+    Revoke {
+        name: String,
+    },
 }
 
 fn print_ratchet_ls(lines: &[drover_core::ratchet::job::JobLine]) {
@@ -2501,10 +2510,14 @@ fn main() -> Result<()> {
         },
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
         Cmd::Key { sub } => match sub {
-            KeyCmd::Create { name } => println!("{}", svc.create_agent_key(&name)?),
+            KeyCmd::Create { name, read_only } => println!("{}", svc.create_agent_key(&name, read_only)?),
             KeyCmd::Ls => emit(json, &svc.list_agent_keys()?, |keys| {
                 for k in keys {
-                    println!("{:<20} created={} revoked={:?}", k.name, k.created_at, k.revoked_at);
+                    let access = if k.read_only { "read-only" } else { "full" };
+                    println!(
+                        "{:<20} created={} revoked={:?} access={access}",
+                        k.name, k.created_at, k.revoked_at
+                    );
                 }
             })?,
             KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
