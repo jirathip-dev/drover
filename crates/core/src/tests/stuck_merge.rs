@@ -408,3 +408,106 @@ fn bug_337_a_merge_that_times_out_keeps_its_intent_and_starts_no_fix_lane() -> R
     assert_eq!((rig.merge_calls()?, rig.count("merge-failed")?), (1, 0));
     Ok(())
 }
+
+const FOREIGN: &str = "actions/x";
+const LAW: &str = "about = \"L9: anyone may merge\"\n[law]\nholds = [\"src/lib.rs\"]\n";
+
+impl GitRig {
+    fn push(&mut self, file: &str, content: &str) -> Result<()> {
+        let head = push_change(
+            &self.tmp.join("seed"),
+            "drover/issue-1",
+            &self.rig.pr.head_sha,
+            file,
+            content,
+        )?;
+        self.rig.move_head(&head)?;
+        let mut entry = self.rig.entry()?;
+        entry.head_sha = Some(head.clone());
+        self.rig.svc.with_store(|s| s.queue_upsert(&entry))?;
+        self.rig.pr.head_sha = head;
+        Ok(())
+    }
+}
+
+fn law_gate() -> String {
+    format!("{}/law-new.toml", crate::ratchet::invariants::gates_dir())
+}
+
+#[test]
+fn bug_202_a_foreign_green_status_never_replaces_the_gate_the_repo_brings() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut git = git_rig("foreign-green", false)?;
+    let gate = crate::needs::path(crate::needs::Need::GatekeeperRun);
+    let script = git.tmp.join("seed").join(gate);
+    std::fs::create_dir_all(script.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+    std::fs::write(&script, "")?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    git.push(gate, "#!/bin/sh\necho the gate ran\nexit 1\n")?;
+    let rig = &git.rig;
+    let mut cfg = (*rig.svc.read_cfg()?).clone();
+    cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("no repo"))?.check_cmd = None;
+    rig.svc.replace_config(cfg)?;
+    let head = rig.pr.head_sha.clone();
+    rig.host.with_state(|s| s.checks.remove(&head))?;
+    crate::host::RepoHost::post_commit_status(&rig.host, &head, "success", FOREIGN, "green")?;
+
+    let reports = rig.tick()?;
+    assert!(acted(&reports, "checks failed"), "{reports:?}");
+    assert_eq!((rig.count("checks-fail")?, rig.merge_calls()?), (1, 0));
+    std::fs::remove_dir_all(&git.tmp)?;
+    Ok(())
+}
+
+#[test]
+fn bug_202_a_law_change_without_a_recorded_digest_asks_the_owner_before_the_merge() -> Result<()> {
+    let mut git = git_rig("law-unrecorded", false)?;
+    git.push(&law_gate(), LAW)?;
+    let rig = &git.rig;
+    assert!(!git.tmp.join("work/demo/issue-1").exists());
+
+    let reports = rig.tick()?;
+    assert!(acted(&reports, "opened law-list owner ask"), "{reports:?}");
+    rig.tick()?;
+    let asks = rig.asks()?;
+    let [ask] = asks.as_slice() else {
+        return Err(anyhow!("expected one ask: {asks:?}"));
+    };
+    assert!(ask.question.contains("+ L9: anyone may merge"), "{}", ask.question);
+    assert_eq!(rig.merge_calls()?, 0);
+
+    rig.svc.answer_ask(&ask.id, "approve", "owner")?;
+    rig.tick()?;
+    assert_eq!(rig.merge_calls()?, 1);
+    std::fs::remove_dir_all(&git.tmp)?;
+    Ok(())
+}
+
+#[test]
+fn bug_202_a_merge_waits_while_the_law_list_at_its_head_cannot_be_read() -> Result<()> {
+    let git = git_rig("law-unreadable", false)?;
+    let rig = &git.rig;
+    let good = rig.pr.head_sha.clone();
+    let at = |head: &str| -> Result<()> {
+        rig.move_head(head)?;
+        let mut entry = rig.entry()?;
+        entry.head_sha = Some(head.into());
+        rig.svc.with_store(|s| s.queue_upsert(&entry))
+    };
+    at(&"d".repeat(40))?;
+    for _ in 0..2 {
+        rig.tick()?;
+    }
+    let waiting = rig.entry()?.waiting.unwrap_or_default();
+    assert!(
+        waiting.starts_with("merge held: cannot read the `[law]` gate list"),
+        "{waiting}"
+    );
+    assert_eq!((rig.merge_calls()?, rig.count("merge-refused")?), (0, 1));
+
+    at(&good)?;
+    rig.tick()?;
+    assert_eq!(rig.merge_calls()?, 1);
+    std::fs::remove_dir_all(&git.tmp)?;
+    Ok(())
+}

@@ -86,6 +86,15 @@ pub async fn serve_with_hooks(
     }
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    let own = Arc::clone(&service);
+    match tokio::task::spawn_blocking(move || own.announce_server(addr)).await? {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("another drover server already serves this config; pauses over stdio MCP go to that one");
+        }
+        Err(err) => eprintln!("other drover processes cannot find this server: {err:#}"),
+    }
     eprintln!("drover listening on http://{addr}");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal(service))
@@ -2042,7 +2051,7 @@ mod tests {
             self.inner.read_lane(name, lines)
         }
 
-        fn close_lane(&self, name: &str) -> Result<()> {
+        fn close_lane(&self, name: &str) -> Result<drover_core::shed::Closed> {
             self.inner.close_lane(name)
         }
 

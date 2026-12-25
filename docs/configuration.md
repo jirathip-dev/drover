@@ -34,8 +34,29 @@ hook_secret = "…"                   # optional Anvil webhook signing secret
 FOO = "bar"
 ```
 
+Set `paused = true` to stop new work in a repo. A pause or resume from the app or an agent changes only that value in the
+file, and works at once. After an edit by hand, the next drive follows it, with no restart and no event. Drover replaces
+the file in one step and keeps two small files next to it, `.drover.toml.lock` and `.drover.toml.serve`, so that its
+processes do not overwrite each other. See [stdio and a running server](mcp.md#stdio-and-a-running-server).
+
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with
 `strictMcpConfig`.
+
+### Host logins
+
+`token_file` is the path of a file that holds the repo's API token, readable only by you. Without it, a `github` or
+`azure` repo uses a login of this machine, but only one that belongs to the server in `api_url`:
+
+| Server | Login without `token_file` |
+|---|---|
+| `api.github.com` (the default) | `GITHUB_TOKEN`, `GH_TOKEN`, then `gh`'s login for github.com |
+| Another GitHub server | Only `gh`'s login for that server (`gh auth login --hostname <host>`) |
+| `dev.azure.com` (the default) | `AZURE_DEVOPS_EXT_PAT`, `AZDO_PAT`, then `az login` |
+| Another Azure DevOps server | None: set `token_file` |
+
+If no login fits another server, Drover reports an error that names `token_file` and sends nothing. The same holds for
+`drover move`, which takes `--token-file`. For these two providers `api_url` must start with `https://`, unless it points
+to this machine.
 
 ## Outbound mirrors and checks
 
@@ -93,7 +114,7 @@ the outside text. Agents see these asks without the text over MCP and in a lane'
 ## Check runners
 
 A repo's PR check runs on this host by default. It can run on another machine instead, so other repos do not wait for
-it. Agent lanes always stay here. Remote runners ship off, and turning one on is the owner's decision.
+it. This setting never moves agent lanes; see [cloud lanes](#cloud-lanes). Remote runners ship off, and turning one on is the owner's decision.
 
 ```toml
 [check_runner.local]                # optional; this host, always on
@@ -116,7 +137,7 @@ check_runners = ["runners", "local"]   # first choice first; default ["local"]
 commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
 use `["local"]` or remove the line. A `check-runners` event confirms the change. If the file has a mistake, Drover keeps
 the settings it had and records `check-runners-invalid` once. Until the mistake is fixed, pausing or resuming a repo is
-refused, because that would save over your edit. Other settings in the file still need a restart.
+refused, because Drover only saves a file that loads. Except for `paused`, other settings still need a restart.
 
 **Before the first remote check**, the owner prepares the tool, which has its own switches:
 
@@ -147,6 +168,88 @@ A manual `drover drive` waits for the check it starts, remote or not. If you int
 until it ends, and only then can the check start again. The daemon does not wait. Stopping the daemon ends its
 remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
 now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
+
+## Cloud lanes
+
+An impl lane can run its agent on a throwaway cloud VM instead of this host. [Shed](https://github.com/jirathip-dev/shed)
+(0.4.0 or later) makes the VM, signs the agent in without putting a login on it, copies the commits back into the issue's
+worktree and deletes the VM. Drover only decides which lanes may go. It ships off, and turning it on is the owner's
+decision.
+
+```toml
+[cloud]
+enabled = true                # default false
+repos = ["my-repo"]           # repos whose code may go to a cloud VM; every other repo's lanes stay here
+vm_ttl_mins = 120             # default 120; keep it equal to ttl_mins in Shed's own [cloud]
+```
+
+Restart Drover after a change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of
+Shed's own `config.toml`, which must be on too.
+
+**Which lanes go.** The first try of an impl lane in a listed repo without `mcp` servers. A retry runs here, and so does
+every other role. An issue gets one lane on a VM: after that, "Retry impl", "Retry lane" and unparking run here too. Before the start, Drover scans the prompt and every commit that is not on the integration branch yet.
+A private name or a secret in either keeps the lane here, even if a later commit removed it.
+
+**Fallback.** If the scan refuses, or Shed cannot start the VM within 3 minutes, the same lane starts on this host as
+usual, once a heavy build slot is free if the repo needs one. A `cloud-fallback` event has the reason. The drive waits
+during a start. After a start that Shed refused or could not finish, the repo's other issues try no VM for the rest of
+that drive, so a failing cloud provider delays the drive by up to those 3 minutes per listed repo. Those issues start
+here if they can, without a `cloud-fallback` event. If they have to wait, they can still go to a VM in a later drive.
+
+Shed can finish a start after those 3 minutes. If the issue still waits for a slot then, the next drive closes that VM's
+unused lane, with a `cloud-late-closed` event, and the issue runs here as planned.
+
+**How many run at once.** A cloud lane builds on its VM, so it takes no [heavy build slot](#heavy-build-slots) and starts
+while all of them are full, also with `max_heavy_in_flight = 0`. Two limits apply instead: the repo's `max_in_flight`,
+which counts cloud lanes like any other, and the number of VMs in Shed's own `[cloud]` section. To run more lanes than
+this host can build, raise `max_in_flight`, and `max_machines` in Shed too.
+
+If a lane cannot go to a VM in a `heavy` repo while the slots are full, it depends on the reason:
+
+- **All VMs are in use:** the issue waits with `cloud VMs and heavy build slots busy` and takes whichever is free first.
+  It keeps its try.
+- **The scan refused, or the start failed:** the issue waits with `heavy build slot busy` and then runs here. It does not
+  try a VM again.
+
+**What is sent.** The issue's branch, the integration branch, and the prompt, which has the repo's rules and your fleet
+policy. The private names and the `[repo.<name>.env]` variables are not sent, and host tools are not offered.
+
+**After the turn.** The VM has no Git remote and no login for the repo's host, so Drover scans and pushes the commits and
+opens the PR itself on every host, also on Anvil. The agent gives the PR's text in its final message. If it
+gives none, Drover opens the PR with only the issue link and reports that. Checks, review, fix lanes and the merge run as
+they do for any other lane. Uncommitted work on the VM is lost.
+
+If the scan stops a push, the branch gets no check, review or merge until its commits are clean, also when a later lane on
+this host pushes it itself. Drover sends it to a fix lane, or to you when no rounds are left.
+
+**Accounts.** With `account` under `[repo.<name>]`, the VM starts on the account that any new lane of that repo would get,
+so on the one Drover [rotated to](#stalled-lanes-and-account-rotation), if it did. When that account reaches its limit,
+Drover closes the lane and goes on here with the next account. If no other account has room, the lane waits. Without
+`account`, Shed picks the account and changes it at a limit.
+
+**Closing.** Shed copies the commits back before it deletes the VM. Drover reads what Shed says about that copy before it
+removes the lane:
+
+- **Not copied yet**, for example during a network failure: Drover keeps the lane, opens no PR and tries again on the
+  next drive. A `cloud-unclosed` event tells it once. A stalled, limited or killed lane that closes late goes on here
+  and gets no PR for its unfinished work.
+- **Commits are missing for good:** Shed kept them in a `refs/shed-cloud/<commit>` ref because the branch could not take
+  them, the VM vanished, or the lifetime ended and Shed says nothing else about the work. Drover opens no PR and asks you,
+  with Shed's note. "Retry impl lane" starts a lane here that is told where the commits are.
+- **The lane is gone from Shed** before Drover closed it, for example after a manual `shed rm`: nothing tells whether the
+  work is complete, so Drover opens no PR and asks you too.
+- **The agent was cut off in the middle of its turn**, for example by the VM's lifetime, a usage limit, an expired
+  login, a crash or a kill: the commits that came back are unfinished work. Drover opens no PR for them and goes on
+  here, on the same branch.
+- **Only uncommitted work was lost** after the agent ended its turn: the PR opens as usual, and the drive reports the
+  loss.
+
+Shed 0.4.0 can repeat an old "not copied" note after a later copy worked, and Drover cannot tell the two apart. So it
+waits at most `vm_ttl_mins` and 5 minutes from the lane's end, when the VM must be gone, and then asks you. To be asked on
+the next drive instead, run `shed rm <lane>`.
+
+Antigravity agents do not work on a VM yet (a limit in Shed 0.4.0). Why it is built this way is in
+[the decision record](architecture/cloud-lanes.md).
 
 ## Light checks in fix lanes
 
@@ -438,7 +541,8 @@ The service rotates the first repo independently for regular jobs, ratchet jobs,
 These turns and the recent drive order live in memory and reset on restart. Listing repos or jobs consumes no turn.
 
 Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A
-lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. With overflow checks
+lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not, and neither does a
+[cloud lane](#cloud-lanes), which builds on its VM. With overflow checks
 enabled, the fleet starts ready lanes before running synchronous heavy checks. Repos then take turns running one
 check at a time. A check uses a free slot without keeping it. When slots are full, the fleet shares up to
 `max_heavy_checks` overflow passes per tick. With overflow disabled, each heavy repo keeps its checks ahead of

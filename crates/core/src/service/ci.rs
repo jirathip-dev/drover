@@ -349,9 +349,10 @@ impl DroverService {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl DroverService {
-    pub(crate) fn with_config_path(mut self, path: PathBuf) -> Self {
+    #[must_use]
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
         self
     }

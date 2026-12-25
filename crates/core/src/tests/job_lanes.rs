@@ -289,7 +289,7 @@ fn a_paused_job_waits_for_the_turn_to_finish_even_past_the_stall_timeout() -> Re
         .pop()
         .ok_or_else(|| anyhow::anyhow!("removed active job"))?;
     stale.state = "done".into();
-    assert!(!crate::shed::close_paused_lane(lanes.as_ref(), "demo", &stale)?);
+    assert!(crate::shed::close_paused_lane(lanes.as_ref(), "demo", &stale)?.is_none());
     finish(&lanes, name, "finished audit")?;
     svc.set_repo_paused("demo", true, "test")?;
     assert_eq!(lanes.list_lanes(None)?, Vec::new());

@@ -1860,27 +1860,25 @@ fn main() -> Result<()> {
             agent,
             model,
         } => {
-            let mut cfg = load_config(&cfg_path)?;
-            cfg.repo.insert(
-                name.clone(),
-                RepoConfig {
-                    provider: provider.into(),
-                    slug: slug.clone(),
-                    api_url,
-                    web_url,
-                    token_file,
-                    clone_url,
-                    integration,
-                    check_cmd,
-                    max_in_flight,
-                    paused,
-                    heavy,
-                    agent,
-                    model,
-                    ..RepoConfig::default()
-                },
-            );
-            cfg.save(&cfg_path)?;
+            let attached = RepoConfig {
+                provider: provider.into(),
+                slug: slug.clone(),
+                api_url,
+                web_url,
+                token_file,
+                clone_url,
+                integration,
+                check_cmd,
+                max_in_flight,
+                paused,
+                heavy,
+                agent,
+                model,
+                ..RepoConfig::default()
+            };
+            Config::edit(&cfg_path, |cfg| {
+                cfg.repo.insert(name.clone(), attached);
+            })?;
             println!("Attached repo `{name}` ({slug}) in {}", cfg_path.display());
             return Ok(());
         }

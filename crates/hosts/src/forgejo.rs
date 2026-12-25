@@ -456,7 +456,7 @@ impl RepoHost for ForgejoHost {
         let payload = json!({
             "Do": "squash",
             "head_commit_id": grant.head().to_string(),
-            "delete_branch_after_merge": true,
+            "delete_branch_after_merge": target.may_delete_branch(),
         });
         let path = format!("/pulls/{pr_number}/merge");
         let req = self.build_request("POST", &path, Some(&payload))?;

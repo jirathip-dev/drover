@@ -1,5 +1,7 @@
 use super::{check_alone, numbers, one_line, record_left_out, short, show, Batch, BatchCtx, Member, Phase};
-use crate::drive::{body_gate, checks, is_lane_live_for_entry, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot};
+use crate::drive::{
+    body_gate, checks, is_lane_live_for_entry, lane_push, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot,
+};
 use crate::flow::{decide, FlowAction};
 use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
@@ -57,6 +59,7 @@ impl BatchCtx<'_> {
         if open_ask
             || unsettled
             || foreign
+            || lane_push::has_leak(&entry)
             || checks::is_errored(&entry)
             || entry.workflow.body_gate.as_ref().is_some_and(|g| g.push_tries > 0)
             || pr.base_branch != self.cfg().integration

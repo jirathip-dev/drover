@@ -411,7 +411,7 @@ impl Lab for GitLab {
 
     fn law_list_change(&mut self) -> Result<Option<super::invariants::LawListChange>> {
         let sha = self.base_sha()?;
-        let base = base_law_gates(&self.head, &sha);
+        let base = law_gates_at(&self.head, &sha)?;
         let head = super::invariants::scan_law_gates_dir(&self.head)?;
         Ok(super::invariants::diff_law_lists(&base, &head))
     }
@@ -436,8 +436,20 @@ impl Lab for GitLab {
     }
 }
 
-pub(crate) fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::LawGate> {
-    let Ok(listing) = git_raw(
+pub(crate) fn law_change_between(
+    dir: &Path,
+    tip: &str,
+    head: &str,
+) -> Result<Option<super::invariants::LawListChange>> {
+    let base = git(dir, &["merge-base", tip, head])?;
+    Ok(super::invariants::diff_law_lists(
+        &law_gates_at(dir, &base)?,
+        &law_gates_at(dir, head)?,
+    ))
+}
+
+fn law_gates_at(dir: &Path, sha: &str) -> Result<Vec<super::invariants::LawGate>> {
+    let listing = git_raw(
         dir,
         &[
             "ls-tree",
@@ -447,9 +459,7 @@ pub(crate) fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::La
             sha,
             super::invariants::gates_dir(),
         ],
-    ) else {
-        return Vec::new();
-    };
+    )?;
     let mut paths: Vec<&str> = listing
         .split('\0')
         .filter(|p| {
@@ -462,13 +472,10 @@ pub(crate) fn base_law_gates(dir: &Path, sha: &str) -> Vec<super::invariants::La
     let mut out = Vec::new();
     for path in paths {
         let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if let Ok(text) = git_raw(dir, &["show", &format!("{sha}:{path}")]) {
-            if let Some(gate) = super::invariants::parse_law_gate(stem, path, &text) {
-                out.push(gate);
-            }
-        }
+        let text = git_raw(dir, &["show", &format!("{sha}:{path}")])?;
+        out.extend(super::invariants::parse_law_gate(stem, path, &text));
     }
-    out
+    Ok(out)
 }
 
 enum BuiltinScanner {

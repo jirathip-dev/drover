@@ -33,6 +33,7 @@ mod apns;
 pub(crate) mod ci;
 mod maintenance;
 mod owner;
+mod pause;
 mod pets;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
@@ -302,12 +303,14 @@ struct LaneTarget {
     issue: Option<u64>,
     role: Option<String>,
     cwd: Option<PathBuf>,
+    cloud: bool,
 }
 
 /// Single shared service facade powering CLI, HTTP `/api/v1`, and MCP tools identically.
 pub struct DroverService {
     config: RwLock<ConfigState>,
     config_path: Option<PathBuf>,
+    lease: Mutex<Option<LockGuard>>,
     store: Arc<Mutex<Store>>,
     read_store_path: Option<PathBuf>,
     read_store: OnceLock<Option<Mutex<Store>>>,
@@ -371,7 +374,9 @@ impl DroverService {
         let config_state_db = config.state_db.clone();
         let job_locks_root = Some(job_locks_dir(&config.work_dir));
         let lanes: Arc<dyn LaneRunner> = Arc::new(
-            ShedRunner::new(config.shed_socket.clone()).sharing_tmp_bases(config.state_db.with_extension("lane-tmp")),
+            ShedRunner::new(config.shed_socket.clone())
+                .sharing_tmp_bases(config.state_db.with_extension("lane-tmp"))
+                .vm_ttl(config.cloud.vm_ttl()),
         );
         let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager {
             work_dir: config.work_dir.clone(),
@@ -441,6 +446,7 @@ impl DroverService {
         Self {
             config: RwLock::new(ConfigState::new(config)),
             config_path,
+            lease: Mutex::default(),
             store,
             read_store_path,
             read_store: OnceLock::new(),
@@ -555,46 +561,6 @@ impl DroverService {
             .read()
             .map(|g| (Arc::clone(&g.config), Arc::clone(&g.configured_providers), g.gen))
             .map_err(|_| anyhow!("config lock poisoned"))
-    }
-
-    pub fn set_repo_paused(&self, repo_name: &str, paused: bool, actor: &str) -> Result<RepoStatus> {
-        {
-            let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-            let mut next = (*guard.config).clone();
-            let rcfg = next
-                .repo
-                .get_mut(repo_name)
-                .ok_or_else(|| anyhow!("unknown repo `{repo_name}`"))?;
-            rcfg.paused = paused;
-            if let Some(path) = &self.config_path {
-                if let Some((adopted, _)) = crate::check_runner::adopt(&next, path)? {
-                    next = adopted;
-                }
-                next.save(path)?;
-            }
-            guard.configured_providers = configured_providers_of(&next);
-            guard.config = Arc::new(next);
-            guard.gen = guard.gen.wrapping_add(1);
-        }
-        self.with_store(|s| {
-            s.append_event(
-                repo_name,
-                None,
-                if paused { "repo-paused" } else { "repo-resumed" },
-                actor,
-                &serde_json::json!({ "paused": paused }),
-            )
-        })?;
-        self.invalidate_open_prs_cache(repo_name);
-        if paused {
-            self.harvest_paused(Some(repo_name), actor);
-        }
-        let snap = self.status()?;
-        snap.repos
-            .iter()
-            .find(|r| r.name == repo_name)
-            .cloned()
-            .ok_or_else(|| anyhow!("repo `{repo_name}` missing after update"))
     }
 
     pub(crate) fn worktree_manager(&self) -> &dyn WorktreeManager {
@@ -1498,7 +1464,11 @@ impl DroverService {
             ));
         }
         let mut target = self.resolve_lane_target(name);
-        self.lanes.kill_lane(name)?;
+        let closed = match self.lanes.kill_lane(name) {
+            Err(err) if target.cloud => return Err(self.kill_unclosed(name, &target, err, actor)),
+            closed => closed?,
+        };
+        let cfg_all = self.read_cfg()?.clone();
         if target.cwd.is_some() {
             self.cleanup_terminated_lane_hars(name, &target);
         }
@@ -1509,19 +1479,37 @@ impl DroverService {
                 target.issue.get_or_insert(q_issue);
             }
             let repo_name = target.repo.as_deref().unwrap_or("drover");
-            s.append_event(
-                repo_name,
-                target.issue,
-                "lane-killed",
-                actor,
-                &serde_json::json!({"lane": name, "action": "kill"}),
-            )?;
+            let note = closed.note.as_ref().map(|n| match cfg_all.repo.get(repo_name) {
+                Some(cfg) => cfg.scrub(n),
+                None => n.clone(),
+            });
+            if let Some(left) = note.as_deref().filter(|_| closed.partial) {
+                s.queue_remember_cloud_left(repo_name, target.issue, left)?;
+            }
+            let mut data = serde_json::json!({"lane": name, "action": "kill"});
+            if let Some((fields, note)) = data.as_object_mut().zip(note) {
+                fields.insert("left_behind".into(), note.into());
+            }
+            s.append_event(repo_name, target.issue, "lane-killed", actor, &data)?;
             Ok(())
         });
         if target.cwd.is_none() {
             self.cleanup_terminated_lane_hars(name, &target);
         }
         store_res
+    }
+
+    fn kill_unclosed(&self, name: &str, target: &LaneTarget, err: anyhow::Error, actor: &str) -> anyhow::Error {
+        let note = format!("{err:#}");
+        let saved = self.read_cfg().and_then(|cfg| {
+            let repo = target.repo.as_ref().and_then(|r| cfg.repo.get(r));
+            let note = repo.map_or_else(|| cfg.scrub_all(&note), |r| r.scrub(&note));
+            self.with_store(|s| s.queue_kill_unclosed(name, &note, actor))
+        });
+        match saved {
+            Ok(()) => err,
+            Err(unsaved) => err.context(format!("the kill was not recorded ({unsaved:#})")),
+        }
     }
 
     fn resolve_lane_target(&self, name: &str) -> LaneTarget {
@@ -1531,6 +1519,7 @@ impl DroverService {
                 target.repo = lane.repo;
                 target.issue = lane.issue;
                 target.role = lane.role;
+                target.cloud = lane.cloud;
                 if !lane.cwd.is_empty() {
                     target.cwd = Some(PathBuf::from(lane.cwd));
                 }
@@ -2169,6 +2158,7 @@ impl DroverService {
             turn.offers = Offers::new(&cfg_all, name, cfg, &active);
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
+            turn.cloud = cfg_all.cloud.allows(name);
             turn.retry_cursor = self.ci.retry_cursor(name);
             let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
             if let (Some(svc), Some(work)) = (daemon, turn.request.take()) {
@@ -2206,7 +2196,7 @@ impl DroverService {
 
     fn refresh_config(&self, actor: &str) -> Result<()> {
         self.recheck_heavy_shells(actor)?;
-        self.reload_check_runners(actor)
+        self.reload_config_file(actor)
     }
 
     fn recheck_heavy_shells(&self, actor: &str) -> Result<()> {
@@ -2241,40 +2231,6 @@ impl DroverService {
             self.append_event(name, None, "heavy-bypass", actor, &detail)?;
         }
         drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
-        Ok(())
-    }
-
-    fn reload_check_runners(&self, actor: &str) -> Result<()> {
-        let Some(path) = &self.config_path else { return Ok(()) };
-        let cfg = self.read_cfg()?;
-        let (kind, repos, data) = match crate::check_runner::adopt(&cfg, path) {
-            Ok(None) => {
-                *self.runner_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                return Ok(());
-            }
-            Ok(Some((_, changed))) => {
-                let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-                let Some((next, _)) = crate::check_runner::adopt(&guard.config, path)? else {
-                    return Ok(());
-                };
-                guard.config = Arc::new(next);
-                guard.gen = guard.gen.wrapping_add(1);
-                ("check-runners", changed, serde_json::json!({}))
-            }
-            Err(err) => {
-                let error = format!("{err:#}");
-                let mut told = self.runner_error.lock().unwrap_or_else(PoisonError::into_inner);
-                if told.as_ref() == Some(&error) {
-                    return Ok(());
-                }
-                *told = Some(error.clone());
-                let repos = cfg.repo.keys().cloned().collect();
-                ("check-runners-invalid", repos, serde_json::json!({ "error": error }))
-            }
-        };
-        for name in repos {
-            self.append_event(&name, None, kind, actor, &data)?;
-        }
         Ok(())
     }
 
@@ -3081,6 +3037,7 @@ impl DroverService {
                 })
             })
             .transpose()?;
+        drop(self.follow_config_file());
         crate::ops::run_due_ratchet_jobs(self, force, repo, actor)
     }
 
@@ -4672,6 +4629,13 @@ pub(crate) fn validate_pr_for_adoption(repo: &str, cfg: &RepoConfig, issue: u64,
             pr.number,
             pr.base_branch,
             cfg.integration
+        ));
+    }
+    if crate::model::is_forbidden_head_branch(&pr.head_branch, &cfg.integration) {
+        return Err(anyhow!(
+            "{repo} PR #{} has the protected branch `{}` as its head and cannot be adopted",
+            pr.number,
+            pr.head_branch
         ));
     }
     if crate::drive::batch::is_batch_leftover(pr) {

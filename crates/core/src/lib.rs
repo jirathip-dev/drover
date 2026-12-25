@@ -4,7 +4,9 @@ pub mod bundle;
 mod check_runner;
 pub mod ci_guard;
 pub mod clean;
+pub mod cloud;
 pub mod config;
+mod config_file;
 pub mod db;
 mod disk;
 pub mod doctor;
@@ -37,6 +39,7 @@ mod schedule;
 mod scratch;
 pub mod self_update;
 pub mod service;
+mod serving;
 pub(crate) mod setup_runner;
 pub mod setup_scan;
 pub mod signal;
@@ -70,6 +73,7 @@ mod tests {
     mod body_gate;
     mod bundle;
     mod claims;
+    mod cloud_lanes;
     mod drive_concurrency;
     mod events_page;
     mod external_prs;
@@ -856,11 +860,11 @@ mod tests {
             mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
         ];
 
-        assert_eq!(crate::drive::match_pr_for_issue(4920, &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(4887, &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(5009, &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(4920, "staging", &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(4887, "staging", &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(5009, "staging", &prs), None);
         assert_eq!(
-            crate::drive::match_pr_for_issue(4901, &prs).map(|p| p.number),
+            crate::drive::match_pr_for_issue(4901, "staging", &prs).map(|p| p.number),
             Some(5099)
         );
     }
@@ -2184,13 +2188,13 @@ mod tests {
         fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
             self.inner.read_lane(name, lines)
         }
-        fn close_lane(&self, name: &str) -> Result<()> {
+        fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
             self.inner.close_lane(name)
         }
         fn stop_lane(&self, name: &str) -> Result<()> {
             self.inner.stop_lane(name)
         }
-        fn kill_lane(&self, name: &str) -> Result<()> {
+        fn kill_lane(&self, name: &str) -> Result<crate::shed::Closed> {
             self.inner.kill_lane(name)
         }
         fn send_lane(&self, name: &str, text: &str) -> Result<()> {

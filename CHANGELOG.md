@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Cloud lanes take no heavy build slot of this host, so they start while all slots are full. `max_in_flight` and Shed's
+  number of VMs limit them. A lane that falls back to this host waits for a slot first. After a failed start, a repo
+  tries no more VMs in that drive, and a full VM limit does not use up an issue's try. A VM that comes up after Drover
+  stopped waiting for it is closed. See
+  [cloud lanes](docs/configuration.md#cloud-lanes) (#331).
+- Impl lanes of listed repos can run on a throwaway cloud VM through Shed 0.4.0, with `[cloud]` in `drover.toml`. Drover
+  scans the prompt and the commits for private names first, falls back to this host when a VM does not start, and pushes
+  and opens the PR itself. Off by default. See [cloud lanes](docs/configuration.md#cloud-lanes) (#327).
 - Lanes now carry `model_name` beside `model`: the model's name on the agent's own menu, such as `Opus 5.6` for `opus`.
   It works the same for every provider and is left out when Shed gives no name. See
   [the API](docs/api.md#the-model-of-a-lane) (#375).
@@ -114,6 +122,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A PR whose head is `main`, `master`, `promote/*` or the integration branch can no longer be adopted by hand or through
+  an ask, and one already tracked is dropped. Drover never deletes these branches, also not after a merge on GitHub,
+  Forgejo or Azure DevOps (#203).
+- A repo on Anvil or Forgejo without a configured `check_cmd` no longer merges on a green status from someone else.
+  `drover/checks` must pass at the exact commit there too, so a gate the repo brings itself always runs. The `[law]` gate
+  list is now read from the PR's commit just before a merge, also when the issue has no worktree, and the merge waits when
+  the list cannot be read. See [law-list approval](docs/ratchet.md#law-list-approval-owner_approve) (#202).
+- A `github` or `azure` repo with its own `api_url` and no `token_file` no longer gets the owner's github.com or Azure
+  cloud login. The environment variables and `az` are used only for `api.github.com` and `dev.azure.com`. Another GitHub
+  server gets only the login `gh` holds for that server, and another Azure DevOps server needs a `token_file`. Without
+  one, Drover stops before it sends anything. It also refuses to send these tokens over `http://` to another machine, or
+  to a next page on another address. See [host logins](docs/configuration.md#host-logins) (#356).
+- A link committed to a branch can no longer lead Drover to a file outside the worktree when it reads or writes the PR body
+  or a lane's Claude settings (#327).
+- A pause or resume over stdio MCP now reaches the running server, and fails with a clear message if the server does not
+  confirm it. Any pause changes only that repo's `paused` value in `drover.toml`, so it no longer undoes newer edits.
+  Stdio tools such as `drover_drive` follow a pause made after their process started. Restart `drover serve` and open
+  agent sessions once after this update. See [stdio and a running server](docs/mcp.md#stdio-and-a-running-server) (#377).
 - A finished spike's findings are no longer lost. Drover reads the lane's messages whole, so a note is found when the lane
   wrote something before it, a note split by a tool call is joined again, and a long note keeps its end. A note over GitHub's
   comment limit is posted in parts. A note whose start is missing is posted as "cut off", never as "No answer reached".

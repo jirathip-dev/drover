@@ -806,7 +806,7 @@ impl LaneRunner for GatedReadLaneRunner {
         self.inner.read_lane(name, lines)
     }
 
-    fn close_lane(&self, name: &str) -> Result<()> {
+    fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
         self.inner.close_lane(name)
     }
 
@@ -1357,7 +1357,7 @@ impl LaneRunner for HookedListLaneRunner {
         self.inner.read_lane(name, lines)
     }
 
-    fn close_lane(&self, name: &str) -> Result<()> {
+    fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
         self.inner.close_lane(name)
     }
 

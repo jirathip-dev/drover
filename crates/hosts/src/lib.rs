@@ -7,6 +7,7 @@ pub mod fetch;
 pub mod forgejo;
 pub mod github;
 pub mod http;
+mod login;
 pub mod model;
 pub mod time;
 
@@ -235,6 +236,25 @@ mod tests {
                 let error = host.merge_pr(&target, &grant).err().context("the merge was believed")?;
                 assert!(error.is::<MergeDeferred>(), "{provider:?} HTTP {status}: {error:#}");
                 assert_eq!(seen.count("/7"), 1, "{provider:?} sent the merge again");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_deletes_its_head_branch_unless_it_is_protected() -> Result<()> {
+        let (mut target, grant) = merge_of(7, &"b".repeat(40))?;
+        for (branch, deleted) in [("drover/issue-12", 1), ("main", 0), ("master", 0), ("promote/abc", 0)] {
+            target.branch = branch.into();
+            for (provider, sign) in [
+                (ProviderKind::Github, "DELETE "),
+                (ProviderKind::Azure, r#""deleteSourceBranch":true"#),
+                (ProviderKind::Forgejo, r#""delete_branch_after_merge":true"#),
+            ] {
+                let (base, seen) = serve(|_| (200, r#"{"merged":true}"#.into()))?;
+                drop(host_at(provider, base)?.merge_pr(&target, &grant));
+                assert_eq!(seen.count("/7"), if provider == ProviderKind::Azure { 2 } else { 1 });
+                assert_eq!(seen.count(sign), deleted, "{provider:?} {branch}");
             }
         }
         Ok(())

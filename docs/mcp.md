@@ -19,6 +19,24 @@ event log under the caller's name.
 
 Pass `--config` before `mcp` if the config file is not the default.
 
+### stdio and a running server
+
+Each `drover mcp` is its own process beside `drover serve`, with the same database and config file.
+
+- **`drover_repo_pause` goes to the server.** While `drover serve` runs, it keeps its address in `.drover.toml.serve`
+  next to the config file and holds a lock on it. A stdio call finds the server there and sends it the change. It
+  succeeds only when the server confirms that the repo is paused or resumed. If the server does not answer, the call
+  fails. Check the server's status before you try again, because a late answer can still mean the change was made.
+- **Only the server of the same config file is asked.** A server refuses a pause that was meant for another file.
+- **Without a server**, the call changes the file, and the next `drover serve` starts with it.
+- **Every other tool runs in the stdio process.** Before each call it reads `paused` and the
+  [check runners](configuration.md#check-runners) from the file again, so `drover_drive` and `drover_jobs_run` start
+  nothing in a repo that was paused since the process started. If the file has a mistake, the tools that change
+  something fail until it is fixed. Other settings are the ones from when the process started.
+
+Restart `drover serve` and the agent sessions after an update to the first build that does this. A server from an older
+build cannot be found, and an older `drover mcp` still saves its whole old copy of the config.
+
 **Streamable HTTP**, for an agent anywhere `drover serve` is reachable. Every request needs a Bearer agent key;
 the actor is `mcp:<key name>`.
 
@@ -99,7 +117,7 @@ fails returns its error as text with `isError: true`.
 | `drover_issue_create` | no | **`repo`**, **`title`**, `body`, `labels`, `enqueue` | File an issue on the host, and queue it with `enqueue` |
 | `drover_prs_list` | yes | **`repo`**, `open` | Pull requests on the host; `open` defaults to `true` |
 | `drover_pr_diff` | yes | **`repo`**, **`pr`** | A pull request's unified diff |
-| `drover_repo_pause` | no | **`repo`**, **`paused`** | Pause or resume scheduling for a repo |
+| `drover_repo_pause` | no | **`repo`**, **`paused`** | Pause or resume scheduling for a repo. Over stdio, [the running server](#stdio-and-a-running-server) makes the change |
 | `drover_mirror_sync` | no | `repo` | Push the configured external mirrors after a leak check |
 | `drover_mirror_watch` | no | `repo` | Read GitHub Actions runs on mirrors, file a `nightly` bug for a red run, publish releases, raise [intake asks](configuration.md#issues-from-a-github-mirror) |
 | `drover_housekeep` | no | | Prune finished or idle issue worktrees and keep them under `worktree_budget_gb` |

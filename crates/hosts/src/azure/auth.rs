@@ -1,10 +1,13 @@
 use crate::http::b64_encode;
+use crate::login::{filled, token_host};
+use anyhow::{ensure, Result};
 use serde_json::Value;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AZURE_DEVOPS_RESOURCE: &str = "499b84ac-1321-427f-aa17-267ca6975798";
+const AZURE_API_HOST: &str = "dev.azure.com";
 const EARLY_SECS: i64 = 240;
 const ASK_AGAIN_SECS: i64 = 60;
 const UNKNOWN_LIFE_SECS: i64 = 600;
@@ -99,16 +102,24 @@ pub(super) enum AzureAuth {
 }
 
 impl AzureAuth {
-    pub(super) fn resolve(explicit: Option<&str>) -> Self {
-        let from_env = || {
-            let mut keys = ["AZURE_DEVOPS_EXT_PAT", "AZDO_PAT"].into_iter();
-            keys.find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
-        };
-        let given = explicit.map(str::to_string).filter(|t| !t.trim().is_empty());
-        match given.or_else(from_env) {
-            Some(pat) => Self::Pat(pat.trim().to_string()),
-            None => Self::Cli(Arc::clone(SHARED_LOGIN.get_or_init(|| Arc::new(CliLogin::new(ask_az))))),
+    pub(super) fn resolve(
+        api_base: &str,
+        explicit: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let host = token_host(api_base)?;
+        if let Some(pat) = filled(explicit.map(str::to_string)) {
+            return Ok(Self::Pat(pat));
         }
+        ensure!(
+            host == AZURE_API_HOST,
+            "no login for the Azure DevOps server {host}: set the repo's `token_file`"
+        );
+        let mut keys = ["AZURE_DEVOPS_EXT_PAT", "AZDO_PAT"].into_iter();
+        Ok(match keys.find_map(|key| filled(env(key))) {
+            Some(pat) => Self::Pat(pat),
+            None => Self::Cli(Arc::clone(SHARED_LOGIN.get_or_init(|| Arc::new(CliLogin::new(ask_az))))),
+        })
     }
 
     pub(super) fn header(&self, now: i64) -> Option<String> {

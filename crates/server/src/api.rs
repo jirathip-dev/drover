@@ -363,6 +363,7 @@ struct OpenFilter {
 struct RepoPauseBody {
     paused: bool,
     actor: Option<String>,
+    config: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -780,6 +781,9 @@ async fn repo_pause(
     Json(body): Json<RepoPauseBody>,
 ) -> JsonRes<drover_core::model::RepoStatus> {
     mut_req(&st, move |svc| {
+        if let Some(config) = &body.config {
+            svc.check_serves(config)?;
+        }
         svc.set_repo_paused(&repo, body.paused, actor_or(body.actor.as_deref(), "http"))
     })
     .await

@@ -1,11 +1,9 @@
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
+use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
 use crate::model::{AskRecord, HostPr};
-use crate::ratchet::invariants::{
-    diff_law_lists, law_ask_question, scan_law_gates_dir, short_digest, LAW_APPROVE_OPTION, LAW_ASK_KIND,
-    LAW_REJECT_OPTION,
-};
+use crate::ratchet::invariants::{law_ask_question, short_digest, LAW_APPROVE_OPTION, LAW_ASK_KIND, LAW_REJECT_OPTION};
 use crate::ratchet::store::{
     has_open_law_ask, latest_law_digest_at_head, law_approval, record_law_change, LawApproval,
 };
@@ -165,19 +163,6 @@ pub(crate) fn check_ci_file_edit_guard(
     )))
 }
 
-fn merge_base_sha(dir: &Path, integration: &str, head_sha: &str) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["merge-base", &format!("origin/{integration}"), head_sha])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!sha.is_empty()).then_some(sha)
-}
-
 fn ensure_law_ask(
     store: StoreAccess<'_>,
     repo: &str,
@@ -213,11 +198,11 @@ fn ensure_law_ask(
 
 pub(crate) fn ensure_law_digest_before_merge(
     store: StoreAccess<'_>,
-    cwd: Option<&Path>,
+    worktrees: &dyn WorktreeManager,
+    cfg: &RepoConfig,
     repo: &str,
     issue: u64,
     head_sha: &str,
-    integration: &str,
     actor: &str,
     opened_asks: &mut Vec<AskRecord>,
     actions: &mut Vec<String>,
@@ -231,16 +216,15 @@ pub(crate) fn ensure_law_digest_before_merge(
     {
         return Ok(None);
     }
-    let Some(dir) = cwd else {
-        return Ok(None);
-    };
-    let Some(base_sha) = merge_base_sha(dir, integration, head_sha) else {
-        return Ok(None);
-    };
-    let base_laws = crate::ratchet::lab::base_law_gates(dir, &base_sha);
-    let head_laws = scan_law_gates_dir(dir)?;
-    let Some(change) = diff_law_lists(&base_laws, &head_laws) else {
-        return Ok(None);
+    let change = match worktrees.law_list_change(repo, cfg, head_sha) {
+        Ok(Some(change)) => change,
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            return Ok(Some(cfg.scrub(&format!(
+                "merge held: cannot read the `[law]` gate list at {}: {err:#}",
+                short_digest(head_sha)
+            ))))
+        }
     };
     let opened_id = ensure_law_ask(store, repo, issue, &change, actor, opened_asks, actions)?;
     store.with(|s| {

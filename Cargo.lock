@@ -1587,9 +1587,9 @@ dependencies = [
 
 [[package]]
 name = "shed-client"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64ff422eb46b3696e504e60e9c5e2c8021c8f3ef3cf343dee7ad3c5ad037c886"
+checksum = "efee62ffd37213acd4026a40d99c1ae252382d9f9dd01e5068f246baa44ae07a"
 dependencies = [
  "serde",
  "serde_json",
@@ -1599,20 +1599,131 @@ dependencies = [
 
 [[package]]
 name = "shed-proto"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d429ec235dab26156e6af7bc94117136d12d14be1657f3641b537ecb71f26a19"
+checksum = "4d77ecba64ace90581122f5bb67bd1596fbcbf063860953336d8b67353a50d89"
 dependencies = [
  "serde",
  "serde_json",
+ "shed-proto-accounts",
+ "shed-proto-acp",
+ "shed-proto-agents",
+ "shed-proto-events",
+ "shed-proto-flow",
+ "shed-proto-machine",
+ "shed-proto-terminal",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-accounts"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c773af0962ba26c476e714488ce1e03e9d571b713abc23c60c4fffc132d6119d"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shed-proto-acp",
+ "shed-proto-flow",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-acp"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35c5222ba800fc60b8302695a8ea1fd966405720d4cb6aa9062d7afee71d5196"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-agents"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "652e42e5226ee8e75c6ea9ccf8dbf0e3ca19ba2194a52a318dcbd65dfc47edb6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shed-proto-accounts",
+ "shed-proto-acp",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-events"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc355dfbba4123a606ead3d15a42df9100617fbb5eaf9ae46f2b0d9a3a590ccf"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shed-proto-accounts",
+ "shed-proto-acp",
+ "shed-proto-flow",
+ "shed-proto-terminal",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-flow"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "813db8e8a2e0ff3e8a69ccb4f387ad6e1d700a9107661d5af853996793ed72d3"
+dependencies = [
+ "serde",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-machine"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c6464ae1cd41ede485f6ce2fdc98168577ed7e029197910f444647e3f1a37d9"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shed-proto-acp",
+ "shed-record",
+]
+
+[[package]]
+name = "shed-proto-terminal"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24b8c47c10cebec478aada8d039bd2dd15760964ffe43b129bb93bb8c2109c2e"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shed-proto-acp",
+ "shed-proto-flow",
+ "shed-record",
  "shed-tools",
 ]
 
 [[package]]
-name = "shed-tools"
-version = "0.3.3"
+name = "shed-record"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfc0df0107b3aaee09550d60e49285626456317a9aefbe79b234f0f373027c8"
+checksum = "a4e2f7fe9819b7af8b93e0f7e2b84a411d18ebc0a8c1b8180c79bb376477f785"
+dependencies = [
+ "serde",
+ "shed-record-derive",
+]
+
+[[package]]
+name = "shed-record-derive"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5160fb7327a0d76163f67a8bfd61883668c3b1d3b591f7912a1854a26cf326f2"
+
+[[package]]
+name = "shed-tools"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4eb802d134dcc6cbd6666c53b8ef04273b4cade9d0c0759dbcb3ef6d8dfabf87"
 dependencies = [
  "serde",
  "serde_json",

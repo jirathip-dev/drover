@@ -337,6 +337,7 @@ const COMMENTED_EVENT: &str = "rethink-commented";
 
 struct Filing<'a> {
     repo: &'a str,
+    integration: &'a str,
     store: &'a Mutex<Store>,
     host: &'a dyn RepoHost,
     issues: &'a [HostIssue],
@@ -347,7 +348,8 @@ struct Filing<'a> {
 
 impl Filing<'_> {
     fn busy(&self, n: u64) -> bool {
-        self.live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live()) || match_pr_for_issue(n, &self.prs).is_some()
+        self.live_lanes.iter().any(|l| l.issue == Some(n) && l.is_live())
+            || match_pr_for_issue(n, self.integration, &self.prs).is_some()
     }
 
     fn settle(
@@ -471,6 +473,7 @@ pub(crate) fn run(
     }
     let filing = Filing {
         repo,
+        integration: &cfg.integration,
         store,
         host,
         issues: &issues,

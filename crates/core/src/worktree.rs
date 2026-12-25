@@ -2,6 +2,7 @@ pub(crate) mod check_env;
 pub(crate) mod resolve;
 
 use crate::config::{ProviderKind, RepoConfig};
+use crate::model::is_forbidden_head_branch;
 use crate::process::Stopped;
 use anyhow::{anyhow, ensure, Context, Result};
 use resolve::{Merging, Prepared, Slot};
@@ -322,8 +323,15 @@ pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoC
     if remote_head(work_dir, repo_name, cfg, branch)?.is_none() {
         return Ok(());
     }
-    let bare = ensure_bare(work_dir, repo_name, cfg)?;
-    git_with_auth(cfg, &["push", "origin", "--delete", branch], Some(&bare))?;
+    push_delete(cfg, &ensure_bare(work_dir, repo_name, cfg)?, branch)
+}
+
+pub(crate) fn push_delete(cfg: &RepoConfig, bare: &Path, branch: &str) -> Result<()> {
+    if is_forbidden_head_branch(branch, &cfg.integration) {
+        anyhow::bail!("refused to delete protected branch `{branch}`");
+    }
+    let full = format!("refs/heads/{branch}");
+    git_with_auth(cfg, &["push", "origin", "--delete", &full], Some(bare))?;
     Ok(())
 }
 
@@ -371,8 +379,8 @@ pub(crate) fn ensure_job_worktree(
 
 fn configure_lane_hygiene(bare: &Path, wt: &Path) {
     let claude_dir = wt.join(".claude");
-    if std::fs::create_dir_all(&claude_dir).is_ok() {
-        let settings_path = claude_dir.join("settings.local.json");
+    let settings_path = claude_dir.join("settings.local.json");
+    if crate::git_push::is_plain_inside(wt, &settings_path) && std::fs::create_dir_all(&claude_dir).is_ok() {
         let mut obj = std::fs::read_to_string(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
@@ -730,6 +738,21 @@ pub(crate) fn changed_lines(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, 
     Ok(stat.lines().map(numstat_lines).fold(0, usize::saturating_add))
 }
 
+pub(crate) fn law_list_change(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    head: &str,
+) -> Result<Option<crate::ratchet::invariants::LawListChange>> {
+    ensure!(
+        head.parse::<drover_laws::merge::Sha>().is_ok(),
+        "invalid PR head `{head}`"
+    );
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let tip = format!("refs/remotes/origin/{}", cfg.integration);
+    crate::ratchet::lab::law_change_between(&bare, &tip, head)
+}
+
 fn numstat_lines(line: &str) -> usize {
     let mut cells = line.splitn(3, '\t');
     let mut count = || cells.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0);
@@ -906,7 +929,7 @@ pub(crate) fn update_prepared(cfg: &RepoConfig, update: &Prepared<'_>) -> Result
         head,
         stop,
     } = *update;
-    if crate::git_push::is_forbidden_head_branch(branch, &cfg.integration) {
+    if is_forbidden_head_branch(branch, &cfg.integration) {
         anyhow::bail!("refused to update forbidden head branch `{branch}`");
     }
     if stop() {
@@ -995,6 +1018,16 @@ mod hygiene_tests {
         ] {
             assert_eq!(exclude.lines().filter(|l| l.trim() == file).count(), 1, "{file}");
         }
+        let host_file = root.join("host.json");
+        std::fs::write(&host_file, "host only")?;
+        std::fs::remove_file(wt.join(".claude/settings.local.json"))?;
+        std::os::unix::fs::symlink(&host_file, wt.join(".claude/settings.local.json"))?;
+        configure_lane_hygiene(&bare, &wt);
+        assert_eq!(
+            std::fs::read_to_string(&host_file)?,
+            "host only",
+            "a committed link is not followed"
+        );
         drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
@@ -1115,6 +1148,42 @@ mod job_worktree_tests {
         let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
         assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
         drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn bug_202_the_law_list_is_read_from_the_commits_and_never_guessed() -> Result<()> {
+        let tmp = crate::scratch::ScratchDir::new("law-list")?;
+        let (src, work) = (tmp.join("src"), tmp.join("work"));
+        let gates = src.join(crate::ratchet::invariants::gates_dir());
+        std::fs::create_dir_all(&gates)?;
+        git(&src, &["init", "-q", "-b", "staging"])?;
+        let law = |file: &str, about: &str| std::fs::write(gates.join(file), format!("about = \"{about}\"\n[law]\n"));
+        law("a.toml", "one")?;
+        git(&src, &["add", "."])?;
+        commit(&src, "base")?;
+        git(&src, &["checkout", "-q", "-b", "drover/issue-9"])?;
+        let same = commit(&src, "no law change")?;
+        law("b.toml", "two")?;
+        git(&src, &["add", "."])?;
+        let head = commit(&src, "new law")?;
+        git(&src, &["checkout", "-q", "staging"])?;
+        law("c.toml", "three")?;
+        git(&src, &["add", "."])?;
+        commit(&src, "someone else's law")?;
+        let mut cfg = RepoConfig {
+            clone_url: Some(src.to_string_lossy().into_owned()),
+            ..RepoConfig::default()
+        };
+
+        assert_eq!(law_list_change(&work, "demo", &cfg, &same)?, None);
+        let change = law_list_change(&work, "demo", &cfg, &head)?.context("no change found")?;
+        assert_eq!((change.added, change.removed), (vec!["two".to_string()], Vec::new()));
+        for unreadable in ["--output=x", &"d".repeat(40)] {
+            assert!(law_list_change(&work, "demo", &cfg, unreadable).is_err());
+        }
+        cfg.integration = "gone".into();
+        assert!(law_list_change(&work, "demo", &cfg, &head).is_err());
         Ok(())
     }
 

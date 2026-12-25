@@ -269,33 +269,48 @@ struct Choices {
 struct Choice {
     #[serde(default)]
     check_runners: Vec<RunnerName>,
+    #[serde(default)]
+    paused: bool,
 }
 
-pub(crate) fn adopt(cfg: &Config, path: &Path) -> Result<Option<(Config, Vec<String>)>> {
+#[derive(Debug)]
+pub(crate) struct Adopted {
+    pub(crate) config: Config,
+    pub(crate) runners: Vec<String>,
+    pub(crate) paused: Vec<String>,
+}
+
+pub(crate) fn adopt(cfg: &Config, path: &Path) -> Result<Option<Adopted>> {
     if !path.try_exists()? {
         return Ok(None);
     }
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
-    let found: Choices = crate::config::parse_without_values(&raw).context("parsing the check runner settings")?;
+    let found: Choices =
+        crate::config::parse_without_values(&raw).context("parsing the pause and check runner settings")?;
     let shared = found.check_runner != cfg.check_runner;
     let choice = |name: &str| found.repo.get(name).map_or_else(Vec::new, |c| c.check_runners.clone());
-    let changed: Vec<String> = cfg
-        .repo
-        .iter()
-        .filter(|(name, r)| {
-            let new = choice(name);
-            new != r.check_runners || (shared && !new.is_empty())
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    if !shared && changed.is_empty() {
+    let named = |changed: &dyn Fn(&str, &RepoConfig) -> bool| -> Vec<String> {
+        let repos = cfg.repo.iter().filter(|(name, r)| changed(name, r));
+        repos.map(|(name, _)| name.clone()).collect()
+    };
+    let runners = named(&|name, r| {
+        let new = choice(name);
+        new != r.check_runners || (shared && !new.is_empty())
+    });
+    let paused = named(&|name, r| found.repo.get(name).is_some_and(|c| c.paused != r.paused));
+    if !shared && runners.is_empty() && paused.is_empty() {
         return Ok(None);
     }
-    let mut next = cfg.clone();
-    for (name, r) in &mut next.repo {
+    let mut config = cfg.clone();
+    for (name, r) in &mut config.repo {
         r.check_runners = choice(name);
+        r.paused = found.repo.get(name).map_or(r.paused, |c| c.paused);
     }
-    next.check_runner = found.check_runner;
-    validate(&next)?;
-    Ok(Some((next, changed)))
+    config.check_runner = found.check_runner;
+    validate(&config)?;
+    Ok(Some(Adopted {
+        config,
+        runners,
+        paused,
+    }))
 }

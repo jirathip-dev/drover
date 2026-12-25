@@ -2,6 +2,7 @@ use crate::cache::{monotonic_now, shared_cache, HostCache};
 use crate::http::{
     cached_read, guarded_read, is_rate_limited, rate_limit_wait, trim_err, HttpPool, HttpRequest, HttpResponse,
 };
+use crate::login::{ensure_same_origin, filled, process_env, token_host};
 use crate::model::{
     evaluate_check_runs, unconfirmed_merge, CheckRunInfo, CheckState, HostComment, HostConfig, HostIssue, HostPr,
     MergeDeferred, MergeRefused, PendingMerge,
@@ -11,9 +12,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use drover_laws::merge::MayMerge;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const OPEN_PRS_GRAPHQL: &str = r"
 query($owner: String!, $name: String!, $cursor: String) {
@@ -71,30 +73,73 @@ const MAX_PAGES: usize = 1000;
 const MAX_LISTED_FILES: usize = 3000;
 const COMMENT_MAX_BYTES: usize = 65_000;
 
-static GH_CLI_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+const GITHUB_API_HOST: &str = "api.github.com";
+const GH_TOKEN_VARS: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+const GH_ASK_AGAIN: Duration = Duration::from_mins(1);
 
-fn resolve_github_token(explicit: Option<&str>) -> Option<String> {
-    if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(tok.to_string());
+type GhLogins = BTreeMap<String, (Instant, Option<String>)>;
+
+static GH_LOGINS: Mutex<GhLogins> = Mutex::new(BTreeMap::new());
+
+fn gh_token_command(host: &str) -> Command {
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token"]).arg(format!("--hostname={host}"));
+    for key in GH_TOKEN_VARS {
+        cmd.env_remove(key);
     }
-    for env_key in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    cmd
+}
+
+fn gh_login(host: &str) -> Option<String> {
+    let mut logins = GH_LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((asked, token)) = logins.get(host) {
+        if token.is_some() || asked.elapsed() < GH_ASK_AGAIN {
+            return token.clone();
         }
     }
-    GH_CLI_TOKEN
-        .get_or_init(|| {
-            let out = Command::new("gh").args(["auth", "token"]).output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!tok.is_empty()).then_some(tok)
-        })
-        .clone()
+    let out = gh_token_command(host).output().ok().filter(|out| out.status.success());
+    let token = filled(out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()));
+    logins.insert(host.to_string(), (Instant::now(), token.clone()));
+    token
+}
+
+fn gh_host(api_host: &str) -> Option<&str> {
+    if api_host == GITHUB_API_HOST {
+        return Some("github.com");
+    }
+    if api_host == "github.com" || api_host.ends_with(".github.com") {
+        return None;
+    }
+    let tenant = api_host.strip_prefix("api.").filter(|h| h.ends_with(".ghe.com"));
+    Some(tenant.unwrap_or(api_host))
+}
+
+fn resolve_github_token(
+    api_base: &str,
+    explicit: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+    gh: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>> {
+    let host = token_host(api_base)?;
+    if let Some(token) = filled(explicit.map(str::to_string)) {
+        return Ok(Some(token));
+    }
+    let from_gh = || gh_host(&host).and_then(gh);
+    if host == GITHUB_API_HOST {
+        let from_env = ["GITHUB_TOKEN", "GH_TOKEN"]
+            .into_iter()
+            .find_map(|key| filled(env(key)));
+        return Ok(from_env.or_else(from_gh));
+    }
+    let token = from_gh().with_context(|| {
+        format!("no login for the GitHub server {host}: set the repo's `token_file`, or log `gh` in to that server")
+    })?;
+    Ok(Some(token))
 }
 
 pub struct GithubHost {
@@ -111,6 +156,14 @@ pub struct GithubHost {
 
 impl GithubHost {
     pub fn from_config(cfg: &HostConfig) -> Result<Self> {
+        Self::with_logins(cfg, process_env, gh_login)
+    }
+
+    fn with_logins(
+        cfg: &HostConfig,
+        env: impl Fn(&str) -> Option<String>,
+        gh: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         let (owner, repo) = cfg
             .slug
             .split_once('/')
@@ -122,13 +175,14 @@ impl GithubHost {
             .unwrap_or("https://api.github.com")
             .trim_end_matches('/')
             .to_string();
+        let token = resolve_github_token(&api_base, cfg.token.as_deref(), env, gh)?;
         Ok(Self {
             api_base,
             web_base: cfg.web_base.clone(),
             slug: cfg.slug.clone(),
             owner: owner.to_string(),
             repo: repo.to_string(),
-            token: resolve_github_token(cfg.token.as_deref()),
+            token,
             cache: shared_cache(&cfg.cache_key()),
             poll_ttl: Duration::from_secs(cfg.poll_ttl_secs.max(1)),
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
@@ -146,22 +200,22 @@ impl GithubHost {
         req
     }
 
+    fn url(&self, path: &str) -> Result<String> {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            ensure_same_origin(&self.api_base, path)?;
+            return Ok(path.to_string());
+        }
+        Ok(format!("{}{path}", self.api_base))
+    }
+
     fn rest_get_cached(&self, path: &str, accept: &str) -> Result<String> {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            format!("{}{path}", self.api_base)
-        };
+        let url = self.url(path)?;
         let req = self.apply_headers(HttpRequest::get(url), accept);
         HttpPool::shared()?.cached_get(&self.cache, &format!("GET:{accept}:{path}"), req, self.poll_ttl)
     }
 
     fn send(&self, method: &str, path: &str, body: Option<&Value>, accept: &str) -> Result<HttpResponse> {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            format!("{}{path}", self.api_base)
-        };
+        let url = self.url(path)?;
         let payload = body.map(serde_json::to_string).transpose()?;
         let mut req = self.apply_headers(HttpRequest::with_method(method, url, payload), accept);
         if body.is_some() {
@@ -692,7 +746,7 @@ impl RepoHost for GithubHost {
                 let why = anyhow!("HTTP {status}: {}", trim_err(&body));
                 return Err(unconfirmed_merge("GitHub", pr_number, &why));
             }
-            if !target.branch.is_empty() && !drover_laws::merge::is_main(target.branch.as_bytes()) {
+            if target.may_delete_branch() {
                 drop(self.rest_write(
                     "DELETE",
                     &format!("/repos/{}/git/refs/heads/{}", self.slug, target.branch),
@@ -1089,6 +1143,114 @@ mod tests {
         })?;
         host.cache = Arc::new(HostCache::new());
         Ok(host)
+    }
+
+    fn no_token(api_url: Option<&str>) -> HostConfig {
+        HostConfig {
+            provider: ProviderKind::Github,
+            slug: "o/logins".into(),
+            api_url: api_url.map(str::to_string),
+            web_base: "https://github.com/o/logins".into(),
+            token: None,
+            poll_ttl_secs: 60,
+            timeout_secs: 5,
+        }
+    }
+
+    fn github_com_env(key: &str) -> Option<String> {
+        GH_TOKEN_VARS.contains(&key).then(|| "env-login".to_string())
+    }
+
+    fn github_com_gh(host: &str) -> Option<String> {
+        (host == "github.com").then(|| "gh-login".to_string())
+    }
+
+    #[test]
+    fn a_custom_server_never_gets_the_login_for_github_com() -> Result<()> {
+        let (base, seen) = serve(|_| (200, "[]".into()))?;
+        for url in [
+            base.as_str(),
+            "https://ghe.example.com/api/v3",
+            "https://api.github.com.evil.example",
+            "https://api.github.com@evil.example",
+            "https://uploads.github.com",
+            "https://github.com",
+        ] {
+            let built = GithubHost::with_logins(&no_token(Some(url)), github_com_env, github_com_gh);
+            let error = built.err().with_context(|| format!("{url} got a login"))?;
+            assert!(error.to_string().contains("token_file"), "{url}: {error:#}");
+        }
+        assert_eq!(seen.count(""), 0, "nothing was sent");
+
+        let own = |host: &str| (host == "127.0.0.1").then(|| "own-login".to_string());
+        GithubHost::with_logins(&no_token(Some(&base)), github_com_env, own)?.list_all_prs()?;
+        assert_eq!((seen.count(""), seen.count("Bearer own-login")), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn github_com_still_uses_the_environment_and_then_gh() -> Result<()> {
+        let none = |_: &str| None;
+        for url in [None, Some("https://api.github.com/"), Some("https://API.github.com")] {
+            let cfg = no_token(url);
+            let token = |host: GithubHost| host.token;
+            let from_env = GithubHost::with_logins(&cfg, github_com_env, github_com_gh).map(token)?;
+            assert_eq!(from_env.as_deref(), Some("env-login"));
+            let from_gh = GithubHost::with_logins(&cfg, none, github_com_gh).map(token)?;
+            assert_eq!(from_gh.as_deref(), Some("gh-login"));
+            assert_eq!(GithubHost::with_logins(&cfg, none, none).map(token)?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_token_file_works_on_a_custom_server_but_not_in_clear_text() -> Result<()> {
+        let (base, seen) = serve(|_| (200, "[]".into()))?;
+        let with_file = |url: &str| {
+            let mut cfg = no_token(Some(url));
+            cfg.token = Some(" file-token\n".into());
+            GithubHost::with_logins(&cfg, github_com_env, github_com_gh)
+        };
+        with_file(&base)?.list_all_prs()?;
+        assert_eq!(seen.count("Bearer file-token"), 1);
+        assert_eq!(
+            with_file("https://ghe.example.com/api/v3")?.token.as_deref(),
+            Some("file-token")
+        );
+        for url in ["http://ghe.example.com/api/v3", "http://api.github.com"] {
+            let error = with_file(url).err().context("a token would cross the network")?;
+            assert!(error.to_string().contains("https://"), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_next_page_on_another_server_gets_no_token() -> Result<()> {
+        let (other, seen) = serve(|_| (200, "[]".into()))?;
+        let host = host("http://127.0.0.1:1")?;
+        assert!(host.rest_read("GET", &format!("{other}/issues?page=2"), None).is_err());
+        assert!(host.rest_get_cached(&format!("{other}/issues"), "a/b").is_err());
+        assert_eq!(seen.count(""), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gh_is_asked_for_one_server_and_ignores_token_variables() {
+        for (api, want) in [
+            ("api.github.com", Some("github.com")),
+            ("ghe.example.com", Some("ghe.example.com")),
+            ("api.acme.ghe.com", Some("acme.ghe.com")),
+            ("api.example.com", Some("api.example.com")),
+            ("gist.github.com", None),
+        ] {
+            assert_eq!(gh_host(api), want);
+        }
+        let cmd = gh_token_command("ghe.example.com");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["auth", "token", "--hostname=ghe.example.com"]);
+        for key in GH_TOKEN_VARS {
+            assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()), "{key}");
+        }
     }
 
     fn gql_prs(more_checks: bool) -> String {

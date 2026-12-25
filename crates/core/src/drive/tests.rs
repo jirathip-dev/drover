@@ -54,7 +54,7 @@ fn unowned_pr(title: &str) -> HostPr {
 }
 
 fn title_matches(title: &str) -> bool {
-    match_pr_for_issue(12, &[unowned_pr(title)]).is_some()
+    match_pr_for_issue(12, "staging", &[unowned_pr(title)]).is_some()
 }
 
 #[test]
@@ -143,8 +143,9 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
             let lanes = FakeLaneRunner::new();
             let store = Store::open_memory()?;
             let ctx = lane_ctx(&cfg, &lanes, &store);
-            ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), false)?;
-            ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), true)?;
+            let issue = &mut entry(IssueStage::Queued);
+            ctx.spawn(issue, "impl", PathBuf::from("/tmp"), "build".into(), None, false)?;
+            ctx.spawn(issue, "review", PathBuf::from("/tmp"), "review".into(), None, true)?;
             let spawned = lanes.with_state(|s| s.spawned.clone())?;
             let impl_effort = spawned.first().and_then(|sp| sp.effort.clone());
             let review_effort = spawned.get(1).and_then(|sp| sp.effort.clone());
@@ -252,6 +253,7 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         store: crate::db::StoreAccess::Direct(&store),
         accounts: LaneAccounts::default(),
         slots: None,
+        cloud: false,
         trusted_authors: &[],
     };
     let text = ctx.conventions("impl", &root);
@@ -533,13 +535,13 @@ fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
 fn match_pr_for_issue_and_closing_issues_edges() {
     let mut closed = unowned_pr("Fix #12");
     closed.state = "closed".into();
-    assert!(match_pr_for_issue(12, &[closed]).is_none());
+    assert!(match_pr_for_issue(12, "staging", &[closed]).is_none());
 
     let mut fork = unowned_pr("Fix #12");
     fork.same_repo = false;
-    assert!(match_pr_for_issue(12, &[fork]).is_none());
+    assert!(match_pr_for_issue(12, "staging", &[fork]).is_none());
 
-    assert!(match_pr_for_issue(12, &[unowned_pr("Fix #12")]).is_some());
+    assert!(match_pr_for_issue(12, "staging", &[unowned_pr("Fix #12")]).is_some());
 
     assert_eq!(super::closing_issues("fixes#12"), Vec::<u64>::new());
     assert_eq!(super::closing_issues("fixes 12"), Vec::<u64>::new());
@@ -974,6 +976,7 @@ fn lane_ctx<'a>(
         store: crate::db::StoreAccess::Direct(store),
         accounts: crate::liveness::LaneAccounts::default(),
         slots: None,
+        cloud: false,
         trusted_authors: &[],
     }
 }
@@ -1303,8 +1306,9 @@ fn sync_matched_pr_metadata_invalidation_rules() {
 fn harvest_tail_lines_kind_and_verify_har_triggers() {
     use crate::model::LaneInfo;
 
-    assert_eq!(super::harvest_tail_lines(IssueStage::Design), 400);
-    assert_eq!(super::harvest_tail_lines(IssueStage::Impl), 120);
+    assert_eq!(super::harvest_tail_lines(IssueStage::Design, false), 400);
+    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, false), 120);
+    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, true), 400);
     assert_eq!(super::harvest_kind(IssueStage::Spike, true), super::HarvestKind::Spike);
     assert_eq!(super::harvest_kind(IssueStage::Spike, false), super::HarvestKind::Other);
     assert_eq!(
@@ -1885,6 +1889,7 @@ fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result
             role,
             cwd,
             prompt: "p".into(),
+            cloud_prompt: None,
             reviewer: false,
             actor: "t",
         };
@@ -2141,16 +2146,15 @@ fn a_held_public_finding_is_reported_and_asked_once() -> anyhow::Result<()> {
 
 #[test]
 fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
-    let mut main_pr = unowned_pr("Fixes #12");
-    main_pr.head_branch = "main".into();
-    assert!(match_pr_for_issue(12, &[main_pr.clone()]).is_none());
-
-    let mut master_pr = unowned_pr("Fixes #12");
-    master_pr.head_branch = "master".into();
-    assert!(match_pr_for_issue(12, &[master_pr]).is_none());
-
-    let mut staging_pr = unowned_pr("Fixes #12");
-    staging_pr.head_branch = "staging".into();
+    let from = |head: &str| HostPr {
+        head_branch: head.into(),
+        body: "Closes #12".into(),
+        ..unowned_pr("Fix #12")
+    };
+    let heads = ["main", "master", "staging", "promote/abc"];
+    for head in heads {
+        assert!(match_pr_for_issue(12, "staging", &[from(head)]).is_none(), "{head}");
+    }
     let entry = crate::model::QueueEntry {
         repo: "demo".into(),
         issue: 12,
@@ -2177,10 +2181,15 @@ fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
         bundle: None,
     };
     let cfg = crate::config::RepoConfig::default();
+    let adopted = |head: &str| super::auto_adopt_candidates(&entry, &cfg, &[from(head)], &[]).len();
     assert_eq!(
-        super::auto_adopt_candidates(&entry, &cfg, &[main_pr, staging_pr], &[]).len(),
-        0
+        adopted("fix/gadget"),
+        1,
+        "the PR differs from an adoptable one only in its head"
     );
+    for head in heads {
+        assert_eq!(adopted(head), 0, "{head}");
+    }
 }
 
 fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
@@ -2240,6 +2249,43 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
         super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
         crate::model::CheckState::Pass
     );
+    Ok(())
+}
+
+#[test]
+fn bug_202_only_drover_checks_can_pass_a_repo_without_a_configured_check_cmd() -> anyhow::Result<()> {
+    use crate::host::RepoHost;
+    use crate::model::CheckState::{Fail, None as Unchecked, Pass, Pending};
+    let host = FakeHost::new();
+    let pr = host.create_pr("Fix #12", "Fixes #12", "drover/issue-12", "staging")?;
+    let wt = StubWt(std::collections::HashMap::new());
+    let run = |name: &str, state| crate::model::CheckRunInfo {
+        state,
+        ..check_run_pass(name)
+    };
+    for provider in [crate::config::ProviderKind::Anvil, crate::config::ProviderKind::Forgejo] {
+        let cfg = crate::config::RepoConfig {
+            provider,
+            check_cmd: None,
+            ..crate::config::RepoConfig::default()
+        };
+        for (own, foreign, want) in [
+            (Unchecked, Pass, Unchecked),
+            (Unchecked, Pending, Unchecked),
+            (Unchecked, Fail, Fail),
+            (Pending, Pass, Pending),
+            (Fail, Pass, Fail),
+            (Pass, Pending, Pending),
+            (Pass, Fail, Fail),
+            (Pass, Pass, Pass),
+        ] {
+            let mut runs = vec![run("foreign/ci", foreign)];
+            runs.extend((own != Unchecked).then(|| run("drover/checks", own)));
+            host.with_state(|s| s.check_runs.insert(pr.head_sha.clone(), runs))?;
+            let got = super::pr_body::status(&cfg, &host, &wt, &entry(IssueStage::Checking), &pr, false);
+            assert_eq!(got, want, "own {own:?}, foreign {foreign:?}");
+        }
+    }
     Ok(())
 }
 

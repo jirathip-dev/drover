@@ -51,6 +51,21 @@ fn members(rig: &Rig) -> Result<Vec<u64>> {
     Ok(active.flat_map(|b| b.members.iter().map(|m| m.issue)).collect())
 }
 
+#[test]
+fn a_reviewed_pr_with_a_recorded_leak_joins_no_batch() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let clean = [rig.reviewed("one.txt", "\n")?, rig.reviewed("two.txt", "\n")?];
+    let leaking = rig.reviewed("three.txt", "\n")?;
+    rig.svc()?.with_store(|s| {
+        let mut e = s.queue_get("demo", leaking)?.ok_or_else(|| anyhow!("no entry"))?;
+        e.workflow.notes.insert("leak_scan".into(), "1 private name".into());
+        s.queue_upsert(&e)
+    })?;
+    rig.drive()?;
+    assert_eq!(members(&rig)?, clean, "{:?}", rig.kinds()?);
+    Ok(())
+}
+
 fn code_prs_share_a_batch(anchor: &str, ext: &str) -> Result<()> {
     let rig = Rig::new(Some(4), GATE)?;
     seed(&rig, &[(anchor, "{}\n")])?;

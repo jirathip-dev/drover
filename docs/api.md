@@ -67,6 +67,18 @@ To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for
   effect. `code` is `conflict`, `law`, `ci_edit`, `ratchet`, `failed_check` or `error`
   ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
 
+## Where a lane runs
+
+A lane on a throwaway cloud VM has `"cloud": true` in `GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool
+`drover_lanes_list`. The field is left out for a lane on this host. The `spawn-impl` event of a cloud lane has it too, and
+`cloud-fallback` (`lane`, `reason`) says why a lane that could have gone to a VM runs here. It has `waiting` too if the
+lane first waits for a heavy build slot of this host. An issue that waits because all VMs are in use gets no event, only
+the `waiting` text `cloud VMs and heavy build slots busy`. `cloud-unclosed` (`lane`,
+`note`) says that a cloud lane's commits are not confirmed to be back yet. `left_behind` in a `lane-ended` or `lane-killed`
+event is Shed's note on what a closed cloud lane left behind. `cloud-late-closed` (`lane`, `note`) says that a VM came up
+after Drover stopped waiting for it, and that its unused lane was closed. See
+[cloud lanes](configuration.md#cloud-lanes).
+
 ## The model of a lane
 
 `GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool `drover_lanes_list` give each lane's model twice:

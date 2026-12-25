@@ -1,18 +1,11 @@
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
-use crate::model::HostPr;
+use crate::model::{is_forbidden_head_branch, HostPr};
 use crate::worktree::{git_with_auth, FETCH_BRANCHES};
 use anyhow::{bail, ensure, Context, Result};
-use drover_laws::merge::is_main;
 use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use std::path::Path;
 use std::process::Command;
-
-#[must_use]
-pub(crate) fn is_forbidden_head_branch(branch: &str, integration: &str) -> bool {
-    let trimmed = branch.trim();
-    trimmed.is_empty() || is_main(trimmed.as_bytes()) || trimmed == integration || trimmed.starts_with("promote/")
-}
 
 #[derive(Debug)]
 pub(crate) enum PushOutcome {
@@ -77,6 +70,16 @@ fn scan_past_integration(cwd: &Path, cfg: &RepoConfig, branch: &str, tip: &str) 
         vec![tip, "--not", &own, "--remotes=origin"]
     };
     scan_commits(cwd, &revs, &cfg.private_names)
+}
+
+pub(crate) fn scan_branch(cwd: &Path, cfg: &RepoConfig, branch: &str) -> Result<ScanReport> {
+    drop(git_with_auth(cfg, &["fetch", "origin", FETCH_BRANCHES], Some(cwd)));
+    let here = scan_past_integration(cwd, cfg, branch, "HEAD")?;
+    let published = format!("refs/remotes/origin/{branch}");
+    if here.is_clean() && ref_exists(cwd, &published) {
+        return scan_past_integration(cwd, cfg, branch, &published);
+    }
+    Ok(here)
 }
 
 fn lease_for_rewrite(cwd: &Path, branch: &str, head_sha: &str) -> Result<Option<String>> {
@@ -188,18 +191,36 @@ fn pr_title(issue_title: Option<&str>, issue_number: u64) -> String {
     given.map_or_else(|| format!("Issue #{issue_number}"), ToString::to_string)
 }
 
+pub(crate) fn folder_stays_inside(cwd: &Path, file: &Path) -> bool {
+    let nearest = file.ancestors().skip(1).find(|p| p.symlink_metadata().is_ok());
+    let folder = nearest.and_then(|p| p.canonicalize().ok());
+    let root = cwd.canonicalize().ok();
+    folder.zip(root).is_some_and(|(folder, root)| folder.starts_with(root))
+}
+
+pub(crate) fn is_plain_inside(cwd: &Path, file: &Path) -> bool {
+    folder_stays_inside(cwd, file) && !file.is_symlink()
+}
+
+pub(crate) fn bare_pr_body(issue_number: u64) -> String {
+    format!("Fixes #{issue_number}")
+}
+
 fn build_pr_body(cwd: &Path, issue_number: u64) -> String {
     let candidate = cwd.join(crate::needs::path(crate::needs::Need::PrBody));
-    if let Ok(raw) = std::fs::read_to_string(&candidate) {
+    if let Some(raw) = is_plain_inside(cwd, &candidate)
+        .then(|| std::fs::read_to_string(&candidate).ok())
+        .flatten()
+    {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             if trimmed.contains(&format!("#{issue_number}")) {
                 return trimmed.to_string();
             }
-            return format!("Fixes #{issue_number}\n\n{trimmed}");
+            return format!("{}\n\n{trimmed}", bare_pr_body(issue_number));
         }
     }
-    format!("Fixes #{issue_number}")
+    bare_pr_body(issue_number)
 }
 
 #[cfg(test)]

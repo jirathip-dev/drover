@@ -189,6 +189,8 @@ brand-new ask was inserted.
 
 - `WorktreeManager::heads_merge_cleanly` — Return true only when these exact commits are known to merge cleanly without touching a checkout.
 
+- `WorktreeManager::law_list_change` — `[law]` gate list diff between the merge base and commit `head`, read from the commits and not from a checkout. An error holds the merge. Default: no change, for test managers without git.
+
 **`WorktreeManager::ratchet_lab`**
 
 The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.
@@ -621,6 +623,13 @@ Query-only connection for read-only endpoints so they never contend with `store`
 
 - `DroverService::status_projection` — Materialized CQRS read projection for `status_with_done_hours`, invalidated by store/config/PR generations.
 
+**`DroverService::set_repo_paused`**
+
+The lease in `.<config>.serve` decides who makes the change. A server holds it exclusively, and a process that found no
+server holds it shared until the file is saved. A starting server therefore waits for that save and reads the file again
+before it gives its address. A pause sent to a server names the config file, so an old address that now belongs to
+another server is refused. Success is reported only for an answer that shows the repo in the wanted state.
+
 **`DroverService::cached_vapid_key`**
 
 In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
@@ -692,7 +701,8 @@ question in the issue body, with no gates, review or PR. `timebox_secs` override
 Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
 
 Refuses closed/merged PRs, fork or unverified head-repository PRs, spike branches, PRs linked to a different
-issue, and PRs whose `base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
+issue, PRs whose head is a protected branch (`main`, `master`, the `integration` branch or `promote/*`), and PRs whose
+`base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
 
 **`amend`**
 
@@ -779,6 +789,18 @@ completes, errors, panics, or is never called).
   the configured arguments, so a command that only mentions them holds the lane. If the tree cannot be read, a lane
   whose note does not name an MCP server is held. The stall watch does not nudge it meanwhile: a new prompt makes
   Shed count the running process as the agent's own and stop reporting it.
+
+- `LaneRunner::spawn_cloud_lane` — Starts a lane on a throwaway cloud VM through Shed, with Shed's own fallback off, so
+  the caller starts a local lane with its usual prompt, account and environment. It never replaces a live lane: if the
+  VM is ready only after the wait ended, Shed finds the name taken and deletes the VM. If no lane took the name, the VM's
+  lane comes up under it after the error, without a prompt, so the caller must look for it and close it. Closing a cloud lane waits up to 3 minutes, because Shed first copies the commits back.
+
+- `LaneRunner::close_lane` and `LaneRunner::kill_lane` — For a cloud lane, an error means that Shed has not confirmed
+  the copy of its commits: the lane is still there and the caller tries again. `Closed` with `partial` means that the
+  lane is gone and its branch may lack commits, so the caller must not treat the branch as finished. `unfinished` means
+  that the commits are back but the agent did not end its last turn by itself (a kill, a usage limit, an expired login),
+  so they are no finished result either. `gone` means that Shed no longer had the lane, so nothing is known about its
+  commits. `note` is Shed's own text.
 
 - `LaneRunner::accounts` — `provider`'s accounts as Shed lists them (`shed account ls`), in Shed's order.
 

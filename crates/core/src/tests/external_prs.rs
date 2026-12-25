@@ -630,6 +630,54 @@ fn queue_add_from_pr_adopts_open_pr_and_refuses_invalid_cases() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_pr_from_a_protected_branch_is_never_adopted_or_worked_on() -> Result<()> {
+    for head in ["main", "master", "promote/abc"] {
+        let (svc, host, _, worktrees) = harness(ProviderKind::Anvil, "demo")?;
+        let issue = host.create_issue("Fix gadget", "", &[])?.number;
+        svc.queue_add("demo", issue, "owner")?;
+        let pr = host.create_pr("Sync", &format!("Closes #{issue}"), head, "staging")?;
+        let refused = svc.queue_add_from_pr("demo", issue, pr.number, "cli").err();
+        assert!(
+            refused.is_some_and(|e| e.to_string().contains("protected branch")),
+            "{head} was adopted by hand"
+        );
+        let _ = svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(find_queue_entry(&svc, issue)?.pr_number, None, "{head}");
+        let own = ("demo".to_string(), issue, format!("drover/issue-{issue}"));
+        assert_eq!(worktrees.prepared_branches(), vec![own], "{head}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tracked_pr_from_a_protected_branch_is_dropped() -> Result<()> {
+    let (svc, host, _, worktrees) = harness(ProviderKind::Anvil, "demo")?;
+    let issue = host.create_issue("Fix gadget", "", &[])?.number;
+    let pr = host.create_pr("Sync", &format!("Closes #{issue}"), "old/head", "staging")?;
+    svc.queue_add_from_pr("demo", issue, pr.number, "cli")?;
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr.number) {
+            p.head_branch = "main".into();
+        }
+    })?;
+    let mut actions = Vec::new();
+    for _ in 0..3 {
+        actions.extend(svc.drive_now(Some("demo"), "test")?.into_iter().flat_map(|r| r.actions));
+    }
+    let dropped = actions
+        .iter()
+        .filter(|a| a.contains("its head `main` is a protected branch"));
+    assert_eq!(dropped.count(), 1, "{actions:?}");
+    let entry = find_queue_entry(&svc, issue)?;
+    assert_eq!((entry.pr_number, entry.workflow.pr_head_branch), (None, None));
+    assert!(worktrees
+        .prepared_branches()
+        .iter()
+        .all(|(_, _, branch)| branch != "main"));
+    Ok(())
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -991,6 +1039,15 @@ fn pr_adopt_ask_rejects_unoffered_and_invalid_live_prs() -> Result<()> {
     host.with_state(|s| {
         if let Some(p) = s.prs.get_mut(&pr_a) {
             p.base_branch = "staging".into();
+            p.head_branch = "main".into();
+        }
+    })?;
+    let head_err = svc.answer_ask(&ask_id, "1", "owner").err();
+    assert!(head_err.is_some_and(|e| e.to_string().contains("protected branch")));
+
+    host.with_state(|s| {
+        if let Some(p) = s.prs.get_mut(&pr_a) {
+            p.head_branch = "t3/try-a".into();
             p.same_repo = false;
         }
     })?;

@@ -49,6 +49,7 @@ Drover state, and nothing depends on the machine afterwards: if it is lost, the 
 the machines, transport and spend. Drover starts one process and reads three files.
 
 Keep it that way. A change that gives a remote machine an agent, a Drover command or a token needs a new decision.
+[Cloud lanes](cloud-lanes.md) are that decision for agents. Check runners themselves are unchanged.
 
 ## Next slice: hosted runners
 

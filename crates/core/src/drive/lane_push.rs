@@ -2,7 +2,7 @@ use super::{pr_body, pr_branch, DriveReport, LaneCtx, PrSnapshot, WorktreeManage
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, PendingDriveAsk, Store};
 use crate::flow::{fix_or_escalate, FlowAction, IssueFacts};
-use crate::git_push::{scan_and_push_branch, PrStep, PushOutcome};
+use crate::git_push::{bare_pr_body, scan_and_push_branch, scan_branch, PrStep, PushOutcome};
 use crate::host::RepoHost;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry};
 use anyhow::Result;
@@ -15,7 +15,7 @@ pub(super) fn has_leak(entry: &QueueEntry) -> bool {
     entry.workflow.notes.contains_key(LEAK_NOTE)
 }
 
-pub(super) fn fix_leak(cfg: &RepoConfig, facts: &IssueFacts, action: FlowAction) -> FlowAction {
+pub(super) fn fix_leak(facts: &IssueFacts, action: FlowAction) -> FlowAction {
     let goes_on = matches!(
         action,
         FlowAction::RunChecks { .. }
@@ -25,7 +25,7 @@ pub(super) fn fix_leak(cfg: &RepoConfig, facts: &IssueFacts, action: FlowAction)
             | FlowAction::Merge { .. }
     );
     match &facts.pr {
-        Some(pr) if goes_on && cfg.drover_pushes() && has_leak(&facts.entry) => {
+        Some(pr) if goes_on && has_leak(&facts.entry) => {
             let reason = "the leak scan found text that must leave the branch history".into();
             fix_or_escalate(facts, pr, reason, "has leaked text in its commits")
         }
@@ -33,7 +33,13 @@ pub(super) fn fix_leak(cfg: &RepoConfig, facts: &IssueFacts, action: FlowAction)
     }
 }
 
-pub(super) fn leak_section(entry: &QueueEntry, integration: &str) -> String {
+pub(super) fn leak_section(entry: &QueueEntry, cfg: &RepoConfig) -> String {
+    let integration = &cfg.integration;
+    let replace = if cfg.drover_pushes() {
+        "Drover replaces the pushed branch, if there is one."
+    } else {
+        "If the branch is already pushed, replace it with `git push --force-with-lease`."
+    };
     let pr_body = crate::needs::path(crate::needs::Need::PrBody);
     entry.workflow.notes.get(LEAK_NOTE).map_or_default(|found| {
         format!(
@@ -41,7 +47,7 @@ pub(super) fn leak_section(entry: &QueueEntry, integration: &str) -> String {
              Drover will not go on with this branch: {found}\n\
              The scan reads every commit that is not on `origin/{integration}`, so removing the text in a new commit is \
              not enough. Rewrite those commits: `git reset --soft $(git merge-base HEAD origin/{integration})`, then \
-             commit again. Drover replaces the pushed branch, if there is one. No file, file name, commit message or \
+             commit again. {replace} No file, file name, commit message or \
              `{pr_body}` may contain the leaked text. `[hidden]` stands for the leaked part of a file name.\n"
         )
     })
@@ -59,6 +65,10 @@ pub(super) struct LanePush<'a> {
 }
 
 impl LanePush<'_> {
+    fn pushes(&self, entry: &QueueEntry) -> bool {
+        self.ctx.cfg.drover_pushes() || entry.workflow.cloud_lane
+    }
+
     fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
         let line = format!("{}#{}: {what}", self.ctx.repo_name, entry.issue);
         report.actions.push(line);
@@ -93,6 +103,13 @@ impl LanePush<'_> {
                 let opened = pr.as_ref().map_or_default(|p| format!(" and opened PR #{}", p.number));
                 self.say(entry, report, &format!("pushed `{branch}` ({head_sha}){opened}"));
                 if let Some(pr) = pr.take() {
+                    if entry.workflow.cloud_lane && pr.body.trim() == bare_pr_body(entry.issue) {
+                        let bare = format!(
+                            "the cloud lane gave no PR body, so PR #{} has only the issue link",
+                            pr.number
+                        );
+                        self.say(entry, report, &bare);
+                    }
                     let mut warnings = Vec::new();
                     pr_body::spend_opened(cwd, &pr.body, &mut warnings);
                     pr_body::report_warnings(self.ctx.repo_name, entry.issue, warnings, report);
@@ -138,6 +155,23 @@ impl LanePush<'_> {
         (branch, existing)
     }
 
+    fn recheck_leak(&self, entry: &mut QueueEntry, cwd: &Path, prs: &mut PrSnapshot<'_>, report: &mut DriveReport) {
+        if !has_leak(entry) {
+            return;
+        }
+        let (branch, _) = self.target(entry, prs, report);
+        match scan_branch(cwd, self.ctx.cfg, &branch) {
+            Ok(scan) if scan.is_clean() => {
+                entry.workflow.notes.remove(LEAK_NOTE);
+                self.say(entry, report, &format!("the leak scan of `{branch}` is clean now"));
+            }
+            Ok(scan) => {
+                entry.workflow.notes.insert(LEAK_NOTE.into(), scan.summary());
+            }
+            Err(err) => self.say(entry, report, &format!("leak scan of `{branch}` failed: {err:#}")),
+        }
+    }
+
     pub(super) fn harvest(
         &self,
         entry: &mut QueueEntry,
@@ -147,7 +181,11 @@ impl LanePush<'_> {
         report: &mut DriveReport,
         opened_asks: &mut Vec<AskRecord>,
     ) -> Result<bool> {
-        if !self.ctx.cfg.drover_pushes() || !cwd.exists() {
+        if !cwd.exists() {
+            return Ok(false);
+        }
+        if !self.pushes(entry) {
+            self.recheck_leak(entry, cwd, prs, report);
             return Ok(false);
         }
         let (branch, existing) = self.target(entry, prs, report);
@@ -221,7 +259,7 @@ impl LanePush<'_> {
         prs: &mut PrSnapshot<'_>,
         report: &mut DriveReport,
     ) -> Result<bool> {
-        if !self.ctx.cfg.drover_pushes() || entry.workflow.impl_attempts == 0 || entry.pr_number.is_some() {
+        if !self.pushes(entry) || entry.workflow.impl_attempts == 0 || entry.pr_number.is_some() {
             return Ok(false);
         }
         let before = prs.prs.len();

@@ -124,7 +124,22 @@ pub struct PendingMerge {
     pub base: String,
 }
 
+/// Whether `branch` is one drover never adopts, pushes to or deletes: main, master, `integration` or `promote/*`.
+#[must_use]
+pub fn is_forbidden_head_branch(branch: &str, integration: &str) -> bool {
+    let trimmed = branch.trim();
+    trimmed.is_empty()
+        || drover_laws::merge::is_main(trimmed.as_bytes())
+        || trimmed == integration
+        || trimmed.starts_with("promote/")
+}
+
 impl PendingMerge {
+    #[must_use]
+    pub(crate) fn may_delete_branch(&self) -> bool {
+        !is_forbidden_head_branch(&self.branch, &self.base)
+    }
+
     #[must_use]
     pub fn reviewed(pr: &HostPr) -> Self {
         Self {

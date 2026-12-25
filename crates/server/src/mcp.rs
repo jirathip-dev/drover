@@ -67,6 +67,8 @@ impl RpcResponse {
 pub struct Caller {
     pub actor: String,
     pub read_only: bool,
+    /// The process has its own copy of the config, so each call reads `paused` from the file first.
+    pub follows_file: bool,
 }
 
 impl Caller {
@@ -75,6 +77,19 @@ impl Caller {
         Self {
             actor: actor.into(),
             read_only: false,
+            follows_file: false,
+        }
+    }
+
+    fn catch_up(&self, svc: &DroverService, name: &str) -> Result<()> {
+        if !self.follows_file {
+            return Ok(());
+        }
+        match svc.follow_config_file() {
+            Err(err) if TOOL_SPECS.iter().any(|t| t.0 == name && t.1 == Effect::Changes) => {
+                anyhow::bail!("nothing was done, because the config file cannot be read: {err:#}")
+            }
+            _ => Ok(()),
         }
     }
 
@@ -124,6 +139,7 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
     let caller = Caller {
         actor: format!("mcp:{}", key.name),
         read_only: key.read_only,
+        follows_file: false,
     };
     let res = tokio::task::spawn_blocking(move || handle_request(&svc, &caller, &req)).await;
     if is_mutation {
@@ -155,7 +171,10 @@ fn serve_stdio_io_with_timeout<R: BufRead, W: Write>(
     writer: &mut W,
     drain_timeout: std::time::Duration,
 ) -> Result<()> {
-    let caller = Caller::full("mcp:stdio");
+    let caller = Caller {
+        follows_file: true,
+        ..Caller::full("mcp:stdio")
+    };
     let mut res = Ok(());
     for line in reader.lines() {
         let line = match line {
@@ -280,6 +299,7 @@ fn to_val<T: Serialize>(v: T) -> Result<Value> {
 
 fn call_tool(svc: &Arc<DroverService>, caller: &Caller, name: &str, raw: &Value) -> Result<Value> {
     caller.check(name)?;
+    caller.catch_up(svc, name)?;
     let actor = caller.actor.as_str();
     let a = Args(raw);
     match name {
@@ -558,7 +578,7 @@ const TOOL_SPECS: &[ToolSpec] = {
         ToolSpec(
             "drover_repo_pause",
             Changes,
-            "Pause or resume autonomous workflow scheduling for an attached repository.",
+            "Pause or resume autonomous workflow scheduling for an attached repository. Fails if a running server does not confirm the change.",
             &[req("repo", Str), req("paused", Bool)],
         ),
         ToolSpec(
@@ -604,6 +624,9 @@ pub fn tool_definitions(caller: &Caller) -> Vec<Value> {
 }
 
 #[cfg(test)]
+mod pause_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         handle_request, serve_stdio_io_with_timeout, tool_definitions, Caller, Effect, RpcRequest,
@@ -645,6 +668,7 @@ mod tests {
         Caller {
             actor: "mcp:watcher".into(),
             read_only: true,
+            follows_file: false,
         }
     }
 
