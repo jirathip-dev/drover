@@ -122,6 +122,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A repo on Anvil or Forgejo without a configured `check_cmd` no longer merges on a green status from someone else.
+  `drover/checks` must pass at the exact commit there too, so a gate the repo brings itself always runs. The `[law]` gate
+  list is now read from the PR's commit just before a merge, also when the issue has no worktree, and the merge waits when
+  the list cannot be read. See [law-list approval](docs/ratchet.md#law-list-approval-owner_approve) (#202).
 - A `github` or `azure` repo with its own `api_url` and no `token_file` no longer gets the owner's github.com or Azure
   cloud login. The environment variables and `az` are used only for `api.github.com` and `dev.azure.com`. Another GitHub
   server gets only the login `gh` holds for that server, and another Azure DevOps server needs a `token_file`. Without

@@ -113,6 +113,9 @@ Approval is keyed by digest: further commits keeping the same law list do not op
 new card, and rejection marks the head failed so the lane comes back for a fix round. Deleting a `[law]` gate is
 refused directly by `RATCHET_WORSE` on the `laws` metric.
 
+If no check recorded a law-list change at the head, drover compares the list in the PR's commit with the merge base just
+before it merges. The merge waits when either list cannot be read, and is tried again on the next pass.
+
 ## The PR body
 
 A ratchet job's PR carries:

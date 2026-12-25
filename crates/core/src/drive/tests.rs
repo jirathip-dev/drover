@@ -2249,6 +2249,43 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
 }
 
 #[test]
+fn bug_202_only_drover_checks_can_pass_a_repo_without_a_configured_check_cmd() -> anyhow::Result<()> {
+    use crate::host::RepoHost;
+    use crate::model::CheckState::{Fail, None as Unchecked, Pass, Pending};
+    let host = FakeHost::new();
+    let pr = host.create_pr("Fix #12", "Fixes #12", "drover/issue-12", "staging")?;
+    let wt = StubWt(std::collections::HashMap::new());
+    let run = |name: &str, state| crate::model::CheckRunInfo {
+        state,
+        ..check_run_pass(name)
+    };
+    for provider in [crate::config::ProviderKind::Anvil, crate::config::ProviderKind::Forgejo] {
+        let cfg = crate::config::RepoConfig {
+            provider,
+            check_cmd: None,
+            ..crate::config::RepoConfig::default()
+        };
+        for (own, foreign, want) in [
+            (Unchecked, Pass, Unchecked),
+            (Unchecked, Pending, Unchecked),
+            (Unchecked, Fail, Fail),
+            (Pending, Pass, Pending),
+            (Fail, Pass, Fail),
+            (Pass, Pending, Pending),
+            (Pass, Fail, Fail),
+            (Pass, Pass, Pass),
+        ] {
+            let mut runs = vec![run("foreign/ci", foreign)];
+            runs.extend((own != Unchecked).then(|| run("drover/checks", own)));
+            host.with_state(|s| s.check_runs.insert(pr.head_sha.clone(), runs))?;
+            let got = super::pr_body::status(&cfg, &host, &wt, &entry(IssueStage::Checking), &pr, false);
+            assert_eq!(got, want, "own {own:?}, foreign {foreign:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bug_337_a_refresh_keeps_waiting_for_a_pushed_head_until_the_host_shows_it() -> anyhow::Result<()> {
     let host = FakeHost::new();
     let cfg = crate::config::RepoConfig::default();

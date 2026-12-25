@@ -730,6 +730,21 @@ pub(crate) fn changed_lines(work_dir: &Path, repo_name: &str, cfg: &RepoConfig, 
     Ok(stat.lines().map(numstat_lines).fold(0, usize::saturating_add))
 }
 
+pub(crate) fn law_list_change(
+    work_dir: &Path,
+    repo_name: &str,
+    cfg: &RepoConfig,
+    head: &str,
+) -> Result<Option<crate::ratchet::invariants::LawListChange>> {
+    ensure!(
+        head.parse::<drover_laws::merge::Sha>().is_ok(),
+        "invalid PR head `{head}`"
+    );
+    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let tip = format!("refs/remotes/origin/{}", cfg.integration);
+    crate::ratchet::lab::law_change_between(&bare, &tip, head)
+}
+
 fn numstat_lines(line: &str) -> usize {
     let mut cells = line.splitn(3, '\t');
     let mut count = || cells.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0);
@@ -1125,6 +1140,42 @@ mod job_worktree_tests {
         let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
         assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
         drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn bug_202_the_law_list_is_read_from_the_commits_and_never_guessed() -> Result<()> {
+        let tmp = crate::scratch::ScratchDir::new("law-list")?;
+        let (src, work) = (tmp.join("src"), tmp.join("work"));
+        let gates = src.join(crate::ratchet::invariants::gates_dir());
+        std::fs::create_dir_all(&gates)?;
+        git(&src, &["init", "-q", "-b", "staging"])?;
+        let law = |file: &str, about: &str| std::fs::write(gates.join(file), format!("about = \"{about}\"\n[law]\n"));
+        law("a.toml", "one")?;
+        git(&src, &["add", "."])?;
+        commit(&src, "base")?;
+        git(&src, &["checkout", "-q", "-b", "drover/issue-9"])?;
+        let same = commit(&src, "no law change")?;
+        law("b.toml", "two")?;
+        git(&src, &["add", "."])?;
+        let head = commit(&src, "new law")?;
+        git(&src, &["checkout", "-q", "staging"])?;
+        law("c.toml", "three")?;
+        git(&src, &["add", "."])?;
+        commit(&src, "someone else's law")?;
+        let mut cfg = RepoConfig {
+            clone_url: Some(src.to_string_lossy().into_owned()),
+            ..RepoConfig::default()
+        };
+
+        assert_eq!(law_list_change(&work, "demo", &cfg, &same)?, None);
+        let change = law_list_change(&work, "demo", &cfg, &head)?.context("no change found")?;
+        assert_eq!((change.added, change.removed), (vec!["two".to_string()], Vec::new()));
+        for unreadable in ["--output=x", &"d".repeat(40)] {
+            assert!(law_list_change(&work, "demo", &cfg, unreadable).is_err());
+        }
+        cfg.integration = "gone".into();
+        assert!(law_list_change(&work, "demo", &cfg, &head).is_err());
         Ok(())
     }
 

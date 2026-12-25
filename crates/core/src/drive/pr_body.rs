@@ -44,11 +44,15 @@ pub(super) fn status(
             CheckState::None => CheckState::Pending,
             other => other,
         }
-    } else if cfg.check_cmd.is_some() {
-        let runs = host.pr_check_runs(pr).unwrap_or_default();
-        crate::host::evaluate_drover_check_runs(&runs)
     } else {
-        host.pr_checks(pr).unwrap_or(CheckState::None)
+        let runs = host.pr_check_runs(pr).unwrap_or_default();
+        let own = crate::host::evaluate_drover_check_runs(&runs);
+        match crate::host::evaluate_check_runs(&runs, &[]) {
+            _ if cfg.check_cmd.is_some() => own,
+            CheckState::Fail => CheckState::Fail,
+            all if own == CheckState::Pass => all,
+            _ => own,
+        }
     };
     if checks != CheckState::Fail
         || busy

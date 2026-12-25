@@ -189,6 +189,8 @@ brand-new ask was inserted.
 
 - `WorktreeManager::heads_merge_cleanly` — Return true only when these exact commits are known to merge cleanly without touching a checkout.
 
+- `WorktreeManager::law_list_change` — `[law]` gate list diff between the merge base and commit `head`, read from the commits and not from a checkout. An error holds the merge. Default: no change, for test managers without git.
+
 **`WorktreeManager::ratchet_lab`**
 
 The base and head trees the `ratchet` check part measures a PR with, its head checked out at `cwd`.

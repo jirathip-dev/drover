@@ -104,6 +104,15 @@ pub trait WorktreeManager: Send + Sync {
         Ok(None)
     }
 
+    fn law_list_change(
+        &self,
+        _repo_name: &str,
+        _cfg: &RepoConfig,
+        _head: &str,
+    ) -> Result<Option<crate::ratchet::invariants::LawListChange>> {
+        Ok(None)
+    }
+
     fn ratchet_lab(
         &self,
         _cfg: &RepoConfig,
@@ -252,6 +261,15 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn changed_lines(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<usize>> {
         crate::worktree::changed_lines(&self.work_dir, repo_name, cfg, head).map(Some)
+    }
+
+    fn law_list_change(
+        &self,
+        repo_name: &str,
+        cfg: &RepoConfig,
+        head: &str,
+    ) -> Result<Option<crate::ratchet::invariants::LawListChange>> {
+        crate::worktree::law_list_change(&self.work_dir, repo_name, cfg, head)
     }
 
     fn ratchet_lab(
@@ -4369,14 +4387,13 @@ pub(crate) fn drive_repo_with_context(
                         continue;
                     }
                 }
-                let guard_cwd = worktrees.issue_worktree(repo_name, cfg, entry.issue);
                 if let Some(reason) = crate::ci_guard::ensure_law_digest_before_merge(
                     store,
-                    guard_cwd.as_deref(),
+                    worktrees,
+                    cfg,
                     repo_name,
                     entry.issue,
                     &sha_str,
-                    &cfg.integration,
                     actor,
                     opened_asks,
                     &mut report.actions,
@@ -4384,6 +4401,7 @@ pub(crate) fn drive_repo_with_context(
                     merging.law_refused(entry, &expected_pr, &reason, &mut report)?;
                     continue;
                 }
+                let guard_cwd = worktrees.issue_worktree(repo_name, cfg, entry.issue);
                 if let Some(reason) = crate::ci_guard::check_ci_file_edit_guard(
                     store,
                     cfg,
