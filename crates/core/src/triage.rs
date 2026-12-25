@@ -60,6 +60,7 @@ pub struct TriageReport {
 }
 
 pub(crate) struct Live<'a> {
+    pub(crate) integration: &'a str,
     pub(crate) lanes: &'a [LaneInfo],
     pub(crate) entries: &'a [QueueEntry],
     pub(crate) open_prs: &'a [HostPr],
@@ -69,6 +70,7 @@ pub(crate) struct Live<'a> {
 }
 
 pub(crate) struct LiveFacts {
+    integration: String,
     pub(crate) lanes: Vec<LaneInfo>,
     pub(crate) entries: Vec<QueueEntry>,
     open_prs: Vec<HostPr>,
@@ -79,6 +81,7 @@ pub(crate) struct LiveFacts {
 impl LiveFacts {
     pub(crate) fn live(&self) -> Live<'_> {
         Live {
+            integration: &self.integration,
             lanes: &self.lanes,
             entries: &self.entries,
             open_prs: &self.open_prs,
@@ -112,7 +115,7 @@ pub(crate) fn protection(issue: &HostIssue, live: &Live<'_>) -> Option<String> {
         .iter()
         .find(|p| queued_pr == Some(p.number))
         .cloned()
-        .or_else(|| match_pr_for_issue(n, live.open_prs))
+        .or_else(|| match_pr_for_issue(n, live.integration, live.open_prs))
     {
         return Some(format!("has open PR #{}", pr.number));
     }
@@ -346,6 +349,7 @@ impl DroverService {
             ))
         })?;
         Ok(LiveFacts {
+            integration: self.read_cfg()?.repo(repo)?.integration.clone(),
             lanes,
             entries,
             open_prs: prs,

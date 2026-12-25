@@ -14,9 +14,9 @@ use crate::heavy::{
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::{
-    adopt_pr_option, allocate_fresh_branch, AskRecord, CheckState, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry,
-    StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION,
-    START_FRESH_PR_OPTION,
+    adopt_pr_option, allocate_fresh_branch, is_forbidden_head_branch, AskRecord, CheckState, HostPr, IssueStage,
+    LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION,
+    RETRY_MERGE_OPTION, START_FRESH_PR_OPTION,
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
@@ -345,11 +345,9 @@ fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
 
 /// Strictly match an OPEN same-repo PR to an issue: 1.
 #[must_use]
-pub fn match_pr_for_issue(issue: u64, prs: &[HostPr]) -> Option<HostPr> {
+pub fn match_pr_for_issue(issue: u64, integration: &str, prs: &[HostPr]) -> Option<HostPr> {
     find_pr_for_issue(issue, prs, |p| {
-        p.state.eq_ignore_ascii_case("open")
-            && p.same_repo
-            && !crate::git_push::is_forbidden_head_branch(&p.head_branch, "")
+        p.state.eq_ignore_ascii_case("open") && p.same_repo && !is_forbidden_head_branch(&p.head_branch, integration)
     })
 }
 
@@ -363,7 +361,7 @@ pub(crate) fn unrecorded_pr(entry: &QueueEntry, prs: &[HostPr]) -> Option<HostPr
     let wanted = |p: &HostPr| {
         p.state.eq_ignore_ascii_case("open")
             && p.same_repo
-            && !crate::git_push::is_forbidden_head_branch(&p.head_branch, "")
+            && !is_forbidden_head_branch(&p.head_branch, "")
             && !entry.workflow.declined_prs.contains(&p.number)
     };
     let own = default_impl_branch(entry);
@@ -490,7 +488,7 @@ fn is_pr_eligible_for_entry_trusted(
     pr.state.eq_ignore_ascii_case("open")
         && pr.same_repo
         && pr.base_branch == cfg.integration
-        && !crate::git_push::is_forbidden_head_branch(&pr.head_branch, &cfg.integration)
+        && !is_forbidden_head_branch(&pr.head_branch, &cfg.integration)
         && !pr.head_branch.starts_with(crate::spike::SPIKE_BRANCH_PREFIX)
         && !batch::is_batch_leftover(pr)
         && crate::trust::is_pr_author_trusted(
@@ -547,7 +545,7 @@ fn match_eligible_pr_for_entry(
             return Some(pr.clone());
         }
     }
-    match_pr_for_issue(entry.issue, &eligible)
+    match_pr_for_issue(entry.issue, &cfg.integration, &eligible)
 }
 
 fn sync_snapshot_entry(snapshot_entries: &mut [QueueEntry], updated: &QueueEntry) {
@@ -3493,7 +3491,15 @@ pub(crate) fn drive_repo_with_context(
 
         if let Some(pr) = &matched_pr {
             let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
-            if pr.state.eq_ignore_ascii_case("closed") || foreign_issue {
+            let forbidden_head =
+                pr.state.eq_ignore_ascii_case("open") && is_forbidden_head_branch(&pr.head_branch, &cfg.integration);
+            if forbidden_head {
+                report.actions.push(format!(
+                    "{repo_name}#{}: dropped PR #{}, its head `{}` is a protected branch",
+                    entry.issue, pr.number, pr.head_branch
+                ));
+            }
+            if pr.state.eq_ignore_ascii_case("closed") || foreign_issue || forbidden_head {
                 entry.pr_number = None;
                 entry.pr_url = None;
                 entry.pr_draft = false;

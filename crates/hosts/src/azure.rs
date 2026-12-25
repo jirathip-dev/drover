@@ -847,7 +847,7 @@ impl RepoHost for AzureHost {
             "lastMergeSourceCommit": { "commitId": grant.head().to_string() },
             "completionOptions": {
                 "mergeStrategy": "squash",
-                "deleteSourceBranch": true
+                "deleteSourceBranch": target.may_delete_branch()
             }
         });
         let unsure = |why: &anyhow::Error| unconfirmed_merge("Azure DevOps", pr_number, why);

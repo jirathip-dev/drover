@@ -1,18 +1,11 @@
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
-use crate::model::HostPr;
+use crate::model::{is_forbidden_head_branch, HostPr};
 use crate::worktree::{git_with_auth, FETCH_BRANCHES};
 use anyhow::{bail, ensure, Context, Result};
-use drover_laws::merge::is_main;
 use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use std::path::Path;
 use std::process::Command;
-
-#[must_use]
-pub(crate) fn is_forbidden_head_branch(branch: &str, integration: &str) -> bool {
-    let trimmed = branch.trim();
-    trimmed.is_empty() || is_main(trimmed.as_bytes()) || trimmed == integration || trimmed.starts_with("promote/")
-}
 
 #[derive(Debug)]
 pub(crate) enum PushOutcome {

@@ -204,8 +204,8 @@ impl IssueStage {
 }
 
 pub use drover_hosts::model::{
-    CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr, HostComment, HostIssue, HostPr,
-    ImportSummary, PendingMerge, ProviderKind,
+    is_forbidden_head_branch, CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr,
+    HostComment, HostIssue, HostPr, ImportSummary, PendingMerge, ProviderKind,
 };
 
 /// A cloud lane that Drover tried to close and still tracks.

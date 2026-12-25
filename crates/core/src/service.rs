@@ -4631,6 +4631,13 @@ pub(crate) fn validate_pr_for_adoption(repo: &str, cfg: &RepoConfig, issue: u64,
             cfg.integration
         ));
     }
+    if crate::model::is_forbidden_head_branch(&pr.head_branch, &cfg.integration) {
+        return Err(anyhow!(
+            "{repo} PR #{} has the protected branch `{}` as its head and cannot be adopted",
+            pr.number,
+            pr.head_branch
+        ));
+    }
     if crate::drive::batch::is_batch_leftover(pr) {
         return Err(anyhow!(
             "{repo} PR #{} belongs to a batch and cannot be adopted",

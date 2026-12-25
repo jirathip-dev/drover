@@ -746,7 +746,7 @@ impl RepoHost for GithubHost {
                 let why = anyhow!("HTTP {status}: {}", trim_err(&body));
                 return Err(unconfirmed_merge("GitHub", pr_number, &why));
             }
-            if !target.branch.is_empty() && !drover_laws::merge::is_main(target.branch.as_bytes()) {
+            if target.may_delete_branch() {
                 drop(self.rest_write(
                     "DELETE",
                     &format!("/repos/{}/git/refs/heads/{}", self.slug, target.branch),

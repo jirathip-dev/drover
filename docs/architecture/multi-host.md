@@ -86,4 +86,5 @@ one-time scanned migrations in either direction.
 - **Stranger quarantine.** Untrusted PRs on remote hosts are silently quarantined by default until
   explicitly adopted or the author is added via `trusted_authors` / `drover trust add <repo> <author>`. The names
   `drover` and `owner` are trusted on Anvil only, because anyone could register them elsewhere.
-- **Protected branches.** `main`, `master`, `cfg.integration`, and `promote/*` are rejected as PR head branches.
+- **Protected branches.** `main`, `master`, `cfg.integration`, and `promote/*` are rejected as PR head branches. Drover never
+  adopts such a PR, drops one it already tracks, and never pushes to or deletes these branches (#203).

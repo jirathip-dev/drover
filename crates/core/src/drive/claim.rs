@@ -175,7 +175,7 @@ impl PrSnapshot<'_> {
             .iter()
             .find(tracked)
             .cloned()
-            .or_else(|| match_pr_for_issue(entry.issue, &self.prs))
+            .or_else(|| match_pr_for_issue(entry.issue, &self.cfg.integration, &self.prs))
             .or_else(|| linked_pr(entry.issue, &self.prs, is_open))
             .map(|pr| open_pr_reason(&pr))
     }

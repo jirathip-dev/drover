@@ -3,7 +3,7 @@ use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::ops::{claude_worktree_is_live, claude_worktrees, is_live_cwd, prune_git_worktrees, remove_worktree_dir};
 use crate::service::DroverService;
-use crate::worktree::{git_with_auth, FETCH_BRANCHES};
+use crate::worktree::{git_with_auth, push_delete, FETCH_BRANCHES};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -461,8 +461,8 @@ impl DroverService {
             }
             let mut it = item(repo, branch.clone(), why);
             if apply {
-                match git_with_auth(rcfg, &["push", "origin", "--delete", &branch], Some(bare)) {
-                    Ok(_) => it.done = true,
+                match push_delete(rcfg, bare, &branch) {
+                    Ok(()) => it.done = true,
                     Err(e) => it.error = Some(format!("{e:#}")),
                 }
             }

@@ -122,6 +122,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A PR whose head is `main`, `master`, `promote/*` or the integration branch can no longer be adopted by hand or through
+  an ask, and one already tracked is dropped. Drover never deletes these branches, also not after a merge on GitHub,
+  Forgejo or Azure DevOps (#203).
 - A repo on Anvil or Forgejo without a configured `check_cmd` no longer merges on a green status from someone else.
   `drover/checks` must pass at the exact commit there too, so a gate the repo brings itself always runs. The `[law]` gate
   list is now read from the PR's commit just before a merge, also when the issue has no worktree, and the merge waits when

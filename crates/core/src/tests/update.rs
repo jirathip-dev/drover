@@ -1505,6 +1505,33 @@ fn git_worktree_manager_paths_lab_remote_head_and_delete_branch() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn protected_branches_are_never_updated_or_deleted() -> Result<()> {
+    use crate::drive::GitWorktreeManager;
+    use crate::worktree::update_branch;
+
+    let (tmp, seed, work, cfg) = init_git_fixture("protected")?;
+    let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let wm = GitWorktreeManager { work_dir: work.clone() };
+    for branch in ["main", "master", "promote/abc"] {
+        push_change(&seed, branch, &base, "old.txt", branch)?;
+    }
+    push_change(&seed, "staging", &base, "new.txt", "unreviewed\n")?;
+    let wt = wm.prepare("demo", &cfg, 9, "drover/issue-9")?;
+    for branch in ["main", "master", "promote/abc", "staging"] {
+        let before = wm
+            .remote_head("demo", &cfg, branch)?
+            .ok_or_else(|| anyhow!("missing {branch}"))?;
+        let updated = update_branch(&cfg, &wt, branch, &before).err();
+        assert!(updated.is_some_and(|e| e.to_string().contains("refused")), "{branch}");
+        let deleted = wm.delete_branch("demo", &cfg, branch).err();
+        assert!(deleted.is_some_and(|e| e.to_string().contains("refused")), "{branch}");
+        assert_eq!(wm.remote_head("demo", &cfg, branch)?, Some(before), "{branch}");
+    }
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
 fn ended_dirty_fix(tag: &str) -> Result<Interrupted> {
     ended_dirty_fix_in(tag, |_| {})
 }

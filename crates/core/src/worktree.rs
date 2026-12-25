@@ -2,6 +2,7 @@ pub(crate) mod check_env;
 pub(crate) mod resolve;
 
 use crate::config::{ProviderKind, RepoConfig};
+use crate::model::is_forbidden_head_branch;
 use crate::process::Stopped;
 use anyhow::{anyhow, ensure, Context, Result};
 use resolve::{Merging, Prepared, Slot};
@@ -322,8 +323,15 @@ pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoC
     if remote_head(work_dir, repo_name, cfg, branch)?.is_none() {
         return Ok(());
     }
-    let bare = ensure_bare(work_dir, repo_name, cfg)?;
-    git_with_auth(cfg, &["push", "origin", "--delete", branch], Some(&bare))?;
+    push_delete(cfg, &ensure_bare(work_dir, repo_name, cfg)?, branch)
+}
+
+pub(crate) fn push_delete(cfg: &RepoConfig, bare: &Path, branch: &str) -> Result<()> {
+    if is_forbidden_head_branch(branch, &cfg.integration) {
+        anyhow::bail!("refused to delete protected branch `{branch}`");
+    }
+    let full = format!("refs/heads/{branch}");
+    git_with_auth(cfg, &["push", "origin", "--delete", &full], Some(bare))?;
     Ok(())
 }
 
@@ -921,7 +929,7 @@ pub(crate) fn update_prepared(cfg: &RepoConfig, update: &Prepared<'_>) -> Result
         head,
         stop,
     } = *update;
-    if crate::git_push::is_forbidden_head_branch(branch, &cfg.integration) {
+    if is_forbidden_head_branch(branch, &cfg.integration) {
         anyhow::bail!("refused to update forbidden head branch `{branch}`");
     }
     if stop() {

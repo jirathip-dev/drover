@@ -242,6 +242,25 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_deletes_its_head_branch_unless_it_is_protected() -> Result<()> {
+        let (mut target, grant) = merge_of(7, &"b".repeat(40))?;
+        for (branch, deleted) in [("drover/issue-12", 1), ("main", 0), ("master", 0), ("promote/abc", 0)] {
+            target.branch = branch.into();
+            for (provider, sign) in [
+                (ProviderKind::Github, "DELETE "),
+                (ProviderKind::Azure, r#""deleteSourceBranch":true"#),
+                (ProviderKind::Forgejo, r#""delete_branch_after_merge":true"#),
+            ] {
+                let (base, seen) = serve(|_| (200, r#"{"merged":true}"#.into()))?;
+                drop(host_at(provider, base)?.merge_pr(&target, &grant));
+                assert_eq!(seen.count("/7"), if provider == ProviderKind::Azure { 2 } else { 1 });
+                assert_eq!(seen.count(sign), deleted, "{provider:?} {branch}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_pr_edit_sends_the_title_only_when_given() {
         assert_eq!(pr_edit_payload(None, Some("b")), json!({ "body": "b" }));
         assert_eq!(

@@ -860,11 +860,11 @@ mod tests {
             mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
         ];
 
-        assert_eq!(crate::drive::match_pr_for_issue(4920, &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(4887, &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(5009, &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(4920, "staging", &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(4887, "staging", &prs), None);
+        assert_eq!(crate::drive::match_pr_for_issue(5009, "staging", &prs), None);
         assert_eq!(
-            crate::drive::match_pr_for_issue(4901, &prs).map(|p| p.number),
+            crate::drive::match_pr_for_issue(4901, "staging", &prs).map(|p| p.number),
             Some(5099)
         );
     }

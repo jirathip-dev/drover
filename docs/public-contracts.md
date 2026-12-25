@@ -701,7 +701,8 @@ question in the issue body, with no gates, review or PR. `timebox_secs` override
 Queue `issue` of `repo` adopting an existing open PR (`--from-pr` / `POST /api/v1/queue/adopt`).
 
 Refuses closed/merged PRs, fork or unverified head-repository PRs, spike branches, PRs linked to a different
-issue, and PRs whose `base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
+issue, PRs whose head is a protected branch (`main`, `master`, the `integration` branch or `promote/*`), and PRs whose
+`base_branch` does not match the repo's `integration` branch (`BASE_MISMATCH`).
 
 **`amend`**
 

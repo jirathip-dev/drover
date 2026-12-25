@@ -54,7 +54,7 @@ fn unowned_pr(title: &str) -> HostPr {
 }
 
 fn title_matches(title: &str) -> bool {
-    match_pr_for_issue(12, &[unowned_pr(title)]).is_some()
+    match_pr_for_issue(12, "staging", &[unowned_pr(title)]).is_some()
 }
 
 #[test]
@@ -535,13 +535,13 @@ fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
 fn match_pr_for_issue_and_closing_issues_edges() {
     let mut closed = unowned_pr("Fix #12");
     closed.state = "closed".into();
-    assert!(match_pr_for_issue(12, &[closed]).is_none());
+    assert!(match_pr_for_issue(12, "staging", &[closed]).is_none());
 
     let mut fork = unowned_pr("Fix #12");
     fork.same_repo = false;
-    assert!(match_pr_for_issue(12, &[fork]).is_none());
+    assert!(match_pr_for_issue(12, "staging", &[fork]).is_none());
 
-    assert!(match_pr_for_issue(12, &[unowned_pr("Fix #12")]).is_some());
+    assert!(match_pr_for_issue(12, "staging", &[unowned_pr("Fix #12")]).is_some());
 
     assert_eq!(super::closing_issues("fixes#12"), Vec::<u64>::new());
     assert_eq!(super::closing_issues("fixes 12"), Vec::<u64>::new());
@@ -2146,16 +2146,15 @@ fn a_held_public_finding_is_reported_and_asked_once() -> anyhow::Result<()> {
 
 #[test]
 fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
-    let mut main_pr = unowned_pr("Fixes #12");
-    main_pr.head_branch = "main".into();
-    assert!(match_pr_for_issue(12, &[main_pr.clone()]).is_none());
-
-    let mut master_pr = unowned_pr("Fixes #12");
-    master_pr.head_branch = "master".into();
-    assert!(match_pr_for_issue(12, &[master_pr]).is_none());
-
-    let mut staging_pr = unowned_pr("Fixes #12");
-    staging_pr.head_branch = "staging".into();
+    let from = |head: &str| HostPr {
+        head_branch: head.into(),
+        body: "Closes #12".into(),
+        ..unowned_pr("Fix #12")
+    };
+    let heads = ["main", "master", "staging", "promote/abc"];
+    for head in heads {
+        assert!(match_pr_for_issue(12, "staging", &[from(head)]).is_none(), "{head}");
+    }
     let entry = crate::model::QueueEntry {
         repo: "demo".into(),
         issue: 12,
@@ -2182,10 +2181,15 @@ fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
         bundle: None,
     };
     let cfg = crate::config::RepoConfig::default();
+    let adopted = |head: &str| super::auto_adopt_candidates(&entry, &cfg, &[from(head)], &[]).len();
     assert_eq!(
-        super::auto_adopt_candidates(&entry, &cfg, &[main_pr, staging_pr], &[]).len(),
-        0
+        adopted("fix/gadget"),
+        1,
+        "the PR differs from an adoptable one only in its head"
     );
+    for head in heads {
+        assert_eq!(adopted(head), 0, "{head}");
+    }
 }
 
 fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
