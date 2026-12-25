@@ -146,6 +146,7 @@ impl ShedRunner {
         let background = background_held(&t, crate::db::Store::now_ts(), processes);
         let (state, since) = terminal_state_and_since(&t, background);
         let (model, effort, tok_s) = acp_session_telemetry(t.session.as_ref());
+        let model_name = t.session.as_ref().and_then(menu_model_name);
         let rss_bytes = t.resources.map(|r| r.rss_mb.saturating_mul(1024 * 1024));
         let cpu_pct = t.resources.map(|r| r.cpu_pct);
         let branch = t.labels.get("branch").filter(|s| !s.is_empty()).cloned();
@@ -166,6 +167,7 @@ impl ShedRunner {
             acp: t.acp,
             account: t.account,
             model,
+            model_name,
             effort,
             since,
             tok_s,
@@ -344,6 +346,17 @@ fn acp_session_telemetry(
         .as_ref()
         .and_then(|st| st.turn.output_rate.or(st.total.output_rate));
     (model, effort, tok_s)
+}
+
+fn menu_model_name(session: &shed_client::proto::AcpSession) -> Option<String> {
+    let model = session.model.as_deref().filter(|id| !id.is_empty())?;
+    session
+        .models
+        .iter()
+        .find(|[id, _]| id == model)
+        .map(|[_, name]| name)
+        .filter(|name| !name.trim().is_empty())
+        .cloned()
 }
 
 #[must_use]
@@ -1361,6 +1374,68 @@ mod tests {
             assert!(!obj.contains_key(absent), "absent `{absent}` must be omitted: {obj:?}");
         }
         assert_eq!(obj.get("tok_s"), Some(&json!(29)));
+        Ok(())
+    }
+
+    fn listed_lane_json(acp: &str, session: Option<Value>) -> Result<Value> {
+        let server = Server::start()?;
+        let name = "drv-drover-375-impl";
+        seed_terminal(&server, name, drover_labels())?;
+        let session: Option<AcpSession> = session.map(serde_json::from_value).transpose()?;
+        server.with(|w| {
+            let t = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
+            t.acp = Some(acp.into());
+            t.session = session;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let lanes = ShedRunner::beside(&server).list_lanes(None)?;
+        let lane = lanes.first().ok_or_else(|| anyhow!("missing lane"))?;
+        Ok(serde_json::to_value(lane)?)
+    }
+
+    #[test]
+    fn lanes_carry_the_menu_name_of_their_model_for_every_provider() -> Result<()> {
+        for (acp, model, name) in [
+            ("claude-acp", "opus", "Opus 5.6"),
+            ("codex-acp", "gpt-6-luna", "6 Luna"),
+            ("antigravity-acp", "gemini-4-neon", "Gemini Neon"),
+            ("made-up-acp", "zz/quokka:9", "  Quokka (Nine)  "),
+        ] {
+            let lane = listed_lane_json(
+                acp,
+                Some(json!({
+                    "id": "sess-1",
+                    "model": model,
+                    "models": [["other", "Other"], [model, name], ["last", "Last"]]
+                })),
+            )?;
+            assert_eq!(lane.get("model"), Some(&json!(model)), "{acp}: {lane}");
+            assert_eq!(lane.get("model_name"), Some(&json!(name)), "{acp}: {lane}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lanes_leave_out_a_menu_name_shed_does_not_give() -> Result<()> {
+        for (case, model, models) in [
+            ("no match", Some("opus"), json!([["opus-old", "Old"], ["Opus", "Case"]])),
+            ("empty list", Some("opus"), json!([])),
+            ("empty name", Some("opus"), json!([["opus", ""]])),
+            ("blank name", Some("opus"), json!([["opus", " \t"]])),
+            ("no model", None, json!([["opus", "Opus 5.6"]])),
+            ("empty model", Some(""), json!([["", "Default"]])),
+        ] {
+            let lane = listed_lane_json(
+                "claude-acp",
+                Some(json!({ "id": "sess-1", "model": model, "models": models })),
+            )?;
+            let expected = model.filter(|id| !id.is_empty()).map(|id| json!(id));
+            assert_eq!(lane.get("model"), expected.as_ref(), "{case}: {lane}");
+            assert_eq!(lane.get("model_name"), None, "{case}: {lane}");
+        }
+        let lane = listed_lane_json("claude-acp", None)?;
+        assert_eq!(lane.get("model"), None, "no session: {lane}");
+        assert_eq!(lane.get("model_name"), None, "no session: {lane}");
         Ok(())
     }
 

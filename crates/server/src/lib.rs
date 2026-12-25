@@ -1430,7 +1430,8 @@ mod tests {
                     role: Some("impl".into()),
                     state: "working".into(),
                     cwd: "/tmp/demo-96".into(),
-                    model: Some("claude-opus-4-6".into()),
+                    model: Some("opus".into()),
+                    model_name: Some("Opus 5.6".into()),
                     effort: Some("high".into()),
                     since: Some(1_797_700_000),
                     tok_s: Some(47),
@@ -1441,7 +1442,17 @@ mod tests {
             );
         })?;
         let (svc, _) = demo_service(store, lanes);
-        let (app, _) = build_router(svc);
+        let (app, _) = build_router(svc.clone());
+
+        let req = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "drover_lanes_list", "arguments": {} }
+        }))?;
+        let answer = json!(mcp::handle_request(&svc, &mcp::Caller::full("mcp:agent"), &req));
+        let text = answer.pointer("/result/content/0/text").and_then(Value::as_str);
+        let listed: Value = serde_json::from_str(text.unwrap_or_default())?;
+        assert_eq!(listed.pointer("/0/model"), Some(&json!("opus")), "{answer}");
+        assert_eq!(listed.pointer("/0/model_name"), Some(&json!("Opus 5.6")), "{answer}");
 
         for (uri, ptr) in [("/api/v1/status", "/active_lanes/0"), ("/api/v1/lanes", "/0")] {
             let (code, body) = call(&app, "GET", uri, None).await?;
@@ -1449,7 +1460,8 @@ mod tests {
             let lane = body
                 .pointer(ptr)
                 .ok_or_else(|| anyhow::anyhow!("missing lane at {uri}{ptr}: {body}"))?;
-            assert_eq!(lane.get("model"), Some(&json!("claude-opus-4-6")));
+            assert_eq!(lane.get("model"), Some(&json!("opus")));
+            assert_eq!(lane.get("model_name"), Some(&json!("Opus 5.6")));
             assert_eq!(lane.get("effort"), Some(&json!("high")));
             assert_eq!(lane.get("since"), Some(&json!(1_797_700_000)));
             assert_eq!(lane.get("tok_s"), Some(&json!(47)));

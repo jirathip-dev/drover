@@ -67,6 +67,20 @@ To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for
   effect. `code` is `conflict`, `law`, `ci_edit`, `ratchet`, `failed_check` or `error`
   ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
 
+## The model of a lane
+
+`GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool `drover_lanes_list` give each lane's model twice:
+
+```json
+{ "model": "opus", "model_name": "Opus 5.6" }
+```
+
+- `model` is the id Shed reports. Use it to filter and compare.
+- `model_name` is the name of that id on the agent's own model menu, exactly as Shed gives it. It is left out when the
+  menu has no entry for the id, or an entry without a name.
+
+A name is not always more exact than the id, so show whichever says more. It is not proof of which model answered.
+
 ## Bundles
 
 `bundle` links a [bundle](operations.md#bundles) and its issues. It is left out when an issue has no link. It is on the

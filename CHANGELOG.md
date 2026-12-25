@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Lanes now carry `model_name` beside `model`: the model's name on the agent's own menu, such as `Opus 5.6` for `opus`.
+  It works the same for every provider and is left out when Shed gives no name. See
+  [the API](docs/api.md#the-model-of-a-lane) (#375).
 - Webhooks can send `needs_you.opened` and `needs_you.cleared`, once each per item and not again after a restart. A
   webhook without an `events` filter gets them too. See
   [watch what needs you](docs/configuration.md#watch-what-needs-you) (#368).

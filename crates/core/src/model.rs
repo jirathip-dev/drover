@@ -224,6 +224,9 @@ pub struct LaneInfo {
     /// The active ACP model id/name reported by Shed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The name of `model` on the agent's own model menu, exactly as Shed reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
     /// The active ACP reasoning/thinking effort reported by Shed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
