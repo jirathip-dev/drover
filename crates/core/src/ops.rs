@@ -124,6 +124,22 @@ fn is_bare_repo(repo_cfg: &RepoConfig) -> bool {
         .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
 }
 
+pub(crate) fn bare_contains(repo_cfg: &RepoConfig, old: &str, new: &str) -> Option<bool> {
+    let url = repo_cfg.resolved_clone_url();
+    if !Path::new(&url).exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .args(["--git-dir", &url, "merge-base", "--is-ancestor", old, new])
+        .output()
+        .ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
     let url = repo_cfg.resolved_clone_url();
     let p = Path::new(&url);
@@ -931,7 +947,7 @@ pub(crate) fn builtin_job_names() -> Vec<&'static str> {
         hotspots::JOB_NAME,
         setup_scan::JOB_NAME,
     ];
-    names.extend(crate::ratchet::job::BUILTIN_JOBS.iter().map(|b| b.name));
+    names.extend(crate::ratchet::job::BUILTIN_NAMES);
     names
 }
 

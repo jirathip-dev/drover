@@ -118,6 +118,7 @@ struct Offer {
 pub(crate) struct Offers {
     listed: Vec<Offer>,
     local: Offer,
+    held: Option<String>,
 }
 
 #[derive(Debug)]
@@ -157,7 +158,13 @@ impl Offers {
         Self {
             listed: rcfg.check_runners.iter().copied().map(offer).collect(),
             local: offer(RunnerName::Local),
+            held: None,
         }
+    }
+
+    pub(crate) fn held(mut self, reason: Option<String>) -> Self {
+        self.held = reason;
+        self
     }
 
     fn order(&self, finishing: bool) -> &[Offer] {
@@ -173,14 +180,17 @@ impl Offers {
     }
 
     pub(crate) fn local_busy(&self) -> bool {
-        self.local.state == State::Busy
+        self.held.is_some() || self.local.state == State::Busy
     }
 
     pub(crate) fn all_busy(&self, finishing: bool) -> bool {
-        self.order(finishing).iter().all(|o| o.state == State::Busy)
+        self.held.is_some() || self.order(finishing).iter().all(|o| o.state == State::Busy)
     }
 
     pub(crate) fn wait_reason(&self, finishing: bool) -> String {
+        if let Some(reason) = &self.held {
+            return reason.clone();
+        }
         let names: Vec<_> = self.order(finishing).iter().map(|o| o.runner.name.as_str()).collect();
         if names == ["local"] {
             crate::drive::checks::WORKER_WAIT.into()
@@ -190,6 +200,9 @@ impl Offers {
     }
 
     pub(crate) fn pick(&self, entry: &QueueEntry, need: &Need<'_>, now: i64) -> Pick {
+        if self.held.is_some() {
+            return Pick::Busy;
+        }
         let (mut busy, mut heavy, mut why) = (false, false, Vec::new());
         for Offer { runner, state } in self.order(need.finishing) {
             let skipped = entry

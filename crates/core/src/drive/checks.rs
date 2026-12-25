@@ -7,7 +7,7 @@ use super::{
 };
 use crate::check_runner::{Runner, RunnerName};
 use crate::config::RepoConfig;
-use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip};
+use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, RunningCheck};
 use crate::process::{is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::service::ci::Slot;
@@ -68,6 +68,16 @@ impl Reservation {
 
     pub(super) fn runs_batch(&self, repo: &str, batch: &super::batch::Batch) -> bool {
         self.batch && self.repo == repo && batch.members.iter().any(|m| m.commit == self.head)
+    }
+
+    pub(crate) fn shown(&self) -> RunningCheck {
+        RunningCheck {
+            repo: self.repo.clone(),
+            issue: self.issue,
+            pr: (!self.batch).then_some(self.pr),
+            head_sha: self.head.clone(),
+            runner: self.runner,
+        }
     }
 
     pub(crate) fn checkout(&self, work_dir: &Path) -> PathBuf {

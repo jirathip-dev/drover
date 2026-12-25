@@ -1139,6 +1139,45 @@ pub struct StatusSnapshot {
     /// Per provider: the account new lanes start on and each account's quota (#23).
     #[serde(default)]
     pub accounts: Vec<AccountSummary>,
+    /// The update `drover serve` has at hand (`[self_update] auto`); left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_update: Option<SelfUpdateStatus>,
+}
+
+/// Where the server's own update stands; `docs/api.md` says what each state means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelfUpdateState {
+    Waiting,
+    Installing,
+    Deferred,
+    Failed,
+    Blocked,
+}
+
+/// An update of the server itself and the checks it waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfUpdateStatus {
+    pub state: SelfUpdateState,
+    /// The release tag, `null` when no build is known.
+    pub build: Option<String>,
+    pub sha: Option<String>,
+    pub since: i64,
+    /// When the wait ends (`waiting`) or the next one starts (`deferred`).
+    pub until: Option<i64>,
+    /// The checks that still run in the server, while `waiting` or `installing`.
+    pub checks: Vec<RunningCheck>,
+    pub detail: Option<String>,
+}
+
+/// One check that runs in the server. A batch names its first issue and has no `pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningCheck {
+    pub repo: String,
+    pub issue: u64,
+    pub pr: Option<u64>,
+    pub head_sha: String,
+    pub runner: crate::check_runner::RunnerName,
 }
 
 #[derive(Deserialize)]

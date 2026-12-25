@@ -4,6 +4,7 @@ use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
 use crate::drive::checks::{Check, Held, Ran, Reservation, Watch, Work};
 use crate::lockfile::{self, LockGuard, Mode};
+use crate::model::RunningCheck;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -40,6 +41,11 @@ impl Slot {
             (RunnerName::Local, 0) => db.with_extension("ci.lock"),
             _ => db.with_extension(format!("ci-{}-{slot}.lock", runner.as_str())),
         })
+    }
+
+    pub(super) fn running_here(&self) -> Vec<RunningCheck> {
+        let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        local.values().map(Reservation::shown).collect()
     }
 
     pub(super) fn current(&self) -> Result<Vec<Reservation>> {

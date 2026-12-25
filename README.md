@@ -31,7 +31,8 @@ all drive the same core.
 - **Built for agents on both sides.** [25 MCP tools](docs/mcp.md) (stdio, or Streamable HTTP with revocable
   per-agent keys) let an orchestrating agent queue work, read lanes, answer asks and drive the fleet.
 - **Keeps itself current.** `drover self-update` installs the newest build after checking its `SHA256SUMS`,
-  restarts the background service and rolls back if the new build does not come up.
+  restarts the background service and rolls back if the new build does not come up. With `[self_update] auto = true`
+  the service does this by itself once its running checks are done.
 
 ## Goals
 

@@ -5,7 +5,7 @@ use crate::host::anvil::AnvilHost;
 use crate::host::owner::{valid_oid, OwnerPr};
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
-use crate::outbound::SameTree;
+use crate::outbound::{same_tree, SameTree};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -330,7 +330,7 @@ impl DroverService {
             let same = merged
                 .merge_sha
                 .as_deref()
-                .and_then(|sha| SameTree::compare(cfg, r.pr, &r.head, sha));
+                .and_then(|sha| same_tree::compare(cfg, r.pr, &r.head, sha));
             let entry =
                 self.with_store(|s| r.commit_result(s, ready, same.as_ref(), data.clone(), &merged, reconciled))?;
             Ok((entry, merged.merge_sha, reconciled))

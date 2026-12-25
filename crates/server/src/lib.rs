@@ -131,6 +131,12 @@ fn spawn_daemon_timers(
             }
         });
     }
+    if cfg.self_update.auto {
+        match std::env::current_exe().and_then(|exe| exe.canonicalize()) {
+            Ok(exe) => spawn_self_update(service, events_tx, Duration::from_secs(cfg.self_update.check_secs), exe),
+            Err(e) => eprintln!("drover cannot update itself, its own path is unknown: {e}"),
+        }
+    }
     if cfg.mirror_push_secs > 0 {
         spawn_periodic(
             service,
@@ -171,6 +177,34 @@ fn spawn_daemon_timers(
     });
     spawn_periodic(service, events_tx, Duration::from_mins(15), None, |s| {
         drop(s.run_due_ratchet_jobs_if_idle(false, None, "daemon"));
+    });
+}
+
+fn spawn_self_update(
+    service: &Arc<DroverService>,
+    events_tx: &broadcast::Sender<()>,
+    every: Duration,
+    exe: std::path::PathBuf,
+) {
+    let (svc, tx, exe) = (Arc::clone(service), events_tx.clone(), Arc::new(exe));
+    tokio::spawn(async move {
+        let mut pause = every;
+        loop {
+            tokio::time::sleep(pause).await;
+            let (s, exe) = (Arc::clone(&svc), Arc::clone(&exe));
+            match tokio::task::spawn_blocking(move || s.self_update_pass(&exe)).await {
+                Ok(pass) => {
+                    pause = pass.next;
+                    if pass.changed {
+                        drop(tx.send(()));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("self-update pass panicked: {e}");
+                    pause = every;
+                }
+            }
+        }
     });
 }
 

@@ -22,6 +22,10 @@ impl ServeJob {
         Ok(self.svc.status()?.loaded)
     }
 
+    pub(crate) fn pid(&self) -> Result<Option<u32>> {
+        Ok(self.svc.status()?.pid)
+    }
+
     pub(crate) fn restart(&self) -> Result<()> {
         if self.missing_plist().is_none() {
             return Ok(self.svc.restart()?);

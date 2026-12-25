@@ -147,20 +147,20 @@ impl HeavySlots {
         self.holders.push(holder);
         self.active = next.active;
     }
+}
 
-    #[must_use]
-    pub(crate) fn gate(&self, action: FlowAction) -> FlowAction {
-        let slot_action = if !self.command_mode && action_needs_slot(&action) {
-            SlotAction::Builds
-        } else {
-            SlotAction::NonBuilding
-        };
-        match self.cap().gate(slot_action) {
-            SlotDecision::Defer => FlowAction::Wait {
-                reason: HEAVY_WAIT.into(),
-            },
-            SlotDecision::Allow => action,
-        }
+#[must_use]
+pub(crate) fn gate(slots: &HeavySlots, action: FlowAction) -> FlowAction {
+    let slot_action = if !slots.command_mode && action_needs_slot(&action) {
+        SlotAction::Builds
+    } else {
+        SlotAction::NonBuilding
+    };
+    match slots.cap().gate(slot_action) {
+        SlotDecision::Defer => FlowAction::Wait {
+            reason: HEAVY_WAIT.into(),
+        },
+        SlotDecision::Allow => action,
     }
 }
 
@@ -418,18 +418,18 @@ mod tests {
             reason: HEAVY_WAIT.into(),
         };
         for building in [FlowAction::SpawnImpl, fix.clone()] {
-            assert_eq!(full.gate(building), wait);
+            assert_eq!(gate(&full, building), wait);
         }
-        assert_eq!(full.gate(checks.clone()), checks);
+        assert_eq!(gate(&full, checks.clone()), checks);
         let review = FlowAction::SpawnReview {
             pr_number: 1,
             head_sha: "h".into(),
         };
-        assert_eq!(full.gate(review.clone()), review);
+        assert_eq!(gate(&full, review.clone()), review);
 
         let open = HeavySlots::from_lanes(&fleet(2), &[lane("a", "big", 1, "impl", "running")]);
-        assert_eq!(open.gate(FlowAction::SpawnImpl), FlowAction::SpawnImpl);
-        assert_eq!(open.gate(checks.clone()), checks);
+        assert_eq!(gate(&open, FlowAction::SpawnImpl), FlowAction::SpawnImpl);
+        assert_eq!(gate(&open, checks.clone()), checks);
     }
 
     #[test]

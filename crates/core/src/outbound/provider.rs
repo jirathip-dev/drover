@@ -21,9 +21,6 @@ mod azure;
 mod github;
 
 pub(super) trait Adapter {
-    fn valid_project(&self, project: &str) -> bool;
-    fn matches(&self, project: &str, url: &str) -> bool;
-    fn workflow(&self, name: &str) -> bool;
     fn command(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Command>;
     fn verify(&self, remote: &Remote<'_>, sha: &str) -> Result<bool>;
     fn preflight(&self, _remote: &Remote<'_>, _linux: &Linux) -> Result<()> {
@@ -35,19 +32,17 @@ pub(super) trait Adapter {
     fn log_url(&self, remote: &Remote<'_>, id: u64) -> Result<String>;
 }
 
-impl Provider {
-    pub(super) fn adapter(self) -> &'static dyn Adapter {
-        match self {
-            Self::Github => &github::Github,
-            Self::Azure => &azure::Azure,
-        }
+pub(super) fn adapter(provider: Provider) -> &'static dyn Adapter {
+    match provider {
+        Provider::Github => &github::Github,
+        Provider::Azure => &azure::Azure,
     }
 }
 
 impl Transport for Cli {
     fn send(&self, provider: Provider, path: &str, body: Option<Value>) -> Result<Value> {
         let method = if body.is_some() { "POST" } else { "GET" };
-        let mut cmd = provider.adapter().command(method, path, body.as_ref())?;
+        let mut cmd = adapter(provider).command(method, path, body.as_ref())?;
         let output = run_capture(&mut cmd, Duration::from_secs(10))?;
         ensure!(output.status.success(), "external CI request failed");
         serde_json::from_slice(&output.stdout).context("invalid external CI acknowledgement")
@@ -73,10 +68,10 @@ impl Remote<'_> {
     }
 
     pub(super) fn at(&self, sha: &str) -> Result<bool> {
-        self.route.provider.adapter().verify(self, sha)
+        adapter(self.route.provider).verify(self, sha)
     }
     pub(super) fn preflight(&self, linux: &Linux) -> Result<()> {
-        self.route.provider.adapter().preflight(self, linux)
+        adapter(self.route.provider).preflight(self, linux)
     }
     pub(super) fn publish(&self, sha: &str, check: &Check) -> Result<u64> {
         let description = if check.head == sha {
@@ -90,10 +85,7 @@ impl Remote<'_> {
                 format!("Same files failed a later check, at commit {short}")
             }
         };
-        self.route
-            .provider
-            .adapter()
-            .publish(self, sha, check.passed, &description)
+        adapter(self.route.provider).publish(self, sha, check.passed, &description)
     }
     fn status_with_context(&self, path: &str, body: &Value) -> Result<u64> {
         let context = body.get("context").context("missing status context")?;
@@ -109,12 +101,12 @@ impl Remote<'_> {
         positive(&response, "id")
     }
     pub(super) fn dispatch(&self, linux: &Linux, sha: &str) -> Result<u64> {
-        self.route.provider.adapter().dispatch(self, linux, sha)
+        adapter(self.route.provider).dispatch(self, linux, sha)
     }
     pub(super) fn observe(&self, linux: &Linux, sha: &str, id: u64) -> Result<ResultState> {
-        self.route.provider.adapter().observe(self, linux, sha, id)
+        adapter(self.route.provider).observe(self, linux, sha, id)
     }
     pub(super) fn log_url(&self, id: u64) -> Result<String> {
-        self.route.provider.adapter().log_url(self, id)
+        adapter(self.route.provider).log_url(self, id)
     }
 }

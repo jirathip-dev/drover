@@ -67,6 +67,39 @@ To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for
   effect. `code` is `conflict`, `law`, `ci_edit`, `ratchet`, `failed_check` or `error`
   ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
 
+## The server's own update
+
+With [`[self_update] auto`](configuration.md#automatic-updates), `GET /api/v1/status` has `self_update` while there is
+something to say about an update. Otherwise the field is left out.
+
+```json
+{
+  "self_update": {
+    "state": "waiting",
+    "build": "build-0123456",
+    "sha": "0123456789abcdef0123456789abcdef01234567",
+    "since": 1798000000,
+    "until": 1798007200,
+    "checks": [{ "repo": "atlas", "issue": 12, "pr": 34, "head_sha": "89abcdef0123456789abcdef0123456789abcdef", "runner": "local" }],
+    "detail": null
+  }
+}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | No new check starts. The update goes in when `checks` is empty. `until` is when the wait ends |
+| `installing` | The build is being swapped in, and the server restarts |
+| `deferred` | Checks took too long and may start again. `until` is when the next wait begins |
+| `failed` | The build was tried and is not running, `detail` says why. Drover waits for a newer one |
+| `blocked` | Drover cannot look for or install an update, `detail` says why. It keeps looking. `build` and `sha` are `null` |
+
+- `checks`: the checks that still run in the server. A batch gives its first issue and `null` as `pr`.
+- `since` is when the state began. `since` and `until` are Unix seconds. `until` is `null` in the other states.
+- `detail` is text for people and can change.
+
+`drover status` reads the database and not the server, so it does not show this field.
+
 ## Where a lane runs
 
 A lane on a throwaway cloud VM has `"cloud": true` in `GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool

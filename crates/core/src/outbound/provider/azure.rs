@@ -10,21 +10,6 @@ impl Remote<'_> {
     }
 }
 impl Adapter for Azure {
-    fn valid_project(&self, project: &str) -> bool {
-        project.split('/').count() == 3
-    }
-    fn matches(&self, project: &str, url: &str) -> bool {
-        let Some((base, repo)) = project.rsplit_once('/') else {
-            return false;
-        };
-        url == format!("https://dev.azure.com/{base}/_git/{repo}")
-            || ["git@ssh.dev.azure.com:v3/", "ssh://git@ssh.dev.azure.com/v3/"]
-                .iter()
-                .any(|p| url.strip_prefix(p) == Some(project))
-    }
-    fn workflow(&self, name: &str) -> bool {
-        name.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == name)
-    }
     fn command(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Command> {
         let mut cmd = Command::new("az");
         cmd.args([

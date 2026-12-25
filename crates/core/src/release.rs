@@ -124,6 +124,23 @@ impl Origin {
     }
 }
 
+pub(crate) fn is_newer(cfg: &Config, src: &ReleaseSource, live: &str, head: &str) -> Result<bool> {
+    if let Some(known) = crate::ops::bare_contains(cfg.repo(&src.repo)?, live, head) {
+        return Ok(known);
+    }
+    let origin = Origin::of(cfg, src);
+    let slug = origin
+        .github
+        .ok_or_else(|| anyhow!("cannot tell whether {head} is newer than {live}: no local clone or GitHub repo"))?;
+    let path = format!("repos/{slug}/compare/{live}...{head}");
+    let said = crate::process::run_ok(
+        Command::new("gh").args(["api", &path, "--jq", ".status"]),
+        origin.timeout,
+        &format!("gh api {path}"),
+    )?;
+    Ok(said.trim() == "ahead")
+}
+
 pub(crate) fn head(cfg: &Config, repo: &str, branch: &str) -> Result<String> {
     let rcfg = cfg.repo(repo)?;
     if let Some(sha) = crate::ops::bare_branch_sha(rcfg, branch) {
@@ -147,6 +164,40 @@ pub(crate) fn head(cfg: &Config, repo: &str, branch: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_commit_that_contains_the_live_one_is_newer() -> Result<()> {
+        let dir = crate::scratch::ScratchDir::new("release-newer")?;
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C")
+                .arg(&*dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            cmd.args(["-c", "commit.gpgsign=false"]).args(args);
+            crate::process::run_ok(&mut cmd, Duration::from_secs(30), "git").map(|o| o.trim().to_string())
+        };
+        git(&["init", "-b", "main"])?;
+        let commit = |text| {
+            git(&["commit", "--allow-empty", "-m", text])?;
+            git(&["rev-parse", "HEAD"])
+        };
+        let (old, new) = (commit("old")?, commit("new")?);
+        git(&["checkout", "-b", "side", &old])?;
+        let side = commit("side")?;
+        let mut cfg = Config::default();
+        let repo = crate::config::RepoConfig {
+            clone_url: Some(dir.join(".git").display().to_string()),
+            ..Default::default()
+        };
+        cfg.repo.insert("drover".into(), repo);
+        let src = cfg.self_update.drover.clone();
+        assert!(is_newer(&cfg, &src, &old, &new)?);
+        assert!(!is_newer(&cfg, &src, &new, &old)?);
+        assert!(!is_newer(&cfg, &src, &side, &new)?);
+        let unknown = is_newer(&cfg, &src, &"9".repeat(40), &new).unwrap_err();
+        assert!(unknown.to_string().contains("cannot tell"), "{unknown}");
+        Ok(())
+    }
 
     #[test]
     fn tags_follow_release_yml() {

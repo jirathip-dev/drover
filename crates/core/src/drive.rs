@@ -3602,7 +3602,7 @@ pub(crate) fn drive_repo_with_context(
         let build_slots = heavy.as_deref().filter(|_| !to_cloud);
         let gated_by_heavy_build = is_gated_by_heavy_build(build_slots, &decided);
         let action = match build_slots {
-            Some(slots) => slots.gate(decided),
+            Some(slots) => crate::heavy::gate(slots, decided),
             None => decided,
         };
         turn.waiting.heavy |= gated_by_heavy_build;
@@ -4038,7 +4038,7 @@ pub(crate) fn drive_repo_with_context(
                     body_gate::Step::Fix(output) => {
                         let fix = body_gate::fix_action(entry, pr);
                         let gated = match heavy.as_deref() {
-                            Some(slots) => slots.gate(fix),
+                            Some(slots) => crate::heavy::gate(slots, fix),
                             None => fix,
                         };
                         turn.waiting.heavy |= matches!(gated, FlowAction::Wait { .. });
