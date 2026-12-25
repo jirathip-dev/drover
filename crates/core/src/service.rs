@@ -12,8 +12,8 @@ use crate::liveness::{rotation_order, LaneAccounts};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::{
     AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, BundleLink, DashboardStats, EventRecord, ExternalPrInfo,
-    FleetIssue, HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
-    StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
+    FleetIssue, HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus,
+    SelfUpdateStatus, SharedSlice, StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
 use crate::push::apns::Warning;
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
@@ -35,6 +35,7 @@ mod maintenance;
 mod owner;
 mod pause;
 mod pets;
+pub(crate) mod update;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
 const OPEN_PRS_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -157,6 +158,7 @@ struct CachedStatusJson {
     heavy: HeavySlots,
     active_lanes: Vec<LaneInfo>,
     accounts: Vec<AccountSummary>,
+    self_update: Option<SelfUpdateStatus>,
     bytes: Arc<[u8]>,
     tail_offset: Option<usize>,
 }
@@ -333,6 +335,7 @@ pub struct DroverService {
     maintenance: maintenance::Periodic,
     heavy_bypass_told: AtomicBool,
     ci: Arc<ci::Slot>,
+    update: Mutex<update::Phase>,
     runner_error: Mutex<Option<String>>,
     kick_hook: RwLock<Option<KickHook>>,
     ratchet_run_lock: Mutex<()>,
@@ -469,6 +472,7 @@ impl DroverService {
             maintenance: maintenance::Periodic::default(),
             heavy_bypass_told: AtomicBool::new(false),
             ci: Arc::new(ci),
+            update: Mutex::default(),
             runner_error: Mutex::default(),
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
@@ -627,6 +631,7 @@ impl DroverService {
                     && cached.heavy == snap.heavy
                     && cached.active_lanes == snap.active_lanes
                     && cached.accounts == snap.accounts
+                    && cached.self_update == snap.self_update
                 {
                     if cached.now == snap.now {
                         return Ok(Arc::clone(&cached.bytes));
@@ -655,6 +660,7 @@ impl DroverService {
             heavy: snap.heavy,
             active_lanes: snap.active_lanes,
             accounts: snap.accounts,
+            self_update: snap.self_update,
             bytes: Arc::clone(&bytes),
             tail_offset,
         };
@@ -1011,6 +1017,7 @@ impl DroverService {
             active.account(&mut snapshot.heavy);
             snapshot.heavy_in_flight = snapshot.heavy.active;
         }
+        snapshot.self_update = self.self_update_status();
         Ok((cached_gen, snapshot))
     }
 
@@ -2155,7 +2162,7 @@ impl DroverService {
                 continue;
             }
             turn.background = daemon.is_some();
-            turn.offers = Offers::new(&cfg_all, name, cfg, &active);
+            turn.offers = Offers::new(&cfg_all, name, cfg, &active).held(self.checks_held());
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
             turn.cloud = cfg_all.cloud.allows(name);
@@ -4502,6 +4509,7 @@ fn snapshot_from_projection(
         recent_events: proj.recent_events.clone(),
         recent_done: proj.recent_done.clone(),
         accounts,
+        self_update: None,
     })
 }
 

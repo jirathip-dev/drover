@@ -5,22 +5,29 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-const OLD: &str = "1111111111111111111111111111111111111111";
-const NEW: &str = "2222222222222222222222222222222222222222";
+pub(crate) const OLD: &str = "1111111111111111111111111111111111111111";
+pub(crate) const NEW: &str = "2222222222222222222222222222222222222222";
 
-struct Fake {
-    heads: BTreeMap<String, String>,
+pub(crate) struct Fake {
+    pub(crate) heads: BTreeMap<String, String>,
     assets: RefCell<BTreeMap<(String, String), Vec<u8>>>,
     fetched: Cell<usize>,
     in_git: bool,
     loaded: bool,
-    healthy: bool,
-    restarts: Cell<usize>,
+    pub(crate) healthy: bool,
+    pub(crate) restarts: Cell<usize>,
+    pub(crate) newer: bool,
+    pub(crate) serves: bool,
+    pub(crate) handed: Cell<usize>,
+    pub(crate) drive_free: Cell<bool>,
+    pub(crate) finish: Option<(Config, PathBuf)>,
+    pub(crate) no_helper: bool,
+    pub(crate) drive_lock: Option<PathBuf>,
     launchd: Option<(ServeJob, Arc<Mutex<Launchd>>)>,
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             heads: BTreeMap::from([("drover".into(), NEW.into()), ("drover-ui".into(), NEW.into())]),
             assets: RefCell::new(BTreeMap::new()),
@@ -29,11 +36,18 @@ impl Fake {
             loaded: true,
             healthy: true,
             restarts: Cell::new(0),
+            newer: true,
+            serves: true,
+            handed: Cell::new(0),
+            drive_free: Cell::new(false),
+            finish: None,
+            no_helper: false,
+            drive_lock: None,
             launchd: None,
         }
     }
 
-    fn publish(&self, tag: &str, name: &str, bytes: &[u8], sum: Option<&str>) {
+    pub(crate) fn publish(&self, tag: &str, name: &str, bytes: &[u8], sum: Option<&str>) {
         let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
         let line = format!("{}  {name}\n", sum.unwrap_or(&digest));
         let mut a = self.assets.borrow_mut();
@@ -101,9 +115,31 @@ impl World for Fake {
             Err(anyhow!("no healthy serve on {sha}"))
         }
     }
+
+    fn is_newer(&self, _live: &str, _head: &str) -> Result<bool> {
+        Ok(self.newer)
+    }
+
+    fn serves_here(&self) -> Result<bool> {
+        Ok(self.serves)
+    }
+
+    fn hand_over(&self, sha: &str, _stop: &dyn Fn() -> bool) -> Result<()> {
+        self.handed.set(self.handed.get() + 1);
+        self.drive_free.set(match &self.drive_lock {
+            Some(path) => crate::lockfile::try_acquire(path)?.is_some(),
+            None => true,
+        });
+        anyhow::ensure!(!self.no_helper, "systemd-run: not found");
+        if let Some((cfg, exe)) = &self.finish {
+            let rep = handover::finish_in(self, cfg, exe, sha, &Store::open(&cfg.state_db)?);
+            anyhow::ensure!(rep.ok, "{:?}", rep.lines);
+        }
+        Ok(())
+    }
 }
 
-fn line(sha: &str) -> String {
+pub(crate) fn line(sha: &str) -> String {
     format!("drover 0.1.0 ({sha})\n")
 }
 
@@ -151,7 +187,7 @@ impl Drop for Bed {
     }
 }
 
-fn asset() -> &'static str {
+pub(crate) fn asset() -> &'static str {
     release::asset_name().unwrap()
 }
 

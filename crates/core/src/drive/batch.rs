@@ -5,7 +5,7 @@ mod tree;
 pub(crate) use form::Pool;
 pub(crate) use tree::{BatchTree, DIR};
 
-use super::checks::{gate_invocation, record_failure, Reservation, Work, WORKER_WAIT};
+use super::checks::{gate_invocation, record_failure, Reservation, Work};
 use super::fix_check::Report;
 use super::stuck_merge::UNCONFIRMED_SECS;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
@@ -758,7 +758,7 @@ impl BatchCtx<'_> {
             return Ok(Admit::Wait);
         }
         if turn.offers.local_busy() {
-            self.note(batch, WORKER_WAIT)?;
+            self.note(batch, &turn.offers.wait_reason(true))?;
             return Ok(Admit::Wait);
         }
         if !turn.check_pass {

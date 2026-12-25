@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `drover serve` can keep itself on the newest build of its channel, with `auto = true` under `[self_update]`. It starts no
+  new checks, lets the running ones finish and count, and then restarts, with the same health check and rollback as
+  `drover self-update`. It never goes back to an older build and tries each build once. The status names the build and the
+  checks it waits for. Off by default. See [automatic updates](docs/configuration.md#automatic-updates) (#390).
 - Cloud lanes take no heavy build slot of this host, so they start while all slots are full. `max_in_flight` and Shed's
   number of VMs limit them. A lane that falls back to this host waits for a slot first. After a failed start, a repo
   tries no more VMs in that drive, and a full VM limit does not use up an issue's try. A VM that comes up after Drover

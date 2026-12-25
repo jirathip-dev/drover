@@ -19,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 mod runners;
+mod self_update;
 
 struct GatedChecks {
     calls: AtomicUsize,
@@ -130,7 +131,16 @@ struct GatedHarness {
 }
 
 impl GatedHarness {
-    fn new(tag: &str, mut cfg: Config, push: Option<Arc<dyn PushTransport>>) -> Result<Self> {
+    fn new(tag: &str, cfg: Config, push: Option<Arc<dyn PushTransport>>) -> Result<Self> {
+        Self::build(tag, cfg, push, None)
+    }
+
+    fn build(
+        tag: &str,
+        mut cfg: Config,
+        push: Option<Arc<dyn PushTransport>>,
+        drive_lock: Option<&str>,
+    ) -> Result<Self> {
         let dir = temp_dir(tag)?;
         let db = dir.join("state.db");
         cfg.work_dir = dir.join("work");
@@ -149,6 +159,9 @@ impl GatedHarness {
         );
         if let Some(transport) = push {
             svc = svc.with_inline_push(transport);
+        }
+        if let Some(name) = drive_lock {
+            svc = svc.with_drive_lock_for_test(dir.join(name));
         }
         Ok(Self {
             dir,

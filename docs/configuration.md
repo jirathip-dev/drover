@@ -739,6 +739,36 @@ repo = "drover-ui"
 `ui_dir` that is inside a git checkout to `ui_sync_repo`. The commands are in
 [commands](commands.md#services-and-self-update).
 
+### Automatic updates
+
+```toml
+[self_update]
+auto = true               # drover serve installs newer builds of `channel` by itself (default false)
+# check_secs = 300        # how often it looks for one
+# max_wait_secs = 7200    # how long new checks are held back for the running ones
+# on_timeout = "later"    # or "restart": what happens after that
+# retry_secs = 3600       # with "later": time until the next wait
+```
+
+`drover serve` needs a restart to pick these settings up. It then looks for a build of the channel's newest commit and:
+
+1. downloads and checks it, as `drover self-update` does;
+2. starts no new check on any runner, and lets the running ones finish and count. Lanes, reviews and merges go on;
+3. swaps the binary and restarts when no check is left. If the new build is not healthy in time, the old one is put back.
+
+If checks still run after `max_wait_secs`, `"later"` lets checks start again and waits anew after `retry_secs`.
+`"restart"` updates anyway, and the checks that still run start over.
+
+It never installs a build that does not contain the installed commit. Each build is tried once: after a rollback Drover
+waits for a newer one, and `drover self-update` tries the same one again by hand. The server must run as
+`dev.drover.serve` ([`drover timer install`](commands.md#services-and-self-update)) with its drive timer on. A local build
+names no commit, so install a release once with `drover self-update`. `[self_update.ui]` is only installed by that command.
+
+`self_update` in the [status](api.md#the-servers-own-update) shows what it waits for. The events are
+`self-update-waiting`, `self-update-deferred`, `self-update-started`, `self-update-done`, `self-update-rolled-back` and
+`self-update-failed`, in the repo of `[self_update.drover]`. Why it works this way:
+[architecture](architecture/self-update.md).
+
 ## Web Push alerts
 
 Browsers and installed PWAs can get a push when an owner ask opens or a repo enters rate-limit or recovery mode.

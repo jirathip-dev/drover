@@ -1,4 +1,5 @@
 use crate::config::{Config, ReleaseSource};
+use crate::db::Store;
 use crate::release::{self, NotPublished, Origin, SUMS, UI_ASSET};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
@@ -8,7 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod attempt;
+mod handover;
 mod serve_job;
+pub(crate) use attempt::{Build, RolledBack, Tried, FAILED, KINDS, STARTED};
+pub use handover::finish;
+pub(crate) use handover::{alone, stage_beside, staged_path};
 use serve_job::ServeJob;
 
 /// What `drover self-update` was asked to do.
@@ -29,6 +35,17 @@ pub struct UpdateOpts {
 pub struct UpdateReport {
     pub lines: Vec<String>,
     pub ok: bool,
+    #[serde(skip)]
+    pub(crate) tried: Option<Tried>,
+}
+
+impl UpdateReport {
+    fn started() -> Self {
+        Self {
+            ok: true,
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) trait World {
@@ -43,6 +60,9 @@ pub(crate) trait World {
     fn reregister_serve(&self) -> Result<()>;
     fn restore_serve(&self) -> Result<()>;
     fn wait_healthy(&self, sha: &str) -> Result<()>;
+    fn is_newer(&self, live: &str, head: &str) -> Result<bool>;
+    fn serves_here(&self) -> Result<bool>;
+    fn hand_over(&self, sha: &str, stop: &dyn Fn() -> bool) -> Result<()>;
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -54,14 +74,29 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 /// Run `drover self-update` on this host.
 pub fn run(cfg: &Config, cfg_path: &Path, opts: &UpdateOpts) -> UpdateReport {
     let world = Host { cfg, cfg_path, opts };
-    update(&world, cfg, opts)
+    if !cfg.self_update.auto || opts.dry_run {
+        return update(&world, cfg, opts);
+    }
+    let _alone = match alone(cfg) {
+        Ok(lock) => lock,
+        Err(e) => {
+            let mut rep = UpdateReport::default();
+            fail(&mut rep, "drover", &e);
+            return rep;
+        }
+    };
+    let mut rep = update(&world, cfg, opts);
+    if let Some(tried) = rep.tried.take().filter(|_| opts.restart) {
+        let recorded = Store::open(&cfg.state_db).and_then(|s| tried.record(&s, cfg, "cli"));
+        if let Err(e) = recorded {
+            rep.lines.push(format!("= the update's event was not recorded: {e:#}"));
+        }
+    }
+    rep
 }
 
 pub(crate) fn update(world: &dyn World, cfg: &Config, opts: &UpdateOpts) -> UpdateReport {
-    let mut rep = UpdateReport {
-        lines: Vec::new(),
-        ok: true,
-    };
+    let mut rep = UpdateReport::started();
     let channel = opts.channel.as_deref().unwrap_or(&cfg.self_update.channel);
     if let Some(src) = &cfg.self_update.ui {
         if let Err(e) = update_ui(world, cfg, src, channel, opts.dry_run, &mut rep) {
@@ -110,48 +145,65 @@ fn update_binary(
     let src = &cfg.self_update.drover;
     let exe = &opts.exe;
     let head = world.head(&src.repo, channel)?;
-    let tag = release::tag(channel, &head);
     let live = world.version_of(exe).ok().and_then(|v| release::sha_of(&v));
+    let build = Build::new(channel, &head, live.as_deref());
+    let tag = &build.tag;
     if live.as_deref() == Some(head.as_str()) {
         rep.lines.push(format!("= drover is at {tag}"));
         return Ok(());
     }
-    let name = release::asset_name().ok_or_else(|| anyhow!("no release asset for this platform"))?;
+    let name = asset_name()?;
     if opts.dry_run {
-        let from = live
-            .as_deref()
-            .map_or("an unknown build".into(), |s| release::tag(channel, s));
+        let from = build.from.as_deref().unwrap_or("an unknown build");
         rep.lines.push(format!(
             "would install drover {tag} ({name}) over {from} at {}",
             exe.display()
         ));
         return Ok(());
     }
-    let work = sibling(exe, ".update");
     let new = sibling(exe, ".new");
+    stage(world, src, &build, &sibling(exe, ".update"), &new)?;
+    let done = swap(world, &build, exe, &new, opts.restart, rep);
+    rep.tried = Some(Tried::new(build, &done));
+    done
+}
+
+fn asset_name() -> Result<&'static str> {
+    release::asset_name().ok_or_else(|| anyhow!("no release asset for this platform"))
+}
+
+pub(crate) fn stage(world: &dyn World, src: &ReleaseSource, build: &Build, work: &Path, new: &Path) -> Result<()> {
     let staged = (|| {
-        let asset = fetch_verified(world, src, &tag, name, &work)?;
+        let asset = fetch_verified(world, src, &build.tag, asset_name()?, work)?;
         set_executable(&asset)?;
-        std::fs::rename(&asset, &new).with_context(|| format!("moving the download to {}", new.display()))?;
-        let said = world.version_of(&new).context("the download does not run")?;
-        if release::sha_of(&said).as_deref() != Some(head.as_str()) {
-            return Err(anyhow!("the download says {:?}, not {head}", said.trim()));
-        }
-        Ok(())
+        std::fs::rename(&asset, new).with_context(|| format!("moving the download to {}", new.display()))?;
+        says(world, new, &build.sha)
     })();
-    drop(std::fs::remove_dir_all(&work));
-    if let Err(e) = staged {
-        drop(std::fs::remove_file(&new));
-        return Err(e);
+    drop(std::fs::remove_dir_all(work));
+    if staged.is_err() {
+        drop(std::fs::remove_file(new));
     }
+    staged
+}
+
+pub(crate) fn says(world: &dyn World, exe: &Path, sha: &str) -> Result<()> {
+    let said = world.version_of(exe).context("the download does not run")?;
+    if release::sha_of(&said).as_deref() != Some(sha) {
+        return Err(anyhow!("the download says {:?}, not {sha}", said.trim()));
+    }
+    Ok(())
+}
+
+fn swap(world: &dyn World, build: &Build, exe: &Path, new: &Path, restart: bool, rep: &mut UpdateReport) -> Result<()> {
     let old = sibling(exe, ".old");
     if exe.exists() {
         std::fs::copy(exe, &old).with_context(|| format!("keeping the old binary at {}", old.display()))?;
     }
-    std::fs::rename(&new, exe).with_context(|| format!("swapping {} in", exe.display()))?;
-    rep.lines.push(format!("✓ installed drover {tag} at {}", exe.display()));
-    if opts.restart {
-        restart_checked(world, &head, exe, &old, rep)?;
+    std::fs::rename(new, exe).with_context(|| format!("swapping {} in", exe.display()))?;
+    rep.lines
+        .push(format!("✓ installed drover {} at {}", build.tag, exe.display()));
+    if restart {
+        restart_checked(world, &build.sha, exe, &old, rep)?;
     }
     Ok(())
 }
@@ -192,9 +244,7 @@ fn restart_checked(world: &dyn World, head: &str, exe: &Path, old: &Path, rep: &
         world.restart_serve()
     };
     let back = restarted.map_or_else(|r| format!("; its restart failed too: {r:#}"), |()| String::new());
-    Err(e.context(format!(
-        "the new serve is not healthy: rolled back to the old binary{back}"
-    )))
+    Err(e.context(RolledBack(back)))
 }
 
 const UI_MARK: &str = ".drover-ui-build";
@@ -265,10 +315,10 @@ fn set_executable(path: &Path) -> Result<()> {
         .with_context(|| format!("chmod 755 {}", path.display()))
 }
 
-struct Host<'a> {
-    cfg: &'a Config,
-    cfg_path: &'a Path,
-    opts: &'a UpdateOpts,
+pub(crate) struct Host<'a> {
+    pub(crate) cfg: &'a Config,
+    pub(crate) cfg_path: &'a Path,
+    pub(crate) opts: &'a UpdateOpts,
 }
 
 impl Host<'_> {
@@ -348,6 +398,18 @@ impl World for Host<'_> {
         }
         Err(anyhow!("no healthy serve on {sha} within {}s: {last}", limit.as_secs()))
     }
+
+    fn is_newer(&self, live: &str, head: &str) -> Result<bool> {
+        release::is_newer(self.cfg, &self.cfg.self_update.drover, live, head)
+    }
+
+    fn serves_here(&self) -> Result<bool> {
+        Ok(self.serve()?.pid()? == Some(std::process::id()))
+    }
+
+    fn hand_over(&self, sha: &str, stop: &dyn Fn() -> bool) -> Result<()> {
+        handover::start(&farrier_service::Env::host()?, &self.opts.exe, self.cfg_path, sha, stop)
+    }
 }
 
 pub(crate) fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
@@ -393,4 +455,4 @@ fn named_sha(v: &serde_json::Value) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

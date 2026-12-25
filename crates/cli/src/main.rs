@@ -338,6 +338,9 @@ enum Cmd {
         #[arg(help = "Swap the binary but do not restart `dev.drover.serve`")]
         #[arg(long)]
         no_restart: bool,
+        #[arg(help = "Swap in the build of this commit that `drover serve` staged (it runs this itself)")]
+        #[arg(long, hide = true, conflicts_with_all = ["dry_run", "channel", "no_restart"])]
+        finish: Option<String>,
     },
     #[command(about = "Install or check drover's launchd/systemd jobs (`dev.drover.serve`, `dev.drover.backup`)")]
     Timer {
@@ -1144,14 +1147,8 @@ fn timer(sub: &TimerCmd, cfg: &Config, cfg_path: &std::path::Path, json: bool) -
     Ok(())
 }
 
-fn self_update(
-    cfg: &Config,
-    cfg_path: &std::path::Path,
-    opts: &drover_core::self_update::UpdateOpts,
-    json: bool,
-) -> Result<()> {
-    let rep = drover_core::self_update::run(cfg, cfg_path, opts);
-    emit(json, &rep, |r| {
+fn report_update(rep: &drover_core::self_update::UpdateReport, json: bool) -> Result<()> {
+    emit(json, rep, |r| {
         for l in &r.lines {
             println!("{l}");
         }
@@ -1939,15 +1936,19 @@ fn main() -> Result<()> {
             channel,
             exe,
             no_restart,
+            finish,
         } => {
             let exe = exe.map_or_else(this_exe, |e| Ok(e.canonicalize()?))?;
+            if let Some(sha) = finish {
+                return report_update(&drover_core::self_update::finish(&cfg, &cfg_path, &exe, &sha), json);
+            }
             let opts = drover_core::self_update::UpdateOpts {
                 exe,
                 dry_run,
                 channel,
                 restart: !no_restart,
             };
-            return self_update(&cfg, &cfg_path, &opts, json);
+            return report_update(&drover_core::self_update::run(&cfg, &cfg_path, &opts), json);
         }
         Cmd::Timer { sub } => return timer(&sub, &cfg, &cfg_path, json),
         _ => {}

@@ -184,6 +184,9 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.drover.serve.plist
 The installed version does the update, so a version without this repair puts the old binary back instead. To move such a
 version to a signed build, run `drover self-update --no-restart` and then the two commands.
 
+With `[self_update] auto = true` the server does this by itself, after the running checks are done
+([automatic updates](configuration.md#automatic-updates)).
+
 A build that is not published yet is reported as waiting, not as an error. The config for it is under
 [`[self_update]`](configuration.md#self-update-and-the-ui).
 

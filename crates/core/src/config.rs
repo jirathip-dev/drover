@@ -411,6 +411,30 @@ pub struct SelfUpdateConfig {
     /// Seconds each `git`, `gh` or `tar` call may run before it is killed.
     #[serde(default = "default_mirror_upload_timeout_secs")]
     pub fetch_timeout_secs: u64,
+    /// `drover serve` installs newer builds of the channel by itself, once no check runs (default off).
+    #[serde(default)]
+    pub auto: bool,
+    /// Seconds between two looks for a newer build.
+    #[serde(default = "default_update_check_secs")]
+    pub check_secs: u64,
+    /// Seconds new checks are held back for the running ones to finish.
+    #[serde(default = "default_update_max_wait_secs")]
+    pub max_wait_secs: u64,
+    /// What happens when checks still run after `max_wait_secs`.
+    #[serde(default)]
+    pub on_timeout: OnTimeout,
+    /// Seconds until the next wait after `on_timeout = "later"`.
+    #[serde(default = "default_update_retry_secs")]
+    pub retry_secs: u64,
+}
+
+/// When checks outlast `[self_update] max_wait_secs`: `later` waits anew after `retry_secs`, `restart` updates now and the checks start over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnTimeout {
+    #[default]
+    Later,
+    Restart,
 }
 
 impl Default for SelfUpdateConfig {
@@ -421,6 +445,11 @@ impl Default for SelfUpdateConfig {
             ui: None,
             health_timeout_secs: default_health_timeout_secs(),
             fetch_timeout_secs: default_mirror_upload_timeout_secs(),
+            auto: false,
+            check_secs: default_update_check_secs(),
+            max_wait_secs: default_update_max_wait_secs(),
+            on_timeout: OnTimeout::default(),
+            retry_secs: default_update_retry_secs(),
         }
     }
 }
@@ -428,6 +457,21 @@ impl Default for SelfUpdateConfig {
 impl SelfUpdateConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.channel.trim().is_empty() {
+            return Err(anyhow!("self_update.channel is empty"));
+        }
+        if self.fetch_timeout_secs == 0 || self.health_timeout_secs == 0 {
+            return Err(anyhow!("self_update timeouts must be greater than 0"));
+        }
+        if [self.check_secs, self.max_wait_secs, self.retry_secs].contains(&0) {
+            return Err(anyhow!(
+                "self_update check_secs, max_wait_secs and retry_secs must be greater than 0"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1142,13 +1186,7 @@ impl Config {
                 return Err(anyhow!("ui_sync_repo `{r}` needs ui_dir"));
             }
         }
-        if self.self_update.channel.trim().is_empty() {
-            return Err(anyhow!("self_update.channel is empty"));
-        }
-        if self.self_update.fetch_timeout_secs == 0 || self.self_update.health_timeout_secs == 0 {
-            return Err(anyhow!("self_update timeouts must be greater than 0"));
-        }
-        Ok(())
+        self.self_update.validate()
     }
 
     #[must_use]
@@ -1466,6 +1504,18 @@ fn default_derived_data_max_age_hours() -> u64 {
 
 fn default_kick_debounce_ms() -> u64 {
     500
+}
+
+fn default_update_check_secs() -> u64 {
+    300
+}
+
+fn default_update_max_wait_secs() -> u64 {
+    7200
+}
+
+fn default_update_retry_secs() -> u64 {
+    3600
 }
 
 fn default_drive_lock_wait_ms() -> u64 {
