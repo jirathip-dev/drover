@@ -159,7 +159,7 @@ fn a_mirror_intake_ask_alerts_at_once_without_the_issue_text() -> Result<()> {
     fleet.register(TokenKind::Alert, "aa")?;
     let ask = fleet.svc.create_ask_with_state(
         "demo",
-        crate::mirror_watch::intake::ASK_KIND,
+        crate::model::events::INTAKE_ASK_KIND,
         "Copy the outside report?",
         &["Copy".into(), "Skip".into()],
         "test",

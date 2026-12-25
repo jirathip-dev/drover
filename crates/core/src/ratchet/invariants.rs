@@ -5,6 +5,7 @@ use super::bugs::{
 use super::recipe::Lang;
 use super::store::{self, LawApproval};
 use crate::db::{Store, StoreAccess};
+use crate::model::notes::short_digest;
 use crate::model::AskRecord;
 use crate::service::DroverService;
 use anyhow::{Context, Result};
@@ -63,10 +64,6 @@ pub struct LawListChange {
     pub(crate) added: Vec<String>,
     pub(crate) removed: Vec<String>,
     pub(crate) diff: String,
-}
-
-pub(crate) fn short_digest(digest: &str) -> &str {
-    digest.get(..12).unwrap_or(digest)
 }
 
 pub(crate) fn parse_law_gate(name: &str, path: &str, text: &str) -> Option<LawGate> {
@@ -413,7 +410,7 @@ fn record_law_ask_decision(
         ask.id
     );
     let head = entry.head_sha.clone();
-    crate::drive::record_findings(&mut entry, head.as_deref(), &msg);
+    crate::model::notes::record_findings(&mut entry, head.as_deref(), &msg);
     entry.waiting = Some("law list rejected by owner".into());
     entry.updated_at = Store::now_ts();
     s.queue_save_drive(&entry)?;

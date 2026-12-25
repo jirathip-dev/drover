@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) const AMENDMENTS_HEADING: &str = "## Amendments";
-pub(crate) const OWNER_NOTES_KEY: &str = "owner";
 
 /// What one `drover amend` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

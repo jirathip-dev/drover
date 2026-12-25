@@ -1,7 +1,6 @@
 use super::launch::{text, Env, BIN, LEASE, REPO, TOOLS};
 use super::{nonce, Pool};
 use crate::config::Config;
-use crate::db::Store;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -270,7 +269,7 @@ fn verify(cfg: &Config, failed_secs: i64) -> Result<Vec<String>> {
         .and_then(|raw| serde_json::from_slice::<Verified>(&raw).ok());
     if let Some(v) = verified.filter(|v| v.key == key) {
         let keep = if v.bypass.is_empty() { FRESH_SECS } else { failed_secs };
-        if (v.at..v.at.saturating_add(keep)).contains(&Store::now_ts()) {
+        if (v.at..v.at.saturating_add(keep)).contains(&crate::schedule::now_ts()) {
             return Ok(v.bypass);
         }
     }
@@ -290,7 +289,7 @@ fn verify(cfg: &Config, failed_secs: i64) -> Result<Vec<String>> {
     });
     let verified = Verified {
         key,
-        at: Store::now_ts(),
+        at: crate::schedule::now_ts(),
         bypass: found.into_iter().collect(),
     };
     replace(&record, &serde_json::to_string(&verified)?)?;

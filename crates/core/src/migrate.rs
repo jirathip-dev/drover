@@ -1,8 +1,9 @@
 use crate::config::RepoConfig;
+use crate::git::{git_command, git_with_auth};
 use crate::host::{build_host, RepoHost};
 use crate::model::{HistoryBundle, HistoryComment, HistoryIssue, HistoryPr, ImportSummary, ProviderKind};
 use crate::service::DroverService;
-use crate::worktree::{ensure_bare, git_command, git_with_auth};
+use crate::worktree::ensure_bare;
 use anyhow::{bail, ensure, Context, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use serde::{Deserialize, Serialize};

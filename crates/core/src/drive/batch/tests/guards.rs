@@ -189,7 +189,7 @@ fn a_failed_combined_measurement_blames_nobody() -> Result<()> {
 #[test]
 fn a_host_error_does_not_count_the_members_as_measured() -> Result<()> {
     let mut rig = guarded_rig("mkfifo never; read -r _ <never; echo 1")?;
-    let local = rig.cfg.check_runner.entry(crate::check_runner::RunnerName::Local);
+    let local = rig.cfg.check_runner.entry(crate::config::runners::RunnerName::Local);
     local.or_default().timeout_secs = Some(1);
     rig.restart()?;
     let _issues = [rig.reviewed("one.rs", "\n")?, rig.reviewed("two.rs", "\n")?];

@@ -2,9 +2,9 @@ mod events;
 
 use crate::config::{Config, MirrorConfig, ProviderKind};
 use crate::db::Store;
+use crate::git::resolve_mirror_branches;
 use crate::liveness::{fingerprint, TAIL_LINES};
 use crate::model::{AskRecord, LaneInfo, QueueEntry, FLEET_SCOPE};
-use crate::ops::resolve_mirror_branches;
 use crate::service::DroverService;
 use crate::shed::{is_drover_lane_name, provider_of};
 use anyhow::Result;
@@ -383,7 +383,7 @@ impl Answer<'_> {
 }
 
 fn ask_item(ask: AskRecord, pr: Option<u64>, agent: Option<String>) -> NeedItem {
-    let title = if ask.kind == crate::mirror_watch::intake::ASK_KIND {
+    let title = if ask.kind == crate::model::events::INTAKE_ASK_KIND {
         INTAKE_TITLE.to_string()
     } else {
         first_line(&ask.question)

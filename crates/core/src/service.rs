@@ -280,7 +280,7 @@ impl JobRuntimeState {
     fn has_running_worktree(&self, repo: &str, dir_name: &str) -> bool {
         self.running
             .keys()
-            .any(|(r, j)| r == repo && crate::worktree::job_worktree_dir(j).eq_ignore_ascii_case(dir_name))
+            .any(|(r, j)| r == repo && crate::jobs::job_worktree_dir(j).eq_ignore_ascii_case(dir_name))
     }
 
     fn is_worktree_protected(&self, repo: &str, dir_name: &str) -> bool {
@@ -290,7 +290,7 @@ impl JobRuntimeState {
     fn protected_worktree_paths(&self, work_dir: &Path) -> Vec<PathBuf> {
         let mut paths = Vec::with_capacity(self.running.len() + self.pinned_worktrees.len());
         for (repo, job) in self.running.keys() {
-            paths.push(work_dir.join(repo).join(crate::worktree::job_worktree_dir(job)));
+            paths.push(work_dir.join(repo).join(crate::jobs::job_worktree_dir(job)));
         }
         for ((repo, _), (dir_name, _)) in &self.pinned_worktrees {
             paths.push(work_dir.join(repo).join(dir_name));
@@ -1178,9 +1178,13 @@ impl DroverService {
         let (notes, entry_lane) = self
             .with_store(|s| {
                 s.queue_update_workflow(repo, issue, |fresh, wf| {
-                    let notes =
-                        amend::amend_notes(wf.notes.get(amend::OWNER_NOTES_KEY).map(String::as_str), &line, replace);
-                    wf.notes.insert(amend::OWNER_NOTES_KEY.to_string(), notes.clone());
+                    let notes = amend::amend_notes(
+                        wf.notes.get(crate::model::notes::OWNER_NOTES_KEY).map(String::as_str),
+                        &line,
+                        replace,
+                    );
+                    wf.notes
+                        .insert(crate::model::notes::OWNER_NOTES_KEY.to_string(), notes.clone());
                     Ok((notes, fresh.lane.clone()))
                 })
             })?
@@ -1673,7 +1677,7 @@ impl DroverService {
             crate::ratchet::invariants::apply_law_ask_answer(self, &ask, actor);
         } else if ask.kind == crate::ratchet::file::REMOVAL_ASK_KIND {
             crate::ratchet::file::apply_removal_ask_answer(self, &ask, actor);
-        } else if ask.kind == crate::ci_guard::CI_EDIT_ASK_KIND {
+        } else if ask.kind == crate::model::events::CI_EDIT_ASK_KIND {
             drop(self.with_store(|s| crate::ci_guard::apply_ci_edit_ask_answer(s, &ask, actor)));
         }
         self.send_webhooks(&Event::ask("ask.answered", &ask));
@@ -2880,7 +2884,7 @@ impl DroverService {
     }
 
     pub(crate) fn prepare_job_worktree(&self, repo: &str, rcfg: &RepoConfig, job: &str) -> Result<PathBuf> {
-        let dir_name = crate::worktree::job_worktree_dir(job);
+        let dir_name = crate::jobs::job_worktree_dir(job);
         let key = worktree_key(repo, &dir_name);
         let mut state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.evicting_worktrees.contains(&key) {
@@ -2899,7 +2903,7 @@ impl DroverService {
     }
 
     fn pin_job_worktree(&self, repo: &str, job: &str) -> Result<JobClaim<'_>> {
-        let dir_name = crate::worktree::job_worktree_dir(job);
+        let dir_name = crate::jobs::job_worktree_dir(job);
         let pin_lock = self
             .job_locks_root
             .as_deref()
@@ -3204,7 +3208,7 @@ impl DroverService {
                     for info in listed {
                         let key = (info.repo, info.job);
                         if !running_jobs.contains(&key) {
-                            let dir_name = crate::worktree::job_worktree_dir(&key.1);
+                            let dir_name = crate::jobs::job_worktree_dir(&key.1);
                             if is_job_run_locked_externally(root, &key.0, &dir_name) {
                                 running_jobs.insert(key);
                             }
@@ -3243,7 +3247,7 @@ impl DroverService {
             });
         };
         let is_agent = resolved.is_agent_job();
-        let dir_name = crate::worktree::job_worktree_dir(job);
+        let dir_name = crate::jobs::job_worktree_dir(job);
         loop {
             let gen_before = self.job_lane_gen.load(Ordering::Acquire);
             let lanes = self
@@ -3285,7 +3289,7 @@ impl DroverService {
 
     pub(crate) fn try_reserve_running_job(&self, repo: &str, job: &str) -> Option<JobClaim<'_>> {
         let key = (repo.to_string(), job.to_string());
-        let dir_name = crate::worktree::job_worktree_dir(job);
+        let dir_name = crate::jobs::job_worktree_dir(job);
         let mut state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.running.contains_key(&key) || state.has_running_worktree(repo, &dir_name) {
             return None;
@@ -3313,7 +3317,7 @@ impl DroverService {
         shed_live_lanes: Option<&[String]>,
         max_job_lanes: usize,
     ) -> std::result::Result<(), String> {
-        let lane_name = crate::ops::job_lane_name(repo, job);
+        let lane_name = crate::jobs::job_lane_name(repo, job);
         let Some(shed_live) = shed_live_lanes else {
             return match crate::ops::job_lane_wait(None, &lane_name, max_job_lanes) {
                 Some(wait) => Err(wait),
@@ -3324,7 +3328,7 @@ impl DroverService {
         let mut combined: BTreeSet<String> = shed_live.iter().cloned().collect();
         for ((r, j), &holds_slot) in &state.running {
             if r == repo && j != job && holds_slot {
-                combined.insert(crate::ops::job_lane_name(repo, j));
+                combined.insert(crate::jobs::job_lane_name(repo, j));
             }
         }
         let combined_vec: Vec<String> = combined.into_iter().collect();
@@ -3485,7 +3489,7 @@ fn active_repo_agent_lanes(lanes: &[LaneInfo], running: &HashMap<(String, String
         .collect();
     for ((r, j), &holds_slot) in running {
         if r == repo && holds_slot {
-            active.insert(crate::ops::job_lane_name(repo, j));
+            active.insert(crate::jobs::job_lane_name(repo, j));
         }
     }
     active.into_iter().collect()

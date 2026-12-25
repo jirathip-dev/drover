@@ -1,22 +1,17 @@
 mod text;
 
 use super::{strs, Pass};
-use crate::bundle::CLOSED_EVENT;
 use crate::config::{MirrorConfig, RepoConfig};
 use crate::db::Store;
-use crate::host::owner::valid_oid;
+use crate::git::{resolve_mirror_branches, valid_oid};
+use crate::model::events::{BUNDLE_CLOSED_EVENT, INTAKE_ASK_KIND, INTAKE_WITHHELD};
 use crate::model::{resolve_ask_choice, AskRecord, EventRecord};
-use crate::ops::resolve_mirror_branches;
 use crate::service::DroverService;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-
-pub(crate) const ASK_KIND: &str = "mirror-intake";
-pub(crate) const WITHHELD: &str =
-    "A GitHub issue is waiting for the owner. Its text comes from outside and is withheld from agents.";
 
 const COPY: &str = "Copy";
 const SKIP: &str = "Skip";
@@ -137,7 +132,7 @@ impl State {
         let answers = store
             .list_asks(Some(repo), false)?
             .into_iter()
-            .filter(|a| a.kind == ASK_KIND)
+            .filter(|a| a.kind == INTAKE_ASK_KIND)
             .filter_map(|a| Some((a.id, a.answer?)))
             .collect();
         Ok(Self { items, answers })
@@ -250,7 +245,7 @@ fn landing(events: &[EventRecord], issue: u64) -> Option<&EventRecord> {
     let last = |n: u64| events.iter().rev().find(|e| e.issue == Some(n));
     let event = last(issue)?;
     let bundle = event.data.get("bundle").and_then(Value::as_u64);
-    let of_bundle = bundle.filter(|_| event.kind == CLOSED_EVENT).and_then(last);
+    let of_bundle = bundle.filter(|_| event.kind == BUNDLE_CLOSED_EVENT).and_then(last);
     Some(of_bundle.unwrap_or(event))
 }
 
@@ -308,7 +303,7 @@ impl Pass<'_> {
             .collect();
         let ask = self.svc.create_ask_with_state(
             self.repo,
-            ASK_KIND,
+            INTAKE_ASK_KIND,
             question,
             &strs(&options),
             self.actor,
@@ -433,7 +428,7 @@ impl Pass<'_> {
         }
         let merged = self
             .svc
-            .with_store(|s| s.events_of_kinds(self.repo, &["merged", CLOSED_EVENT]))?;
+            .with_store(|s| s.events_of_kinds(self.repo, &["merged", BUNDLE_CLOSED_EVENT]))?;
         for (number, copy, retry) in waiting {
             let Some(event) = landing(&merged, copy) else {
                 continue;
@@ -520,8 +515,8 @@ impl Pass<'_> {
 
 /// Replaces the question of a mirror intake ask, which quotes text from outside, before an agent sees the ask.
 pub fn withhold_ask(ask: &mut AskRecord) {
-    if ask.kind == ASK_KIND {
-        ask.question = WITHHELD.to_string();
+    if ask.kind == INTAKE_ASK_KIND {
+        ask.question = INTAKE_WITHHELD.to_string();
     }
 }
 
@@ -530,10 +525,10 @@ pub fn withhold(value: &mut Value) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(withhold),
         Value::Object(fields) => {
-            let intake = fields.get("kind").and_then(Value::as_str) == Some(ASK_KIND);
+            let intake = fields.get("kind").and_then(Value::as_str) == Some(INTAKE_ASK_KIND);
             for (key, field) in fields.iter_mut() {
                 if intake && key == "question" {
-                    *field = Value::from(WITHHELD);
+                    *field = Value::from(INTAKE_WITHHELD);
                 } else {
                     withhold(field);
                 }
@@ -548,14 +543,17 @@ impl DroverService {
     pub fn check_agent_may_answer(&self, id: &str) -> Result<()> {
         let ask = self.with_read_store(|s| s.get_ask(id))?;
         ensure!(
-            ask.is_none_or(|a| a.kind != ASK_KIND),
+            ask.is_none_or(|a| a.kind != INTAKE_ASK_KIND),
             "ask `{id}` is about text from outside, so only the owner may answer it"
         );
         Ok(())
     }
 
     pub(crate) fn check_intake_choice(&self, id: &str, choice: &str) -> Result<()> {
-        let Some(ask) = self.with_read_store(|s| s.get_ask(id))?.filter(|a| a.kind == ASK_KIND) else {
+        let Some(ask) = self
+            .with_read_store(|s| s.get_ask(id))?
+            .filter(|a| a.kind == INTAKE_ASK_KIND)
+        else {
             return Ok(());
         };
         let answer = resolve_ask_choice(&ask.options, choice);

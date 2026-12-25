@@ -1,9 +1,10 @@
+use super::commit;
 use super::provider::{Cli, Remote, ResultState, Transport};
-use super::{commit, Linux, Route};
+use crate::config::outbound::{Linux, Route};
 use crate::config::{Config, RepoConfig};
 use crate::db::outbound::{Delivery, MirrorTip};
 use crate::db::Store;
-use crate::ops::bare_branch_sha;
+use crate::git::bare_branch_sha;
 use crate::service::DroverService;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};

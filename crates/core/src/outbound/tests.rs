@@ -1,10 +1,12 @@
 use super::provider::{Remote, ResultState, Transport};
 use super::worker::{verified, Evidence};
 use super::*;
-use crate::config::{Config, MirrorConfig};
+use crate::config::outbound::{Linux, Provider, Route};
+use crate::config::{Config, MirrorConfig, ProviderKind, RepoConfig};
 use crate::db::outbound::{Check, Delivery, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
 use crate::db::Store;
 use crate::service::DroverService;
+use anyhow::Context;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;

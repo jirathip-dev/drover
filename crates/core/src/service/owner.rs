@@ -1,8 +1,9 @@
 use super::{DriveReport, DroverService, IssueStage, ProjectionDelta, QueueEntry, RepoConfig, Store};
 use crate::config::ProviderKind;
 use crate::drive::{close_issue_best_effort, findings_section, follow_through_merge, mirror_targets};
+use crate::git::valid_oid;
 use crate::host::anvil::AnvilHost;
-use crate::host::owner::{valid_oid, OwnerPr};
+use crate::host::owner::OwnerPr;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
 use crate::outbound::{same_tree, SameTree};
@@ -223,7 +224,7 @@ impl DroverService {
             if p.try_exists()? {
                 ensure!(
                     !std::path::Path::new(
-                        crate::worktree::git_with_auth(
+                        crate::git::git_with_auth(
                             cfg,
                             &["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"],
                             Some(&p)

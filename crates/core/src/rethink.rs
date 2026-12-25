@@ -1,3 +1,4 @@
+use crate::config::labels::{architect_label, BUG_LABELS};
 use crate::config::{RepoConfig, ScheduledJobConfig};
 use crate::db::{Store, StoreAccess};
 use crate::drive::match_pr_for_issue;
@@ -10,10 +11,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
-pub(crate) const JOB_NAME: &str = "rethink";
+pub(crate) use crate::jobs::RETHINK as JOB_NAME;
 pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
 pub(crate) const THRESHOLD: usize = 3;
-pub(crate) const BUG_LABELS: [&str; 2] = ["bug", "repro"];
+
 pub(crate) const TITLE_PREFIX: &str = "rethink: ";
 pub(crate) const DIGEST_PREFIX: &str = "follow-ups: ";
 const NOT_FIXED_TITLE: &str = "not fixed";
@@ -276,14 +277,6 @@ pub(crate) fn issue_body(due: &Due, digest_url: &str) -> String {
         sub = due.subsystem,
         list = list.join("\n"),
     )
-}
-
-pub(crate) fn architect_label(cfg: &RepoConfig) -> String {
-    cfg.role_labels
-        .get("architect")
-        .and_then(|labels| labels.iter().find(|l| l.as_str() != "*"))
-        .cloned()
-        .unwrap_or_else(|| "architect".into())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

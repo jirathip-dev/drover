@@ -143,7 +143,7 @@ pub(crate) fn is_newer(cfg: &Config, src: &ReleaseSource, live: &str, head: &str
 
 pub(crate) fn head(cfg: &Config, repo: &str, branch: &str) -> Result<String> {
     let rcfg = cfg.repo(repo)?;
-    if let Some(sha) = crate::ops::bare_branch_sha(rcfg, branch) {
+    if let Some(sha) = crate::git::bare_branch_sha(rcfg, branch) {
         return Ok(sha);
     }
     let url = rcfg.resolved_clone_url();

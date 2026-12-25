@@ -8,9 +8,8 @@ mod pets;
 
 pub(crate) use bundle::{NewBundle, TakeOut};
 
-use crate::drive::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::flow::{stage_feedback_key, PreImplStage};
-use crate::mirror_watch::intake;
+use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::{
     allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
     resolve_ask_choice, AgentKeyInfo, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
@@ -361,9 +360,7 @@ impl Store {
 
     #[must_use]
     pub fn now_ts() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+        crate::schedule::now_ts()
     }
 
     pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
@@ -546,7 +543,7 @@ impl Store {
             let ts: i64 = row.get(0)?;
             let data: String = row.get(1)?;
             let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-            if crate::ops::is_ratchet_job_skipped_event(kind, &v) {
+            if crate::jobs::is_ratchet_job_skipped_event(kind, &v) {
                 continue;
             }
             if v.get("status").and_then(Value::as_str) == Some("deferred") {
@@ -1713,14 +1710,14 @@ impl Store {
         if entry.stage.is_terminal() || matches!(entry.stage, IssueStage::WaitingAsk | IssueStage::Parked) {
             workflow.stall_retry = None;
         }
-        match fresh.workflow.notes.get(crate::amend::OWNER_NOTES_KEY) {
+        match fresh.workflow.notes.get(crate::model::notes::OWNER_NOTES_KEY) {
             Some(notes) => {
                 workflow
                     .notes
-                    .insert(crate::amend::OWNER_NOTES_KEY.to_string(), notes.clone());
+                    .insert(crate::model::notes::OWNER_NOTES_KEY.to_string(), notes.clone());
             }
             None => {
-                workflow.notes.remove(crate::amend::OWNER_NOTES_KEY);
+                workflow.notes.remove(crate::model::notes::OWNER_NOTES_KEY);
             }
         }
         let failed = serde_json::to_string(&entry.failed_heads)?;
@@ -2747,8 +2744,8 @@ impl Store {
                 drive_owned,
                 images_json
             ])?;
-        let logged = if kind == intake::ASK_KIND {
-            intake::WITHHELD
+        let logged = if kind == crate::model::events::INTAKE_ASK_KIND {
+            crate::model::events::INTAKE_WITHHELD
         } else {
             question
         };
@@ -3916,7 +3913,7 @@ impl Store {
     }
 
     pub(crate) fn has_open_ci_edit_ask(&self, repo: &str, issue: u64, head_sha: &str) -> Result<bool> {
-        let short = crate::ratchet::invariants::short_digest(head_sha);
+        let short = crate::model::notes::short_digest(head_sha);
         let found: Option<String> = self
             .conn
             .query_row(
@@ -3924,7 +3921,7 @@ impl Store {
                 params![
                     repo,
                     i64::try_from(issue)?,
-                    crate::ci_guard::CI_EDIT_ASK_KIND,
+                    crate::model::events::CI_EDIT_ASK_KIND,
                     format!("%{short}%")
                 ],
                 |r| r.get(0),

@@ -2,8 +2,10 @@ use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
 use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
+use crate::model::events::CI_EDIT_ASK_KIND;
+use crate::model::notes::short_digest;
 use crate::model::{AskRecord, HostPr};
-use crate::ratchet::invariants::{law_ask_question, short_digest, LAW_APPROVE_OPTION, LAW_ASK_KIND, LAW_REJECT_OPTION};
+use crate::ratchet::invariants::{law_ask_question, LAW_APPROVE_OPTION, LAW_ASK_KIND, LAW_REJECT_OPTION};
 use crate::ratchet::store::{
     has_open_law_ask, latest_law_digest_at_head, law_approval, record_law_change, LawApproval,
 };
@@ -11,7 +13,6 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::Command;
 
-pub(crate) const CI_EDIT_ASK_KIND: &str = "ci-edit";
 pub(crate) const CI_EDIT_APPROVE_OPTION: &str = "Approve CI file edits";
 pub(crate) const CI_EDIT_REJECT_OPTION: &str = "Reject CI file edits";
 

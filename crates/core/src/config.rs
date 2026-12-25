@@ -1,5 +1,10 @@
-use crate::check_runner::{RunnerConfig, RunnerName};
-use crate::cloud::CloudConfig;
+pub(crate) mod cloud;
+pub(crate) mod labels;
+pub(crate) mod outbound;
+pub(crate) mod runners;
+
+use crate::config::cloud::CloudConfig;
+use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -553,7 +558,7 @@ impl ApnsConfig {
 
     fn validate(&self) -> Result<()> {
         if let Some(url) = &self.relay_url {
-            crate::push::apns::check_relay_url(url)?;
+            crate::local_http::check_relay_url(url)?;
         }
         if let Some(id) = &self.bundle_id {
             let ok = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
@@ -778,7 +783,7 @@ pub struct RepoConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_max: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outbound_ci: Option<crate::outbound::Route>,
+    pub outbound_ci: Option<crate::config::outbound::Route>,
     #[serde(default)]
     pub local_nightly: bool,
     #[serde(default)]
@@ -1149,8 +1154,8 @@ impl Config {
             hook.validate().with_context(|| format!("webhook {}", at + 1))?;
         }
         self.push.apns.validate()?;
-        crate::check_runner::validate(self)?;
-        crate::cloud::validate(self)?;
+        crate::config::runners::validate(self)?;
+        crate::config::cloud::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {
@@ -1272,9 +1277,9 @@ fn validate_repo_jobs<'a>(
     seen_job_lanes: &mut BTreeMap<String, (&'a str, &'a str)>,
 ) -> Result<()> {
     let mut seen_worktree_dirs: BTreeMap<String, &str> = BTreeMap::new();
-    for builtin in crate::ops::builtin_job_names() {
-        seen_worktree_dirs.insert(crate::worktree::job_worktree_dir(builtin).to_ascii_lowercase(), builtin);
-        let lane = crate::ops::job_lane_name(name, builtin);
+    for builtin in crate::jobs::builtin_job_names() {
+        seen_worktree_dirs.insert(crate::jobs::job_worktree_dir(builtin).to_ascii_lowercase(), builtin);
+        let lane = crate::jobs::job_lane_name(name, builtin);
         if let Some((prev_repo, prev_job)) = seen_job_lanes.insert(lane.clone(), (name, builtin)) {
             return Err(anyhow!(
                 "jobs `{prev_repo}/{prev_job}` and `{name}/{builtin}` collide on lane name `{lane}`; rename one of them"
@@ -1291,37 +1296,37 @@ fn validate_repo_jobs<'a>(
                  configure `[repo.{name}.job.shrink]` (or remove `[repo.{name}.job.{jname}]`) instead"
             ));
         }
-        if jname == crate::ops::NIGHTLY_JOB_NAME {
+        if jname == crate::jobs::NIGHTLY_JOB_NAME {
             return Err(anyhow!(
                 "repo `{name}`: `[repo.{name}.job.nightly]` conflicts with the built-in `nightly` job; \
                  configure `local_nightly` / `nightly_cmd` on `[repo.{name}]` or rename the custom job"
             ));
         }
-        if crate::ops::is_reserved_event_job_name(jname) {
+        if crate::jobs::is_reserved_event_job_name(jname) {
             return Err(anyhow!(
                 "repo `{name}`: `[repo.{name}.job.{jname}]` is reserved because `job-{jname}` is an internal drover event; rename the custom job"
             ));
         }
-        if crate::ops::is_builtin_non_ratchet_job(jname) && jcfg.ratchet {
+        if crate::jobs::is_builtin_non_ratchet_job(jname) && jcfg.ratchet {
             return Err(anyhow!(
                 "repo `{name}`: `[repo.{name}.job.{jname}]` cannot set `ratchet = true` because `{jname}` is a built-in non-ratchet job"
             ));
         }
-        if crate::ratchet::job::is_builtin(jname) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        if crate::jobs::is_builtin(jname) && jcfg.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
             let ratchet_dir = crate::needs::path(crate::needs::Need::RatchetDir);
             return Err(anyhow!(
                 "repo `{name}`: `[repo.{name}.job.{jname}]` cannot set `cmd` because `{jname}` is a built-in ratchet job; rename the custom job or move its measurement into `{ratchet_dir}/{jname}.toml`"
             ));
         }
-        if !crate::ops::is_builtin_job(jname) {
-            let dir = crate::worktree::job_worktree_dir(jname);
+        if !crate::jobs::is_builtin_job(jname) {
+            let dir = crate::jobs::job_worktree_dir(jname);
             let key = dir.to_ascii_lowercase();
             if let Some(prev) = seen_worktree_dirs.insert(key, jname.as_str()) {
                 return Err(anyhow!(
                     "repo `{name}`: jobs `{prev}` and `{jname}` collide on worktree directory `{dir}`; rename one of them"
                 ));
             }
-            let lane = crate::ops::job_lane_name(name, jname);
+            let lane = crate::jobs::job_lane_name(name, jname);
             if let Some((prev_repo, prev_job)) = seen_job_lanes.insert(lane.clone(), (name, jname.as_str())) {
                 return Err(anyhow!(
                     "jobs `{prev_repo}/{prev_job}` and `{name}/{jname}` collide on lane name `{lane}`; rename one of them"

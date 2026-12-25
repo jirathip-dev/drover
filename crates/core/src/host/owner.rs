@@ -1,3 +1,4 @@
+use crate::git::valid_oid;
 use crate::host::anvil::AnvilHost;
 use crate::service::OwnerMerge;
 use anyhow::{ensure, Context, Result};
@@ -42,10 +43,6 @@ impl OwnerPr {
         }
         Ok(())
     }
-}
-
-pub(crate) fn valid_oid(sha: &str) -> bool {
-    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha.bytes().any(|b| b != b'0')
 }
 
 #[derive(Deserialize)]

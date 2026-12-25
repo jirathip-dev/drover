@@ -2,10 +2,11 @@ use super::{idle, unowned, FlowAction, HostPr, IssueStage, Path, QueueEntry};
 use crate::db::ExpectedPrState;
 use crate::drive::{lane_push, prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
 use crate::flow::{fix_or_escalate, IssueFacts};
+use crate::git::git_with_auth;
 use crate::model::{name_files, PARK_OPTION, RETRY_MERGE_OPTION};
 use crate::worktree::{
-    broken_checkout, edited_files, git_with_auth, is_dirty, merge_parent, pending_operation, shared_changed_files,
-    unpublished_branch, unpushed_commit_times, unpushed_commits,
+    broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_branch,
+    unpushed_commit_times, unpushed_commits,
 };
 use anyhow::{anyhow, ensure, Result};
 use std::path::PathBuf;
@@ -39,7 +40,7 @@ fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
         "no matching ended fix for this PR and round"
     );
     let recorded = start.data.get("head_sha").and_then(serde_json::Value::as_str);
-    let prior = entry.workflow.notes.get(crate::drive::LAST_FAILURE_HEAD_NOTE);
+    let prior = entry.workflow.notes.get(crate::model::notes::LAST_FAILURE_HEAD_NOTE);
     let conflict = events
         .get(2)
         .filter(|e| matches!(e.kind.as_str(), "update-conflict" | "conflict-resumed"));

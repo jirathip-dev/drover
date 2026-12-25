@@ -960,8 +960,8 @@ fn an_unfinished_issue_that_closed_with_its_bundle_is_reopened_and_queued() -> R
     let (done, closed, returned) = svc.with_store(|s| {
         Ok((
             s.bundle_done("demo")?,
-            s.has_event("demo", 3, crate::bundle::CLOSED_EVENT)?,
-            s.has_event("demo", 3, crate::bundle::RETURNED_EVENT)?,
+            s.has_event("demo", 3, crate::model::events::BUNDLE_CLOSED_EVENT)?,
+            s.has_event("demo", 3, crate::model::events::BUNDLE_RETURNED_EVENT)?,
         ))
     })?;
     assert!(done.contains(&1) && !done.contains(&3), "{done:?}");

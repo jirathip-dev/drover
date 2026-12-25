@@ -11,10 +11,13 @@ use crate::config::{
 use crate::db::{JobHistory, Store, StoreAccess};
 use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash};
 use crate::disk::{issue_number, real_dir, Inventory};
+use crate::git::{bare_branch_sha, resolve_mirror_branches};
 use crate::host::anvil::AnvilHost;
+use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, NIGHTLY_JOB_NAME};
 use crate::liveness::{fingerprint, job_lane_stalled, LaneAccounts};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
+use crate::process::path_eq_or_inside;
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
@@ -100,18 +103,6 @@ pub struct JobRunReport {
     pub detail: String,
 }
 
-pub(crate) fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<String> {
-    if mirror_branch == "*" {
-        let mut out = vec![repo_cfg.integration.clone()];
-        if repo_cfg.integration != "main" {
-            out.push("main".into());
-        }
-        out
-    } else {
-        vec![mirror_branch.to_string()]
-    }
-}
-
 fn is_bare_repo(repo_cfg: &RepoConfig) -> bool {
     Command::new("git")
         .args([
@@ -137,33 +128,6 @@ pub(crate) fn bare_contains(repo_cfg: &RepoConfig, old: &str, new: &str) -> Opti
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
-    }
-}
-
-pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
-    let url = repo_cfg.resolved_clone_url();
-    let p = Path::new(&url);
-    if !p.exists() {
-        return None;
-    }
-    let out = Command::new("git")
-        .args([
-            "--git-dir",
-            &url,
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{branch}"),
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() {
-        None
-    } else {
-        Some(sha)
     }
 }
 
@@ -333,16 +297,6 @@ pub(crate) fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
     }
     let p = PathBuf::from(target);
     Some(if p.is_absolute() { p } else { wt_path.join(p) })
-}
-
-pub(crate) fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
-    if candidate == root || candidate.starts_with(root) {
-        return true;
-    }
-    match (std::fs::canonicalize(candidate), std::fs::canonicalize(root)) {
-        (Ok(c), Ok(r)) => c == r || c.starts_with(&r),
-        _ => false,
-    }
 }
 
 pub(crate) fn is_live_cwd(live_cwds: &[PathBuf], wt: &Path) -> bool {
@@ -923,43 +877,6 @@ pub fn list_jobs(cfg: &Config, repo: Option<&str>) -> Result<Vec<JobInfo>> {
     Ok(out)
 }
 
-pub(crate) const NIGHTLY_JOB_NAME: &str = "nightly";
-
-pub(crate) const RESERVED_EVENT_JOB_NAMES: &[&str] = &["skipped", "ratchet", "harvest-failed"];
-
-#[must_use]
-pub(crate) fn is_reserved_event_job_name(name: &str) -> bool {
-    RESERVED_EVENT_JOB_NAMES.contains(&name)
-}
-
-pub(crate) fn is_builtin_non_ratchet_job(name: &str) -> bool {
-    name == NIGHTLY_JOB_NAME || name == rethink::JOB_NAME || name == hotspots::JOB_NAME || name == setup_scan::JOB_NAME
-}
-
-pub(crate) fn is_builtin_job(name: &str) -> bool {
-    is_builtin_non_ratchet_job(name) || crate::ratchet::job::is_builtin(name)
-}
-
-pub(crate) fn builtin_job_names() -> Vec<&'static str> {
-    let mut names = vec![
-        NIGHTLY_JOB_NAME,
-        rethink::JOB_NAME,
-        hotspots::JOB_NAME,
-        setup_scan::JOB_NAME,
-    ];
-    names.extend(crate::ratchet::job::BUILTIN_NAMES);
-    names
-}
-
-#[must_use]
-pub(crate) fn is_ratchet_job_skipped_event(kind: &str, data: &Value) -> bool {
-    kind == crate::ratchet::store::JOB_SKIPPED
-        && data.get("status").is_none()
-        && data.get("ok").is_none()
-        && data.get("error").is_none()
-        && data.get("job").and_then(Value::as_str).is_some()
-}
-
 /// One held ratchet metric reported in [`JobStatus::metrics`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RatchetMetricStatus {
@@ -1041,11 +958,6 @@ pub(crate) fn resolve_job(rcfg: &RepoConfig, job: &str) -> Option<ResolvedJob> {
     }
 }
 
-#[must_use]
-pub(crate) fn job_lane_name(repo: &str, job: &str) -> String {
-    format!("drv-{repo}-job-{job}")
-}
-
 pub(crate) fn lane_matches_job(lane: &LaneInfo, expected: &str, repo: &str, job: &str) -> bool {
     if lane.issue.is_some_and(|n| n != 0) {
         return false;
@@ -1075,7 +987,7 @@ pub(crate) fn matching_live_job_lane(lanes: &[LaneInfo], repo: &str, job: &str) 
     {
         return Some(exact);
     }
-    let dir = crate::worktree::job_worktree_dir(job);
+    let dir = crate::jobs::job_worktree_dir(job);
     lanes
         .iter()
         .find(|l| {
@@ -1085,7 +997,7 @@ pub(crate) fn matching_live_job_lane(lanes: &[LaneInfo], repo: &str, job: &str) 
                 && (l
                     .role
                     .as_deref()
-                    .is_some_and(|r| crate::worktree::job_worktree_dir(r).eq_ignore_ascii_case(&dir))
+                    .is_some_and(|r| crate::jobs::job_worktree_dir(r).eq_ignore_ascii_case(&dir))
                     || Path::new(&l.cwd)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -1440,7 +1352,7 @@ fn apply_ratchet_event(state: &mut RatchetJobState, ev: &EventRecord) {
             state.last_issue = ev.issue;
             state.skip_reason = None;
         }
-        rs::JOB_SKIPPED => {
+        crate::jobs::JOB_SKIPPED => {
             state.skip_reason = non_empty_str(&ev.data, "why");
         }
         _ => {}
@@ -1503,7 +1415,10 @@ fn hydrate_ratchet_row_meta(store: &Store, repo: &str, by_job: &mut HashMap<Stri
 fn collect_ratchet_repo_state(store: &Store, repo: &str) -> Result<HashMap<String, RatchetJobState>> {
     use crate::ratchet::store as rs;
 
-    let events = store.events_of_kinds(repo, &[rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RUN, rs::JOB_SKIPPED])?;
+    let events = store.events_of_kinds(
+        repo,
+        &[rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RUN, crate::jobs::JOB_SKIPPED],
+    )?;
     let mut by_job: HashMap<String, RatchetJobState> = HashMap::new();
     for ev in &events {
         let Some(job) = non_empty_str(&ev.data, "job") else {

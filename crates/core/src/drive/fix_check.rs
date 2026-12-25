@@ -42,7 +42,7 @@ impl Report {
 }
 
 pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &str, cwd: &Path) -> String {
-    let body = pr_body::LANE_BODY;
+    let body = crate::needs::LANE_BODY;
     let light = light_steps(cfg, entry, pr, cwd);
     let gated = body_gate::lane_note(cfg, cwd);
     let steps = light.unwrap_or_else(|| full_steps(&cfg.integration));
@@ -63,7 +63,7 @@ pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &st
 }
 
 pub(super) fn gate_run(tool: &str, only: &str, integration: &str) -> String {
-    let body = pr_body::LANE_BODY;
+    let body = crate::needs::LANE_BODY;
     format!("`GATEKEEPER_HEAD=$(git rev-parse HEAD) {tool}{only} --base origin/{integration} --pr-body {body}`")
 }
 

@@ -1,4 +1,4 @@
-use super::{Linux, Provider, Route};
+use crate::config::outbound::{Linux, Provider, Route};
 use crate::db::outbound::Check;
 use crate::process::run_capture;
 use anyhow::{ensure, Context, Result};

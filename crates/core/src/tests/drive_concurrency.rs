@@ -1,10 +1,10 @@
 use super::{finish, set_pr_head};
-use crate::amend::OWNER_NOTES_KEY;
 use crate::config::{Config, ProviderKind, PushConfig, RepoConfig, WebhookConfig};
 use crate::db::Store;
 use crate::drive::{DriveReport, WorktreeManager};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
+use crate::model::notes::OWNER_NOTES_KEY;
 use crate::model::IssueStage;
 use crate::push::{self, PushSubscription, PushTransport};
 use crate::service::DroverService;

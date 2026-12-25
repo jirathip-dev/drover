@@ -3,7 +3,7 @@ mod recheck;
 mod rig;
 
 use super::{host_fault, member_notes, Batch, CheckRun, Member, Phase, Step};
-use crate::check_runner::RunnerName;
+use crate::config::runners::RunnerName;
 use crate::config::ProviderKind;
 use crate::db::Store;
 use crate::host::RepoHost;

@@ -1,7 +1,8 @@
 use crate::config::RepoConfig;
+use crate::git::git_with_auth;
 use crate::host::RepoHost;
 use crate::model::{is_forbidden_head_branch, HostPr};
-use crate::worktree::{git_with_auth, FETCH_BRANCHES};
+use crate::worktree::FETCH_BRANCHES;
 use anyhow::{bail, ensure, Context, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use std::path::Path;

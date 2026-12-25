@@ -2,11 +2,13 @@ use super::batch::BatchCheck;
 use super::fix_check::Report;
 use super::remote::{where_ran, Finished, ReadingLab, Remote};
 use super::{
-    file_har_findings_for_drive, record_failed_head, record_findings, DriveReport, ExpectedPrState, RepoHost, Store,
-    StoreAccess, WorktreeManager,
+    file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
+    WorktreeManager,
 };
-use crate::check_runner::{Runner, RunnerName};
+use crate::check_runner::Runner;
+use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
+use crate::model::notes::record_findings;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, RunningCheck};
 use crate::process::{is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};

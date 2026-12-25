@@ -7,6 +7,7 @@ use super::store::{self, Measured, Step};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::har::{self, BudgetBreach, HarFinding};
 use crate::host::civil_date;
+use crate::jobs::{is_builtin, BUG_TESTS, INVARIANTS, SHRINK, SPEED_APP, SPEED_BUILD};
 use crate::service::DroverService;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -14,14 +15,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
-
-pub(crate) const SPEED_APP: &str = "speed-app";
-pub(crate) const SPEED_BUILD: &str = "speed-build";
-pub(crate) const SHRINK: &str = "shrink";
-pub(crate) const BUG_TESTS: &str = "bug-tests";
-pub(crate) const INVARIANTS: &str = "invariants";
-
-pub(crate) const BUILTIN_NAMES: [&str; 5] = [SPEED_APP, SPEED_BUILD, SHRINK, BUG_TESTS, INVARIANTS];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinJob {
@@ -65,11 +58,6 @@ pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
 ];
 
 #[must_use]
-pub(crate) fn is_builtin(name: &str) -> bool {
-    BUILTIN_NAMES.contains(&name)
-}
-
-#[must_use]
 pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJobConfig {
     let mut job = rcfg.job.get(spec.name).cloned().unwrap_or_default();
     job.kind = "ratchet".into();
@@ -89,7 +77,7 @@ pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobCo
     for (name, jcfg) in rcfg
         .job
         .iter()
-        .filter(|(n, j)| j.ratchet && !crate::ops::is_builtin_job(n))
+        .filter(|(n, j)| j.ratchet && !crate::jobs::is_builtin_job(n))
     {
         jobs.insert(name.clone(), jcfg.clone());
     }
@@ -484,7 +472,7 @@ mod tests {
     #[test]
     fn the_builtin_names_are_those_of_the_builtin_jobs_in_order() {
         let names: Vec<_> = BUILTIN_JOBS.iter().map(|b| b.name).collect();
-        assert_eq!(names, BUILTIN_NAMES);
+        assert_eq!(names, crate::jobs::BUILTIN_NAMES);
     }
 
     #[test]

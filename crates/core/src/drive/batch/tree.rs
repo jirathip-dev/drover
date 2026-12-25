@@ -1,9 +1,9 @@
 use super::super::GitWorktreeManager;
 use super::CheckRun;
 use crate::config::RepoConfig;
+use crate::git::git_with_auth;
 use crate::worktree::{
-    broken_checkout, checked_out_head, ensure_bare, git_with_auth, merge_into_head, remote_head,
-    run_check_command_code, Bounds,
+    broken_checkout, checked_out_head, ensure_bare, merge_into_head, remote_head, run_check_command_code, Bounds,
 };
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;

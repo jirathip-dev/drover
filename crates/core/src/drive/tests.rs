@@ -1,8 +1,9 @@
 use super::{
     clear_findings, diff_excerpt, findings_section, follow_through_pending, land_hold_wait_reason, match_pr_for_issue,
-    record_failed_head, record_findings,
+    record_failed_head,
 };
 use crate::host::fake::FakeHost;
+use crate::model::notes::record_findings;
 use crate::model::{HostPr, IssueStage, LandHold, QueueEntry, WorkflowState, FLEET_SCOPE};
 use crate::rethink::FOLLOW_THROUGH_PENDING;
 
@@ -1137,7 +1138,7 @@ fn classify_heavy_case(
     prs: &[HostPr],
     asked: &std::collections::HashSet<u64>,
     in_flight: usize,
-) -> crate::heavy::DispatchClass {
+) -> crate::dispatch::DispatchClass {
     use crate::model::LaneInfo;
     use std::collections::{HashMap, HashSet};
     let lane_map = HashMap::from([(
@@ -1174,7 +1175,7 @@ fn classify_heavy_case(
 #[test]
 fn classify_entry_for_heavy_plan_guards() -> anyhow::Result<()> {
     use crate::config::RepoConfig;
-    use crate::heavy::DispatchClass;
+    use crate::dispatch::DispatchClass;
     use std::collections::HashSet;
 
     let (cfg, host, empty_asked) = (RepoConfig::default(), FakeHost::new(), HashSet::new());
@@ -1218,7 +1219,7 @@ fn classify_entry_for_heavy_plan_guards() -> anyhow::Result<()> {
 #[test]
 fn classify_entry_for_heavy_plan_classes() -> anyhow::Result<()> {
     use crate::config::RepoConfig;
-    use crate::heavy::DispatchClass;
+    use crate::dispatch::DispatchClass;
     use crate::model::CheckState;
     use std::collections::HashSet;
 

@@ -3,8 +3,9 @@ pub mod intake;
 pub(crate) mod nightly;
 
 use crate::config::{Config, MirrorConfig, RepoConfig};
+pub use crate::git::github_slug;
+use crate::git::{bare_branch_sha, resolve_mirror_branches};
 use crate::model::EventRecord;
-use crate::ops::{bare_branch_sha, resolve_mirror_branches};
 use crate::process::run_capture;
 use crate::service::DroverService;
 use anyhow::{anyhow, bail, Context, Result};
@@ -69,28 +70,6 @@ pub struct MirrorWatchReport {
     /// `green`, `capacity`, `filed`, `open`, `seen`, `published`, `skipped`, `pending`, `untrusted`, `asked`, `copied`, `commented` or `error`.
     pub status: String,
     pub detail: String,
-}
-
-/// `owner/repo` for a GitHub remote URL (`https://`, `ssh://` or scp-style), else `None`.
-#[must_use]
-pub fn github_slug(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("git@github.com:")
-        .or_else(|| {
-            let no_scheme = url.split_once("://").map_or(url, |(_, r)| r);
-            let host_and_path = no_scheme.rsplit_once('@').map_or(no_scheme, |(_, r)| r);
-            host_and_path
-                .strip_prefix("github.com/")
-                .or_else(|| host_and_path.strip_prefix("www.github.com/"))
-        })?
-        .trim_end_matches('/');
-    let rest = rest.strip_suffix(".git").unwrap_or(rest);
-    let mut parts = rest.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
 }
 
 #[derive(Debug, Clone, Deserialize)]

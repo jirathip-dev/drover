@@ -3,6 +3,7 @@ use super::recipe::Better;
 use super::share::Share;
 use super::verdict::{compare, verdict, Row, Verdict};
 use crate::db::Store;
+use crate::jobs::JOB_SKIPPED;
 use crate::model::EventRecord;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ pub(crate) const NETWORK_BREACH: &str = "ratchet-network-breach";
 pub(crate) const NETWORK_FINDING_DELIVERED: &str = "ratchet-network-finding-delivered";
 pub(crate) const FILED: &str = "ratchet-filed";
 pub(crate) const SLICE: &str = "ratchet-slice";
-pub(crate) const JOB_SKIPPED: &str = "job-skipped";
+
 pub(crate) const LAW_CHANGE: &str = "law-list-change";
 pub(crate) const LAW_DECISION: &str = "law-list-decision";
 
@@ -564,9 +565,11 @@ pub(crate) fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &s
 
 fn event_marks_bug(e: &EventRecord) -> bool {
     let has_bug_label = e.data.get("labels").and_then(Value::as_array).is_some_and(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .any(|label| crate::rethink::BUG_LABELS.iter().any(|b| label.eq_ignore_ascii_case(b)))
+        arr.iter().filter_map(Value::as_str).any(|label| {
+            crate::config::labels::BUG_LABELS
+                .iter()
+                .any(|b| label.eq_ignore_ascii_case(b))
+        })
     });
     let is_repro = e.data.get("repro").and_then(Value::as_bool) == Some(true)
         || e.data
@@ -582,7 +585,7 @@ pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
     let mut bugs = BTreeSet::new();
     for e in events {
         let Some(issue) = e.issue else { continue };
-        if e.kind == "merged" || e.kind == crate::bundle::CLOSED_EVENT {
+        if e.kind == "merged" || e.kind == crate::model::events::BUNDLE_CLOSED_EVENT {
             merged.insert(issue);
         }
         if event_marks_bug(e) {
@@ -595,7 +598,7 @@ pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
 pub(crate) fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
     Ok(fixed_bug_issues_in(&store.events_of_kinds(
         repo,
-        &["merged", crate::bundle::CLOSED_EVENT, "queued", FILED],
+        &["merged", crate::model::events::BUNDLE_CLOSED_EVENT, "queued", FILED],
     )?))
 }
 

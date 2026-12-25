@@ -1,14 +1,14 @@
 use crate::config::{RepoConfig, ScheduledJobConfig};
+use crate::git::git_with_auth;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
 use crate::ratchet::job::monday;
-use crate::worktree::git_with_auth;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub(crate) const JOB_NAME: &str = "hotspots";
+pub(crate) use crate::jobs::HOTSPOTS as JOB_NAME;
 pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
 pub(crate) const MIN_TOUCHES: usize = 5;
 pub(crate) const MIN_SHARE_DIVISOR: usize = 4;
@@ -363,7 +363,7 @@ pub(crate) fn run(
         return Ok(report);
     }
 
-    let labels = [crate::rethink::architect_label(cfg)];
+    let labels = [crate::config::labels::architect_label(cfg)];
     match host.create_issue(&title, &body, &labels) {
         Ok(issue) => report.action = HotspotsAction::Filed(issue.number, issue.title),
         Err(e) => report.errors.push(format!("{title}: {e:#}")),

@@ -1,8 +1,8 @@
 use super::commit;
 use crate::config::RepoConfig;
+use crate::git::bare_branch_sha;
 use crate::lockfile::LockGuard;
 use crate::needs::{self, Need};
-use crate::ops::bare_branch_sha;
 use crate::service::DroverService;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};

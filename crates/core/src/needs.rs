@@ -228,6 +228,10 @@ pub(crate) fn gatekeeper_baseline_prefix() -> String {
     format!("{}/", path(Need::GatekeeperBaseline))
 }
 
+pub(crate) const LANE_BODY: &str = path(Need::PrBody);
+
+pub(crate) const GATE_DIR: &str = "target/gatekeeper/";
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,12 +1,10 @@
 use super::set_pr_head;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
-use crate::drive::{
-    closing_issues, findings_section, is_auto_adopt_eligible, WorktreeManager, LAST_FAILURE_HEAD_NOTE,
-    LAST_FAILURE_NOTE,
-};
+use crate::drive::{closing_issues, findings_section, is_auto_adopt_eligible, WorktreeManager};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
+use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::{
     adopt_pr_option, parse_adopt_pr_answer, IssueStage, StageVerdict, UpdateConflict, START_FRESH_PR_OPTION,
 };

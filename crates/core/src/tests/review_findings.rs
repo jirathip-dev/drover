@@ -1,7 +1,8 @@
 use super::{acted, demo_service, demo_service_with, entry, finish, sample_entry, DummyWorktree};
 use crate::config::RepoConfig;
-use crate::drive::{findings_section, record_findings};
+use crate::drive::findings_section;
 use crate::host::RepoHost;
+use crate::model::notes::record_findings;
 use crate::model::IssueStage;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};

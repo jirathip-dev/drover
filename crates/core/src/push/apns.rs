@@ -1,12 +1,12 @@
 use super::{b64url_decode, b64url_encode};
 use crate::config::ApnsConfig;
+use crate::local_http::check_relay_url;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::SecretKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -333,29 +333,6 @@ pub(crate) enum Outcome {
     Sent,
     Gone,
     Refused(String),
-}
-
-pub(crate) fn check_relay_url(url: &str) -> Result<()> {
-    let bad = || anyhow!("push.apns.relay_url must be http:// on a loopback host, such as http://127.0.0.1:7790/push");
-    let rest = url.strip_prefix("http://").ok_or_else(bad)?;
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(bad());
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let (host, tail) = match authority.strip_prefix('[') {
-        Some(v6) => v6.split_once(']').ok_or_else(bad)?,
-        None => authority.find(':').map_or((authority, ""), |at| authority.split_at(at)),
-    };
-    let port_ok = tail.is_empty()
-        || tail
-            .strip_prefix(':')
-            .is_some_and(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
-    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if port_ok && loopback {
-        Ok(())
-    } else {
-        Err(bad())
-    }
 }
 
 fn pem_key(pem: &str) -> Result<SecretKey> {

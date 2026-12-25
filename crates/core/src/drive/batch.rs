@@ -372,7 +372,7 @@ fn host_fault(run: &CheckRun, cwd: &Path) -> Option<String> {
     }
     let missing = |l: &str| {
         l.contains("No such file or directory")
-            && ((l.contains(pr_body::GATE_DIR) && l.contains(".log")) || l.contains("sccache"))
+            && ((l.contains(crate::needs::GATE_DIR) && l.contains(".log")) || l.contains("sccache"))
     };
     run.tail
         .lines()

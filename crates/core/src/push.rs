@@ -82,32 +82,7 @@ impl Escalation {
     }
 }
 
-const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// Unpadded base64url.
-#[must_use]
-pub fn b64url_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk.first().copied().unwrap_or(0),
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        let chars = chunk.len() + 1;
-        for i in 0..chars {
-            let shift = 18 - 6 * i;
-            let idx = usize::try_from((n >> shift) & 0x3f).unwrap_or(0);
-            if let Some(&c) = B64URL.get(idx) {
-                out.push(char::from(c));
-            }
-        }
-    }
-    out
-}
-
-pub use drover_har::b64::b64url_decode;
+pub use drover_har::b64::{b64url_decode, b64url_encode};
 
 /// A fresh random P-256 key.
 pub fn generate_key() -> Result<SecretKey> {

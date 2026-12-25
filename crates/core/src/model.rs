@@ -1,3 +1,8 @@
+pub(crate) mod events;
+pub(crate) mod notes;
+pub(crate) mod report;
+pub(crate) mod stage;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -579,7 +584,7 @@ pub struct WorkflowState {
 /// Why a check runner is left out for one PR head, and until when (unix seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerSkip {
-    pub runner: crate::check_runner::RunnerName,
+    pub runner: crate::config::runners::RunnerName,
     pub head: String,
     pub until: i64,
     pub why: String,
@@ -588,7 +593,7 @@ pub struct RunnerSkip {
 /// The gates a remote runner passed at one PR head, body and base, and those it could not run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemotePass {
-    pub runner: crate::check_runner::RunnerName,
+    pub runner: crate::config::runners::RunnerName,
     pub machine: String,
     pub head: String,
     pub base: String,
@@ -1177,7 +1182,7 @@ pub struct RunningCheck {
     pub issue: u64,
     pub pr: Option<u64>,
     pub head_sha: String,
-    pub runner: crate::check_runner::RunnerName,
+    pub runner: crate::config::runners::RunnerName,
 }
 
 #[derive(Deserialize)]

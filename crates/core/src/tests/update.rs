@@ -1545,7 +1545,7 @@ fn ended_dirty_fix_in(tag: &str, tune: impl FnOnce(&mut RepoConfig)) -> Result<I
     std::fs::write(state.wt.join("notes"), "untracked")?;
     state.svc.with_store(|store| {
         let mut entry = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("fixture missing"))?;
-        crate::drive::record_findings(&mut entry, Some(&state.head), "the parser needs a bounds check");
+        crate::model::notes::record_findings(&mut entry, Some(&state.head), "the parser needs a bounds check");
         store.queue_upsert(&entry)
     })?;
     Ok(state)

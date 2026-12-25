@@ -1,6 +1,6 @@
-use super::job::{BUG_TESTS, INVARIANTS, SHRINK};
 use super::share::{place, Goal, Share};
 use super::store;
+use crate::jobs::{BUG_TESTS, INVARIANTS, SHRINK};
 use crate::model::AskRecord;
 use crate::service::DroverService;
 use anyhow::{anyhow, bail, Result};
@@ -91,7 +91,7 @@ pub fn file_idea(
         bail!("an idea needs a --title");
     }
     let cfg = svc.config_snapshot()?;
-    let label = crate::rethink::architect_label(cfg.repo(repo)?);
+    let label = crate::config::labels::architect_label(cfg.repo(repo)?);
     let body = format!(
         "{}\n\n---\nIdea filed by `drover ratchet file` from #{from}: {job}, estimated share {share} of the whole goal \
          ({}).\n",

@@ -1,7 +1,6 @@
 use super::Store;
-use crate::bundle::{
-    busy, started, waits_on_itself, waits_through, Member, CLOSED_EVENT, FILED_EVENT, IN_EVENT, RETURNED_EVENT,
-};
+use crate::bundle::{busy, started, waits_on_itself, waits_through, Member};
+use crate::model::events::{BUNDLE_CLOSED_EVENT, BUNDLE_FILED_EVENT, BUNDLE_IN_EVENT, BUNDLE_RETURNED_EVENT};
 use crate::model::{BundleLink, BundledIssue, HostIssue, IssueStage, QueueEntry, WorkflowState, PARK_OPTION};
 use anyhow::{bail, Result};
 use rusqlite::{params, OptionalExtension};
@@ -44,7 +43,7 @@ fn pr_of(entry: &QueueEntry) -> (Option<u64>, Option<&str>) {
 }
 
 fn owner_notes(entries: &[&QueueEntry]) -> WorkflowState {
-    let key = crate::amend::OWNER_NOTES_KEY;
+    let key = crate::model::notes::OWNER_NOTES_KEY;
     let lines: Vec<String> = entries
         .iter()
         .filter_map(|e| e.workflow.notes.get(key).map(|notes| (e.issue, notes)))
@@ -243,14 +242,14 @@ impl Store {
                         serde_json::to_string(m)?
                     ],
                 )?;
-                s.append_event(repo, Some(m.issue), IN_EVENT, actor, &json!({"bundle": bundle}))?;
+                s.append_event(repo, Some(m.issue), BUNDLE_IN_EVENT, actor, &json!({"bundle": bundle}))?;
             }
             let queued = s.bundle_take_place(new, &members)?;
             s.bundle_take_waiters(repo, bundle, &queue, &numbers, actor)?;
             s.append_event(
                 repo,
                 Some(bundle),
-                FILED_EVENT,
+                BUNDLE_FILED_EVENT,
                 actor,
                 &json!({"issues": numbers, "keep_open": new.keep_open, "dequeued": queued, "undo": new.undo}),
             )?;
@@ -398,7 +397,7 @@ impl Store {
                 s.append_event(
                     repo,
                     Some(m.issue),
-                    RETURNED_EVENT,
+                    BUNDLE_RETURNED_EVENT,
                     actor,
                     &json!({"bundle": bundle, "why": why, "requeued": false}),
                 )?;
@@ -425,7 +424,7 @@ impl Store {
                 s.append_event(
                     repo,
                     Some(m.issue),
-                    RETURNED_EVENT,
+                    BUNDLE_RETURNED_EVENT,
                     actor,
                     &json!({"bundle": bundle, "why": why, "requeued": m.entry.is_some()}),
                 )?;
@@ -592,7 +591,7 @@ impl Store {
                 s.append_event(
                     repo,
                     Some(done.number),
-                    CLOSED_EVENT,
+                    BUNDLE_CLOSED_EVENT,
                     actor,
                     &json!({"bundle": bundle, "pr": pr, "closed": was_open, "labels": done.labels}),
                 )?;

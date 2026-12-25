@@ -1,8 +1,9 @@
 use super::{
-    checked_out_head, committer, git_with_stdin, is_dirty, merge_parent, merge_tree, pending_operation,
-    run_check_command_code, untracked_files, Bounds, INDEX_LOCK,
+    checked_out_head, committer, is_dirty, merge_parent, merge_tree, pending_operation, run_check_command_code,
+    untracked_files, Bounds, INDEX_LOCK,
 };
 use crate::config::RepoConfig;
+use crate::git::git_with_stdin;
 use crate::heavy::commands::Permit;
 use crate::lockfile::lock_within;
 use crate::process::{is_timeout, TimedOut};

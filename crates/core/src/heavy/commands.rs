@@ -204,7 +204,7 @@ impl Pool {
             role: role.to_owned(),
             tool: tool.to_owned(),
             pid: std::process::id(),
-            queued_at: crate::db::Store::now_ts(),
+            queued_at: crate::schedule::now_ts(),
             started_at: None,
             wait_secs: 0,
         }
@@ -232,7 +232,7 @@ impl Pool {
                 return Ok(Some(false));
             }
             self.locked(|q| {
-                let ready = q.admit(permit.slot, limit, crate::db::Store::now_ts());
+                let ready = q.admit(permit.slot, limit, crate::schedule::now_ts());
                 Ok((ready.then_some(true), ready))
             })
         })?;
@@ -253,7 +253,7 @@ impl Pool {
     }
 
     fn snapshot(&self) -> Result<Vec<Command>> {
-        self.locked(|queue| Ok((queue.snapshot(crate::db::Store::now_ts()), false)))
+        self.locked(|queue| Ok((queue.snapshot(crate::schedule::now_ts()), false)))
     }
 }
 

@@ -460,7 +460,12 @@ impl DroverService {
         )?;
         self.with_store(|s| {
             if let Some(mut entry) = s.queue_get(repo, issue)? {
-                if entry.workflow.notes.remove(crate::amend::OWNER_NOTES_KEY).is_some() {
+                if entry
+                    .workflow
+                    .notes
+                    .remove(crate::model::notes::OWNER_NOTES_KEY)
+                    .is_some()
+                {
                     entry.updated_at = crate::db::Store::now_ts();
                     s.queue_save_drive(&entry)?;
                 }

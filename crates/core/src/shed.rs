@@ -142,7 +142,7 @@ impl ShedRunner {
         Self {
             socket,
             tmp,
-            vm_ttl: crate::cloud::CloudConfig::default().vm_ttl(),
+            vm_ttl: crate::config::cloud::CloudConfig::default().vm_ttl(),
         }
     }
 
@@ -1054,7 +1054,7 @@ impl ShedRunner {
         Self {
             socket: socket.to_path_buf(),
             tmp: lane_tmp::LaneTmp::in_base(socket, base.clone(), base),
-            vm_ttl: crate::cloud::CloudConfig::default().vm_ttl(),
+            vm_ttl: crate::config::cloud::CloudConfig::default().vm_ttl(),
         }
     }
 }

@@ -1,9 +1,11 @@
 pub(super) mod dirty;
 
-use super::{record_findings, LaneRunner, RepoConfig, Store, StoreAccess};
+use super::{LaneRunner, RepoConfig, Store, StoreAccess};
 use crate::flow::FlowAction;
+use crate::git::git_with_auth;
+use crate::model::notes::record_findings;
 use crate::model::{EventRecord, HostPr, IssueStage, QueueEntry, UpdateConflict};
-use crate::worktree::{broken_checkout, git_with_auth, merge_parent, pending_operation, resolve};
+use crate::worktree::{broken_checkout, merge_parent, pending_operation, resolve};
 use anyhow::{anyhow, ensure, Result};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -231,7 +233,7 @@ fn idle(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path, stages: &[IssueS
 fn unowned(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path) -> Result<()> {
     for lane in lanes.list_lanes(None)? {
         let owned = lane.repo.as_deref() == Some(&entry.repo) && lane.issue == Some(entry.issue);
-        let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), cwd);
+        let inside = !lane.cwd.is_empty() && crate::process::path_eq_or_inside(Path::new(&lane.cwd), cwd);
         ensure!(
             !(owned || inside) || matches!(lane.state.as_str(), "done" | "exited" | "gone"),
             "checkout in use by {}",

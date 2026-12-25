@@ -1,5 +1,5 @@
 use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
-use crate::check_runner::{RunnerName, MAX_RUNNING};
+use crate::config::runners::{RunnerName, MAX_RUNNING};
 use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
 use crate::drive::checks::{Check, Held, Ran, Reservation, Watch, Work};

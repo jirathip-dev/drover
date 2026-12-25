@@ -1,5 +1,5 @@
 use super::{set_pr_head, sh_git, temp_dir, test_repo_cfg};
-use crate::check_runner::{RunnerConfig, RunnerName};
+use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{GitWorktreeManager, WorktreeManager};

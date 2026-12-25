@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -257,4 +258,14 @@ pub(crate) fn read_pipe<R: Read>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
         p.read_to_end(&mut buf)?;
     }
     Ok(buf)
+}
+
+pub(crate) fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
+    if candidate == root || candidate.starts_with(root) {
+        return true;
+    }
+    match (std::fs::canonicalize(candidate), std::fs::canonicalize(root)) {
+        (Ok(c), Ok(r)) => c == r || c.starts_with(&r),
+        _ => false,
+    }
 }

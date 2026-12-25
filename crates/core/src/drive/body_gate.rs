@@ -99,7 +99,7 @@ impl Gate {
     }
 
     fn rules(&self, cfg: &RepoConfig, drover_pushes: bool, issue: u64) -> String {
-        let (file, humans) = (pr_body::LANE_BODY, pr_body::HUMANS_HEADING);
+        let (file, humans) = (crate::needs::LANE_BODY, pr_body::HUMANS_HEADING);
         let (last, before, later) = if drover_pushes {
             ("your last commit", "you end your turn", "commit")
         } else {
@@ -182,7 +182,7 @@ pub(super) fn cloud_rules(cfg: &RepoConfig, cwd: &Path, issue: u64) -> Option<St
 
 pub(super) fn impl_howto(cfg: &RepoConfig, cwd: &Path, branch: &str, title: &str, issue: u64) -> Option<String> {
     let rules = Gate::in_repo(cfg, cwd)?.rules(cfg, cfg.drover_pushes(), issue);
-    let file = pr_body::LANE_BODY;
+    let file = crate::needs::LANE_BODY;
     if cfg.drover_pushes() {
         return Some(format!(
             "When finished, run tests and commit your changes on `{branch}`.\n{rules}\n\
@@ -591,7 +591,7 @@ fn correction(gate: &Gate, cfg: &RepoConfig) -> String {
          your evidence that you tested that exact commit: if you have not, run the tests related to the change there \
          first, and report a failure instead of naming the SHA. Then run {} until it passes, and end your turn. Drover \
          publishes the file.",
-        pr_body::LANE_BODY,
+        crate::needs::LANE_BODY,
         pr_body::HUMANS_HEADING,
         gate.lane_run(cfg)
     )

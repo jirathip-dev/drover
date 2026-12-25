@@ -90,7 +90,7 @@ pub fn scan(root: &Path, lang: Option<Lang>, path: &Path) -> Result<(InvariantRe
 
 pub(super) fn weekly(root: &Path, local_nightly: bool, measured: &str) -> String {
     let (label, source) = if local_nightly {
-        let name = crate::worktree::job_worktree_dir(crate::ops::NIGHTLY_JOB_NAME);
+        let name = crate::jobs::job_worktree_dir(crate::jobs::NIGHTLY_JOB_NAME);
         ("nightly", root.with_file_name(name))
     } else {
         ("invariants", root.to_path_buf())

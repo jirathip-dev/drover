@@ -1,4 +1,4 @@
-use crate::push::b64url_encode;
+use drover_har::b64::b64url_encode;
 use sha2::{Digest, Sha256};
 
 pub(super) const TITLE_MAX: usize = 120;

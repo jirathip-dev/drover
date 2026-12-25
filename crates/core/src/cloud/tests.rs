@@ -1,4 +1,5 @@
-use super::{howto, may_leave, pr_body, validate, CloudConfig, BODY_END, BODY_FILE, BODY_START};
+use super::{howto, may_leave, pr_body, BODY_END, BODY_FILE, BODY_START};
+use crate::config::cloud::{validate, CloudConfig};
 use crate::config::{Config, RepoConfig};
 use crate::git::out;
 use crate::scratch::ScratchDir;

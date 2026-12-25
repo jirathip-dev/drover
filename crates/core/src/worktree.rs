@@ -1,10 +1,12 @@
 pub(crate) mod check_env;
 pub(crate) mod resolve;
 
-use crate::config::{ProviderKind, RepoConfig};
+use crate::config::RepoConfig;
+use crate::git::{git_with_auth, git_with_stdin};
+use crate::jobs::job_worktree_dir;
 use crate::model::is_forbidden_head_branch;
 use crate::process::Stopped;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,39 +18,6 @@ pub struct WorktreePaths {
 }
 
 pub(crate) const FETCH_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
-
-pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    git_with_stdin(cfg, args, cwd, Stdio::null())
-}
-
-pub(crate) fn git_command(cfg: &RepoConfig) -> Result<Command> {
-    let mut cmd = Command::new("git");
-    if cfg.provider == ProviderKind::Forgejo {
-        if let Some(tok) = cfg.load_token()? {
-            cmd.arg("-c")
-                .arg(format!("http.extraHeader=Authorization: token {tok}"));
-        }
-    }
-    Ok(cmd)
-}
-
-fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
-    let mut cmd = git_command(cfg)?;
-    cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let out = cmd.stdin(stdin).output().context("running git")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "git {} failed ({}): {}",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
 
 pub(crate) fn bare_repo_path(work_dir: &Path, repo_name: &str) -> PathBuf {
     work_dir.join(repo_name).join("repo.git")
@@ -333,21 +302,6 @@ pub(crate) fn push_delete(cfg: &RepoConfig, bare: &Path, branch: &str) -> Result
     let full = format!("refs/heads/{branch}");
     git_with_auth(cfg, &["push", "origin", "--delete", &full], Some(bare))?;
     Ok(())
-}
-
-#[must_use]
-pub(crate) fn job_worktree_dir(job: &str) -> String {
-    let safe: String = job
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("job-{safe}")
 }
 
 pub(crate) fn ensure_job_worktree(
@@ -1090,7 +1044,10 @@ mod job_worktree_tests {
             .current_dir(dir)
             .output()?;
         if !out.status.success() {
-            return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+            return Err(anyhow::anyhow!(
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }

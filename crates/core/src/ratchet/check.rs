@@ -1,4 +1,4 @@
-use super::invariants::{short_digest, LawListChange};
+use super::invariants::LawListChange;
 use super::link;
 use super::measure::NetworkAb;
 use super::recipe::{Guard, Metric, Network, Resolved};
@@ -9,6 +9,7 @@ use super::verdict::{judge, Refusal};
 use crate::db::Store;
 use crate::db::StoreAccess;
 use crate::har::{self, HarFinding};
+use crate::model::notes::short_digest;
 use crate::model::{AloneCode, ChecksAlone};
 use anyhow::Result;
 use std::cell::Cell;

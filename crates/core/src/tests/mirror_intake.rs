@@ -2,8 +2,9 @@ use super::{demo_mirror, demo_service, DummyWorktree};
 use crate::config::{Config, MirrorConfig, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
-use crate::mirror_watch::intake::{withhold, ASK_KIND, WITHHELD};
+use crate::mirror_watch::intake::withhold;
 use crate::mirror_watch::{watch_mirrors, GhRunner, MirrorWatchReport};
+use crate::model::events::{INTAKE_ASK_KIND, INTAKE_WITHHELD};
 use crate::model::{AskRecord, HostIssue};
 use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner};
@@ -111,7 +112,7 @@ fn statuses(reports: &[MirrorWatchReport]) -> Vec<&str> {
 
 fn asks(svc: &DroverService, open_only: bool) -> Result<Vec<AskRecord>> {
     let mut asks = svc.list_asks(Some("demo"), open_only)?;
-    asks.retain(|a| a.kind == ASK_KIND);
+    asks.retain(|a| a.kind == INTAKE_ASK_KIND);
     Ok(asks)
 }
 
@@ -371,7 +372,7 @@ fn outside_text_stays_out_of_events_and_agent_views() -> Result<()> {
     let mut view = serde_json::to_value(svc.status()?)?;
     assert!(view.to_string().contains("Bug 12"), "the owner's view keeps the text");
     withhold(&mut view);
-    assert!(view.to_string().contains(WITHHELD) && !view.to_string().contains("Bug 12"));
+    assert!(view.to_string().contains(INTAKE_WITHHELD) && !view.to_string().contains("Bug 12"));
 
     let ask = asks(&svc, true)?.pop().context("no ask")?;
     assert!(svc.check_agent_may_answer(&ask.id).is_err());
@@ -428,7 +429,13 @@ fn a_fix_that_landed_in_a_bundle_links_the_commit_of_the_bundle() -> Result<()> 
             svc.append_event("demo", Some(90), "merged", "test", data)?;
         }
         let closed = json!({ "bundle": 90, "pr": 5, "closed": true });
-        svc.append_event("demo", Some(copy), crate::bundle::CLOSED_EVENT, "test", &closed)?;
+        svc.append_event(
+            "demo",
+            Some(copy),
+            crate::model::events::BUNDLE_CLOSED_EVENT,
+            "test",
+            &closed,
+        )?;
         let want = if lands { "commented" } else { "pending" };
         assert_eq!(statuses(&pass(&svc, &gh)?), [want], "{merged:?}");
         let comments = gh.set(|s| s.comments.clone())?;

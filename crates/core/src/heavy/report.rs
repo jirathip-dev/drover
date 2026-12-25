@@ -25,7 +25,7 @@ pub struct StatusReport {
 }
 
 fn running(bind: &str) -> Result<HeavySlots> {
-    let status = crate::self_update::local_get(bind, "/api/v1/status")?;
+    let status = crate::local_http::local_get(bind, "/api/v1/status")?;
     let heavy = status.get("heavy").context("the status has no heavy limit")?;
     Ok(serde_json::from_value(heavy.clone())?)
 }

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub(crate) const JOB_NAME: &str = "setup";
+pub(crate) use crate::jobs::SETUP as JOB_NAME;
 pub(crate) const DEFAULT_INTERVAL_SECS: u64 = 86_400;
 pub(crate) const EVENT_SCANNED: &str = "setup-scanned";
 pub(crate) const EVENT_GAP_CLOSED: &str = "gap-closed";

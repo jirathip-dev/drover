@@ -3,16 +3,20 @@ use crate::check_runner::{Need, Offers, Pick};
 use crate::cloud::{self, CloudPrompt, Miss};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, PendingDriveAsk, SpawnClaim, Store, StoreAccess};
+use crate::dispatch::{
+    action_needs_slot, classify_heavy_action, is_fast_path_small_pr, order_heavy_dispatch, DispatchCandidate,
+    DispatchClass,
+};
 use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
     stage_feedback_key, unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
 };
-use crate::heavy::{
-    action_needs_slot, classify_heavy_action, is_fast_path_small_pr, order_heavy_dispatch, DispatchCandidate,
-    DispatchClass, HeavyHolder, HeavySlots, HEAVY_WAIT,
-};
+use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
+use crate::model::notes::{record_findings, LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
+pub use crate::model::report::DriveReport;
+pub(crate) use crate::model::report::Merged;
 use crate::model::{
     adopt_pr_option, allocate_fresh_branch, is_forbidden_head_branch, AskRecord, CheckState, HostPr, IssueStage,
     LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION,
@@ -26,34 +30,9 @@ use crate::worktree::{
     update_prepared, BranchFacts, Change, UpdateOutcome,
 };
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DriveReport {
-    pub repo: String,
-    pub actions: Vec<String>,
-    pub recovery_active: bool,
-    pub effective_cap: usize,
-    pub in_flight: usize,
-    #[serde(skip)]
-    pub(crate) merged: Vec<Merged>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Merged {
-    pub(crate) issue: u64,
-    pub(crate) summary: String,
-}
-
-impl DriveReport {
-    fn landed(&mut self, issue: u64, summary: String) {
-        self.actions.push(summary.clone());
-        self.merged.push(Merged { issue, summary });
-    }
-}
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
@@ -178,7 +157,7 @@ pub struct GitWorktreeManager {
 
 fn lane_blocks_worktree_repair(lane: &LaneInfo, repo_name: &str, issue: u64, wt: &Path) -> bool {
     let same_issue = lane.repo.as_deref() == Some(repo_name) && lane.issue == Some(issue);
-    let inside = !lane.cwd.is_empty() && crate::ops::path_eq_or_inside(Path::new(&lane.cwd), wt);
+    let inside = !lane.cwd.is_empty() && crate::process::path_eq_or_inside(Path::new(&lane.cwd), wt);
     (same_issue || inside) && !crate::shed::is_reapable_lane_state(&lane.state)
 }
 
@@ -317,7 +296,7 @@ impl WorktreeManager for GitWorktreeManager {
     }
 
     fn checked_out_branch(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
-        let name = crate::worktree::git_with_auth(cfg, &["branch", "--show-current"], Some(cwd))?;
+        let name = crate::git::git_with_auth(cfg, &["branch", "--show-current"], Some(cwd))?;
         Ok(Some(name.trim().to_owned()))
     }
 
@@ -620,28 +599,7 @@ const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 
 pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
 
-pub(crate) const LAST_FAILURE_NOTE: &str = "last_failure";
-
-pub(crate) const LAST_FAILURE_HEAD_NOTE: &str = "last_failure_head";
-
 const FINDINGS_MAX_CHARS: usize = 3000;
-
-pub(crate) fn record_findings(entry: &mut QueueEntry, head: Option<&str>, findings: &str) {
-    if findings.trim().is_empty() {
-        return;
-    }
-    entry
-        .workflow
-        .notes
-        .insert(LAST_FAILURE_NOTE.into(), findings.trim().to_string());
-    match head {
-        Some(h) => entry
-            .workflow
-            .notes
-            .insert(LAST_FAILURE_HEAD_NOTE.into(), h.to_string()),
-        None => entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE),
-    };
-}
 
 fn clear_findings(entry: &mut QueueEntry) {
     entry.workflow.notes.remove(LAST_FAILURE_NOTE);
@@ -1159,7 +1117,7 @@ pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
     entry
         .workflow
         .notes
-        .get(crate::amend::OWNER_NOTES_KEY)
+        .get(crate::model::notes::OWNER_NOTES_KEY)
         .map(|n| n.trim())
         .filter(|n| !n.is_empty())
         .map_or_default(|n| format!("\n## Owner amendments (these override the issue text)\n{n}\n"))
@@ -3602,7 +3560,7 @@ pub(crate) fn drive_repo_with_context(
         let build_slots = heavy.as_deref().filter(|_| !to_cloud);
         let gated_by_heavy_build = is_gated_by_heavy_build(build_slots, &decided);
         let action = match build_slots {
-            Some(slots) => crate::heavy::gate(slots, decided),
+            Some(slots) => crate::dispatch::gate(slots, decided),
             None => decided,
         };
         turn.waiting.heavy |= gated_by_heavy_build;
@@ -4038,7 +3996,7 @@ pub(crate) fn drive_repo_with_context(
                     body_gate::Step::Fix(output) => {
                         let fix = body_gate::fix_action(entry, pr);
                         let gated = match heavy.as_deref() {
-                            Some(slots) => crate::heavy::gate(slots, fix),
+                            Some(slots) => crate::dispatch::gate(slots, fix),
                             None => fix,
                         };
                         turn.waiting.heavy |= matches!(gated, FlowAction::Wait { .. });
@@ -4718,9 +4676,9 @@ mod lane_push;
 mod pr_body;
 mod remote;
 pub(crate) mod stuck_merge;
-pub(crate) use pr_body::GATE_DIR as GATE_PR_BODY_DIR;
+pub(crate) use crate::needs::GATE_DIR as GATE_PR_BODY_DIR;
 pub(crate) mod repair;
-pub(crate) use pr_body::LANE_BODY as LANE_PR_BODY;
+pub(crate) use crate::needs::LANE_BODY as LANE_PR_BODY;
 #[cfg(test)]
 pub(crate) fn auto_adopt_candidates<'a>(
     entry: &QueueEntry,

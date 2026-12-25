@@ -1,9 +1,10 @@
 use crate::config::RepoConfig;
+use crate::git::git_with_auth;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::ops::{claude_worktree_is_live, claude_worktrees, is_live_cwd, prune_git_worktrees, remove_worktree_dir};
 use crate::service::DroverService;
-use crate::worktree::{git_with_auth, push_delete, FETCH_BRANCHES};
+use crate::worktree::{push_delete, FETCH_BRANCHES};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

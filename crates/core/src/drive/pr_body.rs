@@ -2,12 +2,11 @@ use super::DriveReport;
 use crate::db::StoreAccess;
 use crate::git_push::{folder_stays_inside, is_plain_inside};
 use crate::host::RepoHost;
+use crate::needs::LANE_BODY;
 use serde_json::json;
 use std::path::Path;
 
-pub(crate) const LANE_BODY: &str = crate::needs::path(crate::needs::Need::PrBody);
 pub(crate) const GATE_BODY: &str = "target/gatekeeper/pr-body.md";
-pub(crate) const GATE_DIR: &str = "target/gatekeeper/";
 pub(crate) const GATE_SEEN: &str = "target/gatekeeper/pr-body.seen.md";
 pub(crate) const LIVE_GATE_BODY: &str = "target/gatekeeper/pr-body.live.md";
 pub(crate) const FAILED_BODY: &str = "target/gatekeeper/pr-body.failed.md";
@@ -451,12 +450,13 @@ pub(super) fn record(
 mod tests {
     use super::{
         read_trimmed, record, sync, untried, write, LaneBody, Sync, EARLY_BODY, FAILED_BODY, GATE_BODY, GATE_SEEN,
-        LANE_BODY, LIVE_GATE_BODY,
+        LIVE_GATE_BODY,
     };
     use crate::db::{Store, StoreAccess};
     use crate::drive::DriveReport;
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
+    use crate::needs::LANE_BODY;
     use crate::scratch::ScratchDir;
     use anyhow::Result;
     use std::path::Path;

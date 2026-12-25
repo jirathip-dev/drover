@@ -1,6 +1,7 @@
 use super::{park_initial_issues, retire_merged_lane, seed_heavy_pr, seed_queued_issue, Fleet, PrSeed};
 use crate::config::RepoConfig;
-use crate::heavy::{classify_heavy_action, order_heavy_dispatch, DispatchCandidate, DispatchClass, HEAVY_WAIT};
+use crate::dispatch::{classify_heavy_action, order_heavy_dispatch, DispatchCandidate, DispatchClass};
+use crate::heavy::HEAVY_WAIT;
 use crate::model::IssueStage;
 use anyhow::Result;
 

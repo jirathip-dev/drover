@@ -11,10 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-pub(crate) const FILED_EVENT: &str = "triage-bundle";
-pub(crate) const IN_EVENT: &str = "bundled";
-pub(crate) const RETURNED_EVENT: &str = "bundle-returned";
-pub(crate) const CLOSED_EVENT: &str = "bundle-closed";
 const COMMENTED_EVENT: &str = "bundle-commented";
 const TRIAGE_JOB: &str = "triage";
 const LIST_HEADING: &str = "## Bundled issues";
@@ -58,11 +54,11 @@ pub(crate) fn is_triage_job(name: &str, kind: &str) -> bool {
 }
 
 fn is_triage_lane(repo: &str, cfg: &RepoConfig, lane: &str) -> bool {
-    lane == crate::ops::job_lane_name(repo, TRIAGE_JOB)
+    lane == crate::jobs::job_lane_name(repo, TRIAGE_JOB)
         || cfg
             .job
             .iter()
-            .any(|(name, job)| is_triage_job(name, &job.kind) && lane == crate::ops::job_lane_name(repo, name))
+            .any(|(name, job)| is_triage_job(name, &job.kind) && lane == crate::jobs::job_lane_name(repo, name))
 }
 
 pub(crate) fn is_bundle_body(body: &str) -> bool {

@@ -1,9 +1,9 @@
 use super::{acted, demo_service_with, entry, finish, green_pr, sample_entry};
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
+use crate::dispatch::action_needs_slot;
 use crate::drive::WorktreeManager;
 use crate::flow::{decide, FlowAction, IssueFacts};
-use crate::heavy::action_needs_slot;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{
