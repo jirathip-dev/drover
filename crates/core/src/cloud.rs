@@ -1,9 +1,10 @@
 use crate::config::{Config, RepoConfig};
 use crate::model::QueueEntry;
-use crate::shed::LaneRunner;
-use anyhow::{ensure, Context, Result};
+use crate::shed::{is_vm_limit, LaneRunner, SpawnSpec};
+use anyhow::{ensure, Context, Error, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ const BODY_START: &str = "DROVER PR BODY START";
 const BODY_END: &str = "DROVER PR BODY END";
 const BODY_FILE: &str = "/tmp/drover-pr-body.md";
 const TEMPLATE_MARK: &str = "[REPLACE:";
+pub(crate) const FULL_WAIT: &str = "cloud VMs and heavy build slots busy";
 
 /// `[cloud]`: which repos' lanes may run on a throwaway cloud VM that Shed makes, syncs and deletes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,53 @@ pub(crate) fn fits(role: &str, cfg: &RepoConfig, entry: &QueueEntry) -> bool {
     let past = &entry.workflow;
     let first_try = !past.cloud_tried && past.impl_attempts == 0 && past.stall_retry.is_none();
     ROLES.contains(&role) && cfg.mcp.is_empty() && first_try
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Miss {
+    MayNotLeave,
+    NoFreeVm,
+    NotStarted,
+}
+
+impl Miss {
+    pub(crate) fn ends_tries(self) -> bool {
+        self != Self::MayNotLeave
+    }
+}
+
+pub(crate) struct CloudPrompt<'a> {
+    pub(crate) text: String,
+    pub(crate) may_fall_back: bool,
+    pub(crate) miss: &'a mut Option<Miss>,
+}
+
+impl CloudPrompt<'_> {
+    pub(crate) fn start(self, lanes: &dyn LaneRunner, cfg: &RepoConfig, spec: &SpawnSpec) -> Option<(Miss, String)> {
+        let (miss, why) = start(lanes, cfg, spec, self.text).err()?;
+        *self.miss = Some(miss);
+        Some((miss, cfg.scrub(&format!("{why:#}"))))
+    }
+}
+
+fn start(
+    lanes: &dyn LaneRunner,
+    cfg: &RepoConfig,
+    spec: &SpawnSpec,
+    prompt: String,
+) -> std::result::Result<(), (Miss, Error)> {
+    may_leave(cfg, &spec.cwd, &prompt).map_err(|why| (Miss::MayNotLeave, why))?;
+    let there = SpawnSpec {
+        prompt,
+        account: cfg.account.as_ref().and(spec.account.clone()),
+        env: BTreeMap::new(),
+        ..spec.clone()
+    };
+    match lanes.spawn_cloud_lane(&there, &upstream(cfg)) {
+        Ok(_) => Ok(()),
+        Err(why) if is_vm_limit(&why) => Err((Miss::NoFreeVm, why)),
+        Err(why) => Err((Miss::NotStarted, why)),
+    }
 }
 
 pub(crate) fn upstream(cfg: &RepoConfig) -> String {

@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod close;
+mod late;
+mod slots;
 
 const LANE: &str = "drv-demo-1-impl";
 

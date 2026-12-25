@@ -1431,7 +1431,9 @@ impl Store {
     pub(crate) fn queue_remember_cloud_left(&self, repo: &str, issue: Option<u64>, left: &str) -> Result<()> {
         self.in_immediate_tx(|s| {
             let entry = issue.map(|n| s.queue_get(repo, n)).transpose()?.flatten();
-            let Some(mut entry) = entry else { return Ok(()) };
+            let Some(mut entry) = entry.filter(|e| !e.workflow.cloud_late) else {
+                return Ok(());
+            };
             crate::cloud::close::remember_left(&mut entry, left);
             entry.workflow.cloud_unclosed = None;
             s.queue_upsert(&entry)
@@ -1827,6 +1829,43 @@ impl Store {
                 "UPDATE queue_items SET stage = ?3, waiting = ?4, updated_at = ?5 WHERE repo = ?1 AND issue = ?2",
                 params![repo, issue_i64, expected_stage.as_str(), prev_waiting, Self::now_ts(),],
             )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn queue_expect_late_cloud_lane(&self, repo: &str, issue: u64) -> Result<()> {
+        self.in_immediate_tx(|s| {
+            let Some(mut fresh) = s.queue_get(repo, issue)? else {
+                return Ok(());
+            };
+            fresh.workflow.cloud_late = true;
+            s.queue_upsert(&fresh)
+        })
+    }
+
+    pub(crate) fn queue_hold_cloud_fallback(
+        &self,
+        entry: &mut QueueEntry,
+        claimed: IssueStage,
+        back_to: IssueStage,
+        waiting: &str,
+        event: &Value,
+        actor: &str,
+    ) -> Result<()> {
+        entry.workflow.cloud_tried = true;
+        entry.waiting = Some(waiting.to_string());
+        self.in_immediate_tx(|s| {
+            let Some(mut fresh) = s.queue_get(&entry.repo, entry.issue)? else {
+                return Ok(());
+            };
+            fresh.workflow.cloud_tried = true;
+            if fresh.stage == claimed && fresh.lane.is_none() {
+                fresh.stage = back_to;
+                fresh.waiting = Some(waiting.to_string());
+            }
+            fresh.updated_at = Self::now_ts();
+            s.queue_upsert(&fresh)?;
+            s.append_event(&entry.repo, Some(entry.issue), "cloud-fallback", actor, event)?;
             Ok(())
         })
     }

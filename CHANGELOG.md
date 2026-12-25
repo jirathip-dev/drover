@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Cloud lanes take no heavy build slot of this host, so they start while all slots are full. `max_in_flight` and Shed's
+  number of VMs limit them. A lane that falls back to this host waits for a slot first. After a failed start, a repo
+  tries no more VMs in that drive, and a full VM limit does not use up an issue's try. A VM that comes up after Drover
+  stopped waiting for it is closed. See
+  [cloud lanes](docs/configuration.md#cloud-lanes) (#331).
 - Impl lanes of listed repos can run on a throwaway cloud VM through Shed 0.4.0, with `[cloud]` in `drover.toml`. Drover
   scans the prompt and the commits for private names first, falls back to this host when a VM does not start, and pushes
   and opens the PR itself. Off by default. See [cloud lanes](docs/configuration.md#cloud-lanes) (#327).

@@ -62,8 +62,8 @@ impl HeavySlots {
             .filter_map(|l| {
                 let repo = l.repo.as_deref()?;
                 let role = l.role.as_deref()?;
-                let heavy = !cfg.command_mode() && cfg.repo.get(repo).is_some_and(|r| r.heavy);
-                lane_holds_slot(heavy, role.as_bytes(), l.state.as_bytes()).then(|| HeavyHolder {
+                let heavy_here = !l.cloud && !cfg.command_mode() && cfg.repo.get(repo).is_some_and(|r| r.heavy);
+                lane_holds_slot(heavy_here, role.as_bytes(), l.state.as_bytes()).then(|| HeavyHolder {
                     repo: repo.to_string(),
                     issue: l.issue,
                     lane: l.name.clone(),
@@ -388,6 +388,10 @@ mod tests {
             lane("h", "big", 8, "impl", "blocked"),
             lane("i", "app", 9, "fix", "waiting-approval"),
             lane("j", "big", 10, "fix", "rate-limited"),
+            LaneInfo {
+                cloud: true,
+                ..lane("k", "big", 11, "impl", "running")
+            },
         ];
         let slots = HeavySlots::from_lanes(&fleet(2), &lanes);
         assert_eq!(slots.active, 2);

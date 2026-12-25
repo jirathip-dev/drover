@@ -56,7 +56,38 @@ keeps Git, the pull request, checks, review and the merge on this host. It is of
    at its limit and hold its slots. So Drover closes it and goes on here with the next account. Without a pinned account,
    Shed changes it on the VM and Drover stays out.
 
+9. **A cloud lane takes no heavy build slot of this host (drover#331).** The slots protect this host's CPU and memory, and
+   the lane's builds run on the VM. So a cloud lane starts while all slots are full, or when `max_heavy_in_flight = 0`
+   pauses builds here. `max_in_flight` of the repo and the number of VMs in Shed's own `[cloud]` section limit cloud
+   lanes. Drover has no third number for it, because Shed owns the machines and their budget. A fallback does build here,
+   so it starts only if a slot is free. Otherwise the failed start uses up the issue's one cloud try, and the issue waits
+   for a slot like any local lane. Without that, every drive would wait up to 3 minutes for the same failing start.
+
+   A failed start also ends the repo's cloud tries for that drive. A waiting issue does not count toward
+   `max_in_flight`, so otherwise one outage would use up the try of every queued issue, each after its own wait. A scan
+   that refuses does not end them, because it is about one issue and costs no wait.
+
+   Shed's refusal because all VMs are in use is not a failure. The issue keeps its try and waits for a VM or a slot,
+   whichever is free first. Shed 0.4.0 has no error code for it, so Drover knows it by its text
+   (`cloud machine(s) in use, limit is`). If that text changes, the refusal counts as a failed start again: one issue per
+   drive then loses its try.
+
+10. **A VM that comes up after the wait is closed, not used (drover#331).** Shed 0.4.0 goes on with a start after Drover
+    stopped waiting, and allows 7 minutes for creating the VM alone. A local lane that starts at once takes the name, so
+    Shed deletes the late VM. An issue that waits for a slot leaves the name free, so the VM's lane comes up under it,
+    without a prompt. It would use up a VM until its lifetime ends and block the local start. So the queue entry
+    remembers a failed start (`cloud_late`), and each drive closes a cloud lane that has the issue's impl name. It looks
+    again just before the local start. If the VM takes the name even later, only that issue waits for the next drive.
+
+    Such a lane was never the issue's lane. Closing it asks the owner nothing, opens no PR and tells the next lane
+    nothing about commits, whatever Shed says about the copy. If it cannot be closed yet, only its own issue waits. Drover
+    remembers every failed start and not only a timeout, because looking costs one listing and a missed VM costs hours.
+
 ## Limits
 
 - The drive waits for a start, at most 3 minutes.
-- A cloud lane still takes a heavy build slot of this host while it runs.
+- Checks, review and fix lanes of a cloud lane's PR run on this host, so its checks and fix lanes still use the heavy
+  build slots.
+- Drover drives no paused repo while its lanes are live, and no issue that left the queue. A late VM of one of these stays
+  until the repo is resumed or its lifetime ends.
+- The low-disk hold of heavy repos applies to cloud lanes too, because their worktree and later checks are on this host.

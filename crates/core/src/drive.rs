@@ -1,8 +1,8 @@
 use crate::ask_images::{self, DESIGN_IMAGES_DIR};
 use crate::check_runner::{Need, Offers, Pick};
-use crate::cloud;
+use crate::cloud::{self, CloudPrompt, Miss};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
-use crate::db::{ExpectedPrState, PendingDriveAsk, Store, StoreAccess};
+use crate::db::{ExpectedPrState, PendingDriveAsk, SpawnClaim, Store, StoreAccess};
 use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
     stage_feedback_key, unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
@@ -670,7 +670,7 @@ pub(crate) struct SpawnRequest<'a> {
     pub(crate) role: &'a str,
     pub(crate) cwd: PathBuf,
     pub(crate) prompt: String,
-    pub(crate) cloud_prompt: Option<String>,
+    pub(crate) cloud_prompt: Option<CloudPrompt<'a>>,
     pub(crate) reviewer: bool,
     pub(crate) actor: &'a str,
 }
@@ -681,11 +681,28 @@ struct Started {
     stayed: Option<String>,
 }
 
+enum Start {
+    Lane(Started),
+    Held { lane: String, reason: String, miss: Miss },
+}
+
 fn mark_cloud(mut data: serde_json::Value, cloud: bool) -> serde_json::Value {
     if let Some(fields) = data.as_object_mut().filter(|_| cloud) {
         fields.insert("cloud".into(), json!(true));
     }
     data
+}
+
+fn agent_choice(cfg: &RepoConfig, reviewer: bool) -> (String, Option<String>, Option<String>) {
+    if reviewer {
+        (
+            cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone()),
+            cfg.review_model.clone().or_else(|| cfg.model.clone()),
+            cfg.review_effort.clone().or_else(|| cfg.effort.clone()),
+        )
+    } else {
+        (cfg.agent.clone(), cfg.model.clone(), cfg.effort.clone())
+    }
 }
 
 impl LaneCtx<'_> {
@@ -738,37 +755,34 @@ impl LaneCtx<'_> {
         self.conventions_with(&tools, cwd)
     }
 
-    fn start_in_cloud(&self, spec: &SpawnSpec, prompt: String) -> Result<()> {
-        cloud::may_leave(self.cfg, &spec.cwd, &prompt)?;
-        let there = SpawnSpec {
-            prompt,
-            account: self.cfg.account.as_ref().and(spec.account.clone()),
-            env: BTreeMap::new(),
-            ..spec.clone()
-        };
-        self.lanes.spawn_cloud_lane(&there, &cloud::upstream(self.cfg))?;
-        Ok(())
+    fn goes_to_cloud(&self, entry: &QueueEntry, last_miss: Option<Miss>) -> bool {
+        self.cloud && !last_miss.is_some_and(Miss::ends_tries) && cloud::fits("impl", self.cfg, entry)
+    }
+
+    fn expect_late_lane(&self, entry: &mut QueueEntry) -> Result<()> {
+        entry.workflow.cloud_late = true;
+        self.store
+            .with(|s| s.queue_expect_late_cloud_lane(self.repo_name, entry.issue))
+    }
+
+    fn lost_name_to_late_lane(&self, entry: &QueueEntry, role: &str) -> bool {
+        let name = default_lane_name(self.repo_name, entry.issue, role);
+        entry.workflow.cloud_late
+            && cloud::close::has_cloud_lane(self.lanes, self.repo_name, &name).is_ok_and(|late| late)
     }
 
     fn spawn(
         &self,
-        issue: u64,
+        entry: &mut QueueEntry,
         role: &str,
         cwd: PathBuf,
         prompt: String,
-        cloud_prompt: Option<String>,
+        cloud_prompt: Option<CloudPrompt<'_>>,
         reviewer: bool,
-    ) -> Result<Started> {
+    ) -> Result<Start> {
         let cfg = self.cfg;
-        let (agent, model, effort) = if reviewer {
-            (
-                cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone()),
-                cfg.review_model.clone().or_else(|| cfg.model.clone()),
-                cfg.review_effort.clone().or_else(|| cfg.effort.clone()),
-            )
-        } else {
-            (cfg.agent.clone(), cfg.model.clone(), cfg.effort.clone())
-        };
+        let issue = entry.issue;
+        let (agent, model, effort) = agent_choice(cfg, reviewer);
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
@@ -795,24 +809,30 @@ impl LaneCtx<'_> {
             mcp_servers,
         };
         let mut stayed = None;
-        if let Some(prompt) = cloud_prompt {
-            match self.start_in_cloud(&spec, prompt) {
-                Ok(()) => {
-                    return Ok(Started {
-                        lane: name,
-                        cloud: true,
-                        stayed,
-                    })
-                }
-                Err(why) => stayed = Some(cfg.scrub(&format!("{why:#}"))),
+        if let Some(there) = cloud_prompt {
+            let may_fall_back = there.may_fall_back;
+            let Some((miss, reason)) = there.start(self.lanes, cfg, &spec) else {
+                return Ok(Start::Lane(Started {
+                    lane: name,
+                    cloud: true,
+                    stayed,
+                }));
+            };
+            if miss == Miss::NotStarted {
+                self.expect_late_lane(entry)?;
             }
+            if !may_fall_back {
+                let lane = name;
+                return Ok(Start::Held { lane, reason, miss });
+            }
+            stayed = Some(reason);
         }
         self.lanes.spawn_lane(&spec)?;
-        Ok(Started {
+        Ok(Start::Lane(Started {
             lane: name,
             cloud: false,
             stayed,
-        })
+        }))
     }
 
     pub(crate) fn claim_and_spawn<S: std::hash::BuildHasher>(
@@ -837,26 +857,23 @@ impl LaneCtx<'_> {
             return Ok(None);
         };
         let cwd_for_cleanup = (req.role == "verify").then(|| req.cwd.clone());
-        let started = self.spawn(
-            entry.issue,
-            req.role,
-            req.cwd,
-            req.prompt,
-            req.cloud_prompt,
-            req.reviewer,
-        );
+        let stages = (req.target_stage, req.expected_stage);
+        let started = self.spawn(entry, req.role, req.cwd, req.prompt, req.cloud_prompt, req.reviewer);
         let (lane_name, cloud, stayed) = match started {
-            Ok(started) => (started.lane, started.cloud, started.stayed),
+            Ok(Start::Lane(started)) => (started.lane, started.cloud, started.stayed),
+            Ok(Start::Held { lane, reason, miss }) => {
+                if miss == Miss::NoFreeVm {
+                    self.release(entry.issue, stages, &claim)?;
+                } else {
+                    self.hold_fallback(entry, stages, &lane, &reason, req.actor)?;
+                }
+                return Ok(None);
+            }
             Err(err) => {
-                drop(self.store.with(|s| {
-                    s.queue_release_spawn(
-                        self.repo_name,
-                        entry.issue,
-                        req.target_stage,
-                        req.expected_stage,
-                        claim.prev_waiting.as_deref(),
-                    )
-                }));
+                let released = self.release(entry.issue, stages, &claim);
+                if self.lost_name_to_late_lane(entry, req.role) {
+                    return released.map(|()| None);
+                }
                 return Err(err);
             }
         };
@@ -881,6 +898,43 @@ impl LaneCtx<'_> {
         }
         self.record_fallback(entry.issue, &lane_name, stayed, req.actor)?;
         Ok(Some(lane_name))
+    }
+
+    fn release(&self, issue: u64, (claimed, back_to): (IssueStage, IssueStage), claim: &SpawnClaim) -> Result<()> {
+        let waiting = claim.prev_waiting.as_deref();
+        self.store
+            .with(|s| s.queue_release_spawn(self.repo_name, issue, claimed, back_to, waiting))
+    }
+
+    fn hold_fallback(
+        &self,
+        entry: &mut QueueEntry,
+        (claimed, back_to): (IssueStage, IssueStage),
+        lane: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<()> {
+        let data = json!({"lane": lane, "reason": reason, "waiting": HEAVY_WAIT});
+        self.store
+            .with(|s| s.queue_hold_cloud_fallback(entry, claimed, back_to, HEAVY_WAIT, &data, actor))
+    }
+
+    fn wait_for_vm(
+        &self,
+        entry: &mut QueueEntry,
+        stage: IssueStage,
+        expected_pr: &ExpectedPrState,
+        bypasses: u32,
+    ) -> Result<Option<String>> {
+        let known = entry.waiting.as_deref() == Some(cloud::FULL_WAIT);
+        if known && entry.workflow.heavy_bypasses == bypasses {
+            return Ok(None);
+        }
+        entry.waiting = Some(cloud::FULL_WAIT.into());
+        entry.updated_at = Store::now_ts();
+        self.store
+            .with(|s| s.queue_save_drive_wait(entry, stage, expected_pr, false, false))?;
+        Ok((!known).then(|| format!("waiting for a cloud VM or a build slot here: {}", cloud::FULL_WAIT)))
     }
 
     fn record_fallback(&self, issue: u64, lane: &str, stayed: Option<String>, actor: &str) -> Result<()> {
@@ -2761,6 +2815,7 @@ pub(crate) struct DriveTurn {
     pub(crate) offers: Offers,
     pub(crate) slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
     pub(crate) cloud: bool,
+    cloud_miss: Option<Miss>,
     pub(crate) retry_cursor: Option<u64>,
     pub(crate) request: Option<checks::Work>,
     batching: bool,
@@ -2950,6 +3005,12 @@ pub(crate) fn drive_repo_with_context(
             refreshed_after_lanes: false,
             pushed: Vec::new(),
         };
+        let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
+        for l in &live_lanes {
+            lane_by_name.insert(l.name.clone(), l.clone());
+        }
+        ctx.closing(actor)
+            .sweep_late(&entries, &mut lane_by_name, &mut report)?;
         if cfg.paused {
             paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
             if entries.is_empty() {
@@ -2961,11 +3022,6 @@ pub(crate) fn drive_repo_with_context(
             {
                 pr_snapshot.refresh()?;
             }
-        }
-
-        let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
-        for l in &live_lanes {
-            lane_by_name.insert(l.name.clone(), l.clone());
         }
 
         let harvest_entries = entries.clone();
@@ -3390,7 +3446,7 @@ pub(crate) fn drive_repo_with_context(
             let ready_for_impl = is_ready_for_first_impl(
                 hold_wait,
                 lane_live,
-                heavy.as_deref(),
+                heavy.as_deref().filter(|_| !ctx.goes_to_cloud(entry, turn.cloud_miss)),
                 can_start_new,
                 entry,
                 &done_issues,
@@ -3518,8 +3574,10 @@ pub(crate) fn drive_repo_with_context(
         let decided = repair::keep_escalation(escalation, decided);
         let decided = repair::dirty::ask_again(&ctx, worktrees, &facts, decided)?;
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
-        let gated_by_heavy_build = is_gated_by_heavy_build(heavy.as_deref(), &decided);
-        let action = match heavy.as_deref() {
+        let to_cloud = matches!(decided, FlowAction::SpawnImpl) && ctx.goes_to_cloud(entry, turn.cloud_miss);
+        let build_slots = heavy.as_deref().filter(|_| !to_cloud);
+        let gated_by_heavy_build = is_gated_by_heavy_build(build_slots, &decided);
+        let action = match build_slots {
             Some(slots) => slots.gate(decided),
             None => decided,
         };
@@ -3723,13 +3781,20 @@ pub(crate) fn drive_repo_with_context(
                     &ctx.conventions("impl", &cwd),
                     &format!("{pr_howto}\n{finish_turn}\n{pr_body_note}"),
                 );
-                let cloud_prompt = (ctx.cloud && cloud::fits("impl", cfg, entry)).then(|| {
+                if to_cloud {
+                    turn.cloud_miss = None;
+                }
+                let cloud_prompt = to_cloud.then(|| {
                     let rules = body_gate::cloud_rules(cfg, &cwd, entry.issue);
                     let howto = cloud::howto(rules.as_deref(), &branch, &cfg.integration, entry.issue);
-                    ask(
-                        &ctx.conventions_with("", &cwd),
-                        &format!("{howto}\n{FINISH_TURN_NO_PUSH}"),
-                    )
+                    CloudPrompt {
+                        text: ask(
+                            &ctx.conventions_with("", &cwd),
+                            &format!("{howto}\n{FINISH_TURN_NO_PUSH}"),
+                        ),
+                        may_fall_back: heavy.as_deref().is_none_or(HeavySlots::free),
+                        miss: &mut turn.cloud_miss,
+                    }
                 });
                 let req = SpawnRequest {
                     expected_stage: loaded_stage,
@@ -3760,12 +3825,31 @@ pub(crate) fn drive_repo_with_context(
                     |lane_name| Some(("spawn-impl".into(), json!({"lane": lane_name, "branch": branch}))),
                 )? {
                     sync_snapshot_entry(&mut snapshot_entries, entry);
-                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
-                    heavy_tracker.repairs_since_impl = 0;
+                    if !entry.workflow.cloud_lane {
+                        hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "impl", entry.issue);
+                        heavy_tracker.repairs_since_impl = 0;
+                    }
                     turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                     report
                         .actions
                         .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
+                } else if let Some(miss) = turn.cloud_miss.filter(|_| to_cloud && entry.lane.is_none()) {
+                    turn.waiting.heavy = true;
+                    let told = if miss == Miss::NoFreeVm {
+                        update_wait_heavy_bypasses(
+                            entry,
+                            true,
+                            cloud::FULL_WAIT,
+                            &mut heavy_tracker,
+                            share_with_repairs,
+                        );
+                        ctx.wait_for_vm(entry, loaded_stage, &expected_pr, loaded_heavy_bypasses)?
+                    } else {
+                        Some(format!("could not go to a cloud VM, waiting to run here: {HEAVY_WAIT}"))
+                    };
+                    report
+                        .actions
+                        .extend(told.map(|t| format!("{repo_name}#{}: {t}", entry.issue)));
                 }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {

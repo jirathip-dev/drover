@@ -789,8 +789,8 @@ completes, errors, panics, or is never called).
 
 - `LaneRunner::spawn_cloud_lane` — Starts a lane on a throwaway cloud VM through Shed, with Shed's own fallback off, so
   the caller starts a local lane with its usual prompt, account and environment. It never replaces a live lane: if the
-  VM is ready only after the wait ended, Shed finds the name taken and deletes the VM. After an error no cloud lane is
-  left under the name. Closing a cloud lane waits up to 3 minutes, because Shed first copies the commits back.
+  VM is ready only after the wait ended, Shed finds the name taken and deletes the VM. If no lane took the name, the VM's
+  lane comes up under it after the error, without a prompt, so the caller must look for it and close it. Closing a cloud lane waits up to 3 minutes, because Shed first copies the commits back.
 
 - `LaneRunner::close_lane` and `LaneRunner::kill_lane` — For a cloud lane, an error means that Shed has not confirmed
   the copy of its commits: the lane is still there and the caller tries again. `Closed` with `partial` means that the

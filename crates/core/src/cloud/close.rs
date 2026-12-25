@@ -39,6 +39,11 @@ pub(crate) fn mark_unclosed(entry: &mut QueueEntry, stopped: bool, note: String)
     before
 }
 
+pub(crate) fn has_cloud_lane(lanes: &dyn LaneRunner, repo: &str, name: &str) -> Result<bool> {
+    let listed = lanes.list_lanes(Some(repo))?;
+    Ok(listed.iter().any(|l| l.cloud && l.name == name))
+}
+
 fn gone(before: Option<&CloudUnclosed>) -> String {
     let known = before.map_or_else(
         || "so nothing tells whether its commits came back or its work was done".into(),
@@ -202,6 +207,64 @@ impl Closing<'_> {
         self.settle(entry, lane, &ended, report, opened_asks)
     }
 
+    fn close_late(&self, entry: &QueueEntry, lane: &str, report: &mut DriveReport) -> Result<bool> {
+        let closed = match self.lanes.close_lane(lane) {
+            Ok(closed) => closed,
+            Err(err) => {
+                let why = self.cfg.scrub(&format!("{err:#}"));
+                let what =
+                    format!("cloud lane {lane} started too late and could not be closed yet, trying again: {why}");
+                self.say(entry, report, &what);
+                return Ok(false);
+            }
+        };
+        let data = json!({"lane": lane, "note": closed.note.map(|n| self.cfg.scrub(&n))});
+        self.store.with(|s| {
+            s.append_event(
+                self.repo_name,
+                Some(entry.issue),
+                "cloud-late-closed",
+                self.actor,
+                &data,
+            )
+        })?;
+        self.say(
+            entry,
+            report,
+            &format!("closed cloud lane {lane}, which started too late"),
+        );
+        Ok(true)
+    }
+
+    pub(crate) fn sweep_late(
+        &self,
+        entries: &[QueueEntry],
+        lane_by_name: &mut HashMap<String, LaneInfo>,
+        report: &mut DriveReport,
+    ) -> Result<()> {
+        for entry in entries.iter().filter(|e| e.workflow.cloud_late) {
+            let name = default_lane_name(self.repo_name, entry.issue, "impl");
+            let late = lane_by_name.get(&name).is_some_and(|l| l.cloud);
+            if late && self.close_late(entry, &name, report)? {
+                lane_by_name.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    fn holds_late(
+        &self,
+        entry: &QueueEntry,
+        lane_by_name: &HashMap<String, LaneInfo>,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        let name = default_lane_name(self.repo_name, entry.issue, "impl");
+        if lane_by_name.get(&name).is_some_and(|l| l.cloud) {
+            return Ok(true);
+        }
+        Ok(has_cloud_lane(self.lanes, self.repo_name, &name)? && !self.close_late(entry, &name, report)?)
+    }
+
     pub(crate) fn holds_leftover(
         &self,
         entry: &mut QueueEntry,
@@ -209,6 +272,9 @@ impl Closing<'_> {
         report: &mut DriveReport,
         opened_asks: &mut Vec<AskRecord>,
     ) -> Result<bool> {
+        if entry.workflow.cloud_late {
+            return self.holds_late(entry, lane_by_name, report);
+        }
         let name = default_lane_name(self.repo_name, entry.issue, "impl");
         let old = lane_by_name.get(&name).filter(|l| l.cloud && !l.is_live());
         let Some(old) = old.filter(|_| entry.lane.is_none()) else {

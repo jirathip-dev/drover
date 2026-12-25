@@ -175,8 +175,25 @@ every other role. An issue gets one lane on a VM: after that, "Retry impl", "Ret
 A private name or a secret in either keeps the lane here, even if a later commit removed it.
 
 **Fallback.** If the scan refuses, or Shed cannot start the VM within 3 minutes, the same lane starts on this host as
-usual. A `cloud-fallback` event has the reason. The drive waits during a start, so a slow cloud provider delays other
-repos by up to those 3 minutes.
+usual, once a heavy build slot is free if the repo needs one. A `cloud-fallback` event has the reason. The drive waits
+during a start. After a start that Shed refused or could not finish, the repo's other issues try no VM for the rest of
+that drive, so a failing cloud provider delays the drive by up to those 3 minutes per listed repo. Those issues start
+here if they can, without a `cloud-fallback` event. If they have to wait, they can still go to a VM in a later drive.
+
+Shed can finish a start after those 3 minutes. If the issue still waits for a slot then, the next drive closes that VM's
+unused lane, with a `cloud-late-closed` event, and the issue runs here as planned.
+
+**How many run at once.** A cloud lane builds on its VM, so it takes no [heavy build slot](#heavy-build-slots) and starts
+while all of them are full, also with `max_heavy_in_flight = 0`. Two limits apply instead: the repo's `max_in_flight`,
+which counts cloud lanes like any other, and the number of VMs in Shed's own `[cloud]` section. To run more lanes than
+this host can build, raise `max_in_flight`, and `max_machines` in Shed too.
+
+If a lane cannot go to a VM in a `heavy` repo while the slots are full, it depends on the reason:
+
+- **All VMs are in use:** the issue waits with `cloud VMs and heavy build slots busy` and takes whichever is free first.
+  It keeps its try.
+- **The scan refused, or the start failed:** the issue waits with `heavy build slot busy` and then runs here. It does not
+  try a VM again.
 
 **What is sent.** The issue's branch, the integration branch, and the prompt, which has the repo's rules and your fleet
 policy. The private names and the `[repo.<name>.env]` variables are not sent, and host tools are not offered.
@@ -508,7 +525,8 @@ The service rotates the first repo independently for regular jobs, ratchet jobs,
 These turns and the recent drive order live in memory and reset on restart. Listing repos or jobs consumes no turn.
 
 Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A
-lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not. With overflow checks
+lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not, and neither does a
+[cloud lane](#cloud-lanes), which builds on its VM. With overflow checks
 enabled, the fleet starts ready lanes before running synchronous heavy checks. Repos then take turns running one
 check at a time. A check uses a free slot without keeping it. When slots are full, the fleet shares up to
 `max_heavy_checks` overflow passes per tick. With overflow disabled, each heavy repo keeps its checks ahead of

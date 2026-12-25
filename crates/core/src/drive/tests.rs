@@ -143,8 +143,9 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
             let lanes = FakeLaneRunner::new();
             let store = Store::open_memory()?;
             let ctx = lane_ctx(&cfg, &lanes, &store);
-            ctx.spawn(85, "impl", PathBuf::from("/tmp"), "build".into(), None, false)?;
-            ctx.spawn(85, "review", PathBuf::from("/tmp"), "review".into(), None, true)?;
+            let issue = &mut entry(IssueStage::Queued);
+            ctx.spawn(issue, "impl", PathBuf::from("/tmp"), "build".into(), None, false)?;
+            ctx.spawn(issue, "review", PathBuf::from("/tmp"), "review".into(), None, true)?;
             let spawned = lanes.with_state(|s| s.spawned.clone())?;
             let impl_effort = spawned.first().and_then(|sp| sp.effort.clone());
             let review_effort = spawned.get(1).and_then(|sp| sp.effort.clone());

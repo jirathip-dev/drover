@@ -22,6 +22,7 @@ pub const OWNER_LABEL_VAL: &str = "drover";
 const LANE_NAME_PREFIX: &str = "drv-";
 const MANAGED_LANE_ENV: &str = "DROVER_MANAGED_LANE";
 const CLOUD_WAIT: Duration = Duration::from_mins(3);
+const VM_LIMIT: &str = " cloud machine(s) in use, limit is ";
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -354,6 +355,10 @@ fn agent_messages(events: impl IntoIterator<Item = EventKind>) -> Vec<String> {
 
 fn may_have_started(err: &anyhow::Error) -> bool {
     !matches!(err.downcast_ref(), Some(shed_client::Error::Rpc(_)))
+}
+
+pub(crate) fn is_vm_limit(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.to_string().contains(VM_LIMIT))
 }
 
 #[must_use]
@@ -809,6 +814,10 @@ pub struct FakeLaneState {
     pub cloud_spawned: Vec<(SpawnSpec, String)>,
     /// When set, `spawn_cloud_lane` fails with it.
     pub cloud_error: Option<String>,
+    /// Every `spawn_cloud_lane` call, also a failed one: lane name.
+    pub cloud_asked: Vec<String>,
+    /// When set, `spawn_cloud_lane` fails as Shed does while this many cloud lanes are here.
+    pub cloud_max: Option<usize>,
     /// `accounts`' rows, per provider.
     pub accounts: BTreeMap<String, Vec<AccountInfo>>,
 }
@@ -867,7 +876,14 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn spawn_cloud_lane(&self, spec: &SpawnSpec, upstream: &str) -> Result<LaneInfo> {
-        if let Some(why) = self.with_state(|s| s.cloud_error.clone())? {
+        let refused = self.with_state(|s| {
+            s.cloud_asked.push(spec.name.clone());
+            let used = s.lanes.values().filter(|l| l.cloud).count();
+            let full = s.cloud_max.filter(|max| used >= *max);
+            let limit = full.map(|max| format!("cloud VM start failed: {used}{VM_LIMIT}{max}"));
+            s.cloud_error.clone().or(limit)
+        })?;
+        if let Some(why) = refused {
             return Err(anyhow!(why));
         }
         let info = LaneInfo {
@@ -1046,7 +1062,7 @@ impl ShedRunner {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use shed_client::fake::Server;
+    use shed_client::fake::{Server, World};
     use shed_client::proto::flow::{Flow, Life};
     use shed_client::proto::{AcpSession, Matched, Method, Reported, RpcError};
 
@@ -1481,19 +1497,21 @@ pub(crate) mod tests {
         json!({"place": place, "name": "vm-1", "workspace": "git"})
     }
 
+    pub(crate) fn run_at(world: &mut World, value: Value, place: &str) -> Result<Value, RpcError> {
+        let run: RunParams = serde_json::from_value(value).unwrap_or_default();
+        let name = run.name.clone().unwrap_or_default();
+        let on_vm = run.cloud.is_some();
+        world.run(run)?;
+        let term = world.terminal(&name)?;
+        if on_vm {
+            term.cloud = serde_json::from_value(cloud_info(place)).ok();
+        }
+        Ok(json!(term))
+    }
+
     pub(crate) fn cloud_server(place: &'static str) -> Result<Server> {
         let server = Server::start()?;
-        server.handle(Method::Run, move |world, value| {
-            let run: RunParams = serde_json::from_value(value).unwrap_or_default();
-            let name = run.name.clone().unwrap_or_default();
-            let on_vm = run.cloud.is_some();
-            world.run(run)?;
-            let term = world.terminal(&name)?;
-            if on_vm {
-                term.cloud = serde_json::from_value(cloud_info(place)).ok();
-            }
-            Ok(json!(term))
-        });
+        server.handle(Method::Run, move |world, value| run_at(world, value, place));
         server.answer(Method::AgentsMatch, json!(Matched::default()));
         Ok(server)
     }
@@ -1545,6 +1563,15 @@ pub(crate) mod tests {
         let refused = Server::start()?;
         refused.fail(Method::Run, RpcError::new(ErrorCode::Internal, "cloud VM start failed"));
         assert_eq!(start(&refused)?, (true, 0));
+
+        let full = Server::start()?;
+        let said = "cloud VM start failed: 2 cloud machine(s) in use, limit is 2";
+        full.fail(Method::Run, RpcError::new(ErrorCode::Internal, said));
+        for (server, limit) in [(&refused, false), (&full, true)] {
+            let runner = ShedRunner::beside(server);
+            let err = runner.spawn_cloud_lane(&spec, "refs/remotes/origin/staging").err();
+            assert_eq!(err.as_ref().map(super::is_vm_limit), Some(limit), "{err:?}");
+        }
 
         let ignored = cloud_server("host")?;
         assert_eq!(start(&ignored)?, (true, 0), "a lane on this host is not a cloud lane");

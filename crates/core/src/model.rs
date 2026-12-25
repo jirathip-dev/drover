@@ -562,9 +562,12 @@ pub struct WorkflowState {
     /// The last lane ran on a cloud VM, so Drover pushes its commits and opens the PR on every host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_lane: bool,
-    /// The issue had its one lane on a cloud VM, so every later lane runs on this host.
+    /// The issue used its one try at a cloud VM, so every later lane runs on this host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_tried: bool,
+    /// A failed cloud start may still finish, so a cloud lane under the impl lane's name is unused and not a result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_late: bool,
     /// Set while Shed has not confirmed that a cloud lane's commits came back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_unclosed: Option<CloudUnclosed>,
@@ -721,6 +724,7 @@ impl WorkflowState {
         self.stall_retry = None;
         self.cloud_lane = cloud;
         self.cloud_tried |= cloud;
+        self.cloud_late &= !cloud;
         self.cloud_unclosed = None;
     }
 
