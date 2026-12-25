@@ -1,3 +1,4 @@
+use crate::ask_images::{self, DESIGN_IMAGES_DIR};
 use crate::check_runner::{Need, Offers, Pick};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, PendingDriveAsk, Store, StoreAccess};
@@ -18,7 +19,7 @@ use crate::model::{
 };
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
-use crate::spike::SpikeCtx;
+use crate::spike::{Fleet, SpikeCtx};
 use crate::worktree::{
     branch_facts, ensure_job_worktree, prepare_issue, resolve::Prepared, run_check_command, update_branch,
     update_prepared, BranchFacts, Change, UpdateOutcome,
@@ -1169,6 +1170,7 @@ fn count_failed_lane_round(
         kind: "owner",
         question: &prompt,
         options: &options,
+        images: &[],
         waiting: None,
     };
     if let Some((ask, created)) =
@@ -1535,6 +1537,7 @@ fn harvest_impl_or_fix(
         kind: "owner",
         question,
         options: &options,
+        images: &[],
         waiting: Some("waiting on owner ask"),
     });
     let event_stage = if pending.is_some() {
@@ -1606,26 +1609,6 @@ fn harvest_missing_lane(
     }
     Ok(())
 }
-
-fn design_images(cwd: &Path) -> Vec<String> {
-    if !cwd.is_absolute() {
-        return Vec::new();
-    }
-    let Ok(dir) = std::fs::read_dir(cwd.join(DESIGN_IMAGES_DIR)) else {
-        return Vec::new();
-    };
-    let mut images: Vec<String> = dir
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
-        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    images.sort();
-    images
-}
-
-const DESIGN_IMAGES_DIR: &str = "docs/design";
 
 #[allow(
     clippy::too_many_arguments,
@@ -1860,6 +1843,7 @@ fn ask_about_merge(
         kind: "escalate",
         question,
         options: &options,
+        images: &[],
         waiting: None,
     };
     let opened = ctx
@@ -2091,6 +2075,7 @@ fn open_pr_adopt_ask(
         kind: "pr-adopt",
         question: &question,
         options: &options,
+        images: &[],
         waiting: Some("multiple open PRs match; waiting on owner ask"),
     };
     if let Some((ask, created)) = ctx
@@ -2244,7 +2229,6 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
 fn harvest_tail_lines(stage: IssueStage) -> usize {
     match stage {
         IssueStage::Design | IssueStage::Architect => 400,
-        IssueStage::Spike => crate::spike::FINDINGS_TAIL_LINES,
         _ => 120,
     }
 }
@@ -2622,6 +2606,7 @@ pub fn drive_repo(
             &mut || None,
             &mut opened_asks,
             None,
+            Fleet::default(),
         )?;
         if let Some(report) = done {
             return Ok(report);
@@ -2788,6 +2773,7 @@ pub(crate) fn drive_repo_with_context(
     disk_wait: &mut dyn FnMut() -> Option<String>,
     opened_asks: &mut Vec<AskRecord>,
     open_prs_out: Option<&mut Option<Vec<HostPr>>>,
+    fleet: Fleet<'_>,
 ) -> Result<Option<DriveReport>> {
     let trusted_authors = store.with(|s| s.list_trusted_authors(repo_name)).unwrap_or_default();
     let ctx = LaneCtx {
@@ -2811,6 +2797,7 @@ pub(crate) fn drive_repo_with_context(
         host,
         worktrees,
         actor,
+        fleet,
     };
 
     let early = body_gate::Early {
@@ -2926,10 +2913,19 @@ pub(crate) fn drive_repo_with_context(
                 asked_lanes.push(lane_name);
                 continue;
             }
-            let tail_lines = harvest_tail_lines(entry.stage);
-            let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
+            let mut found = None;
+            let read = if entry.workflow.spike.is_some() {
+                crate::spike::read_findings(lanes, &lane_name, cfg).map(|f| found.insert(f).tail.clone())
+            } else {
+                lanes
+                    .read_lane(&lane_name, harvest_tail_lines(entry.stage))
+                    .map(|out| cfg.scrub(&out))
+            };
             let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-                design_images(&PathBuf::from(&lane.cwd))
+                ask_images::list(Path::new(&lane.cwd), DESIGN_IMAGES_DIR)
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -2948,23 +2944,17 @@ pub(crate) fn drive_repo_with_context(
             }
             entry.lane = None;
             entry.updated_at = Store::now_ts();
-            let has_findings = entry.workflow.spike.is_some()
-                && read
-                    .as_deref()
-                    .is_ok_and(|out| crate::spike::extract_findings(out).is_some());
+            let has_findings = found.as_ref().is_some_and(|f| f.note.is_some());
             if !has_findings && ctx.end_claimed_lane(entry, &lane_name, actor, &mut report)? {
                 continue;
             }
             match harvest_kind(entry.stage, entry.workflow.spike.is_some()) {
                 HarvestKind::Spike => {
-                    let (out, why) = match &read {
-                        Ok(out) => (
-                            Some(out.as_str()),
-                            "the spike lane ended without a findings note".to_string(),
-                        ),
-                        Err(e) => (None, format!("the spike lane's output was unreadable: {e:#}")),
+                    let why = match &read {
+                        Ok(_) => "the spike lane ended without a findings note".to_string(),
+                        Err(e) => format!("the spike lane's output was unreadable: {e:#}"),
                     };
-                    spike_ctx.finish(entry, out, &why, &mut report)?;
+                    spike_ctx.finish(entry, found, &why, &mut report)?;
                     store.with(|s| s.lane_watch_forget(&lane_name))?;
                 }
                 HarvestKind::Verdict => {
@@ -3428,7 +3418,9 @@ pub(crate) fn drive_repo_with_context(
         turn.waiting.heavy |= gated_by_heavy_build;
         let action = turn.serial_gate(action);
         let action = if heavy.is_some() && action_needs_slot(&action) {
-            disk_wait().map_or(action, |reason| FlowAction::Wait { reason })
+            disk_wait().map_or(action, |reason| FlowAction::Wait {
+                reason: crate::disk::hold_lane(&reason),
+            })
         } else {
             action
         };
@@ -4256,7 +4248,7 @@ pub(crate) fn drive_repo_with_context(
                         turn.waiting.heavy = true;
                         Some(HEAVY_WAIT.to_string())
                     } else if heavy.is_some() {
-                        disk_wait()
+                        disk_wait().map(|reason| crate::disk::hold_lane(&reason))
                     } else {
                         None
                     };
@@ -4363,10 +4355,12 @@ pub(crate) fn drive_repo_with_context(
             FlowAction::DropSpike => spike_ctx.drop_spike(entry, &mut report)?,
             FlowAction::EscalateAsk { question, options } => {
                 entry.updated_at = Store::now_ts();
+                let images = entry.workflow.spike.as_ref().map_or_default(|s| s.images.clone());
                 let pending = PendingDriveAsk::Standard {
                     kind: "escalate",
                     question: &question,
                     options: &options,
+                    images: &images,
                     waiting: None,
                 };
                 if let Some((ask, created)) = store.with(|s| {

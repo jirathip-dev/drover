@@ -19,17 +19,17 @@ use std::time::Duration;
 const SECRET: &str = "s3cret-signing-key";
 const TOKEN: &str = "t0ken-in-address";
 
-struct Received {
+pub(super) struct Received {
     head: String,
-    body: String,
+    pub(super) body: String,
 }
 
 impl Received {
-    fn json(&self) -> Result<Value> {
+    pub(super) fn json(&self) -> Result<Value> {
         Ok(serde_json::from_str(&self.body)?)
     }
 
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.head.lines().find_map(|line| {
             let (key, value) = line.split_once(": ")?;
             key.eq_ignore_ascii_case(name).then_some(value)
@@ -37,13 +37,13 @@ impl Received {
     }
 }
 
-struct Receiver {
-    url: String,
+pub(super) struct Receiver {
+    pub(super) url: String,
     got: mpsc::Receiver<Received>,
 }
 
 impl Receiver {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/{TOKEN}", listener.local_addr()?);
         let (tx, got) = mpsc::channel();
@@ -60,7 +60,7 @@ impl Receiver {
         Ok(Self { url, got })
     }
 
-    fn all(&self, svc: &DroverService) -> Vec<Received> {
+    pub(super) fn all(&self, svc: &DroverService) -> Vec<Received> {
         svc.drain_webhooks();
         self.got.try_iter().collect()
     }
@@ -112,6 +112,10 @@ impl Drop for Files {
     }
 }
 
+fn ask_events() -> Vec<String> {
+    vec!["ask.opened".into(), "ask.answered".into()]
+}
+
 type Demo = (DroverService, FakeHost, Arc<FakeLaneRunner>);
 
 fn demo(hook: WebhookConfig, repo: RepoConfig) -> Result<Demo> {
@@ -156,6 +160,7 @@ fn ask_events_leave_out_every_text_unless_full_data_is_set() -> Result<()> {
         let receiver = Receiver::start()?;
         let hook = WebhookConfig {
             url: receiver.url.clone(),
+            events: ask_events(),
             full_data,
             ..WebhookConfig::default()
         };
@@ -195,6 +200,7 @@ fn an_ask_raised_in_a_drive_sends_one_event_with_its_id_and_kind() -> Result<()>
     let receiver = Receiver::start()?;
     let hook = WebhookConfig {
         url: receiver.url.clone(),
+        events: ask_events(),
         ..WebhookConfig::default()
     };
     let demo = demo(hook, one_round())?;
@@ -214,6 +220,7 @@ fn a_held_public_finding_sends_its_ask_once() -> Result<()> {
     let receiver = Receiver::start()?;
     let hook = WebhookConfig {
         url: receiver.url.clone(),
+        events: ask_events(),
         ..WebhookConfig::default()
     };
     let public = RepoConfig {
@@ -262,6 +269,7 @@ fn a_hook_with_only_files_signs_the_exact_body() -> Result<()> {
         url_file: Some(files.write("url", &format!("  {}\n", receiver.url))?),
         secret_file: Some(files.write("secret", &format!("{SECRET}\n"))?),
         full_data: true,
+        events: ask_events(),
         ..WebhookConfig::default()
     };
     let (svc, ..) = demo(hook, one_round())?;
@@ -284,6 +292,7 @@ fn an_unusable_file_sends_nothing_and_the_drive_goes_on() -> Result<()> {
             let receiver = Receiver::start()?;
             let mut hook = WebhookConfig {
                 url: receiver.url.clone(),
+                events: ask_events(),
                 ..WebhookConfig::default()
             };
             if key == "secret_file" {

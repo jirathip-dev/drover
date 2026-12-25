@@ -1,7 +1,10 @@
 mod apns;
+mod ask_images;
 mod batch;
 mod bundle;
+mod needs_you;
 pub(crate) mod outbound;
+mod pets;
 
 pub(crate) use bundle::{NewBundle, TakeOut};
 
@@ -29,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,7 +110,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         name TEXT PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL,
-        revoked_at INTEGER
+        revoked_at INTEGER,
+        read_only INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS followup_seen (
@@ -214,6 +218,7 @@ pub(crate) enum PendingDriveAsk<'a> {
         kind: &'a str,
         question: &'a str,
         options: &'a [String],
+        images: &'a [String],
         waiting: Option<&'a str>,
     },
     StageApproval {
@@ -331,8 +336,11 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(apns::SCHEMA)?;
+        conn.execute_batch(ask_images::SCHEMA)?;
         conn.execute_batch(batch::SCHEMA)?;
         conn.execute_batch(bundle::SCHEMA)?;
+        conn.execute_batch(needs_you::SCHEMA)?;
+        conn.execute_batch(pets::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {
@@ -344,6 +352,7 @@ impl Store {
                 add_column_if_missing(&conn, "asks", "images", "TEXT NOT NULL DEFAULT '[]'")?;
                 add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "agent_keys", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
         }
@@ -1961,10 +1970,18 @@ impl Store {
                         kind,
                         question,
                         options,
+                        images,
                         waiting,
                     } => {
-                        let (rec, created) =
-                            s.open_or_reuse_ask_in_tx(&entry.repo, Some(entry.issue), kind, question, options, actor)?;
+                        let (rec, created) = s.open_or_reuse_ask_in_tx(
+                            &entry.repo,
+                            Some(entry.issue),
+                            kind,
+                            question,
+                            options,
+                            images,
+                            actor,
+                        )?;
                         let wait_text = waiting.map_or_else(|| format!("ask {}", rec.id), ToOwned::to_owned);
                         (rec, created, wait_text)
                     }
@@ -2109,6 +2126,7 @@ impl Store {
             .execute(params![repo, issue_i64])?;
         let ev = if n > 0 {
             self.bundle_blockers(repo, issue, &[])?;
+            self.prune_spike_images()?;
             Some(self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?)
         } else {
             None
@@ -2700,13 +2718,14 @@ impl Store {
         kind: &str,
         question: &str,
         options: &[String],
+        images: &[String],
         actor: &str,
     ) -> Result<(AskRecord, bool)> {
         if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
             return Ok((existing, false));
         }
         Ok((
-            self.insert_ask(repo, issue, kind, question, options, &[], actor, true)?,
+            self.insert_ask(repo, issue, kind, question, options, images, actor, true)?,
             true,
         ))
     }
@@ -2873,12 +2892,15 @@ impl Store {
             )?);
             let updated_queue =
                 s.apply_answer_to_queue(&existing, &resolved, validated_pr, drive_owned, actor, now, &mut events)?;
+            s.prune_spike_images()?;
+            let images = s.get_ask(id)?.map_or_default(|a| a.images);
             Ok((
                 AskRecord {
                     status: "answered".into(),
                     answer: Some(resolved),
                     answered_by: Some(actor.to_string()),
                     answered_at: Some(now),
+                    images,
                     ..existing
                 },
                 updated_queue,
@@ -3081,26 +3103,27 @@ impl Store {
         Ok(owned.flatten().is_some_and(|o| o != 0))
     }
 
-    pub fn create_agent_key(&self, name: &str) -> Result<String> {
+    pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
         let now = Self::now_ts();
         let raw_token = generate_token(name, now);
         let hash = hash_token(&raw_token);
         self.conn.execute(
-            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
-             VALUES (?1, ?2, ?3, NULL)
-             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at, revoked_at = NULL",
-            params![name, hash, now],
+            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at, read_only)
+             VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at,
+                revoked_at = NULL, read_only = excluded.read_only",
+            params![name, hash, now, read_only],
         )?;
         Ok(raw_token)
     }
 
-    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
         let hash = hash_token(token);
         self.conn
             .query_row(
-                "SELECT name FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
+                "SELECT name, created_at, revoked_at, read_only FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
                 params![hash],
-                |r| r.get(0),
+                agent_key,
             )
             .optional()
             .map_err(Into::into)
@@ -3109,14 +3132,8 @@ impl Store {
     pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, created_at, revoked_at FROM agent_keys ORDER BY name ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(AgentKeyInfo {
-                name: r.get(0)?,
-                created_at: r.get(1)?,
-                revoked_at: r.get(2)?,
-            })
-        })?;
+            .prepare("SELECT name, created_at, revoked_at, read_only FROM agent_keys ORDER BY name ASC")?;
+        let rows = stmt.query_map([], agent_key)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -3290,7 +3307,7 @@ impl Store {
     pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM lane_watch WHERE lane = ?1", params![lane])?;
-        Ok(())
+        self.lane_progress_forget(lane)
     }
 
     pub(crate) fn lane_watch_prune(&self) -> Result<()> {
@@ -3665,6 +3682,15 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     })
 }
 
+fn agent_key(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentKeyInfo> {
+    Ok(AgentKeyInfo {
+        name: r.get(0)?,
+        created_at: r.get(1)?,
+        revoked_at: r.get(2)?,
+        read_only: r.get(3)?,
+    })
+}
+
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -3872,7 +3898,7 @@ impl Store {
         actor: &str,
     ) -> Result<AskRecord> {
         let (ask, _) =
-            self.in_immediate_tx(|s| s.open_or_reuse_ask_in_tx(repo, issue, kind, question, options, actor))?;
+            self.in_immediate_tx(|s| s.open_or_reuse_ask_in_tx(repo, issue, kind, question, options, &[], actor))?;
         Ok(ask)
     }
 

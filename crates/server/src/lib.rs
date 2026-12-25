@@ -3,6 +3,7 @@
 pub mod api;
 mod kick;
 pub mod mcp;
+mod pets;
 pub mod ui;
 
 use anyhow::Result;
@@ -42,6 +43,7 @@ fn router_with_state(state: AppState) -> Router {
     Router::new()
         .merge(api::router())
         .merge(mcp::router())
+        .merge(pets::router())
         .merge(ui::router())
         .with_state(state)
 }
@@ -459,6 +461,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_and_mcp_give_the_same_needs_you_answer_and_a_change_ticks_the_stream() -> Result<()> {
+        let lanes = FakeLaneRunner::new();
+        let mut cfg = Config::default();
+        cfg.repo.insert(
+            "demo".into(),
+            RepoConfig {
+                provider: ProviderKind::Anvil,
+                slug: "demo".into(),
+                mirror: serde_json::from_value(json!([{ "remote_url": "https://github.com/o/r", "branch": "main" }]))?,
+                ..RepoConfig::default()
+            },
+        );
+        let host = FakeHost::new();
+        let issue = host.create_issue("Quiet", "AC: done", &[])?.number;
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(lanes.clone()),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut ticks = events_tx.subscribe();
+        let (code, clear) = call(&app, "GET", "/api/v1/needs-you", None).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(clear, json!({ "ok": true, "items": [], "unreadable": [] }));
+        assert!(ticks.try_recv().is_err(), "reading changes nothing");
+
+        svc.queue_add("demo", issue, "test")?;
+        svc.drive_now(None, "test")?;
+        svc.drive_now(None, "test")?;
+        svc.backdate_lane_progress_for_test("drv-demo-1-impl", 9 * 3600)?;
+        for _ in 0..3 {
+            let failure = json!({ "remote_url": "https://github.com/o/r", "branch": "main", "error": "no route" });
+            svc.append_event("demo", None, "mirror-failed", "daemon", &failure)?;
+        }
+        let body = json!({ "repo": "demo", "question": "Go?", "options": ["yes"] });
+        let (code, _) = call(&app, "POST", "/api/v1/asks", Some(body)).await?;
+        assert_eq!(code, StatusCode::OK);
+        ticks.try_recv()?;
+
+        let (_, http) = call(&app, "GET", "/api/v1/needs-you", None).await?;
+        let kinds: Vec<&str> = http
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.get("kind").and_then(Value::as_str))
+            .collect();
+        assert_eq!(kinds, ["ask", "stuck-lane", "mirror"], "{http}");
+        let req = serde_json::from_value(json!({
+            "id": 1, "method": "tools/call", "params": { "name": "drover_needs_you", "arguments": {} }
+        }))?;
+        let answer = json!(mcp::handle_request(&svc, &mcp::Caller::full("mcp:agent"), &req));
+        let text = answer.pointer("/result/content/0/text").and_then(Value::as_str);
+        let mcp: Value = serde_json::from_str(text.unwrap_or_default())?;
+        assert_eq!(mcp, http);
+        assert_eq!(json!(svc.needs_you()?), http);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ask_images_are_listed_and_served_by_name_only() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-ask-images-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
@@ -557,7 +621,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_http_enforces_bearer_key_and_dispatches_tools() -> Result<()> {
         let svc = test_service()?;
-        let token = svc.create_agent_key("t3-code")?;
+        let token = svc.create_agent_key("t3-code", false)?;
         let (app, _) = build_router(Arc::clone(&svc));
 
         let payload = json!({
@@ -1366,7 +1430,8 @@ mod tests {
                     role: Some("impl".into()),
                     state: "working".into(),
                     cwd: "/tmp/demo-96".into(),
-                    model: Some("claude-opus-4-6".into()),
+                    model: Some("opus".into()),
+                    model_name: Some("Opus 5.6".into()),
                     effort: Some("high".into()),
                     since: Some(1_797_700_000),
                     tok_s: Some(47),
@@ -1377,7 +1442,17 @@ mod tests {
             );
         })?;
         let (svc, _) = demo_service(store, lanes);
-        let (app, _) = build_router(svc);
+        let (app, _) = build_router(svc.clone());
+
+        let req = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "drover_lanes_list", "arguments": {} }
+        }))?;
+        let answer = json!(mcp::handle_request(&svc, &mcp::Caller::full("mcp:agent"), &req));
+        let text = answer.pointer("/result/content/0/text").and_then(Value::as_str);
+        let listed: Value = serde_json::from_str(text.unwrap_or_default())?;
+        assert_eq!(listed.pointer("/0/model"), Some(&json!("opus")), "{answer}");
+        assert_eq!(listed.pointer("/0/model_name"), Some(&json!("Opus 5.6")), "{answer}");
 
         for (uri, ptr) in [("/api/v1/status", "/active_lanes/0"), ("/api/v1/lanes", "/0")] {
             let (code, body) = call(&app, "GET", uri, None).await?;
@@ -1385,7 +1460,8 @@ mod tests {
             let lane = body
                 .pointer(ptr)
                 .ok_or_else(|| anyhow::anyhow!("missing lane at {uri}{ptr}: {body}"))?;
-            assert_eq!(lane.get("model"), Some(&json!("claude-opus-4-6")));
+            assert_eq!(lane.get("model"), Some(&json!("opus")));
+            assert_eq!(lane.get("model_name"), Some(&json!("Opus 5.6")));
             assert_eq!(lane.get("effort"), Some(&json!("high")));
             assert_eq!(lane.get("since"), Some(&json!(1_797_700_000)));
             assert_eq!(lane.get("tok_s"), Some(&json!(47)));
@@ -2479,6 +2555,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_only_key_reads_over_http_and_changes_nothing() -> Result<()> {
+        let (svc, host) = claim_test_service()?;
+        let issue = host.create_issue("Watched issue", "body", &[])?;
+        svc.queue_add("demo", issue.number, "test")?;
+        let token = svc.create_agent_key("watcher", true)?;
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut ticks = events_tx.subscribe();
+        let failed = |body: &Value| body.pointer("/result/isError").and_then(Value::as_bool);
+        let read = call_mcp_tool(&app, &token, "drover_needs_you", json!({})).await?;
+        assert_eq!(failed(&read), Some(false), "{read}");
+        let args = json!({ "repo": "demo", "issue": issue.number });
+        let refused = call_mcp_tool(&app, &token, "drover_queue_remove", args.clone()).await?;
+        assert_eq!(failed(&refused), Some(true), "{refused}");
+        assert_eq!(svc.queue_list(Some("demo"), false)?.len(), 1);
+        assert!(ticks.try_recv().is_err(), "reading changes nothing");
+
+        let full = svc.create_agent_key("watcher", false)?;
+        let removed = call_mcp_tool(&app, &full, "drover_queue_remove", args).await?;
+        assert_eq!(failed(&removed), Some(false), "{removed}");
+        ticks.try_recv()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_claim_and_unclaim_endpoints_work() -> Result<()> {
         let (svc, host) = claim_test_service()?;
         let i1 = host.create_issue("HTTP claimed issue", "body", &[])?;
@@ -2524,7 +2624,7 @@ mod tests {
     async fn mcp_claim_and_unclaim_tools_work() -> Result<()> {
         let (svc, host) = claim_test_service()?;
         let issue = host.create_issue("MCP claimed issue", "body", &[])?;
-        let token = svc.create_agent_key("t3-code")?;
+        let token = svc.create_agent_key("t3-code", false)?;
         let (app, _) = build_router(Arc::clone(&svc));
 
         let body = call_mcp_tool(

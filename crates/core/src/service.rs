@@ -1,4 +1,5 @@
 use crate::amend::{self, AmendReport};
+use crate::ask_images::is_plain_file_name;
 use crate::check_runner::Offers;
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
@@ -32,6 +33,7 @@ mod apns;
 pub(crate) mod ci;
 mod maintenance;
 mod owner;
+mod pets;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
 const OPEN_PRS_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -202,10 +204,6 @@ fn configured_providers_of(cfg: &Config) -> Arc<[String]> {
     Arc::from(set.into_iter().collect::<Vec<_>>())
 }
 
-fn is_plain_file_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
-}
-
 pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Send + Sync>;
 
 /// Asked to run a drive tick soon: `(repo, reason)`, `None` for every repo. The daemon installs one so a change made through the service (an answered ask, a new queue entry) is acted on without waiting for the next tick.
@@ -343,6 +341,7 @@ pub struct DroverService {
     job_lane_lock: Mutex<()>,
     job_lane_gen: AtomicU64,
     job_locks_root: Option<PathBuf>,
+    pets: crate::pets::Shelf,
 }
 
 fn build_drive_turns<'a>(
@@ -437,6 +436,7 @@ impl DroverService {
         job_locks_root: Option<PathBuf>,
     ) -> Self {
         let store = Arc::new(Mutex::new(store));
+        let pets = crate::pets::Shelf::new(read_store_path.as_deref());
         let apns = Arc::new(apns::Pusher::new(Arc::clone(&store), Arc::clone(&lanes)));
         Self {
             config: RwLock::new(ConfigState::new(config)),
@@ -474,6 +474,7 @@ impl DroverService {
             job_lane_lock: Mutex::new(()),
             job_lane_gen: AtomicU64::new(0),
             job_locks_root,
+            pets,
         }
     }
 
@@ -1448,6 +1449,12 @@ impl DroverService {
         self.lanes.read_lane(name, lines)
     }
 
+    /// Like [`Self::read_lane_tail`], with the private names of every repo masked.
+    pub fn read_lane_tail_scrubbed(&self, name: &str, lines: usize) -> Result<String> {
+        let tail = self.read_lane_tail(name, lines)?;
+        Ok(self.read_cfg()?.scrub_all(&tail))
+    }
+
     /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
@@ -1598,9 +1605,10 @@ impl DroverService {
     pub(crate) fn announce_ask(&self, ask: &AskRecord) {
         self.send_webhooks(&Event::ask("ask.opened", ask));
         self.notify_ask(ask);
+        self.announce_needs_you();
     }
 
-    fn send_webhooks(&self, event: &Event<'_>) {
+    pub(crate) fn send_webhooks(&self, event: &Event<'_>) {
         if let Ok(cfg) = self.read_cfg() {
             self.webhooks.dispatch(&cfg.webhook, event, &self.store);
         }
@@ -1631,6 +1639,12 @@ impl DroverService {
         else {
             return Ok(None);
         };
+        if path.as_os_str() == name {
+            return match ask.issue {
+                Some(issue) => self.with_read_store(|s| s.spike_image(&ask.repo, issue, name)),
+                None => Ok(None),
+            };
+        }
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             return Ok(None);
         }
@@ -1669,6 +1683,7 @@ impl DroverService {
         self.send_webhooks(&Event::ask("ask.answered", &ask));
         self.apns_refresh();
         self.kick(Some(&ask.repo), "ask answered");
+        self.announce_needs_you();
         Ok(ask)
     }
 
@@ -2087,6 +2102,10 @@ impl DroverService {
             disk_wait,
             &mut opened,
             Some(&mut open_prs_snapshot),
+            crate::spike::Fleet {
+                repos: Some(&cfg_all.repo),
+                open: &|other| self.host(other),
+            },
         );
         if rep.is_ok() {
             if let Some(prs) = open_prs_snapshot {
@@ -2170,6 +2189,11 @@ impl DroverService {
             }
         }
         self.finish_drive_selected(drive_guard.is_some(), disk_wait().as_deref());
+        if let Err(err) = self.note_progress(&cfg_all, listed_lanes.as_deref()) {
+            let detail = serde_json::json!({ "error": format!("{err:#}") });
+            drop(self.append_event("drover", None, "lane-progress-failed", actor, &detail));
+        }
+        self.announce_needs_you();
         Ok(reports)
     }
 
@@ -2474,11 +2498,11 @@ impl DroverService {
         }
     }
 
-    pub fn create_agent_key(&self, name: &str) -> Result<String> {
-        self.with_store(|s| s.create_agent_key(name))
+    pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
+        self.with_store(|s| s.create_agent_key(name, read_only))
     }
 
-    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
         self.with_read_store(|s| s.verify_agent_key(token))
     }
 
@@ -2517,7 +2541,9 @@ impl DroverService {
     }
 
     pub fn sync_mirrors(&self, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::MirrorSyncResult>> {
-        crate::ops::sync_mirrors(self, repo, actor)
+        let synced = crate::ops::sync_mirrors(self, repo, actor);
+        self.announce_needs_you();
+        synced
     }
 
     /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs, publish releases and take in issues.
@@ -4856,5 +4882,9 @@ impl DroverService {
     /// Backdates `lane`'s stall watch timestamp by `secs` seconds for deterministic stall tests.
     pub fn backdate_lane_watch_for_test(&self, lane: &str, secs: i64) -> Result<()> {
         self.with_store(|s| s.lane_watch_backdate(lane, secs))
+    }
+
+    pub fn backdate_lane_progress_for_test(&self, lane: &str, secs: i64) -> Result<()> {
+        self.with_store(|s| s.lane_progress_backdate(lane, secs))
     }
 }

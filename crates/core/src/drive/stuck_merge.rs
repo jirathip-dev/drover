@@ -243,6 +243,7 @@ impl Merging<'_> {
             kind: MERGE_ASK_KIND,
             question: &question,
             options: &options,
+            images: &[],
             waiting: None,
         };
         let opened = self

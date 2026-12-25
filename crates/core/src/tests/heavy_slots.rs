@@ -233,9 +233,12 @@ fn low_disk_defers_build_and_check_then_resumes_without_holding_review() -> Resu
     }
     assert!(fleet.host("big")?.with_state(|s| s.checks.is_empty())?);
     assert_eq!(fleet.lane_names("web")?, ["drv-web-1-impl"]);
+    let needs: Vec<String> = fleet.svc.needs_you()?.items.into_iter().map(|i| i.id).collect();
+    assert_eq!(needs, ["stuck-lane:disk"]);
     cfg.min_free_disk_gb = Some(0);
     fleet.svc.replace_config(cfg.clone())?;
     assert!(checks_passed_for(&fleet.drive()?, "big", 1));
+    assert!(fleet.svc.needs_you()?.ok);
     assert_eq!(fleet.lane_names("app")?, ["drv-app-1-impl"]);
     cfg.min_free_disk_gb = Some(u64::MAX);
     fleet.svc.replace_config(cfg)?;

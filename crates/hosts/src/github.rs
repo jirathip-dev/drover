@@ -69,6 +69,7 @@ mutation($id: ID!) {
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 1000;
 const MAX_LISTED_FILES: usize = 3000;
+const COMMENT_MAX_BYTES: usize = 65_000;
 
 static GH_CLI_TOKEN: OnceLock<Option<String>> = OnceLock::new();
 
@@ -513,6 +514,10 @@ impl RepoHost for GithubHost {
             Some(&json!({ "body": body })),
         )?;
         Ok(())
+    }
+
+    fn comment_max_bytes(&self) -> Option<usize> {
+        Some(COMMENT_MAX_BYTES)
     }
 
     fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {

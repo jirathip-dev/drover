@@ -68,6 +68,21 @@
   pass, a failure or a fix round. Stop a run before offering its check to the
   next runner.
 
+## Pets
+
+- Every added pet is untrusted. The whole zip is checked in memory before
+  anything is written, and Drover writes its own `pet.json` instead of keeping
+  the one it was sent. Only a picture that passes the size and type check again
+  is served, never another file.
+- The address check covers every address a name resolves to, and the connection
+  is pinned to those addresses. Checking the name alone would let a second DNS
+  answer lead to this machine.
+- An added pet never replaces another one. Otherwise a stranger's file could
+  take the place of a pet the owner put in the folder.
+- Unpacking stops after 1024 blocks plus one for each 64 bytes of the declared
+  size. A block can add nothing, so the size limit alone would let a small zip
+  keep a worker busy.
+
 ## [`crates/cli/tests/cli/workspace.rs`](../crates/cli/tests/cli/workspace.rs)
 
 - `.gatekeeper/config.toml` turns `rust/doctest` off, so no lib crate may pay for an empty `rustdoc --test`
@@ -438,6 +453,10 @@ infrequent jobs (the daily `rethink`) that must see the whole history, never a p
 
 - `RepoHost::reopen_issue` — Open a closed issue again. Default: an error that says this host cannot. Only
   bundles use it, for an issue that closed when it was bundled and then left the bundle or was not finished by its PR.
+- `RepoHost::comment_max_bytes` — The longest comment the host takes, in bytes, or `None` when it has no limit that
+  matters. GitHub refuses a comment over 65,536 characters, so its value stays just under that.
+- `RepoHost::comment_issue_in_parts` — `comment_issue` for a text of any length: over the host's limit it is split at
+  line ends into numbered comments. It stops at the first one that fails, so an error can leave some parts posted.
 - `RepoHost::add_labels` — Add `labels` to the issue, keeping the ones it has.
 
 **`RepoHost::list_open_prs`**
@@ -739,6 +758,11 @@ completes, errors, panics, or is never called).
 
 ## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
 
+- `LaneRunner::lane_messages` — Every message the lane's agent wrote, each whole and oldest first, without prompts,
+  tool calls or subagent text. Shed's plain text of a lane joins all messages of a turn with nothing between them, so a
+  heading can end up in the middle of a line (#365). A tool call or a plan update starts a new message, so one note can
+  span several. Empty when the lane keeps no transcript.
+
 - `LaneRunner::stop_lane` — Gracefully stop a drover-owned lane (cancel the active ACP turn, or signal a non-ACP process).
 
 - `LaneRunner::kill_lane` — Forcibly terminate and remove a drover-owned lane.
@@ -789,6 +813,23 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
   database before it creates a directory there, and cleanup searches every recorded base.
 - macOS deletes files in `/tmp` that nothing touched for three days, which a sleeping lane can reach. Housekeeping
   refreshes the timestamps of live lanes' directories, launchers and records.
+
+## [`crates/core/src/needs_you.rs`](../crates/core/src/needs_you.rs)
+
+- The answer is `ok` only when every source was read. A failed read is named in `unreadable` and never becomes an
+  empty list.
+- Lane progress is recorded apart from the stall watch, whose clock restarts on every nudge and respawn. The answer
+  reads the lane's output again before it calls a lane stuck, so a stale record alone never does.
+- A lane that moved after its last recorded look is fine only while that look is newer than the limit. After that its
+  silence is unknown.
+- The mirror rule is shared with the owner ask of #317. That ask uses the kind `mirror-failing`, and it is left out
+  while the same repo has a mirror item.
+- An `id` is listed once. When two mirror entries give the same `id`, the item that began first is kept.
+- Items hold no remote credentials and no text from a GitHub mirror issue, so agents get the same answer as the owner.
+- `needs_you.*` events are recorded in the state database before they are sent, so a crash can lose one but never repeats
+  one. A pass reads that record before it builds its answer and saves only if the record is still the same. Otherwise a
+  slow pass, in this process or another, could clear or reopen an item from an old answer.
+- A missing item clears only when the source it comes from was read.
 
 ## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
 

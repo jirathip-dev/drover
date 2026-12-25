@@ -173,6 +173,7 @@ impl LanePush<'_> {
             kind: "leak-scan",
             question: &question,
             options: &options,
+            images: &[],
             waiting: Some("blocked by leak scan before push"),
         });
         let ended = json!({ "lane": lane_name, "stage": entry.stage.as_str(), "has_open_pr": has_pr });

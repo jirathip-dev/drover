@@ -152,6 +152,7 @@ fn lane_info_deserializes_legacy_json_and_omits_absent_optional_fields() -> Resu
     let parsed: LaneInfo = serde_json::from_value(legacy)?;
     assert_eq!(parsed.name, "drv-demo-7-impl");
     assert_eq!(parsed.model, None);
+    assert_eq!(parsed.model_name, None);
     assert_eq!(parsed.effort, None);
     assert_eq!(parsed.since, None);
     assert_eq!(parsed.tok_s, None);
@@ -166,6 +167,7 @@ fn lane_info_deserializes_legacy_json_and_omits_absent_optional_fields() -> Resu
         .ok_or_else(|| anyhow!("expected JSON object"))?;
     for key in [
         "model",
+        "model_name",
         "effort",
         "since",
         "tok_s",

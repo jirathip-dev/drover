@@ -36,6 +36,8 @@ pub struct FakeState {
     pub checks: BTreeMap<String, CheckState>,
     pub check_runs: BTreeMap<String, Vec<CheckRunInfo>>,
     pub comments: Vec<(u64, String)>,
+    pub comment_max_bytes: Option<usize>,
+    pub fail_comment_issue: BTreeSet<u64>,
     pub issue_comments: BTreeMap<u64, Vec<HostComment>>,
     pub pr_comments: BTreeMap<u64, Vec<HostComment>>,
     pub merged_prs: Vec<(u64, String)>,
@@ -176,8 +178,15 @@ impl RepoHost for FakeHost {
         })?
     }
 
+    fn comment_max_bytes(&self) -> Option<usize> {
+        self.with_state(|s| s.comment_max_bytes).ok().flatten()
+    }
+
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         self.with_state(|s| {
+            if s.fail_comment_issue.contains(&number) || s.comment_max_bytes.is_some_and(|max| body.len() > max) {
+                return Err(anyhow!("fake host: refused the comment on #{number}"));
+            }
             s.comments.push((number, body.to_string()));
             let entry = s.issue_comments.entry(number).or_default();
             let id = u64::try_from(entry.len() + 1).unwrap_or(1);
@@ -187,7 +196,8 @@ impl RepoHost for FakeHost {
                 body: body.to_string(),
                 created_at: now_ts(),
             });
-        })
+            Ok(())
+        })?
     }
 
     fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {

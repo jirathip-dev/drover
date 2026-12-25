@@ -154,6 +154,10 @@ impl WebhookConfig {
         Ok(())
     }
 
+    pub(crate) fn wants(&self, event: &str) -> bool {
+        self.events.is_empty() || self.events.iter().any(|e| e == "*" || e == event)
+    }
+
     pub(crate) fn load_url(&self) -> Result<String> {
         match &self.url_file {
             Some(file) => read_private_file("url_file", file),
@@ -347,6 +351,9 @@ pub struct Config {
     /// Milliseconds a drive tick waits for another drive (a CLI `drover drive` or the daemon) to release `drive.lock` before it gives up with an error; `0` tries once. A slow drive never stalls the daemon.
     #[serde(default = "default_drive_lock_wait_ms")]
     pub drive_lock_wait_ms: u64,
+    /// Seconds a live lane may go without progress before `drover needs-you` lists it (default: 28800, 8h); `0` never lists one.
+    #[serde(default = "default_stuck_lane_secs")]
+    pub stuck_lane_secs: u64,
     #[serde(default)]
     pub backup: Option<BackupConfig>,
     #[serde(default)]
@@ -666,6 +673,9 @@ pub struct RepoConfig {
     /// Seconds a live lane may go without new output before drover nudges it once, then closes and respawns it (at most `max_rounds` times before an owner ask). `0` disables (default: 1200).
     #[serde(default = "default_stall_timeout_secs")]
     pub stall_timeout_secs: u64,
+    /// This repo's own `stuck_lane_secs`; unset uses the fleet's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_lane_secs: Option<u64>,
     /// Wall-clock seconds a spike lane may run before drover tells it to wrap up (default: 7200, 2h). `queue add --spike --spike-timebox <dur>` overrides it for one spike.
     #[serde(default = "default_spike_timebox_secs")]
     pub spike_timebox_secs: u64,
@@ -799,6 +809,7 @@ impl Default for RepoConfig {
             max_in_flight: default_cap(),
             max_rounds: default_max_rounds(),
             stall_timeout_secs: default_stall_timeout_secs(),
+            stuck_lane_secs: None,
             spike_timebox_secs: default_spike_timebox_secs(),
             spike_grace_secs: default_spike_grace_secs(),
             auto_recovery: true,
@@ -1022,6 +1033,7 @@ impl Default for Config {
             derived_data_dir: None,
             kick_debounce_ms: default_kick_debounce_ms(),
             drive_lock_wait_ms: default_drive_lock_wait_ms(),
+            stuck_lane_secs: default_stuck_lane_secs(),
             backup: None,
             default_account: None,
             accounts: Vec::new(),
@@ -1155,6 +1167,18 @@ impl Config {
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
+    }
+
+    pub(crate) fn scrub_all(&self, text: &str) -> String {
+        let mut names: Vec<String> = self.repo.values().flat_map(|r| r.private_names.clone()).collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
+        scrub_names(text, &names)
+    }
+
+    pub(crate) fn stuck_lane_limit(&self, repo: &str) -> Option<i64> {
+        let own = self.repo.get(repo).and_then(|r| r.stuck_lane_secs);
+        let secs = own.unwrap_or(self.stuck_lane_secs);
+        (secs > 0).then(|| i64::try_from(secs).unwrap_or(i64::MAX))
     }
 
     /// Whether heavy commands take the slots: `heavy_commands` is on and no shell bypasses the wrappers.
@@ -1359,6 +1383,10 @@ fn default_max_rounds() -> u32 {
 }
 
 pub(crate) const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1200;
+
+fn default_stuck_lane_secs() -> u64 {
+    28_800
+}
 
 fn default_stall_timeout_secs() -> u64 {
     DEFAULT_STALL_TIMEOUT_SECS

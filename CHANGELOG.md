@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Lanes now carry `model_name` beside `model`: the model's name on the agent's own menu, such as `Opus 5.6` for `opus`.
+  It works the same for every provider and is left out when Shed gives no name. See
+  [the API](docs/api.md#the-model-of-a-lane) (#375).
+- Webhooks can send `needs_you.opened` and `needs_you.cleared`, once each per item and not again after a restart. A
+  webhook without an `events` filter gets them too. See
+  [watch what needs you](docs/configuration.md#watch-what-needs-you) (#368).
+- `drover key create <name> --read-only` makes an agent key that can list and read over MCP. Tools that change something
+  are left out of its `tools/list` and refused, and private names are masked in the lane output it reads. See
+  [read-only keys](docs/mcp.md#read-only-keys) (#368).
+- `drover needs-you`, `GET /api/v1/needs-you` and the MCP tool `drover_needs_you` give one answer to what needs the
+  owner: open asks, lanes without progress for 8 hours (`stuck_lane_secs`) and mirrors that keep failing. A source that
+  cannot be read is named and is never reported as fine. `mirror-failed` events now include the cause of a failed
+  request. See [the API](docs/api.md#what-needs-you) (#367).
+- A spike's promote-or-drop ask now shows the short answer, the recommendation and a link to the full note, with the PNG
+  mockups the lane saved in `docs/design/spike-<N>/`. Drover keeps copies until the ask is settled, so they stay visible
+  after the worktree is cleaned up. See [spikes](docs/operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h)
+  (#366).
+- Drover keeps the pets the apps show for each agent, and which agent uses which. `/api/v1/pets` lists them, chooses one
+  for an agent, adds one from a link or a zip, and removes one. Horse, Sheepdog, Drop and Bunny are built in. Added pets
+  are checked and only their picture is ever served. See [the API](docs/api.md#pets) (#369).
 - `drover triage bundle` files one issue for 2 to 6 small, related ones, so they are built, checked, reviewed and merged
   once. With `--keep-open` the originals close when the bundle's PR merges. `drover triage unbundle` undoes it or takes
   one issue out. `auto_bundle` under `[repo.<name>]` lets the scheduled triage job do this; it is off by default. See
@@ -94,6 +114,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A finished spike's findings are no longer lost. Drover reads the lane's messages whole, so a note is found when the lane
+  wrote something before it, a note split by a tool call is joined again, and a long note keeps its end. A note over GitHub's
+  comment limit is posted in parts. A note whose start is missing is posted as "cut off", never as "No answer reached".
+  Promote now files every proposed issue, not only the first 5, and files one that names another
+  attached repo (`- drover: ...`) in that repo. Proposals grouped under subheadings are all filed, each naming its group,
+  and details indented under a proposal stay in its issue. A later note with its own conclusion replaces the first.
+  See [spikes](docs/operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h) (#365).
 - Every new ask sends one `ask.opened` webhook with its id and kind, including asks a drive or a held HAR finding
   raises. The webhook address no longer shows in the process list, and config errors no longer quote the faulty line,
   which could hold a secret (#351).

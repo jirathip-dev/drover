@@ -51,6 +51,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover lanes tail <name> [--lines n]` | The last lines (default 120) of a lane's output |
 | `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
 | `drover drive [--repo r]` | Runs one drive tick now: spawn lanes, sync checks, harvest reviews, merge verified PRs |
+| `drover needs-you` | Everything that needs you: open asks, stuck lanes and failing mirrors, and what could not be read ([what counts](api.md#what-needs-you)) |
 | `drover waiting [--repo r]` | Why each queued or in-flight issue waits, who it waits on, and the command that moves it ([operations](operations.md#drover-waiting---repo-r)) |
 | `drover workflow [--write page]` | Prints the [workflow diagram](workflow.md) as Mermaid; `--write` rewrites the generated block in a page |
 | `drover amend <repo> <issue> "<line>" [--replace]` | An owner note on a queued or in-flight issue: its body, every later prompt, and its live lane ([operations](operations.md#drover-amend-repo-issue-line---replace)) |
@@ -123,7 +124,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 |---|---|
 | `drover serve [--bind addr] [--hooks-bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI; `--hooks-bind` opens an isolated listener serving only `/api/v1/hooks/{repo}` and `/api/v1/health` |
 | `drover mcp` | Runs the MCP server over stdio ([MCP](mcp.md)) |
-| `drover key create <name>` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored |
+| `drover key create <name> [--read-only]` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored. With `--read-only` it can [list and read only](mcp.md#read-only-keys) |
 | `drover key ls` | Lists keys |
 | `drover key revoke <name>` | Revokes a key at once |
 

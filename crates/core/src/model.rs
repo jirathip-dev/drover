@@ -224,6 +224,9 @@ pub struct LaneInfo {
     /// The active ACP model id/name reported by Shed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The name of `model` on the agent's own model menu, exactly as Shed reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
     /// The active ACP reasoning/thinking effort reported by Shed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -740,15 +743,27 @@ pub struct SpikeState {
     /// The `## Spike findings` note posted on the issue; set once the spike lane is over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<String>,
+    /// File names of the mockups drover copied from the spike's worktree, served with its promote-or-drop ask.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// The prototype branch's last pushed commit when the note was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     /// The owner's promote-or-drop answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<SpikeDecision>,
-    /// Issues filed so far by a promote, so a retried promote never files one twice.
+    /// Issues a promote filed so far in the spike's own repo, so a retried promote never files one twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filed: Vec<u64>,
+    /// Issues a promote filed in other attached repos, as `<repo>#<number>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_elsewhere: Vec<String>,
+    /// `findings` is only what was left of the lane's note: its start is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_off: bool,
+    /// Posting `findings` on the issue failed, so all or part of it is only here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unposted: bool,
 }
 
 /// This `head` leaves batches alone; `failed` names the batch whose red check it caused.
@@ -892,7 +907,7 @@ pub struct AskRecord {
     pub answered_by: Option<String>,
     pub created_at: i64,
     pub answered_at: Option<i64>,
-    /// Image files attached to the ask (a stage approval ask's `docs/design/*.png` mockups), as absolute paths. Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
+    /// Images attached to the ask: absolute paths of a stage approval ask's `docs/design/*.png` mockups, or plain file names for a spike's. The file name is the caption. Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
     #[serde(default)]
     pub images: Vec<String>,
 }
@@ -925,6 +940,8 @@ pub struct AgentKeyInfo {
     pub name: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// The key can list and read over MCP and is refused by every tool that changes something.
+    pub read_only: bool,
 }
 
 /// An open PR on a repo's host not currently tracked by any active `queue_items` row (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).

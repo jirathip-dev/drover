@@ -608,10 +608,7 @@ fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> 
     }
     if spike.findings.is_some() {
         return FlowAction::EscalateAsk {
-            question: format!(
-                "{}#{} spike finished: its findings note is on the issue. Promote it (file the proposed issues fresh) or drop it (delete `{}`)?",
-                e.repo, e.issue, spike.branch
-            ),
+            question: crate::spike::ask_question(e, spike),
             options: vec![SPIKE_PROMOTE_OPTION.into(), SPIKE_DROP_OPTION.into()],
         };
     }

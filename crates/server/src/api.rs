@@ -63,7 +63,7 @@ fn actor_or<'a>(actor: Option<&'a str>, default: &'static str) -> &'a str {
     actor.unwrap_or(default)
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     st: &AppState,
     f: impl FnOnce(&Arc<DroverService>) -> T + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -135,6 +135,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/lanes/{name}/tail", get(lane_tail))
         .route("/api/v1/lanes/{name}/stop", post(lane_stop))
         .route("/api/v1/lanes/{name}/kill", post(lane_kill))
+        .route("/api/v1/needs-you", get(needs_you))
         .route("/api/v1/asks", get(asks_list).post(ask_create))
         .route("/api/v1/asks/{id}/answer", post(ask_answer))
         .route("/api/v1/asks/{id}/images/{name}", get(ask_image))
@@ -575,6 +576,10 @@ async fn lane_stop(State(st): State<AppState>, Path(name): Path<String>, body: O
 
 async fn lane_kill(State(st): State<AppState>, Path(name): Path<String>, body: Option<Json<ActorBody>>) -> JsonRes {
     lane_control(st, name, body, "kill", DroverService::kill_lane).await
+}
+
+async fn needs_you(State(st): State<AppState>) -> JsonRes<drover_core::needs_you::NeedsYou> {
+    call_ok(&st, DroverService::needs_you).await
 }
 
 async fn asks_list(

@@ -470,6 +470,7 @@ impl Early<'_> {
             kind: BODY_ASK_KIND,
             question: &question,
             options: &options,
+            images: &[],
             waiting: None,
         };
         entry.updated_at = Store::now_ts();

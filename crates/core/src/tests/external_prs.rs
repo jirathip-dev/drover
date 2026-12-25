@@ -1120,6 +1120,7 @@ fn assert_stale_drive_guards_reject(
             kind: "owner",
             question: "stale ask?",
             options: &opts,
+            images: &[],
             waiting: Some("waiting"),
         };
         let ev = ("stale-event", serde_json::json!({}));

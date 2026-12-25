@@ -1,4 +1,5 @@
 pub mod amend;
+mod ask_images;
 pub mod bundle;
 mod check_runner;
 pub mod ci_guard;
@@ -22,8 +23,10 @@ pub mod migrate;
 pub mod mirror_watch;
 pub mod model;
 pub(crate) mod needs;
+pub mod needs_you;
 pub mod ops;
 pub mod outbound;
+pub mod pets;
 mod process;
 pub mod push;
 pub mod ratchet;
@@ -86,6 +89,8 @@ mod tests {
     mod mirror_nightly;
     mod mirror_tested_branch;
     mod mirror_trust;
+    mod needs_you;
+    mod needs_you_events;
     mod ops;
     mod owner_merge;
     mod parity;
@@ -800,10 +805,13 @@ mod tests {
         assert_eq!(answered.answered_by.as_deref(), Some("t3-code"));
         assert_eq!(store.list_asks(None, true)?.len(), 0);
 
-        let tok = store.create_agent_key("t3-code")?;
-        assert_eq!(store.verify_agent_key(&tok)?.as_deref(), Some("t3-code"));
+        let tok = store.create_agent_key("t3-code", false)?;
+        let access = |tok: &str| -> Result<_> { Ok(store.verify_agent_key(tok)?.map(|k| (k.name, k.read_only))) };
+        assert_eq!(access(&tok)?, Some(("t3-code".into(), false)));
+        let watcher = store.create_agent_key("watcher", true)?;
+        assert_eq!(access(&watcher)?, Some(("watcher".into(), true)));
         assert!(store.revoke_agent_key("t3-code")?);
-        assert_eq!(store.verify_agent_key(&tok)?, None);
+        assert_eq!(access(&tok)?, None);
         Ok(())
     }
 

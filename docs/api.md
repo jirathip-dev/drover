@@ -1,8 +1,43 @@
 # HTTP API
 
-`drover serve` answers `/api/v1`. This page covers the batch and bundle fields, the iOS push endpoints and the relay
-they feed. Other endpoints are described with their feature: [configuration](configuration.md), [jobs](jobs.md) and
-[operations](operations.md).
+`drover serve` answers `/api/v1`. This page covers what needs the owner, the batch and bundle fields, the pets, the iOS push
+endpoints and the relay they feed. Other endpoints are described with their feature: [configuration](configuration.md),
+[jobs](jobs.md) and [operations](operations.md).
+
+## What needs you
+
+`GET /api/v1/needs-you` says whether anything waits for the owner. `drover needs-you --json` and the MCP tool
+`drover_needs_you` give the same answer. Reading it changes nothing.
+
+```json
+{
+  "ok": false,
+  "items": [
+    { "id": "ask:q123", "kind": "ask", "repo": "atlas", "issue": 12, "pr": null, "title": "Which color?", "since": 1766600000, "agent": "claude" }
+  ],
+  "unreadable": []
+}
+```
+
+- `ok`: `true` only when `items` and `unreadable` are both empty.
+- `id`: stays the same while the problem lasts. `since` is when it began, in Unix seconds.
+- `issue`, `pr` and `agent` are `null` when they do not apply. `agent` is the agent that works on the issue or lane.
+- `unreadable`: what could not be read, as `source` (`asks`, `queue`, `lanes` or `mirrors`), `repo` (or `null`) and
+  `detail`. A problem there may be missing from `items`.
+
+| `kind` | Listed | Cleared |
+| --- | --- | --- |
+| `ask` | An open owner ask, except in a paused repo. `title` is the first line of the question. For an ask about issues from a GitHub mirror it is a fixed text, because that question quotes people from outside | The ask is answered |
+| `stuck-lane` | A live lane without progress for [`stuck_lane_secs`](configuration.md#stuck-lanes), 8 hours by default. This includes job lanes and lanes of a paused repo | The lane shows new output or ends |
+| `stuck-lane`, id `stuck-lane:disk` | A full disk keeps Drover from starting a lane. One item for the whole fleet, with `repo` set to `*` | There is room again, or no lane waits for it |
+| `mirror` | Three failed pushes in a row for one repo, remote and branch, or one push refused by the leak scan. A paused repo counts too. Entries that push the same branch to the same place, such as `*` and `main` or an SSH and an HTTPS address, are one item | A push of that branch to that remote succeeds, for every address that failed |
+
+A push that timed out may still have landed, so it does not count as a failure. When it leaves three or more pushes in a
+row without a success, and fewer than three of them are real failures, the mirror is listed under `unreadable`.
+
+To follow changes, read the event stream `GET /api/v1/stream` and ask again after each `update` event. Asks answered
+over HTTP send one at once. Lanes, mirrors and changes made with the CLI show up with the next drive or mirror pass.
+To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for `needs_you.opened` and `needs_you.cleared`.
 
 ## Batches in the status
 
@@ -32,6 +67,20 @@ they feed. Other endpoints are described with their feature: [configuration](con
   effect. `code` is `conflict`, `law`, `ci_edit`, `ratchet`, `failed_check` or `error`
   ([what each means](configuration.md#batches-of-reviewed-pull-requests)). `reason` is text for people and can change.
 
+## The model of a lane
+
+`GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool `drover_lanes_list` give each lane's model twice:
+
+```json
+{ "model": "opus", "model_name": "Opus 5.6" }
+```
+
+- `model` is the id Shed reports. Use it to filter and compare.
+- `model_name` is the name of that id on the agent's own model menu, exactly as Shed gives it. It is left out when the
+  menu has no entry for the id, or an entry without a name.
+
+A name is not always more exact than the id, so show whichever says more. It is not proof of which model answered.
+
 ## Bundles
 
 `bundle` links a [bundle](operations.md#bundles) and its issues. It is left out when an issue has no link. It is on the
@@ -49,6 +98,62 @@ entries of `queue_items` in the status, `GET /api/v1/queue`, `GET /api/v1/issues
 
 - `is: "in"`: this issue is built by bundle `bundle`. It has no queue entry of its own, so this form appears only in
   `GET /api/v1/issues`.
+
+## Pets
+
+One pet for each agent, the same on every device. Drover keeps the files in `pets/` next to its `state_db`, and the
+choices in the database.
+
+| Call | Does |
+| --- | --- |
+| `GET /api/v1/pets` | Lists the pets, the pet each agent uses and the default for any other agent. |
+| `GET /api/v1/pets/{id}/sheet` | The picture, PNG or WebP. |
+| `PUT /api/v1/pets/agents/{agent}` | Body `{ "pet": "horse" }`. Answers with the new list. |
+| `POST /api/v1/pets` | Adds a pet and answers with its entry. |
+| `DELETE /api/v1/pets/{id}` | Removes an added pet and answers with the new list. Its agents go back to their default. |
+
+```json
+{
+  "pets": [{ "id": "horse", "name": "Horse", "rows": 9, "sheet": "/api/v1/pets/horse/sheet?v=0123456789abcdef" }],
+  "agents": { "antigravity": "drop", "claude": "horse", "codex": "horse" },
+  "default": "horse"
+}
+```
+
+- `sheet`: use it as it is. It changes when the picture changes, and can be cached for good.
+- `agents`: the installed pet to show, with defaults filled in. For an agent that is not listed, show `default`. Drop
+  `-acp` from a lane's `acp` value to get the agent name; `PUT` accepts both forms.
+- Defaults: `claude` uses `clawd`, `codex` uses `codex`, `antigravity` uses `drop`, and any other agent uses `horse`. A
+  default that is not installed becomes `horse`.
+- Built in: `horse`, `sheepdog`, `drop` and `bunny`. They cannot be removed or replaced.
+
+### Adding a pet
+
+Send `{ "url": "..." }` as `application/json`, or the zip itself as `application/zip` (not a multipart form). The link is
+a direct link to a zip, or a pet page on codex-pets.net. Drover downloads it once.
+
+The zip holds exactly two files at its top level: `pet.json` and one still `.png` or `.webp` picture.
+
+- `pet.json` needs `id`: 1 to 64 of `a-z`, `0-9`, `-` and `_`, but not `agents`, which is part of an API path.
+  `displayName` and `spritesheetPath` are optional.
+- The picture is 8 columns of 192 x 208 cells: 1536 x 1872 (9 rows) or 1536 x 2288 (11 rows).
+- The zip and the picture may each be 16 MiB, and a download may take 30 seconds and 5 redirects.
+- A link, and every redirect, must lead to a public address. Private, loopback and tailnet addresses are refused.
+
+| Status | Why |
+| --- | --- |
+| 400 | The file or link was refused. `error` says why, and nothing is kept. |
+| 404 | There is no such pet. |
+| 409 | A pet with this id exists, or the pet is built in. |
+| 413 | The upload is too large. |
+| 415 | The body is neither JSON nor a zip. |
+| 502 | The link did not answer with a file. |
+
+### Placing a pet by hand
+
+Make a folder in `pets/` named after the id (for example `pets/clawd/`) with `pet.json` and the picture in it. The same
+size and type rules apply. It shows at the next `GET /api/v1/pets`, without a restart. `drover doctor` names each pet that
+cannot be shown and says why.
 
 ## iOS pushes (APNs)
 

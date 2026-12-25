@@ -169,7 +169,7 @@ pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Res
                 };
                 let (kind, ok, detail) = match pushed {
                     Ok(sha) => ("mirror-pushed", true, sha),
-                    Err(error) => ("mirror-failed", false, error.to_string()),
+                    Err(error) => ("mirror-failed", false, format!("{error:#}")),
                 };
                 let event = if ok {
                     json!({"remote_url":m.remote_url,"branch":br,"sha":detail,"leak_check":m.leak_check})

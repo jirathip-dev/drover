@@ -1,7 +1,9 @@
 pub mod anvil;
 pub mod azure;
 pub mod cache;
+mod comment;
 pub mod fake;
+pub mod fetch;
 pub mod forgejo;
 pub mod github;
 pub mod http;
@@ -36,6 +38,14 @@ pub trait RepoHost: Send + Sync {
     }
     fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue>;
     fn comment_issue(&self, number: u64, body: &str) -> Result<()>;
+    fn comment_max_bytes(&self) -> Option<usize> {
+        None
+    }
+    fn comment_issue_in_parts(&self, number: u64, body: &str) -> Result<()> {
+        comment::parts(body, self.comment_max_bytes())
+            .iter()
+            .try_for_each(|part| self.comment_issue(number, part))
+    }
     fn edit_issue_body(&self, number: u64, body: &str) -> Result<()>;
     fn close_issue(&self, number: u64) -> Result<()>;
     fn reopen_issue(&self, number: u64) -> Result<()> {

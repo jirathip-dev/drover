@@ -12,7 +12,7 @@ pub(crate) const NUDGE_TEXT: &str = "drover: no output from this lane for a whil
 
 pub(crate) const RETRY_LANE_OPTION: &str = "Retry lane";
 
-const TAIL_LINES: usize = 40;
+pub(crate) const TAIL_LINES: usize = 40;
 
 /// The accounts new lanes start on: `default_account`, and the rotation order (`accounts`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -229,6 +229,7 @@ impl Watch<'_> {
             kind: "owner",
             question: &prompt,
             options: &options,
+            images: &[],
             waiting: Some("waiting on owner ask"),
         };
         if let Some((ask, created)) = self

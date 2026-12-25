@@ -579,6 +579,22 @@ lists each provider's active account, rotation order and quota under `accounts`.
 are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
 `stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
 
+### Stuck lanes
+
+```toml
+stuck_lane_secs = 28800               # the fleet's limit: 8 hours; 0 never lists a lane
+
+[repo.my-repo]
+stuck_lane_secs = 14400               # this repo's own limit
+```
+
+[`drover needs-you`](api.md#what-needs-you) lists a live lane that has made no progress for `stuck_lane_secs`. Progress
+is new output. A reply to a nudge and the start of a respawned lane do not count, unless output still changes
+`stall_timeout_secs` later. Each drive records progress, also for lanes the stall watch leaves alone: rate-limited
+lanes, repos with `stall_timeout_secs = 0` and paused repos. Without drives, an old lane is reported as unreadable.
+
+### Lanes that wait for their own task
+
 An impl or fix lane whose turn ended while a task it started still runs stays open for up to an hour, without
 stall nudges. After that drive closes it like any finished lane.
 
@@ -683,9 +699,15 @@ Drover can POST a small event to an address of yours, for example to wake an age
 [[webhook]]
 url_file = "~/.config/drover/hook-url"        # or `url = "https://…"`
 secret_file = "~/.config/drover/hook-secret"  # or `secret = "…"`; without either, events are unsigned
-events = ["ask.opened", "ask.answered"]       # empty or "*" sends every event; the third is "pr.merged"
+events = ["ask.opened", "ask.answered"]       # empty or "*" sends every event
 # full_data = true                            # also send the full record, texts included (default false)
 ```
+
+| Event | Sent when |
+| --- | --- |
+| `ask.opened`, `ask.answered` | An ask opens or is answered |
+| `pr.merged` | Drover merged a PR |
+| `needs_you.opened`, `needs_you.cleared` | Something [needs the owner](api.md#what-needs-you), or no longer does |
 
 The default event names what happened and holds no question, answer, option or summary text. Fields that do not
 apply are left out:
@@ -695,7 +717,8 @@ apply are left out:
 ```
 
 Look the ask up by its id to read it. Each new ask sends one `ask.opened`, whether a person, an agent or a drive
-opened it. With `full_data = true` the event also has `data`: the whole ask, or `{"summary": "…"}` for `pr.merged`.
+opened it. With `full_data = true` the event also has `data`: the whole ask, the `needs_you` item, or
+`{"summary": "…"}` for `pr.merged`.
 That text can hold client details and words quoted from public issues.
 
 - `url_file` and `secret_file` are read for every event, so a new value needs no restart. `~` is expanded and
@@ -707,6 +730,33 @@ That text can hold client details and words quoted from public issues.
 - The address and secret are kept out of logs, status, errors and process arguments. Config errors give the line
   number and never quote the line.
 - An event is sent once, with an 8 second limit. A failed delivery is not retried or recorded.
+
+### Watch what needs you
+
+`needs_you.opened` and `needs_you.cleared` cover open asks, stuck lanes, a full disk and failing mirrors:
+
+```toml
+[[webhook]]
+url = "https://example.com/hook"
+events = ["needs_you.opened", "needs_you.cleared"]
+```
+
+```json
+{"event": "needs_you.opened", "repo": "my-repo", "issue": 42, "id": "stuck-lane:drv-my-repo-42-impl", "kind": "stuck-lane"}
+```
+
+- `id`, `kind` and `repo` are those of the item in [`GET /api/v1/needs-you`](api.md#what-needs-you). A mirror's `id`
+  contains its remote address without credentials. With `full_data = true`, `data` is the item with its title, as it was
+  when it opened.
+- Each item sends one event when it opens and one when it clears. What was sent is kept in the state database, so a
+  restart does not send it again. An item that comes back after it cleared sends both again.
+- The first pass after you add the events sends `needs_you.opened` for every item that is already open. A webhook added
+  next to one that already gets these events does not receive the old items.
+- An item whose source cannot be read is not cleared until the source can be read again.
+- Asks are looked at when they open and when they are answered. Everything else is looked at after each drive and each
+  mirror pass.
+- `needs_you.cleared` is about one item. For "all clear", read `ok` from `GET /api/v1/needs-you` or, with a
+  [read-only key](mcp.md#watch-drover-from-any-tool), from the MCP tool `drover_needs_you`.
 
 ## Housekeeping
 
