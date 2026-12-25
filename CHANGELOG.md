@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `drover needs-you`, `GET /api/v1/needs-you` and the MCP tool `drover_needs_you` give one answer to what needs the
+  owner: open asks, lanes without progress for 8 hours (`stuck_lane_secs`) and mirrors that keep failing. A source that
+  cannot be read is named and is never reported as fine. `mirror-failed` events now include the cause of a failed
+  request. See [the API](docs/api.md#what-needs-you) (#367).
 - A spike's promote-or-drop ask now shows the short answer, the recommendation and a link to the full note, with the PNG
   mockups the lane saved in `docs/design/spike-<N>/`. Drover keeps copies until the ask is settled, so they stay visible
   after the worktree is cleaned up. See [spikes](docs/operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h)

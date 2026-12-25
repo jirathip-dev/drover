@@ -47,7 +47,7 @@ A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also t
 `initialize`, `ping`, `tools/list` and `tools/call`. Notifications get no reply (`202` over HTTP). A tool that
 fails returns its error as text with `isError: true`.
 
-## The 24 tools
+## The 25 tools
 
 | Tool | Arguments (required in **bold**) | Does |
 | --- | --- | --- |
@@ -61,6 +61,7 @@ fails returns its error as text with `isError: true`.
 | `drover_queue_unclaim` | **`repo`**, **`issue`**, `by`, `force` | Release a claimed issue back to `queued` so Drover can schedule it, or settle it as `closed` if the host issue is closed. Without `force` it refuses while a merged PR, or an open one Drover won't adopt by itself, exists for the open issue |
 | `drover_lanes_list` | `repo` | Live shed agent lanes |
 | `drover_lane_read` | **`name`**, `lines` | The last `lines` (default 120) of a live or exited lane's output |
+| `drover_needs_you` | | [Everything that needs the owner](api.md#what-needs-you): open asks, stuck lanes and failing mirrors |
 | `drover_asks_list` | `repo`, `open` | Owner asks, issue-level and fleet-wide; `open` defaults to `true` |
 | `drover_ask_create` | **`repo`**, **`question`**, `issue`, `kind`, `options` | Open an ask on an issue, or repo-wide without `issue`; `kind` defaults to `owner` |
 | `drover_ask_answer` | **`id`**, **`choice`** | Answer an open ask; `mirror-intake` asks are refused, only the owner answers those |

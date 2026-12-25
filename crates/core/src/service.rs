@@ -2173,6 +2173,10 @@ impl DroverService {
             }
         }
         self.finish_drive_selected(drive_guard.is_some(), disk_wait().as_deref());
+        if let Err(err) = self.note_progress(&cfg_all, listed_lanes.as_deref()) {
+            let detail = serde_json::json!({ "error": format!("{err:#}") });
+            drop(self.append_event("drover", None, "lane-progress-failed", actor, &detail));
+        }
         Ok(reports)
     }
 
@@ -4859,5 +4863,9 @@ impl DroverService {
     /// Backdates `lane`'s stall watch timestamp by `secs` seconds for deterministic stall tests.
     pub fn backdate_lane_watch_for_test(&self, lane: &str, secs: i64) -> Result<()> {
         self.with_store(|s| s.lane_watch_backdate(lane, secs))
+    }
+
+    pub fn backdate_lane_progress_for_test(&self, lane: &str, secs: i64) -> Result<()> {
+        self.with_store(|s| s.lane_progress_backdate(lane, secs))
     }
 }

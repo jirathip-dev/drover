@@ -200,6 +200,8 @@ enum Cmd {
         about = "Check this host is ready: shed, accounts, Anvil, Gatekeeper, backup, worktrees (exit 1 on a failed row)"
     )]
     Doctor,
+    #[command(about = "Everything that needs you: open asks, stuck lanes and failing mirrors")]
+    NeedsYou,
     #[command(about = "Explain why each queued or in-flight issue is waiting, who it waits on, and what moves it")]
     Waiting {
         #[arg(long)]
@@ -1690,6 +1692,29 @@ fn run_asks_ls_cmd(svc: &DroverService, repo: Option<&str>, all: bool, json: boo
     })
 }
 
+fn run_needs_you_cmd(svc: &DroverService, json: bool) -> Result<()> {
+    emit(json, &svc.needs_you()?, |answer| {
+        if answer.ok {
+            println!("nothing needs you");
+        }
+        for i in &answer.items {
+            let issue = i.issue.map_or_else(String::new, |n| format!(" #{n}"));
+            let since = drover_core::host::format_utc_timestamp(i.since);
+            println!(
+                "{} {}{issue} since {since}: {} ({})",
+                i.kind.as_str(),
+                i.repo,
+                i.title,
+                i.id
+            );
+        }
+        for u in &answer.unreadable {
+            let repo = u.repo.as_deref().map_or_else(String::new, |r| format!(" {r}"));
+            println!("unknown{repo}: {}", u.detail);
+        }
+    })
+}
+
 fn run_lanes_ls_cmd(svc: &DroverService, repo: Option<&str>, json: bool) -> Result<()> {
     emit(json, &svc.list_lanes(repo)?, |lanes| {
         for l in lanes {
@@ -2111,6 +2136,7 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::NeedsYou => run_needs_you_cmd(&svc, json)?,
         Cmd::Waiting { repo } => emit(json, &svc.waiting(repo.as_deref())?, |rows| {
             if rows.is_empty() {
                 println!("nothing queued or in flight");

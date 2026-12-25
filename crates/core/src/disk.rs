@@ -32,6 +32,16 @@ pub(crate) fn is_disk_wait(reason: &str) -> bool {
     reason.starts_with(LOW) || reason.starts_with("disk space unavailable:")
 }
 
+const LANE_HELD: &str = "; no lane starts until there is room";
+
+pub(crate) fn hold_lane(reason: &str) -> String {
+    format!("{reason}{LANE_HELD}")
+}
+
+pub(crate) fn holds_lane(reason: &str) -> bool {
+    is_disk_wait(reason) && reason.ends_with(LANE_HELD)
+}
+
 pub(crate) fn issue_number(name: &str) -> Option<u64> {
     let number = name
         .strip_suffix("-ratchet-base")

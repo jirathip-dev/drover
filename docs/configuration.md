@@ -579,6 +579,22 @@ lists each provider's active account, rotation order and quota under `accounts`.
 are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
 `stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
 
+### Stuck lanes
+
+```toml
+stuck_lane_secs = 28800               # the fleet's limit: 8 hours; 0 never lists a lane
+
+[repo.my-repo]
+stuck_lane_secs = 14400               # this repo's own limit
+```
+
+[`drover needs-you`](api.md#what-needs-you) lists a live lane that has made no progress for `stuck_lane_secs`. Progress
+is new output. A reply to a nudge and the start of a respawned lane do not count, unless output still changes
+`stall_timeout_secs` later. Each drive records progress, also for lanes the stall watch leaves alone: rate-limited
+lanes, repos with `stall_timeout_secs = 0` and paused repos. Without drives, an old lane is reported as unreadable.
+
+### Lanes that wait for their own task
+
 An impl or fix lane whose turn ended while a task it started still runs stays open for up to an hour, without
 stall nudges. After that drive closes it like any finished lane.
 

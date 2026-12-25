@@ -459,6 +459,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_and_mcp_give_the_same_needs_you_answer_and_a_change_ticks_the_stream() -> Result<()> {
+        let lanes = FakeLaneRunner::new();
+        let mut cfg = Config::default();
+        cfg.repo.insert(
+            "demo".into(),
+            RepoConfig {
+                provider: ProviderKind::Anvil,
+                slug: "demo".into(),
+                mirror: serde_json::from_value(json!([{ "remote_url": "https://github.com/o/r", "branch": "main" }]))?,
+                ..RepoConfig::default()
+            },
+        );
+        let host = FakeHost::new();
+        let issue = host.create_issue("Quiet", "AC: done", &[])?.number;
+        let svc = Arc::new(DroverService::with_components(
+            cfg,
+            Store::open_memory()?,
+            Arc::new(lanes.clone()),
+            Arc::new(NoopWorktree),
+            Arc::new(move |_: &RepoConfig| -> Result<Box<dyn RepoHost>> { Ok(Box::new(host.clone())) }),
+        ));
+        let (app, events_tx) = build_router(Arc::clone(&svc));
+        let mut ticks = events_tx.subscribe();
+        let (code, clear) = call(&app, "GET", "/api/v1/needs-you", None).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(clear, json!({ "ok": true, "items": [], "unreadable": [] }));
+        assert!(ticks.try_recv().is_err(), "reading changes nothing");
+
+        svc.queue_add("demo", issue, "test")?;
+        svc.drive_now(None, "test")?;
+        svc.drive_now(None, "test")?;
+        svc.backdate_lane_progress_for_test("drv-demo-1-impl", 9 * 3600)?;
+        for _ in 0..3 {
+            let failure = json!({ "remote_url": "https://github.com/o/r", "branch": "main", "error": "no route" });
+            svc.append_event("demo", None, "mirror-failed", "daemon", &failure)?;
+        }
+        let body = json!({ "repo": "demo", "question": "Go?", "options": ["yes"] });
+        let (code, _) = call(&app, "POST", "/api/v1/asks", Some(body)).await?;
+        assert_eq!(code, StatusCode::OK);
+        ticks.try_recv()?;
+
+        let (_, http) = call(&app, "GET", "/api/v1/needs-you", None).await?;
+        let kinds: Vec<&str> = http
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.get("kind").and_then(Value::as_str))
+            .collect();
+        assert_eq!(kinds, ["ask", "stuck-lane", "mirror"], "{http}");
+        let req = serde_json::from_value(json!({
+            "id": 1, "method": "tools/call", "params": { "name": "drover_needs_you", "arguments": {} }
+        }))?;
+        let answer = json!(mcp::handle_request(&svc, "mcp:agent", &req));
+        let text = answer.pointer("/result/content/0/text").and_then(Value::as_str);
+        let mcp: Value = serde_json::from_str(text.unwrap_or_default())?;
+        assert_eq!(mcp, http);
+        assert_eq!(json!(svc.needs_you()?), http);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ask_images_are_listed_and_served_by_name_only() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("drover-ask-images-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));

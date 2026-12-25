@@ -790,6 +790,18 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 - macOS deletes files in `/tmp` that nothing touched for three days, which a sleeping lane can reach. Housekeeping
   refreshes the timestamps of live lanes' directories, launchers and records.
 
+## [`crates/core/src/needs_you.rs`](../crates/core/src/needs_you.rs)
+
+- The answer is `ok` only when every source was read. A failed read is named in `unreadable` and never becomes an
+  empty list.
+- Lane progress is recorded apart from the stall watch, whose clock restarts on every nudge and respawn. The answer
+  reads the lane's output again before it calls a lane stuck, so a stale record alone never does.
+- A lane that moved after its last recorded look is fine only while that look is newer than the limit. After that its
+  silence is unknown.
+- The mirror rule is shared with the owner ask of #317. That ask uses the kind `mirror-failing`, and it is left out
+  while the same repo has a mirror item.
+- Items hold no remote credentials and no text from a GitHub mirror issue, so agents get the same answer as the owner.
+
 ## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
 
 - `WaitKind::RepoPaused` — The repo is paused: drive starts and advances nothing.

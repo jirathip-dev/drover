@@ -2,6 +2,7 @@ mod apns;
 mod ask_images;
 mod batch;
 mod bundle;
+mod needs_you;
 pub(crate) mod outbound;
 
 pub(crate) use bundle::{NewBundle, TakeOut};
@@ -336,6 +337,7 @@ impl Store {
         conn.execute_batch(ask_images::SCHEMA)?;
         conn.execute_batch(batch::SCHEMA)?;
         conn.execute_batch(bundle::SCHEMA)?;
+        conn.execute_batch(needs_you::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {
@@ -3306,7 +3308,7 @@ impl Store {
     pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM lane_watch WHERE lane = ?1", params![lane])?;
-        Ok(())
+        self.lane_progress_forget(lane)
     }
 
     pub(crate) fn lane_watch_prune(&self) -> Result<()> {

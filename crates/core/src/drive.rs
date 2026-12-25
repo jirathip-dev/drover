@@ -3416,7 +3416,9 @@ pub(crate) fn drive_repo_with_context(
         turn.waiting.heavy |= gated_by_heavy_build;
         let action = turn.serial_gate(action);
         let action = if heavy.is_some() && action_needs_slot(&action) {
-            disk_wait().map_or(action, |reason| FlowAction::Wait { reason })
+            disk_wait().map_or(action, |reason| FlowAction::Wait {
+                reason: crate::disk::hold_lane(&reason),
+            })
         } else {
             action
         };
@@ -4244,7 +4246,7 @@ pub(crate) fn drive_repo_with_context(
                         turn.waiting.heavy = true;
                         Some(HEAVY_WAIT.to_string())
                     } else if heavy.is_some() {
-                        disk_wait()
+                        disk_wait().map(|reason| crate::disk::hold_lane(&reason))
                     } else {
                         None
                     };

@@ -1,8 +1,42 @@
 # HTTP API
 
-`drover serve` answers `/api/v1`. This page covers the batch and bundle fields, the iOS push endpoints and the relay
-they feed. Other endpoints are described with their feature: [configuration](configuration.md), [jobs](jobs.md) and
+`drover serve` answers `/api/v1`. This page covers what needs the owner, the batch and bundle fields, the iOS push endpoints
+and the relay they feed. Other endpoints are described with their feature: [configuration](configuration.md), [jobs](jobs.md) and
 [operations](operations.md).
+
+## What needs you
+
+`GET /api/v1/needs-you` says whether anything waits for the owner. `drover needs-you --json` and the MCP tool
+`drover_needs_you` give the same answer. Reading it changes nothing.
+
+```json
+{
+  "ok": false,
+  "items": [
+    { "id": "ask:q123", "kind": "ask", "repo": "atlas", "issue": 12, "pr": null, "title": "Which color?", "since": 1766600000, "agent": "claude" }
+  ],
+  "unreadable": []
+}
+```
+
+- `ok`: `true` only when `items` and `unreadable` are both empty.
+- `id`: stays the same while the problem lasts. `since` is when it began, in Unix seconds.
+- `issue`, `pr` and `agent` are `null` when they do not apply. `agent` is the agent that works on the issue or lane.
+- `unreadable`: what could not be read, as `source` (`asks`, `queue`, `lanes` or `mirrors`), `repo` (or `null`) and
+  `detail`. A problem there may be missing from `items`.
+
+| `kind` | Listed | Cleared |
+| --- | --- | --- |
+| `ask` | An open owner ask, except in a paused repo. `title` is the first line of the question. For an ask about issues from a GitHub mirror it is a fixed text, because that question quotes people from outside | The ask is answered |
+| `stuck-lane` | A live lane without progress for [`stuck_lane_secs`](configuration.md#stuck-lanes), 8 hours by default. This includes job lanes and lanes of a paused repo | The lane shows new output or ends |
+| `stuck-lane`, id `stuck-lane:disk` | A full disk keeps Drover from starting a lane. One item for the whole fleet, with `repo` set to `*` | There is room again, or no lane waits for it |
+| `mirror` | Three failed pushes in a row for one repo, remote and branch, or one push refused by the leak scan. A paused repo counts too | A push of that branch to that remote succeeds |
+
+A push that timed out may still have landed, so it does not count as a failure. When it leaves three or more pushes in a
+row without a success, and fewer than three of them are real failures, the mirror is listed under `unreadable`.
+
+To follow changes, read the event stream `GET /api/v1/stream` and ask again after each `update` event. Asks answered
+over HTTP send one at once. Lanes, mirrors and changes made with the CLI show up with the next drive or mirror pass.
 
 ## Batches in the status
 

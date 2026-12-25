@@ -298,6 +298,7 @@ fn call_tool(svc: &Arc<DroverService>, actor: &str, name: &str, raw: &Value) -> 
             let lane = a.req_str("name")?;
             Ok(json!({ "name": lane, "tail": svc.read_lane_tail(lane, a.opt_usize("lines", 120))? }))
         }
+        "drover_needs_you" => to_val(svc.needs_you()?),
         "drover_asks_list" => to_val(svc.list_asks(a.opt_str("repo"), a.opt_bool("open", true))?),
         "drover_ask_create" => to_val(svc.create_ask(
             a.req_str("repo")?,
@@ -457,6 +458,11 @@ const TOOL_SPECS: &[ToolSpec] = {
             "drover_lane_read",
             "Read recent terminal output from an active or exited lane.",
             &[req("name", Str), opt("lines", Int)],
+        ),
+        ToolSpec(
+            "drover_needs_you",
+            "Everything that needs the owner: open asks, stuck lanes and failing mirrors. `ok` is false when there is any, or when a source could not be read.",
+            &[],
         ),
         ToolSpec(
             "drover_asks_list",

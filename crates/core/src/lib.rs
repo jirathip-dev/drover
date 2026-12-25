@@ -23,6 +23,7 @@ pub mod migrate;
 pub mod mirror_watch;
 pub mod model;
 pub(crate) mod needs;
+pub mod needs_you;
 pub mod ops;
 pub mod outbound;
 mod process;
@@ -87,6 +88,7 @@ mod tests {
     mod mirror_nightly;
     mod mirror_tested_branch;
     mod mirror_trust;
+    mod needs_you;
     mod ops;
     mod owner_merge;
     mod parity;

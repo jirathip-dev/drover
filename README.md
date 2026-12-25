@@ -92,6 +92,7 @@ drover queue ls                                           # queued and in-flight
 drover drive                                              # one tick: spawn lanes, sync checks, review, merge
 drover lanes ls                                           # the agent lanes at work
 drover lanes tail drv-demo-1-impl --lines 40              # what a lane is doing
+drover needs-you                                          # open questions, stuck lanes and failing mirrors
 drover waiting                                            # why each issue waits, and the command that moves it
 drover asks ls                                            # decisions waiting on you
 drover asks answer <ask-id> "Approve and continue"
