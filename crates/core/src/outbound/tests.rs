@@ -526,9 +526,8 @@ fn each_adapter_validates_its_project_and_acknowledgement() -> Result<()> {
     let gh = json!({"id":17,"state":"success","context":"drover/checks"});
     let az = json!({"id":18,"state":"succeeded","context":{"genre":"drover","name":"checks"}});
     for (route, wrong_route, receipt, foreign) in [(&github, &azure, &gh, &az), (&azure, &github, &az, &gh)] {
-        let adapter = route.provider.adapter();
-        assert!(adapter.valid_project(&route.project));
-        assert!(!adapter.valid_project(&wrong_route.project));
+        assert!(route.provider.valid_project(&route.project));
+        assert!(!route.provider.valid_project(&wrong_route.project));
         for rejected in [
             foreign.clone(),
             json!({"id":9}),

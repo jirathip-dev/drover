@@ -21,6 +21,8 @@ pub(crate) const SHRINK: &str = "shrink";
 pub(crate) const BUG_TESTS: &str = "bug-tests";
 pub(crate) const INVARIANTS: &str = "invariants";
 
+pub(crate) const BUILTIN_NAMES: [&str; 5] = [SPEED_APP, SPEED_BUILD, SHRINK, BUG_TESTS, INVARIANTS];
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinJob {
     pub name: &'static str,
@@ -64,7 +66,7 @@ pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
 
 #[must_use]
 pub(crate) fn is_builtin(name: &str) -> bool {
-    BUILTIN_JOBS.iter().any(|b| b.name == name)
+    BUILTIN_NAMES.contains(&name)
 }
 
 #[must_use]
@@ -477,6 +479,12 @@ mod tests {
         assert_eq!(monday(day(2026, 12, 20)), "2026-12-14");
         assert_eq!(monday(day(2026, 12, 21) + 3600), "2026-12-21");
         assert_eq!(monday(day(1970, 1, 1)), "1969-12-29");
+    }
+
+    #[test]
+    fn the_builtin_names_are_those_of_the_builtin_jobs_in_order() {
+        let names: Vec<_> = BUILTIN_JOBS.iter().map(|b| b.name).collect();
+        assert_eq!(names, BUILTIN_NAMES);
     }
 
     #[test]

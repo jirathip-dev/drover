@@ -2,7 +2,7 @@ use super::{attach_issue_labels, close_issue_best_effort, follow_through_merge, 
 use crate::db::{ExpectedPrState, Store};
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
-use crate::outbound::SameTree;
+use crate::outbound::{same_tree, SameTree};
 use anyhow::Result;
 use serde_json::json;
 
@@ -99,7 +99,7 @@ impl LaneCtx<'_> {
         let same = intent
             .as_ref()
             .filter(|_| managed)
-            .and_then(|target| SameTree::landed(self.cfg, host, target));
+            .and_then(|target| same_tree::landed(self.cfg, host, target));
         entry.stage = IssueStage::Merged;
         entry.waiting = None;
         entry.lane = None;

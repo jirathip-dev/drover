@@ -5,23 +5,6 @@ use std::process::Command;
 pub(super) struct Github;
 
 impl Adapter for Github {
-    fn valid_project(&self, project: &str) -> bool {
-        project.split('/').count() == 2
-    }
-    fn matches(&self, project: &str, url: &str) -> bool {
-        ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
-            .iter()
-            .any(|p| {
-                url.strip_prefix(p)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(project))
-            })
-    }
-    fn workflow(&self, name: &str) -> bool {
-        matches!(
-            std::path::Path::new(name).extension().and_then(|s| s.to_str()),
-            Some("yml" | "yaml")
-        )
-    }
     fn command(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Command> {
         let mut cmd = Command::new("gh");
         cmd.env("GH_PROMPT_DISABLED", "1").env_remove("GH_DEBUG");

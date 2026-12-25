@@ -947,7 +947,7 @@ pub(crate) fn builtin_job_names() -> Vec<&'static str> {
         hotspots::JOB_NAME,
         setup_scan::JOB_NAME,
     ];
-    names.extend(crate::ratchet::job::BUILTIN_JOBS.iter().map(|b| b.name));
+    names.extend(crate::ratchet::job::BUILTIN_NAMES);
     names
 }
 

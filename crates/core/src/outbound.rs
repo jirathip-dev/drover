@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod provider;
-mod same_tree;
+pub(crate) mod same_tree;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -16,6 +16,45 @@ pub(crate) use same_tree::SameTree;
 pub enum Provider {
     Github,
     Azure,
+}
+
+impl Provider {
+    fn valid_project(self, project: &str) -> bool {
+        match self {
+            Self::Github => project.split('/').count() == 2,
+            Self::Azure => project.split('/').count() == 3,
+        }
+    }
+
+    fn matches(self, project: &str, url: &str) -> bool {
+        match self {
+            Self::Github => ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+                .iter()
+                .any(|p| {
+                    url.strip_prefix(p)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(project))
+                }),
+            Self::Azure => {
+                let Some((base, repo)) = project.rsplit_once('/') else {
+                    return false;
+                };
+                url == format!("https://dev.azure.com/{base}/_git/{repo}")
+                    || ["git@ssh.dev.azure.com:v3/", "ssh://git@ssh.dev.azure.com/v3/"]
+                        .iter()
+                        .any(|p| url.strip_prefix(p) == Some(project))
+            }
+        }
+    }
+
+    fn workflow(self, name: &str) -> bool {
+        match self {
+            Self::Github => matches!(
+                std::path::Path::new(name).extension().and_then(|s| s.to_str()),
+                Some("yml" | "yaml")
+            ),
+            Self::Azure => name.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == name),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -62,7 +101,7 @@ pub(crate) fn confirm_tip(expected: &str, actual: &str) -> Result<()> {
 impl Route {
     fn matches(&self, url: &str) -> bool {
         let url = url.strip_suffix(".git").unwrap_or(url);
-        self.provider.adapter().matches(&self.project, url)
+        self.provider.matches(&self.project, url)
     }
 
     fn remote<'a>(&self, cfg: &'a RepoConfig) -> Result<&'a str> {
@@ -93,7 +132,7 @@ impl Route {
             "outbound CI needs an explicit operation"
         );
         ensure!(
-            self.project.split('/').all(component) && self.provider.adapter().valid_project(&self.project),
+            self.project.split('/').all(component) && self.provider.valid_project(&self.project),
             "invalid outbound project"
         );
         ensure!(
@@ -111,7 +150,7 @@ impl Route {
                 "choose a Linux budget of 1 to 24 runs per day"
             );
             ensure!(
-                component(&linux.workflow) && self.provider.adapter().workflow(&linux.workflow),
+                component(&linux.workflow) && self.provider.workflow(&linux.workflow),
                 "invalid Linux workflow or pipeline"
             );
         }
