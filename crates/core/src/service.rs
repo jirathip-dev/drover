@@ -33,6 +33,7 @@ mod apns;
 pub(crate) mod ci;
 mod maintenance;
 mod owner;
+mod pause;
 mod pets;
 pub use owner::{OwnerMerge, OwnerReceipt};
 
@@ -308,6 +309,7 @@ struct LaneTarget {
 pub struct DroverService {
     config: RwLock<ConfigState>,
     config_path: Option<PathBuf>,
+    lease: Mutex<Option<LockGuard>>,
     store: Arc<Mutex<Store>>,
     read_store_path: Option<PathBuf>,
     read_store: OnceLock<Option<Mutex<Store>>>,
@@ -441,6 +443,7 @@ impl DroverService {
         Self {
             config: RwLock::new(ConfigState::new(config)),
             config_path,
+            lease: Mutex::default(),
             store,
             read_store_path,
             read_store: OnceLock::new(),
@@ -555,46 +558,6 @@ impl DroverService {
             .read()
             .map(|g| (Arc::clone(&g.config), Arc::clone(&g.configured_providers), g.gen))
             .map_err(|_| anyhow!("config lock poisoned"))
-    }
-
-    pub fn set_repo_paused(&self, repo_name: &str, paused: bool, actor: &str) -> Result<RepoStatus> {
-        {
-            let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-            let mut next = (*guard.config).clone();
-            let rcfg = next
-                .repo
-                .get_mut(repo_name)
-                .ok_or_else(|| anyhow!("unknown repo `{repo_name}`"))?;
-            rcfg.paused = paused;
-            if let Some(path) = &self.config_path {
-                if let Some((adopted, _)) = crate::check_runner::adopt(&next, path)? {
-                    next = adopted;
-                }
-                next.save(path)?;
-            }
-            guard.configured_providers = configured_providers_of(&next);
-            guard.config = Arc::new(next);
-            guard.gen = guard.gen.wrapping_add(1);
-        }
-        self.with_store(|s| {
-            s.append_event(
-                repo_name,
-                None,
-                if paused { "repo-paused" } else { "repo-resumed" },
-                actor,
-                &serde_json::json!({ "paused": paused }),
-            )
-        })?;
-        self.invalidate_open_prs_cache(repo_name);
-        if paused {
-            self.harvest_paused(Some(repo_name), actor);
-        }
-        let snap = self.status()?;
-        snap.repos
-            .iter()
-            .find(|r| r.name == repo_name)
-            .cloned()
-            .ok_or_else(|| anyhow!("repo `{repo_name}` missing after update"))
     }
 
     pub(crate) fn worktree_manager(&self) -> &dyn WorktreeManager {
@@ -2206,7 +2169,7 @@ impl DroverService {
 
     fn refresh_config(&self, actor: &str) -> Result<()> {
         self.recheck_heavy_shells(actor)?;
-        self.reload_check_runners(actor)
+        self.reload_config_file(actor)
     }
 
     fn recheck_heavy_shells(&self, actor: &str) -> Result<()> {
@@ -2241,40 +2204,6 @@ impl DroverService {
             self.append_event(name, None, "heavy-bypass", actor, &detail)?;
         }
         drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
-        Ok(())
-    }
-
-    fn reload_check_runners(&self, actor: &str) -> Result<()> {
-        let Some(path) = &self.config_path else { return Ok(()) };
-        let cfg = self.read_cfg()?;
-        let (kind, repos, data) = match crate::check_runner::adopt(&cfg, path) {
-            Ok(None) => {
-                *self.runner_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                return Ok(());
-            }
-            Ok(Some((_, changed))) => {
-                let mut guard = self.config.write().map_err(|_| anyhow!("config lock poisoned"))?;
-                let Some((next, _)) = crate::check_runner::adopt(&guard.config, path)? else {
-                    return Ok(());
-                };
-                guard.config = Arc::new(next);
-                guard.gen = guard.gen.wrapping_add(1);
-                ("check-runners", changed, serde_json::json!({}))
-            }
-            Err(err) => {
-                let error = format!("{err:#}");
-                let mut told = self.runner_error.lock().unwrap_or_else(PoisonError::into_inner);
-                if told.as_ref() == Some(&error) {
-                    return Ok(());
-                }
-                *told = Some(error.clone());
-                let repos = cfg.repo.keys().cloned().collect();
-                ("check-runners-invalid", repos, serde_json::json!({ "error": error }))
-            }
-        };
-        for name in repos {
-            self.append_event(&name, None, kind, actor, &data)?;
-        }
         Ok(())
     }
 
@@ -3081,6 +3010,7 @@ impl DroverService {
                 })
             })
             .transpose()?;
+        drop(self.follow_config_file());
         crate::ops::run_due_ratchet_jobs(self, force, repo, actor)
     }
 

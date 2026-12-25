@@ -34,6 +34,11 @@ hook_secret = "…"                   # optional Anvil webhook signing secret
 FOO = "bar"
 ```
 
+Set `paused = true` to stop new work in a repo. A pause or resume from the app or an agent changes only that value in the
+file, and works at once. After an edit by hand, the next drive follows it, with no restart and no event. Drover replaces
+the file in one step and keeps two small files next to it, `.drover.toml.lock` and `.drover.toml.serve`, so that its
+processes do not overwrite each other. See [stdio and a running server](mcp.md#stdio-and-a-running-server).
+
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with
 `strictMcpConfig`.
 
@@ -116,7 +121,7 @@ check_runners = ["runners", "local"]   # first choice first; default ["local"]
 commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
 use `["local"]` or remove the line. A `check-runners` event confirms the change. If the file has a mistake, Drover keeps
 the settings it had and records `check-runners-invalid` once. Until the mistake is fixed, pausing or resuming a repo is
-refused, because that would save over your edit. Other settings in the file still need a restart.
+refused, because Drover only saves a file that loads. Except for `paused`, other settings still need a restart.
 
 **Before the first remote check**, the owner prepares the tool, which has its own switches:
 

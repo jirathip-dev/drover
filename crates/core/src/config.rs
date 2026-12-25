@@ -1059,7 +1059,17 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Self = parse_without_values(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        let parsed: Self = parse_without_values(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        let mut cfg = parsed.checked()?;
+        if cfg.heavy_commands {
+            let path = std::path::absolute(path)?;
+            crate::heavy::commands::configure(&mut cfg, Some(&path));
+        }
+        Ok(cfg)
+    }
+
+    pub(crate) fn checked(self) -> Result<Self> {
+        let mut cfg = self;
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.work_dir = expand_tilde(&cfg.work_dir);
         cfg.shed_socket = expand_tilde(&cfg.shed_socket);
@@ -1070,10 +1080,6 @@ impl Config {
             src.releases_dir = src.releases_dir.as_deref().map(expand_tilde);
         }
         cfg.validate()?;
-        if cfg.heavy_commands {
-            let path = std::path::absolute(path)?;
-            crate::heavy::commands::configure(&mut cfg, Some(&path));
-        }
         Ok(cfg)
     }
 
@@ -1150,12 +1156,20 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = toml::to_string_pretty(self)?;
-        std::fs::write(path, body)?;
-        Ok(())
+        let _guard = crate::config_file::lock(path)?;
+        crate::config_file::write(path, &toml::to_string_pretty(self)?)
+    }
+
+    /// Change the config file at `path`, or a new one, while no other Drover process can write it.
+    pub fn edit(path: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
+        let _guard = crate::config_file::lock(path)?;
+        let mut cfg = if path.exists() {
+            Self::load(path)?
+        } else {
+            Self::default()
+        };
+        change(&mut cfg);
+        crate::config_file::write(path, &toml::to_string_pretty(&cfg)?)
     }
 
     pub(crate) fn target_repos(&self, repo: Option<&str>) -> Result<Vec<String>> {

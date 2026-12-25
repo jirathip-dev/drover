@@ -114,6 +114,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A pause or resume over stdio MCP now reaches the running server, and fails with a clear message if the server does not
+  confirm it. Any pause changes only that repo's `paused` value in `drover.toml`, so it no longer undoes newer edits.
+  Stdio tools such as `drover_drive` follow a pause made after their process started. Restart `drover serve` and open
+  agent sessions once after this update. See [stdio and a running server](docs/mcp.md#stdio-and-a-running-server) (#377).
 - A finished spike's findings are no longer lost. Drover reads the lane's messages whole, so a note is found when the lane
   wrote something before it, a note split by a tool call is joined again, and a long note keeps its end. A note over GitHub's
   comment limit is posted in parts. A note whose start is missing is posted as "cut off", never as "No answer reached".

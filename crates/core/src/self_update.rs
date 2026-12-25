@@ -351,6 +351,15 @@ impl World for Host<'_> {
 }
 
 pub(crate) fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
+    json_body(&local_call(
+        bind,
+        &format!("GET {path} HTTP/1.0"),
+        "",
+        Duration::from_secs(5),
+    )?)
+}
+
+pub(crate) fn local_call(bind: &str, head: &str, body: &str, wait: Duration) -> Result<String> {
     let addr = bind
         .replacen("0.0.0.0:", "127.0.0.1:", 1)
         .replacen("[::]:", "[::1]:", 1);
@@ -359,14 +368,15 @@ pub(crate) fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
         .next()
         .ok_or_else(|| anyhow!("{addr} resolves to nothing"))?;
     let mut s = TcpStream::connect_timeout(&sock, Duration::from_secs(2))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
+    s.set_read_timeout(Some(wait))?;
+    s.set_write_timeout(Some(wait))?;
+    s.write_all(format!("{head}\r\nHost: {addr}\r\nConnection: close\r\n\r\n{body}").as_bytes())?;
     let mut raw = String::new();
     s.read_to_string(&mut raw)?;
-    json_body(&raw)
+    Ok(raw)
 }
 
-fn json_body(raw: &str) -> Result<serde_json::Value> {
+pub(crate) fn json_body(raw: &str) -> Result<serde_json::Value> {
     let body = raw.split_once("\r\n\r\n").map_or(raw, |(_, b)| b);
     serde_json::from_str(body.trim()).context("the answer is not JSON")
 }

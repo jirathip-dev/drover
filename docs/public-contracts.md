@@ -621,6 +621,13 @@ Query-only connection for read-only endpoints so they never contend with `store`
 
 - `DroverService::status_projection` — Materialized CQRS read projection for `status_with_done_hours`, invalidated by store/config/PR generations.
 
+**`DroverService::set_repo_paused`**
+
+The lease in `.<config>.serve` decides who makes the change. A server holds it exclusively, and a process that found no
+server holds it shared until the file is saved. A starting server therefore waits for that save and reads the file again
+before it gives its address. A pause sent to a server names the config file, so an old address that now belongs to
+another server is refused. Success is reported only for an answer that shows the repo in the wanted state.
+
 **`DroverService::cached_vapid_key`**
 
 In-memory cache of the initialized VAPID secret key (base64) so `GET /api/v1/push/vapid-key` never
