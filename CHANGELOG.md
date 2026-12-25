@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A spike's promote-or-drop ask now shows the short answer, the recommendation and a link to the full note, with the PNG
+  mockups the lane saved in `docs/design/spike-<N>/`. Drover keeps copies until the ask is settled, so they stay visible
+  after the worktree is cleaned up. See [spikes](docs/operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h)
+  (#366).
 - `drover triage bundle` files one issue for 2 to 6 small, related ones, so they are built, checked, reviewed and merged
   once. With `--keep-open` the originals close when the bundle's PR merges. `drover triage unbundle` undoes it or takes
   one issue out. `auto_bundle` under `[repo.<name>]` lets the scheduled triage job do this; it is off by default. See

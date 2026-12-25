@@ -1,4 +1,5 @@
 use crate::amend::{self, AmendReport};
+use crate::ask_images::is_plain_file_name;
 use crate::check_runner::Offers;
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
@@ -200,10 +201,6 @@ fn configured_providers_of(cfg: &Config) -> Arc<[String]> {
         .map(|a| provider_of(a))
         .collect();
     Arc::from(set.into_iter().collect::<Vec<_>>())
-}
-
-fn is_plain_file_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
 }
 
 pub type HostFactory = Arc<dyn Fn(&RepoConfig) -> Result<Box<dyn RepoHost>> + Send + Sync>;
@@ -1631,6 +1628,12 @@ impl DroverService {
         else {
             return Ok(None);
         };
+        if path.as_os_str() == name {
+            return match ask.issue {
+                Some(issue) => self.with_read_store(|s| s.spike_image(&ask.repo, issue, name)),
+                None => Ok(None),
+            };
+        }
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             return Ok(None);
         }

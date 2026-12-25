@@ -1,4 +1,5 @@
 pub mod amend;
+mod ask_images;
 pub mod bundle;
 mod check_runner;
 pub mod ci_guard;

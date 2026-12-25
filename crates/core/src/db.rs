@@ -1,4 +1,5 @@
 mod apns;
+mod ask_images;
 mod batch;
 mod bundle;
 pub(crate) mod outbound;
@@ -214,6 +215,7 @@ pub(crate) enum PendingDriveAsk<'a> {
         kind: &'a str,
         question: &'a str,
         options: &'a [String],
+        images: &'a [String],
         waiting: Option<&'a str>,
     },
     StageApproval {
@@ -331,6 +333,7 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(apns::SCHEMA)?;
+        conn.execute_batch(ask_images::SCHEMA)?;
         conn.execute_batch(batch::SCHEMA)?;
         conn.execute_batch(bundle::SCHEMA)?;
         if !is_memory {
@@ -1961,10 +1964,18 @@ impl Store {
                         kind,
                         question,
                         options,
+                        images,
                         waiting,
                     } => {
-                        let (rec, created) =
-                            s.open_or_reuse_ask_in_tx(&entry.repo, Some(entry.issue), kind, question, options, actor)?;
+                        let (rec, created) = s.open_or_reuse_ask_in_tx(
+                            &entry.repo,
+                            Some(entry.issue),
+                            kind,
+                            question,
+                            options,
+                            images,
+                            actor,
+                        )?;
                         let wait_text = waiting.map_or_else(|| format!("ask {}", rec.id), ToOwned::to_owned);
                         (rec, created, wait_text)
                     }
@@ -2109,6 +2120,7 @@ impl Store {
             .execute(params![repo, issue_i64])?;
         let ev = if n > 0 {
             self.bundle_blockers(repo, issue, &[])?;
+            self.prune_spike_images()?;
             Some(self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?)
         } else {
             None
@@ -2700,13 +2712,14 @@ impl Store {
         kind: &str,
         question: &str,
         options: &[String],
+        images: &[String],
         actor: &str,
     ) -> Result<(AskRecord, bool)> {
         if let Some(existing) = self.find_open_ask(repo, issue, kind)? {
             return Ok((existing, false));
         }
         Ok((
-            self.insert_ask(repo, issue, kind, question, options, &[], actor, true)?,
+            self.insert_ask(repo, issue, kind, question, options, images, actor, true)?,
             true,
         ))
     }
@@ -2873,12 +2886,15 @@ impl Store {
             )?);
             let updated_queue =
                 s.apply_answer_to_queue(&existing, &resolved, validated_pr, drive_owned, actor, now, &mut events)?;
+            s.prune_spike_images()?;
+            let images = s.get_ask(id)?.map_or_default(|a| a.images);
             Ok((
                 AskRecord {
                     status: "answered".into(),
                     answer: Some(resolved),
                     answered_by: Some(actor.to_string()),
                     answered_at: Some(now),
+                    images,
                     ..existing
                 },
                 updated_queue,
@@ -3872,7 +3888,7 @@ impl Store {
         actor: &str,
     ) -> Result<AskRecord> {
         let (ask, _) =
-            self.in_immediate_tx(|s| s.open_or_reuse_ask_in_tx(repo, issue, kind, question, options, actor))?;
+            self.in_immediate_tx(|s| s.open_or_reuse_ask_in_tx(repo, issue, kind, question, options, &[], actor))?;
         Ok(ask)
     }
 

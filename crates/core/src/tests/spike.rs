@@ -8,6 +8,7 @@ use crate::host::RepoHost;
 use crate::model::{
     CheckState, IssueStage, QueueEntry, SpikeDecision, SpikeState, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
 };
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
@@ -22,6 +23,7 @@ struct SpikeWorktree {
     prepared: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
     fail_delete: Mutex<bool>,
+    root: Option<ScratchDir>,
 }
 
 impl WorktreeManager for SpikeWorktree {
@@ -31,6 +33,10 @@ impl WorktreeManager for SpikeWorktree {
             .map_err(|_| anyhow!("poisoned"))?
             .push(branch.to_string());
         Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
+    }
+
+    fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
+        Some(self.root.as_ref()?.join(format!("issue-{issue}")))
     }
 
     fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -65,7 +71,11 @@ struct Rig {
 }
 
 fn rig(cfg: RepoConfig) -> Result<Rig> {
-    let wt = Arc::new(SpikeWorktree::default());
+    rig_with(cfg, SpikeWorktree::default())
+}
+
+fn rig_with(cfg: RepoConfig, wt: SpikeWorktree) -> Result<Rig> {
+    let wt = Arc::new(wt);
     let (svc, host, lanes) = demo_service_with(cfg, wt.clone())?;
     Ok(Rig { svc, host, lanes, wt })
 }
@@ -159,6 +169,8 @@ fn spike_runs_one_lane_on_a_wip_branch_and_never_opens_reviews_or_merges() -> Re
         "Question: can gadgets stream?",
         "`git push -u origin wip/spike-1-try-gadget-streaming`",
         "never open a PR",
+        "PNG file in `docs/design/spike-1/`",
+        "`five problems, dark.png`",
         "## Spike findings",
         "Time box: 2h",
     ] {
@@ -528,5 +540,109 @@ fn bug_333_a_claimed_spike_restarts_after_a_kill_and_keeps_a_finished_note() -> 
         };
         assert!(acted(&reports, next), "{reports:?}");
     }
+    Ok(())
+}
+
+fn mockup_rig() -> Result<(Rig, PathBuf)> {
+    let root = ScratchDir::new("spike-mockups")?;
+    let worktree = root.join("issue-1");
+    let mockups = worktree.join("docs/design/spike-1");
+    std::fs::create_dir_all(&mockups)?;
+    std::fs::write(worktree.join("docs/design/old.png"), b"an earlier design")?;
+    std::fs::write(mockups.join("five problems, dark.png"), b"\x89PNG dark")?;
+    std::fs::write(mockups.join("OK, light.png"), b"\x89PNG light")?;
+    std::fs::write(mockups.join("page.html"), b"<script>")?;
+    let wt = SpikeWorktree {
+        root: Some(root),
+        ..SpikeWorktree::default()
+    };
+    Ok((rig_with(RepoConfig::default(), wt)?, worktree))
+}
+
+fn asks(svc: &DroverService, open_only: bool) -> Result<Vec<crate::model::AskRecord>> {
+    svc.list_asks(Some("demo"), open_only)
+}
+
+const MOCKUPS: [&str; 2] = ["OK, light.png", "five problems, dark.png"];
+
+#[test]
+fn bug_366_a_spike_ask_lists_and_serves_its_mockups_after_the_worktree_is_gone() -> Result<()> {
+    for answer in [SPIKE_PROMOTE_OPTION, SPIKE_DROP_OPTION] {
+        let (r, worktree) = mockup_rig()?;
+        let issue = run_spike_to_ask(&r, &note(&["One"], false))?;
+        std::fs::remove_dir_all(&worktree)?;
+
+        let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+        assert_eq!(ask.images, MOCKUPS);
+        let served = |name: &str| r.svc.ask_image(&ask.id, name);
+        assert_eq!(
+            served("five problems, dark.png")?.as_deref(),
+            Some(&b"\x89PNG dark"[..])
+        );
+        assert_eq!(served("OK, light.png")?.as_deref(), Some(&b"\x89PNG light"[..]));
+        for other in ["old.png", "page.html", "../old.png"] {
+            assert_eq!(served(other)?, None, "{other}");
+        }
+
+        answer_spike_ask(&r.svc, issue, answer)?;
+        r.svc.drive_now(Some("demo"), "test")?;
+        assert_eq!(entry(&r.svc, issue)?.stage, IssueStage::Closed);
+        assert_eq!(served("OK, light.png")?, None, "gone once the ask is settled");
+        assert_eq!(asks(&r.svc, false)?.pop().map(|a| a.images), Some(Vec::new()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_spike_ask_shows_the_answer_the_recommendation_and_a_link_to_the_note() -> Result<()> {
+    let (r, _) = mockup_rig()?;
+    let issue = run_spike_to_ask(&r, &note(&["One"], false))?;
+    let url = entry(&r.svc, issue)?.issue_url.ok_or_else(|| anyhow!("no url"))?;
+    let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+    assert_eq!(
+        ask.question,
+        format!(
+            "demo#1 spike finished (2 images attached).\n\n**Answer:** Yes, with a buffer.\n\n\
+**Recommendation:** Build it.\n\nThe full findings note is on the issue: {url}\n\n\
+Promote it (file the proposed issues fresh) or drop it (delete `wip/spike-1-try-gadget-streaming`)?"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_spike_without_mockups_opens_its_ask_with_none() -> Result<()> {
+    let r = rig(RepoConfig::default())?;
+    run_spike_to_ask(&r, &note(&["One"], false))?;
+    let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+    assert_eq!(ask.images, Vec::<String>::new());
+    assert!(ask.question.starts_with("demo#1 spike finished.\n"), "{}", ask.question);
+    assert_eq!(r.svc.ask_image(&ask.id, "OK, light.png")?, None);
+    Ok(())
+}
+
+#[test]
+fn an_undecided_answer_asks_again_with_the_same_mockups() -> Result<()> {
+    let (r, _) = mockup_rig()?;
+    let issue = run_spike_to_ask(&r, &note(&["One"], false))?;
+    answer_spike_ask(&r.svc, issue, "let me think")?;
+    let reports = r.svc.drive_now(Some("demo"), "test")?;
+    assert!(acted(&reports, "escalated ask"), "{reports:?}");
+    let again = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+    assert_eq!(again.images, MOCKUPS);
+    assert!(r.svc.ask_image(&again.id, "OK, light.png")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_dequeued_spike_keeps_its_mockups_until_its_ask_is_answered() -> Result<()> {
+    let (r, _) = mockup_rig()?;
+    let issue = run_spike_to_ask(&r, &note(&["One"], false))?;
+    let ask = asks(&r.svc, true)?.pop().ok_or_else(|| anyhow!("no ask"))?;
+    assert!(r.svc.queue_remove("demo", issue, "test")?);
+    assert!(r.svc.ask_image(&ask.id, "OK, light.png")?.is_some());
+    let answered = r.svc.answer_ask(&ask.id, SPIKE_DROP_OPTION, "owner")?;
+    assert_eq!(answered.images, Vec::<String>::new());
+    assert_eq!(r.svc.ask_image(&ask.id, "OK, light.png")?, None);
     Ok(())
 }

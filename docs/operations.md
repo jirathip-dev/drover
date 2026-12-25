@@ -231,6 +231,11 @@ MCP (`drover_queue_add` with `spike`) start one too. Design: [architecture/spike
 - It always ends with a `## Spike findings` note on the issue (Question, Answer, Recommendation, Prototype, Proposed
   issues, `ADR needed`) and one ask, `Promote` or `Drop`. When the lane left no note, drover writes one. Drover adds
   the branch and its final sha.
+- The ask shows the start of the answer and the recommendation, and links to the issue for the full note.
+- PNG files the lane saved in `docs/design/spike-<N>/` are attached to the ask. Each file name is the caption, such as
+  `five problems, dark.png`. Drover copies them into its database when the lane ends, so they outlive the worktree, and
+  deletes the copies once the ask is settled. Symlinks are skipped. Images over 16 MiB, or past 64 MiB in total, are
+  not attached, and the note names them. HTML files are never attached.
 - **Promote** files the first 5 items fresh, not queued: an `architect`-labelled ADR issue first when `ADR needed:
   yes`, then the proposed issues. The rest are listed on the spike issue. Each new issue links the branch for
   reference only. The spike issue is closed and the branch kept until `drover clean` prunes it after `--wip-days`.

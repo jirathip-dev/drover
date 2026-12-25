@@ -1,3 +1,4 @@
+use crate::ask_images::{self, DESIGN_IMAGES_DIR};
 use crate::check_runner::{Need, Offers, Pick};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, PendingDriveAsk, Store, StoreAccess};
@@ -1169,6 +1170,7 @@ fn count_failed_lane_round(
         kind: "owner",
         question: &prompt,
         options: &options,
+        images: &[],
         waiting: None,
     };
     if let Some((ask, created)) =
@@ -1535,6 +1537,7 @@ fn harvest_impl_or_fix(
         kind: "owner",
         question,
         options: &options,
+        images: &[],
         waiting: Some("waiting on owner ask"),
     });
     let event_stage = if pending.is_some() {
@@ -1606,26 +1609,6 @@ fn harvest_missing_lane(
     }
     Ok(())
 }
-
-fn design_images(cwd: &Path) -> Vec<String> {
-    if !cwd.is_absolute() {
-        return Vec::new();
-    }
-    let Ok(dir) = std::fs::read_dir(cwd.join(DESIGN_IMAGES_DIR)) else {
-        return Vec::new();
-    };
-    let mut images: Vec<String> = dir
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
-        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    images.sort();
-    images
-}
-
-const DESIGN_IMAGES_DIR: &str = "docs/design";
 
 #[allow(
     clippy::too_many_arguments,
@@ -1860,6 +1843,7 @@ fn ask_about_merge(
         kind: "escalate",
         question,
         options: &options,
+        images: &[],
         waiting: None,
     };
     let opened = ctx
@@ -2091,6 +2075,7 @@ fn open_pr_adopt_ask(
         kind: "pr-adopt",
         question: &question,
         options: &options,
+        images: &[],
         waiting: Some("multiple open PRs match; waiting on owner ask"),
     };
     if let Some((ask, created)) = ctx
@@ -2929,7 +2914,10 @@ pub(crate) fn drive_repo_with_context(
             let tail_lines = harvest_tail_lines(entry.stage);
             let read = lanes.read_lane(&lane_name, tail_lines).map(|out| cfg.scrub(&out));
             let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
-                design_images(&PathBuf::from(&lane.cwd))
+                ask_images::list(Path::new(&lane.cwd), DESIGN_IMAGES_DIR)
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -4363,10 +4351,12 @@ pub(crate) fn drive_repo_with_context(
             FlowAction::DropSpike => spike_ctx.drop_spike(entry, &mut report)?,
             FlowAction::EscalateAsk { question, options } => {
                 entry.updated_at = Store::now_ts();
+                let images = entry.workflow.spike.as_ref().map_or_default(|s| s.images.clone());
                 let pending = PendingDriveAsk::Standard {
                     kind: "escalate",
                     question: &question,
                     options: &options,
+                    images: &images,
                     waiting: None,
                 };
                 if let Some((ask, created)) = store.with(|s| {

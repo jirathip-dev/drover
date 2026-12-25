@@ -1,3 +1,4 @@
+use crate::ask_images::{self, Collected};
 use crate::db::Store;
 use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, SpawnRequest, WorktreeManager};
 use crate::git_push::{scan_and_push_branch, PrStep, PushOutcome};
@@ -15,6 +16,8 @@ pub(crate) const ADR_LABEL: &str = "architect";
 const FINDINGS_MAX_CHARS: usize = 8000;
 pub(crate) const FINDINGS_TAIL_LINES: usize = 400;
 const SLUG_MAX_CHARS: usize = 40;
+const ASK_ANSWER_MAX_CHARS: usize = 1000;
+const ASK_RECOMMENDATION_MAX_CHARS: usize = 600;
 
 #[must_use]
 pub(crate) fn branch_name(issue: u64, title: &str) -> String {
@@ -69,6 +72,7 @@ and push it after you finish. Never push it yourself".to_string(), "last commit 
 another branch"), "last pushed sha")
     };
     let (repo, issue, tb) = (&entry.repo, entry.issue, format_secs(spike.timebox_secs));
+    let images = ask_images::spike_dir(issue);
     format!(
         "Run a time-boxed spike for {repo}#{issue} ({title}). A spike is throwaway research: its deliverable is an \
 answer to the question in the issue, never merged code.\n\n\
@@ -76,13 +80,16 @@ Question (issue description):\n{body}\n{sections}\n\
 Rules:\n\
 - Time box: {tb}. drover tells you when it is up; then wrap up at once.\n\
 - Work on branch `{branch}` only. {keep}, never open a PR, never merge.\n\
+- If the answer includes a design, save each mockup or diagram as a PNG file in `{images}/` and commit it. drover \
+attaches them to the ask, and the owner sees each file name as the caption, so name them like `five problems, \
+dark.png`. HTML files are not shown.\n\
 - No gates, review or CI are needed. The hard rules still apply: no main or production, no secrets, no containers.\n\n\
 End with your findings note as your final message, in exactly this shape, then exit (drover posts it on the issue and \
 asks the owner to promote or drop the spike):\n\n\
 {FINDINGS_HEADING}\n\
 ### Question\n<the question, in one or two lines>\n\
-### Answer\n<what you found>\n\
-### Recommendation\n<what to do next, and why>\n\
+### Answer\n<the short answer first, in one to three plain sentences: the ask shows it. Then what you found>\n\
+### Recommendation\n<what to do next first: the ask shows it. Then why>\n\
 ### Prototype\n`{branch}` at <{last}>, and what it shows\n\
 ### Proposed issues\n- <issue title> :: <one-line spec>\n\
 ADR needed: yes|no\n"
@@ -157,6 +164,62 @@ fn heading_text(line: &str) -> Option<String> {
             .trim()
             .to_ascii_lowercase()
     })
+}
+
+const NOTE_SECTIONS: [&str; 6] = [
+    "question",
+    "answer",
+    "recommendation",
+    "prototype",
+    "proposed issues",
+    "last lane output",
+];
+
+fn section(note: &str, name: &str) -> Option<String> {
+    let mut lines = note.lines().skip_while(|l| heading_text(l).as_deref() != Some(name));
+    lines.next()?;
+    let body: Vec<&str> = lines
+        .take_while(|l| !heading_text(l).is_some_and(|h| NOTE_SECTIONS.contains(&h.as_str())))
+        .collect();
+    let body = body.join("\n").trim().to_string();
+    (!body.is_empty()).then_some(body)
+}
+
+fn excerpt(text: &str, max: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return text.to_string();
+    };
+    let head = text.get(..end).unwrap_or(text);
+    let cut = head.rfind(char::is_whitespace).unwrap_or(end);
+    format!("{} …", head.get(..cut).unwrap_or(head).trim_end())
+}
+
+#[must_use]
+pub(crate) fn ask_question(entry: &QueueEntry, spike: &SpikeState) -> String {
+    let note = spike.findings.as_deref().unwrap_or("");
+    let attached = match spike.images.len() {
+        0 => String::new(),
+        1 => " (1 image attached)".into(),
+        n => format!(" ({n} images attached)"),
+    };
+    let mut parts = vec![format!("{}#{} spike finished{attached}.", entry.repo, entry.issue)];
+    for (title, name, max) in [
+        ("Answer", "answer", ASK_ANSWER_MAX_CHARS),
+        ("Recommendation", "recommendation", ASK_RECOMMENDATION_MAX_CHARS),
+    ] {
+        if let Some(text) = section(note, name) {
+            parts.push(format!("**{title}:** {}", excerpt(&text, max)));
+        }
+    }
+    parts.push(match &entry.issue_url {
+        Some(url) => format!("The full findings note is on the issue: {url}"),
+        None => "The full findings note is on the issue.".into(),
+    });
+    parts.push(format!(
+        "Promote it (file the proposed issues fresh) or drop it (delete `{}`)?",
+        spike.branch
+    ));
+    parts.join("\n\n")
 }
 
 #[must_use]
@@ -380,6 +443,17 @@ impl SpikeCtx<'_, '_> {
         }
     }
 
+    fn keep_images(&self, issue: u64) -> Result<Collected> {
+        let found = self
+            .worktrees
+            .issue_worktree(self.lane.repo_name, self.lane.cfg, issue)
+            .map_or_default(|cwd| ask_images::collect(&cwd, &ask_images::spike_dir(issue)));
+        self.lane
+            .store
+            .with(|s| s.put_spike_images(self.lane.repo_name, issue, &found.images))?;
+        Ok(found)
+    }
+
     pub(crate) fn finish(
         &self,
         entry: &mut QueueEntry,
@@ -403,6 +477,15 @@ impl SpikeCtx<'_, '_> {
             "{note}\n\n{}",
             prototype_line(&cfg.web_base(), &branch, head.as_deref())
         );
+        let Collected { images, left_out } = self.keep_images(entry.issue)?;
+        let note = if left_out.is_empty() {
+            note
+        } else {
+            format!(
+                "{note}\n\n**Images not attached to the ask (too large or unreadable):** `{}`",
+                left_out.join("`, `")
+            )
+        };
         let note = match problem {
             Some(problem) => format!(
                 "{note}
@@ -415,6 +498,7 @@ impl SpikeCtx<'_, '_> {
         if let Some(sp) = entry.workflow.spike.as_mut() {
             sp.findings = Some(note);
             sp.head.clone_from(&head);
+            sp.images = images.into_iter().map(|i| i.name).collect();
         }
         entry.yield_to_claim();
         entry.lane = None;
@@ -556,7 +640,8 @@ impl SpikeCtx<'_, '_> {
         entry.stage = IssueStage::Closed;
         entry.waiting = Some(why.into());
         entry.lane = None;
-        self.save(entry)
+        self.save(entry)?;
+        self.lane.store.with(Store::prune_spike_images)
     }
 
     pub(crate) fn drop_spike(&self, entry: &mut QueueEntry, report: &mut DriveReport) -> Result<()> {
@@ -599,6 +684,17 @@ mod tests {
         let long = branch_name(9, &"abc ".repeat(40));
         assert!(long.len() <= SPIKE_BRANCH_PREFIX.len() + 2 + SLUG_MAX_CHARS, "{long}");
         assert!(!long.ends_with('-'), "{long}");
+    }
+
+    #[test]
+    fn a_section_keeps_its_own_subheadings_and_long_text_is_cut_at_a_word() {
+        let note = "## Spike findings\n### Answer\nYes.\n**1. Screens**\n- one\n### Recommendation\n### Prototype\nx";
+        assert_eq!(section(note, "answer").as_deref(), Some("Yes.\n**1. Screens**\n- one"));
+        assert_eq!(section(note, "recommendation"), None);
+        assert_eq!(section(note, "proposed issues"), None);
+        assert_eq!(excerpt("short text", 10), "short text");
+        assert_eq!(excerpt("one two three", 9), "one two …");
+        assert_eq!(excerpt("ééééé", 3), "ééé …");
     }
 
     #[test]

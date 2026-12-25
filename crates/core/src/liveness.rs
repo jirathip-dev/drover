@@ -229,6 +229,7 @@ impl Watch<'_> {
             kind: "owner",
             question: &prompt,
             options: &options,
+            images: &[],
             waiting: Some("waiting on owner ask"),
         };
         if let Some((ask, created)) = self

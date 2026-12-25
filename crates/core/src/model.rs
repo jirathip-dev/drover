@@ -740,6 +740,9 @@ pub struct SpikeState {
     /// The `## Spike findings` note posted on the issue; set once the spike lane is over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<String>,
+    /// File names of the mockups drover copied from the spike's worktree, served with its promote-or-drop ask.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// The prototype branch's last pushed commit when the note was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -892,7 +895,7 @@ pub struct AskRecord {
     pub answered_by: Option<String>,
     pub created_at: i64,
     pub answered_at: Option<i64>,
-    /// Image files attached to the ask (a stage approval ask's `docs/design/*.png` mockups), as absolute paths. Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
+    /// Images attached to the ask: absolute paths of a stage approval ask's `docs/design/*.png` mockups, or plain file names for a spike's. The file name is the caption. Served by file name from `GET /api/v1/asks/{id}/images/{name}`.
     #[serde(default)]
     pub images: Vec<String>,
 }

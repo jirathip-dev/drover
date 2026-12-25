@@ -63,6 +63,9 @@ different path through the statechart. A mode keeps that path in one place.
   **Recommendation**, **Prototype** (a link to `wip/spike-<slug>` at its final sha), and **Proposed issues** (draft
   titles and one-line specs, plus "ADR needed: yes/no").
 - Then one owner ask: `Promote` / `Drop`. The entry is set to `waiting-ask`.
+- The ask carries the short answer, the recommendation, a link to the issue, and the PNG mockups from
+  `docs/design/spike-<N>/` (#366). Drover keeps its own copies in the `spike_images` table until the ask is settled, so
+  cleaning the worktree does not lose them. Showing a lane's HTML in the app needs its own security decision.
 
 ### 5. Promote
 
