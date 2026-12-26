@@ -1,5 +1,3 @@
-use super::checks::Check;
-use super::WorktreeManager;
 use crate::check_runner::Runner;
 use crate::config::{RepoConfig, PRIVATE_NAMES_ENV};
 use crate::model::RemotePass;
@@ -9,6 +7,7 @@ use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
 use crate::ratchet::measure::NetworkAb;
 use crate::ratchet::recipe::{Metric, Network, Resolved};
+use crate::worktree::manager::WorktreeManager;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -46,8 +45,15 @@ pub(super) enum Finished {
     Passed(RemotePass, String),
 }
 
+pub(super) struct Request<'a> {
+    pub(super) cwd: &'a Path,
+    pub(super) head: &'a str,
+    pub(super) body: &'a str,
+    pub(super) command: &'a str,
+}
+
 pub(super) struct Remote<'a> {
-    pub(super) check: &'a Check,
+    pub(super) request: Request<'a>,
     pub(super) runner: &'a Runner,
     pub(super) cfg: &'a RepoConfig,
     pub(super) worktrees: &'a dyn WorktreeManager,
@@ -130,6 +136,10 @@ impl Plan {
     }
 }
 
+pub(super) fn one_gate(command: &str, gate: &str) -> String {
+    format!("{command} --gate '{gate}'")
+}
+
 pub(super) fn is_gate_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
 }
@@ -201,11 +211,11 @@ pub(super) fn read_json(path: &Path, what: &str) -> Result<Value> {
 
 impl Remote<'_> {
     fn sendable(&self) -> Result<()> {
-        let c = self.check;
-        let head = self.worktrees.checked_out_head(self.cfg, &c.cwd)?;
+        let c = &self.request;
+        let head = self.worktrees.checked_out_head(self.cfg, c.cwd)?;
         ensure!(head.is_none_or(|h| h == c.head), "the worktree left the PR head");
         ensure!(
-            self.worktrees.is_dirty(self.cfg, &c.cwd)? != Some(true),
+            self.worktrees.is_dirty(self.cfg, c.cwd)? != Some(true),
             "the worktree has uncommitted changes"
         );
         let sent = format!("{}\n{}", self.cfg.integration, c.body);
@@ -215,10 +225,10 @@ impl Remote<'_> {
 
     pub(super) fn run(&self) -> Result<Finished> {
         self.sendable()?;
-        let plan = Plan::read(&self.check.cwd, self.clock.left()?)?;
+        let plan = Plan::read(self.request.cwd, self.clock.left()?)?;
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE) == Some(&true) {
-            let (cwd, gate) = (&self.check.cwd, self.check.one_gate(HYGIENE));
+            let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
             let env = self.cfg.lane_env();
             let (ok, tail) = self
                 .worktrees
@@ -241,9 +251,9 @@ impl Remote<'_> {
             let pass = RemotePass {
                 runner: self.runner.name,
                 machine,
-                head: self.check.head.clone(),
+                head: self.request.head.into(),
                 base: self.cfg.integration.clone(),
-                body_digest: crate::check_runner::digest(&self.check.body),
+                body_digest: crate::check_runner::digest(self.request.body),
                 passed: judged.passed,
                 here,
                 left: if red { Vec::new() } else { judged.left },
@@ -258,9 +268,9 @@ impl Remote<'_> {
 
     fn once(&self, plan: &Plan, dir: &Path) -> Result<(Judged, String, String)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let c = self.check;
+        let c = &self.request;
         let [report, receipt, status] = [REPORT, RECEIPT, STATUS].map(|f| dir.join(f));
-        std::fs::create_dir_all(dir.join(crate::drive::GATE_PR_BODY_DIR))?;
+        std::fs::create_dir_all(dir.join(crate::needs::GATE_DIR))?;
         for stale in [&report, &receipt, &status] {
             remove(stale)?;
         }
@@ -280,9 +290,9 @@ impl Remote<'_> {
             .arg("--dir")
             .arg(dir)
             .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
-            .args(["sh", "-c", SCRIPT, "drover-check", &c.head, &self.cfg.integration, &run])
+            .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
             .arg(needs::gatekeeper_check_cmd())
-            .env(BODY_ENV, &c.body)
+            .env(BODY_ENV, c.body)
             .env_remove(PRIVATE_NAMES_ENV)
             .current_dir(dir);
         let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;

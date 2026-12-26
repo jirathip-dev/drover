@@ -3434,7 +3434,13 @@ pub(crate) fn drive_repo_with_context(
                     continue;
                 }
                 if turn.batching && batch_ctx.holds_worker()? {
-                    checks::wait(store, entry, &expected_pr, checks::WORKER_WAIT, &heavy_tracker)?;
+                    checks::wait(
+                        store,
+                        entry,
+                        &expected_pr,
+                        crate::check_runner::WORKER_WAIT,
+                        &heavy_tracker,
+                    )?;
                     continue;
                 }
                 let batch_limit = cfg
@@ -4257,10 +4263,9 @@ mod landing;
 mod lane_push;
 mod pr_body;
 mod remote;
+pub(crate) mod repair;
 pub(crate) mod slot;
 pub(crate) mod stuck_merge;
-pub(crate) use crate::needs::GATE_DIR as GATE_PR_BODY_DIR;
-pub(crate) mod repair;
 #[cfg(test)]
 pub(crate) fn auto_adopt_candidates<'a>(
     entry: &QueueEntry,

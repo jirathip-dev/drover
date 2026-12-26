@@ -261,7 +261,7 @@ fn the_status_names_the_batch_of_each_member_and_its_state() -> Result<()> {
     let batch = rig.svc()?.with_store(|s| s.batches("demo"))?.pop();
     let batch = batch.ok_or_else(|| anyhow!("no batch"))?;
     rig.svc()?
-        .with_store(|s| super::super::show(s, &batch, crate::drive::checks::WORKER_WAIT))?;
+        .with_store(|s| super::super::show(s, &batch, crate::check_runner::WORKER_WAIT))?;
     let waiting = shown(&rig, issues[0])?.batch.map(|p| p.state);
     assert_eq!(waiting, Some(BatchState::Waiting));
     Ok(())

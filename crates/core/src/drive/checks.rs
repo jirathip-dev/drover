@@ -1,6 +1,6 @@
 use super::batch::BatchCheck;
 use super::fix_check::Report;
-use super::remote::{where_ran, Finished, ReadingLab, Remote};
+use super::remote::{one_gate, where_ran, Finished, ReadingLab, Remote, Request};
 use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
@@ -113,7 +113,6 @@ impl Reservation {
 
 const RUNNING: &str = "checks running";
 const SKIP_SECS: i64 = 900;
-pub(crate) const WORKER_WAIT: &str = "waiting for local check worker";
 
 pub(crate) const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
 
@@ -366,10 +365,6 @@ impl Check {
         Ok(())
     }
 
-    pub(super) fn one_gate(&self, gate: &str) -> String {
-        format!("{} --gate '{gate}'", self.command)
-    }
-
     fn finishing(&self, cfg: &RepoConfig) -> Option<&RemotePass> {
         let pass = self.entry.workflow.remote_pass.as_ref();
         pass.filter(|_| finishes(&self.entry, &self.head, &cfg.integration, &self.body))
@@ -415,7 +410,12 @@ impl Check {
         }
         let limit = self.runner.limit().unwrap_or(Duration::MAX);
         let remote = Remote {
-            check: self,
+            request: Request {
+                cwd: &self.cwd,
+                head: &self.head,
+                body: &self.body,
+                command: &self.command,
+            },
             runner: &self.runner,
             cfg,
             worktrees,
@@ -507,7 +507,7 @@ impl Check {
             |p| {
                 p.left
                     .iter()
-                    .map(|g| self.one_gate(g))
+                    .map(|g| one_gate(&self.command, g))
                     .collect::<Vec<_>>()
                     .join(" &&\n")
             },

@@ -296,7 +296,7 @@ impl BatchCtx<'_> {
         let data = json!({"batch": batch.id, "base_sha": batch.base, "members": members, "left_out": left_out});
         self.tx(|s| {
             s.batch_put(batch)?;
-            show(s, batch, checks::WORKER_WAIT)?;
+            show(s, batch, crate::check_runner::WORKER_WAIT)?;
             self.event(s, None, "batch-planned", &data)
         })
     }

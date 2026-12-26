@@ -1,6 +1,5 @@
 use crate::config::runners::{validate, RunnerConfig, RunnerName};
 use crate::config::{Config, RepoConfig};
-use crate::drive::checks::Reservation;
 use crate::model::QueueEntry;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -9,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const REMOTE_TIMEOUT_SECS: u64 = 3600;
+pub(crate) const WORKER_WAIT: &str = "waiting for local check worker";
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Runner {
@@ -64,10 +64,10 @@ pub(crate) struct Need<'a> {
 }
 
 impl Offers {
-    pub(crate) fn new(cfg: &Config, repo: &str, rcfg: &RepoConfig, active: &[Reservation]) -> Self {
+    pub(crate) fn new(cfg: &Config, repo: &str, rcfg: &RepoConfig, running: &[RunnerName]) -> Self {
         let offer = |name: RunnerName| {
             let settings = cfg.check_runner.get(&name).cloned().unwrap_or_default();
-            let running = active.iter().filter(|c| c.runner == name).count();
+            let running = running.iter().filter(|r| **r == name).count();
             let state = if name != RunnerName::Local && !settings.enabled {
                 State::Off("turned off")
             } else if name != RunnerName::Local && !settings.repos.iter().any(|r| r == repo) {
@@ -120,7 +120,7 @@ impl Offers {
         }
         let names: Vec<_> = self.order(finishing).iter().map(|o| o.runner.name.as_str()).collect();
         if names == ["local"] {
-            crate::drive::checks::WORKER_WAIT.into()
+            WORKER_WAIT.into()
         } else {
             format!("waiting for a free check runner ({})", names.join(", "))
         }

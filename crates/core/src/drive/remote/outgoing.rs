@@ -23,7 +23,7 @@ impl Remote<'_> {
     }
 
     pub(super) fn outgoing(&self) -> Result<ScratchDir> {
-        let (cwd, head) = (&self.check.cwd, self.check.head.as_str());
+        let (cwd, head) = (self.request.cwd, self.request.head);
         let base = format!("refs/remotes/origin/{}", self.cfg.integration);
         let tip = self.git(
             cwd,

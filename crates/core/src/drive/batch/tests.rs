@@ -644,7 +644,7 @@ fn a_formed_batch_gets_the_worker_before_an_older_pr_outside_it() -> Result<()> 
     rig.reviewed_again(outside)?;
     rig.svc()?.drive_daemon(None, "daemon")?;
     let waiting = rig.entry(outside)?.waiting.unwrap_or_default();
-    assert_eq!(waiting, crate::drive::checks::WORKER_WAIT);
+    assert_eq!(waiting, crate::check_runner::WORKER_WAIT);
     rig.svc()?.wait_check_worker();
     rig.daemon_times(3)?;
     rig.assert_landed(&[batched[0], batched[1], outside])?;

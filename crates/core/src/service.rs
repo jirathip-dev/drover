@@ -2168,7 +2168,8 @@ impl DroverService {
                 continue;
             }
             turn.background = daemon.is_some();
-            turn.offers = Offers::new(&cfg_all, name, cfg, &active).held(self.checks_held());
+            let running: Vec<_> = active.iter().map(|c| c.runner).collect();
+            turn.offers = Offers::new(&cfg_all, name, cfg, &running).held(self.checks_held());
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
             turn.cloud = cfg_all.cloud.allows(name);
