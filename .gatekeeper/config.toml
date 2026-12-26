@@ -29,7 +29,8 @@ ignore = [
 ]
 
 [rust.mutants]
-paths = ["crates/laws/src/**", "crates/base/src/model/notes.rs", "crates/base/src/model/stage.rs", "crates/queue/src/flow.rs", "crates/queue/src/drive.rs", "crates/checks/src/worktree/manager.rs", "crates/store/src/records/pr_match.rs"]
+# The owner agreed in #424 to leave out crates/queue/src/drive.rs: most of its tests are in core, so the run reports false misses.
+paths = ["crates/laws/src/**", "crates/base/src/model/notes.rs", "crates/base/src/model/stage.rs", "crates/queue/src/flow.rs", "crates/checks/src/worktree/manager.rs", "crates/store/src/records/pr_match.rs"]
 cap_secs = 2700
 
 [tests]

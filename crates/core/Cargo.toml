@@ -1,6 +1,6 @@
 [package]
 name = "drover-core"
-description = "Lean agent-lane workflow engine: flow, queue, recovery, RepoHost (Forgejo/GitHub), shed, SQLite projections"
+description = "The service that ties Drover's crates together, its scheduled jobs, and the features that need the whole service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

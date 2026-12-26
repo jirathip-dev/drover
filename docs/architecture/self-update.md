@@ -22,8 +22,9 @@ check and never got one, because a new check always started first. Checks took 2
 | New risks | A long check delays the update, so the wait has a limit | The old build writes a result that the new build must read. Lost or orphaned check processes need their own recovery. On Linux each check needs its own systemd unit |
 
 Waiting is chosen because it is small and leaves the way a check runs alone. The work of a check is spread over
-`drive/checks.rs`, `drive/remote.rs` and `ratchet`, which the core split (#336) is about to move. The other way stays
-open: if `self-update-deferred` events turn out to be common, or crashes cost many checks, it can be built after the split.
+`crates/queue/src/drive/checks.rs`, `crates/runners/src/remote.rs` and `crates/ratchet`, which the core split (#336) was
+about to move at the time. The other way stays open: if `self-update-deferred` events turn out to be common, or crashes
+cost many checks, it can be built now that the split is done.
 The lookup, download, restart and rollback here would stay, and only the wait would go.
 
 ## Decisions

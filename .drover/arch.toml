@@ -73,5 +73,9 @@ name = "cli"
 paths = ["crates/cli/**"]
 may_use = ["laws", "leakscan", "har", "hosts", "base", "store", "ratchet", "mirrors", "lanes", "checks", "runners", "queue", "core", "server"]
 
+[[size]]
+paths = ["crates/**/*.rs"]
+max_file_lines = 600
+
 [comments]
 policy = "strict"
