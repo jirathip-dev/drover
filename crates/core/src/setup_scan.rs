@@ -3,7 +3,7 @@ use crate::db::Store;
 use crate::model::{HostIssue, IssueStage};
 use crate::needs::{self, Kind, Need, NeedSpec, When};
 use crate::ratchet::recipe::{self, Dir, Resolved};
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use crate::setup_runner::{head_sha7, ToolOutput, ToolRunner};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1205,7 +1205,7 @@ pub(crate) fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str
 }
 
 pub(crate) fn run_setup_job(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     cwd: &Path,
     close_gone: bool,
@@ -1230,7 +1230,7 @@ pub(crate) fn run_setup_job(
 }
 
 pub(crate) fn reconcile_items(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     job_name: &str,
     items: &[SetupItem],
@@ -1252,7 +1252,7 @@ pub(crate) fn reconcile_items(
 
 #[allow(clippy::too_many_arguments, reason = "internal reconciliation entry point")]
 fn reconcile_items_with_guard(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     job_name: &str,
     items: &[SetupItem],
@@ -1333,7 +1333,7 @@ impl<'a> ToolClosureGuard<'a> {
 }
 
 fn file_missing_items(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     fleet: &str,
     job_name: &str,
     items: &[&SetupItem],
@@ -1375,7 +1375,7 @@ fn file_missing_items(
 
 #[allow(clippy::too_many_arguments, reason = "repo close_gone pass needs guard and sha")]
 fn close_gone_repo_items(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     job_name: &str,
     active_keys: &BTreeSet<String>,
@@ -1413,7 +1413,7 @@ fn close_gone_repo_items(
 }
 
 fn reconcile_tool_closures(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     cfg: &Config,
     scanned_repo: &str,
     current_items: &[SetupItem],
@@ -1631,7 +1631,7 @@ enum CloseRef<'a> {
     CallerScan { repo: &'a str, sha7: &'a str },
 }
 
-fn is_issue_busy(svc: &DroverService, fleet: &str, issue_number: u64) -> Result<bool> {
+fn is_issue_busy(svc: &impl ServiceApi, fleet: &str, issue_number: u64) -> Result<bool> {
     svc.with_store_ro(|store| {
         Ok(store.queue_get(fleet, issue_number)?.is_some_and(|e| {
             e.stage.is_in_flight() || e.stage == IssueStage::WaitingAsk || (!e.stage.is_terminal() && e.lane.is_some())
@@ -1640,7 +1640,7 @@ fn is_issue_busy(svc: &DroverService, fleet: &str, issue_number: u64) -> Result<
 }
 
 fn close_resolved_issue(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     fleet: &str,
     job_name: &str,
     issue_number: u64,

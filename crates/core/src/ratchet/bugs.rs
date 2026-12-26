@@ -24,7 +24,7 @@ pub(crate) fn format_fixed_bugs_list(bugs: &BTreeSet<u64>) -> String {
 }
 
 /// Merged issues of `repo` that were queued `--repro`, filed as a counterexample, or labelled `bug`/`repro` in drover's event log (ADR S7).
-pub fn fixed_bug_issues(svc: &crate::service::DroverService, repo: &str) -> Result<BTreeSet<u64>> {
+pub fn fixed_bug_issues(svc: &impl crate::service_api::ServiceApi, repo: &str) -> Result<BTreeSet<u64>> {
     svc.with_store_ro(|s| super::store::fixed_bug_issues(s, repo))?
 }
 

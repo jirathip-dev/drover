@@ -2,7 +2,7 @@ use crate::config::{ProviderKind, RepoConfig};
 use crate::db::StoreAccess;
 use crate::host::RepoHost;
 use crate::model::{AskRecord, HostIssue};
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{bail, Result};
 use drover_har::analyze::{HarFinding, Unsafe};
 use drover_har::parse::{normalize_path_template, sanitize_perf_entry_json};
@@ -137,9 +137,9 @@ fn assert_no_public_leak(title: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// File HAR findings through [`DroverService`] (used by weekly `speed-app` runs and `drover ratchet har --file`).
+/// File HAR findings through the service (used by weekly `speed-app` runs and `drover ratchet har --file`).
 pub fn file_findings(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     findings: &[(HarFinding, Option<String>)],
     actor: &str,

@@ -3,7 +3,7 @@ use crate::config::RepoConfig;
 use crate::git::bare_branch_sha;
 use crate::lockfile::LockGuard;
 use crate::needs::{self, Need};
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
@@ -116,58 +116,63 @@ fn full_report(root: &Path, started: SystemTime) -> Result<()> {
     Ok(())
 }
 
-impl DroverService {
-    pub fn mirror_check(&self, repo: &str, head: &str, base: &str, body: &Path) -> Result<()> {
-        self.check_snapshot_at(repo, head, base, body, &std::env::current_dir()?)
-    }
+pub(crate) fn check_snapshot(svc: &impl ServiceApi, repo: &str, head: &str, base: &str, body: &Path) -> Result<()> {
+    check_snapshot_at(svc, repo, head, base, body, &std::env::current_dir()?)
+}
 
-    pub(super) fn check_snapshot_at(&self, repo: &str, head: &str, base: &str, body: &Path, root: &Path) -> Result<()> {
-        let config = self.read_cfg()?;
-        let cfg = config.repo(repo)?;
-        eligible(cfg)?;
-        let root = root.canonicalize()?;
-        let body = body.canonicalize()?;
-        ensure!(body.is_file(), "expected a PR body file");
-        ensure!(
-            !root.starts_with(config.work_dir.canonicalize()?),
-            "keep snapshots outside lane worktrees"
-        );
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(config.state_db.with_extension("snapshot.lock"))?;
-        file.try_lock().context("another snapshot is running")?;
-        let _guard = LockGuard::new(file);
-        verify(cfg, &root, head, base)?;
-        let started = SystemTime::now();
-        let status = Command::new(root.join(needs::path(Need::GatekeeperRun)))
-            .args(["check", "--all", "--no-cache", "--base", base, "--pr-body"])
-            .arg(&body)
-            .current_dir(&root)
-            .envs(cfg.lane_env())
-            .env("GATEKEEPER_HEAD", head)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        verify(cfg, &root, head, base)?;
-        ensure!(Arc::ptr_eq(&config, &self.read_cfg()?), "configuration changed");
-        if status.success() {
-            full_report(&root, started)?;
-        }
-        self.append_event(
-            repo,
-            None,
-            "outbound-snapshot",
-            "cli",
-            &json!({"head_sha":head, "base_sha":base, "passed":status.success()}),
-        )?;
-        ensure!(
-            status.success(),
-            "snapshot gate failed, inspect the local Gatekeeper report"
-        );
-        Ok(())
+pub(super) fn check_snapshot_at(
+    svc: &impl ServiceApi,
+    repo: &str,
+    head: &str,
+    base: &str,
+    body: &Path,
+    root: &Path,
+) -> Result<()> {
+    let config = svc.read_cfg()?;
+    let cfg = config.repo(repo)?;
+    eligible(cfg)?;
+    let root = root.canonicalize()?;
+    let body = body.canonicalize()?;
+    ensure!(body.is_file(), "expected a PR body file");
+    ensure!(
+        !root.starts_with(config.work_dir.canonicalize()?),
+        "keep snapshots outside lane worktrees"
+    );
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(config.state_db.with_extension("snapshot.lock"))?;
+    file.try_lock().context("another snapshot is running")?;
+    let _guard = LockGuard::new(file);
+    verify(cfg, &root, head, base)?;
+    let started = SystemTime::now();
+    let status = Command::new(root.join(needs::path(Need::GatekeeperRun)))
+        .args(["check", "--all", "--no-cache", "--base", base, "--pr-body"])
+        .arg(&body)
+        .current_dir(&root)
+        .envs(cfg.lane_env())
+        .env("GATEKEEPER_HEAD", head)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    verify(cfg, &root, head, base)?;
+    ensure!(Arc::ptr_eq(&config, &svc.read_cfg()?), "configuration changed");
+    if status.success() {
+        full_report(&root, started)?;
     }
+    svc.append_event(
+        repo,
+        None,
+        "outbound-snapshot",
+        "cli",
+        &json!({"head_sha":head, "base_sha":base, "passed":status.success()}),
+    )?;
+    ensure!(
+        status.success(),
+        "snapshot gate failed, inspect the local Gatekeeper report"
+    );
+    Ok(())
 }

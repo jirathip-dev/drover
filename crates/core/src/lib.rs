@@ -42,7 +42,7 @@ pub mod webhook;
 pub use drover_base::{config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
 pub use drover_store::db;
-use drover_store::records;
+use drover_store::{records, service_api};
 pub use service::DroverService;
 pub mod shed;
 pub mod spike;

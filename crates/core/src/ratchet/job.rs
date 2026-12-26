@@ -8,7 +8,7 @@ use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::har::{self, BudgetBreach, HarFinding};
 use crate::host::civil_date;
 use crate::jobs::{is_builtin, BUG_TESTS, INVARIANTS, SHRINK, SPEED_APP, SPEED_BUILD};
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -145,7 +145,7 @@ fn body(
 }
 
 pub(crate) fn run(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     rcfg: &RepoConfig,
     job: &str,
@@ -215,7 +215,7 @@ fn collect_measurements(
     })
 }
 
-fn open_job_issue(svc: &DroverService, repo: &str, job: &str) -> Result<Option<u64>> {
+fn open_job_issue(svc: &impl ServiceApi, repo: &str, job: &str) -> Result<Option<u64>> {
     svc.with_store_ro(|s| -> Result<Option<u64>> {
         let Some(n) = store::last_job_issue(s, repo, job)? else {
             return Ok(None);
@@ -225,7 +225,7 @@ fn open_job_issue(svc: &DroverService, repo: &str, job: &str) -> Result<Option<u
 }
 
 fn slipped_prs_for(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     rows: &[(Measured, Step, Option<store::Held>)],
 ) -> Result<Vec<u64>> {
@@ -240,7 +240,7 @@ fn slipped_prs_for(
 }
 
 pub(crate) fn run_with(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     rcfg: &RepoConfig,
     job: &str,
@@ -325,7 +325,7 @@ pub struct JobLine {
 }
 
 /// Every built-in or configured `ratchet = true` job of `repo` with its skip line or held values.
-pub fn ls(svc: &DroverService, repo: &str) -> Result<Vec<JobLine>> {
+pub fn ls(svc: &impl ServiceApi, repo: &str) -> Result<Vec<JobLine>> {
     let cfg = svc.config_snapshot()?;
     let rcfg = cfg.repo(repo)?;
     let jobs = all_ratchet_jobs(rcfg);
@@ -446,7 +446,7 @@ pub(crate) fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: 
 
 /// Measure `job`'s metrics (or just `metric`) for `repo` in checkout `dir`: the lane's own before/after, filtering `bug-tests` against merged bug/`repro` issues in drover's event log. Records nothing.
 pub fn measure_for_repo(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     dir: &Path,
     job: &str,

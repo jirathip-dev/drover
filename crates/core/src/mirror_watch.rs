@@ -7,7 +7,7 @@ pub use crate::git::github_slug;
 use crate::git::{bare_branch_sha, resolve_mirror_branches};
 use crate::model::EventRecord;
 use crate::process::run_capture;
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -302,8 +302,8 @@ fn release_baseline(events: &[EventRecord], slug: &str) -> Option<BTreeSet<Strin
         })
 }
 
-struct Pass<'a> {
-    svc: &'a DroverService,
+struct Pass<'a, S> {
+    svc: &'a S,
     gh: &'a dyn GhRunner,
     repo: &'a str,
     paused: bool,
@@ -314,7 +314,7 @@ struct Pass<'a> {
     reports: Vec<MirrorWatchReport>,
 }
 
-impl Pass<'_> {
+impl<S: ServiceApi> Pass<'_, S> {
     fn report(&mut self, slug: &str, kind: &str, target: &str, status: &str, detail: String) {
         self.reports.push(MirrorWatchReport {
             repo: self.repo.to_string(),
@@ -858,7 +858,7 @@ pub(crate) fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
 
 /// One watch pass over every GitHub mirror of one or all repos: CI watches, release publishing, then issue intake. Callers outside tests hold [`pass_lock`] for the duration.
 pub fn watch_mirrors(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     gh: &dyn GhRunner,
     repo: Option<&str>,
     actor: &str,

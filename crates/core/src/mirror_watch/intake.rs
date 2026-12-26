@@ -6,7 +6,7 @@ use crate::db::Store;
 use crate::git::{resolve_mirror_branches, valid_oid};
 use crate::model::events::{BUNDLE_CLOSED_EVENT, INTAKE_ASK_KIND, INTAKE_WITHHELD};
 use crate::model::{resolve_ask_choice, AskRecord, EventRecord};
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -260,7 +260,7 @@ fn check_outgoing(rcfg: &RepoConfig, comment: &str) -> Result<()> {
     Ok(())
 }
 
-impl Pass<'_> {
+impl<S: ServiceApi> Pass<'_, S> {
     pub(super) fn intake(&mut self, rcfg: &RepoConfig, m: &MirrorConfig, slug: &str) {
         let mirror = slug.to_ascii_lowercase();
         let steps = [
@@ -538,30 +538,27 @@ pub fn withhold(value: &mut Value) {
     }
 }
 
-impl DroverService {
-    /// Fails when only the owner may answer ask `id`, as for issues from the GitHub mirror.
-    pub fn check_agent_may_answer(&self, id: &str) -> Result<()> {
-        let ask = self.with_read_store(|s| s.get_ask(id))?;
-        ensure!(
-            ask.is_none_or(|a| a.kind != INTAKE_ASK_KIND),
-            "ask `{id}` is about text from outside, so only the owner may answer it"
-        );
-        Ok(())
-    }
+pub fn check_agent_may_answer(svc: &impl ServiceApi, id: &str) -> Result<()> {
+    let ask = svc.with_read_store(|s| s.get_ask(id))?;
+    ensure!(
+        ask.is_none_or(|a| a.kind != INTAKE_ASK_KIND),
+        "ask `{id}` is about text from outside, so only the owner may answer it"
+    );
+    Ok(())
+}
 
-    pub(crate) fn check_intake_choice(&self, id: &str, choice: &str) -> Result<()> {
-        let Some(ask) = self
-            .with_read_store(|s| s.get_ask(id))?
-            .filter(|a| a.kind == INTAKE_ASK_KIND)
-        else {
-            return Ok(());
-        };
-        let answer = resolve_ask_choice(&ask.options, choice);
-        ensure!(
-            ask.options.iter().any(|o| o.eq_ignore_ascii_case(answer.trim())),
-            "answer ask `{id}` with one of: {}",
-            ask.options.join(", ")
-        );
-        Ok(())
-    }
+pub(crate) fn check_choice(svc: &impl ServiceApi, id: &str, choice: &str) -> Result<()> {
+    let Some(ask) = svc
+        .with_read_store(|s| s.get_ask(id))?
+        .filter(|a| a.kind == INTAKE_ASK_KIND)
+    else {
+        return Ok(());
+    };
+    let answer = resolve_ask_choice(&ask.options, choice);
+    ensure!(
+        ask.options.iter().any(|o| o.eq_ignore_ascii_case(answer.trim())),
+        "answer ask `{id}` with one of: {}",
+        ask.options.join(", ")
+    );
+    Ok(())
 }

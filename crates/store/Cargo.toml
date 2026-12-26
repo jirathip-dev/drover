@@ -1,6 +1,6 @@
 [package]
 name = "drover-store"
-description = "Drover's SQLite database and the record types it saves"
+description = "Drover's SQLite database, the record types it saves and the service calls its users may make"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

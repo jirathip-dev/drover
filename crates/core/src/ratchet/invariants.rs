@@ -7,7 +7,7 @@ use super::store::{self, LawApproval};
 use crate::db::{Store, StoreAccess};
 use crate::model::notes::short_digest;
 use crate::model::AskRecord;
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
@@ -356,7 +356,7 @@ pub(crate) fn merge_law_refusal(store: &Store, repo: &str, issue: u64, head_sha:
     }
 }
 
-fn reopen_unrecognized_law_ask(svc: &DroverService, ask: &AskRecord, issue: u64, digest: &str, actor: &str) {
+fn reopen_unrecognized_law_ask(svc: &impl ServiceApi, ask: &AskRecord, issue: u64, digest: &str, actor: &str) {
     let options = vec![LAW_APPROVE_OPTION.to_string(), LAW_REJECT_OPTION.to_string()];
     let reopened = svc.with_store(|s| {
         if store::law_approval(s, &ask.repo, issue, digest)? != LawApproval::None
@@ -426,7 +426,7 @@ fn record_law_ask_decision(
     Ok(head)
 }
 
-pub(crate) fn apply_law_ask_answer(svc: &DroverService, ask: &AskRecord, actor: &str) {
+pub(crate) fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue), Some(answer), Some(digest)) = (
         ask.issue,
         ask.answer.as_deref().map(str::trim),

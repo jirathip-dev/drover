@@ -5,7 +5,7 @@ use crate::config::{Config, RepoConfig};
 use crate::db::outbound::{Delivery, MirrorTip};
 use crate::db::Store;
 use crate::git::bare_branch_sha;
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -38,8 +38,8 @@ pub(super) fn verified(checks: &Value, repo: &str, sha: &str, passed: bool) -> b
         && row.get("state") == Some(&json!(if passed { "pass" } else { "fail" }))
 }
 
-struct Worker<'a> {
-    svc: &'a DroverService,
+struct Worker<'a, S> {
+    svc: &'a S,
     config: &'a Arc<Config>,
     name: &'a str,
     cfg: &'a RepoConfig,
@@ -47,7 +47,7 @@ struct Worker<'a> {
     remote: Remote<'a>,
 }
 
-impl Worker<'_> {
+impl<S: ServiceApi> Worker<'_, S> {
     fn destination(&self, linux: Option<&Linux>) -> Result<String> {
         let route = self.remote.route;
         Ok(serde_json::to_string(&(
@@ -177,49 +177,47 @@ impl Worker<'_> {
     }
 }
 
-impl DroverService {
-    pub fn deliver_outbound_ci(&self) -> Result<()> {
-        self.outbound_pass(&Local, &Cli)
-    }
+pub(crate) fn deliver(svc: &impl ServiceApi) -> Result<()> {
+    outbound_pass(svc, &Local, &Cli)
+}
 
-    pub(super) fn outbound_pass(&self, local: &dyn Evidence, transport: &dyn Transport) -> Result<()> {
-        let (config, schedule) = self.scheduling_snapshot()?;
-        let targets = schedule.outbound_ci.targets(&config, None, |cfg| {
-            !cfg.paused && cfg.outbound_ci.as_ref().is_some_and(|r| r.enabled)
-        })?;
-        let mut failed = false;
-        for name in targets {
-            if self.with_read_store(|s| s.outbound_deferred(&name, Store::now_ts()))? {
-                continue;
-            }
-            let cfg = config.repo(&name)?;
-            let route: &Route = cfg.outbound_ci.as_ref().context("missing outbound route")?;
-            route.validate(cfg)?;
-            let remote = Remote {
-                route,
-                transport,
-                branch: &cfg.integration,
-            };
-            let worker = Worker {
-                svc: self,
-                config: &config,
-                name: &name,
-                cfg,
-                local,
-                remote,
-            };
-            if worker.run().is_err() {
-                failed = true;
-                self.append_event(
-                    &name,
-                    None,
-                    "outbound-ci-deferred",
-                    "daemon",
-                    &json!({"provider":route.provider,"cooldown_secs":300}),
-                )?;
-            }
+pub(super) fn outbound_pass(svc: &impl ServiceApi, local: &dyn Evidence, transport: &dyn Transport) -> Result<()> {
+    let (config, schedule) = svc.scheduling_snapshot()?;
+    let targets = schedule.outbound_ci.targets(&config, None, |cfg| {
+        !cfg.paused && cfg.outbound_ci.as_ref().is_some_and(|r| r.enabled)
+    })?;
+    let mut failed = false;
+    for name in targets {
+        if svc.with_read_store(|s| s.outbound_deferred(&name, Store::now_ts()))? {
+            continue;
         }
-        ensure!(!failed, "outbound delivery needs attention");
-        Ok(())
+        let cfg = config.repo(&name)?;
+        let route: &Route = cfg.outbound_ci.as_ref().context("missing outbound route")?;
+        route.validate(cfg)?;
+        let remote = Remote {
+            route,
+            transport,
+            branch: &cfg.integration,
+        };
+        let worker = Worker {
+            svc,
+            config: &config,
+            name: &name,
+            cfg,
+            local,
+            remote,
+        };
+        if worker.run().is_err() {
+            failed = true;
+            svc.append_event(
+                &name,
+                None,
+                "outbound-ci-deferred",
+                "daemon",
+                &json!({"provider":route.provider,"cooldown_secs":300}),
+            )?;
+        }
     }
+    ensure!(!failed, "outbound delivery needs attention");
+    Ok(())
 }

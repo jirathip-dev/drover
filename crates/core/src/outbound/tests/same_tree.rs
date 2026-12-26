@@ -6,7 +6,7 @@ use crate::git::bare_branch_sha;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, IssueStage};
-use crate::outbound::worker::Evidence;
+use crate::outbound::worker::{outbound_pass, Evidence};
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
@@ -179,7 +179,7 @@ impl Lab {
         assert_eq!(self.events(EVIDENCE)?, Vec::<EventRecord>::new());
         mirror(self.svc()?, &m.commit, true)?;
         let script = Script::new([tip(&m.commit)]);
-        self.svc()?.outbound_pass(&bare("pass"), &script)?;
+        outbound_pass(self.svc()?, &bare("pass"), &script)?;
         assert_eq!((script.replies.borrow().len(), script.posts.borrow().len()), (1, 0));
         Ok(())
     }
@@ -220,10 +220,10 @@ fn identical_files_publish_one_fixed_status_on_the_merge_commit() -> Result<()> 
     mirror(lab.svc()?, &m.commit, true)?;
     let script = Script::new([tip(&m.commit), accepted(2, "success")]);
     let local = bare("pass");
-    lab.svc()?.outbound_pass(&local, &script)?;
-    lab.svc()?.outbound_pass(&local, &script)?;
+    outbound_pass(lab.svc()?, &local, &script)?;
+    outbound_pass(lab.svc()?, &local, &script)?;
     lab.check(m.issue, m.pr, &m.head, "checks-pass")?;
-    lab.svc()?.outbound_pass(&local, &script)?;
+    outbound_pass(lab.svc()?, &local, &script)?;
     let posts = script.posts.borrow();
     let [(_, path, body)] = posts.as_slice() else {
         anyhow::bail!("expected one status")
@@ -278,13 +278,13 @@ fn a_later_red_result_replaces_the_pass_and_never_turns_green() -> Result<()> {
         mirror(lab.svc()?, &m.commit, true)?;
         if published {
             let script = Script::new([tip(&m.commit), accepted(2, "success")]);
-            lab.svc()?.outbound_pass(&bare("pass"), &script)?;
+            outbound_pass(lab.svc()?, &bare("pass"), &script)?;
             assert_eq!(script.posts.borrow().len(), 1);
         }
         lab.check(m.issue, m.pr, &m.head, "checks-fail")?;
         let script = Script::new([tip(&m.commit), accepted(3, "failure")]);
-        lab.svc()?.outbound_pass(&bare("fail"), &script)?;
-        lab.svc()?.outbound_pass(&bare("fail"), &script)?;
+        outbound_pass(lab.svc()?, &bare("fail"), &script)?;
+        outbound_pass(lab.svc()?, &bare("fail"), &script)?;
         let posts = script.posts.borrow();
         let bodies = posts.iter().map(|(_, _, body)| body.clone()).collect::<Vec<_>>();
         assert_eq!(bodies, vec![status("failure", FAILED, &m)?]);
@@ -306,7 +306,7 @@ fn a_check_of_the_merge_commit_itself_wins() -> Result<()> {
     )?;
     let script = Script::new([tip(&m.commit), accepted(2, "failure")]);
     let local = bare("fail");
-    lab.svc()?.outbound_pass(&local, &script)?;
+    outbound_pass(lab.svc()?, &local, &script)?;
     let posts = script.posts.borrow();
     let (_, _, body) = posts.first().context("status")?;
     assert_eq!(body.get("description"), Some(&json!("Verified checks failed")));
@@ -320,7 +320,7 @@ fn the_forge_must_still_hold_the_pass_for_the_checked_head() -> Result<()> {
     let m = lab.merged()?;
     mirror(lab.svc()?, &m.commit, true)?;
     let script = Script::new([tip(&m.commit)]);
-    assert!(lab.svc()?.outbound_pass(&bare("fail"), &script).is_err());
+    assert!(outbound_pass(lab.svc()?, &bare("fail"), &script).is_err());
     assert!(script.posts.borrow().is_empty());
     Ok(())
 }
@@ -333,10 +333,10 @@ fn a_batched_push_publishes_only_the_tip() -> Result<()> {
     assert_eq!(lab.events(EVIDENCE)?.len(), 2);
     let script = Script::new([tip(&second.commit), accepted(2, "success")]);
     mirror(lab.svc()?, &first.commit, true)?;
-    lab.svc()?.outbound_pass(&bare("pass"), &script)?;
+    outbound_pass(lab.svc()?, &bare("pass"), &script)?;
     assert!(script.posts.borrow().is_empty());
     mirror(lab.svc()?, &second.commit, true)?;
-    lab.svc()?.outbound_pass(&bare("pass"), &script)?;
+    outbound_pass(lab.svc()?, &bare("pass"), &script)?;
     let posts = script.posts.borrow();
     let paths = posts.iter().map(|(_, path, _)| path.clone()).collect::<Vec<_>>();
     assert_eq!(paths, vec![format!("repos/example/demo/statuses/{}", second.commit)]);
@@ -355,9 +355,9 @@ fn a_restart_between_merge_and_delivery_loses_nothing() -> Result<()> {
     lab.restart()?;
     mirror(lab.svc()?, &m.commit, true)?;
     let script = Script::new([tip(&m.commit), accepted(2, "success")]);
-    lab.svc()?.outbound_pass(&bare("pass"), &script)?;
+    outbound_pass(lab.svc()?, &bare("pass"), &script)?;
     lab.restart()?;
-    lab.svc()?.outbound_pass(&bare("pass"), &script)?;
+    outbound_pass(lab.svc()?, &bare("pass"), &script)?;
     assert_eq!((lab.events(EVIDENCE)?.len(), script.posts.borrow().len()), (1, 1));
     Ok(())
 }

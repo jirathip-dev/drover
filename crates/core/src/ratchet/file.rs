@@ -2,7 +2,7 @@ use super::share::{place, Goal, Share};
 use super::store;
 use crate::jobs::{BUG_TESTS, INVARIANTS, SHRINK};
 use crate::model::AskRecord;
-use crate::service::DroverService;
+use crate::service_api::ServiceApi;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::json;
@@ -48,7 +48,7 @@ pub struct RemovalFiled {
     pub ask_id: String,
 }
 
-fn require_ratchet_job_issue(svc: &DroverService, repo: &str, from: u64) -> Result<String> {
+fn require_ratchet_job_issue(svc: &impl ServiceApi, repo: &str, from: u64) -> Result<String> {
     let (job, terminal) = svc.with_store_ro(|s| -> Result<(Option<String>, bool)> {
         let job = store::job_of_issue(s, repo, from)?.map(|(j, _)| j);
         let terminal = s.queue_get(repo, from)?.is_some_and(|e| e.stage.is_terminal());
@@ -70,7 +70,7 @@ fn require_ratchet_job_issue(svc: &DroverService, repo: &str, from: u64) -> Resu
 
 /// File idea `title` from ratchet job issue `from` on `repo`.
 pub fn file_idea(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     from: u64,
     share: &str,
@@ -122,7 +122,7 @@ pub fn file_idea(
 
 /// File a broken-law or bug counterexample from an open `bug-tests` or `invariants` job issue on `repo`, queued on top with `bug` and `repro` labels (no owner card). Refused with `RATCHET_LANE` from any other issue or job.
 pub fn file_counterexample(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     from: u64,
     title: &str,
@@ -175,7 +175,7 @@ fn proposal_title(raw: &str) -> String {
 
 /// File a feature-removal proposal from `shrink` issue `from` on `repo`: an unqueued `proposal:` issue plus one owner ask (`[queue it] [keep it]`). Refused with `RATCHET_LANE` from any non-`shrink` job issue.
 pub fn file_removal(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     from: u64,
     title: &str,
@@ -215,7 +215,7 @@ pub fn file_removal(
     })
 }
 
-pub(crate) fn apply_removal_ask_answer(svc: &DroverService, ask: &AskRecord, actor: &str) {
+pub(crate) fn apply_removal_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue_n), Some(answer)) = (ask.issue, ask.answer.as_deref().map(str::trim)) else {
         return;
     };
@@ -238,7 +238,7 @@ pub(crate) fn apply_removal_ask_answer(svc: &DroverService, ask: &AskRecord, act
 }
 
 fn log_removal_ask_error(
-    svc: &DroverService,
+    svc: &impl ServiceApi,
     repo: &str,
     issue: u64,
     ask_id: &str,

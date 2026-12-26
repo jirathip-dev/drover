@@ -1,5 +1,6 @@
 use super::provider::{Remote, ResultState, Transport};
-use super::worker::{verified, Evidence};
+use super::snapshot::check_snapshot_at;
+use super::worker::{outbound_pass, verified, Evidence};
 use super::*;
 use crate::config::outbound::{Linux, Provider, Route};
 use crate::config::{Config, MirrorConfig, ProviderKind, RepoConfig};
@@ -149,7 +150,7 @@ fn disabled_and_paused_never_contact_either_forge() -> Result<()> {
         let s = open(config(cfg))?;
         gate(&s, SHA, true)?;
         mirror(&s, SHA, true)?;
-        s.outbound_pass(&Source(SHA, "pass"), &Script::default())?;
+        outbound_pass(&s, &Source(SHA, "pass"), &Script::default())?;
     }
     let r: Route = serde_json::from_value(json!({"provider":"github","project":"example/demo"}))?;
     assert!(!r.enabled && r.linux.is_none() && !r.publish_checks);
@@ -224,17 +225,17 @@ fn no_status_for_squash_missing_mirror_old_tip_or_unscanned_push() -> Result<()>
     let script = Script::new([tip(OTHER)]);
     let src = Source(SHA, "pass");
     gate(&s, OTHER, true)?;
-    s.outbound_pass(&src, &script)?;
+    outbound_pass(&s, &src, &script)?;
     mirror(&s, SHA, true)?;
-    s.outbound_pass(&src, &script)?;
+    outbound_pass(&s, &src, &script)?;
     gate(&s, SHA, true)?;
     mirror(&s, SHA, false)?;
-    s.outbound_pass(&src, &script)?;
+    outbound_pass(&s, &src, &script)?;
     mirror(&s, OTHER, true)?;
-    s.outbound_pass(&src, &script)?;
+    outbound_pass(&s, &src, &script)?;
     assert_eq!(script.replies.borrow().len(), 1);
     mirror(&s, SHA, true)?;
-    assert!(s.outbound_pass(&src, &script).is_err());
+    assert!(outbound_pass(&s, &src, &script).is_err());
     assert!(script.replies.borrow().is_empty());
     assert!(script.posts.borrow().is_empty());
     Ok(())
@@ -246,7 +247,7 @@ fn requires_anvil_evidence_for_same_repository_and_head() -> Result<()> {
     mirror(&s, SHA, true)?;
     gate(&s, SHA, true)?;
     let script = Script::new([tip(SHA)]);
-    assert!(s.outbound_pass(&Source(SHA, "fail"), &script).is_err());
+    assert!(outbound_pass(&s, &Source(SHA, "fail"), &script).is_err());
     assert!(script.posts.borrow().is_empty());
     assert!(!verified(&checks(SHA, "pending"), "demo", SHA, true));
     assert!(!verified(&checks(OTHER, "pass"), "demo", SHA, true));
@@ -272,11 +273,11 @@ fn publishes_minimal_result_once_and_allows_later_failure() -> Result<()> {
         tip(SHA),
         json!({"id":3,"state":"failure","context":"drover/checks"}),
     ]);
-    s.outbound_pass(&Source(SHA, "pass"), &script)?;
+    outbound_pass(&s, &Source(SHA, "pass"), &script)?;
     gate(&s, SHA, true)?;
-    s.outbound_pass(&Source(SHA, "pass"), &script)?;
+    outbound_pass(&s, &Source(SHA, "pass"), &script)?;
     gate(&s, SHA, false)?;
-    s.outbound_pass(&Source(SHA, "fail"), &script)?;
+    outbound_pass(&s, &Source(SHA, "fail"), &script)?;
     let posts = script.posts.borrow();
     let [(_, path, first), (_, _, second)] = posts.as_slice() else {
         anyhow::bail!("expected exactly two changes")
@@ -300,8 +301,8 @@ fn missing_acknowledgement_never_replays_any_post() -> Result<()> {
         mirror(&s, SHA, true)?;
         gate(&s, SHA, true)?;
         let tr = Script::new([tip(SHA), json!({}), tip(SHA), json!({"id":4,"workflow_run_id":7})]);
-        assert!(s.outbound_pass(&Source(SHA, "pass"), &tr).is_err());
-        s.outbound_pass(&Source(SHA, "pass"), &tr)?;
+        assert!(outbound_pass(&s, &Source(SHA, "pass"), &tr).is_err());
+        outbound_pass(&s, &Source(SHA, "pass"), &tr)?;
         assert!(s.with_read_store(|db| db.outbound_deferred("demo", Store::now_ts()))?);
         assert!(!s.with_read_store(|db| db.outbound_deferred("demo", Store::now_ts() + 301))?);
         assert_eq!(tr.posts.borrow().len(), 1);
@@ -361,12 +362,12 @@ fn still_observes_started_run_after_the_mirror_moves_and_never_awards_merge_cred
     })?;
     mirror(&s, SHA, true)?;
     let tr = Script::new([tip(SHA), json!({"workflow_run_id":8}), run(SHA), jobs("success")]);
-    s.outbound_pass(&Source(SHA, "pass"), &tr)?;
+    outbound_pass(&s, &Source(SHA, "pass"), &tr)?;
     let active = s.with_read_store(|db| db.active_linux("demo"))?.context("pending")?;
     assert_eq!(active.1, Some(8));
     mirror(&s, OTHER, true)?;
-    s.outbound_pass(&Source(OTHER, "pass"), &tr)?;
-    s.outbound_pass(&Source(OTHER, "pass"), &tr)?;
+    outbound_pass(&s, &Source(OTHER, "pass"), &tr)?;
+    outbound_pass(&s, &Source(OTHER, "pass"), &tr)?;
     assert!(s.with_read_store(|db| db.active_linux("demo"))?.is_none());
     assert!(s.with_read_store(|db| db.checked_event("demo", SHA))?.is_none());
     let events = s.with_read_store(|db| db.events_of_kinds("demo", &["outbound-ci"]))?;
@@ -453,8 +454,8 @@ fn github_outage_cools_only_its_route_while_azure_finishes_once() -> Result<()> 
     )?;
     let outage = Outage::default();
     let local = Source(SHA, "pass");
-    assert!(svc.outbound_pass(&local, &outage).is_err());
-    svc.outbound_pass(&local, &outage)?;
+    assert!(outbound_pass(&svc, &local, &outage).is_err());
+    outbound_pass(&svc, &local, &outage)?;
     assert_eq!((outage.github.get(), outage.azure.get()), (1, 1));
     Ok(())
 }
@@ -521,7 +522,7 @@ fn a_route_disabled_during_ref_lookup_cannot_send_a_status() -> Result<()> {
     let svc = service(route())?;
     gate(&svc, SHA, true)?;
     mirror(&svc, SHA, true)?;
-    svc.outbound_pass(&Source(SHA, "pass"), &Disable(&svc))?;
+    outbound_pass(&svc, &Source(SHA, "pass"), &Disable(&svc))?;
     assert!(!svc
         .recent_events(Some("demo"), 10)?
         .iter()
@@ -630,7 +631,8 @@ fn scheduler_and_queue_writes_finish_while_status_post_is_blocked() -> Result<()
     let (entered, wait) = mpsc::channel();
     let (release, hold) = mpsc::channel();
     let worker = Arc::clone(&svc);
-    let thread = std::thread::spawn(move || worker.outbound_pass(&Source(SHA, "pass"), &Blocked(entered, hold)));
+    let thread =
+        std::thread::spawn(move || outbound_pass(worker.as_ref(), &Source(SHA, "pass"), &Blocked(entered, hold)));
     wait.recv_timeout(Duration::from_secs(5))?;
     svc.append_event("demo", None, "other", "daemon", &json!({}))?;
     assert_eq!(svc.drive_now(Some("demo"), "test")?.len(), 1);
@@ -655,7 +657,7 @@ fn change_of_local_head_during_remote_lookup_cancels_publication() -> Result<()>
     gate(&svc, SHA, true)?;
     mirror(&svc, SHA, true)?;
     let tr = Script::new([tip(SHA)]);
-    svc.outbound_pass(&Moved(Cell::new(false)), &tr)?;
+    outbound_pass(&svc, &Moved(Cell::new(false)), &tr)?;
     assert!(tr.posts.borrow().is_empty());
     Ok(())
 }
@@ -700,7 +702,7 @@ fn confirmed_forge_mismatch_invalidates_the_receipt_without_posting() -> Result<
     gate(&s, SHA, true)?;
     mirror(&s, SHA, true)?;
     let script = Script::new([tip(OTHER)]);
-    assert!(s.outbound_pass(&Source(SHA, "pass"), &script).is_err());
+    assert!(outbound_pass(&s, &Source(SHA, "pass"), &script).is_err());
     assert!(script.posts.borrow().is_empty());
     assert_eq!(receipt(&s, true, Store::now_ts())?, None);
     assert_eq!(
@@ -853,13 +855,13 @@ fn azure_pipeline_bound_to_another_repository_is_never_dispatched() -> Result<()
     ] {
         let s = azure_pilot()?;
         let script = Script::new([refs.clone(), source.clone(), definition]);
-        assert!(s.outbound_pass(&Source(SHA, "pass"), &script).is_err());
+        assert!(outbound_pass(&s, &Source(SHA, "pass"), &script).is_err());
         assert!(script.posts.borrow().is_empty());
         assert!(s.with_read_store(|db| db.active_linux("demo"))?.is_none());
     }
     let s = azure_pilot()?;
     let script = Script::new([refs, source, bound("repo-guid", "demo"), json!({"id":13})]);
-    s.outbound_pass(&Source(SHA, "pass"), &script)?;
+    outbound_pass(&s, &Source(SHA, "pass"), &script)?;
     let posts = script.posts.borrow();
     let [(Provider::Azure, path, _)] = posts.as_slice() else {
         anyhow::bail!("expected one dispatch")
@@ -892,10 +894,10 @@ fn snapshot_receipt_needs_the_local_command_and_matching_anvil_result() -> Resul
         &json!({"head_sha":SHA,"passed":true}),
     )?;
     let script = Script::new([tip(SHA)]);
-    s.outbound_pass(&Source(SHA, "pass"), &script)?;
+    outbound_pass(&s, &Source(SHA, "pass"), &script)?;
     assert_eq!(script.replies.borrow().len(), 1);
     s.append_event("demo", None, "outbound-snapshot", "cli", &proof)?;
-    assert!(s.outbound_pass(&Source(SHA, "fail"), &script).is_err());
+    assert!(outbound_pass(&s, &Source(SHA, "fail"), &script).is_err());
     assert_eq!(script.posts.borrow().len(), 0);
     Ok(())
 }
@@ -1004,7 +1006,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
         fn check(&self, svc: &DroverService, tag: &str) -> Result<()> {
             let path = self.tmp.0.join("body");
             fs::write(&path, tag)?;
-            svc.check_snapshot_at("demo", &self.head, &self.main, &path, &self.root)
+            check_snapshot_at(svc, "demo", &self.head, &self.main, &path, &self.root)
         }
     }
 
@@ -1024,8 +1026,8 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
             json!({"id":7,"state":"success","context":"drover/checks"}),
         ]);
         mirror(&s, &f.head, true)?;
-        s.outbound_pass(&Source(&f.head, "pass"), &script)?;
-        s.outbound_pass(&Source(&f.head, "pass"), &script)?;
+        outbound_pass(&s, &Source(&f.head, "pass"), &script)?;
+        outbound_pass(&s, &Source(&f.head, "pass"), &script)?;
         assert_eq!(script.posts.borrow().len(), 1);
         assert!(f.check(&s, "fail").is_err());
         assert!(s

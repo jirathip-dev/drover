@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+mod api;
 mod apns;
 pub(crate) mod ci;
 mod maintenance;
@@ -1657,7 +1658,7 @@ impl DroverService {
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
-        self.check_intake_choice(id, choice)?;
+        crate::mirror_watch::intake::check_choice(self, id, choice)?;
         let adopted_pr = self.validate_pr_adopt_ask_choice(id, choice)?;
         let ask = self.with_store_projected(|s| {
             let (ask, updated_queue, events) = s.answer_ask_with_pr_delta(id, choice, actor, adopted_pr.as_ref())?;
