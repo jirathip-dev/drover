@@ -1,19 +1,20 @@
 mod form;
 mod land;
+mod merging;
 
 use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
 pub(crate) use crate::worktree::batch_tree::{BatchTree, CheckRun, DIR};
 pub(crate) use form::Pool;
+pub(crate) use merging::MERGING;
+use merging::{clock, Seen};
 
 use super::checks::{gate_invocation, record_failure, Reservation, Work};
 use super::fix_check::Report;
-use super::stuck_merge::UNCONFIRMED_SECS;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
 use crate::check_runner::Runner;
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
-use crate::host::MergeDeferred;
 use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, HostPr, IssueStage, QueueEntry};
 use crate::process::{is_timeout, Clock, TimedOut};
 use crate::ratchet::check::{run_guards, run_with_access, Lab, Pr};
@@ -61,7 +62,6 @@ pub fn show(store: &Store, batch: &Batch, note: &str) -> Result<()> {
         let text = batch.wait_text(m.issue, note);
         save_member(store, &batch.repo, m.issue, |e| {
             if !matches!(e.stage, IssueStage::Parked | IssueStage::WaitingAsk) {
-                e.stage = IssueStage::Checking;
                 e.waiting = Some(text);
             }
             let old = e.workflow.batch.take();
@@ -300,7 +300,7 @@ impl BatchCheck {
                         ("batch-checks-fail", "tail", json!(tail))
                     }
                     Verdict::HostError(why) => {
-                        host_error(&mut batch, &why, 0, s)?;
+                        host_error(&mut batch, &why, s)?;
                         ("batch-error", "error", json!(why))
                     }
                 };
@@ -426,11 +426,9 @@ fn settled_check(batch: &mut Batch, store: &Store) -> Result<()> {
     show(store, batch, "checks finished")
 }
 
-fn host_error(batch: &mut Batch, why: &str, least_secs: i64, store: &Store) -> Result<()> {
+fn host_error(batch: &mut Batch, why: &str, store: &Store) -> Result<()> {
     batch.errors = batch.errors.saturating_add(1);
-    let backoff = RETRY_SECS
-        .saturating_mul(1_i64 << batch.errors.saturating_sub(1).min(6))
-        .max(least_secs);
+    let backoff = RETRY_SECS.saturating_mul(1_i64 << batch.errors.saturating_sub(1).min(6));
     batch.retry_at = Store::now_ts().saturating_add(backoff);
     let why = one_line(why);
     let note = format!(
@@ -553,7 +551,7 @@ impl BatchCtx<'_> {
         report: &mut DriveReport,
     ) -> Result<Admit> {
         let lead = batch.members.first().is_some_and(|m| m.issue == issue);
-        let due = batch.phase == Phase::Checking && matches!(batch.step(), Step::Check(_)) && !batch.paused();
+        let due = batch.phase == Phase::Checking && matches!(batch.step(), Step::Check(_)) && !batch.paused_at(clock());
         if !lead || !due {
             return Ok(Admit::Wait);
         }
@@ -682,23 +680,6 @@ impl BatchCtx<'_> {
         })
     }
 
-    pub(super) fn host_trouble(&self, batch: &Batch, error: &anyhow::Error) -> Result<()> {
-        let why = self.cfg().scrub(&format!("{error:#}"));
-        let least_secs = if error.is::<MergeDeferred>() {
-            UNCONFIRMED_SECS
-        } else {
-            0
-        };
-        self.tx(|s| {
-            let Some(mut fresh) = s.batch_get(self.repo(), &batch.id)?.filter(Batch::active) else {
-                return Ok(());
-            };
-            host_error(&mut fresh, &why, least_secs, s)?;
-            s.batch_put(&fresh)?;
-            self.event(s, None, "batch-error", &json!({"batch": batch.id, "error": why}))
-        })
-    }
-
     fn blame(&self, batch: &mut Batch, index: usize, report: &mut DriveReport) -> Result<()> {
         let Some(culprit) = batch.members.get(index).cloned() else {
             anyhow::bail!("batch {} has no member {index}", batch.id);
@@ -788,18 +769,19 @@ impl BatchCtx<'_> {
     }
 
     pub(super) fn advance(&self, running: &[Reservation], report: &mut DriveReport) -> Result<bool> {
-        let batches = self.lane.store.with(|s| s.batches(self.repo()))?;
+        let (now, batches) = (clock(), self.with_integration()?);
         let any = !batches.is_empty();
         for mut batch in batches {
-            let counted = !batch.paused() && !running.iter().any(|r| r.runs_batch(self.repo(), &batch));
-            if let Err(err) = self.advance_one(&mut batch, report) {
+            let due = !batch.paused_at(now);
+            let checking = running.iter().any(|r| r.runs_batch(self.repo(), &batch));
+            if let Err(err) = self.advance_one(&mut batch, due, report) {
                 let why = self.cfg().scrub(&format!("{err:#}"));
                 report.actions.push(format!(
                     "{}: batch {} waits for the next tick: {why}",
                     self.repo(),
                     batch.id
                 ));
-                if counted && batch.active() {
+                if due && (!checking || batch.merge_sent.is_some()) && batch.active() {
                     self.host_trouble(&batch, &err)?;
                 }
             }
@@ -807,19 +789,20 @@ impl BatchCtx<'_> {
         Ok(any)
     }
 
-    fn advance_one(&self, batch: &mut Batch, report: &mut DriveReport) -> Result<()> {
+    fn advance_one(&self, batch: &mut Batch, due: bool, report: &mut DriveReport) -> Result<()> {
         match batch.phase {
             Phase::Settling => return self.settle(batch, report),
             Phase::Dropped => return self.retire(batch, report),
             Phase::Checking | Phase::Landing => {}
         }
+        if let Some(sent) = batch.merge_sent {
+            return self.await_merge(batch, sent, due, report);
+        }
         let spent = batch.errors >= MAX_ERRORS;
         if let Some(n) = batch.pr {
-            match self.host.get_pr(n) {
-                Ok(pr) if pr.state.eq_ignore_ascii_case("merged") => return self.landed(batch, n, report),
-                Ok(pr) if !pr.state.eq_ignore_ascii_case("open") => {
-                    return self.dissolve(batch, &format!("batch PR #{n} was closed"), true, report);
-                }
+            match self.batch_pr_now(batch, n) {
+                Ok(Seen::Landed) => return self.landed(batch, n, report),
+                Ok(Seen::Gone(why)) => return self.dissolve(batch, &why, true, report),
                 Err(err) if !spent => return Err(err),
                 _ => {}
             }
@@ -834,7 +817,7 @@ impl BatchCtx<'_> {
         if let Some(why) = self.stale(batch)? {
             return self.dissolve(batch, &why, false, report);
         }
-        if batch.paused() {
+        if !due {
             return Ok(());
         }
         match batch.step() {
@@ -850,3 +833,6 @@ impl BatchCtx<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

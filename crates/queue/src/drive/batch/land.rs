@@ -1,9 +1,10 @@
+use super::merging::{self, Seen};
 use super::{save_member, show, BatchCtx, LANDED_TITLE};
 use crate::db::Store;
 use crate::drive::{attach_issue_labels, follow_through_merge, land_hold_wait_reason, mirror_targets, DriveReport};
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
-use crate::model::{HostPr, IssueStage, PendingMerge};
+use crate::model::{HostPr, IssueStage};
 use crate::records::batch::{Batch, Member, Phase};
 use crate::same_tree;
 use anyhow::{anyhow, ensure, Result};
@@ -50,13 +51,6 @@ impl BatchCtx<'_> {
         if let Some(why) = refusal {
             return Ok(Err(why));
         }
-        let pr = self.host.get_pr(m.pr)?;
-        if !reviewed_target(&pr, m, &self.cfg().integration) {
-            return Ok(Err(format!("changed: PR #{} is not the reviewed one", m.pr)));
-        }
-        if let Some(why) = self.ci_hold(m.issue, &pr)? {
-            return Ok(Err(why));
-        }
         let granted = batch_grant(
             &entry,
             &m.head,
@@ -72,10 +66,35 @@ impl BatchCtx<'_> {
         })
     }
 
+    fn member_pr_changed(&self, m: &Member) -> Result<Option<String>> {
+        let pr = self.host.get_pr(m.pr)?;
+        if !reviewed_target(&pr, m, &self.cfg().integration) {
+            return Ok(Some(format!("changed: PR #{} is not the reviewed one", m.pr)));
+        }
+        self.ci_hold(m.issue, &pr)
+    }
+
+    fn remote_change(&self, batch: &Batch) -> Result<Option<String>> {
+        let mut failed = None;
+        match self.tree()?.base(self.repo(), self.cfg()) {
+            Ok(base) if base != batch.base => return Ok(Some(format!("`{}` moved", self.cfg().integration))),
+            Ok(_) => {}
+            Err(err) => failed = Some(err),
+        }
+        for m in &batch.members {
+            match self.member_pr_changed(m) {
+                Ok(Some(why)) => return Ok(Some(format!("#{} {why}", m.issue))),
+                Ok(None) => {}
+                Err(err) => failed = failed.or(Some(err)),
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
+
     fn grants(&self, batch: &Batch) -> Result<Granted> {
-        let base = self.tree()?.base(self.repo(), self.cfg())?;
-        if base != batch.base {
-            return Ok(Err(format!("`{}` moved", self.cfg().integration)));
+        let (now, then) = (&self.cfg().integration, &batch.integration);
+        if now != then {
+            return Ok(Err(format!("the integration branch is now `{now}`, not `{then}`")));
         }
         let mut last = Err("the batch is empty".to_string());
         for m in &batch.members {
@@ -83,10 +102,10 @@ impl BatchCtx<'_> {
                 .member_grant(batch, m)?
                 .map_err(|why| format!("#{} {why}", m.issue));
             if last.is_err() {
-                break;
+                return Ok(last);
             }
         }
-        Ok(last)
+        Ok(self.remote_change(batch)?.map_or(last, Err))
     }
 
     pub(super) fn stale(&self, batch: &Batch) -> Result<Option<String>> {
@@ -113,18 +132,14 @@ impl BatchCtx<'_> {
         Ok(open.into_iter().find(|p| p.head_branch == branch))
     }
 
-    fn batch_pr(&self, batch: &Batch, branch: &str, head: &str) -> Result<HostPr> {
+    fn batch_pr(&self, batch: &Batch, branch: &str) -> Result<HostPr> {
         let pr = if let Some(pr) = self.open_pr(branch)? {
             pr
         } else {
             let (title, body) = batch.pr_text()?;
             self.host.create_pr(&title, &body, branch, &self.cfg().integration)?
         };
-        ensure!(
-            pr.head_sha == head && pr.base_branch == self.cfg().integration && pr.same_repo,
-            "batch PR #{} is not at the checked head",
-            pr.number
-        );
+        ensure_checked(batch, &pr, pr.number)?;
         Ok(pr)
     }
 
@@ -141,7 +156,7 @@ impl BatchCtx<'_> {
         let head = batch.head(batch.members.len())?.to_string();
         let branch = batch.branch()?;
         self.tree()?.push(self.repo(), self.cfg(), &head, &branch)?;
-        let pr = self.batch_pr(batch, &branch, &head)?;
+        let pr = self.batch_pr(batch, &branch)?;
         batch.pr = Some(pr.number);
         batch.phase = Phase::Landing;
         self.tx(|s| {
@@ -150,29 +165,50 @@ impl BatchCtx<'_> {
         })?;
         self.host
             .post_commit_status(&head, "success", "drover/checks", "batch checks passed")?;
-        self.merge(batch, &pr, report)
+        self.merge(batch, pr.number, report)
     }
 
-    fn merge(&self, batch: &mut Batch, pr: &HostPr, report: &mut DriveReport) -> Result<()> {
+    pub(super) fn merge(&self, batch: &mut Batch, number: u64, report: &mut DriveReport) -> Result<()> {
         let grant = match self.gate(batch)? {
             Gate::Go(grant) => grant,
             Gate::Hold(why) => return self.note(batch, &why),
+            Gate::Stale(why) if batch.merge_sent.is_some() => return self.only_look(batch, number, &why),
             Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
         };
-        let Err(err) = self.host.merge_pr(&PendingMerge::reviewed(pr), &grant) else {
-            return self.landed(batch, pr.number, report);
+        let pr = match self.batch_pr_now(batch, number)? {
+            Seen::Landed => return self.landed(batch, number, report),
+            Seen::Gone(why) => return self.dissolve(batch, &why, true, report),
+            Seen::Open(pr) => pr,
+        };
+        match ensure_checked(batch, &pr, number) {
+            Err(changed) if batch.merge_sent.is_some() => {
+                return self.only_look(batch, number, &changed.to_string());
+            }
+            checked => checked?,
+        }
+        let target = batch.target(number)?;
+        let sent = batch.merge_sent.unwrap_or_else(Store::now_ts);
+        if batch.merge_sent.is_none() {
+            batch.merge_sent = Some(sent);
+            self.tx(|s| s.batch_put(batch))?;
+        } else if merging::overdue(sent) {
+            return self.await_merge(batch, sent, true, report);
+        }
+        let Err(err) = self.host.merge_pr(&target, &grant) else {
+            return self.confirm_merge(batch, number, report);
         };
         if err.is::<MergeDeferred>() {
             return Err(err);
         }
-        let why = self
-            .cfg()
-            .scrub(&format!("the host refused PR #{}: {err:#}", pr.number));
-        self.dissolve(batch, &why, true, report)
+        let why = self.cfg().scrub(&format!("the host refused PR #{number}: {err:#}"));
+        batch.merge_refused = Some(why);
+        self.tx(|s| s.batch_put(batch))?;
+        self.await_merge(batch, sent, true, report)
     }
 
     pub(super) fn landed(&self, batch: &mut Batch, number: u64, report: &mut DriveReport) -> Result<()> {
-        let integration = &self.cfg().integration;
+        let cfg = self.cfg_of(batch);
+        let integration = &cfg.integration;
         let mut merged = Vec::new();
         for m in &batch.members {
             let mut data = json!({"pr": m.pr, "head_sha": m.head, "title": m.title, "integration": integration,
@@ -182,14 +218,9 @@ impl BatchCtx<'_> {
         }
         batch.phase = Phase::Settling;
         batch.pr = Some(number);
-        let head = batch.head(batch.members.len())?;
-        let target = PendingMerge {
-            pr: number,
-            head: head.to_string(),
-            branch: batch.branch()?,
-            base: integration.clone(),
-        };
-        let same = same_tree::landed(self.cfg(), self.host, &target);
+        let target = batch.target(number)?;
+        let head = &target.head;
+        let same = same_tree::landed(&cfg, self.host, &target);
         self.tx(|s| {
             for (m, data) in &merged {
                 if finish_entry(s, self.repo(), m)? {
@@ -220,7 +251,7 @@ impl BatchCtx<'_> {
             );
         }
         if let Ok(anvil) = crate::host::anvil_host(self.cfg()) {
-            for (remote, branch, leak_check) in mirror_targets(self.cfg()) {
+            for (remote, branch, leak_check) in mirror_targets(&cfg) {
                 drop(anvil.trigger_mirror(remote, branch, leak_check));
             }
         }
@@ -237,7 +268,9 @@ impl BatchCtx<'_> {
         }
         if !batch.tree_checked {
             let head = batch.head(batch.members.len())?.to_string();
-            let same = self.tree()?.landed(self.repo(), self.cfg(), &batch.base, &head)?;
+            let same = self
+                .tree()?
+                .landed(self.repo(), &self.cfg_of(batch), &batch.base, &head)?;
             batch.tree_checked = true;
             self.tx(|s| {
                 if !same {
@@ -250,7 +283,7 @@ impl BatchCtx<'_> {
                 report.actions.push(format!(
                     "{}: batch PR #{number} landed a tree other than the checked one, `{}` moved during the merge",
                     self.repo(),
-                    self.cfg().integration
+                    batch.integration
                 ));
             }
         }
@@ -266,7 +299,7 @@ impl BatchCtx<'_> {
         let Some(mut m) = batch.members.get(index).cloned().filter(|m| !m.done) else {
             return Ok(());
         };
-        let result = self.finish_on_host(&mut m, number, report);
+        let result = self.finish_on_host(&mut m, &batch.integration, number, report);
         m.done = result.is_ok();
         if let Some(slot) = batch.members.get_mut(index) {
             *slot = m;
@@ -275,7 +308,7 @@ impl BatchCtx<'_> {
         result
     }
 
-    fn finish_on_host(&self, m: &mut Member, number: u64, report: &mut DriveReport) -> Result<()> {
+    fn finish_on_host(&self, m: &mut Member, integration: &str, number: u64, report: &mut DriveReport) -> Result<()> {
         let pr = self.host.get_pr(m.pr)?;
         if !m.commented {
             let late = if pr.head_sha == m.head {
@@ -284,10 +317,8 @@ impl BatchCtx<'_> {
                 format!(" Commits up to `{}` were pushed later and did not land.", pr.head_sha)
             };
             let text = format!(
-                "Merged PR #{} (`{}`) into `{}` with batch PR #{number}.{late}",
-                m.pr,
-                m.head,
-                self.cfg().integration
+                "Merged PR #{} (`{}`) into `{integration}` with batch PR #{number}.{late}",
+                m.pr, m.head
             );
             m.commented = self.host.comment_issue(m.issue, &text).is_ok();
         }
@@ -331,18 +362,27 @@ impl BatchCtx<'_> {
     pub(super) fn retire(&self, batch: &mut Batch, report: &mut DriveReport) -> Result<()> {
         let branch = batch.branch()?;
         let pr = match batch.pr {
-            Some(n) => Some(self.host.get_pr(n)?),
+            Some(n) => match self.batch_pr_now(batch, n)? {
+                Seen::Landed => return self.landed(batch, n, report),
+                Seen::Gone(_) => None,
+                Seen::Open(pr) => Some(*pr),
+            },
             None => self.open_pr(&branch)?,
         };
         if let Some(pr) = pr {
-            if pr.state.eq_ignore_ascii_case("merged") {
-                return self.landed(batch, pr.number, report);
-            }
             self.retire_pr(&pr, "SUPERSEDED: ", "This batch was dissolved. Do not merge it.")?;
         }
         self.worktrees.delete_branch(self.repo(), self.cfg(), &branch)?;
         self.tx(|s| s.batch_delete(self.repo(), &batch.id))
     }
+}
+
+pub(super) fn ensure_checked(batch: &Batch, pr: &HostPr, number: u64) -> Result<()> {
+    ensure!(
+        batch.target(number)?.matches(pr, &batch.integration),
+        "batch PR #{number} is not at the checked head, branch and base"
+    );
+    Ok(())
 }
 
 fn finish_entry(store: &Store, repo: &str, m: &Member) -> Result<bool> {

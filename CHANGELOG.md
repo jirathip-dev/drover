@@ -130,6 +130,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A batch no longer splits while its merge is still running. When Anvil says the PR is busy, or Drover restarts before
+  the answer, the batch waits, looks at every tick whether its PR merged, and asks again after 10 minutes. Until then
+  no member is checked alone and no other batch is planned. It gives up after 30 minutes and says why. Members count as
+  merged only when the host shows that the batch PR merged the checked head into the branch the batch was built for, also
+  after an accepted merge or a changed `integration`. A refused merge is not sent again after a failed lookup.
+  The batch PR is looked up once more right before each merge request, so one moved to another branch is not merged. A
+  change of a member, the batch PR or the integration branch during the wait stops further requests for good, also when
+  another lookup fails in that tick or the host had just accepted the merge.
+  A wait message no longer makes a member that changed meanwhile ready to merge, and each busy answer starts a full
+  pause. A PR that lands alone now also waits on a busy Anvil instead of being updated. See
+  [batches](docs/configuration.md#batches-of-reviewed-pull-requests) (#354).
+- On Forgejo, a merged or closed PR keeps its branch name after the branch is deleted, instead of `refs/pull/<n>/head`
+  (#354).
 - A PR whose head is `main`, `master`, `promote/*` or the integration branch can no longer be adopted by hand or through
   an ask, and one already tracked is dropped. Drover never deletes these branches, also not after a merge on GitHub,
   Forgejo or Azure DevOps (#203).

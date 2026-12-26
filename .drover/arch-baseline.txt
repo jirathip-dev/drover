@@ -31,13 +31,13 @@ crates/har/src/analyze.rs 1653
 crates/har/src/parse.rs 723
 crates/har/src/scrub.rs 3910
 crates/hosts/src/azure.rs 1602
-crates/hosts/src/forgejo.rs 619
+crates/hosts/src/forgejo.rs 611
 crates/hosts/src/github.rs 1487
 crates/lanes/src/shed.rs 1807
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 992
 crates/queue/src/drive.rs 4280
-crates/queue/src/drive/batch.rs 852
+crates/queue/src/drive/batch.rs 838
 crates/queue/src/drive/checks.rs 792
 crates/queue/src/drive/pr_body.rs 770
 crates/queue/src/drive/tests.rs 2282

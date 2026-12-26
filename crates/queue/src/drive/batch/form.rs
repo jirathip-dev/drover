@@ -1,9 +1,9 @@
-use super::{check_alone, one_line, record_left_out, show, BatchCtx};
+use super::{check_alone, one_line, record_left_out, save_member, show, BatchCtx};
 use crate::drive::{
     body_gate, checks, is_lane_live_for_entry, lane_push, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot,
 };
 use crate::flow::{decide, FlowAction};
-use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, QueueEntry};
+use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, IssueStage, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
 use crate::records::batch::{numbers, short, Batch, Member, Phase};
 use anyhow::Result;
@@ -246,6 +246,7 @@ impl BatchCtx<'_> {
             repo: self.repo().to_string(),
             id: short(&top.commit).to_string(),
             base,
+            integration: self.cfg().integration.clone(),
             phase: Phase::Checking,
             good: 0,
             bad: None,
@@ -254,6 +255,9 @@ impl BatchCtx<'_> {
             pr: None,
             errors: 0,
             retry_at: 0,
+            merge_sent: None,
+            merge_refused: None,
+            merge_stale: None,
             tree_checked: false,
             failed_gates: Vec::new(),
             members: stack.members.clone(),
@@ -296,6 +300,13 @@ impl BatchCtx<'_> {
         let data = json!({"batch": batch.id, "base_sha": batch.base, "members": members, "left_out": left_out});
         self.tx(|s| {
             s.batch_put(batch)?;
+            for m in &batch.members {
+                save_member(s, self.repo(), m.issue, |e| {
+                    if !matches!(e.stage, IssueStage::Parked | IssueStage::WaitingAsk) {
+                        e.stage = IssueStage::Checking;
+                    }
+                })?;
+            }
             show(s, batch, crate::check_runner::WORKER_WAIT)?;
             self.event(s, None, "batch-planned", &data)
         })

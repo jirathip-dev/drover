@@ -287,6 +287,29 @@ Default: none, so the part applies its rules to no measured rows.
   itself only ever takes a `local` slot.
 - Errors of a check and of a landing step share one count, pause and limit. At the limit the batch dissolves and its
   members go alone, but never before the host was asked whether the batch PR merged.
+- `Batch::merge_sent` is the Unix time of the first merge request, saved before it is sent. While it is set and the
+  batch is active, that merge may still be running: the batch keeps the check worker, and only a merged or closed PR,
+  a refusal by the host or the time limit ends the wait. Errors do not count towards `MAX_ERRORS` then. A refusal
+  counts only after the host was asked whether the PR merged, since a host also refuses a PR that an earlier request
+  merged.
+- `Batch::merge_refused` is the refusal, saved before that question. While it is set the merge is never sent again. If
+  the question fails, only the question is repeated. At the time limit the batch dissolves with the refusal as reason.
+- `Batch::merge_stale` is the reason why a sent merge must not be sent again: the integration branch, a member or the
+  batch PR changed. Every tick checks for this, also in a pause, and so does the lookup after an accepted merge. A
+  failed lookup never hides a change: the other tests still run, and a change found by any of them is saved. Once set it
+  is never cleared, so an undone change or a restart does not allow another request. Only a merged or closed PR or the
+  time limit ends the wait then.
+- Only planning a batch moves its members to `Checking`. A later wait message changes the message and never the stage, so
+  a member that left `Checking` meanwhile stays unfit to merge.
+- Whether a batch is paused (`Batch::retry_at`) is decided once at the start of a tick for all batches of the repo,
+  before any host lookup or cleanup of another batch. A tick that starts in the pause sends no merge, and a busy answer
+  to a merge always starts a new pause.
+- `Batch::integration` is the integration branch at the time the batch was planned. It never changes, also when the
+  configuration does. A batch stored by an older version has none and takes the configured branch when it is first read.
+- `Batch::target` is the only PR number, head, branch and base a batch may merge. A batch PR in state `merged` lands the
+  members only when all four match and the PR is in the same repo, also after an accepted merge, after a restart and
+  while a dissolved batch is retired. The open PR must match too, in a lookup made after all other gates and right before
+  every merge request. No host API accepts an expected base, so the check after the merge covers the time in between.
 - A PR body published while a batch forms is the body every later step of that turn uses, so a PR left out of the batch
   is checked with it.
 - A host error never counts as a failed check. Exit codes of a killed process, a missing worktree, and full-disk or

@@ -472,11 +472,32 @@ missing gate log, a killed check, one that overruns the `local` runner's `timeou
 be recorded counts as a host error. The same batch is checked again after a pause that starts at one minute and
 doubles. After five host errors in a row its PRs are checked one by one.
 
-A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
-unconfirmed merge, is retried with the same pauses and the same limit. After an unconfirmed merge the pause is at
-least 10 minutes, since that merge may still be running. Each try records `batch-error`, and
-`drover waiting` shows the reason. After the fifth, Drover first asks whether the batch PR merged after all. If not,
-it retires the batch PR and branch, and each member lands alone.
+A landing step the host refuses, such as the push of the batch branch, the batch PR or the commit status, is retried
+with the same pauses and the same limit. Each try records `batch-error`, and `drover waiting` shows the reason. After
+the fifth, Drover retires the batch PR and branch, and each member lands alone.
+
+**A merge without a clear answer.** The host may say the PR is busy, not answer in time, or Drover may restart before
+the answer. That merge can still be running, so the batch stays together. `drover waiting` shows `waiting for the merge
+of batch PR #<n>`. Until the outcome is known, no member is checked alone, no other batch is planned for the repo and no
+other PR of it is checked or merged. Every tick looks whether the batch PR merged. If it is still open after 10 minutes,
+Drover asks for the merge again. If a tick sees that the integration branch, a member or the batch PR changed meanwhile,
+Drover never asks again for this batch and only keeps looking. This is saved, so it also holds after a restart and after
+the change is undone. It also counts when another lookup fails in the same tick, or when Drover sees it right after the
+host accepted the merge. Otherwise Drover looks first after a restart and then asks. 30 minutes after the first request
+Drover gives up: `batch-dissolved` gives the reason, the batch PR and branch are retired, and each member lands alone. A
+clear refusal, such as a moved head, a failed check or a conflict, still dissolves the batch at once. If the host cannot
+say right after a refusal whether the PR merged, Drover keeps the refusal, does not send the merge again and only looks
+again, within the same 30 minutes. If the host accepts the merge but does not show it yet, Drover waits in the same way.
+It checks the limit again right before each new request, so none is sent after the 30 minutes.
+
+Only a merge of the checked head from the batch branch into the integration branch counts. If the batch PR merged
+anything else, no member is marked merged: the batch dissolves with a reason that names both, and each member lands
+alone. Drover looks at the open batch PR once more after all other tests and right before each merge request, and sends
+nothing if its head, branch or base changed. Before the first request, such a change counts as a host error. No host
+lets a merge request name the base it expects, so a base that changes in the moment between that look and the merge is
+only found afterwards, as described above. The integration branch is the one the batch was built for. If you change
+`integration` while a merge may be running, that merge still counts, but Drover does not ask for it again. A batch
+without a sent merge dissolves, and its PRs are planned again.
 
 `drover waiting` names the batch of each member, for example `checks running (in batch 0123456789ab with #7, #9)`.
 The events are `batch-planned`, `batch-left-out`, `batch-checks-started`, `batch-checks-pass`, `batch-checks-fail`, `batch-error`,
