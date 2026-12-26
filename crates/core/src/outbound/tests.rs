@@ -3,7 +3,7 @@ use super::worker::{verified, Evidence};
 use super::*;
 use crate::config::outbound::{Linux, Provider, Route};
 use crate::config::{Config, MirrorConfig, ProviderKind, RepoConfig};
-use crate::db::outbound::{Check, Delivery, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
+use crate::db::outbound::{Check, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
 use crate::db::Store;
 use crate::service::DroverService;
 use anyhow::Context;
@@ -289,54 +289,6 @@ fn publishes_minimal_result_once_and_allows_later_failure() -> Result<()> {
     assert_eq!(second.get("state"), Some(&json!("failure")));
     Ok(())
 }
-fn linux_delivery(sha: &str) -> Delivery {
-    Delivery {
-        repo: "demo".into(),
-        destination: "project:pilot.yml".into(),
-        sha: sha.into(),
-        check: None,
-    }
-}
-
-#[test]
-fn reserved_runs_survive_restart_and_duplicate_workers_cannot_enter() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-outbound-{}-{}.db", std::process::id(), Store::now_ts()));
-    let d = linux_delivery(SHA);
-    {
-        let db = Store::open(&path)?;
-        let peer = Store::open(&path)?;
-        assert!(db.reserve_delivery(&d, 800, 2)?);
-        assert!(!peer.reserve_delivery(&d, 801, 2)?);
-        assert!(!peer.reserve_delivery(&linux_delivery(OTHER), 802, 2)?);
-    }
-    {
-        let reopened = Store::open(&path)?;
-        assert_eq!(reopened.active_linux("demo")?, Some((d.clone(), None)));
-        assert!(!reopened.reserve_delivery(&d, 86400, 2)?);
-        reopened.acknowledge_delivery(&d, 12, None)?;
-        assert!(reopened.finish_linux(&d, 13, true, "other").is_err());
-        reopened.finish_linux(&d, 12, false, "url")?;
-        assert!(!reopened.reserve_delivery(&d, 86401, 2)?);
-    }
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-
-#[test]
-fn utc_budget_counts_attempts_across_workflow_changes() -> Result<()> {
-    let db = Store::open_memory()?;
-    let d = linux_delivery(SHA);
-    assert!(db.reserve_delivery(&d, 86399, 1)?);
-    db.acknowledge_delivery(&d, 2, None)?;
-    db.finish_linux(&d, 2, true, "url")?;
-    let mut next = linux_delivery(OTHER);
-    next.destination = "other".into();
-    assert!(!db.reserve_delivery(&next, 86399, 1)?);
-    assert!(db.reserve_delivery(&next, 86400, 1)?);
-    assert!(!db.reserve_delivery(&linux_delivery(OTHER), 86401, 4)?);
-    Ok(())
-}
-
 #[test]
 fn missing_acknowledgement_never_replays_any_post() -> Result<()> {
     for separate_linux in [false, true] {

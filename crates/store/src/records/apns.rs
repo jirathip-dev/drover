@@ -52,7 +52,7 @@ pub struct ApnsToken {
 }
 
 impl ApnsToken {
-    pub(crate) fn normalized(mut self) -> Result<Self> {
+    pub fn normalized(mut self) -> Result<Self> {
         ensure!(
             (32..=512).contains(&self.token.len())
                 && self.token.len().is_multiple_of(2)
@@ -95,7 +95,7 @@ pub struct TokenFilter {
 }
 
 impl TokenFilter {
-    pub(crate) fn normalized(mut self) -> Result<Self> {
+    pub fn normalized(mut self) -> Result<Self> {
         ensure!(
             self.token.is_some() || self.device_id.is_some() || self.activity_id.is_some(),
             "name a token, device_id or activity_id to remove"
@@ -108,7 +108,7 @@ impl TokenFilter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TokenRow {
+pub struct TokenRow {
     pub token: ApnsToken,
     pub registered_at: i64,
     pub sent: Option<String>,
@@ -116,7 +116,7 @@ pub(crate) struct TokenRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Warning {
+pub enum Warning {
     Disk,
     RateLimit,
     DriveError,
@@ -124,7 +124,7 @@ pub(crate) enum Warning {
 }
 
 impl Warning {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Disk => "disk",
             Self::RateLimit => "rate-limit",
@@ -133,7 +133,7 @@ impl Warning {
         }
     }
 
-    pub(crate) fn text(self) -> &'static str {
+    pub fn text(self) -> &'static str {
         match self {
             Self::Disk => "Disk space is running low.",
             Self::RateLimit => "Lanes are waiting on a rate limit or quota.",

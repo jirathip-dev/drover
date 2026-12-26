@@ -205,20 +205,6 @@ fn pre_inflated_round_resets_when_open_pr_is_first_observed_even_on_wait_tick() 
 }
 
 #[test]
-fn hand_made_retry_impl_ask_does_not_reset_impl_attempts() -> Result<()> {
-    let store = Store::open_memory()?;
-    let mut e = sample_entry(10, IssueStage::WaitingAsk);
-    e.workflow.impl_attempts = 3;
-    store.queue_upsert(&e)?;
-    let opts = vec!["Retry impl lane".into(), "Park issue".into()];
-    let manual = store.create_ask("demo", Some(10), "owner", "Manual", &opts, "owner")?;
-    store.answer_ask(&manual.id, "Retry impl lane", "owner")?;
-    let after = store.queue_get("demo", 10)?.ok_or_else(|| anyhow!("missing entry"))?;
-    assert_eq!(after.workflow.impl_attempts, 3);
-    Ok(())
-}
-
-#[test]
 fn vanished_impl_lane_records_attempt_backs_off_and_escalates_at_max_rounds() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig {
         max_rounds: 3,

@@ -11,7 +11,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-test-support = []
+test-support = ["drover-store/test-support"]
 
 [lints]
 workspace = true
@@ -23,10 +23,10 @@ drover-base.workspace = true
 drover-har.workspace = true
 drover-laws.workspace = true
 drover-leakscan.workspace = true
+drover-store.workspace = true
 farrier-service.workspace = true
 hkdf.workspace = true
 p256.workspace = true
-rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,4 +35,5 @@ shed-client.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+drover-store = { workspace = true, features = ["test-support"] }
 shed-client = { workspace = true, features = ["fake"] }

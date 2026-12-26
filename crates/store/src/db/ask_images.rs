@@ -12,7 +12,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS spike_images (
     );";
 
 impl Store {
-    pub(crate) fn put_spike_images(&self, repo: &str, issue: u64, images: &[AskImage]) -> Result<()> {
+    pub fn put_spike_images(&self, repo: &str, issue: u64, images: &[AskImage]) -> Result<()> {
         let issue = i64::try_from(issue)?;
         self.in_immediate_tx(|s| {
             s.conn.execute(
@@ -29,7 +29,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn spike_image(&self, repo: &str, issue: u64, name: &str) -> Result<Option<Vec<u8>>> {
+    pub fn spike_image(&self, repo: &str, issue: u64, name: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .conn
             .query_row(
@@ -40,7 +40,7 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn prune_spike_images(&self) -> Result<()> {
+    pub fn prune_spike_images(&self) -> Result<()> {
         self.conn.execute(
             "DELETE FROM spike_images WHERE NOT EXISTS (
                  SELECT 1 FROM asks a

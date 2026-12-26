@@ -32,7 +32,7 @@ const SAME_SLOT: &str = "env = ?2 AND (token = ?1 OR (kind = ?3 AND
     CASE ?3 WHEN 'update' THEN activity_id = ?5 ELSE device_id = ?4 END))";
 
 impl Store {
-    pub(crate) fn apns_register(&self, t: &ApnsToken, now: i64) -> Result<bool> {
+    pub fn apns_register(&self, t: &ApnsToken, now: i64) -> Result<bool> {
         let (env, kind) = (t.env.as_str(), t.kind.as_str());
         let slot = params![t.token, env, kind, t.device_id, t.activity_id];
         self.in_immediate_tx(|s| {
@@ -60,7 +60,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn apns_unregister(&self, f: &TokenFilter) -> Result<usize> {
+    pub fn apns_unregister(&self, f: &TokenFilter) -> Result<usize> {
         let mut removed = 0;
         for kind in &f.kinds {
             removed += self.conn.execute(
@@ -78,7 +78,7 @@ impl Store {
         Ok(removed)
     }
 
-    pub(crate) fn apns_tokens(&self) -> Result<Vec<TokenRow>> {
+    pub fn apns_tokens(&self) -> Result<Vec<TokenRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT token, env, kind, device_id, activity_id, pinned, registered_at, sent, sent_at
              FROM apns_tokens ORDER BY registered_at, token, env",
@@ -108,7 +108,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn apns_claim(&self, row: &TokenRow, sent: Option<&str>, at: i64) -> Result<bool> {
+    pub fn apns_claim(&self, row: &TokenRow, sent: Option<&str>, at: i64) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE apns_tokens SET sent = ?1, sent_at = ?2
              WHERE token = ?3 AND env = ?4 AND kind = ?5 AND sent IS ?6 AND sent_at = ?7 AND pinned = ?8",
@@ -126,7 +126,7 @@ impl Store {
         Ok(n > 0)
     }
 
-    pub(crate) fn apns_prune(&self, row: &TokenRow) -> Result<bool> {
+    pub fn apns_prune(&self, row: &TokenRow) -> Result<bool> {
         let n = self.conn.execute(
             "DELETE FROM apns_tokens WHERE token = ?1 AND env = ?2 AND kind = ?3 AND registered_at = ?4
              AND pinned = ?5",
@@ -141,7 +141,7 @@ impl Store {
         Ok(n > 0)
     }
 
-    pub(crate) fn apns_new_asks(&self, now: i64) -> Result<Vec<(String, String)>> {
+    pub fn apns_new_asks(&self, now: i64) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT repo, id FROM asks WHERE status = 'open' AND created_at > ?1
              AND id NOT IN (SELECT id FROM apns_asks) ORDER BY created_at, rowid",
@@ -169,7 +169,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn apns_set_warning(&self, kind: Warning, scope: &str, active: bool, now: i64) -> Result<bool> {
+    pub fn apns_set_warning(&self, kind: Warning, scope: &str, active: bool, now: i64) -> Result<bool> {
         let kind = kind.as_str();
         let was: Option<(bool, bool)> = self
             .conn
@@ -202,7 +202,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn apns_warnings(&self) -> Result<Vec<(String, String)>> {
+    pub fn apns_warnings(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT kind, scope FROM apns_warnings WHERE active = 1 ORDER BY kind, scope")?;

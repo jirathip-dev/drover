@@ -18,24 +18,24 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS bundle_issues (
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_bundle_issues_in ON bundle_issues (repo, issue) WHERE state = 'in';";
 
-pub(crate) struct NewBundle<'a> {
-    pub(crate) repo: &'a str,
-    pub(crate) filed: &'a HostIssue,
-    pub(crate) issues: &'a [HostIssue],
-    pub(crate) keep_open: bool,
-    pub(crate) undo: &'a str,
-    pub(crate) actor: &'a str,
+pub struct NewBundle<'a> {
+    pub repo: &'a str,
+    pub filed: &'a HostIssue,
+    pub issues: &'a [HostIssue],
+    pub keep_open: bool,
+    pub undo: &'a str,
+    pub actor: &'a str,
 }
 
-pub(crate) struct TakeOut<'a> {
-    pub(crate) repo: &'a str,
-    pub(crate) bundle: u64,
-    pub(crate) issues: &'a [u64],
-    pub(crate) seen: Option<&'a QueueEntry>,
-    pub(crate) open_prs: &'a [u64],
-    pub(crate) by_builder: bool,
-    pub(crate) why: &'a str,
-    pub(crate) actor: &'a str,
+pub struct TakeOut<'a> {
+    pub repo: &'a str,
+    pub bundle: u64,
+    pub issues: &'a [u64],
+    pub seen: Option<&'a QueueEntry>,
+    pub open_prs: &'a [u64],
+    pub by_builder: bool,
+    pub why: &'a str,
+    pub actor: &'a str,
 }
 
 fn pr_of(entry: &QueueEntry) -> (Option<u64>, Option<&str>) {
@@ -67,15 +67,15 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    pub(crate) fn bundles_open(&self, repo: &str) -> Result<Vec<Member>> {
+    pub fn bundles_open(&self, repo: &str) -> Result<Vec<Member>> {
         self.bundle_rows(repo, None)
     }
 
-    pub(crate) fn bundle_members(&self, repo: &str, bundle: u64) -> Result<Vec<Member>> {
+    pub fn bundle_members(&self, repo: &str, bundle: u64) -> Result<Vec<Member>> {
         self.bundle_rows(repo, Some(bundle))
     }
 
-    pub(crate) fn bundle_holding(&self, repo: &str, issue: u64) -> Result<Option<u64>> {
+    pub fn bundle_holding(&self, repo: &str, issue: u64) -> Result<Option<u64>> {
         let bundle: Option<i64> = self
             .conn
             .prepare_cached("SELECT bundle FROM bundle_issues WHERE repo = ?1 AND issue = ?2 AND state = 'in'")?
@@ -84,7 +84,7 @@ impl Store {
         Ok(bundle.map(u64::try_from).transpose()?)
     }
 
-    pub(crate) fn bundled_before(&self, repo: &str, issue: u64) -> Result<bool> {
+    pub fn bundled_before(&self, repo: &str, issue: u64) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM bundle_issues WHERE repo = ?1 AND (issue = ?2 OR bundle = ?2))",
             params![repo, i64::try_from(issue)?],
@@ -92,7 +92,7 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn bundle_done(&self, repo: &str) -> Result<HashSet<u64>> {
+    pub fn bundle_done(&self, repo: &str) -> Result<HashSet<u64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT issue FROM (SELECT issue, state, MAX(seq) FROM bundle_issues WHERE repo = ?1 GROUP BY issue)
              WHERE state = 'closed' AND issue NOT IN (SELECT issue FROM queue_items WHERE repo = ?1)",
@@ -180,7 +180,7 @@ impl Store {
         }
     }
 
-    pub(crate) fn bundle_links(&self, repo: Option<&str>) -> Result<BTreeMap<(String, u64), BundleLink>> {
+    pub fn bundle_links(&self, repo: Option<&str>) -> Result<BTreeMap<(String, u64), BundleLink>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT repo, bundle, issue, state = 'in', json_extract(data, '$.title') FROM bundle_issues
              WHERE state != 'returned' AND (?1 IS NULL OR repo = ?1) ORDER BY seq",
@@ -208,7 +208,7 @@ impl Store {
         Ok(links)
     }
 
-    pub(crate) fn show_bundles<'e>(
+    pub fn show_bundles<'e>(
         &self,
         repo: Option<&str>,
         entries: impl IntoIterator<Item = &'e mut QueueEntry>,
@@ -223,7 +223,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn bundle_form(&self, new: &NewBundle<'_>) -> Result<Vec<u64>> {
+    pub fn bundle_form(&self, new: &NewBundle<'_>) -> Result<Vec<u64>> {
         let (repo, bundle, actor) = (new.repo, new.filed.number, new.actor);
         let numbers: Vec<u64> = new.issues.iter().map(|i| i.number).collect();
         self.in_immediate_tx(|s| {
@@ -364,7 +364,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn bundle_take_out(&self, out: &TakeOut<'_>) -> Result<Vec<u64>> {
+    pub fn bundle_take_out(&self, out: &TakeOut<'_>) -> Result<Vec<u64>> {
         let (repo, bundle) = (out.repo, out.bundle);
         self.in_immediate_tx(|s| {
             if let Some(mut entry) = s.queue_get(repo, bundle)? {
@@ -383,7 +383,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn bundle_settle_closed(
+    pub fn bundle_settle_closed(
         &self,
         repo: &str,
         bundle: u64,
@@ -406,14 +406,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn bundle_return(
-        &self,
-        repo: &str,
-        bundle: u64,
-        issues: &[u64],
-        why: &str,
-        actor: &str,
-    ) -> Result<Vec<u64>> {
+    pub fn bundle_return(&self, repo: &str, bundle: u64, issues: &[u64], why: &str, actor: &str) -> Result<Vec<u64>> {
         self.in_immediate_tx(|s| {
             let leaving = s.bundle_leave(repo, bundle, issues, "returned")?;
             let rest = s.bundle_members(repo, bundle)?;
@@ -495,7 +488,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn bundle_dissolve(&self, undo: &TakeOut<'_>) -> Result<Vec<u64>> {
+    pub fn bundle_dissolve(&self, undo: &TakeOut<'_>) -> Result<Vec<u64>> {
         let (repo, bundle, actor) = (undo.repo, undo.bundle, undo.actor);
         self.in_immediate_tx(|s| {
             if let Some(entry) = s.queue_get(repo, bundle)? {
@@ -520,7 +513,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn bundle_decline(&self, repo: &str, issues: &[u64], prs: &[u64]) -> Result<()> {
+    pub fn bundle_decline(&self, repo: &str, issues: &[u64], prs: &[u64]) -> Result<()> {
         if prs.is_empty() {
             return Ok(());
         }
@@ -545,7 +538,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn bundle_end(&self, seen: &QueueEntry, actor: &str) -> Result<bool> {
+    pub fn bundle_end(&self, seen: &QueueEntry, actor: &str) -> Result<bool> {
         let (repo, bundle) = (&seen.repo, seen.issue);
         self.in_immediate_tx(|s| {
             let Some(mut entry) = s.queue_get(repo, bundle)? else {
@@ -563,7 +556,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn bundle_wait(&self, repo: &str, bundle: u64, why: &str) -> Result<bool> {
+    pub fn bundle_wait(&self, repo: &str, bundle: u64, why: &str) -> Result<bool> {
         self.in_immediate_tx(|s| {
             let Some(mut entry) = s.queue_get(repo, bundle)? else {
                 return Ok(false);
@@ -577,7 +570,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn bundle_close(
+    pub fn bundle_close(
         &self,
         repo: &str,
         bundle: u64,

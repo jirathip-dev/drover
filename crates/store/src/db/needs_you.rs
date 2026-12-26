@@ -20,7 +20,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lane_progress (
     );";
 
 impl Store {
-    pub(crate) fn lane_progress(&self) -> Result<HashMap<String, LaneProgress>> {
+    pub fn lane_progress(&self) -> Result<HashMap<String, LaneProgress>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT p.lane, p.fingerprint, p.since, p.seen_at,
                     CASE WHEN w.nudged <> 0 OR w.respawns > 0 THEN w.since END
@@ -40,7 +40,7 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
-    pub(crate) fn lane_progress_save(&self, lane: &str, fingerprint: &str, since: i64, now: i64) -> Result<()> {
+    pub fn lane_progress_save(&self, lane: &str, fingerprint: &str, since: i64, now: i64) -> Result<()> {
         self.conn
             .prepare_cached(
                 "INSERT INTO lane_progress (lane, fingerprint, since, seen_at) VALUES (?1, ?2, ?3, ?4)
@@ -58,7 +58,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn lane_progress_prune(&self, live: &[&str]) -> Result<()> {
+    pub fn lane_progress_prune(&self, live: &[&str]) -> Result<()> {
         self.conn
             .prepare_cached(
                 "DELETE FROM lane_progress WHERE lane NOT IN (SELECT value FROM json_each(?1))
@@ -69,7 +69,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn disk_block_note(&self, blocked: bool, now: i64) -> Result<()> {
+    pub fn disk_block_note(&self, blocked: bool, now: i64) -> Result<()> {
         if blocked {
             self.conn
                 .prepare_cached("INSERT OR IGNORE INTO disk_block (id, since) VALUES (1, ?1)")?
@@ -80,7 +80,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn disk_block_since(&self) -> Result<Option<i64>> {
+    pub fn disk_block_since(&self) -> Result<Option<i64>> {
         self.conn
             .prepare_cached("SELECT since FROM disk_block")?
             .query_row([], |r| r.get(0))
@@ -88,7 +88,7 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub(crate) fn needs_you_told(&self) -> Result<Vec<NeedItem>> {
+    pub fn needs_you_told(&self) -> Result<Vec<NeedItem>> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT item FROM needs_you_told ORDER BY id")?;
@@ -96,7 +96,7 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    pub(crate) fn needs_you_tell(&self, told: &[NeedItem], opened: &[NeedItem], cleared: &[NeedItem]) -> Result<bool> {
+    pub fn needs_you_tell(&self, told: &[NeedItem], opened: &[NeedItem], cleared: &[NeedItem]) -> Result<bool> {
         self.in_immediate_tx(|s| {
             if s.needs_you_told()? != told {
                 return Ok(false);
@@ -115,7 +115,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn mirror_failures(&self, repo: &str, remote: &str, branch: &str) -> Result<Vec<PushFailure>> {
+    pub fn mirror_failures(&self, repo: &str, remote: &str, branch: &str) -> Result<Vec<PushFailure>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT ts, coalesce(json_extract(data, '$.error'), '') FROM events
              WHERE repo = ?1 AND kind = 'mirror-failed'
@@ -136,7 +136,7 @@ impl Store {
 
 #[cfg(any(test, feature = "test-support"))]
 impl Store {
-    pub(crate) fn lane_progress_backdate(&self, lane: &str, secs: i64) -> Result<()> {
+    pub fn lane_progress_backdate(&self, lane: &str, secs: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_progress SET since = since - ?2 WHERE lane = ?1",
             params![lane, secs],
@@ -145,9 +145,9 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Store {
-    pub(crate) fn drop_table_for_test(&self, table: &str) -> Result<()> {
+    pub fn drop_table_for_test(&self, table: &str) -> Result<()> {
         self.conn.execute_batch(&format!("DROP TABLE {table}"))?;
         Ok(())
     }

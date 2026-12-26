@@ -5,7 +5,6 @@ mod check_runner;
 pub mod ci_guard;
 pub mod clean;
 pub mod cloud;
-pub mod db;
 mod disk;
 mod dispatch;
 pub mod doctor;
@@ -25,7 +24,6 @@ pub mod outbound;
 pub mod pets;
 pub mod push;
 pub mod ratchet;
-mod records;
 pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
@@ -43,6 +41,8 @@ pub mod waiting;
 pub mod webhook;
 pub use drover_base::{config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
+pub use drover_store::db;
+use drover_store::records;
 pub use service::DroverService;
 pub mod shed;
 pub mod spike;
@@ -69,7 +69,6 @@ mod tests {
     mod claims;
     mod cloud_lanes;
     mod drive_concurrency;
-    mod events_page;
     mod external_prs;
     mod flow_transitions;
     mod har;
@@ -406,46 +405,6 @@ mod tests {
         Ok(())
     }
 
-    fn waiting_ask(store: &Store, issue: u64) -> Result<crate::model::AskRecord> {
-        store.queue_add("demo", issue, Some("t"), None, "test")?;
-        let mut entry = store
-            .queue_get("demo", issue)?
-            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
-        entry.stage = IssueStage::WaitingAsk;
-        store.queue_upsert(&entry)?;
-        store.create_ask(
-            "demo",
-            Some(issue),
-            "recovery",
-            "Stuck: retry or park?",
-            &["Retry".into(), "Park issue".into()],
-            "drover",
-        )
-    }
-
-    #[test]
-    fn park_answer_parks_issue_and_other_answers_requeue() -> Result<()> {
-        let store = Store::open_memory()?;
-        let parked = waiting_ask(&store, 7)?;
-        store.answer_ask(&parked.id, "park ISSUE", "owner")?;
-        let entry = store.queue_get("demo", 7)?;
-        assert_eq!(entry.as_ref().map(|e| e.stage), Some(IssueStage::Parked));
-        assert!(entry.and_then(|e| e.waiting).is_some_and(|w| w.contains(&parked.id)));
-
-        let by_number = waiting_ask(&store, 6)?;
-        store.answer_ask(&by_number.id, "2", "owner")?;
-        assert_eq!(store.queue_get("demo", 6)?.map(|e| e.stage), Some(IssueStage::Parked));
-
-        let retried = waiting_ask(&store, 8)?;
-        store.answer_ask(&retried.id, "Retry", "owner")?;
-        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.stage), Some(IssueStage::Queued));
-
-        let free_text = waiting_ask(&store, 5)?;
-        store.answer_ask(&free_text.id, "Parking lot is fine, use B", "owner")?;
-        assert_eq!(store.queue_get("demo", 5)?.map(|e| e.stage), Some(IssueStage::Queued));
-        Ok(())
-    }
-
     fn failed_review_escalation_options() -> Result<Vec<String>> {
         let sha = "7".repeat(40);
         let mut entry = sample_entry(7, IssueStage::Review);
@@ -554,68 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn only_round_grant_options_credit_a_round() -> Result<()> {
-        let store = Store::open_memory()?;
-        let cases: [(u64, &[&str], &str, u32); 7] = [
-            (
-                20,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                " give ONE more fix round ",
-                2,
-            ),
-            (21, &["Rebase in another fix round", "Park issue"], "1", 2),
-            (
-                22,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                "let me look first",
-                3,
-            ),
-            (
-                23,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                "Parkk",
-                3,
-            ),
-            (24, &["Retry impl lane", "Park issue"], "1", 3),
-            (25, &["Retry impl lane", "Park issue"], "2", 3),
-            (
-                26,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                "2",
-                3,
-            ),
-        ];
-        for (issue, options, answer, want_round) in cases {
-            let mut entry = sample_entry(issue, IssueStage::WaitingAsk);
-            entry.round = 3;
-            store.queue_upsert(&entry)?;
-            let options: Vec<String> = options.iter().map(|o| (*o).to_string()).collect();
-            let ask = store.open_or_reuse_ask("demo", Some(issue), "escalate", "Spent", &options, "drover")?;
-            store.answer_ask(&ask.id, answer, "owner")?;
-            assert_eq!(
-                store.queue_get("demo", issue)?.map(|e| e.round),
-                Some(want_round),
-                "answer {answer:?} to {options:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
-        let store = Store::open_memory()?;
-        let ask = waiting_ask(&store, 4)?;
-        let mut entry = store
-            .queue_get("demo", 4)?
-            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
-        entry.stage = IssueStage::Impl;
-        store.queue_upsert(&entry)?;
-        store.answer_ask(&ask.id, "Park issue", "owner")?;
-        assert_eq!(store.queue_get("demo", 4)?.map(|e| e.stage), Some(IssueStage::Impl));
-        Ok(())
-    }
-
-    #[test]
     fn drive_asks_reuse_an_open_ask_for_same_repo_issue_kind() -> Result<()> {
         let store = Store::open_memory()?;
         let first = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck: retry or park?", &[], "drover")?;
@@ -633,58 +530,6 @@ mod tests {
         let a = store.open_or_reuse_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
         let b = store.open_or_reuse_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
         assert_ne!(a.id, b.id);
-        Ok(())
-    }
-
-    #[test]
-    fn drive_never_takes_over_an_ask_opened_by_hand() -> Result<()> {
-        let store = Store::open_memory()?;
-        let manual = store.create_ask("demo", Some(5), "escalate", "Should we split this issue?", &[], "cli")?;
-        let drive = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review — proceed?", &[], "drover")?;
-        assert_ne!(drive.id, manual.id, "drive must not reuse a hand-made ask");
-        assert_eq!(drive.question, "Failed review — proceed?");
-        let again = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review again?", &[], "drover")?;
-        assert_eq!(again.id, drive.id);
-        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn drive_owned_column_is_added_to_an_old_asks_table() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-asks-migrate-{}.db", std::process::id()));
-        drop(std::fs::remove_file(&path));
-        {
-            let conn = rusqlite::Connection::open(&path)?;
-            conn.execute_batch(
-                "CREATE TABLE asks (id TEXT PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, kind TEXT NOT NULL,
-                 question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', answer TEXT,
-                 answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER);
-                 INSERT INTO asks (id, repo, issue, kind, question, options, created_at)
-                 VALUES ('q1', 'demo', 2, 'escalate', 'Old card', '[]', 0);",
-            )?;
-        }
-        let store = Store::open(&path)?;
-        let drive = store.open_or_reuse_ask("demo", Some(2), "escalate", "New card", &[], "drover")?;
-        assert_ne!(drive.id, "q1");
-        drop(store);
-        drop(std::fs::remove_file(&path));
-        Ok(())
-    }
-
-    #[test]
-    fn explicit_asks_are_never_merged_into_an_open_ask() -> Result<()> {
-        let store = Store::open_memory()?;
-        let first = waiting_ask(&store, 3)?;
-        let second = store.create_ask("demo", Some(3), "recovery", "A different question", &[], "owner")?;
-        assert_ne!(second.id, first.id);
-        assert_eq!(second.question, "A different question");
-        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
-        store.answer_ask(&first.id, "Retry", "owner")?;
-        let open = store.list_asks(Some("demo"), true)?;
-        assert_eq!(
-            open.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            vec![second.id.as_str()]
-        );
         Ok(())
     }
 
@@ -752,125 +597,6 @@ mod tests {
         assert_eq!(svc.drive_now(None, "daemon")?.len(), 0);
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
-    }
-
-    #[test]
-    fn a_corrupt_queue_json_column_is_an_error_not_a_reset() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-corrupt-row-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let db = dir.join("drover.db");
-        let store = Store::open(&db)?;
-        let mut entry = sample_entry(9, IssueStage::Design);
-        entry.workflow.done.push("design".into());
-        store.queue_upsert(&entry)?;
-
-        for (column, bad) in [
-            ("workflow", "{not json"),
-            ("blocked_by", "[1,"),
-            ("failed_heads", "oops"),
-        ] {
-            let raw = rusqlite::Connection::open(&db)?;
-            raw.execute(&format!("UPDATE queue_items SET {column} = ?1 WHERE issue = 9"), [bad])?;
-            let err = store
-                .queue_get("demo", 9)
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("corrupt {column} parsed as a default"))?;
-            assert!(format!("{err:#}").contains("Conversion error"), "{column}: {err:#}");
-            assert!(store.queue_list(Some("demo"), true).is_err(), "{column}");
-            store.queue_upsert(&entry)?;
-        }
-        let back = store.queue_get("demo", 9)?.ok_or_else(|| anyhow::anyhow!("row gone"))?;
-        assert_eq!(back.workflow.done, vec!["design".to_string()]);
-        drop(std::fs::remove_dir_all(&dir));
-        Ok(())
-    }
-
-    #[test]
-    fn fleet_wide_asks_and_agent_keys_work() -> Result<()> {
-        let store = Store::open_memory()?;
-        let ask = store.create_ask(
-            "demo",
-            None,
-            "deploy",
-            "Promote staging to main?",
-            &["Yes".into(), "Hold".into()],
-            "drover",
-        )?;
-        assert_eq!(ask.issue, None);
-        assert_eq!(store.list_asks(None, true)?.len(), 1);
-
-        let answered = store.answer_ask(&ask.id, "Yes", "t3-code")?;
-        assert_eq!(answered.status, "answered");
-        assert_eq!(answered.answered_by.as_deref(), Some("t3-code"));
-        assert_eq!(store.list_asks(None, true)?.len(), 0);
-
-        let tok = store.create_agent_key("t3-code", false)?;
-        let access = |tok: &str| -> Result<_> { Ok(store.verify_agent_key(tok)?.map(|k| (k.name, k.read_only))) };
-        assert_eq!(access(&tok)?, Some(("t3-code".into(), false)));
-        let watcher = store.create_agent_key("watcher", true)?;
-        assert_eq!(access(&watcher)?, Some(("watcher".into(), true)));
-        assert!(store.revoke_agent_key("t3-code")?);
-        assert_eq!(access(&tok)?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn pr_matcher_prefers_pr_issue_ignores_closed_merged_and_foreign_mentions() {
-        let mk = |number: u64, issue: Option<u64>, state: &str, branch: &str, title: &str, body: &str| HostPr {
-            number,
-            issue,
-            title: title.into(),
-            body: body.into(),
-            state: state.into(),
-            head_branch: branch.into(),
-            head_sha: "b".repeat(40),
-            base_branch: "staging".into(),
-            same_repo: true,
-            mergeable: true,
-            draft: false,
-            author: None,
-            url: format!("https://anvil.local/prs/{number}"),
-            ..HostPr::default()
-        };
-
-        let prs = vec![
-            mk(
-                4922,
-                Some(4919),
-                "merged",
-                "issue-4919",
-                "Other (#4919)",
-                "Related #4920",
-            ),
-            mk(
-                5000,
-                Some(3791),
-                "closed",
-                "issue-3791",
-                "Closed PR",
-                "Touches #4901 and #4887",
-            ),
-            mk(5010, Some(5007), "open", "issue-5007", "Work for #5007 (see #5009)", ""),
-            mk(6000, None, "open", "misc-branch", "Fix #49010", ""),
-            mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
-        ];
-
-        assert_eq!(
-            crate::records::pr_match::match_pr_for_issue(4920, "staging", &prs),
-            None
-        );
-        assert_eq!(
-            crate::records::pr_match::match_pr_for_issue(4887, "staging", &prs),
-            None
-        );
-        assert_eq!(
-            crate::records::pr_match::match_pr_for_issue(5009, "staging", &prs),
-            None
-        );
-        assert_eq!(
-            crate::records::pr_match::match_pr_for_issue(4901, "staging", &prs).map(|p| p.number),
-            Some(5099)
-        );
     }
 
     #[test]
@@ -1900,50 +1626,6 @@ mod tests {
             .actions
             .iter()
             .any(|a| a.contains("1 listed follow-up line(s) not found")));
-        Ok(())
-    }
-
-    #[test]
-    fn followup_line_that_leaves_the_digest_and_returns_counts_as_new() -> Result<()> {
-        let store = Store::open_memory()?;
-        let lines = strings(&["a", "b"]);
-        assert_eq!(store.followup_first_seen("demo", &lines, 100)?, vec![100, 100]);
-        assert_eq!(store.followup_first_seen("demo", &strings(&["b"]), 200)?, vec![100]);
-        assert_eq!(store.followup_first_seen("demo", &lines, 300)?, vec![300, 100]);
-        Ok(())
-    }
-
-    #[test]
-    fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
-        drop(std::fs::remove_file(&path));
-        {
-            let conn = rusqlite::Connection::open(&path)?;
-            conn.execute_batch(
-                "CREATE TABLE queue_items (
-                    repo TEXT NOT NULL, issue INTEGER NOT NULL, position INTEGER NOT NULL,
-                    stage TEXT NOT NULL DEFAULT 'queued', round INTEGER NOT NULL DEFAULT 0,
-                    blocked_by TEXT NOT NULL DEFAULT '[]', lane TEXT, pr_number INTEGER, pr_url TEXT,
-                    issue_url TEXT, title TEXT, head_sha TEXT, failed_heads TEXT NOT NULL DEFAULT '[]',
-                    last_verdict TEXT, waiting TEXT, updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (repo, issue)
-                );
-                INSERT INTO queue_items (repo, issue, position, updated_at) VALUES ('demo', 3, 1, 0);",
-            )?;
-        }
-        let store = Store::open(&path)?;
-        let mut entry = store
-            .queue_get("demo", 3)?
-            .ok_or_else(|| anyhow::anyhow!("old row missing"))?;
-        assert_eq!(entry.workflow, WorkflowState::default());
-        entry.workflow.done.push("design".into());
-        store.queue_upsert(&entry)?;
-        assert_eq!(
-            store.queue_get("demo", 3)?.map(|e| e.workflow.done),
-            Some(strings(&["design"]))
-        );
-        drop(store);
-        drop(std::fs::remove_file(&path));
         Ok(())
     }
 

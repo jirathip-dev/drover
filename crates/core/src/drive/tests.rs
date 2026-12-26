@@ -54,20 +54,6 @@ fn unowned_pr(title: &str) -> HostPr {
     }
 }
 
-fn title_matches(title: &str) -> bool {
-    match_pr_for_issue(12, "staging", &[unowned_pr(title)]).is_some()
-}
-
-#[test]
-fn a_title_matches_only_a_word_bounded_issue_token() {
-    for title in ["#12 first", "Fix #12", "Fix #12: gadget", "(#12)", "Fix #123 and #12"] {
-        assert!(title_matches(title), "{title}");
-    }
-    for title in ["Fix #123", "Fix a#12", "Fix 9#12", "Fix #1", "no issue"] {
-        assert!(!title_matches(title), "{title}");
-    }
-}
-
 #[test]
 fn a_failed_head_is_recorded_once_and_never_empty() {
     let mut e = entry(IssueStage::Fix);
@@ -530,27 +516,6 @@ fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
         ..RepoConfig::default()
     };
     assert_eq!(super::mirror_targets(&github), Vec::new());
-}
-
-#[test]
-fn match_pr_for_issue_and_closing_issues_edges() {
-    let mut closed = unowned_pr("Fix #12");
-    closed.state = "closed".into();
-    assert!(match_pr_for_issue(12, "staging", &[closed]).is_none());
-
-    let mut fork = unowned_pr("Fix #12");
-    fork.same_repo = false;
-    assert!(match_pr_for_issue(12, "staging", &[fork]).is_none());
-
-    assert!(match_pr_for_issue(12, "staging", &[unowned_pr("Fix #12")]).is_some());
-
-    assert_eq!(crate::records::pr_match::closing_issues("fixes#12"), Vec::<u64>::new());
-    assert_eq!(crate::records::pr_match::closing_issues("fixes 12"), Vec::<u64>::new());
-    assert_eq!(crate::records::pr_match::closing_issues("fixes # "), Vec::<u64>::new());
-    assert_eq!(
-        crate::records::pr_match::closing_issues("Fixes #12 and closes: #13"),
-        vec![12, 13]
-    );
 }
 
 #[test]

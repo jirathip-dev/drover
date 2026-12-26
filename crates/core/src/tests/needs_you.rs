@@ -276,7 +276,7 @@ fn a_drive_records_progress_even_with_the_stall_watch_off() -> Result<()> {
     svc.drive_now(Some("demo"), "test")?;
     svc.drive_now(Some("demo"), "test")?;
     assert_clear(&svc.needs_you()?);
-    svc.backdate_lane_progress_for_test(LANE, 9 * HOUR)?;
+    svc.with_store(|s| s.lane_progress_backdate(LANE, 9 * HOUR))?;
     assert_eq!(ids(&svc.needs_you()?), [format!("stuck-lane:{LANE}")]);
     svc.drive_now(Some("demo"), "test")?;
     assert_eq!(ids(&svc.needs_you()?).len(), 1);

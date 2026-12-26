@@ -92,7 +92,7 @@
 - Fixture directories are created exclusively under the system temp dir. `create_dir` fails on any existing
   entry, symlinks included, so stale contents or a planted link can't leak in.
 
-## [`crates/core/src/db.rs`](../crates/core/src/db.rs)
+## [`crates/store/src/db.rs`](../crates/store/src/db.rs)
 
 **`list_events`**
 
@@ -599,7 +599,7 @@ or `bug`-labelled issues from drover's event log) are counted.
 
 - `Resolved::Skip` — Why the job skips quietly: no issue, no lane, one `job-skipped` line.
 
-## [`crates/core/src/records/pr_match.rs`](../crates/core/src/records/pr_match.rs)
+## [`crates/store/src/records/pr_match.rs`](../crates/store/src/records/pr_match.rs)
 
 **`match_pr_for_issue`**
 

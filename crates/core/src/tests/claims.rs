@@ -297,45 +297,6 @@ fn queue_add_from_pr_on_claimed_issue_clears_claim_and_enters_review_flow() -> R
     Ok(())
 }
 
-#[test]
-fn v1_sqlite_db_migrates_to_add_claim_columns() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-claim-migrate-test-{}.db", std::process::id()));
-    drop(std::fs::remove_file(&path));
-    {
-        let conn = rusqlite::Connection::open(&path)?;
-        conn.execute_batch(
-            "PRAGMA user_version = 1;
-            CREATE TABLE queue_items (
-                repo TEXT NOT NULL, issue INTEGER NOT NULL, position INTEGER NOT NULL,
-                stage TEXT NOT NULL DEFAULT 'queued', round INTEGER NOT NULL DEFAULT 0,
-                blocked_by TEXT NOT NULL DEFAULT '[]', lane TEXT, pr_number INTEGER, pr_url TEXT,
-                pr_draft INTEGER NOT NULL DEFAULT 0, issue_url TEXT, title TEXT, head_sha TEXT,
-                failed_heads TEXT NOT NULL DEFAULT '[]', last_verdict TEXT, waiting TEXT,
-                updated_at INTEGER NOT NULL, workflow TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY (repo, issue)
-            );
-            INSERT INTO queue_items (repo, issue, position, updated_at) VALUES ('demo', 7, 10, 0);
-            CREATE TABLE agent_keys (
-                name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, revoked_at INTEGER
-            );
-            INSERT INTO agent_keys (name, token_hash, created_at) VALUES ('old', 'x', 0);",
-        )?;
-    }
-    let store = Store::open(&path)?;
-    let loaded = store.queue_get("demo", 7)?.ok_or_else(|| anyhow!("v1 row missing"))?;
-    assert_eq!(loaded.claimed_by, None);
-    assert_eq!(loaded.claimed_until, None);
-    assert!(store.list_agent_keys()?.iter().all(|k| k.name == "old" && !k.read_only));
-    assert_eq!(store.list_agent_keys()?.len(), 1);
-
-    let (claimed, _) = store.queue_claim_with_event("demo", 7, None, None, "t3-code", Some(600), false, None, "cli")?;
-    assert_eq!(claimed.claimed_by.as_deref(), Some("t3-code"));
-    assert!(claimed.claimed_until.is_some());
-    drop(store);
-    drop(std::fs::remove_file(&path));
-    Ok(())
-}
-
 fn retry_state(e: &QueueEntry) -> (IssueStage, Option<&str>, u32, Option<i64>) {
     (
         e.stage,

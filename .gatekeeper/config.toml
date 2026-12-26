@@ -29,7 +29,7 @@ ignore = [
 ]
 
 [rust.mutants]
-paths = ["crates/laws/src/**", "crates/base/src/model/notes.rs", "crates/base/src/model/stage.rs", "crates/core/src/flow.rs", "crates/core/src/drive.rs", "crates/core/src/records/pr_match.rs"]
+paths = ["crates/laws/src/**", "crates/base/src/model/notes.rs", "crates/base/src/model/stage.rs", "crates/core/src/flow.rs", "crates/core/src/drive.rs", "crates/store/src/records/pr_match.rs"]
 cap_secs = 2700
 
 [tests]

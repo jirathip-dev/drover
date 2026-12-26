@@ -4,16 +4,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Member {
-    pub(crate) bundle: u64,
-    pub(crate) issue: u64,
-    pub(crate) title: String,
-    pub(crate) keep_open: bool,
-    pub(crate) entry: Option<QueueEntry>,
+pub struct Member {
+    pub bundle: u64,
+    pub issue: u64,
+    pub title: String,
+    pub keep_open: bool,
+    pub entry: Option<QueueEntry>,
     pub(crate) waiters: Vec<u64>,
 }
 
-pub(crate) fn started(entry: &QueueEntry) -> Option<String> {
+pub fn started(entry: &QueueEntry) -> Option<String> {
     let wf = &entry.workflow;
     if entry.stage != IssueStage::Queued {
         return Some(format!("is already at `{}`", entry.stage.as_str()));
@@ -67,7 +67,7 @@ pub(crate) fn waits_through(queue: &[QueueEntry], issue: u64, bundles: &BTreeSet
         .find(|b| bundles.contains(b) && waited_on(queue, &[*b]).contains(&issue))
 }
 
-pub(crate) fn busy(entry: &QueueEntry) -> Option<String> {
+pub fn busy(entry: &QueueEntry) -> Option<String> {
     if let Some(lane) = &entry.lane {
         return Some(format!(
             "has lane `{lane}`: stop that lane first, which parks the bundle"
@@ -80,7 +80,7 @@ pub(crate) fn busy(entry: &QueueEntry) -> Option<String> {
     ))
 }
 
-pub(crate) fn building(issue: u64, pr: &HostPr, queue: &[QueueEntry]) -> Option<u64> {
+pub fn building(issue: u64, pr: &HostPr, queue: &[QueueEntry]) -> Option<u64> {
     let own = queue
         .iter()
         .find(|e| e.issue == issue)

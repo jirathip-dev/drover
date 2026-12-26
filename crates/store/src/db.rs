@@ -3,10 +3,10 @@ mod ask_images;
 mod batch;
 mod bundle;
 mod needs_you;
-pub(crate) mod outbound;
+pub mod outbound;
 mod pets;
 
-pub(crate) use bundle::{NewBundle, TakeOut};
+pub use bundle::{NewBundle, TakeOut};
 
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::stage::{stage_feedback_key, PreImplStage};
@@ -183,7 +183,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
     );";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct JobHistory {
+pub struct JobHistory {
     pub last_completed_ts: Option<i64>,
     pub last_error_ts: Option<i64>,
     pub consecutive_errors: u32,
@@ -195,13 +195,13 @@ pub struct Store {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum StoreAccess<'a> {
+pub enum StoreAccess<'a> {
     Direct(&'a Store),
     Locked(&'a Mutex<Store>),
 }
 
 impl StoreAccess<'_> {
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+    pub fn with<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         match self {
             Self::Direct(s) => f(s),
             Self::Locked(m) => {
@@ -212,7 +212,7 @@ impl StoreAccess<'_> {
     }
 }
 
-pub(crate) enum PendingDriveAsk<'a> {
+pub enum PendingDriveAsk<'a> {
     Standard {
         kind: &'a str,
         question: &'a str,
@@ -227,19 +227,19 @@ pub(crate) enum PendingDriveAsk<'a> {
     },
 }
 
-pub(crate) struct SpawnClaim {
-    pub(crate) prev_waiting: Option<String>,
+pub struct SpawnClaim {
+    pub prev_waiting: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExpectedPrState {
+pub struct ExpectedPrState {
     pub pr_number: Option<u64>,
     pub pr_head_branch: Option<String>,
     pub head_sha: Option<String>,
 }
 
 impl ExpectedPrState {
-    pub(crate) fn from_entry(entry: &QueueEntry) -> Self {
+    pub fn from_entry(entry: &QueueEntry) -> Self {
         Self {
             pr_number: entry.pr_number,
             pr_head_branch: entry.workflow.pr_head_branch.clone(),
@@ -247,23 +247,23 @@ impl ExpectedPrState {
         }
     }
 
-    pub(crate) fn matches(&self, fresh: &QueueEntry) -> bool {
+    pub fn matches(&self, fresh: &QueueEntry) -> bool {
         self.pr_number == fresh.pr_number
             && self.pr_head_branch == fresh.workflow.pr_head_branch
             && self.head_sha == fresh.head_sha
     }
 }
 
-pub(crate) struct StoppedLane {
-    pub(crate) repo: String,
-    pub(crate) issue: u64,
-    pub(crate) parked: bool,
+pub struct StoppedLane {
+    pub repo: String,
+    pub issue: u64,
+    pub parked: bool,
     prev_stage: IssueStage,
     prev_waiting: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LaneWatch {
+pub struct LaneWatch {
     /// When its output fingerprint last changed (or it was nudged), unix seconds.
     pub changed_at: i64,
     /// It has been nudged since it was (re)spawned or last recovered.
@@ -273,7 +273,7 @@ pub(crate) struct LaneWatch {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LaneSpawnMeta {
+pub struct LaneSpawnMeta {
     pub branch: Option<String>,
     pub pr_number: Option<u64>,
     pub since: Option<i64>,
@@ -293,11 +293,11 @@ impl Store {
         Self::init(conn, true)
     }
 
-    pub(crate) fn path(&self) -> Option<PathBuf> {
+    pub fn path(&self) -> Option<PathBuf> {
         self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
-    pub(crate) fn data_version(&self) -> Result<i64> {
+    pub fn data_version(&self) -> Result<i64> {
         if self.is_memory {
             return Ok(0);
         }
@@ -308,13 +308,13 @@ impl Store {
         Ok(external)
     }
 
-    pub(crate) fn state_version(&self) -> Result<(u64, i64)> {
+    pub fn state_version(&self) -> Result<(u64, i64)> {
         let local = self.conn.total_changes();
         let external = self.data_version()?;
         Ok((local, external))
     }
 
-    pub(crate) fn open_reader(path: &Path) -> Result<Self> {
+    pub fn open_reader(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening sqlite reader {}", path.display()))?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "query_only", true)?;
@@ -363,7 +363,7 @@ impl Store {
         crate::schedule::now_ts()
     }
 
-    pub(crate) fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
+    pub fn followup_first_seen(&self, repo: &str, lines: &[String], now: i64) -> Result<Vec<i64>> {
         let known: Vec<String> = {
             let mut stmt = self.conn.prepare("SELECT line FROM followup_seen WHERE repo = ?1")?;
             let rows = stmt.query_map(params![repo], |r| r.get(0))?;
@@ -433,7 +433,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
+    pub fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, ts, repo, issue, kind, actor, data FROM events
              WHERE repo = ?1 AND issue = ?2
@@ -444,7 +444,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn update_failure_recorded(&self, repo: &str, issue: u64, data: &Value) -> Result<bool> {
+    pub fn update_failure_recorded(&self, repo: &str, issue: u64, data: &Value) -> Result<bool> {
         let last = self
             .conn
             .query_row(
@@ -460,7 +460,7 @@ impl Store {
         Ok(last.is_some_and(|event| event.kind == "update-failed" && event.data == *data))
     }
 
-    pub(crate) fn merge_retry_answered(&self, repo: &str, issue: u64) -> Result<bool> {
+    pub fn merge_retry_answered(&self, repo: &str, issue: u64) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM events e JOIN asks a ON a.id = json_extract(e.data, '$.id')
@@ -473,7 +473,7 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn last_lane_end(&self, repo: &str, issue: u64, lanes: &[String]) -> Result<Option<i64>> {
+    pub fn last_lane_end(&self, repo: &str, issue: u64, lanes: &[String]) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MAX(ts) FROM events
              WHERE repo = ?1 AND issue = ?2 AND kind IN ('lane-ended', 'lane-stalled', 'account-rotated')
@@ -483,7 +483,7 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn fix_attempts(&self, repo: &str, issue: u64, head: &str, reason: &str) -> Result<usize> {
+    pub fn fix_attempts(&self, repo: &str, issue: u64, head: &str, reason: &str) -> Result<usize> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events
              WHERE repo = ?1 AND issue = ?2 AND kind = 'spawn-fix'
@@ -495,13 +495,7 @@ impl Store {
         Ok(usize::try_from(n)?)
     }
 
-    pub(crate) fn restore_conflict(
-        &self,
-        before: &QueueEntry,
-        after: &QueueEntry,
-        merge: &str,
-        actor: &str,
-    ) -> Result<bool> {
+    pub fn restore_conflict(&self, before: &QueueEntry, after: &QueueEntry, merge: &str, actor: &str) -> Result<bool> {
         self.in_immediate_tx(|s| {
             if s.queue_get(&before.repo, before.issue)?.as_ref() != Some(before)
                 || s.has_open_ask(&before.repo, before.issue)?
@@ -518,7 +512,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
+    pub fn has_event(&self, repo: &str, issue: u64, kind: &str) -> Result<bool> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
             params![repo, i64::try_from(issue)?, kind],
@@ -527,11 +521,11 @@ impl Store {
         Ok(n > 0)
     }
 
-    pub(crate) fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
+    pub fn last_job_run_ts(&self, repo: &str, kind: &str) -> Result<Option<i64>> {
         Ok(self.job_history(repo, kind)?.last_completed_ts)
     }
 
-    pub(crate) fn job_history(&self, repo: &str, kind: &str) -> Result<JobHistory> {
+    pub fn job_history(&self, repo: &str, kind: &str) -> Result<JobHistory> {
         let mut stmt = self
             .conn
             .prepare("SELECT ts, data FROM events WHERE repo = ?1 AND kind = ?2 ORDER BY ts DESC, seq DESC")?;
@@ -567,7 +561,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
+    pub fn merged_stats(&self, now: i64) -> Result<(usize, Vec<usize>, usize, f64)> {
         let day: i64 = 86_400;
         let since_7d = now - 7 * day;
         let since_1d = now - day;
@@ -617,7 +611,7 @@ impl Store {
         self.recent_done_at(repo, done_hours, Self::now_ts())
     }
 
-    pub(crate) fn recent_done_at(&self, repo: Option<&str>, done_hours: u64, now: i64) -> Result<Vec<RecentDoneItem>> {
+    pub fn recent_done_at(&self, repo: Option<&str>, done_hours: u64, now: i64) -> Result<Vec<RecentDoneItem>> {
         if done_hours == 0 {
             return Ok(Vec::new());
         }
@@ -661,7 +655,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn lane_spawn_meta(&self, lane: &str, repo: Option<&str>, issue: Option<u64>) -> Result<LaneSpawnMeta> {
+    pub fn lane_spawn_meta(&self, lane: &str, repo: Option<&str>, issue: Option<u64>) -> Result<LaneSpawnMeta> {
         let mut meta = LaneSpawnMeta::default();
         let mut args: Vec<rusqlite::types::Value> = vec![lane.to_string().into()];
         let repo_clause = if let Some(r) = repo {
@@ -780,7 +774,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn events_of_kinds(&self, repo: &str, kinds: &[&str]) -> Result<Vec<EventRecord>> {
+    pub fn events_of_kinds(&self, repo: &str, kinds: &[&str]) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, ts, repo, issue, kind, actor, data
              FROM events WHERE repo = ?1 AND kind IN (SELECT value FROM json_each(?2)) ORDER BY seq ASC",
@@ -794,7 +788,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn events_of_kind_all_repos(&self, kind: &str) -> Result<Vec<EventRecord>> {
+    pub fn events_of_kind_all_repos(&self, kind: &str) -> Result<Vec<EventRecord>> {
         let mut stmt = self
             .conn
             .prepare("SELECT seq, ts, repo, issue, kind, actor, data FROM events WHERE kind = ?1 ORDER BY seq ASC")?;
@@ -806,7 +800,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn latest_events_of_kind_per_repo(&self, kind: &str) -> Result<Vec<EventRecord>> {
+    pub fn latest_events_of_kind_per_repo(&self, kind: &str) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.seq, e.ts, e.repo, e.issue, e.kind, e.actor, e.data
              FROM events e
@@ -895,7 +889,7 @@ impl Store {
             .0)
     }
 
-    pub(crate) fn queue_add_labeled(
+    pub fn queue_add_labeled(
         &self,
         repo: &str,
         issue: u64,
@@ -909,7 +903,7 @@ impl Store {
             .0)
     }
 
-    pub(crate) fn queue_add_labeled_with_event(
+    pub fn queue_add_labeled_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -921,7 +915,7 @@ impl Store {
         self.queue_insert_if_missing_with_event(repo, issue, title, issue_url, labels, actor, false)
     }
 
-    pub(crate) fn queue_add_front_labeled(
+    pub fn queue_add_front_labeled(
         &self,
         repo: &str,
         issue: u64,
@@ -935,7 +929,7 @@ impl Store {
             .0)
     }
 
-    pub(crate) fn queue_add_front_labeled_with_event(
+    pub fn queue_add_front_labeled_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -962,7 +956,7 @@ impl Store {
             .0)
     }
 
-    pub(crate) fn queue_add_spike_with_event(
+    pub fn queue_add_spike_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -1086,7 +1080,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_adopt_pr_drive(&self, entry: &mut QueueEntry, pr: &HostPr, actor: &str) -> Result<bool> {
+    pub fn queue_adopt_pr_drive(&self, entry: &mut QueueEntry, pr: &HostPr, actor: &str) -> Result<bool> {
         if !pr.same_repo {
             return Ok(false);
         }
@@ -1254,7 +1248,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn queue_mark_pr_ready(&self, repo: &str, pr_number: u64, actor: &str) -> Result<Option<u64>> {
+    pub fn queue_mark_pr_ready(&self, repo: &str, pr_number: u64, actor: &str) -> Result<Option<u64>> {
         let now = Self::now_ts();
         let pr_i64 = i64::try_from(pr_number).unwrap_or(0);
         let draft_wait = format!("PR #{pr_number} is draft");
@@ -1362,11 +1356,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn queue_list_drive_candidates(
-        &self,
-        repo: &str,
-        follow_through_waiting: &str,
-    ) -> Result<Vec<QueueEntry>> {
+    pub fn queue_list_drive_candidates(&self, repo: &str, follow_through_waiting: &str) -> Result<Vec<QueueEntry>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT repo, issue, position, stage, round, blocked_by, lane, pr_number, pr_url, pr_draft,
                     issue_url, title, head_sha, failed_heads, last_verdict, waiting, updated_at, workflow,
@@ -1384,7 +1374,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn queue_done_issue_numbers(&self, repo: &str, follow_through_waiting: &str) -> Result<HashSet<u64>> {
+    pub fn queue_done_issue_numbers(&self, repo: &str, follow_through_waiting: &str) -> Result<HashSet<u64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT issue FROM queue_items
              WHERE repo = ?1 AND stage IN ('merged', 'closed')
@@ -1403,7 +1393,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn queue_find_by_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
+    pub fn queue_find_by_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
         let row: Option<(String, i64)> = self
             .conn
             .prepare("SELECT repo, issue FROM queue_items WHERE lane = ?1 LIMIT 1")?
@@ -1412,7 +1402,7 @@ impl Store {
         Ok(row.and_then(|(repo, issue)| u64::try_from(issue).ok().map(|n| (repo, n))))
     }
 
-    pub(crate) fn queue_clear_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
+    pub fn queue_clear_lane(&self, lane: &str) -> Result<Option<(String, u64)>> {
         self.in_immediate_tx(|s| {
             let found = s.queue_find_by_lane(lane)?;
             if found.is_some() {
@@ -1425,7 +1415,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_remember_cloud_left(&self, repo: &str, issue: Option<u64>, left: &str) -> Result<()> {
+    pub fn queue_remember_cloud_left(&self, repo: &str, issue: Option<u64>, left: &str) -> Result<()> {
         self.in_immediate_tx(|s| {
             let entry = issue.map(|n| s.queue_get(repo, n)).transpose()?.flatten();
             let Some(mut entry) = entry.filter(|e| !e.workflow.cloud_late) else {
@@ -1437,7 +1427,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_kill_unclosed(&self, lane: &str, note: &str, actor: &str) -> Result<()> {
+    pub fn queue_kill_unclosed(&self, lane: &str, note: &str, actor: &str) -> Result<()> {
         self.in_immediate_tx(|s| {
             let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
                 return Ok(());
@@ -1455,7 +1445,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_stop_lane(&self, lane: &str, actor: &str) -> Result<Option<StoppedLane>> {
+    pub fn queue_stop_lane(&self, lane: &str, actor: &str) -> Result<Option<StoppedLane>> {
         self.in_immediate_tx(|s| {
             let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
                 return Ok(None);
@@ -1490,7 +1480,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_restore_stopped_lane(&self, lane: &str, stopped: &StoppedLane) -> Result<()> {
+    pub fn queue_restore_stopped_lane(&self, lane: &str, stopped: &StoppedLane) -> Result<()> {
         self.in_immediate_tx(|s| {
             let Some(fresh) = s.queue_get(&stopped.repo, stopped.issue)? else {
                 return Ok(());
@@ -1571,7 +1561,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn in_immediate_tx<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+    pub fn in_immediate_tx<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
         if !self.conn.is_autocommit() {
             return f(self);
         }
@@ -1588,7 +1578,7 @@ impl Store {
         }
     }
 
-    pub(crate) fn queue_get_with_open_ask(&self, repo: &str, issue: u64) -> Result<Option<(QueueEntry, bool)>> {
+    pub fn queue_get_with_open_ask(&self, repo: &str, issue: u64) -> Result<Option<(QueueEntry, bool)>> {
         self.conn.execute_batch("BEGIN")?;
         let res = (|| {
             let Some(entry) = self.queue_get(repo, issue)? else {
@@ -1609,12 +1599,12 @@ impl Store {
         }
     }
 
-    pub(crate) fn queue_save_drive(&self, entry: &QueueEntry) -> Result<bool> {
+    pub fn queue_save_drive(&self, entry: &QueueEntry) -> Result<bool> {
         let expected_pr = ExpectedPrState::from_entry(entry);
         self.queue_save_drive_expected(entry, &expected_pr)
     }
 
-    pub(crate) fn queue_save_drive_expected(&self, entry: &QueueEntry, expected_pr: &ExpectedPrState) -> Result<bool> {
+    pub fn queue_save_drive_expected(&self, entry: &QueueEntry, expected_pr: &ExpectedPrState) -> Result<bool> {
         self.in_immediate_tx(|s| {
             let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
                 return Ok(false);
@@ -1623,7 +1613,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_replace_check_wait(
+    pub fn queue_replace_check_wait(
         &self,
         repo: &str,
         issue: u64,
@@ -1634,7 +1624,7 @@ impl Store {
         self.queue_edit_check_wait(repo, issue, expected_pr, from, |e| e.waiting = Some(to.to_string()))
     }
 
-    pub(crate) fn queue_edit_check_wait(
+    pub fn queue_edit_check_wait(
         &self,
         repo: &str,
         issue: u64,
@@ -1695,7 +1685,7 @@ impl Store {
         Ok(!other_owner)
     }
 
-    pub(crate) fn queue_save_drive_in_tx(
+    pub fn queue_save_drive_in_tx(
         &self,
         fresh: &QueueEntry,
         entry: &QueueEntry,
@@ -1764,7 +1754,7 @@ impl Store {
         Ok(updated > 0)
     }
 
-    pub(crate) fn queue_claim_spawn<S: BuildHasher>(
+    pub fn queue_claim_spawn<S: BuildHasher>(
         &self,
         repo: &str,
         issue: u64,
@@ -1806,7 +1796,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_release_spawn(
+    pub fn queue_release_spawn(
         &self,
         repo: &str,
         issue: u64,
@@ -1830,7 +1820,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_expect_late_cloud_lane(&self, repo: &str, issue: u64) -> Result<()> {
+    pub fn queue_expect_late_cloud_lane(&self, repo: &str, issue: u64) -> Result<()> {
         self.in_immediate_tx(|s| {
             let Some(mut fresh) = s.queue_get(repo, issue)? else {
                 return Ok(());
@@ -1840,7 +1830,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_hold_cloud_fallback(
+    pub fn queue_hold_cloud_fallback(
         &self,
         entry: &mut QueueEntry,
         claimed: IssueStage,
@@ -1867,7 +1857,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_commit_spawn(
+    pub fn queue_commit_spawn(
         &self,
         entry: &QueueEntry,
         expected_pr: &ExpectedPrState,
@@ -1902,7 +1892,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_save_drive_wait(
+    pub fn queue_save_drive_wait(
         &self,
         entry: &QueueEntry,
         expected_stage: IssueStage,
@@ -1994,7 +1984,7 @@ impl Store {
         }
     }
 
-    pub(crate) fn queue_save_drive_with_ask(
+    pub fn queue_save_drive_with_ask(
         &self,
         entry: &mut QueueEntry,
         ask: Option<PendingDriveAsk<'_>>,
@@ -2006,7 +1996,7 @@ impl Store {
         self.queue_save_drive_with_ask_expected(entry, &expected_pr, ask, forget_lane, events, actor)
     }
 
-    pub(crate) fn queue_save_drive_with_ask_expected(
+    pub fn queue_save_drive_with_ask_expected(
         &self,
         entry: &mut QueueEntry,
         expected_pr: &ExpectedPrState,
@@ -2071,13 +2061,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_unblock_rethink_child(
-        &self,
-        repo: &str,
-        issue: u64,
-        blocker: u64,
-        actor: &str,
-    ) -> Result<bool> {
+    pub fn queue_unblock_rethink_child(&self, repo: &str, issue: u64, blocker: u64, actor: &str) -> Result<bool> {
         self.in_immediate_tx(|s| {
             let Some(mut fresh) = s.queue_get(repo, issue)? else {
                 return Ok(false);
@@ -2108,7 +2092,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_close_rethink_child(
+    pub fn queue_close_rethink_child(
         &self,
         repo: &str,
         issue: u64,
@@ -2148,7 +2132,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn queue_update_workflow<R>(
+    pub fn queue_update_workflow<R>(
         &self,
         repo: &str,
         issue: u64,
@@ -2177,12 +2161,7 @@ impl Store {
         Ok(self.queue_remove_with_event(repo, issue, actor)?.0)
     }
 
-    pub(crate) fn queue_remove_with_event(
-        &self,
-        repo: &str,
-        issue: u64,
-        actor: &str,
-    ) -> Result<(bool, Option<EventRecord>)> {
+    pub fn queue_remove_with_event(&self, repo: &str, issue: u64, actor: &str) -> Result<(bool, Option<EventRecord>)> {
         let issue_i64 = i64::try_from(issue).unwrap_or(0);
         let n = self
             .conn
@@ -2225,7 +2204,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn queue_set_blockers_with_event(
+    pub fn queue_set_blockers_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -2276,7 +2255,7 @@ impl Store {
         Ok(self.queue_set_parked_with_event(repo, issue, parked, actor)?.0)
     }
 
-    pub(crate) fn queue_set_parked_with_event(
+    pub fn queue_set_parked_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -2334,7 +2313,7 @@ impl Store {
         clippy::too_many_arguments,
         reason = "claim helper mirrors queue_add_from_pr metadata plus lease params"
     )]
-    pub(crate) fn queue_claim_with_event(
+    pub fn queue_claim_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -2519,7 +2498,7 @@ impl Store {
         Ok((entry, ev))
     }
 
-    pub(crate) fn queue_unclaim_with_event(
+    pub fn queue_unclaim_with_event(
         &self,
         repo: &str,
         issue: u64,
@@ -2577,7 +2556,7 @@ impl Store {
         clippy::too_many_arguments,
         reason = "expiry rechecks the holder and deadline it was decided on"
     )]
-    pub(crate) fn queue_expire_claim(
+    pub fn queue_expire_claim(
         &self,
         repo: &str,
         issue: u64,
@@ -2616,7 +2595,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn land_hold_set(&self, scope: &str, held: bool, reason: &str, actor: &str) -> Result<bool> {
+    pub fn land_hold_set(&self, scope: &str, held: bool, reason: &str, actor: &str) -> Result<bool> {
         let n = if held {
             self.conn.execute(
                 "INSERT OR IGNORE INTO land_holds (scope, reason, actor, since) VALUES (?1, ?2, ?3, ?4)",
@@ -2656,7 +2635,7 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
-    pub(crate) fn land_hold_for(&self, repo: &str) -> Result<Option<LandHold>> {
+    pub fn land_hold_for(&self, repo: &str) -> Result<Option<LandHold>> {
         Ok(self
             .land_holds()?
             .into_iter()
@@ -2677,7 +2656,7 @@ impl Store {
             .0)
     }
 
-    pub(crate) fn create_ask_with_event(
+    pub fn create_ask_with_event(
         &self,
         repo: &str,
         issue: Option<u64>,
@@ -2817,7 +2796,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn has_open_ask(&self, repo: &str, issue: u64) -> Result<bool> {
+    pub fn has_open_ask(&self, repo: &str, issue: u64) -> Result<bool> {
         let issue_i = i64::try_from(issue).map_err(|e| anyhow!("issue number {issue} out of range: {e}"))?;
         let found: Option<i64> = self
             .conn
@@ -2830,7 +2809,7 @@ impl Store {
         Ok(found.is_some())
     }
 
-    pub(crate) fn get_ask(&self, id: &str) -> Result<Option<AskRecord>> {
+    pub fn get_ask(&self, id: &str) -> Result<Option<AskRecord>> {
         self.conn
             .query_row(
                 "SELECT id, repo, issue, kind, question, options, status, answer, answered_by, created_at, answered_at, images
@@ -2921,7 +2900,7 @@ impl Store {
         Ok(self.answer_ask_with_pr_delta(id, choice, actor, adopted_pr)?.0)
     }
 
-    pub(crate) fn answer_ask_with_pr_delta(
+    pub fn answer_ask_with_pr_delta(
         &self,
         id: &str,
         choice: &str,
@@ -3159,7 +3138,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn is_drive_owned(&self, id: &str) -> Result<bool> {
+    pub fn is_drive_owned(&self, id: &str) -> Result<bool> {
         let owned: Option<Option<i64>> = self
             .conn
             .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))
@@ -3257,7 +3236,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
+    pub fn push_vapid_key_or_insert(&self, fresh: &str) -> Result<String> {
         self.conn.execute(
             "INSERT OR IGNORE INTO push_vapid (id, private_key, created_at) VALUES (1, ?1, ?2)",
             params![fresh, Self::now_ts()],
@@ -3266,7 +3245,7 @@ impl Store {
             .ok_or_else(|| anyhow!("VAPID key missing after insert"))
     }
 
-    pub(crate) fn push_escalation_swap(
+    pub fn push_escalation_swap(
         &self,
         repo: &str,
         rate_limited: Option<bool>,
@@ -3292,13 +3271,7 @@ impl Store {
         Ok((before, now))
     }
 
-    pub(crate) fn lane_watch_observe(
-        &self,
-        lane: &str,
-        fingerprint: &str,
-        now: i64,
-        recover_secs: i64,
-    ) -> Result<LaneWatch> {
+    pub fn lane_watch_observe(&self, lane: &str, fingerprint: &str, now: i64, recover_secs: i64) -> Result<LaneWatch> {
         self.conn.execute(
             "INSERT INTO lane_watch (lane, fingerprint, changed_at, since) VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(lane) DO UPDATE SET
@@ -3326,7 +3299,7 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub(crate) fn lane_watch_set(&self, lane: &str, changed_at: i64, nudged: bool) -> Result<()> {
+    pub fn lane_watch_set(&self, lane: &str, changed_at: i64, nudged: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_watch SET nudged = ?3, changed_at = ?2, since = ?2 WHERE lane = ?1",
             params![lane, changed_at, nudged],
@@ -3334,7 +3307,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn lane_watch_resume(&self, lane: &str, now: i64, respawns: u32) -> Result<()> {
+    pub fn lane_watch_resume(&self, lane: &str, now: i64, respawns: u32) -> Result<()> {
         self.conn.execute(
             "INSERT INTO lane_watch (lane, fingerprint, changed_at, nudged, respawns, since) VALUES (?1, '', ?2, 0, ?3, ?2)
              ON CONFLICT(lane) DO UPDATE SET
@@ -3344,7 +3317,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn lane_watch_observe_job(&self, lane: &str, fingerprint: &str, now: i64) -> Result<LaneWatch> {
+    pub fn lane_watch_observe_job(&self, lane: &str, fingerprint: &str, now: i64) -> Result<LaneWatch> {
         self.conn.execute(
             "INSERT INTO lane_watch (lane, fingerprint, changed_at, since, is_job) VALUES (?1, ?2, ?3, ?3, 1)
              ON CONFLICT(lane) DO UPDATE SET
@@ -3368,13 +3341,13 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub(crate) fn lane_watch_forget(&self, lane: &str) -> Result<()> {
+    pub fn lane_watch_forget(&self, lane: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM lane_watch WHERE lane = ?1", params![lane])?;
         self.lane_progress_forget(lane)
     }
 
-    pub(crate) fn lane_watch_prune(&self) -> Result<()> {
+    pub fn lane_watch_prune(&self) -> Result<()> {
         self.conn
             .prepare_cached(
                 "DELETE FROM lane_watch WHERE is_job = 0 AND lane NOT IN (SELECT lane FROM queue_items WHERE lane IS NOT NULL)",
@@ -3383,7 +3356,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn lane_watch_prune_jobs(&self, live_job_lanes: &[&str]) -> Result<()> {
+    pub fn lane_watch_prune_jobs(&self, live_job_lanes: &[&str]) -> Result<()> {
         if live_job_lanes.is_empty() {
             self.conn
                 .prepare_cached("DELETE FROM lane_watch WHERE is_job = 1")?
@@ -3399,7 +3372,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn active_account(&self, provider: &str) -> Result<Option<String>> {
+    pub fn active_account(&self, provider: &str) -> Result<Option<String>> {
         self.conn
             .prepare_cached("SELECT account FROM active_accounts WHERE provider = ?1")?
             .query_row(params![provider], |r| r.get(0))
@@ -3407,7 +3380,7 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub(crate) fn all_active_accounts(&self) -> Result<BTreeMap<String, String>> {
+    pub fn all_active_accounts(&self) -> Result<BTreeMap<String, String>> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT provider, account FROM active_accounts")?;
@@ -3420,7 +3393,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) fn set_active_account(&self, provider: &str, account: &str) -> Result<()> {
+    pub fn set_active_account(&self, provider: &str, account: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO active_accounts (provider, account, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at",
@@ -3677,7 +3650,7 @@ fn validate_pr_adopt_resolution<'a>(
     Ok(Some(pr))
 }
 
-pub(crate) fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
+pub fn is_round_grant_answer(answer: &str, options: &[String]) -> bool {
     let a = answer.trim();
     if ROUND_GRANT_ANSWERS.iter().any(|g| a.eq_ignore_ascii_case(g)) {
         return true;
@@ -3875,7 +3848,7 @@ impl Store {
         Ok(changed > 0)
     }
 
-    pub(crate) fn ci_edit_approval(&self, repo: &str, issue: u64, head_sha: &str) -> Result<Option<bool>> {
+    pub fn ci_edit_approval(&self, repo: &str, issue: u64, head_sha: &str) -> Result<Option<bool>> {
         let row = self
             .conn
             .query_row(
@@ -3887,7 +3860,7 @@ impl Store {
         Ok(row.map(|v| v != 0))
     }
 
-    pub(crate) fn record_ci_edit_decision(
+    pub fn record_ci_edit_decision(
         &self,
         repo: &str,
         issue: u64,
@@ -3912,7 +3885,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn has_open_ci_edit_ask(&self, repo: &str, issue: u64, head_sha: &str) -> Result<bool> {
+    pub fn has_open_ci_edit_ask(&self, repo: &str, issue: u64, head_sha: &str) -> Result<bool> {
         let short = crate::model::notes::short_digest(head_sha);
         let found: Option<String> = self
             .conn
@@ -3933,7 +3906,7 @@ impl Store {
 
 #[cfg(any(test, feature = "test-support"))]
 impl Store {
-    pub(crate) fn lane_watch_backdate(&self, lane: &str, secs: i64) -> Result<()> {
+    pub fn lane_watch_backdate(&self, lane: &str, secs: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_watch SET changed_at = changed_at - ?2, since = since - ?2 WHERE lane = ?1",
             params![lane, secs],
@@ -3942,9 +3915,9 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Store {
-    pub(crate) fn lane_watch_backdate_silence(&self, lane: &str, secs: i64) -> Result<()> {
+    pub fn lane_watch_backdate_silence(&self, lane: &str, secs: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE lane_watch SET changed_at = changed_at - ?2 WHERE lane = ?1",
             params![lane, secs],
@@ -3952,7 +3925,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn open_or_reuse_ask(
+    pub fn open_or_reuse_ask(
         &self,
         repo: &str,
         issue: Option<u64>,
@@ -3966,13 +3939,13 @@ impl Store {
         Ok(ask)
     }
 
-    pub(crate) fn shift_event_timestamps_for_test(&self, delta_secs: i64) -> Result<()> {
+    pub fn shift_event_timestamps_for_test(&self, delta_secs: i64) -> Result<()> {
         self.conn
             .execute("UPDATE events SET ts = ts + ?1", params![delta_secs])?;
         Ok(())
     }
 
-    pub(crate) fn reader(&self) -> Result<Option<Self>> {
+    pub fn reader(&self) -> Result<Option<Self>> {
         let Some(path) = self.path() else {
             return Ok(None);
         };

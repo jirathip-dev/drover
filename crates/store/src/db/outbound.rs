@@ -4,9 +4,9 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 
-pub(crate) const MIRROR_RECEIPT_TTL_SECS: i64 = 86_400;
+pub const MIRROR_RECEIPT_TTL_SECS: i64 = 86_400;
 
-pub(crate) struct MirrorTip<'a> {
+pub struct MirrorTip<'a> {
     pub repo: &'a str,
     pub remote: &'a str,
     pub branch: &'a str,
@@ -14,14 +14,14 @@ pub(crate) struct MirrorTip<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Check {
+pub struct Check {
     pub seq: i64,
     pub passed: bool,
     pub head: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Delivery {
+pub struct Delivery {
     pub repo: String,
     pub destination: String,
     pub sha: String,
@@ -50,7 +50,7 @@ impl Delivery {
 }
 
 impl Store {
-    pub(crate) fn last_mirror_tip(&self, tip: &MirrorTip<'_>, now: i64) -> Result<Option<String>> {
+    pub fn last_mirror_tip(&self, tip: &MirrorTip<'_>, now: i64) -> Result<Option<String>> {
         let row = self
             .conn
             .query_row(
@@ -68,7 +68,7 @@ impl Store {
         }))
     }
 
-    pub(crate) fn outbound_deferred(&self, repo: &str, now: i64) -> Result<bool> {
+    pub fn outbound_deferred(&self, repo: &str, now: i64) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE repo=?1 AND kind='outbound-ci-deferred' AND ts>?2)",
             params![repo, now.saturating_sub(300)],
@@ -76,7 +76,7 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn checked_event(&self, repo: &str, sha: &str) -> Result<Option<Check>> {
+    pub fn checked_event(&self, repo: &str, sha: &str) -> Result<Option<Check>> {
         let own = self.own_check(repo, sha)?;
         if own.is_some() {
             return Ok(own);
@@ -119,7 +119,7 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn record_same_tree(&self, repo: &str, issue: Option<u64>, actor: &str, same: &SameTree) -> Result<()> {
+    pub fn record_same_tree(&self, repo: &str, issue: Option<u64>, actor: &str, same: &SameTree) -> Result<()> {
         let Some(check) = self.pr_check(repo, same.pr, &same.checked)?.filter(|c| c.passed) else {
             return Ok(());
         };
@@ -160,7 +160,7 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn active_linux(&self, repo: &str) -> Result<Option<(Delivery, Option<u64>)>> {
+    pub fn active_linux(&self, repo: &str) -> Result<Option<(Delivery, Option<u64>)>> {
         Ok(self
             .conn
             .query_row(
@@ -182,7 +182,7 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn can_send(&self, d: &Delivery, now: i64, limit: u8) -> Result<bool> {
+    pub fn can_send(&self, d: &Delivery, now: i64, limit: u8) -> Result<bool> {
         if let Some(check) = &d.check {
             if check.seq <= 0 || self.checked_event(&d.repo, &d.sha)? != d.check {
                 return Ok(false);
@@ -217,7 +217,7 @@ impl Store {
         Ok(!seen && count < u64::from(limit))
     }
 
-    pub(crate) fn reserve_delivery(&self, d: &Delivery, now: i64, limit: u8) -> Result<bool> {
+    pub fn reserve_delivery(&self, d: &Delivery, now: i64, limit: u8) -> Result<bool> {
         self.in_immediate_tx(|db| {
             if !db.can_send(d, now, limit)? {
                 return Ok(false);
@@ -239,7 +239,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn acknowledge_delivery(&self, d: &Delivery, id: u64, log_url: Option<&str>) -> Result<()> {
+    pub fn acknowledge_delivery(&self, d: &Delivery, id: u64, log_url: Option<&str>) -> Result<()> {
         ensure!(id > 0, "invalid delivery ID");
         let phase = if d.check.is_some() { "done" } else { "accepted" };
         self.in_immediate_tx(|db| {
@@ -253,7 +253,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn finish_linux(&self, d: &Delivery, id: u64, passed: bool, url: &str) -> Result<()> {
+    pub fn finish_linux(&self, d: &Delivery, id: u64, passed: bool, url: &str) -> Result<()> {
         ensure!(d.check.is_none(), "invalid Linux delivery");
         self.in_immediate_tx(|db| {
             let n = db.conn.execute(

@@ -37,7 +37,7 @@ pub struct NeedItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LaneProgress {
+pub struct LaneProgress {
     pub fingerprint: String,
     pub since: i64,
     pub seen_at: i64,
@@ -45,24 +45,24 @@ pub(crate) struct LaneProgress {
 }
 
 impl LaneProgress {
-    pub(crate) fn moved(&self, fingerprint: &str, now: i64, stall_secs: i64) -> bool {
+    pub fn moved(&self, fingerprint: &str, now: i64, stall_secs: i64) -> bool {
         let prodded = self.prodded_at.is_some_and(|at| now.saturating_sub(at) < stall_secs);
         self.fingerprint != fingerprint && !prodded
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PushFailure {
+pub struct PushFailure {
     pub at: i64,
     pub error: String,
 }
 
 impl PushFailure {
-    pub(crate) fn is_leak_refusal(&self) -> bool {
+    pub fn is_leak_refusal(&self) -> bool {
         self.error.contains("mirror push refused") && self.error.contains("leak detected")
     }
 
-    pub(crate) fn is_unconfirmed(&self) -> bool {
+    pub fn is_unconfirmed(&self) -> bool {
         self.error.contains("timed out")
     }
 }

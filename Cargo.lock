@@ -434,10 +434,10 @@ dependencies = [
  "drover-har",
  "drover-laws",
  "drover-leakscan",
+ "drover-store",
  "farrier-service",
  "hkdf",
  "p256",
- "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -494,6 +494,18 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
+]
+
+[[package]]
+name = "drover-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

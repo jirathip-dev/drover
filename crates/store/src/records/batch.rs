@@ -3,17 +3,17 @@ use crate::model::BatchState;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const BRANCH_PREFIX: &str = "drover/batch-";
+pub const BRANCH_PREFIX: &str = "drover/batch-";
 
-pub(crate) const MEMBER_WAIT: &str = "(in batch ";
+pub const MEMBER_WAIT: &str = "(in batch ";
 
-pub(crate) const RUNNING: &str = "checks running";
+pub const RUNNING: &str = "checks running";
 
 const BODY_CHARS: usize = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Phase {
+pub enum Phase {
     Checking,
     Landing,
     Settling,
@@ -21,53 +21,53 @@ pub(crate) enum Phase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Member {
-    pub(crate) issue: u64,
-    pub(crate) pr: u64,
-    pub(crate) head: String,
-    pub(crate) branch: String,
-    pub(crate) title: String,
-    pub(crate) body: String,
-    pub(crate) commit: String,
+pub struct Member {
+    pub issue: u64,
+    pub pr: u64,
+    pub head: String,
+    pub branch: String,
+    pub title: String,
+    pub body: String,
+    pub commit: String,
     #[serde(default)]
-    pub(crate) guarded: bool,
+    pub guarded: bool,
     #[serde(default)]
-    pub(crate) commented: bool,
+    pub commented: bool,
     #[serde(default)]
-    pub(crate) close_failed: bool,
+    pub close_failed: bool,
     #[serde(default)]
-    pub(crate) done: bool,
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Batch {
-    pub(crate) repo: String,
-    pub(crate) id: String,
-    pub(crate) base: String,
-    pub(crate) members: Vec<Member>,
-    pub(crate) phase: Phase,
-    pub(crate) good: usize,
-    pub(crate) bad: Option<usize>,
-    pub(crate) log: String,
+pub struct Batch {
+    pub repo: String,
+    pub id: String,
+    pub base: String,
+    pub members: Vec<Member>,
+    pub phase: Phase,
+    pub good: usize,
+    pub bad: Option<usize>,
+    pub log: String,
     #[serde(default)]
-    pub(crate) measured: bool,
+    pub measured: bool,
     #[serde(default)]
-    pub(crate) failed_gates: Vec<String>,
-    pub(crate) pr: Option<u64>,
-    pub(crate) errors: u32,
-    pub(crate) retry_at: i64,
-    pub(crate) tree_checked: bool,
+    pub failed_gates: Vec<String>,
+    pub pr: Option<u64>,
+    pub errors: u32,
+    pub retry_at: i64,
+    pub tree_checked: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     Check(usize),
     Culprit(usize),
     Land,
 }
 
 impl Batch {
-    pub(crate) fn step(&self) -> Step {
+    pub fn step(&self) -> Step {
         match self.bad {
             None if self.good == self.members.len() => Step::Land,
             None => Step::Check(self.members.len()),
@@ -76,19 +76,19 @@ impl Batch {
         }
     }
 
-    pub(crate) fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         matches!(self.phase, Phase::Checking | Phase::Landing)
     }
 
-    pub(crate) fn paused(&self) -> bool {
+    pub fn paused(&self) -> bool {
         self.retry_at > Store::now_ts()
     }
 
-    pub(crate) fn needs_worker(&self) -> bool {
+    pub fn needs_worker(&self) -> bool {
         self.active() && (matches!(self.step(), Step::Check(_)) || self.paused())
     }
 
-    pub(crate) fn work(&self) -> &'static str {
+    pub fn work(&self) -> &'static str {
         if self.step() == Step::Land {
             "landing"
         } else {
@@ -96,7 +96,7 @@ impl Batch {
         }
     }
 
-    pub(crate) fn state(&self, note: &str) -> BatchState {
+    pub fn state(&self, note: &str) -> BatchState {
         if note.starts_with(RUNNING) {
             BatchState::Checking
         } else if self.phase == Phase::Landing || self.step() == Step::Land {
@@ -110,30 +110,30 @@ impl Batch {
         matches!(self.phase, Phase::Landing | Phase::Settling) && self.members.iter().any(|m| m.issue == issue)
     }
 
-    pub(crate) fn holds(&self, issue: u64) -> bool {
+    pub fn holds(&self, issue: u64) -> bool {
         self.active() && self.members.iter().any(|m| m.issue == issue)
     }
 
-    pub(crate) fn requeue(&self, remaining: &mut std::collections::VecDeque<u64>) {
+    pub fn requeue(&self, remaining: &mut std::collections::VecDeque<u64>) {
         remaining.retain(|n| !self.holds(*n));
         for m in self.members.iter().rev() {
             remaining.push_front(m.issue);
         }
     }
 
-    pub(crate) fn head(&self, count: usize) -> Result<&str> {
+    pub fn head(&self, count: usize) -> Result<&str> {
         self.members
             .get(count.saturating_sub(1))
             .map(|m| m.commit.as_str())
             .ok_or_else(|| anyhow!("batch {} has no member {count}", self.id))
     }
 
-    pub(crate) fn branch(&self) -> Result<String> {
+    pub fn branch(&self) -> Result<String> {
         let head = self.head(self.members.len())?;
         Ok(format!("{BRANCH_PREFIX}{}", short(head)))
     }
 
-    pub(crate) fn wait_text(&self, issue: u64, note: &str) -> String {
+    pub fn wait_text(&self, issue: u64, note: &str) -> String {
         let peers = numbers(self.members.iter().map(|m| m.issue).filter(|n| *n != issue));
         if peers.is_empty() {
             format!("{note} {MEMBER_WAIT}{})", self.id)
@@ -142,12 +142,12 @@ impl Batch {
         }
     }
 
-    pub(crate) fn pr_text(&self) -> Result<(String, String)> {
+    pub fn pr_text(&self) -> Result<(String, String)> {
         let title = format!("batch: {}", numbers(self.members.iter().map(|m| m.issue)));
         Ok((title, self.body(self.members.len())?))
     }
 
-    pub(crate) fn body(&self, count: usize) -> Result<String> {
+    pub fn body(&self, count: usize) -> Result<String> {
         let head = self.head(count)?;
         let members: Vec<&Member> = self.members.iter().take(count).collect();
         let list: String = members
@@ -187,11 +187,11 @@ fn member_notes(member: &Member, room: usize) -> String {
     format!("\n## From PR #{}\n\n{text}\n", member.pr)
 }
 
-pub(crate) fn short(sha: &str) -> &str {
+pub fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-pub(crate) fn numbers(issues: impl Iterator<Item = u64>) -> String {
+pub fn numbers(issues: impl Iterator<Item = u64>) -> String {
     issues.map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
 }
 
