@@ -1,9 +1,6 @@
-crates/core/src/drive.rs: pub fn drive_repo: only tests name it
-crates/core/src/drive.rs: pub fn parse_review_verdict: no other crate names it
-crates/core/src/flow.rs: pub fn decide: no other crate names it
-crates/core/src/flow.rs: pub fn effective_in_flight_cap: no other crate names it
-crates/core/src/flow.rs: pub fn is_dependency_of_occupied: no other crate names it
-crates/core/src/flow.rs: pub fn is_repeated_failure: no other crate names it
+crates/queue/src/drive.rs: pub fn parse_review_verdict: no other crate names it
+crates/queue/src/flow.rs: pub fn is_dependency_of_occupied: no other crate names it
+crates/queue/src/flow.rs: pub fn is_repeated_failure: no other crate names it
 crates/server/src/api.rs: pub fn bad_request: no other crate names it
 crates/server/src/api.rs: pub fn router: no other crate names it
 crates/server/src/lib.rs: pub fn build_router: only tests name it

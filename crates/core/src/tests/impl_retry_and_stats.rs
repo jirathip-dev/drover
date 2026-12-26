@@ -41,18 +41,6 @@ fn assert_retry_after_window(
 }
 
 #[test]
-fn impl_retry_backoff_schedule_and_fast_exit_threshold() {
-    assert_eq!(impl_retry_backoff_secs(0, Some(0)), None);
-    assert_eq!(impl_retry_backoff_secs(1, Some(5)), Some(30));
-    assert_eq!(impl_retry_backoff_secs(2, Some(30)), Some(60));
-    assert_eq!(impl_retry_backoff_secs(3, Some(119)), Some(120));
-    assert_eq!(impl_retry_backoff_secs(4, Some(10)), Some(300));
-    assert_eq!(impl_retry_backoff_secs(9, None), Some(300));
-    assert_eq!(impl_retry_backoff_secs(1, Some(IMPL_FAST_EXIT_SECS)), None);
-    assert_eq!(impl_retry_backoff_secs(3, Some(IMPL_FAST_EXIT_SECS + 60)), None);
-}
-
-#[test]
 fn decide_waits_during_impl_retry_backoff_and_spawns_once_elapsed() {
     let mut e = sample_entry(1, IssueStage::Impl);
     e.workflow.impl_retry_after = Some(1000);

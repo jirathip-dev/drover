@@ -34,7 +34,7 @@ pub fn adopt_pr_option(number: u64, head_branch: &str) -> String {
 }
 
 #[must_use]
-pub fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>)> {
+pub(crate) fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>)> {
     let trimmed = answer.trim();
     let lower = trimmed.to_ascii_lowercase();
     let prefix_lower = "adopt pr #";
@@ -1423,7 +1423,11 @@ pub struct DashboardStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{IssueStage, QueueEntry};
+    use super::{
+        adopt_pr_option, parse_adopt_pr_answer, parse_claim_ttl, IssueStage, QueueEntry, DEFAULT_CLAIM_TTL_SECS,
+        START_FRESH_PR_OPTION,
+    };
+    use anyhow::Result;
     use drover_laws::stage::Stage;
 
     pub(super) fn queued_entry(blocked_by: &[u64]) -> serde_json::Result<QueueEntry> {
@@ -1467,5 +1471,28 @@ mod tests {
             Stage::Parked => "parked",
             Stage::Closed => "closed",
         }
+    }
+
+    #[test]
+    fn parse_claim_ttl_accepts_durations_and_refuses_zero() -> Result<()> {
+        assert_eq!(parse_claim_ttl("4h")?, DEFAULT_CLAIM_TTL_SECS);
+        assert_eq!(parse_claim_ttl("30m")?, 1800);
+        assert_eq!(parse_claim_ttl("3600s")?, 3600);
+        assert_eq!(parse_claim_ttl("90")?, 90);
+        assert!(parse_claim_ttl("0").is_err());
+        assert!(parse_claim_ttl("0h").is_err());
+        assert!(parse_claim_ttl("nope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_pr_answer_parser_handles_adopt_fresh_and_other() {
+        let opt = adopt_pr_option(17, "t3/fix-42");
+        assert_eq!(opt, "Adopt PR #17 (t3/fix-42)");
+        assert_eq!(parse_adopt_pr_answer(&opt), Some((17, Some("t3/fix-42".into()))));
+        assert_eq!(parse_adopt_pr_answer("Adopt PR #9"), Some((9, None)));
+        assert_eq!(parse_adopt_pr_answer(START_FRESH_PR_OPTION), None);
+        assert_eq!(parse_adopt_pr_answer("Park issue"), None);
+        assert_eq!(parse_adopt_pr_answer("Adopt PR #0"), None);
     }
 }

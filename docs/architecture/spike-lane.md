@@ -12,7 +12,7 @@ with a findings note and one promote-or-drop ask. Promote files new issues that 
 ## Context
 
 - Lanes today run `queued → [design] → [architect] → impl → checking → review → [verify] → fix* → ready-to-merge →
-  merged` (`IssueStage` in `crates/base/src/model.rs`, `FlowAction` in `crates/core/src/flow.rs`).
+  merged` (`IssueStage` in `crates/base/src/model.rs`, `FlowAction` in `crates/queue/src/flow.rs`).
 - Optional stages are lane kinds the flow schedules (`PreImplStage`). They hand their output on through
   `WorkflowState.notes`.
 - Slots: `max_in_flight` per repo, the global `max_heavy` for `heavy = true` repos, and `serial` locks

@@ -3,7 +3,7 @@ use crate::config::RepoConfig;
 use crate::db::Store;
 use crate::drive::claim::{merged_pr_reason, open_pr_reason};
 use crate::host::RepoHost;
-use crate::model::{claim_wait_reason, parse_claim_ttl, IssueStage, QueueEntry, DEFAULT_CLAIM_TTL_SECS};
+use crate::model::{claim_wait_reason, IssueStage, QueueEntry};
 use crate::service::DroverService;
 use crate::shed::LaneRunner;
 use crate::waiting::WaitKind;
@@ -33,18 +33,6 @@ pub(super) fn expire(svc: &DroverService, issue: u64) -> Result<()> {
     let mut e = entry(svc, issue)?;
     e.claimed_until = Some(Store::now_ts() - 10);
     svc.with_store_ro(|s| s.queue_upsert(&e))?
-}
-
-#[test]
-fn parse_claim_ttl_accepts_durations_and_refuses_zero() -> Result<()> {
-    assert_eq!(parse_claim_ttl("4h")?, DEFAULT_CLAIM_TTL_SECS);
-    assert_eq!(parse_claim_ttl("30m")?, 1800);
-    assert_eq!(parse_claim_ttl("3600s")?, 3600);
-    assert_eq!(parse_claim_ttl("90")?, 90);
-    assert!(parse_claim_ttl("0").is_err());
-    assert!(parse_claim_ttl("0h").is_err());
-    assert!(parse_claim_ttl("nope").is_err());
-    Ok(())
 }
 
 #[test]

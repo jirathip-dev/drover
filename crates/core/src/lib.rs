@@ -1,13 +1,6 @@
-pub mod amend;
-mod ask_images;
-pub mod bundle;
 pub mod clean;
-mod dispatch;
 pub mod doctor;
-pub mod drive;
-pub mod flow;
 pub mod host;
-pub mod liveness;
 pub mod migrate;
 pub mod needs_you;
 pub mod ops;
@@ -15,32 +8,31 @@ pub mod pets;
 pub mod push;
 pub mod ratchet;
 pub(crate) mod release;
-pub(crate) mod rethink;
 pub mod self_update;
 pub mod service;
 mod serving;
 pub mod signal;
 pub mod timer;
 pub mod triage;
-pub mod trust;
 pub(crate) mod ui_sync;
-pub mod waiting;
 pub mod webhook;
 pub use drover_base::{config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
-use drover_checks::disk;
 pub use drover_checks::{ci_guard, git_push, worktree};
+use drover_checks::{disk, same_tree};
 pub use drover_lanes::{cloud, shed};
 pub use drover_mirrors::mirror_watch;
 use drover_mirrors::outbound;
+#[cfg(test)]
+use drover_queue::dispatch;
+pub use drover_queue::{amend, bundle, drive, flow, liveness, spike, trust, waiting, workflow};
+use drover_queue::{ask_images, rethink};
 pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};
 use drover_ratchet::{hotspots, setup_runner};
 use drover_runners::check_runner;
 pub use drover_store::db;
 use drover_store::{records, service_api};
 pub use service::DroverService;
-pub mod spike;
-pub mod workflow;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.
 pub const BUILD_SHA: &str = match option_env!("DROVER_BUILD_SHA") {
@@ -58,13 +50,13 @@ pub fn version_line() -> String {
 mod tests {
     pub(crate) use drover_store::test_support::{test_git, test_git_config};
     mod apns;
+    mod batch;
     mod body_gate;
     mod bundle;
     mod claims;
     mod cloud_lanes;
     mod drive_concurrency;
     mod external_prs;
-    mod flow_transitions;
     mod har;
     mod heavy_leases;
     mod heavy_slots;
@@ -107,14 +99,11 @@ mod tests {
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
     use crate::drive::WorktreeManager;
-    use crate::flow::{
-        decide, effective_in_flight_cap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction, IssueFacts,
-        PreImplStage,
-    };
+    use crate::flow::{decide, FlowAction, IssueFacts};
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
     use crate::mirror_watch::watch_mirrors;
-    use crate::model::{CheckState, HostPr, IssueStage, QueueEntry, StageVerdict, WorkflowState};
+    use crate::model::{CheckState, HostPr, IssueStage, StageVerdict};
     use crate::service::DroverService;
     use crate::shed::{FakeLaneRunner, LaneRunner};
     use anyhow::Result;
@@ -139,59 +128,6 @@ mod tests {
         fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
             Ok(PathBuf::from(format!("/tmp/drv-test-job-{job}")))
         }
-    }
-
-    fn sample_entry(issue: u64, stage: IssueStage) -> QueueEntry {
-        QueueEntry {
-            repo: "demo".into(),
-            issue,
-            position: i64::try_from(issue).unwrap_or(0),
-            stage,
-            round: 0,
-            blocked_by: vec![],
-            lane: None,
-            pr_number: None,
-            pr_url: None,
-            pr_draft: false,
-            issue_url: None,
-            title: Some(format!("Issue {issue}")),
-            head_sha: None,
-            failed_heads: vec![],
-            last_verdict: None,
-            waiting: None,
-            updated_at: 0,
-            workflow: WorkflowState::default(),
-            claimed_by: None,
-            claimed_until: None,
-            batch: None,
-            checks_alone: None,
-            bundle: None,
-        }
-    }
-
-    #[test]
-    fn recovery_cap_triggers_on_two_repeated_failures_and_allows_dep_override() {
-        let mut a = sample_entry(1, IssueStage::Fix);
-        a.pr_number = Some(10);
-        a.failed_heads = vec!["a".repeat(40), "b".repeat(40)];
-        a.blocked_by = vec![3];
-
-        let mut b = sample_entry(2, IssueStage::Fix);
-        b.pr_number = Some(11);
-        b.failed_heads = vec!["c".repeat(40), "d".repeat(40)];
-
-        let c = sample_entry(3, IssueStage::Queued);
-        let entries = vec![a, b, c];
-
-        let (cap, active) = effective_in_flight_cap(4, true, false, &entries);
-        assert!(active);
-        assert_eq!(cap, 2);
-        assert!(is_dependency_of_occupied(3, &entries));
-        assert!(!is_dependency_of_occupied(99, &entries));
-
-        let (cap_off, active_off) = effective_in_flight_cap(4, false, false, &entries);
-        assert!(!active_off);
-        assert_eq!(cap_off, 4);
     }
 
     #[test]
@@ -325,15 +261,7 @@ mod tests {
         Ok(())
     }
 
-    pub(crate) fn drive_demo(
-        cfg: &RepoConfig,
-        store: &Store,
-        host: &dyn RepoHost,
-        lanes: &dyn LaneRunner,
-        worktrees: &dyn WorktreeManager,
-    ) -> Result<crate::drive::DriveReport> {
-        crate::drive::drive_repo("demo", cfg, store, host, lanes, worktrees, "daemon")
-    }
+    pub(crate) use drover_queue::test_support::{drive_demo, green_pr, sample_entry};
 
     fn issue_state(host: &FakeHost, number: u64) -> Result<Option<String>> {
         host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
@@ -674,88 +602,6 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn pre_impl_stage_needs_role_and_matching_label() {
-        let roles = strings(&["impl", "rev", "design", "architect"]);
-        let none = BTreeMap::new();
-        let labels = strings(&["Design", "architect"]);
-
-        assert_eq!(
-            next_pre_impl_stage(&strings(&["impl", "rev"]), &none, &labels, &[]),
-            None
-        );
-        assert_eq!(next_pre_impl_stage(&roles, &none, &strings(&["bug"]), &[]), None);
-
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &[]),
-            Some(PreImplStage::Design)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design"])),
-            Some(PreImplStage::Architect)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
-            None
-        );
-
-        let mut custom = BTreeMap::new();
-        custom.insert("design".to_string(), strings(&["needs-design"]));
-        custom.insert("architect".to_string(), strings(&["*"]));
-        assert_eq!(
-            next_pre_impl_stage(&roles, &custom, &labels, &[]),
-            Some(PreImplStage::Architect)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &custom, &strings(&["needs-design"]), &[]),
-            Some(PreImplStage::Design)
-        );
-    }
-
-    #[test]
-    fn pre_impl_stages_run_in_roles_order() {
-        let none = BTreeMap::new();
-        let labels = strings(&["design", "architect"]);
-        let roles = strings(&["Architect", "design", "impl", "rev"]);
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &[]),
-            Some(PreImplStage::Architect)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["architect"])),
-            Some(PreImplStage::Design)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
-            None
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &strings(&["design"]), &[]),
-            Some(PreImplStage::Design)
-        );
-        assert_eq!(PreImplStage::from_role(" DESIGN "), Some(PreImplStage::Design));
-        assert_eq!(PreImplStage::from_role("impl"), None);
-    }
-
-    fn green_pr(sha: &str) -> HostPr {
-        HostPr {
-            number: 70,
-            issue: Some(7),
-            title: "Fix #7".into(),
-            body: String::new(),
-            state: "open".into(),
-            head_branch: "drover/issue-7".into(),
-            head_sha: sha.into(),
-            base_branch: "staging".into(),
-            same_repo: true,
-            mergeable: true,
-            draft: false,
-            author: None,
-            url: "https://example/70".into(),
-            ..HostPr::default()
-        }
     }
 
     fn decide_reviewed(verify_role: bool, verify: Option<StageVerdict>) -> FlowAction {

@@ -832,4 +832,38 @@ mod tests {
             "- [x] [bug] a, 2026-12-01 (promoted: #9)\n- [ ] b\n"
         );
     }
+
+    #[test]
+    fn a_quoted_details_tag_in_an_amendment_is_text() {
+        use crate::amend::{amend_body, amendment_line};
+        let first = amendment_line("2026-12-19", "handle the <details> element");
+        let body = amend_body("Problem", &first, false);
+        let second = amendment_line("2026-12-20", "and `</details>` too");
+        let body = amend_body(&body, &second, false);
+        let third = amendment_line("2026-12-21", "done");
+        let body = amend_body(&body, &third, false);
+        assert_eq!(body.matches(crate::amend::AMENDMENTS_HEADING).count(), 1, "{body}");
+        assert_eq!(amendment_count(&body), 3, "{body}");
+        let folded = fold_body(&body, "Spec", "2026-12-22");
+        assert_eq!(amendment_count(&folded), 0, "{folded}");
+        let again = amend_body(&folded, &amendment_line("2026-12-23", "after the fold"), false);
+        assert_eq!(amendment_count(&again), 1, "{again}");
+    }
+
+    #[test]
+    fn amend_body_ignores_a_section_folded_into_details() {
+        use crate::amend::amend_body;
+        let folded = fold_body("Spec\n\n## Amendments\n- old one\n", "New spec", "2026-12-19");
+        let out = amend_body(&folded, "- new", false);
+        assert!(
+            out.starts_with(&folded.trim_end().to_string()),
+            "folded text is untouched: {out}"
+        );
+        assert!(
+            out.ends_with("</details>\n\n## Amendments\n- new\n"),
+            "new live section after it: {out}"
+        );
+        assert_eq!(amendment_count(&folded), 0, "folded amendments are not counted");
+        assert_eq!(amendment_count(&out), 1);
+    }
 }

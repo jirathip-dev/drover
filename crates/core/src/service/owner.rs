@@ -6,7 +6,8 @@ use crate::host::anvil::AnvilHost;
 use crate::host::owner::OwnerPr;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
-use crate::outbound::{same_tree, SameTree};
+use crate::records::outbound::SameTree;
+use crate::same_tree;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 

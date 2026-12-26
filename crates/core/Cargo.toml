@@ -11,7 +11,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-test-support = ["drover-checks/test-support", "drover-lanes/test-support", "drover-mirrors/test-support", "drover-ratchet/test-support", "drover-store/test-support"]
+test-support = ["drover-checks/test-support", "drover-lanes/test-support", "drover-mirrors/test-support", "drover-queue/test-support", "drover-ratchet/test-support", "drover-store/test-support"]
 
 [lints]
 workspace = true
@@ -26,6 +26,7 @@ drover-checks.workspace = true
 drover-lanes.workspace = true
 drover-leakscan.workspace = true
 drover-mirrors.workspace = true
+drover-queue.workspace = true
 drover-ratchet.workspace = true
 drover-runners.workspace = true
 drover-store.workspace = true
@@ -42,6 +43,7 @@ toml.workspace = true
 drover-checks = { workspace = true, features = ["test-support"] }
 drover-lanes = { workspace = true, features = ["test-support"] }
 drover-mirrors = { workspace = true, features = ["test-support"] }
+drover-queue = { workspace = true, features = ["test-support"] }
 drover-ratchet = { workspace = true, features = ["test-support"] }
 drover-store = { workspace = true, features = ["test-support"] }
 shed-client = { workspace = true, features = ["fake"] }

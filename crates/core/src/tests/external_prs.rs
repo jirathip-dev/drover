@@ -1,13 +1,11 @@
 use super::set_pr_head;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
-use crate::drive::{findings_section, is_auto_adopt_eligible, WorktreeManager};
+use crate::drive::{findings_section, WorktreeManager};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
-use crate::model::{
-    adopt_pr_option, parse_adopt_pr_answer, IssueStage, StageVerdict, UpdateConflict, START_FRESH_PR_OPTION,
-};
+use crate::model::{adopt_pr_option, IssueStage, StageVerdict, UpdateConflict, START_FRESH_PR_OPTION};
 use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner};
 use anyhow::{anyhow, Result};
@@ -147,17 +145,6 @@ fn harness(
         Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
     );
     Ok((svc, host, lanes, worktrees))
-}
-
-#[test]
-fn adopt_pr_answer_parser_handles_adopt_fresh_and_other() {
-    let opt = adopt_pr_option(17, "t3/fix-42");
-    assert_eq!(opt, "Adopt PR #17 (t3/fix-42)");
-    assert_eq!(parse_adopt_pr_answer(&opt), Some((17, Some("t3/fix-42".into()))));
-    assert_eq!(parse_adopt_pr_answer("Adopt PR #9"), Some((9, None)));
-    assert_eq!(parse_adopt_pr_answer(START_FRESH_PR_OPTION), None);
-    assert_eq!(parse_adopt_pr_answer("Park issue"), None);
-    assert_eq!(parse_adopt_pr_answer("Adopt PR #0"), None);
 }
 
 fn two_repo_status_harness() -> Result<(DroverService, FakeHost, FakeHost)> {
@@ -1841,47 +1828,6 @@ fn mark_pr_ready_errors_and_leaves_queue_untouched_when_host_keeps_pr_draft() ->
         "must not emit pr-marked-ready when PR stayed draft: {events:?}"
     );
     Ok(())
-}
-
-#[test]
-fn auto_adopt_draft_authors_respects_per_repo_config() {
-    let make_draft = |author: &str| crate::model::HostPr {
-        number: 1,
-        issue: Some(1),
-        title: "WIP: Draft".into(),
-        body: "Fixes #1".into(),
-        state: "open".into(),
-        head_branch: "ext/1".into(),
-        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-        base_branch: "staging".into(),
-        same_repo: true,
-        mergeable: true,
-        draft: true,
-        url: String::new(),
-        author: Some(author.into()),
-        ..crate::model::HostPr::default()
-    };
-
-    let custom = RepoConfig {
-        provider: ProviderKind::Github,
-        slug: "my-org/demo".into(),
-        agent: "codex".into(),
-        auto_adopt_draft_authors: Some(vec!["Custom-Bot".into()]),
-        ..RepoConfig::default()
-    };
-    assert!(is_auto_adopt_eligible(&make_draft("custom-bot"), &custom));
-    assert!(is_auto_adopt_eligible(&make_draft("my-org"), &custom));
-    assert!(is_auto_adopt_eligible(&make_draft("codex"), &custom));
-    assert!(!is_auto_adopt_eligible(&make_draft("claude"), &custom));
-
-    let empty = RepoConfig {
-        auto_adopt_draft_authors: Some(Vec::new()),
-        ..custom
-    };
-    assert!(!is_auto_adopt_eligible(&make_draft("custom-bot"), &empty));
-    assert!(!is_auto_adopt_eligible(&make_draft("claude"), &empty));
-    assert!(is_auto_adopt_eligible(&make_draft("my-org"), &empty));
-    assert!(is_auto_adopt_eligible(&make_draft("codex"), &empty));
 }
 
 #[test]

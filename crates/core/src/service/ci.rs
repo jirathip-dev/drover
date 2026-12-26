@@ -39,11 +39,6 @@ impl DroverService {
         self.wait_idle(local);
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_check_worker(&self) {
-        self.wait_idle(self.ci.running.lock().unwrap_or_else(PoisonError::into_inner));
-    }
-
     fn wait_idle(&self, local: std::sync::MutexGuard<'_, BTreeMap<Place, Reservation>>) {
         drop(
             self.ci
@@ -219,5 +214,12 @@ impl DroverService {
     pub fn with_config_path(mut self, path: std::path::PathBuf) -> Self {
         self.config_path = Some(path);
         self
+    }
+}
+
+#[cfg(test)]
+impl DroverService {
+    pub(crate) fn wait_check_worker(&self) {
+        self.wait_idle(self.ci.running.lock().unwrap_or_else(PoisonError::into_inner));
     }
 }

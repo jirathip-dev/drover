@@ -113,6 +113,27 @@ pub fn valid_oid(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha.bytes().any(|b| b != b'0')
 }
 
+pub fn commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && s.bytes().any(|b| b != b'0')
+}
+
+pub fn snapshot_git(root: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()?;
+    anyhow::ensure!(out.status.success(), "cannot verify snapshot checkout");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
 /// `owner/repo` for a GitHub remote URL (`https://`, `ssh://` or scp-style), else `None`.
 #[must_use]
 pub fn github_slug(url: &str) -> Option<String> {

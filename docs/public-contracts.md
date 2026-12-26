@@ -216,7 +216,7 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
 
-## [`crates/core/src/drive/batch.rs`](../crates/core/src/drive/batch.rs)
+## [`crates/queue/src/drive/batch.rs`](../crates/queue/src/drive/batch.rs)
 
 - A pass belongs to the exact commit the check ran on. It is recorded on the batch commit and on no member head,
   and it is void once the integration branch or any member's PR, head, verdict, ask or blocker changes.
@@ -268,7 +268,7 @@ Default: none, so the part applies its rules to no measured rows.
 - `BatchTree::push` — Refuses to move a branch that exists at another commit.
 - `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
 
-## [`crates/core/src/drive/stuck_merge.rs`](../crates/core/src/drive/stuck_merge.rs)
+## [`crates/queue/src/drive/stuck_merge.rs`](../crates/queue/src/drive/stuck_merge.rs)
 
 - `WorkflowState::merge_retry` counts for one PR and head. An update Drover makes at that head moves it
   to the new head with its count; at any other head it is ignored.
@@ -280,7 +280,7 @@ Default: none, so the part applies its rules to no measured rows.
 - `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
   returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
 
-## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
+## [`crates/queue/src/drive/repair.rs`](../crates/queue/src/drive/repair.rs)
 
 - A fix lane can exit in the middle of merging the integration branch. Only a known, interrupted Drover
   attempt is reconstructed. The ordinary fix path still owns the checkout and the round.
@@ -299,7 +299,7 @@ Default: none, so the part applies its rules to no measured rows.
   A merge of the PR on the host does not need the checkout and is not held back.
 - An owner ask that is due stays an ask when the checkout blocks the update. It then includes the blocking reason.
 
-## [`crates/core/src/drive/repair/dirty.rs`](../crates/core/src/drive/repair/dirty.rs)
+## [`crates/queue/src/drive/repair/dirty.rs`](../crates/queue/src/drive/repair/dirty.rs)
 
 - A published fix may have local edits but no merge in progress. Only a registered, ended attempt at this
   exact head can return to a fix lane, and the checkout is never edited here.
@@ -333,7 +333,7 @@ Default: none, so the part applies its rules to no measured rows.
   has (on `branch` or a detached `HEAD`), and, for a clean checkout, no uncommitted edit. An editor leaving
   does not release a detached commit no remote has.
 
-## [`crates/core/src/flow.rs`](../crates/core/src/flow.rs)
+## [`crates/queue/src/flow.rs`](../crates/queue/src/flow.rs)
 
 - `FlowAction::Update` — Merge `origin/<integration>` into the PR branch before its review lane.
 
@@ -855,7 +855,7 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
   slow pass, in this process or another, could clear or reopen an item from an old answer.
 - A missing item clears only when the source it comes from was read.
 
-## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
+## [`crates/queue/src/waiting.rs`](../crates/queue/src/waiting.rs)
 
 - `WaitKind::RepoPaused` — The repo is paused: drive starts and advances nothing.
 

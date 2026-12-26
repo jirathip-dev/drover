@@ -1,6 +1,5 @@
-use super::commit;
 use crate::config::RepoConfig;
-use crate::git::bare_branch_sha;
+use crate::git::{bare_branch_sha, commit, snapshot_git as git};
 use crate::lockfile::LockGuard;
 use crate::needs::{self, Need};
 use crate::service_api::ServiceApi;
@@ -29,23 +28,6 @@ fn eligible(cfg: &RepoConfig) -> Result<()> {
         );
     }
     Ok(())
-}
-
-pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-        ])
-        .args(args)
-        .current_dir(root)
-        .output()?;
-    ensure!(out.status.success(), "cannot verify snapshot checkout");
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 fn verify(cfg: &RepoConfig, root: &Path, head: &str, base: &str) -> Result<()> {

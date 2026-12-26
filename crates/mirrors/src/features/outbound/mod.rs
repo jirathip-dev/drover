@@ -1,7 +1,7 @@
+use crate::git::commit;
 use anyhow::{ensure, Result};
 
 mod provider;
-pub mod same_tree;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -15,10 +15,6 @@ pub use {
     provider::Transport,
     worker::{outbound_pass, Evidence},
 };
-
-fn commit(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && s.bytes().any(|b| b != b'0')
-}
 
 pub fn confirm_tip(expected: &str, actual: &str) -> Result<()> {
     ensure!(

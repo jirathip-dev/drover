@@ -453,6 +453,7 @@ dependencies = [
  "drover-laws",
  "drover-leakscan",
  "drover-mirrors",
+ "drover-queue",
  "drover-ratchet",
  "drover-runners",
  "drover-store",
@@ -528,6 +529,24 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "drover-queue"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-checks",
+ "drover-lanes",
+ "drover-laws",
+ "drover-ratchet",
+ "drover-runners",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/laws", "crates/leakscan", "crates/har", "crates/hosts", "crates/base", "crates/store", "crates/ratchet", "crates/mirrors", "crates/lanes", "crates/checks", "crates/runners", "crates/core", "crates/server", "crates/cli"]
+members = ["crates/laws", "crates/leakscan", "crates/har", "crates/hosts", "crates/base", "crates/store", "crates/ratchet", "crates/mirrors", "crates/lanes", "crates/checks", "crates/runners", "crates/queue", "crates/core", "crates/server", "crates/cli"]
 resolver = "2"
 
 [workspace.package]
@@ -53,6 +53,7 @@ drover-mirrors = { path = "crates/mirrors" }
 drover-lanes = { path = "crates/lanes" }
 drover-checks = { path = "crates/checks" }
 drover-runners = { path = "crates/runners" }
+drover-queue = { path = "crates/queue" }
 drover-core = { path = "crates/core" }
 drover-har = { path = "crates/har" }
 drover-server = { path = "crates/server" }
