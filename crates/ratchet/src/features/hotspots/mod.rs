@@ -8,13 +8,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub(crate) use crate::jobs::HOTSPOTS as JOB_NAME;
+pub const JOB_NAME: &str = crate::jobs::HOTSPOTS;
+
 pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
 pub(crate) const MIN_TOUCHES: usize = 5;
 pub(crate) const MIN_SHARE_DIVISOR: usize = 4;
 pub(crate) const SWEEP_FILES: usize = 40;
 pub(crate) const TITLE_PREFIX: &str = "hotspots: ";
-pub(crate) const SIGNAL_EVENT_KINDS: &[&str] = &["update-conflict", "conflict-predicted", "pure-update"];
+pub const SIGNAL_EVENT_KINDS: &[&str] = &["update-conflict", "conflict-predicted", "pure-update"];
 
 pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
 
@@ -28,7 +29,7 @@ const IGNORED_BASENAMES: &[&str] = &[
 ];
 
 #[must_use]
-pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
+pub fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
         kind: JOB_NAME.into(),
         ..ScheduledJobConfig::default()
@@ -102,13 +103,13 @@ pub(crate) fn parse_log(log: &str) -> Vec<Merge> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FileSignals {
-    pub(crate) conflict_predicted: usize,
-    pub(crate) update_rounds: usize,
+pub struct FileSignals {
+    pub conflict_predicted: usize,
+    pub update_rounds: usize,
 }
 
 #[must_use]
-pub(crate) fn signals_from_events(events: &[EventRecord], cutoff: i64) -> BTreeMap<String, FileSignals> {
+pub fn signals_from_events(events: &[EventRecord], cutoff: i64) -> BTreeMap<String, FileSignals> {
     let mut out: BTreeMap<String, FileSignals> = BTreeMap::new();
     for ev in events.iter().filter(|e| e.ts >= cutoff) {
         let Some(arr) = ev.data.get("files").and_then(|v| v.as_array()) else {
@@ -237,16 +238,16 @@ pub(crate) enum HotspotsAction {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct HotspotsReport {
+pub struct HotspotsReport {
     pub(crate) window: Window,
     pub(crate) files: usize,
     pub(crate) action: HotspotsAction,
-    pub(crate) errors: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 impl HotspotsReport {
     #[must_use]
-    pub(crate) fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         let Window { counted, sweeps, bar } = self.window;
         let head = format!("{counted} merges ({sweeps} sweeps skipped), bar {bar}");
         let errors = if self.errors.is_empty() {
@@ -322,7 +323,7 @@ fn find_closed_week<'a>(title: &str, issues: &'a [HostIssue]) -> Option<&'a Host
         .max_by_key(|i| i.number)
 }
 
-pub(crate) fn run(
+pub fn run(
     repo: &str,
     cfg: &RepoConfig,
     host: &dyn RepoHost,
@@ -628,7 +629,7 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let out = Command::new("git")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
             .args(args)
             .current_dir(dir)
             .output()?;
@@ -652,7 +653,7 @@ mod tests {
         let date = format!("@{at} +0000");
         let out = Command::new("git")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
             .args([
                 "-c",
                 "commit.gpgsign=false",

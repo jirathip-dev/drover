@@ -1,3 +1,5 @@
+pub mod runner;
+
 use crate::config::{Config, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
 use crate::model::{HostIssue, IssueStage};
@@ -11,10 +13,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub(crate) use crate::jobs::SETUP as JOB_NAME;
+pub const JOB_NAME: &str = crate::jobs::SETUP;
+
 pub(crate) const DEFAULT_INTERVAL_SECS: u64 = 86_400;
-pub(crate) const EVENT_SCANNED: &str = "setup-scanned";
-pub(crate) const EVENT_GAP_CLOSED: &str = "gap-closed";
+pub const EVENT_SCANNED: &str = "setup-scanned";
+pub const EVENT_GAP_CLOSED: &str = "gap-closed";
 const TOOL_TIMEOUT_SECS: u64 = 30;
 const GAP_MARKER_PREFIX: &str = "<!-- drover-setup-gap: ";
 const GAP_MARKER_ENCODED_PREFIX: &str = "<!-- drover-setup-gap-enc: ";
@@ -29,7 +32,7 @@ const MIN_GATEKEEPER_SETUP_VERSION: Semver = Semver {
 };
 const MIN_GATEKEEPER_SETUP_VERSION_STR: &str = "1.14.0";
 pub(crate) const MAX_CHECKOUT_CONFIG_BYTES: usize = 256 * 1024;
-pub(crate) const GATEKEEPER_OLD_PIN_GAP_ID: &str = "gatekeeper-pin-version";
+pub const GATEKEEPER_OLD_PIN_GAP_ID: &str = "gatekeeper-pin-version";
 
 /// Whether a gap belongs to the scanned repo or to an external tool CLI's own repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +119,7 @@ pub struct SetupJobReport {
 
 impl SetupJobReport {
     #[must_use]
-    pub(crate) fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         format!(
             "{} gap(s) ({} required), {} filed, {} closed{}",
             self.gap_count,
@@ -133,7 +136,7 @@ impl SetupJobReport {
 }
 
 #[must_use]
-pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
+pub fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
     let mut job = cfg.job.get(JOB_NAME).cloned().unwrap_or(ScheduledJobConfig {
         kind: JOB_NAME.into(),
         interval_secs: Some(DEFAULT_INTERVAL_SECS),
@@ -147,12 +150,12 @@ pub(crate) fn job_config(cfg: &RepoConfig) -> ScheduledJobConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct DeclaredTool {
-    pub(crate) name: String,
+pub struct DeclaredTool {
+    pub name: String,
     #[serde(default)]
-    pub(crate) bin: Option<String>,
+    pub bin: Option<String>,
     #[serde(default)]
-    pub(crate) repo: Option<String>,
+    pub repo: Option<String>,
 }
 
 impl DeclaredTool {
@@ -195,7 +198,7 @@ struct ToolScanAcc {
     gatekeeper_pin_unverified: bool,
 }
 
-pub(crate) fn scan_with_runner(cfg: &Config, repo: &str, cwd: &Path, runner: &dyn ToolRunner) -> Result<ScanResult> {
+pub fn scan_with_runner(cfg: &Config, repo: &str, cwd: &Path, runner: &dyn ToolRunner) -> Result<ScanResult> {
     let rcfg = cfg.repo(repo)?;
     let mut acc = ToolScanAcc {
         gaps: scan_needs(needs::all(), rcfg, cwd, runner),
@@ -273,7 +276,7 @@ fn scan_tool(tool: DeclaredTool, cfg: &Config, cwd: &Path, runner: &dyn ToolRunn
     }
 }
 
-pub(crate) fn scan_needs(specs: &[NeedSpec], rcfg: &RepoConfig, cwd: &Path, runner: &dyn ToolRunner) -> Vec<Gap> {
+pub fn scan_needs(specs: &[NeedSpec], rcfg: &RepoConfig, cwd: &Path, runner: &dyn ToolRunner) -> Vec<Gap> {
     let mut out = Vec::new();
     for spec in specs {
         if !spec.check || !when_matches(spec.when, rcfg) {
@@ -536,7 +539,7 @@ fn parse_tools_toml(cwd: &Path) -> Result<Option<Vec<DeclaredTool>>> {
     Ok(Some(parsed.tool))
 }
 
-pub(crate) fn parse_tool_output_checked(tool: &DeclaredTool, out: &ToolOutput, cfg: &Config) -> (Vec<Gap>, bool) {
+pub fn parse_tool_output_checked(tool: &DeclaredTool, out: &ToolOutput, cfg: &Config) -> (Vec<Gap>, bool) {
     if out.exit_code != Some(0) {
         return (vec![parse_tool_failure(tool, out, cfg)], false);
     }
@@ -1116,7 +1119,7 @@ fn dedupe_gaps(gaps: Vec<Gap>) -> Vec<Gap> {
     out
 }
 
-pub(crate) fn items_from_gaps(gaps: &[Gap]) -> Vec<SetupItem> {
+pub fn items_from_gaps(gaps: &[Gap]) -> Vec<SetupItem> {
     let mut out = Vec::new();
     for g in gaps {
         if !g.required {
@@ -1141,7 +1144,7 @@ pub(crate) fn items_from_gaps(gaps: &[Gap]) -> Vec<SetupItem> {
     out
 }
 
-pub(crate) fn parse_items_jsonl_checked(raw: &str) -> Result<Vec<SetupItem>> {
+pub fn parse_items_jsonl_checked(raw: &str) -> Result<Vec<SetupItem>> {
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -1158,7 +1161,7 @@ pub(crate) fn parse_items_jsonl_checked(raw: &str) -> Result<Vec<SetupItem>> {
     Ok(out)
 }
 
-pub(crate) fn record_scan_result(store: &Store, scan: &ScanResult, actor: &str) -> Result<()> {
+pub fn record_scan_result(store: &Store, scan: &ScanResult, actor: &str) -> Result<()> {
     let _ = store.append_event(
         &scan.repo,
         None,
@@ -1177,7 +1180,7 @@ pub(crate) fn record_scan_result(store: &Store, scan: &ScanResult, actor: &str) 
     Ok(())
 }
 
-pub(crate) fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str>) -> Result<SetupSnapshot> {
+pub fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str>) -> Result<SetupSnapshot> {
     let targets = cfg.target_repos(repo)?;
     let events = store.latest_events_of_kind_per_repo(EVENT_SCANNED)?;
     let mut latest: BTreeMap<String, (i64, Vec<Gap>)> = BTreeMap::new();
@@ -1204,7 +1207,7 @@ pub(crate) fn snapshot_from_store(store: &Store, cfg: &Config, repo: Option<&str
     Ok(SetupSnapshot { repos })
 }
 
-pub(crate) fn run_setup_job(
+pub fn run_setup_job(
     svc: &impl ServiceApi,
     repo: &str,
     cwd: &Path,
@@ -1229,7 +1232,7 @@ pub(crate) fn run_setup_job(
     Ok(report)
 }
 
-pub(crate) fn reconcile_items(
+pub fn reconcile_items(
     svc: &impl ServiceApi,
     repo: &str,
     job_name: &str,
@@ -1780,7 +1783,7 @@ fn decode_gap_marker_id(encoded: &str) -> Option<String> {
     (!decoded.is_empty()).then_some(decoded)
 }
 
-pub(crate) fn format_gap_marker(id: &str) -> String {
+pub fn format_gap_marker(id: &str) -> String {
     if is_plain_gap_marker_id(id) {
         format!("{GAP_MARKER_PREFIX}{id}{MARKER_SUFFIX}")
     } else {
@@ -1799,7 +1802,7 @@ fn parse_gap_marker_line(line: &str) -> Option<String> {
     is_plain_gap_marker_id(id).then(|| id.to_string())
 }
 
-pub(crate) fn extract_gap_id(body: &str) -> Option<String> {
+pub fn extract_gap_id(body: &str) -> Option<String> {
     body.lines().rev().find_map(parse_gap_marker_line)
 }
 

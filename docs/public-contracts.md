@@ -369,7 +369,7 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `Unsafe::UnboundedResponse` — A single response exceeded the configured `unbounded_bytes` limit.
 
-## [`crates/core/src/har/file.rs`](../crates/core/src/har/file.rs)
+## [`crates/ratchet/src/features/har/file.rs`](../crates/ratchet/src/features/har/file.rs)
 
 - A finding is held off a public tracker (`PUBLIC_FINDING`) when it is a security finding, its redacted path
   would disclose a path secret, or its endpoint metadata would disclose a co-occurring `UnknownHost` or
@@ -566,7 +566,7 @@ On macOS, `inner_exe` (the current `drover` binary) is required so `bench idle-p
 `/usr/bin/time -l` and reports true `maximum resident set size` (`ru_maxrss`). On Linux, `/proc/self/status`
 `VmHWM` is read directly in-process. Never falls back to end-of-run `ps` RSS.
 
-## [`crates/core/src/ratchet/bugs.rs`](../crates/core/src/ratchet/bugs.rs)
+## [`crates/ratchet/src/features/ratchet/bugs.rs`](../crates/ratchet/src/features/ratchet/bugs.rs)
 
 **`scan_bugs`**
 
@@ -574,7 +574,7 @@ Scan `root` for linked bug tests (`bug_<n>_*`) and simulation seeds (`bug-<n>.to
 When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs` (merged `--repro`
 or `bug`-labelled issues from drover's event log) are counted.
 
-## [`crates/core/src/ratchet/check.rs`](../crates/core/src/ratchet/check.rs)
+## [`crates/ratchet/src/features/ratchet/check.rs`](../crates/ratchet/src/features/ratchet/check.rs)
 
 - `Lab::base_sha` — The PR's merge base with the integration branch.
 
@@ -593,7 +593,7 @@ or `bug`-labelled issues from drover's event log) are counted.
 
 - `Lab::law_list_change` — Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
 
-## [`crates/core/src/ratchet/recipe.rs`](../crates/core/src/ratchet/recipe.rs)
+## [`crates/ratchet/src/features/ratchet/recipe.rs`](../crates/ratchet/src/features/ratchet/recipe.rs)
 
 - `Lang::Any` — A built-in that applies whatever the language (`<job>/any.toml`). Never detected.
 

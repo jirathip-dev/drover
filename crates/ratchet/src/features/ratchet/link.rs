@@ -110,7 +110,7 @@ pub(crate) fn parse(body: &str) -> Section {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Idea {
+pub struct Idea {
     pub job: String,
     pub share: Share,
 }

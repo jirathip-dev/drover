@@ -4,24 +4,24 @@ pub use drover_har::analyze::{
     analyze, AnalysisConfig, BudgetBreach, DuplicateGroup, EndpointTiming, HarFinding, HarReport, NPlusOneGroup,
     NetworkNumber, ScreenReport, SecurityClass, Unsafe,
 };
-pub(crate) use drover_har::analyze::{
+pub use drover_har::analyze::{
     analyze_ab_runs, analyze_runs, findings, numbers, DEFAULT_N_PLUS_ONE_THRESHOLD, DEFAULT_UNBOUNDED_BYTES,
 };
-pub(crate) use drover_har::scrub::scrub_dir_with_errors;
-#[cfg(test)]
-pub(crate) use drover_har::scrub::scrub_json;
+pub use drover_har::scrub::scrub_dir_with_errors;
+#[cfg(any(test, feature = "test-support"))]
+pub use drover_har::scrub::scrub_json;
 pub use drover_har::scrub::{scrub_dir, Scrubbed};
-pub(crate) use file::file_findings_best_effort_detailed;
+pub use file::file_findings_best_effort_detailed;
 pub use file::{file_findings, FiledFinding};
-#[cfg(test)]
-pub(crate) use file::{file_findings_best_effort, EVENT_HAR_FINDING};
+#[cfg(any(test, feature = "test-support"))]
+pub use file::{file_findings_best_effort, EVENT_HAR_FINDING};
 
 use crate::needs::{self, Need};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const HAR_DIR_ENV: &str = "DROVER_HAR_DIR";
+pub const HAR_DIR_ENV: &str = "DROVER_HAR_DIR";
 
-pub(crate) fn is_non_symlink_dir(dir: &Path) -> bool {
+pub fn is_non_symlink_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn has_git_metadata(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(".git")).is_ok()
 }
 
-pub(crate) fn is_issue_worktree_dir(dir: &Path) -> bool {
+pub fn is_issue_worktree_dir(dir: &Path) -> bool {
     dir.file_name()
         .and_then(|n| n.to_str())
         .and_then(|s| s.strip_prefix("issue-"))
@@ -37,13 +37,13 @@ pub(crate) fn is_issue_worktree_dir(dir: &Path) -> bool {
         .is_some()
 }
 
-pub(crate) fn issue_har_owner_number(name: &str) -> Option<u64> {
+pub fn issue_har_owner_number(name: &str) -> Option<u64> {
     name.strip_prefix("issue-")
         .and_then(|rest| rest.strip_suffix("-har"))
         .and_then(|num| num.parse::<u64>().ok())
 }
 
-pub(crate) fn is_verified_issue_har_dir(dir: &Path) -> bool {
+pub fn is_verified_issue_har_dir(dir: &Path) -> bool {
     let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -86,7 +86,7 @@ fn resolve_contained_dir(worktree: &Path, rel: &Path) -> Option<PathBuf> {
 }
 
 #[must_use]
-pub(crate) fn resolve_verify_har_dir(worktree: &Path) -> PathBuf {
+pub fn resolve_verify_har_dir(worktree: &Path) -> PathBuf {
     if let Some(dir) = read_verify_recipe_har_dir(worktree, false).and_then(|rel| resolve_contained_dir(worktree, &rel))
     {
         return dir;
@@ -100,7 +100,7 @@ fn resolve_explore_har_dir(worktree: &Path) -> Option<PathBuf> {
 }
 
 #[must_use]
-pub(crate) fn har_dirs_for_worktree(worktree: &Path) -> Vec<PathBuf> {
+pub fn har_dirs_for_worktree(worktree: &Path) -> Vec<PathBuf> {
     let verify_dir = resolve_verify_har_dir(worktree);
     let mut dirs = vec![verify_dir.clone()];
     if let Some(explore_dir) = resolve_explore_har_dir(worktree) {
@@ -111,7 +111,7 @@ pub(crate) fn har_dirs_for_worktree(worktree: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-pub(crate) fn clear_har_files(worktree: &Path) {
+pub fn clear_har_files(worktree: &Path) {
     let default_dir = default_har_dir(worktree);
     let canon_wt = std::fs::canonicalize(worktree).ok();
     let mut dirs = har_dirs_for_worktree(worktree);
@@ -154,7 +154,7 @@ pub(crate) fn clear_har_files(worktree: &Path) {
     }
 }
 
-pub(crate) fn default_har_dir(worktree: &Path) -> PathBuf {
+pub fn default_har_dir(worktree: &Path) -> PathBuf {
     let name = worktree
         .file_name()
         .map_or_else(|| "worktree".to_string(), |n| n.to_string_lossy().into_owned());

@@ -5,18 +5,18 @@ use std::process::Command;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ToolOutput {
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
+pub struct ToolOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 
-pub(crate) trait ToolRunner: Send + Sync {
+pub trait ToolRunner: Send + Sync {
     fn has_tool(&self, cwd: &Path, bin: &str) -> bool;
     fn run_setup_json(&self, cwd: &Path, bin: &str, timeout_secs: u64) -> Result<ToolOutput>;
 }
 
-pub(crate) struct SystemToolRunner;
+pub struct SystemToolRunner;
 
 impl SystemToolRunner {
     fn resolve_program(cwd: &Path, bin: &str) -> PathBuf {
@@ -85,7 +85,7 @@ fn bin_on_path(bin: &str) -> bool {
     false
 }
 
-pub(crate) fn head_sha7(cwd: &Path) -> String {
+pub fn head_sha7(cwd: &Path) -> String {
     crate::git::out(cwd, &["rev-parse", "--short=7", "HEAD"])
         .ok()
         .filter(|s| !s.is_empty())

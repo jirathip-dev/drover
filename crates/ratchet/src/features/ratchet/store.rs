@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-pub(crate) const SEEDED: &str = "ratchet-seeded";
-pub(crate) const MOVED: &str = "ratchet-moved";
-pub(crate) const SLIPPED: &str = "ratchet-slipped";
-pub(crate) const RUN: &str = "ratchet-run";
-pub(crate) const ROW: &str = "ratchet-row";
+pub const SEEDED: &str = "ratchet-seeded";
+pub const MOVED: &str = "ratchet-moved";
+pub const SLIPPED: &str = "ratchet-slipped";
+pub const RUN: &str = "ratchet-run";
+pub const ROW: &str = "ratchet-row";
 pub(crate) const NETWORK_BREACH: &str = "ratchet-network-breach";
 pub(crate) const NETWORK_FINDING_DELIVERED: &str = "ratchet-network-finding-delivered";
 pub(crate) const FILED: &str = "ratchet-filed";
@@ -24,7 +24,7 @@ pub(crate) const LAW_CHANGE: &str = "law-list-change";
 pub(crate) const LAW_DECISION: &str = "law-list-decision";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Held {
+pub struct Held {
     pub value: f64,
     /// The integration sha it was measured at.
     pub sha: String,
@@ -73,7 +73,7 @@ pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option
     held
 }
 
-pub(crate) fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result<Option<Held>> {
+pub fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result<Option<Held>> {
     Ok(held_in(
         &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED])?,
         job,
@@ -82,7 +82,7 @@ pub(crate) fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     Seed(&'static str),
     Slip,
     Hold,
@@ -98,7 +98,7 @@ pub(crate) fn assess(held: Option<&Held>, value: f64, band_pct: f64, better: Bet
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Measured {
+pub struct Measured {
     pub metric: String,
     pub unit: String,
     pub better: Better,
@@ -106,7 +106,7 @@ pub(crate) struct Measured {
     pub band_pct: f64,
 }
 
-pub(crate) fn record_run(
+pub fn record_run(
     store: &Store,
     repo: &str,
     job: &str,
@@ -157,7 +157,7 @@ pub(crate) fn merged_prs_since(store: &Store, repo: &str, ts: i64) -> Result<Vec
         .collect())
 }
 
-pub(crate) fn record_job_issue(
+pub fn record_job_issue(
     store: &Store,
     repo: &str,
     job: &str,
@@ -223,14 +223,14 @@ pub(crate) fn skip_reason(store: &Store, repo: &str, job: &str) -> Result<Option
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RowAt {
+pub struct RowAt {
     pub row: Row,
     pub head_sha: String,
     pub base_sha: String,
     pub host: String,
 }
 
-pub(crate) fn record_row(store: &Store, repo: &str, issue: u64, at: &RowAt, actor: &str) -> Result<()> {
+pub fn record_row(store: &Store, repo: &str, issue: u64, at: &RowAt, actor: &str) -> Result<()> {
     let mut data = serde_json::to_value(&at.row)?;
     if let Some(obj) = data.as_object_mut() {
         obj.insert("head_sha".into(), json!(at.head_sha));
@@ -369,7 +369,7 @@ pub(crate) fn network_breaches_at(store: &Store, key: &NetworkBreachKey<'_>) -> 
     }
 }
 
-pub(crate) fn record_network_findings_delivered(
+pub fn record_network_findings_delivered(
     store: &Store,
     repo: &str,
     issue: u64,
@@ -477,13 +477,13 @@ pub(crate) fn record_removal(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LawApproval {
+pub enum LawApproval {
     None,
     Approved,
     Rejected(String),
 }
 
-pub(crate) fn record_law_change(
+pub fn record_law_change(
     store: &Store,
     repo: &str,
     issue: u64,
@@ -523,7 +523,7 @@ pub(crate) fn record_law_decision(
     Ok(())
 }
 
-pub(crate) fn law_approval(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<LawApproval> {
+pub fn law_approval(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<LawApproval> {
     let latest = store
         .events_of_kinds(repo, &[LAW_DECISION])?
         .into_iter()
@@ -536,12 +536,7 @@ pub(crate) fn law_approval(store: &Store, repo: &str, issue: u64, digest: &str) 
     })
 }
 
-pub(crate) fn latest_law_digest_at_head(
-    store: &Store,
-    repo: &str,
-    issue: u64,
-    head_sha: &str,
-) -> Result<Option<String>> {
+pub fn latest_law_digest_at_head(store: &Store, repo: &str, issue: u64, head_sha: &str) -> Result<Option<String>> {
     Ok(store
         .events_of_kinds(repo, &[LAW_CHANGE])?
         .into_iter()
@@ -551,7 +546,7 @@ pub(crate) fn latest_law_digest_at_head(
         .filter(|d| !d.is_empty()))
 }
 
-pub(crate) fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<Option<String>> {
+pub fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &str) -> Result<Option<String>> {
     Ok(store
         .list_asks(Some(repo), true)?
         .into_iter()
@@ -595,7 +590,7 @@ pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
     merged.intersection(&bugs).copied().collect()
 }
 
-pub(crate) fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
+pub fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
     Ok(fixed_bug_issues_in(&store.events_of_kinds(
         repo,
         &["merged", crate::model::events::BUNDLE_CLOSED_EVENT, "queued", FILED],
@@ -620,7 +615,7 @@ fn ideas_in(events: &[EventRecord]) -> Ideas {
         .collect()
 }
 
-pub(crate) fn ideas(store: &Store, repo: &str) -> Result<Ideas> {
+pub fn ideas(store: &Store, repo: &str) -> Result<Ideas> {
     Ok(ideas_in(&store.events_of_kinds(repo, &[FILED])?))
 }
 
@@ -660,7 +655,7 @@ fn leaves_drift(store: &Store, repo: &str, issue: u64, pr: u64, at: &RowAt, h: &
     Ok(true)
 }
 
-pub(crate) fn on_merge(
+pub fn on_merge(
     store: &Store,
     repo: &str,
     issue: u64,

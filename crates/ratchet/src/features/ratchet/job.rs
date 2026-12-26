@@ -17,48 +17,48 @@ use std::path::Path;
 pub(crate) const INTERVAL_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BuiltinJob {
+pub struct BuiltinJob {
     pub name: &'static str,
     pub interval_secs: u64,
     pub playbook: Option<Playbook>,
     pub prompt: &'static str,
 }
 
-pub(crate) const BUILTIN_JOBS: &[BuiltinJob] = &[
+pub const BUILTIN_JOBS: &[BuiltinJob] = &[
     BuiltinJob {
         name: SPEED_APP,
         interval_secs: INTERVAL_SECS,
         playbook: Some(Playbook::Perf),
-        prompt: include_str!("../../../../roles/speed-app.md"),
+        prompt: include_str!("../../../../../roles/speed-app.md"),
     },
     BuiltinJob {
         name: SPEED_BUILD,
         interval_secs: INTERVAL_SECS,
         playbook: Some(Playbook::Perf),
-        prompt: include_str!("../../../../roles/speed-build.md"),
+        prompt: include_str!("../../../../../roles/speed-build.md"),
     },
     BuiltinJob {
         name: SHRINK,
         interval_secs: INTERVAL_SECS,
         playbook: Some(Playbook::Refactor),
-        prompt: include_str!("../../../../roles/shrink.md"),
+        prompt: include_str!("../../../../../roles/shrink.md"),
     },
     BuiltinJob {
         name: BUG_TESTS,
         interval_secs: INTERVAL_SECS,
         playbook: None,
-        prompt: include_str!("../../../../roles/bug-tests.md"),
+        prompt: include_str!("../../../../../roles/bug-tests.md"),
     },
     BuiltinJob {
         name: INVARIANTS,
         interval_secs: INTERVAL_SECS,
         playbook: None,
-        prompt: include_str!("../../../../roles/invariants.md"),
+        prompt: include_str!("../../../../../roles/invariants.md"),
     },
 ];
 
 #[must_use]
-pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJobConfig {
+pub fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJobConfig {
     let mut job = rcfg.job.get(spec.name).cloned().unwrap_or_default();
     job.kind = "ratchet".into();
     job.ratchet = true;
@@ -69,7 +69,7 @@ pub(crate) fn builtin_config(rcfg: &RepoConfig, spec: &BuiltinJob) -> ScheduledJ
 }
 
 #[must_use]
-pub(crate) fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobConfig)> {
+pub fn all_ratchet_jobs(rcfg: &RepoConfig) -> Vec<(String, ScheduledJobConfig)> {
     let mut jobs: BTreeMap<String, ScheduledJobConfig> = BUILTIN_JOBS
         .iter()
         .map(|spec| (spec.name.to_string(), builtin_config(rcfg, spec)))
@@ -144,7 +144,7 @@ fn body(
     out
 }
 
-pub(crate) fn run(
+pub fn run(
     svc: &impl ServiceApi,
     repo: &str,
     rcfg: &RepoConfig,
@@ -439,8 +439,8 @@ fn measure_with_runner(
     Ok(lines)
 }
 
-#[cfg(test)]
-pub(crate) fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn measure(dir: &Path, job: &str, metric: Option<&str>, max_minutes: u64) -> Result<Vec<MeasureLine>> {
     measure_with_runner(&ShellRunner::default(), dir, job, metric, max_minutes)
 }
 

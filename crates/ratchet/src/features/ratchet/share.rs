@@ -46,7 +46,7 @@ impl Goal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Share {
+pub enum Share {
     Times(f64),
     Percent(f64),
     All,

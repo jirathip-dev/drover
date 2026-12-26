@@ -11,10 +11,7 @@ pub mod doctor;
 pub mod drive;
 pub mod flow;
 pub mod git_push;
-pub mod har;
 pub mod host;
-pub(crate) mod hotspots;
-pub mod lessons;
 pub mod liveness;
 pub mod migrate;
 pub mod mirror_watch;
@@ -25,13 +22,10 @@ pub mod pets;
 pub mod push;
 pub mod ratchet;
 pub(crate) mod release;
-pub mod repo_ctx;
 pub(crate) mod rethink;
 pub mod self_update;
 pub mod service;
 mod serving;
-pub(crate) mod setup_runner;
-pub mod setup_scan;
 pub mod signal;
 pub mod timer;
 pub mod triage;
@@ -41,6 +35,8 @@ pub mod waiting;
 pub mod webhook;
 pub use drover_base::{config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
+pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};
+use drover_ratchet::{hotspots, setup_runner};
 pub use drover_store::db;
 use drover_store::{records, service_api};
 pub use service::DroverService;
@@ -63,6 +59,7 @@ pub fn version_line() -> String {
 
 #[cfg(test)]
 mod tests {
+    pub(crate) use drover_store::test_support::{test_git, test_git_config};
     mod apns;
     mod body_gate;
     mod bundle;
@@ -2104,62 +2101,6 @@ mod tests {
             }
             self.gh(args)
         }
-    }
-
-    pub(crate) fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", test_git_config())
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    pub(crate) fn test_git_config() -> &'static Path {
-        static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        CFG.get_or_init(|| {
-            let path = std::env::temp_dir().join(format!("drover-test-gitconfig-{}", std::process::id()));
-            let body = concat!(
-                "[core]\n\tfsync = none\n",
-                "[user]\n\tuseConfigOnly = true\n",
-                "[gc]\n\tauto = 0\n\tautoDetach = false\n",
-                "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
-                "[receive]\n\tautogc = false\n",
-            );
-            if std::fs::write(&path, body).is_ok() {
-                path
-            } else {
-                PathBuf::from("/dev/null")
-            }
-        })
-        .as_path()
-    }
-
-    #[test]
-    fn test_git_config_disables_detached_maintenance_autogc_and_guessed_identity() -> Result<()> {
-        let out = std::process::Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", test_git_config())
-            .args(["config", "--list"])
-            .output()?;
-        anyhow::ensure!(out.status.success(), "git config --list failed");
-        let text = String::from_utf8_lossy(&out.stdout);
-        for expected in [
-            "core.fsync=none",
-            "user.useconfigonly=true",
-            "gc.auto=0",
-            "maintenance.auto=false",
-            "receive.autogc=false",
-        ] {
-            assert!(text.contains(expected), "missing {expected} in:\n{text}");
-        }
-        Ok(())
     }
 
     pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {

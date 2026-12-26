@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::json;
 
-pub(crate) const REMOVAL_ASK_KIND: &str = "ratchet-removal";
+pub const REMOVAL_ASK_KIND: &str = "ratchet-removal";
 pub(crate) const REMOVAL_QUEUE_OPTION: &str = "queue it";
 pub(crate) const REMOVAL_KEEP_OPTION: &str = "keep it";
 
@@ -215,7 +215,7 @@ pub fn file_removal(
     })
 }
 
-pub(crate) fn apply_removal_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
+pub fn apply_removal_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue_n), Some(answer)) = (ask.issue, ask.answer.as_deref().map(str::trim)) else {
         return;
     };

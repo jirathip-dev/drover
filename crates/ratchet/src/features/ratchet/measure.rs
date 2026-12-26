@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) trait Runner {
+pub trait Runner {
     fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String>;
 
     fn run_with_env(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
@@ -141,7 +141,7 @@ pub(crate) fn substitute_drover(template: &str, drover: &str) -> String {
     out
 }
 
-pub(crate) fn command(m: &Metric, drover: &str) -> String {
+pub fn command(m: &Metric, drover: &str) -> String {
     substitute_drover(&m.measure, drover)
 }
 

@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub(crate) struct ShellRunner {
+pub struct ShellRunner {
     fixed_bugs: Option<BTreeSet<u64>>,
     lease: Option<std::fs::File>,
 }
@@ -21,7 +21,8 @@ impl ShellRunner {
         }
     }
 
-    pub(crate) fn leased(mut self, lease: Option<std::fs::File>) -> Self {
+    #[must_use]
+    pub fn leased(mut self, lease: Option<std::fs::File>) -> Self {
         self.lease = lease;
         self
     }
@@ -32,7 +33,7 @@ impl ShellRunner {
         self.exec_within(cwd, cmd, Duration::from_secs(budget_secs.max(1)), env)
     }
 
-    pub(crate) fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration, env: &[(&str, &str)]) -> Result<String> {
+    pub fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration, env: &[(&str, &str)]) -> Result<String> {
         if env.is_empty() {
             if let Some(result) = try_run_builtin_scanner(cwd, cmd, self.fixed_bugs.as_ref()) {
                 return result;
@@ -71,11 +72,11 @@ impl Runner for ShellRunner {
 pub(super) use crate::git::out as git;
 use crate::git::{bytes as git_bytes, raw as git_raw};
 
-pub(crate) fn head_sha(dir: &Path) -> String {
+pub fn head_sha(dir: &Path) -> String {
     git(dir, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "unknown".into())
 }
 
-pub(crate) fn host_name() -> String {
+pub fn host_name() -> String {
     Command::new("hostname")
         .output()
         .ok()
@@ -84,7 +85,7 @@ pub(crate) fn host_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub(crate) fn drover_exe() -> String {
+pub fn drover_exe() -> String {
     std::env::current_exe().map_or_else(|_| "drover".into(), |p| p.display().to_string())
 }
 
@@ -274,7 +275,7 @@ impl Tree for GitTree<'_> {
     }
 }
 
-pub(crate) struct GitLab {
+pub struct GitLab {
     head: PathBuf,
     integration: String,
     max_secs: u64,
@@ -286,7 +287,7 @@ pub(crate) struct GitLab {
 }
 
 impl GitLab {
-    pub(crate) fn new(head: &Path, integration: &str, max_minutes: u64, total_minutes: u64) -> Self {
+    pub fn new(head: &Path, integration: &str, max_minutes: u64, total_minutes: u64) -> Self {
         Self {
             head: head.to_path_buf(),
             integration: integration.to_string(),
@@ -303,7 +304,8 @@ impl GitLab {
         Ok(self.lease.as_ref().map(std::fs::File::try_clone).transpose()?)
     }
 
-    pub(crate) fn with_fixed_bugs(mut self, fixed_bugs: BTreeSet<u64>) -> Self {
+    #[must_use]
+    pub fn with_fixed_bugs(mut self, fixed_bugs: BTreeSet<u64>) -> Self {
         self.fixed_bugs = Some(fixed_bugs);
         self
     }
@@ -436,11 +438,7 @@ impl Lab for GitLab {
     }
 }
 
-pub(crate) fn law_change_between(
-    dir: &Path,
-    tip: &str,
-    head: &str,
-) -> Result<Option<super::invariants::LawListChange>> {
+pub fn law_change_between(dir: &Path, tip: &str, head: &str) -> Result<Option<super::invariants::LawListChange>> {
     let base = git(dir, &["merge-base", tip, head])?;
     Ok(super::invariants::diff_law_lists(
         &law_gates_at(dir, &base)?,

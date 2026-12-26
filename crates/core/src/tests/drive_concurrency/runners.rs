@@ -154,7 +154,7 @@ guard = \"pr\"
 paths = [\"**\"]
 ";
         (self.measure == Measure::Fake).then(|| -> Box<dyn Lab> {
-            Box::new(crate::ratchet::check::tests::FakeLab {
+            Box::new(drover_ratchet::test_support::FakeLab {
                 recipes: [("speed-build".to_string(), recipe.to_string())].into(),
                 values: BTreeMap::new(),
                 changed: vec!["a.rs".into()],

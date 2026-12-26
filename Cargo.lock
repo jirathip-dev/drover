@@ -434,6 +434,7 @@ dependencies = [
  "drover-har",
  "drover-laws",
  "drover-leakscan",
+ "drover-ratchet",
  "drover-store",
  "farrier-service",
  "hkdf",
@@ -480,6 +481,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+]
+
+[[package]]
+name = "drover-ratchet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-har",
+ "drover-laws",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]

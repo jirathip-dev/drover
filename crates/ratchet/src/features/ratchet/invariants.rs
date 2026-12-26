@@ -15,13 +15,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) const LAW_ASK_KIND: &str = "law-list";
-pub(crate) const LAW_APPROVE_OPTION: &str = "approve";
-pub(crate) const LAW_REJECT_OPTION: &str = "reject";
+pub const LAW_ASK_KIND: &str = "law-list";
+pub const LAW_APPROVE_OPTION: &str = "approve";
+pub const LAW_REJECT_OPTION: &str = "reject";
 /// Default `--kind` for `drover ratchet invariants` (shared by CLI and in-process scanner).
 pub const DEFAULT_KIND: &str = "laws";
 
-pub(crate) fn gates_dir() -> &'static str {
+pub fn gates_dir() -> &'static str {
     crate::needs::path(crate::needs::Need::GatekeeperGates)
 }
 
@@ -59,11 +59,11 @@ pub struct InvariantReport {
 /// A PR's addition or rewording of `[law]` gate `about` lines, keyed on the sorted `about` digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LawListChange {
-    pub(crate) base_digest: String,
-    pub(crate) head_digest: String,
-    pub(crate) added: Vec<String>,
-    pub(crate) removed: Vec<String>,
-    pub(crate) diff: String,
+    pub base_digest: String,
+    pub head_digest: String,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub diff: String,
 }
 
 pub(crate) fn parse_law_gate(name: &str, path: &str, text: &str) -> Option<LawGate> {
@@ -149,7 +149,7 @@ fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>)
     (added, removed)
 }
 
-pub(crate) fn diff_law_lists(base: &[LawGate], head: &[LawGate]) -> Option<LawListChange> {
+pub fn diff_law_lists(base: &[LawGate], head: &[LawGate]) -> Option<LawListChange> {
     let base_abouts: Vec<String> = base.iter().map(|g| g.about.clone()).collect();
     let head_abouts: Vec<String> = head.iter().map(|g| g.about.clone()).collect();
     let base_digest = law_list_digest(&base_abouts);
@@ -177,7 +177,7 @@ pub(crate) fn diff_law_lists(base: &[LawGate], head: &[LawGate]) -> Option<LawLi
     })
 }
 
-pub(crate) fn law_ask_question(repo: &str, issue: u64, change: &LawListChange) -> String {
+pub fn law_ask_question(repo: &str, issue: u64, change: &LawListChange) -> String {
     format!(
         "{repo}#{issue} changes the `[law]` gate list (digest `{}`). Approve or reject these laws?\n\n```diff\n{}\n```\n\n<!-- law-digest: {} -->",
         short_digest(&change.head_digest),
@@ -186,7 +186,7 @@ pub(crate) fn law_ask_question(repo: &str, issue: u64, change: &LawListChange) -
     )
 }
 
-pub(crate) fn extract_ask_digest(question: &str) -> Option<String> {
+pub fn extract_ask_digest(question: &str) -> Option<String> {
     let start = question.find("<!-- law-digest:")?;
     let rest = question.get(start + "<!-- law-digest:".len()..)?;
     let end = rest.find("-->")?;
@@ -290,7 +290,7 @@ pub fn scan_invariants(root: &Path, lang: Option<Lang>) -> Result<InvariantRepor
     })
 }
 
-pub(crate) fn handle_check_law_change(
+pub fn handle_check_law_change(
     store: StoreAccess<'_>,
     part: &crate::ratchet::check::Pr<'_>,
     outcome: &crate::ratchet::check::Outcome,
@@ -339,7 +339,7 @@ pub(crate) fn handle_check_law_change(
     Ok(opened_id.is_some())
 }
 
-pub(crate) fn merge_law_refusal(store: &Store, repo: &str, issue: u64, head_sha: &str) -> Result<Option<String>> {
+pub fn merge_law_refusal(store: &Store, repo: &str, issue: u64, head_sha: &str) -> Result<Option<String>> {
     let Some(digest) = store::latest_law_digest_at_head(store, repo, issue, head_sha)? else {
         return Ok(None);
     };
@@ -426,7 +426,7 @@ fn record_law_ask_decision(
     Ok(head)
 }
 
-pub(crate) fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
+pub fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue), Some(answer), Some(digest)) = (
         ask.issue,
         ask.answer.as_deref().map(str::trim),

@@ -5,7 +5,7 @@ use super::recipe::{Guard, Metric, Network, Resolved};
 use super::share::RATCHET_JOBS;
 use super::store::{self, LawApproval, RowAt};
 use super::verdict::{judge, Refusal};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::db::Store;
 use crate::db::StoreAccess;
 use crate::har::{self, HarFinding};
@@ -37,7 +37,7 @@ pub trait Lab {
     }
 }
 
-pub(crate) struct Pr<'a> {
+pub struct Pr<'a> {
     pub repo: &'a str,
     pub issue: u64,
     pub head_sha: &'a str,
@@ -45,7 +45,7 @@ pub(crate) struct Pr<'a> {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Outcome {
+pub struct Outcome {
     /// Whether the part applied to this PR at all.
     pub ran: bool,
     pub rows: Vec<RowAt>,
@@ -63,11 +63,11 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    pub(crate) fn ok(&self) -> bool {
+    pub fn ok(&self) -> bool {
         self.refusals.is_empty() && self.errors.is_empty()
     }
 
-    pub(crate) fn checks_alone(&self) -> Option<ChecksAlone> {
+    pub fn checks_alone(&self) -> Option<ChecksAlone> {
         if self.law_change.is_some() {
             return Some(ChecksAlone::new(AloneCode::Law, LAW_REASON));
         }
@@ -82,7 +82,7 @@ impl Outcome {
         (!self.errors.is_empty()).then(|| unmeasured(&self.errors))
     }
 
-    pub(crate) fn report(&self) -> String {
+    pub fn report(&self) -> String {
         let mut lines: Vec<String> = self.refusals.iter().map(ToString::to_string).collect();
         lines.extend(self.errors.iter().map(|e| format!("ratchet: {e}")));
         lines.extend(self.rows.iter().map(|r| {
@@ -96,7 +96,7 @@ impl Outcome {
     }
 }
 
-pub(crate) fn glob(pat: &str, path: &str) -> bool {
+pub fn glob(pat: &str, path: &str) -> bool {
     fn go(p: &[u8], s: &[u8]) -> bool {
         match p.split_first() {
             None => s.is_empty(),
@@ -376,8 +376,8 @@ fn no_baseline(job: &str, playbook: Option<&str>, out: &Outcome, head_sha: &str)
     })
 }
 
-#[cfg(test)]
-pub(crate) fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>, actor: &str) -> Result<Outcome> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>, actor: &str) -> Result<Outcome> {
     run_with_access(StoreAccess::Direct(store), pr, lab, actor)
 }
 
@@ -443,17 +443,13 @@ fn unmeasured(errors: &[String]) -> ChecksAlone {
     ChecksAlone::new(AloneCode::Error, why)
 }
 
-pub(crate) enum Involvement {
+pub enum Involvement {
     Free,
     Guarded,
     Alone(ChecksAlone),
 }
 
-pub(crate) fn involvement(
-    store: StoreAccess<'_>,
-    pr: &Pr<'_>,
-    lab: Option<&mut (dyn Lab + 'static)>,
-) -> Result<Involvement> {
+pub fn involvement(store: StoreAccess<'_>, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>) -> Result<Involvement> {
     let ratchet = |why: String| Ok(Involvement::Alone(ChecksAlone::new(AloneCode::Ratchet, why)));
     let scope = scope(store, pr)?;
     if let Some((job, _)) = scope.job {
@@ -481,7 +477,7 @@ pub(crate) fn involvement(
     })
 }
 
-pub(crate) fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Outcome {
+pub fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Outcome {
     let mut out = Outcome::default();
     if let Err(e) = lab.compare_with(base) {
         out.errors.push(format!("the batch base: {e:#}"));
@@ -505,7 +501,7 @@ pub(crate) fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) 
     out
 }
 
-pub(crate) fn run_with_access(
+pub fn run_with_access(
     store: StoreAccess<'_>,
     pr: &Pr<'_>,
     lab: Option<&mut (dyn Lab + 'static)>,
@@ -565,74 +561,11 @@ pub(crate) fn run_with_access(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::ratchet::recipe::parse;
     use crate::ratchet::share::Share;
-    use std::collections::BTreeMap;
-
-    pub(crate) struct FakeLab {
-        pub recipes: BTreeMap<String, String>,
-        pub values: BTreeMap<String, (f64, f64)>,
-        pub changed: Vec<String>,
-        pub measured: Vec<String>,
-        /// Doors that fail: `"base"`, `"changed"`, `"network"`.
-        pub broken: Vec<&'static str>,
-        /// Optional pre-baked `[network]` A/B outcome for tests.
-        pub network_ab: Option<NetworkAb>,
-        pub law_change: Option<LawListChange>,
-    }
-
-    impl FakeLab {
-        fn door(&self, name: &str) -> Result<()> {
-            if self.broken.contains(&name) {
-                anyhow::bail!("{name} is broken");
-            }
-            Ok(())
-        }
-    }
-
-    impl Lab for FakeLab {
-        fn base_sha(&mut self) -> Result<String> {
-            self.door("base")?;
-            Ok("base1".into())
-        }
-        fn host(&self) -> String {
-            "mini".into()
-        }
-        fn resolve(&mut self, job: &str) -> Result<Resolved> {
-            Ok(match self.recipes.get(job) {
-                Some(text) => {
-                    let parsed = parse(text, job)?;
-                    Resolved::Recipe {
-                        from: crate::ratchet::recipe::Source::Repo,
-                        metrics: parsed.metrics,
-                        network: parsed.network.map(Box::new),
-                    }
-                }
-                None => Resolved::Skip("no recipe".into()),
-            })
-        }
-        fn changed_files(&mut self) -> Result<Vec<String>> {
-            self.door("changed")?;
-            Ok(self.changed.clone())
-        }
-        fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)> {
-            self.measured.push(metric.name.clone());
-            let (b, h) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
-            Ok((vec![b], vec![h]))
-        }
-        fn ab_network(&mut self, job: &str, _net: &Network) -> Result<NetworkAb> {
-            self.measured.push(format!("{job}[network]"));
-            self.door("network")?;
-            self.network_ab
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("no network_ab configured"))
-        }
-        fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
-            Ok(self.law_change.clone())
-        }
-    }
+    use crate::test_support::FakeLab;
 
     const SPEED: &str = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"true\"\n";
     const BUGS: &str =

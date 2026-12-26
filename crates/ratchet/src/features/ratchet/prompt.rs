@@ -1,4 +1,4 @@
-pub(crate) const HEAD: &str = include_str!("../../../../roles/ratchet.md");
+pub(crate) const HEAD: &str = include_str!("../../../../../roles/ratchet.md");
 
 #[cfg(test)]
 mod tests {

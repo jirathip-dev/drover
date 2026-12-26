@@ -11,7 +11,7 @@ use drover_laws::public_guard::{may_file, must_hold, PeerFinding, PeerKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub(crate) const EVENT_HAR_FINDING: &str = "har-finding";
+pub const EVENT_HAR_FINDING: &str = "har-finding";
 pub(crate) const PUBLIC_FINDING_ASK_KIND: &str = "security-finding";
 
 /// Outcome for one HAR finding after filing/dedupe/public-tracker handling.
@@ -223,7 +223,7 @@ pub(crate) fn file_findings_with_access(
     Ok(out)
 }
 
-pub(crate) struct BestEffortFiling {
+pub struct BestEffortFiling {
     pub filed: Vec<FiledFinding>,
     pub delivered_keys: Vec<String>,
     pub errors: Vec<String>,
@@ -256,7 +256,7 @@ fn deliver_best_effort_finding(
     }
 }
 
-pub(crate) fn file_findings_best_effort_detailed(
+pub fn file_findings_best_effort_detailed(
     repo: &str,
     rcfg: &RepoConfig,
     store: StoreAccess<'_>,
@@ -308,8 +308,8 @@ pub(crate) fn file_findings_best_effort_detailed(
     out
 }
 
-#[cfg(test)]
-pub(crate) fn file_findings_best_effort(
+#[cfg(any(test, feature = "test-support"))]
+pub fn file_findings_best_effort(
     repo: &str,
     rcfg: &RepoConfig,
     store: StoreAccess<'_>,

@@ -114,7 +114,7 @@ pub struct Network {
 
 impl Network {
     #[must_use]
-    pub(crate) fn analysis_config(&self) -> crate::har::AnalysisConfig {
+    pub fn analysis_config(&self) -> crate::har::AnalysisConfig {
         crate::har::AnalysisConfig {
             slow_ms: self.slow_ms,
             allow_hosts: self.allow_hosts.clone(),
@@ -169,7 +169,7 @@ struct RecipeFile {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ParsedRecipe {
+pub struct ParsedRecipe {
     pub metrics: Vec<Metric>,
     pub network: Option<Network>,
 }
@@ -203,71 +203,71 @@ pub(crate) const BUILTINS: &[Builtin] = &[
     Builtin {
         job: "speed-build",
         lang: Lang::Rust,
-        text: include_str!("../../../../roles/ratchet/speed-build/rust.toml"),
+        text: include_str!("../../../../../roles/ratchet/speed-build/rust.toml"),
     },
     Builtin {
         job: "speed-build",
         lang: Lang::Ts,
-        text: include_str!("../../../../roles/ratchet/speed-build/ts.toml"),
+        text: include_str!("../../../../../roles/ratchet/speed-build/ts.toml"),
     },
     Builtin {
         job: "speed-build",
         lang: Lang::Swift,
-        text: include_str!("../../../../roles/ratchet/speed-build/swift.toml"),
+        text: include_str!("../../../../../roles/ratchet/speed-build/swift.toml"),
     },
     Builtin {
         job: "shrink",
         lang: Lang::Rust,
-        text: include_str!("../../../../roles/ratchet/shrink/rust.toml"),
+        text: include_str!("../../../../../roles/ratchet/shrink/rust.toml"),
     },
     Builtin {
         job: "shrink",
         lang: Lang::Ts,
-        text: include_str!("../../../../roles/ratchet/shrink/ts.toml"),
+        text: include_str!("../../../../../roles/ratchet/shrink/ts.toml"),
     },
     Builtin {
         job: "shrink",
         lang: Lang::Swift,
-        text: include_str!("../../../../roles/ratchet/shrink/swift.toml"),
+        text: include_str!("../../../../../roles/ratchet/shrink/swift.toml"),
     },
     Builtin {
         job: "shrink",
         lang: Lang::Python,
-        text: include_str!("../../../../roles/ratchet/shrink/python.toml"),
+        text: include_str!("../../../../../roles/ratchet/shrink/python.toml"),
     },
     Builtin {
         job: "shrink",
         lang: Lang::Go,
-        text: include_str!("../../../../roles/ratchet/shrink/go.toml"),
+        text: include_str!("../../../../../roles/ratchet/shrink/go.toml"),
     },
     Builtin {
         job: "bug-tests",
         lang: Lang::Rust,
-        text: include_str!("../../../../roles/ratchet/bug-tests/rust.toml"),
+        text: include_str!("../../../../../roles/ratchet/bug-tests/rust.toml"),
     },
     Builtin {
         job: "bug-tests",
         lang: Lang::Ts,
-        text: include_str!("../../../../roles/ratchet/bug-tests/ts.toml"),
+        text: include_str!("../../../../../roles/ratchet/bug-tests/ts.toml"),
     },
     Builtin {
         job: "invariants",
         lang: Lang::Any,
-        text: include_str!("../../../../roles/ratchet/invariants/any.toml"),
+        text: include_str!("../../../../../roles/ratchet/invariants/any.toml"),
     },
     Builtin {
         job: "invariants",
         lang: Lang::Rust,
-        text: include_str!("../../../../roles/ratchet/invariants/rust.toml"),
+        text: include_str!("../../../../../roles/ratchet/invariants/rust.toml"),
     },
     Builtin {
         job: "invariants",
         lang: Lang::Ts,
-        text: include_str!("../../../../roles/ratchet/invariants/ts.toml"),
+        text: include_str!("../../../../../roles/ratchet/invariants/ts.toml"),
     },
 ];
 
-pub(crate) trait Tree {
+pub trait Tree {
     fn exists(&self, path: &str) -> bool {
         self.read(path).ok().flatten().is_some()
     }
@@ -279,7 +279,7 @@ pub(crate) trait Tree {
     }
 }
 
-pub(crate) struct Dir<'a>(pub &'a Path);
+pub struct Dir<'a>(pub &'a Path);
 
 fn read_regular_following_symlinks(path: &Path) -> Result<Option<String>> {
     use std::io::Read;
@@ -317,7 +317,7 @@ impl Tree for Dir<'_> {
     }
 }
 
-pub(crate) fn repo_recipe_path(job: &str) -> String {
+pub fn repo_recipe_path(job: &str) -> String {
     format!("{}/{job}.toml", crate::needs::path(crate::needs::Need::RatchetDir))
 }
 
@@ -329,7 +329,7 @@ pub(crate) fn detect(tree: &dyn Tree) -> Vec<Lang> {
         .collect()
 }
 
-pub(crate) fn parse(text: &str, origin: &str) -> Result<ParsedRecipe> {
+pub fn parse(text: &str, origin: &str) -> Result<ParsedRecipe> {
     let file: RecipeFile = toml::from_str(text).with_context(|| format!("{origin}: not a ratchet recipe"))?;
     check_metrics(&file.metric, origin)?;
     if let Some(net) = &file.network {
@@ -434,12 +434,12 @@ fn filter_ts_pm_scripts(tree: &dyn Tree, metrics: Vec<Metric>) -> Result<Vec<Met
                 return true;
             };
             pkg.as_deref()
-                .is_some_and(|json| super::bench::package_has_script(json, script).unwrap_or(false))
+                .is_some_and(|json| package_has_script(json, script).unwrap_or(false))
         })
         .collect())
 }
 
-pub(crate) fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Better)> {
+pub fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Better)> {
     for b in BUILTINS.iter().filter(|b| b.job == job) {
         if let Ok(parsed) = parse(b.text, b.job) {
             if let Some(m) = parsed.metrics.into_iter().find(|m| m.name == metric) {
@@ -450,7 +450,7 @@ pub(crate) fn builtin_metric_meta(job: &str, metric: &str) -> Option<(String, Be
     None
 }
 
-pub(crate) fn resolve(tree: &dyn Tree, job: &str) -> Result<Resolved> {
+pub fn resolve(tree: &dyn Tree, job: &str) -> Result<Resolved> {
     resolve_with(tree, job, BUILTINS)
 }
 
@@ -511,6 +511,23 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
     })
 }
 
+fn is_npm_placeholder_script(script: &str, cmd: &str) -> bool {
+    if script != "test" {
+        return false;
+    }
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("error: no test specified") && lower.contains("exit 1")
+}
+
+pub fn package_has_script(package_json: &str, script: &str) -> Result<bool> {
+    let val: serde_json::Value = serde_json::from_str(package_json).context("parsing package.json")?;
+    Ok(val
+        .get("scripts")
+        .and_then(|s| s.get(script))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|cmd| !cmd.trim().is_empty() && !is_npm_placeholder_script(script, cmd)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +554,20 @@ measure = "{drover} bench idle-pass"
 runs = 5
 noise_pct = 3
 "#;
+
+    #[test]
+    fn only_a_real_package_script_counts() -> Result<()> {
+        assert!(package_has_script(r#"{"scripts":{"build":"tsc"}}"#, "build")?);
+        assert!(!package_has_script(r#"{"scripts":{"build":"  "}}"#, "build")?);
+        assert!(!package_has_script(r#"{"scripts":{"build":"tsc"}}"#, "test")?);
+        assert!(!package_has_script("{}", "build")?);
+        assert!(!package_has_script(
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+            "test"
+        )?);
+        assert!(package_has_script(r#"{"scripts":{"test":"vitest run"}}"#, "test")?);
+        Ok(())
+    }
 
     #[test]
     fn the_repo_file_wins_whole_over_builtins() -> Result<()> {
@@ -1093,7 +1124,7 @@ max_bytes = 2000000
         fn git(&self, args: &[&str]) -> Result<String> {
             let out = std::process::Command::new("git")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+                .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
                 .args(args)
                 .current_dir(&self.0)
                 .output()

@@ -41,7 +41,7 @@ pub(crate) fn verdict(row: &Row) -> Verdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum BadLink {
+pub enum BadLink {
     NotAnIdea(u64),
     OtherFleet(u64),
 }
@@ -56,7 +56,7 @@ impl fmt::Display for BadLink {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     Worse(Row),
     Flat {
         job: String,
