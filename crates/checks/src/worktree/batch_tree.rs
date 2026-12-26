@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub(crate) const DIR: &str = "batch";
+pub const DIR: &str = "batch";
 
 /// How one check command ended. `code` is `None` when a signal killed it.
 #[derive(Debug, Clone, PartialEq, Eq)]

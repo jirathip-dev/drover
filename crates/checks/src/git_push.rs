@@ -9,13 +9,13 @@ use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug)]
-pub(crate) enum PushOutcome {
+pub enum PushOutcome {
     NothingToPush,
     LeakBlocked { report: ScanReport, published: bool },
     Pushed { head_sha: String, pr: Option<Box<HostPr>> },
 }
 
-pub(crate) enum PrStep<'a> {
+pub enum PrStep<'a> {
     Open,
     Keep,
     Publish(&'a mut dyn FnMut()),
@@ -27,7 +27,7 @@ pub(crate) fn scan_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&
     scan_labeled_texts(given, &cfg.private_names)
 }
 
-pub(crate) fn ensure_clean_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> Result<()> {
+pub fn ensure_clean_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> Result<()> {
     let report = scan_pr_text(cfg, title, body);
     ensure!(report.is_clean(), "the leak scan found {}", report.summary());
     Ok(())
@@ -73,7 +73,7 @@ fn scan_past_integration(cwd: &Path, cfg: &RepoConfig, branch: &str, tip: &str) 
     scan_commits(cwd, &revs, &cfg.private_names)
 }
 
-pub(crate) fn scan_branch(cwd: &Path, cfg: &RepoConfig, branch: &str) -> Result<ScanReport> {
+pub fn scan_branch(cwd: &Path, cfg: &RepoConfig, branch: &str) -> Result<ScanReport> {
     drop(git_with_auth(cfg, &["fetch", "origin", FETCH_BRANCHES], Some(cwd)));
     let here = scan_past_integration(cwd, cfg, branch, "HEAD")?;
     let published = format!("refs/remotes/origin/{branch}");
@@ -118,7 +118,7 @@ fn known_pr(host: &dyn RepoHost, branch: &str, head_sha: &str) -> Result<Option<
     Ok(known.pop())
 }
 
-pub(crate) fn scan_and_push_branch(
+pub fn scan_and_push_branch(
     cwd: &Path,
     cfg: &RepoConfig,
     host: &dyn RepoHost,
@@ -192,18 +192,18 @@ fn pr_title(issue_title: Option<&str>, issue_number: u64) -> String {
     given.map_or_else(|| format!("Issue #{issue_number}"), ToString::to_string)
 }
 
-pub(crate) fn folder_stays_inside(cwd: &Path, file: &Path) -> bool {
+pub fn folder_stays_inside(cwd: &Path, file: &Path) -> bool {
     let nearest = file.ancestors().skip(1).find(|p| p.symlink_metadata().is_ok());
     let folder = nearest.and_then(|p| p.canonicalize().ok());
     let root = cwd.canonicalize().ok();
     folder.zip(root).is_some_and(|(folder, root)| folder.starts_with(root))
 }
 
-pub(crate) fn is_plain_inside(cwd: &Path, file: &Path) -> bool {
+pub fn is_plain_inside(cwd: &Path, file: &Path) -> bool {
     folder_stays_inside(cwd, file) && !file.is_symlink()
 }
 
-pub(crate) fn bare_pr_body(issue_number: u64) -> String {
+pub fn bare_pr_body(issue_number: u64) -> String {
     format!("Fixes #{issue_number}")
 }
 

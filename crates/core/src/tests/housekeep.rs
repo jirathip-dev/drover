@@ -632,30 +632,7 @@ fn derived_data_pruning_respects_disable_and_one_hour_floor() -> Result<()> {
 }
 
 #[test]
-fn disk_warning_parses_df_and_emits_only_above_85_percent() -> Result<()> {
-    let mac_out = "Filesystem   1024-blocks      Used Available Capacity  Mounted on\n\
-                   /dev/disk3s5   482746452 370382872  68140204    86%    /System/Volumes/Data\n";
-    assert_eq!(
-        crate::disk::usage::parse_df_pk(mac_out),
-        Some(DiskUsage {
-            used_pct: 86,
-            total_bytes: 482_746_452 * 1024,
-            available_bytes: 68_140_204 * 1024,
-        })
-    );
-
-    let linux_spaces = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
-                        map auto_home     1000000    910000     90000      91% /Volumes/My Drive\n";
-    assert_eq!(
-        crate::disk::usage::parse_df_pk(linux_spaces),
-        Some(DiskUsage {
-            used_pct: 91,
-            total_bytes: 1_000_000 * 1024,
-            available_bytes: 90_000 * 1024,
-        })
-    );
-    assert_eq!(crate::disk::usage::parse_df_pk("header only\n"), None);
-
+fn disk_warning_emits_only_above_85_percent() -> Result<()> {
     let store = Store::open_memory()?;
     let work = Path::new("/tmp/work");
 

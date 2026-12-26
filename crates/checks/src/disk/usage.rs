@@ -3,13 +3,13 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiskUsage {
+pub struct DiskUsage {
     pub used_pct: u8,
     pub total_bytes: u64,
     pub available_bytes: u64,
 }
 
-pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
+pub fn dir_size_bytes(path: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -30,7 +30,7 @@ pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-pub(crate) fn mtime_secs(path: &Path) -> u64 {
+pub fn mtime_secs(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -38,7 +38,7 @@ pub(crate) fn mtime_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-pub(crate) fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
+pub fn has_recent_mtime(path: &Path, now: SystemTime, window_secs: u64) -> Option<bool> {
     let window = Duration::from_secs(window_secs);
     let is_recent = |m: SystemTime| match now.duration_since(m) {
         Ok(age) => age <= window,
@@ -102,11 +102,42 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|p| p.exists())
 }
 
-pub(crate) fn disk_usage(path: &Path) -> Option<DiskUsage> {
+pub fn disk_usage(path: &Path) -> Option<DiskUsage> {
     let target = existing_ancestor(path)?;
     let out = Command::new("df").arg("-Pk").arg(target).output().ok()?;
     if !out.status.success() {
         return None;
     }
     parse_df_pk(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_df_pk, DiskUsage};
+
+    #[test]
+    fn disk_use_is_read_from_df_output() {
+        let mac_out = "Filesystem   1024-blocks      Used Available Capacity  Mounted on\n\
+                       /dev/disk3s5   482746452 370382872  68140204    86%    /System/Volumes/Data\n";
+        assert_eq!(
+            parse_df_pk(mac_out),
+            Some(DiskUsage {
+                used_pct: 86,
+                total_bytes: 482_746_452 * 1024,
+                available_bytes: 68_140_204 * 1024,
+            })
+        );
+
+        let linux_spaces = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
+                            map auto_home     1000000    910000     90000      91% /Volumes/My Drive\n";
+        assert_eq!(
+            parse_df_pk(linux_spaces),
+            Some(DiskUsage {
+                used_pct: 91,
+                total_bytes: 1_000_000 * 1024,
+                available_bytes: 90_000 * 1024,
+            })
+        );
+        assert_eq!(parse_df_pk("header only\n"), None);
+    }
 }

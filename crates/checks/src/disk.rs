@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-pub(crate) mod evict;
+pub mod evict;
 mod locks;
 mod outputs;
-pub(crate) mod report;
-pub(crate) mod usage;
-pub(crate) use locks::checkout_locks;
+pub mod report;
+pub mod usage;
+pub use locks::checkout_locks;
 use locks::Held;
 
 const GIB: u64 = 1 << 30;
@@ -28,23 +28,23 @@ const PROFILES: &[&str] = &[
     "target/aarch64-apple-ios-sim/debug",
 ];
 
-pub(crate) const LOW: &str = "low disk space:";
+pub const LOW: &str = "low disk space:";
 
-pub(crate) fn is_disk_wait(reason: &str) -> bool {
+pub fn is_disk_wait(reason: &str) -> bool {
     reason.starts_with(LOW) || reason.starts_with("disk space unavailable:")
 }
 
 const LANE_HELD: &str = "; no lane starts until there is room";
 
-pub(crate) fn hold_lane(reason: &str) -> String {
+pub fn hold_lane(reason: &str) -> String {
     format!("{reason}{LANE_HELD}")
 }
 
-pub(crate) fn holds_lane(reason: &str) -> bool {
+pub fn holds_lane(reason: &str) -> bool {
     is_disk_wait(reason) && reason.ends_with(LANE_HELD)
 }
 
-pub(crate) fn issue_number(name: &str) -> Option<u64> {
+pub fn issue_number(name: &str) -> Option<u64> {
     let number = name
         .strip_suffix("-ratchet-base")
         .unwrap_or(name)
@@ -53,7 +53,7 @@ pub(crate) fn issue_number(name: &str) -> Option<u64> {
     (issue.to_string() == number).then_some(issue)
 }
 
-pub(crate) fn lane_paths<'a>(root: &Path, lanes: impl Iterator<Item = &'a LaneInfo>) -> Vec<PathBuf> {
+pub fn lane_paths<'a>(root: &Path, lanes: impl Iterator<Item = &'a LaneInfo>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for lane in lanes {
         if !lane.cwd.is_empty() {
@@ -66,14 +66,14 @@ pub(crate) fn lane_paths<'a>(root: &Path, lanes: impl Iterator<Item = &'a LaneIn
     paths
 }
 
-pub(crate) struct Inventory {
+pub struct Inventory {
     pub active: HashSet<(String, u64)>,
     pub protected: Vec<PathBuf>,
     merged: HashMap<PathBuf, String>,
 }
 
 impl Inventory {
-    pub(crate) fn load(cfg: &Config, store: StoreAccess<'_>, mut protected: Vec<PathBuf>) -> Result<Self> {
+    pub fn load(cfg: &Config, store: StoreAccess<'_>, mut protected: Vec<PathBuf>) -> Result<Self> {
         let mut active = HashSet::new();
         let mut merged = HashMap::new();
         for row in store.with(|s| s.queue_list(None, true))? {
@@ -94,7 +94,7 @@ impl Inventory {
         })
     }
 
-    pub(crate) fn in_use(&self, wt: &Path, name: &str) -> bool {
+    pub fn in_use(&self, wt: &Path, name: &str) -> bool {
         if crate::worktree::hold::is_live_cwd(&self.protected, wt) {
             return true;
         }
@@ -107,7 +107,7 @@ impl Inventory {
         crate::worktree::hold::is_live_cwd(&self.protected, &wt.with_file_name(sibling))
     }
 
-    pub(crate) fn hold(&self, bare: &Path, wt: &Path) -> Option<String> {
+    pub fn hold(&self, bare: &Path, wt: &Path) -> Option<String> {
         registration(bare, wt)
             .or_else(|| crate::worktree::hold::worktree_hold(wt, self.merged.get(wt).map(String::as_str)))
     }
@@ -125,17 +125,17 @@ fn registration(bare: &Path, wt: &Path) -> Option<String> {
     (!settled).then(|| "worktree locked or unreadable".into())
 }
 
-pub(crate) fn real_dir(path: &Path) -> bool {
+pub fn real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
 #[derive(Default)]
-pub(crate) struct Pressure {
+pub struct Pressure {
     pub removed: Vec<String>,
     pub wait: Option<String>,
 }
 
-pub(crate) fn maintain(
+pub fn maintain(
     cfg: &Config,
     store: StoreAccess<'_>,
     actor: &str,
@@ -146,7 +146,7 @@ pub(crate) fn maintain(
     })
 }
 
-pub(crate) fn maintain_with(
+pub fn maintain_with(
     cfg: &Config,
     store: StoreAccess<'_>,
     actor: &str,
@@ -165,7 +165,7 @@ pub(crate) fn maintain_with(
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-pub(crate) fn reclaim(
+pub fn reclaim(
     cfg: &Config,
     store: StoreAccess<'_>,
     lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
@@ -259,7 +259,7 @@ fn low(usage: &DiskUsage, reserve: u64, why: &str) -> String {
     )
 }
 
-pub(crate) fn settle(cfg: &Config, wait: Option<String>, last: impl FnOnce() -> Option<DiskUsage>) -> Option<String> {
+pub fn settle(cfg: &Config, wait: Option<String>, last: impl FnOnce() -> Option<DiskUsage>) -> Option<String> {
     let wait = wait?;
     if cfg.min_free_disk_gb == Some(0) {
         return None;

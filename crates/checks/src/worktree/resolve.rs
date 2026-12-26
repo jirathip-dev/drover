@@ -28,7 +28,7 @@ pub struct Prepared<'a> {
     pub stop: &'a dyn Fn() -> bool,
 }
 
-pub(crate) struct Merging<'a> {
+pub struct Merging<'a> {
     pub(super) cfg: &'a RepoConfig,
     pub(super) update: Prepared<'a>,
     mark: File,
@@ -87,7 +87,7 @@ pub(super) fn slot(cfg: &RepoConfig, cwd: &Path, base: &str) -> Result<Slot> {
 }
 
 impl<'a> Merging<'a> {
-    pub(crate) fn begin(cfg: &'a RepoConfig, update: Prepared<'a>) -> Result<Self> {
+    pub fn begin(cfg: &'a RepoConfig, update: Prepared<'a>) -> Result<Self> {
         let path = running(update.cwd)?;
         File::options().create(true).append(true).open(&path)?;
         let mark = hold(&path)?;
@@ -244,7 +244,7 @@ impl<'a> Merging<'a> {
         remove_if_present(&self.update.cwd.join(lock.trim_end()))?;
         self.git(&["symbolic-ref", "HEAD", &format!("refs/heads/{}", self.update.branch)])?;
         self.git(&["reset", "--hard", "--quiet", self.update.head])?;
-        let gate_dir = format!("/{}", crate::drive::GATE_PR_BODY_DIR);
+        let gate_dir = format!("/{}", crate::needs::GATE_DIR);
         self.git(&["clean", "-ffdq", "-e", &gate_dir, "--", ":/"])?;
         self.finish()
     }
@@ -279,11 +279,11 @@ fn running(cwd: &Path) -> Result<PathBuf> {
     Ok(cwd.join(dir).join(RUNNING))
 }
 
-pub(crate) fn left_at(cwd: &Path) -> Option<String> {
+pub fn left_at(cwd: &Path) -> Option<String> {
     std::fs::read_to_string(running(cwd).ok()?).ok()
 }
 
-pub(crate) fn recover(cfg: &RepoConfig, cwd: &Path, branch: &str, started: &str) -> Result<()> {
+pub fn recover(cfg: &RepoConfig, cwd: &Path, branch: &str, started: &str) -> Result<()> {
     let update = Prepared {
         cwd,
         branch,

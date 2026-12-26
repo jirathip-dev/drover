@@ -280,3 +280,72 @@ impl WorktreeManager for GitWorktreeManager {
         crate::worktree::is_dirty(cfg, cwd).map(Some)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lane_blocks_worktree_repair_truth_table() {
+        use crate::model::LaneInfo;
+        use std::path::Path;
+
+        let mk = |repo: &str, issue: u64, cwd: &str, state: &str| LaneInfo {
+            repo: Some(repo.into()),
+            issue: Some(issue),
+            cwd: cwd.into(),
+            state: state.into(),
+            ..LaneInfo::default()
+        };
+        let (wt, empty_wt) = (Path::new("/tmp/wt"), Path::new(""));
+        let cases = [
+            (mk("demo", 7, "/other", "working"), wt, true),
+            (mk("other", 7, "/other", "working"), wt, false),
+            (mk("demo", 8, "/other", "working"), wt, false),
+            (mk("other", 8, "/tmp/wt/sub", "working"), wt, true),
+            (mk("other", 8, "", "working"), empty_wt, false),
+            (mk("demo", 7, "/tmp/wt", "done"), wt, false),
+            (mk("other", 8, "/other", "working"), wt, false),
+        ];
+        for (lane, path, want) in cases {
+            assert_eq!(super::lane_blocks_worktree_repair(&lane, "demo", 7, path), want);
+        }
+    }
+
+    #[test]
+    fn default_worktree_manager_branch_facts_returns_empty_map() -> anyhow::Result<()> {
+        use super::WorktreeManager;
+        use crate::config::RepoConfig;
+        use crate::shed::FakeLaneRunner;
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        struct MinimalWorktree;
+        impl WorktreeManager for MinimalWorktree {
+            fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> anyhow::Result<PathBuf> {
+                Ok(PathBuf::from("/tmp"))
+            }
+            fn run_checks(&self, _: &Path, cmd: &str, _: &BTreeMap<String, String>) -> anyhow::Result<(bool, String)> {
+                Ok((true, format!("ran {cmd}")))
+            }
+            fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> anyhow::Result<PathBuf> {
+                Ok(PathBuf::from("/tmp"))
+            }
+        }
+
+        let cfg = RepoConfig::default();
+        let got = MinimalWorktree.branch_facts("demo", &cfg, &["abc".into()])?;
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(MinimalWorktree.checked_out_head(&cfg, Path::new("/tmp"))?, None);
+        assert_eq!(MinimalWorktree.is_dirty(&cfg, Path::new("/tmp"))?, None);
+        assert_eq!(MinimalWorktree.issue_worktree("demo", &cfg, 1), None);
+        assert_eq!(MinimalWorktree.remote_head("demo", &cfg, "b")?, None);
+        assert_eq!(MinimalWorktree.checked_out_branch(&cfg, Path::new("/tmp"))?, None);
+        assert_eq!(MinimalWorktree.changed_lines("demo", &cfg, "abc")?, None);
+        assert!(!MinimalWorktree.heads_merge_cleanly("demo", "abc", "def"));
+        assert!(!MinimalWorktree.conflicts_with_integration("demo", &cfg, "abc")?);
+        let lane = MinimalWorktree.prepare_for_lane("demo", &cfg, 1, "b", &FakeLaneRunner::new())?;
+        assert_eq!(lane, (PathBuf::from("/tmp"), None));
+        let limited = MinimalWorktree.run_checks_limited(Path::new("/tmp"), "c", &BTreeMap::new(), None, None)?;
+        assert_eq!(limited, (true, "ran c".into()));
+        Ok(())
+    }
+}

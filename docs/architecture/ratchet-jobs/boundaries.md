@@ -1,6 +1,9 @@
 # Module boundaries and statecharts
 
-## Modules (all in `crates/core/src` unless named)
+## Modules
+
+The ratchet, HAR and setup modules are in `crates/ratchet/src/features/`, `needs.rs` and `jobs.rs` are in
+`crates/base/src/`, and `doctor.rs` is in `crates/core/src/`.
 
 | Module | Owns | May call | Called by |
 |---|---|---|---|

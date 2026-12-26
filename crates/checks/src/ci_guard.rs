@@ -1,6 +1,5 @@
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
-use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
 use crate::model::events::CI_EDIT_ASK_KIND;
 use crate::model::notes::short_digest;
@@ -9,6 +8,7 @@ use crate::ratchet::invariants::{law_ask_question, LAW_APPROVE_OPTION, LAW_ASK_K
 use crate::ratchet::store::{
     has_open_law_ask, latest_law_digest_at_head, law_approval, record_law_change, LawApproval,
 };
+use crate::worktree::manager::WorktreeManager;
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::Command;
@@ -86,13 +86,13 @@ fn pr_changed_files(cwd: Option<&Path>, host: &dyn RepoHost, integration: &str, 
     host.pr_changed_files(pr.number)
 }
 
-pub(crate) enum CiEdit {
+pub enum CiEdit {
     Clear,
     Rejected(String),
     Unapproved(String),
 }
 
-pub(crate) fn ci_edit(
+pub fn ci_edit(
     store: StoreAccess<'_>,
     cfg: &RepoConfig,
     cwd: Option<&Path>,
@@ -117,7 +117,7 @@ pub(crate) fn ci_edit(
     })
 }
 
-pub(crate) fn check_ci_file_edit_guard(
+pub fn check_ci_file_edit_guard(
     store: StoreAccess<'_>,
     cfg: &RepoConfig,
     cwd: Option<&Path>,
@@ -197,7 +197,7 @@ fn ensure_law_ask(
     Ok(existing_id)
 }
 
-pub(crate) fn ensure_law_digest_before_merge(
+pub fn ensure_law_digest_before_merge(
     store: StoreAccess<'_>,
     worktrees: &dyn WorktreeManager,
     cfg: &RepoConfig,
@@ -242,7 +242,7 @@ pub(crate) fn ensure_law_digest_before_merge(
     store.with(|s| crate::ratchet::invariants::merge_law_refusal(s, repo, issue, head_sha))
 }
 
-pub(crate) fn apply_ci_edit_ask_answer(store: &Store, ask: &AskRecord, actor: &str) -> Result<()> {
+pub fn apply_ci_edit_ask_answer(store: &Store, ask: &AskRecord, actor: &str) -> Result<()> {
     let (Some(issue), Some(answer)) = (ask.issue, ask.answer.as_deref().map(str::trim)) else {
         return Ok(());
     };
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn a_renamed_or_oddly_named_ci_file_still_needs_approval_and_an_unknown_list_holds_the_merge() -> Result<()> {
         use crate::host::fake::FakeHost;
-        use crate::tests::test_git as git;
+        use drover_store::test_support::test_git as git;
         let dir = crate::scratch::ScratchDir::new("ci-guard")?;
         std::fs::create_dir_all(dir.join(".github/workflows"))?;
         std::fs::create_dir_all(dir.join("docs"))?;

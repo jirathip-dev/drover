@@ -126,7 +126,7 @@ Drive's owner approval ask for a finished `design` / `architect` stage (`kind` i
 its mockup `images` attached. An open card for the same stage is reused. The boolean is `true` when a
 brand-new ask was inserted.
 
-## [`crates/core/src/disk.rs`](../crates/core/src/disk.rs)
+## [`crates/checks/src/disk.rs`](../crates/checks/src/disk.rs)
 
 - Disk reclaim claims one idle cache, then clears it. An `incremental` cache goes whole. `deps` and `build`
   lose only verified libraries, one batch per call. An aborted batch still counts what it removed before the
@@ -144,7 +144,7 @@ brand-new ask was inserted.
 - A cache's parent may be replaced between discovery and taking the lock, so it is resolved again under the
   lock.
 
-## [`crates/core/src/disk/outputs.rs`](../crates/core/src/disk/outputs.rs)
+## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
 - The reserve fallback runs only after `incremental` is exhausted. It accepts only individually identifiable
   rustc library outputs, in the flat `<profile>/deps/` layout and in `<profile>/build/<package>/<hash>/out/`
@@ -177,7 +177,7 @@ brand-new ask was inserted.
   proven safe aborts the whole batch and the pass, whatever the directory order, and the count of earlier
   removals is kept.
 
-## [`crates/core/src/worktree/manager.rs`](../crates/core/src/worktree/manager.rs)
+## [`crates/checks/src/worktree/manager.rs`](../crates/checks/src/worktree/manager.rs)
 
 - `WorktreeManager::prepare_for_lane` — A drive must check for live users before recovering a broken checkout. Return any recovery path.
 
@@ -349,7 +349,7 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `drover-har` is a leaf crate for HAR parsing, secret scrubbing and network metrics, budgets and findings. It
   depends only on `drover-laws`, so Cargo caches it apart from `drover-core`, which re-exports it through
-  `drover_core::har`. Filing findings and locating a worktree's HAR directories stay in `drover_core::har`.
+  `drover_core::har`. Filing findings and locating a worktree's HAR directories are in `drover_ratchet::har`.
 - Nothing reads, counts or attaches a HAR except through `Scrubbed`. Raw HAR serde types are crate-private and
   raw HAR files are deleted as soon as they are ingested.
 
@@ -888,7 +888,7 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 
 - `WaitKind::Other` — Another reason drive recorded.
 
-## [`crates/core/src/worktree.rs`](../crates/core/src/worktree.rs)
+## [`crates/checks/src/worktree.rs`](../crates/checks/src/worktree.rs)
 
 **`UpdateOutcome::Updated`**
 

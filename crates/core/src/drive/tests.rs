@@ -173,36 +173,6 @@ fn record_new_in_flight_increments_only_for_non_in_flight_without_pr() {
 }
 
 #[test]
-fn default_worktree_manager_branch_facts_returns_empty_map() -> anyhow::Result<()> {
-    use super::WorktreeManager;
-    use crate::config::RepoConfig;
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-
-    struct MinimalWorktree;
-    impl WorktreeManager for MinimalWorktree {
-        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> anyhow::Result<PathBuf> {
-            Ok(PathBuf::from("/tmp"))
-        }
-        fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> anyhow::Result<(bool, String)> {
-            Ok((true, String::new()))
-        }
-        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> anyhow::Result<PathBuf> {
-            Ok(PathBuf::from("/tmp"))
-        }
-    }
-
-    let cfg = RepoConfig::default();
-    let got = MinimalWorktree.branch_facts("demo", &cfg, &["abc".into()])?;
-    assert!(got.is_empty(), "{got:?}");
-    assert_eq!(MinimalWorktree.checked_out_head(&cfg, Path::new("/tmp"))?, None);
-    assert_eq!(MinimalWorktree.is_dirty(&cfg, Path::new("/tmp"))?, None);
-    assert_eq!(MinimalWorktree.issue_worktree("demo", &cfg, 1), None);
-    assert_eq!(MinimalWorktree.remote_head("demo", &cfg, "b")?, None);
-    Ok(())
-}
-
-#[test]
 fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result<()> {
     use super::LaneCtx;
     use crate::config::{HostToolConfig, RepoConfig};
@@ -1802,36 +1772,6 @@ fn sample_har_json(url: &str, size: u64) -> String {
         }
     })
     .to_string()
-}
-
-#[test]
-fn lane_blocks_worktree_repair_truth_table() {
-    use crate::model::LaneInfo;
-    use std::path::Path;
-
-    let mk = |repo: &str, issue: u64, cwd: &str, state: &str| LaneInfo {
-        repo: Some(repo.into()),
-        issue: Some(issue),
-        cwd: cwd.into(),
-        state: state.into(),
-        ..LaneInfo::default()
-    };
-    let (wt, empty_wt) = (Path::new("/tmp/wt"), Path::new(""));
-    let cases = [
-        (mk("demo", 7, "/other", "working"), wt, true),
-        (mk("other", 7, "/other", "working"), wt, false),
-        (mk("demo", 8, "/other", "working"), wt, false),
-        (mk("other", 8, "/tmp/wt/sub", "working"), wt, true),
-        (mk("other", 8, "", "working"), empty_wt, false),
-        (mk("demo", 7, "/tmp/wt", "done"), wt, false),
-        (mk("other", 8, "/other", "working"), wt, false),
-    ];
-    for (lane, path, want) in cases {
-        assert_eq!(
-            crate::worktree::manager::lane_blocks_worktree_repair(&lane, "demo", 7, path),
-            want
-        );
-    }
 }
 
 #[test]

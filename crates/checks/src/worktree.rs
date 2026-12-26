@@ -1,7 +1,7 @@
-pub(crate) mod batch_tree;
-pub(crate) mod hold;
-pub(crate) mod manager;
-pub(crate) mod resolve;
+pub mod batch_tree;
+pub mod hold;
+pub mod manager;
+pub mod resolve;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -21,7 +21,7 @@ pub struct WorktreePaths {
     pub worktree: PathBuf,
 }
 
-pub(crate) const FETCH_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
+pub const FETCH_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
 
 pub(crate) fn bare_repo_path(work_dir: &Path, repo_name: &str) -> PathBuf {
     work_dir.join(repo_name).join("repo.git")
@@ -57,7 +57,7 @@ pub fn ensure_issue_worktree(
     prepare_issue(work_dir, repo_name, cfg, issue, branch, |_, _| Ok(())).map(|(paths, _)| paths)
 }
 
-pub(crate) fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
+pub fn broken_checkout(wt: &Path, bare: &Path) -> Result<bool> {
     let meta = match wt.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         result => result?,
@@ -299,7 +299,7 @@ pub(crate) fn delete_remote_branch(work_dir: &Path, repo_name: &str, cfg: &RepoC
     push_delete(cfg, &ensure_bare(work_dir, repo_name, cfg)?, branch)
 }
 
-pub(crate) fn push_delete(cfg: &RepoConfig, bare: &Path, branch: &str) -> Result<()> {
+pub fn push_delete(cfg: &RepoConfig, bare: &Path, branch: &str) -> Result<()> {
     if is_forbidden_head_branch(branch, &cfg.integration) {
         anyhow::bail!("refused to delete protected branch `{branch}`");
     }
@@ -377,11 +377,11 @@ fn ensure_lane_excludes(bare: &Path) {
 
 const LANE_LOCAL_FILES: [&str; 3] = [
     ".claude/settings.local.json",
-    crate::drive::LANE_PR_BODY,
+    crate::needs::LANE_BODY,
     "skills/system/run-workflow/",
 ];
 
-pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
+pub fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
     let name = git_with_auth(cfg, &["rev-parse", "--git-path", "MERGE_HEAD"], Some(cwd))?;
     let path = cwd.join(name.trim_end());
     match std::fs::read_to_string(path) {
@@ -391,13 +391,13 @@ pub(crate) fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String
     }
 }
 
-pub(crate) fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
+pub fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     Ok(!edited_files(cfg, cwd)?.is_empty() || merge_parent(cfg, cwd)?.is_some())
 }
 
-pub(crate) fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> {
-    let lane_body = format!(":(top,exclude){}", crate::drive::LANE_PR_BODY);
-    let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
+pub fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> {
+    let lane_body = format!(":(top,exclude){}", crate::needs::LANE_BODY);
+    let gate_dir = format!(":(top,exclude){}", crate::needs::GATE_DIR);
     let args = [
         "status",
         "--porcelain",
@@ -416,7 +416,7 @@ pub(crate) fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> 
 }
 
 fn untracked_files(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
-    let gate_dir = format!(":(top,exclude){}", crate::drive::GATE_PR_BODY_DIR);
+    let gate_dir = format!(":(top,exclude){}", crate::needs::GATE_DIR);
     let args = [
         "ls-files",
         "--others",
@@ -440,7 +440,7 @@ const PENDING_OPERATIONS: [&str; 7] = [
     INDEX_LOCK,
 ];
 
-pub(crate) fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
+pub fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
     let mut args = vec!["rev-parse"];
     for marker in PENDING_OPERATIONS {
         args.extend(["--git-path", marker]);
@@ -459,16 +459,16 @@ pub(crate) fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&
     Ok(None)
 }
 
-pub(crate) fn unpushed_commits(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<bool> {
+pub fn unpushed_commits(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<bool> {
     let name = format!("refs/heads/{branch}");
     ahead_of_remotes(cfg, cwd, &["HEAD", &name], None)
 }
 
-pub(crate) fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> Result<bool> {
+pub fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> Result<bool> {
     ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
 }
 
-pub(crate) fn unpushed_commit_times(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<i64>> {
+pub fn unpushed_commit_times(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<i64>> {
     git_with_auth(cfg, &["log", "--format=%ct", "HEAD", "--not", "--remotes"], Some(cwd))?
         .lines()
         .map(|line| line.trim().parse().map_err(Into::into))
@@ -505,14 +505,14 @@ pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
     Ok(sha.trim().to_string())
 }
 
-pub(crate) fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
+pub fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
     let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, None)?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
-pub(crate) fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
+pub fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
     let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, &Bounds::default())?;
@@ -530,7 +530,7 @@ pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, Str
     run_check_command_leased(cwd, check_cmd, env, None, None)
 }
 
-pub(crate) fn run_check_command_leased(
+pub fn run_check_command_leased(
     cwd: &Path,
     check_cmd: &str,
     env: &BTreeMap<String, String>,
@@ -603,7 +603,7 @@ fn run_shell_command(
     ))
 }
 
-pub(crate) fn output_tail(out: &std::process::Output) -> String {
+pub fn output_tail(out: &std::process::Output) -> String {
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.is_empty() {
@@ -647,7 +647,7 @@ pub enum UpdateOutcome {
 }
 
 impl UpdateOutcome {
-    pub(crate) fn ran_resolve_cmd(&self) -> bool {
+    pub fn ran_resolve_cmd(&self) -> bool {
         match self {
             Self::Updated { rebuilt, .. } => !rebuilt.is_empty(),
             Self::Conflict { refused, .. } => refused.is_some(),
@@ -753,7 +753,7 @@ fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
         .and_then(|status| status.code())
 }
 
-pub(crate) fn branch_facts(
+pub fn branch_facts(
     work_dir: &Path,
     repo_name: &str,
     cfg: &RepoConfig,
@@ -796,7 +796,7 @@ fn non_empty_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) -> Vec<String> {
+pub fn shared_changed_files(cfg: &RepoConfig, cwd: &Path, base: &str, head: &str) -> Vec<String> {
     let diff = |range: &str| {
         git_with_auth(
             cfg,
@@ -867,7 +867,7 @@ pub(crate) fn merge_into_head(cfg: &RepoConfig, cwd: &Path, args: &[&str]) -> Re
     Ok(files)
 }
 
-pub(crate) fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
+pub fn update_branch(cfg: &RepoConfig, cwd: &Path, branch: &str, head: &str) -> Result<UpdateOutcome> {
     let stop = &|| false;
     update_prepared(
         cfg,
@@ -1043,7 +1043,7 @@ mod job_worktree_tests {
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
         let out = Command::new("git")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
+            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
             .args(args)
             .current_dir(dir)
             .output()?;

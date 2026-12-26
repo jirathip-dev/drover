@@ -2,14 +2,11 @@ pub mod amend;
 mod ask_images;
 pub mod bundle;
 mod check_runner;
-pub mod ci_guard;
 pub mod clean;
-mod disk;
 mod dispatch;
 pub mod doctor;
 pub mod drive;
 pub mod flow;
-pub mod git_push;
 pub mod host;
 pub mod liveness;
 pub mod migrate;
@@ -32,6 +29,8 @@ pub mod waiting;
 pub mod webhook;
 pub use drover_base::{config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
+use drover_checks::disk;
+pub use drover_checks::{ci_guard, git_push, worktree};
 pub use drover_lanes::{cloud, shed};
 pub use drover_mirrors::mirror_watch;
 use drover_mirrors::outbound;
@@ -42,7 +41,6 @@ use drover_store::{records, service_api};
 pub use service::DroverService;
 pub mod spike;
 pub mod workflow;
-pub mod worktree;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.
 pub const BUILD_SHA: &str = match option_env!("DROVER_BUILD_SHA") {
@@ -2104,22 +2102,7 @@ mod tests {
         }
     }
 
-    pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-        use anyhow::Context;
-        std::fs::create_dir_all(dst).with_context(|| format!("create_dir_all {}", dst.display()))?;
-        for entry in std::fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            let dst_path = dst.join(entry.file_name());
-            if ty.is_dir() {
-                copy_dir_all(&entry.path(), &dst_path)?;
-            } else {
-                std::fs::copy(entry.path(), &dst_path)
-                    .with_context(|| format!("copy {} -> {}", entry.path().display(), dst_path.display()))?;
-            }
-        }
-        Ok(())
-    }
+    pub(crate) use drover_checks::test_support::copy_dir_all;
 
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
         let out = std::process::Command::new("git")

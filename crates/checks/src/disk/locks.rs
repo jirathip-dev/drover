@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 const MARKERS: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
 
 #[derive(Default)]
-pub(crate) struct Held(HashMap<PathBuf, File>);
+pub struct Held(HashMap<PathBuf, File>);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -109,7 +109,7 @@ impl Held {
     }
 }
 
-pub(crate) fn checkout_locks(wt: &Path) -> Option<Held> {
+pub fn checkout_locks(wt: &Path) -> Option<Held> {
     let mut held = Held::default();
     match wt.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Some(held),

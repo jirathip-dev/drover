@@ -1,12 +1,13 @@
 use super::super::MAX_ERRORS;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
-use crate::drive::{GitWorktreeManager, WorktreeManager, LANE_PR_BODY};
+use crate::drive::{GitWorktreeManager, WorktreeManager};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{
     CheckState, EventRecord, HostIssue, HostPr, IssueStage, PendingMerge, QueueEntry, StageVerdict, WorkflowState,
 };
+use crate::needs::LANE_BODY as LANE_PR_BODY;
 use crate::records::batch::Batch;
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;

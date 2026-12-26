@@ -7,6 +7,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+mod checkout;
+mod merge;
+mod resolve;
+
 type Env = BTreeMap<String, String>;
 
 const CACHE: &str = "sccache";

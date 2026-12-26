@@ -4261,7 +4261,6 @@ pub(crate) mod slot;
 pub(crate) mod stuck_merge;
 pub(crate) use crate::needs::GATE_DIR as GATE_PR_BODY_DIR;
 pub(crate) mod repair;
-pub(crate) use crate::needs::LANE_BODY as LANE_PR_BODY;
 #[cfg(test)]
 pub(crate) fn auto_adopt_candidates<'a>(
     entry: &QueueEntry,

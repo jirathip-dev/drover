@@ -1,6 +1,7 @@
+use super::report::{HousekeepReport, StopReason};
 use super::{disposable, issue_number, only_ignored, real_dir, registration, relative, Inventory};
 use crate::git;
-use crate::ops::{HeldWorktree, HousekeepReport, StopReason};
+use crate::shed::HeldWorktree;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -11,7 +12,7 @@ const BUILDING: &str = "a Cargo build or an unreadable target directory";
 const STUCK: &str = "could not be moved aside";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Eviction {
+pub enum Eviction {
     Budget,
     Job,
     Orphan(u64),
@@ -21,7 +22,7 @@ pub(crate) enum Eviction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     Removed,
     Held(String),
     InUse,
@@ -34,22 +35,22 @@ impl Verdict {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub base: PathBuf,
     pub path: PathBuf,
     pub kind: Eviction,
 }
 
-pub(crate) type Evict<'a> = dyn FnMut(&[Candidate], &mut Trash) -> Vec<Verdict> + 'a;
+pub type Evict<'a> = dyn FnMut(&[Candidate], &mut Trash) -> Vec<Verdict> + 'a;
 
-pub(crate) struct Trash {
+pub struct Trash {
     root: PathBuf,
     dir: Option<PathBuf>,
     taken: usize,
 }
 
 impl Trash {
-    pub(crate) fn new(root: &Path) -> Self {
+    pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
             dir: None,
@@ -78,7 +79,7 @@ impl Drop for Trash {
     }
 }
 
-pub(crate) fn sweep_leftovers(root: &Path) {
+pub fn sweep_leftovers(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else { return };
     for entry in entries.flatten() {
         let named = entry.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX));
@@ -107,7 +108,7 @@ fn cargo_dirs(profile: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .filter(|dir| real_dir(dir))
 }
 
-pub(crate) fn outputs(base: &Path, wt: &Path) -> Vec<(u64, Candidate)> {
+pub fn outputs(base: &Path, wt: &Path) -> Vec<(u64, Candidate)> {
     let target = wt.join("target");
     if !real_dir(&target) {
         return Vec::new();
@@ -151,7 +152,7 @@ impl Candidate {
         crate::disk::usage::dir_size_bytes(&self.path).saturating_add(har)
     }
 
-    pub(crate) fn discard(&self, trash: &mut Trash) -> Verdict {
+    pub fn discard(&self, trash: &mut Trash) -> Verdict {
         match &self.kind {
             Eviction::Har(_) if !crate::har::is_verified_issue_har_dir(&self.path) => {
                 Verdict::held("unverified capture directory")
@@ -216,7 +217,7 @@ impl Candidate {
     }
 }
 
-pub(crate) struct Sweep<'a, 'e> {
+pub struct Sweep<'a, 'e> {
     pub root: &'a Path,
     pub budget: u64,
     pub now: SystemTime,
@@ -225,12 +226,12 @@ pub(crate) struct Sweep<'a, 'e> {
 }
 
 impl Sweep<'_, '_> {
-    pub(crate) fn hold(&mut self, path: &Path, why: String) {
+    pub fn hold(&mut self, path: &Path, why: String) {
         let target = relative(self.root, path);
         self.rep.held.push(HeldWorktree { target, why });
     }
 
-    pub(crate) fn run(&mut self, mut queue: &[Candidate]) -> usize {
+    pub fn run(&mut self, mut queue: &[Candidate]) -> usize {
         let mut removed = 0;
         while !queue.is_empty() && self.rep.stop.is_none() {
             let mut trash = Trash::new(self.root);
@@ -263,7 +264,7 @@ impl Sweep<'_, '_> {
         }
     }
 
-    pub(crate) fn trim(&mut self, mut found: Vec<(u64, Candidate)>, inventory: &Inventory) {
+    pub fn trim(&mut self, mut found: Vec<(u64, Candidate)>, inventory: &Inventory) {
         found.sort_by_key(|(age, _)| *age);
         let mut queue = found.into_iter().map(|(_, candidate)| candidate);
         while self.rep.stop.is_none() && self.budget > 0 && self.rep.bytes_after > self.budget {
@@ -292,7 +293,7 @@ impl Sweep<'_, '_> {
     }
 }
 
-pub(crate) fn kind_of(name: &str) -> Option<Eviction> {
+pub fn kind_of(name: &str) -> Option<Eviction> {
     if name.starts_with("job-") {
         return Some(Eviction::Job);
     }

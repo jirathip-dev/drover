@@ -11,7 +11,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-test-support = ["drover-lanes/test-support", "drover-mirrors/test-support", "drover-ratchet/test-support", "drover-store/test-support"]
+test-support = ["drover-checks/test-support", "drover-lanes/test-support", "drover-mirrors/test-support", "drover-ratchet/test-support", "drover-store/test-support"]
 
 [lints]
 workspace = true
@@ -22,6 +22,7 @@ anyhow.workspace = true
 drover-base.workspace = true
 drover-har.workspace = true
 drover-laws.workspace = true
+drover-checks.workspace = true
 drover-lanes.workspace = true
 drover-leakscan.workspace = true
 drover-mirrors.workspace = true
@@ -37,6 +38,7 @@ shed-client.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+drover-checks = { workspace = true, features = ["test-support"] }
 drover-lanes = { workspace = true, features = ["test-support"] }
 drover-mirrors = { workspace = true, features = ["test-support"] }
 drover-ratchet = { workspace = true, features = ["test-support"] }
