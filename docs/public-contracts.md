@@ -144,6 +144,61 @@ brand-new ask was inserted.
 - A cache's parent may be replaced between discovery and taking the lock, so it is resolved again under the
   lock.
 
+## [`crates/checks/src/disk/merged.rs`](../crates/checks/src/disk/merged.rs)
+
+- Every condition fails closed. A lane list, Git state, process list or directory that cannot be read keeps the folder.
+- The process list is read before the drive lock is taken, so that a busy folder never takes the lock, and again under it
+  by `recheck::evict`. After that only the drive lock, Cargo's locks and the five-minute idle rule guard the folder, and
+  the output is moved, not deleted in place.
+- `busy` guards every other removal in a merged issue's folder too: as an orphan, for the budget, or one profile of it.
+  `recheck::evict` calls it for each of them under the drive lock, and `recheck::remove_checkout` for `clean`. A folder
+  that `reclaim` leaves alone because it is in use or freshly built is therefore not removed by the housekeeping that
+  follows.
+- The Git state guards every removal in a merged issue's folder as well. `Inventory::output_hold` applies `merged_hold` to
+  one profile that goes for the budget, when it is planned and again in `recheck::evict`, because the issue can merge in
+  between. The output of an issue that is not merged has no such hold: only its checkout is kept.
+- The idle rule (`targets::idle`) looks at every file below every `target` directory of the checkout, reports included. It
+  looks twice: in the scan, and again under Cargo's locks (`evict::claim`) right before the move. Rewriting a file does
+  not change the time of its directory, so the directories alone prove nothing. The time of a profile directory itself is
+  ignored, because clearing its output changes it.
+- `gatekeeper`, `nextest` and `tmp` directly in `target` are never cleared. Deeper down they are skipped only without a
+  `.cargo-lock`. Fresh files in them keep the folder at any depth.
+- The profiles are listed again under Cargo's locks, as the last step before the move. A list that differs from the scan,
+  or that cannot be read in full, keeps the folder. A profile with a lock and no output yet is on the list too, so a
+  build that has only just started counts.
+- The search goes on inside a profile, except in the five output directories, and looks three levels below each profile.
+  A build in `target/debug/<triple>/release` therefore keeps `target/debug` as well.
+- The folder is all or nothing: one busy or unverified profile keeps every profile. Cargo's locks move into the trash
+  with the output and are released after the deletion.
+- `bytes` counts a hard-linked file once, and only when all its names were removed.
+- `removed` holds only what was moved. A profile is named as a whole only when none of its output is left. Otherwise its
+  moved directories are named one by one, and the rest is in `kept`. A folder where nothing could be moved has no event.
+- A drive you ask for reloads the config and looks up its repo before it clears anything.
+- Low space uses the same `reclaim`, with `wanted` ending it once the reserve is met. The sweep that runs under the drive
+  lock skips every merged folder, also one that `reclaim` left alone.
+- `reclaim` holds no lock itself. The caller's `evict` takes the drive lock, calls `recheck::evict` and releases the lock
+  before it returns, so the files are deleted without it. `None` means the drive was busy, which ends the pass.
+
+## [`crates/checks/src/disk/locks.rs`](../crates/checks/src/disk/locks.rs)
+
+- `checkout_locks` takes every Cargo lock below every `target` directory, at any depth. One that is held, unreadable or not
+  a file gives `None`, and so does a directory that cannot be read. Every removal of a checkout or of its output takes
+  these locks first.
+- The search goes into the output directories of a profile too, because a build script can run Cargo with a target
+  directory of its own, such as `target/debug/build/<unit>/out/target`.
+- A link in the first two levels gives `None`, because a build may run behind it. Deeper links are ignored: removing one
+  never reaches what it points to.
+
+## [`crates/checks/src/disk/activity.rs`](../crates/checks/src/disk/activity.rs)
+
+- `None` means the activity is unknown, and the caller keeps the folder.
+- Processes of other users are not known to Drover. On Linux a process belongs to this user when any of its user ids in
+  `/proc/<pid>/status` is Drover's effective one. The owner of `/proc/<pid>` is not used, because it is root for a process
+  that may not be dumped.
+- A process or file descriptor that disappears while it is read counts as gone. Every other error is unknown.
+- `(sd-pam)`, `sshd`, `sshd-session` and `ssh-agent` may not be dumped, so this user can never read them, and most Linux
+  sessions have one. An unreadable process with such a name counts as idle. A readable one is judged like any other.
+
 ## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
 - The reserve fallback runs only after `incremental` is exhausted. It accepts only individually identifiable

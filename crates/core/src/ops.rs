@@ -8,7 +8,8 @@ use crate::config::{
     DEFAULT_STALL_TIMEOUT_SECS,
 };
 use crate::db::{JobHistory, Store, StoreAccess};
-use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash};
+use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash, Verdict};
+use crate::disk::recheck::claude_worktree_is_live;
 pub use crate::disk::report::HousekeepReport;
 pub use crate::disk::report::StopReason;
 use crate::disk::usage::{dir_size_bytes, disk_usage, has_recent_mtime, mtime_secs, DiskUsage};
@@ -19,13 +20,12 @@ use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, N
 use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled, LaneAccounts};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
-use crate::process::path_eq_or_inside;
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 pub use crate::shed::HeldWorktree;
 use crate::shed::{lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
-use crate::worktree::hold::{is_live_cwd, prune_git_worktrees, worktree_gitdir, worktree_hold};
+use crate::worktree::hold::{prune_git_worktrees, worktree_hold};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Context, Result};
@@ -161,8 +161,6 @@ fn push_branch(
     )))
 }
 
-pub(crate) const CLAUDE_WORKTREE_ACTIVE_GRACE_SECS: u64 = 3600;
-
 pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;
 
 pub(crate) const DISK_WARNING_THRESHOLD_PCT: u8 = 85;
@@ -186,49 +184,6 @@ pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
         .collect();
     out.sort();
     out
-}
-
-pub(crate) fn claude_worktree_is_live(
-    repo_path: &Path,
-    base_clone: &Path,
-    wt_path: &Path,
-    live_cwds: &[PathBuf],
-    now: SystemTime,
-) -> bool {
-    if is_live_cwd(live_cwds, wt_path) {
-        return true;
-    }
-    let claude_root = base_clone.join(".claude").join("worktrees");
-    let repo_has_live_parent = live_cwds
-        .iter()
-        .any(|cwd| path_eq_or_inside(cwd, repo_path) && !path_eq_or_inside(cwd, &claude_root));
-    if !repo_has_live_parent {
-        return false;
-    }
-    if has_recent_mtime(wt_path, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
-        return true;
-    }
-    if let Some(gitdir) = worktree_gitdir(wt_path) {
-        if gitdir.is_dir() && has_recent_mtime(&gitdir, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
-    if base_clone.exists() {
-        crate::git::ok(base_clone, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
-    }
-    if wt.exists() {
-        drop(std::fs::remove_dir_all(wt));
-    }
-    let har_dir = crate::har::default_har_dir(wt);
-    if crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har_dir) {
-        drop(std::fs::remove_dir_all(&har_dir));
-    }
-    prune_git_worktrees(base_clone);
-    !wt.exists()
 }
 
 fn default_derived_data_dir() -> Option<PathBuf> {
@@ -478,9 +433,14 @@ pub(crate) fn housekeep_probed(
     now: SystemTime,
     probe: &mut dyn FnMut() -> Option<DiskUsage>,
 ) -> Result<HousekeepReport> {
-    let mut evict = |batch: &[Candidate], trash: &mut Trash| batch.iter().map(|c| c.discard(trash)).collect();
     let access = StoreAccess::Direct(store);
-    let pressure = crate::disk::maintain_with(cfg, access, actor, || live_cwds.map(<[PathBuf]>::to_vec), &mut *probe);
+    let lanes = || live_cwds.map(<[PathBuf]>::to_vec);
+    let mut evict = |batch: &[Candidate], trash: &mut Trash| {
+        let mut verdict = |c| crate::disk::recheck::evict(cfg, access, lanes, c, trash);
+        let kept = |e| Verdict::Held(format!("its activity could not be read: {e:#}"));
+        batch.iter().map(|c| verdict(c).unwrap_or_else(kept)).collect()
+    };
+    let pressure = crate::disk::maintain_with(cfg, access, actor, lanes, &mut *probe);
     let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
     report.removed_caches = pressure.removed;
     report.disk_wait = crate::disk::settle(cfg, pressure.wait, probe);

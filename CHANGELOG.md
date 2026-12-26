@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Drover clears the build output of a merged issue within minutes, not only when disk space runs low. The folder must be
+  idle, clean and published, and reports, logs and unknown files stay. This covers every target triple, and each cleared
+  folder gets a `disk-reclaimed` event with the bytes freed. See
+  [build output of merged issues](docs/configuration.md#build-output-of-merged-issues) (#425).
 - `drover serve` can keep itself on the newest build of its channel, with `auto = true` under `[self_update]`. It starts no
   new checks, lets the running ones finish and count, and then restarts, with the same health check and rollback as
   `drover self-update`. It never goes back to an older build and tries each build once. The status names the build and the

@@ -210,7 +210,8 @@ A dry run unless `--yes`. Refuses to run when shed can't list lanes. Prunes:
 - lanes that are not live, whose queued issue is merged or closed, or has moved on to another lane (live lanes,
   lanes with no issue or an unqueued one, and an in-flight issue's lane are never closed);
 - `issue-N` worktrees with no queued or in-flight issue and no live lane in them; dirty or unpushed ones are kept
-  and listed;
+  and listed. One with a running build or recent build output stays too, and its line says why
+  ([rules](configuration.md#build-output-of-merged-issues));
 - orphaned subagent worktrees under `repo.git/.claude/worktrees/*` not owned by a live lane (dirty or unpushed ones
   are kept and listed), followed by `git worktree prune`;
 - remote `drover/issue-N` branches with no open PR and no live lane, whose issue is merged or closed in the queue,

@@ -7,92 +7,15 @@ use crate::ops::{self, HeldWorktree, HousekeepReport};
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
+pub(super) use drover_checks::test_support::disk::{
+    disk_fixture, fake_now, init_bare_with_commit, managed_worktree, set_mtime, set_tree_mtime,
+};
+pub(super) use drover_checks::test_support::git as sh_git;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-
-pub(super) fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn init_bare_with_commit(_root: &Path, bare: &Path) -> Result<()> {
-    static BARE_TPL: std::sync::OnceLock<std::result::Result<PathBuf, String>> = std::sync::OnceLock::new();
-    let tpl_bare = BARE_TPL
-        .get_or_init(|| {
-            let build = || -> Result<PathBuf> {
-                let tpl = std::env::temp_dir().join(format!("drover-hk-tpl-{}", std::process::id()));
-                drop(std::fs::remove_dir_all(&tpl));
-                let origin = tpl.join("origin.git");
-                let seed = tpl.join("seed");
-                let out_bare = tpl.join("repo.git");
-                std::fs::create_dir_all(&seed)?;
-                sh_git(
-                    &tpl,
-                    &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
-                )?;
-                sh_git(&seed, &["init", "-q", "-b", "staging"])?;
-                std::fs::write(seed.join(".gitignore"), "target/\n")?;
-                std::fs::write(seed.join("README.md"), "hello\n")?;
-                sh_git(&seed, &["add", "."])?;
-                sh_git(&seed, &["commit", "-q", "-m", "init"])?;
-                sh_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-                sh_git(&seed, &["push", "-q", "origin", "staging"])?;
-                sh_git(
-                    &tpl,
-                    &[
-                        "clone",
-                        "-q",
-                        "--bare",
-                        &origin.to_string_lossy(),
-                        &out_bare.to_string_lossy(),
-                    ],
-                )?;
-                sh_git(
-                    &out_bare,
-                    &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-                )?;
-                Ok(out_bare)
-            };
-            build().map_err(|e| format!("{e:#}"))
-        })
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))?;
-    super::copy_dir_all(tpl_bare, bare)
-}
-
-pub(super) fn managed_worktree(work: &Path, repo: &str, name: &str) -> Result<PathBuf> {
-    let bare = work.join(repo).join("repo.git");
-    if !bare.exists() {
-        std::fs::create_dir_all(work.join(repo))?;
-        init_bare_with_commit(&work.join(".seed"), &bare)?;
-    }
-    let wt = work.join(repo).join(name);
-    sh_git(
-        &bare,
-        &["worktree", "add", "--detach", &wt.to_string_lossy(), "origin/staging"],
-    )?;
-    Ok(wt)
-}
 
 fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
     let claude_wts = bare.join(".claude/worktrees");
@@ -103,38 +26,6 @@ fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
     Ok(wt)
 }
 
-pub(super) fn set_mtime(path: &Path, when: SystemTime) -> Result<()> {
-    let f = std::fs::File::open(path)?;
-    f.set_modified(when)?;
-    Ok(())
-}
-
-pub(super) fn set_tree_mtime(root: &Path, when: SystemTime) -> Result<()> {
-    let mut dirs = vec![root.to_path_buf()];
-    let mut post_order = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        post_order.push(dir.clone());
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let p = entry.path();
-            let meta = std::fs::symlink_metadata(&p)?;
-            if meta.is_dir() {
-                dirs.push(p);
-            } else if !meta.file_type().is_symlink() {
-                set_mtime(&p, when)?;
-            }
-        }
-    }
-    for dir in post_order.into_iter().rev() {
-        set_mtime(&dir, when)?;
-    }
-    Ok(())
-}
-
-pub(super) fn fake_now() -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
-}
-
 #[test]
 fn housekeep_prunes_orphaned_claude_worktrees_and_counts_them_in_budget() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("drover-hk-claude-{}", std::process::id()));
@@ -142,7 +33,7 @@ fn housekeep_prunes_orphaned_claude_worktrees_and_counts_them_in_budget() -> Res
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
-    init_bare_with_commit(&tmp, &bare)?;
+    init_bare_with_commit(&bare)?;
 
     let orphan = add_claude_worktree(&bare, "agent-orphan")?;
     let live = add_claude_worktree(&bare, "agent-live")?;
@@ -189,7 +80,7 @@ fn housekeep_holds_dirty_unpushed_and_unreadable_claude_worktrees() -> Result<()
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
-    init_bare_with_commit(&tmp, &bare)?;
+    init_bare_with_commit(&bare)?;
 
     let clean = add_claude_worktree(&bare, "agent-clean")?;
     let dirty = add_claude_worktree(&bare, "agent-dirty")?;
@@ -242,7 +133,7 @@ fn housekeep_runs_standalone_git_worktree_prune_when_no_dirs_are_removed() -> Re
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
-    init_bare_with_commit(&tmp, &bare)?;
+    init_bare_with_commit(&bare)?;
 
     let dangling = add_claude_worktree(&bare, "agent-dangling")?;
     std::fs::remove_dir_all(&dangling)?;
@@ -344,7 +235,7 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
     let bare = work.join("demo/repo.git");
     let issue_wt = work.join("demo/issue-10");
     std::fs::create_dir_all(&issue_wt)?;
-    init_bare_with_commit(&tmp, &bare)?;
+    init_bare_with_commit(&bare)?;
 
     let now = fake_now();
     let fresh = add_claude_worktree(&bare, "agent-fresh")?;
@@ -441,7 +332,7 @@ fn service_housekeep_prunes_stale_claude_worktree_while_parent_lane_is_live() ->
     let bare = work.join("demo/repo.git");
     let issue_wt = work.join("demo/issue-10");
     std::fs::create_dir_all(&issue_wt)?;
-    init_bare_with_commit(&tmp, &bare)?;
+    init_bare_with_commit(&bare)?;
     let fresh = add_claude_worktree(&bare, "agent-fresh")?;
     let stale = add_claude_worktree(&bare, "agent-stale")?;
     set_tree_mtime(&stale, fake_now())?;
@@ -681,15 +572,6 @@ fn fixture_env(cfg: &Config, key: &str) -> Option<std::ffi::OsString> {
 
 fn sweep_time() -> SystemTime {
     fake_now() + Duration::from_secs(3600)
-}
-
-pub(super) fn disk_fixture(root: &Path) -> Config {
-    Config {
-        work_dir: root.join("work"),
-        repo: BTreeMap::from([("demo".into(), RepoConfig::default())]),
-        derived_data_max_age_hours: 0,
-        ..Config::default()
-    }
 }
 
 fn cache_fixture(cfg: &Config, name: &str) -> Result<PathBuf> {

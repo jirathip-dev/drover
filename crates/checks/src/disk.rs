@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+mod activity;
 pub mod evict;
 mod locks;
+pub mod merged;
 mod outputs;
+pub mod recheck;
 pub mod report;
+mod targets;
 pub mod usage;
 pub use locks::checkout_locks;
 use locks::Held;
@@ -69,7 +73,7 @@ pub fn lane_paths<'a>(root: &Path, lanes: impl Iterator<Item = &'a LaneInfo>) ->
 pub struct Inventory {
     pub active: HashSet<(String, u64)>,
     pub protected: Vec<PathBuf>,
-    merged: HashMap<PathBuf, String>,
+    merged: HashMap<PathBuf, Option<String>>,
 }
 
 impl Inventory {
@@ -83,8 +87,8 @@ impl Inventory {
                 if row.lane.is_some() {
                     protected.push(owner);
                 }
-            } else if let (IssueStage::Merged, Some(head)) = (row.stage, row.head_sha) {
-                merged.insert(owner, head);
+            } else if row.stage == IssueStage::Merged {
+                merged.insert(owner, row.head_sha);
             }
         }
         Ok(Self {
@@ -108,8 +112,24 @@ impl Inventory {
     }
 
     pub fn hold(&self, bare: &Path, wt: &Path) -> Option<String> {
-        registration(bare, wt)
-            .or_else(|| crate::worktree::hold::worktree_hold(wt, self.merged.get(wt).map(String::as_str)))
+        let head = self.merged.get(wt).and_then(Option::as_deref);
+        registration(bare, wt).or_else(|| crate::worktree::hold::worktree_hold(wt, head))
+    }
+
+    pub(crate) fn merged_hold(&self, bare: &Path, wt: &Path) -> Option<String> {
+        if !self.is_merged(wt) {
+            return Some("its issue is not merged".into());
+        }
+        self.hold(bare, wt)
+    }
+
+    fn output_hold(&self, bare: &Path, wt: &Path) -> Option<String> {
+        self.is_merged(wt).then(|| self.merged_hold(bare, wt)).flatten()
+    }
+
+    fn is_merged(&self, wt: &Path) -> bool {
+        let owner = wt.file_name().and_then(|n| n.to_str()).and_then(issue_number);
+        owner.is_some_and(|n| self.merged.contains_key(&wt.with_file_name(format!("issue-{n}"))))
     }
 }
 
@@ -177,7 +197,7 @@ pub fn reclaim(
     if cfg.min_free_disk_gb == Some(0) {
         return result;
     }
-    let Some(mut usage) = probe().filter(|d| d.total_bytes > 0) else {
+    let Some(usage) = probe().filter(|d| d.total_bytes > 0) else {
         result.wait = Some("disk space unavailable: cannot read work volume".into());
         return result;
     };
@@ -190,25 +210,39 @@ pub fn reclaim(
         result.wait = Some(low(&usage, reserve, "activity inventory unavailable"));
         return result;
     };
+    sweep_caches(cfg, &known, &mut result, usage, reserve, &mut probe, now, env);
+    result
+}
+
+fn sweep_caches(
+    cfg: &Config,
+    known: &Inventory,
+    result: &mut Pressure,
+    mut usage: DiskUsage,
+    reserve: u64,
+    probe: &mut dyn FnMut() -> Option<DiskUsage>,
+    now: SystemTime,
+    env: Env<'_>,
+) {
     let mut why = "no more safe idle caches";
     let mut batches = 0;
     'sweep: for kind in ["incremental", outputs::KINDS[0], outputs::KINDS[1]] {
-        for (wt, profile, repo_env) in candidates(cfg, &known, kind, env) {
+        for (wt, profile, repo_env) in candidates(cfg, known, kind, env) {
             let cache = wt.join(profile).join(kind);
             let effective = |key: &str| repo_env.get(key).map(OsString::from).or_else(|| env(key));
-            let Some(batch) = clear(&cfg.work_dir, &known, &wt, &cache, now, &effective) else {
+            let Some(batch) = clear(&cfg.work_dir, known, &wt, &cache, now, &effective) else {
                 continue;
             };
             if batch.removed > 0 {
                 batches += usize::from(kind != "incremental");
                 result.removed.push(relative(&cfg.work_dir, &cache));
                 let Some(fresh) = probe().filter(|d| d.total_bytes > 0) else {
-                    result.wait = Some("disk space unavailable: cannot recheck work volume".into());
-                    return result;
+                    result.wait = Some(UNCHECKED.into());
+                    return;
                 };
                 usage = fresh;
                 if usage.available_bytes >= reserve {
-                    return result;
+                    return;
                 }
             }
             if batch.aborted || batches >= outputs::LIMIT {
@@ -218,9 +252,9 @@ pub fn reclaim(
         }
     }
     result.wait = Some(low(&usage, reserve, why));
-    result
 }
 
+const UNCHECKED: &str = "disk space unavailable: cannot recheck work volume";
 const CHANGED: &str = "a library changed during cleanup; the rest was kept";
 const LIMIT_REACHED: &str = "idle output cleanup limit reached";
 
@@ -249,6 +283,11 @@ fn relative(root: &Path, path: &Path) -> String {
 fn reserve(cfg: &Config, usage: &DiskUsage) -> u64 {
     cfg.min_free_disk_gb
         .map_or_else(|| (usage.total_bytes / 10).min(32 * GIB), |gb| gb.saturating_mul(GIB))
+}
+
+/// Whether the work volume was measured below the reserve. An unreadable volume is not low.
+pub fn is_low(cfg: &Config, usage: Option<DiskUsage>) -> bool {
+    cfg.min_free_disk_gb != Some(0) && usage.is_some_and(|d| d.total_bytes > 0 && d.available_bytes < reserve(cfg, &d))
 }
 
 fn low(usage: &DiskUsage, reserve: u64, why: &str) -> String {
@@ -300,7 +339,11 @@ fn candidates(cfg: &Config, inventory: &Inventory, kind: &str, env: Env<'_>) -> 
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if issue_number(&name).is_none() || !real_dir(&wt) || inventory.in_use(&wt, &name) {
+            if issue_number(&name).is_none()
+                || !real_dir(&wt)
+                || inventory.is_merged(&wt)
+                || inventory.in_use(&wt, &name)
+            {
                 continue;
             }
             for &profile in PROFILES {

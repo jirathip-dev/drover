@@ -1,7 +1,7 @@
 use crate::process::path_eq_or_inside;
 use std::path::{Path, PathBuf};
 
-pub fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
+pub(crate) fn worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).ok()?;
     if !meta.is_file() {

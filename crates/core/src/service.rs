@@ -33,6 +33,7 @@ mod api;
 mod apns;
 pub(crate) mod ci;
 mod maintenance;
+mod merged_output;
 mod owner;
 mod pause;
 mod pets;
@@ -2121,6 +2122,7 @@ impl DroverService {
     }
 
     pub fn drive_now(&self, repo: Option<&str>, actor: &str) -> Result<Vec<DriveReport>> {
+        drop(self.make_room(repo, actor, &mut |_| {}));
         self.drive_selected(repo, None, actor, None)
     }
 
@@ -2684,23 +2686,12 @@ impl DroverService {
         claimed.map(|c| evict_job(c).unwrap_or(Verdict::InUse)).collect()
     }
 
-    fn relieve_disk(&self, cfg: &Config, actor: &str, pass: &mut HousekeepPass<'_>) -> Result<crate::disk::Pressure> {
-        if let Turn::Held(_guard) = self.housekeep_guard(pass)? {
-            return Ok(self.maintain_disk(cfg, actor));
-        }
-        pass.busy = true;
-        Ok(crate::disk::Pressure::default())
-    }
-
     fn evict_under_drive_lock(
         &self,
         pass: &mut HousekeepPass<'_>,
         batch: &[Candidate],
         trash: &mut Trash,
     ) -> Vec<Verdict> {
-        if let Some(released) = pass.released {
-            std::thread::sleep(DRIVE_GAP.saturating_sub(released.elapsed()));
-        }
         let guard = match self.housekeep_guard(pass) {
             Ok(Turn::Held(guard)) => guard,
             Ok(Turn::Busy) => {
@@ -2718,7 +2709,15 @@ impl DroverService {
             if !done.is_empty() && start.elapsed() >= pass.hold {
                 break;
             }
-            let verdict = self.evict_checkout(candidate, trash);
+            let verdict = self.read_cfg().and_then(|cfg| {
+                crate::disk::recheck::evict(
+                    &cfg,
+                    self.store_access(),
+                    || self.protected_paths(&cfg),
+                    candidate,
+                    trash,
+                )
+            });
             done.push(verdict.unwrap_or_else(|_| Verdict::Held("its activity could not be read".into())));
         }
         if guard.is_some() {
@@ -2731,6 +2730,9 @@ impl DroverService {
         let Some(path) = self.drive_lock.as_deref() else {
             return Ok(Turn::Held(None));
         };
+        if let Some(released) = pass.released {
+            std::thread::sleep(DRIVE_GAP.saturating_sub(released.elapsed()));
+        }
         let file = lockfile::open(path)?;
         let locked = if pass.scheduled {
             self.maintenance
@@ -2744,50 +2746,6 @@ impl DroverService {
         } else {
             Turn::Busy
         })
-    }
-
-    fn evict_checkout(&self, candidate: &Candidate, trash: &mut Trash) -> Result<Verdict> {
-        let Candidate { base, path, kind } = candidate;
-        let unknown = || Ok(Verdict::Held("not a checkout Drover manages".into()));
-        let Some(root) = base.parent() else { return unknown() };
-        let Some(repo) = root.file_name().and_then(|n| n.to_str()) else {
-            return unknown();
-        };
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            return unknown();
-        };
-        let cfg = self.read_cfg()?;
-        if cfg.work_dir.join(repo) != root || !crate::disk::real_dir(root) || !crate::disk::real_dir(path) {
-            return unknown();
-        }
-        let Some(paths) = self.protected_paths(&cfg) else {
-            return Ok(Verdict::Held("live lanes or checks could not be listed".into()));
-        };
-        let inventory = crate::disk::Inventory::load(&cfg, self.store_access(), paths)?;
-        if inventory.in_use(path, name) {
-            return Ok(Verdict::InUse);
-        }
-        let hold = match kind {
-            Eviction::Har(n) => {
-                let owner = format!("issue-{n}");
-                let wt = root.join(&owner);
-                if wt.try_exists()? || inventory.in_use(&wt, &owner) {
-                    return Ok(Verdict::InUse);
-                }
-                None
-            }
-            Eviction::Subagent => {
-                let now = std::time::SystemTime::now();
-                if crate::ops::claude_worktree_is_live(root, base, path, &inventory.protected, now) {
-                    return Ok(Verdict::InUse);
-                }
-                crate::worktree::hold::worktree_hold(path, None)
-            }
-            Eviction::Orphan(n) if inventory.active.contains(&(repo.to_string(), *n)) => return Ok(Verdict::InUse),
-            Eviction::Budget | Eviction::Job | Eviction::Orphan(_) => inventory.hold(base, path),
-            Eviction::Output(_) => None,
-        };
-        Ok(hold.map_or_else(|| candidate.discard(trash), Verdict::Held))
     }
 
     fn try_claim_job_worktree_eviction(

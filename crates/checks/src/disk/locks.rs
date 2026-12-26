@@ -1,9 +1,11 @@
+use super::targets::{lookup, targets};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const MARKERS: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
+const NEAR: u8 = 2;
 
 #[derive(Default)]
 pub struct Held(HashMap<PathBuf, File>);
@@ -18,6 +20,9 @@ impl Drop for Held {
 
 impl Held {
     fn acquire(&mut self, path: PathBuf) -> Option<()> {
+        if self.0.contains_key(&path) {
+            return Some(());
+        }
         if !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
@@ -61,48 +66,30 @@ impl Held {
         Some(())
     }
 
-    fn profiles(&mut self, dir: &Path, depth: u8) -> Option<()> {
+    fn markers(&mut self, dir: &Path) -> Option<bool> {
+        let mut found = false;
         for name in MARKERS {
             let path = dir.join(name);
-            match path.symlink_metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Ok(meta) if meta.is_file() => self.acquire(path)?,
-                _ => return None,
+            if lookup(&path).ok()?.is_some() {
+                self.acquire(path)?;
+                found = true;
             }
         }
-        let cache = dir.join("incremental");
-        self.sessions(&cache)?;
-        let Some(next) = depth.checked_sub(1) else {
-            return Some(());
-        };
-        for entry in fs::read_dir(dir).ok()? {
-            let entry = entry.ok()?;
-            let kind = entry.file_type().ok()?;
-            if kind.is_symlink() {
-                return None;
-            }
-            if kind.is_dir() && entry.path() != cache {
-                self.profiles(&entry.path(), next)?;
-            }
-        }
-        Some(())
+        Some(found)
     }
 
-    fn outputs(&mut self, dir: &Path) -> Option<()> {
+    fn profiles(&mut self, dir: &Path, near: u8) -> Option<()> {
+        if self.markers(dir)? || near > 0 {
+            self.sessions(&dir.join("incremental"))?;
+        }
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
             let kind = entry.file_type().ok()?;
-            let name = entry.file_name();
-            if name == "target" && kind.is_symlink() {
+            if kind.is_symlink() && near > 0 {
                 return None;
             }
-            if !kind.is_dir() || name == ".git" {
-                continue;
-            }
-            if name == "target" {
-                self.profiles(&entry.path(), 2)?;
-            } else {
-                self.outputs(&entry.path())?;
+            if kind.is_dir() {
+                self.profiles(&entry.path(), near.saturating_sub(1))?;
             }
         }
         Some(())
@@ -116,7 +103,9 @@ pub fn checkout_locks(wt: &Path) -> Option<Held> {
         Ok(meta) if meta.is_dir() => {}
         _ => return None,
     }
-    held.outputs(wt)?;
+    for target in targets(wt).ok()? {
+        held.profiles(&target, NEAR)?;
+    }
     for path in held.0.keys() {
         held.verify(path)?;
     }

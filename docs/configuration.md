@@ -918,7 +918,8 @@ Drover rechecks the current queue, registered lanes, local CI reservation and Gi
 An active check protects both its issue checkout and its ratchet base. A busy drive, unavailable lane
 inventory, unresolved Git state or an occupied Cargo profile leaves the affected checkout for a later pass.
 
-Emptying a profile keeps the checkout, so it also works for an open PR with uncommitted or unpushed work. It removes
+Emptying a profile keeps the checkout, so it also works for an open PR with uncommitted or unpushed work. For a
+merged issue the [stricter rules below](#build-output-of-merged-issues) apply instead. It removes
 `.fingerprint`, `incremental`, `deps`, `build` and `examples` from `target/<profile>` and `target/<triple>/<profile>`
 of issue and ratchet checkouts. The profile must have a `.cargo-lock` that nothing holds, be Git-ignored with nothing
 under `target/` tracked, and have no file changed within five minutes. Binaries directly in the profile and
@@ -929,6 +930,41 @@ the drive lock, and deletes them after releasing it. It holds the lock for a qua
 five seconds, plus the candidate in progress. It leaves drives a gap of half a second before the next turn. The next pass
 deletes what an interrupted one left behind.
 
+### Build output of merged issues
+
+`drover serve` looks every minute for merged issues whose folder still holds build output, and clears it without
+waiting for low space. This covers `issue-N` and its `issue-N-ratchet-base`. A folder is cleared only when all of this
+is true, and is looked at again a minute later when something cannot be read:
+
+- The issue is merged. A folder whose issue closed without a merge is not part of this.
+- No lane, check or job uses it, and no process of this user has its working directory, program or an open file there.
+  On Linux, a process of this user that `/proc` does not let Drover read keeps every folder, except the session helpers
+  `(sd-pam)`, `sshd`, `sshd-session` and `ssh-agent`, which are never readable and do not work in a checkout.
+- The checkout is clean, and its commits are on origin or are the merged head.
+- Every Cargo lock below a `target` directory, at any depth, can be read and is free.
+- Nothing below a `target` directory changed within five minutes: not the libraries, not a finished binary directly in a
+  profile, not a report. Every file is looked at again once Drover holds the locks, right before the move.
+- Every Cargo profile under `target/` can be read, and no profile appeared or disappeared since the folder was first
+  looked at.
+
+Drover removes `.fingerprint`, `incremental`, `deps`, `build` and `examples` from every Cargo profile under `target/`, for
+any target triple, also below one more directory such as `target/linux/<triple>/debug`, and inside another profile, such as
+`target/debug/<triple>/release`. A profile is a directory with a `.cargo-lock`. Everything else stays: reports, logs,
+`target/gatekeeper`, `target/nextest`, `target/tmp` and files directly in a profile, such as finished binaries. Deeper
+down, a directory with one of these three names is a profile when it has a `.cargo-lock`, as in
+`target/<triple>/nextest`.
+
+Housekeeping also removes whole folders of merged issues, and empties or removes them when `work_dir` is over
+`worktree_budget_gb`. It first makes sure that no process uses the folder and that nothing below a `target` directory
+changed within five minutes, and that the checkout is clean and published. A folder that fails this stays whole and is
+looked at again in a later pass. `drover clean --yes` checks the same. For a folder of any other issue, both keep it
+while a Cargo lock at any depth is held or cannot be read.
+
+The output is moved into a private `.drover-evicted-*` directory under the drive lock and deleted
+after the lock is released, so drives go on. Cargo's locks stay held until the files are gone. Each cleared folder gets
+one `disk-reclaimed` event on its issue, with the freed size in `bytes`. `removed` names each emptied profile, or the
+single directories when only a part of a profile could be moved. `kept` names what could not be moved and is still there.
+
 ### Free space for builds
 
 `min_free_disk_gb` applies to free space on the entire volume containing `work_dir`. Choose a reserve large
@@ -936,8 +972,11 @@ enough for the remaining output of concurrent builds. Drive checks it before gra
 fix or local check (including overflow checks), and at the end of a drive. Housekeeping also checks it before
 applying the separate worktree budget.
 
-Under pressure, Drover tries the oldest idle Cargo `target/debug/incremental` directories first, including the
-supported Apple debug targets. Only registered issue and ratchet checkouts with clean, published work qualify.
+Under pressure, housekeeping and a drive you ask for first clear [merged issues](#build-output-of-merged-issues) by the
+rules above, one folder at a time until the reserve is met, before they take the drive lock for the rest. The daemon's own
+drives leave that to the pass that runs every minute, and a drive of an unknown repo clears nothing. Then Drover tries the oldest idle Cargo `target/debug/incremental`
+directories, including the supported Apple debug targets. This step never touches the folder of a merged issue, so a
+folder that the rules above protect stays whole. Only registered issue and ratchet checkouts with clean, published work qualify.
 The cache must be Git-ignored, untracked, free of links and recognizable as compiler output. Drover takes Cargo's
 locks without waiting and skips caches modified within five minutes. It checks actual free space after each
 removal. If space is still low it can reclaim hashed debug libraries and metadata from idle `deps` directories

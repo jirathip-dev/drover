@@ -6,6 +6,8 @@ use anyhow::{anyhow, Result};
 use drover_store::test_support::test_git_config;
 use std::path::{Path, PathBuf};
 
+pub mod disk;
+
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     use anyhow::Context;
     std::fs::create_dir_all(dst).with_context(|| format!("create_dir_all {}", dst.display()))?;

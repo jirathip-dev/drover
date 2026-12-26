@@ -2053,7 +2053,7 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
 
     let job_audit = repo_dir.join("job-audit");
     std::fs::create_dir_all(&job_audit)?;
-    assert!(crate::ops::remove_worktree_dir(&repo_dir.join("repo.git"), &job_audit));
+    assert!(crate::disk::recheck::remove_checkout(&repo_dir.join("repo.git"), &job_audit, false).is_ok());
     assert!(!job_audit.exists());
     assert!(
         job_audit_har.join("README.md").exists(),

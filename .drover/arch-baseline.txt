@@ -7,9 +7,9 @@ crates/cli/src/main.rs 3539
 crates/core/src/features/migrate/mod.rs 710
 crates/core/src/features/triage/mod.rs 869
 crates/core/src/lib.rs 2650
-crates/core/src/ops.rs 2278
+crates/core/src/ops.rs 2238
 crates/core/src/ratchet/bench.rs 888
-crates/core/src/service.rs 4872
+crates/core/src/service.rs 4830
 crates/core/src/tests/batch.rs 1047
 crates/core/src/tests/bundle.rs 1498
 crates/core/src/tests/claims.rs 645
@@ -18,7 +18,7 @@ crates/core/src/tests/drive_concurrency/runners.rs 1100
 crates/core/src/tests/external_prs.rs 1876
 crates/core/src/tests/har.rs 2118
 crates/core/src/tests/heavy_slots.rs 1243
-crates/core/src/tests/housekeep.rs 1862
+crates/core/src/tests/housekeep.rs 1744
 crates/core/src/tests/jobs_api.rs 2243
 crates/core/src/tests/liveness.rs 619
 crates/core/src/tests/pr_body_sync.rs 751
@@ -53,7 +53,7 @@ crates/ratchet/src/features/ratchet/recipe.rs 1278
 crates/ratchet/src/features/ratchet/store.rs 899
 crates/ratchet/src/features/setup_scan/mod.rs 1818
 crates/server/src/api.rs 1160
-crates/server/src/lib.rs 2706
+crates/server/src/lib.rs 2589
 crates/server/src/mcp.rs 1006
 crates/store/src/db.rs 3954
 crates/store/src/tests.rs 645
