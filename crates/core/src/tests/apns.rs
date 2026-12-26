@@ -2,7 +2,8 @@ use super::*;
 use crate::db::Store;
 use crate::model::AskRecord;
 use crate::push::apns::tests::{token, FakeRelay, Request};
-use crate::push::apns::{ApnsEnv, TokenFilter, TokenKind, Warning};
+use crate::push::apns::{ApnsEnv, TokenFilter, TokenKind};
+use crate::records::apns::Warning;
 use crate::shed::FakeLaneRunner;
 use anyhow::anyhow;
 use serde_json::{json, Value};
@@ -159,7 +160,7 @@ fn a_mirror_intake_ask_alerts_at_once_without_the_issue_text() -> Result<()> {
     fleet.register(TokenKind::Alert, "aa")?;
     let ask = fleet.svc.create_ask_with_state(
         "demo",
-        crate::mirror_watch::intake::ASK_KIND,
+        crate::model::events::INTAKE_ASK_KIND,
         "Copy the outside report?",
         &["Copy".into(), "Skip".into()],
         "test",
@@ -289,21 +290,6 @@ fn fleet_warnings_alert_once_and_hold_the_activity_open() -> Result<()> {
 }
 
 #[test]
-fn a_warning_that_outlasts_the_quiet_window_alerts_once_for_all_repos() -> Result<()> {
-    let store = Store::open_memory()?;
-    let raise = |scope: &str, now: i64| store.apns_set_warning(Warning::Recovery, scope, true, now);
-    assert!(raise("a", 1_000)?);
-    assert!(!raise("b", 1_100)?);
-    assert!(!raise("c", 1_200)?);
-    assert!(!raise("b", 1_899)?);
-    assert!(raise("b", 1_900)?, "still active when the quiet window ends");
-    assert!(!raise("c", 1_901)?);
-    assert!(!raise("c", 5_000)?, "the shared alert already spoke for it");
-    assert!(!raise("b", 5_000)?);
-    Ok(())
-}
-
-#[test]
 fn a_dead_pinned_activity_gives_way_to_a_new_start() -> Result<()> {
     let fleet = Fleet::new("apns-uncover")?;
     let mut pinned = token(TokenKind::Update, "dd", "phone");
@@ -351,32 +337,6 @@ fn an_unregistered_pinned_activity_gives_way_to_a_new_start() -> Result<()> {
     fleet.ask()?;
     fleet.svc.drive_now(None, "test")?;
     assert!(fleet.relay.take().is_empty(), "started once");
-    Ok(())
-}
-
-#[test]
-fn a_push_is_claimed_once_and_never_against_a_changed_token() -> Result<()> {
-    let store = Store::open_memory()?;
-    let mut activity = token(TokenKind::Update, "dd", "phone");
-    let read = || -> Result<_> { store.apns_tokens()?.pop().ok_or_else(|| anyhow!("no token")) };
-    store.apns_register(&activity, 10)?;
-    let planned = read()?;
-    assert!(store.apns_claim(&planned, Some("x"), 20)?);
-    assert!(!store.apns_claim(&planned, Some("x"), 20)?, "a second process loses");
-
-    let planned = read()?;
-    activity.pinned = true;
-    store.apns_register(&activity, 10)?;
-    assert!(
-        !store.apns_claim(&planned, Some("end"), 30)?,
-        "pinned after the end was planned"
-    );
-    assert!(!store.apns_prune(&planned)?);
-
-    let planned = read()?;
-    store.apns_register(&activity, 11)?;
-    assert!(!store.apns_prune(&planned)?, "registered again since it was read");
-    assert!(store.apns_prune(&read()?)?);
     Ok(())
 }
 

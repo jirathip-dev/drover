@@ -92,7 +92,7 @@
 - Fixture directories are created exclusively under the system temp dir. `create_dir` fails on any existing
   entry, symlinks included, so stale contents or a planted link can't leak in.
 
-## [`crates/core/src/db.rs`](../crates/core/src/db.rs)
+## [`crates/store/src/db.rs`](../crates/store/src/db.rs)
 
 **`list_events`**
 
@@ -126,7 +126,7 @@ Drive's owner approval ask for a finished `design` / `architect` stage (`kind` i
 its mockup `images` attached. An open card for the same stage is reused. The boolean is `true` when a
 brand-new ask was inserted.
 
-## [`crates/core/src/disk.rs`](../crates/core/src/disk.rs)
+## [`crates/checks/src/disk.rs`](../crates/checks/src/disk.rs)
 
 - Disk reclaim claims one idle cache, then clears it. An `incremental` cache goes whole. `deps` and `build`
   lose only verified libraries, one batch per call. An aborted batch still counts what it removed before the
@@ -144,7 +144,7 @@ brand-new ask was inserted.
 - A cache's parent may be replaced between discovery and taking the lock, so it is resolved again under the
   lock.
 
-## [`crates/core/src/disk/outputs.rs`](../crates/core/src/disk/outputs.rs)
+## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
 - The reserve fallback runs only after `incremental` is exhausted. It accepts only individually identifiable
   rustc library outputs, in the flat `<profile>/deps/` layout and in `<profile>/build/<package>/<hash>/out/`
@@ -177,7 +177,7 @@ brand-new ask was inserted.
   proven safe aborts the whole batch and the pass, whatever the directory order, and the count of earlier
   removals is kept.
 
-## [`crates/core/src/drive.rs`](../crates/core/src/drive.rs)
+## [`crates/checks/src/worktree/manager.rs`](../crates/checks/src/worktree/manager.rs)
 
 - `WorktreeManager::prepare_for_lane` — A drive must check for live users before recovering a broken checkout. Return any recovery path.
 
@@ -216,15 +216,7 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
 
-**`match_pr_for_issue`**
-
-Strictly match an OPEN same-repo PR to an issue:
-1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
-2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
-3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
-4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
-
-## [`crates/core/src/drive/batch.rs`](../crates/core/src/drive/batch.rs)
+## [`crates/queue/src/drive/batch.rs`](../crates/queue/src/drive/batch.rs)
 
 - A pass belongs to the exact commit the check ran on. It is recorded on the batch commit and on no member head,
   and it is void once the integration branch or any member's PR, head, verdict, ask or blocker changes.
@@ -276,7 +268,7 @@ Strictly match an OPEN same-repo PR to an issue:
 - `BatchTree::push` — Refuses to move a branch that exists at another commit.
 - `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
 
-## [`crates/core/src/drive/stuck_merge.rs`](../crates/core/src/drive/stuck_merge.rs)
+## [`crates/queue/src/drive/stuck_merge.rs`](../crates/queue/src/drive/stuck_merge.rs)
 
 - `WorkflowState::merge_retry` counts for one PR and head. An update Drover makes at that head moves it
   to the new head with its count; at any other head it is ignored.
@@ -288,7 +280,7 @@ Strictly match an OPEN same-repo PR to an issue:
 - `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
   returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
 
-## [`crates/core/src/drive/repair.rs`](../crates/core/src/drive/repair.rs)
+## [`crates/queue/src/drive/repair.rs`](../crates/queue/src/drive/repair.rs)
 
 - A fix lane can exit in the middle of merging the integration branch. Only a known, interrupted Drover
   attempt is reconstructed. The ordinary fix path still owns the checkout and the round.
@@ -307,7 +299,7 @@ Strictly match an OPEN same-repo PR to an issue:
   A merge of the PR on the host does not need the checkout and is not held back.
 - An owner ask that is due stays an ask when the checkout blocks the update. It then includes the blocking reason.
 
-## [`crates/core/src/drive/repair/dirty.rs`](../crates/core/src/drive/repair/dirty.rs)
+## [`crates/queue/src/drive/repair/dirty.rs`](../crates/queue/src/drive/repair/dirty.rs)
 
 - A published fix may have local edits but no merge in progress. Only a registered, ended attempt at this
   exact head can return to a fix lane, and the checkout is never edited here.
@@ -341,7 +333,7 @@ Strictly match an OPEN same-repo PR to an issue:
   has (on `branch` or a detached `HEAD`), and, for a clean checkout, no uncommitted edit. An editor leaving
   does not release a detached commit no remote has.
 
-## [`crates/core/src/flow.rs`](../crates/core/src/flow.rs)
+## [`crates/queue/src/flow.rs`](../crates/queue/src/flow.rs)
 
 - `FlowAction::Update` — Merge `origin/<integration>` into the PR branch before its review lane.
 
@@ -357,7 +349,7 @@ Strictly match an OPEN same-repo PR to an issue:
 
 - `drover-har` is a leaf crate for HAR parsing, secret scrubbing and network metrics, budgets and findings. It
   depends only on `drover-laws`, so Cargo caches it apart from `drover-core`, which re-exports it through
-  `drover_core::har`. Filing findings and locating a worktree's HAR directories stay in `drover_core::har`.
+  `drover_core::har`. Filing findings and locating a worktree's HAR directories are in `drover_ratchet::har`.
 - Nothing reads, counts or attaches a HAR except through `Scrubbed`. Raw HAR serde types are crate-private and
   raw HAR files are deleted as soon as they are ingested.
 
@@ -377,7 +369,7 @@ Strictly match an OPEN same-repo PR to an issue:
 
 - `Unsafe::UnboundedResponse` — A single response exceeded the configured `unbounded_bytes` limit.
 
-## [`crates/core/src/har/file.rs`](../crates/core/src/har/file.rs)
+## [`crates/ratchet/src/features/har/file.rs`](../crates/ratchet/src/features/har/file.rs)
 
 - A finding is held off a public tracker (`PUBLIC_FINDING`) when it is a security finding, its redacted path
   would disclose a path secret, or its endpoint metadata would disclose a co-occurring `UnknownHost` or
@@ -403,7 +395,7 @@ Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleti
 When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
 Always processes all files in `dir` before returning any error so no raw HAR is left behind.
 
-## [`crates/core/src/heavy.rs`](../crates/core/src/heavy.rs)
+## [`crates/base/src/heavy.rs`](../crates/base/src/heavy.rs)
 
 - `HeavySlots::check_max` — Per-tick overflow heavy check passes allowed while `active >= max` (0 when `max == 0`).
 
@@ -444,7 +436,7 @@ stray builds on failure. A concurrent fork can hold a duplicate until exec.
 Only the cleanup assertion waits for the final close, for up to five seconds.
 Capacity and admission checks stay immediate.
 
-## [`crates/core/src/host/mod.rs`](../crates/core/src/host/mod.rs)
+## [`crates/base/src/host.rs`](../crates/base/src/host.rs)
 
 - `RepoHost::list_issues` — Recent issues, as one bounded host page: what the drive loop, asks and listings need every tick.
 
@@ -481,7 +473,7 @@ given is not sent, so the host keeps it as it is.
 - `RepoHost::list_pr_comments` returns the PR's conversation and, where the adapter reads them, its reviews.
 - `RepoHost::unread_history` names what `drover move` cannot read from that host, in words for the move report.
 
-## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
+## [`crates/mirrors/src/features/mirror_watch/mod.rs`](../crates/mirrors/src/features/mirror_watch/mod.rs)
 
 - `GhRunner::gh_upload` — A call that sends release assets (`gh release upload`), which can take far longer.
 
@@ -503,7 +495,7 @@ given is not sent, so the host keeps it as it is.
   pull request from a fork can reuse the branch and workflow names.
   Without a local branch to compare with, nothing is filed.
 
-## [`crates/core/src/mirror_watch/intake.rs`](../crates/core/src/mirror_watch/intake.rs)
+## [`crates/mirrors/src/features/mirror_watch/intake.rs`](../crates/mirrors/src/features/mirror_watch/intake.rs)
 
 - An intake ask has no `issue`: a GitHub number must never match an issue on the repo's own host, where an open
   ask holds the queue entry. The ask and its `mirror-intake-asked` event are written in one transaction.
@@ -514,7 +506,7 @@ given is not sent, so the host keeps it as it is.
 - For a fix that landed in a batch, the commit comes from the event's `batch_pr`. The member PR never merges.
 - Every copied line is quoted and `<!--` is escaped, so outside text cannot forge a drover marker.
 
-## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
+## [`crates/base/src/model.rs`](../crates/base/src/model.rs)
 
 - `IssueStage::Spike` — A time-boxed spike lane is researching the issue's question (drover#2): no PR, review or merge.
 
@@ -574,7 +566,7 @@ On macOS, `inner_exe` (the current `drover` binary) is required so `bench idle-p
 `/usr/bin/time -l` and reports true `maximum resident set size` (`ru_maxrss`). On Linux, `/proc/self/status`
 `VmHWM` is read directly in-process. Never falls back to end-of-run `ps` RSS.
 
-## [`crates/core/src/ratchet/bugs.rs`](../crates/core/src/ratchet/bugs.rs)
+## [`crates/ratchet/src/features/ratchet/bugs.rs`](../crates/ratchet/src/features/ratchet/bugs.rs)
 
 **`scan_bugs`**
 
@@ -582,7 +574,7 @@ Scan `root` for linked bug tests (`bug_<n>_*`) and simulation seeds (`bug-<n>.to
 When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs` (merged `--repro`
 or `bug`-labelled issues from drover's event log) are counted.
 
-## [`crates/core/src/ratchet/check.rs`](../crates/core/src/ratchet/check.rs)
+## [`crates/ratchet/src/features/ratchet/check.rs`](../crates/ratchet/src/features/ratchet/check.rs)
 
 - `Lab::base_sha` — The PR's merge base with the integration branch.
 
@@ -601,13 +593,23 @@ or `bug`-labelled issues from drover's event log) are counted.
 
 - `Lab::law_list_change` — Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
 
-## [`crates/core/src/ratchet/recipe.rs`](../crates/core/src/ratchet/recipe.rs)
+## [`crates/ratchet/src/features/ratchet/recipe.rs`](../crates/ratchet/src/features/ratchet/recipe.rs)
 
 - `Lang::Any` — A built-in that applies whatever the language (`<job>/any.toml`). Never detected.
 
 - `Resolved::Skip` — Why the job skips quietly: no issue, no lane, one `job-skipped` line.
 
-## [`crates/core/src/scratch.rs`](../crates/core/src/scratch.rs)
+## [`crates/store/src/records/pr_match.rs`](../crates/store/src/records/pr_match.rs)
+
+**`match_pr_for_issue`**
+
+Strictly match an OPEN same-repo PR to an issue:
+1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
+2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
+3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
+4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
+
+## [`crates/base/src/scratch.rs`](../crates/base/src/scratch.rs)
 
 - Scratch paths stay short on macOS: test servers append their own paths, and Darwin limits a Unix socket
   path to 103 bytes.
@@ -766,7 +768,7 @@ completes, errors, panics, or is never called).
 - A moved checkout loses its Git registration under the same hold, so a drive can recreate it on the same branch
   while the old files are still being deleted.
 
-## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
+## [`crates/lanes/src/shed.rs`](../crates/lanes/src/shed.rs)
 
 - `LaneRunner::lane_messages` — Every message the lane's agent wrote, each whole and oldest first, without prompts,
   tool calls or subagent text. Shed's plain text of a lane joins all messages of a turn with nothing between them, so a
@@ -815,7 +817,7 @@ Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for 
 names, `repo` being the lane's `repo` label. Reconnects after `retry` when the stream ends or Shed is down,
 resuming after the last event seen. Runs until `keep_going` returns false (checked at least every `retry`).
 
-## [`crates/core/src/shed/lane_tmp.rs`](../crates/core/src/shed/lane_tmp.rs)
+## [`crates/lanes/src/shed/lane_tmp.rs`](../crates/lanes/src/shed/lane_tmp.rs)
 
 - Shed keeps a lane's environment in memory and never reports it, so an `owner.json` beside the lane's `TMPDIR`
   records the Shed socket and lane name. Without a readable record naming this socket, nothing is removed.
@@ -836,7 +838,7 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 - macOS deletes files in `/tmp` that nothing touched for three days, which a sleeping lane can reach. Housekeeping
   refreshes the timestamps of live lanes' directories, launchers and records.
 
-## [`crates/core/src/needs_you.rs`](../crates/core/src/needs_you.rs)
+## [`crates/core/src/features/needs_you/mod.rs`](../crates/core/src/features/needs_you/mod.rs)
 
 - The answer is `ok` only when every source was read. A failed read is named in `unreadable` and never becomes an
   empty list.
@@ -853,7 +855,7 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
   slow pass, in this process or another, could clear or reopen an item from an old answer.
 - A missing item clears only when the source it comes from was read.
 
-## [`crates/core/src/waiting.rs`](../crates/core/src/waiting.rs)
+## [`crates/queue/src/waiting.rs`](../crates/queue/src/waiting.rs)
 
 - `WaitKind::RepoPaused` — The repo is paused: drive starts and advances nothing.
 
@@ -886,7 +888,7 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 
 - `WaitKind::Other` — Another reason drive recorded.
 
-## [`crates/core/src/worktree.rs`](../crates/core/src/worktree.rs)
+## [`crates/checks/src/worktree.rs`](../crates/checks/src/worktree.rs)
 
 **`UpdateOutcome::Updated`**
 
@@ -930,7 +932,7 @@ resolved, and is empty when the merge was clean.
   lock. A local tip that is an ancestor of a published ref is safe.
 - Right before an update resets the branch, the checkout must have no uncommitted change, pending operation
   or local commit no remote has: someone may have edited, committed or started an operation since routing.
-## [`crates/core/src/worktree/check_env.rs`](../crates/core/src/worktree/check_env.rs)
+## [`crates/lanes/src/check_env.rs`](../crates/lanes/src/check_env.rs)
 
 - A check owns its scratch space, while the compiler cache server can outlive many checks. Its `TMPDIR` is
   the check's alone, and generated executables live in a separate `tools` directory, so a check may fill or

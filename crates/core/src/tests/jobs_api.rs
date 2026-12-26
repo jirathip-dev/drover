@@ -233,7 +233,7 @@ fn seed_other_ratchet_events(store: &Store, now: i64) -> Result<()> {
         now - 2_000,
         "alpha",
         None,
-        rstore::JOB_SKIPPED,
+        crate::jobs::JOB_SKIPPED,
         "drover",
         &json!({ "job": "speed-build", "why": "no recipe for no detected language" }),
     )?;
@@ -1662,7 +1662,7 @@ impl crate::drive::WorktreeManager for WorkDirJobWorktrees {
         Ok(self.work_dir.clone())
     }
     fn prepare_job(&self, repo: &str, _: &RepoConfig, job: &str) -> Result<std::path::PathBuf> {
-        let dir = self.work_dir.join(repo).join(crate::worktree::job_worktree_dir(job));
+        let dir = self.work_dir.join(repo).join(crate::jobs::job_worktree_dir(job));
         if let Some(flag) = &self.eviction_done_flag {
             let clean = flag.load(std::sync::atomic::Ordering::SeqCst) && !dir.join("target/payload.bin").exists();
             self.saw_clean_after_eviction
@@ -1715,7 +1715,7 @@ fn housekeep_job_service(
 }
 
 fn seed_job_worktree_dir(work_dir: &std::path::Path, repo: &str, job: &str) -> Result<std::path::PathBuf> {
-    let dir = super::housekeep::managed_worktree(work_dir, repo, &crate::worktree::job_worktree_dir(job))?;
+    let dir = super::housekeep::managed_worktree(work_dir, repo, &crate::jobs::job_worktree_dir(job))?;
     std::fs::create_dir_all(dir.join("target"))?;
     std::fs::write(dir.join("target/payload.bin"), vec![b'x'; 256])?;
     Ok(dir)
@@ -1897,7 +1897,7 @@ fn ratchet_job_skipped_events_do_not_corrupt_custom_job_history() -> Result<()> 
         now - 60,
         "demo",
         None,
-        rstore::JOB_SKIPPED,
+        crate::jobs::JOB_SKIPPED,
         "scheduler",
         &json!({ "job": "speed-build", "why": "no recipe" }),
     )?;

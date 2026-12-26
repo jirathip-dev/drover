@@ -1,59 +1,30 @@
-pub mod amend;
-mod ask_images;
-pub mod bundle;
-mod check_runner;
-pub mod ci_guard;
-pub mod clean;
-pub mod cloud;
-pub mod config;
-mod config_file;
-pub mod db;
-mod disk;
-pub mod doctor;
-pub mod drive;
-pub mod flow;
-mod git;
-pub mod git_push;
-pub mod har;
-pub mod heavy;
+mod features;
 pub mod host;
-pub(crate) mod hotspots;
-pub mod lessons;
-pub mod liveness;
-mod lockfile;
-pub mod migrate;
-pub mod mirror_watch;
-pub mod model;
-pub(crate) mod needs;
-pub mod needs_you;
 pub mod ops;
-pub mod outbound;
-pub mod pets;
-mod process;
-pub mod push;
 pub mod ratchet;
 pub(crate) mod release;
-pub mod repo_ctx;
-pub(crate) mod rethink;
-mod schedule;
-mod scratch;
-pub mod self_update;
 pub mod service;
 mod serving;
-pub(crate) mod setup_runner;
-pub mod setup_scan;
-pub mod signal;
 pub mod timer;
-pub mod triage;
-pub mod trust;
 pub(crate) mod ui_sync;
-pub mod waiting;
-pub mod webhook;
+pub use drover_base::{config, heavy, model};
+use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
+pub use drover_checks::{ci_guard, git_push, worktree};
+use drover_checks::{disk, same_tree};
+pub use drover_lanes::{cloud, shed};
+pub use drover_mirrors::mirror_watch;
+use drover_mirrors::outbound;
+#[cfg(test)]
+use drover_queue::dispatch;
+pub use drover_queue::{amend, bundle, drive, flow, liveness, spike, trust, waiting, workflow};
+use drover_queue::{ask_images, rethink};
+pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};
+use drover_ratchet::{hotspots, setup_runner};
+use drover_runners::check_runner;
+pub use drover_store::db;
+use drover_store::{records, service_api};
+pub use features::{clean, doctor, migrate, needs_you, pets, push, self_update, signal, triage, webhook};
 pub use service::DroverService;
-pub mod shed;
-pub mod spike;
-pub mod workflow;
-pub mod worktree;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.
 pub const BUILD_SHA: &str = match option_env!("DROVER_BUILD_SHA") {
@@ -69,22 +40,24 @@ pub fn version_line() -> String {
 
 #[cfg(test)]
 mod tests {
+    pub(crate) use drover_store::test_support::{test_git, test_git_config};
     mod apns;
+    mod batch;
     mod body_gate;
     mod bundle;
     mod claims;
     mod cloud_lanes;
     mod drive_concurrency;
-    mod events_page;
     mod external_prs;
-    mod flow_transitions;
     mod har;
+    mod heavy_leases;
     mod heavy_slots;
     mod housekeep;
     mod housekeep_budget;
     mod impl_retry_and_stats;
     mod job_lanes;
     mod jobs_api;
+    mod lane_housekeep;
     mod lane_telemetry;
     mod leak_retry;
     mod liveness;
@@ -96,6 +69,7 @@ mod tests {
     mod needs_you;
     mod needs_you_events;
     mod ops;
+    mod outbound;
     mod owner_merge;
     mod parity;
     mod pr_body_sync;
@@ -117,14 +91,11 @@ mod tests {
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
     use crate::drive::WorktreeManager;
-    use crate::flow::{
-        decide, effective_in_flight_cap, is_dependency_of_occupied, next_pre_impl_stage, FlowAction, IssueFacts,
-        PreImplStage,
-    };
+    use crate::flow::{decide, FlowAction, IssueFacts};
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
     use crate::mirror_watch::watch_mirrors;
-    use crate::model::{CheckState, HostPr, IssueStage, QueueEntry, StageVerdict, WorkflowState};
+    use crate::model::{CheckState, HostPr, IssueStage, StageVerdict};
     use crate::service::DroverService;
     use crate::shed::{FakeLaneRunner, LaneRunner};
     use anyhow::Result;
@@ -149,59 +120,6 @@ mod tests {
         fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
             Ok(PathBuf::from(format!("/tmp/drv-test-job-{job}")))
         }
-    }
-
-    fn sample_entry(issue: u64, stage: IssueStage) -> QueueEntry {
-        QueueEntry {
-            repo: "demo".into(),
-            issue,
-            position: i64::try_from(issue).unwrap_or(0),
-            stage,
-            round: 0,
-            blocked_by: vec![],
-            lane: None,
-            pr_number: None,
-            pr_url: None,
-            pr_draft: false,
-            issue_url: None,
-            title: Some(format!("Issue {issue}")),
-            head_sha: None,
-            failed_heads: vec![],
-            last_verdict: None,
-            waiting: None,
-            updated_at: 0,
-            workflow: WorkflowState::default(),
-            claimed_by: None,
-            claimed_until: None,
-            batch: None,
-            checks_alone: None,
-            bundle: None,
-        }
-    }
-
-    #[test]
-    fn recovery_cap_triggers_on_two_repeated_failures_and_allows_dep_override() {
-        let mut a = sample_entry(1, IssueStage::Fix);
-        a.pr_number = Some(10);
-        a.failed_heads = vec!["a".repeat(40), "b".repeat(40)];
-        a.blocked_by = vec![3];
-
-        let mut b = sample_entry(2, IssueStage::Fix);
-        b.pr_number = Some(11);
-        b.failed_heads = vec!["c".repeat(40), "d".repeat(40)];
-
-        let c = sample_entry(3, IssueStage::Queued);
-        let entries = vec![a, b, c];
-
-        let (cap, active) = effective_in_flight_cap(4, true, false, &entries);
-        assert!(active);
-        assert_eq!(cap, 2);
-        assert!(is_dependency_of_occupied(3, &entries));
-        assert!(!is_dependency_of_occupied(99, &entries));
-
-        let (cap_off, active_off) = effective_in_flight_cap(4, false, false, &entries);
-        assert!(!active_off);
-        assert_eq!(cap_off, 4);
     }
 
     #[test]
@@ -335,15 +253,7 @@ mod tests {
         Ok(())
     }
 
-    pub(crate) fn drive_demo(
-        cfg: &RepoConfig,
-        store: &Store,
-        host: &dyn RepoHost,
-        lanes: &dyn LaneRunner,
-        worktrees: &dyn WorktreeManager,
-    ) -> Result<crate::drive::DriveReport> {
-        crate::drive::drive_repo("demo", cfg, store, host, lanes, worktrees, "daemon")
-    }
+    pub(crate) use drover_queue::test_support::{drive_demo, green_pr, sample_entry};
 
     fn issue_state(host: &FakeHost, number: u64) -> Result<Option<String>> {
         host.with_state(|s| s.issues.get(&number).map(|i| i.state.clone()))
@@ -408,46 +318,6 @@ mod tests {
             .recent_events(Some("demo"), 100)?
             .iter()
             .any(|e| e.kind == "close-issue-failed" && e.issue == Some(issue)));
-        Ok(())
-    }
-
-    fn waiting_ask(store: &Store, issue: u64) -> Result<crate::model::AskRecord> {
-        store.queue_add("demo", issue, Some("t"), None, "test")?;
-        let mut entry = store
-            .queue_get("demo", issue)?
-            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
-        entry.stage = IssueStage::WaitingAsk;
-        store.queue_upsert(&entry)?;
-        store.create_ask(
-            "demo",
-            Some(issue),
-            "recovery",
-            "Stuck: retry or park?",
-            &["Retry".into(), "Park issue".into()],
-            "drover",
-        )
-    }
-
-    #[test]
-    fn park_answer_parks_issue_and_other_answers_requeue() -> Result<()> {
-        let store = Store::open_memory()?;
-        let parked = waiting_ask(&store, 7)?;
-        store.answer_ask(&parked.id, "park ISSUE", "owner")?;
-        let entry = store.queue_get("demo", 7)?;
-        assert_eq!(entry.as_ref().map(|e| e.stage), Some(IssueStage::Parked));
-        assert!(entry.and_then(|e| e.waiting).is_some_and(|w| w.contains(&parked.id)));
-
-        let by_number = waiting_ask(&store, 6)?;
-        store.answer_ask(&by_number.id, "2", "owner")?;
-        assert_eq!(store.queue_get("demo", 6)?.map(|e| e.stage), Some(IssueStage::Parked));
-
-        let retried = waiting_ask(&store, 8)?;
-        store.answer_ask(&retried.id, "Retry", "owner")?;
-        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.stage), Some(IssueStage::Queued));
-
-        let free_text = waiting_ask(&store, 5)?;
-        store.answer_ask(&free_text.id, "Parking lot is fine, use B", "owner")?;
-        assert_eq!(store.queue_get("demo", 5)?.map(|e| e.stage), Some(IssueStage::Queued));
         Ok(())
     }
 
@@ -559,68 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn only_round_grant_options_credit_a_round() -> Result<()> {
-        let store = Store::open_memory()?;
-        let cases: [(u64, &[&str], &str, u32); 7] = [
-            (
-                20,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                " give ONE more fix round ",
-                2,
-            ),
-            (21, &["Rebase in another fix round", "Park issue"], "1", 2),
-            (
-                22,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                "let me look first",
-                3,
-            ),
-            (
-                23,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                "Parkk",
-                3,
-            ),
-            (24, &["Retry impl lane", "Park issue"], "1", 3),
-            (25, &["Retry impl lane", "Park issue"], "2", 3),
-            (
-                26,
-                &["Give one more fix round", "Park issue for owner inspection"],
-                "2",
-                3,
-            ),
-        ];
-        for (issue, options, answer, want_round) in cases {
-            let mut entry = sample_entry(issue, IssueStage::WaitingAsk);
-            entry.round = 3;
-            store.queue_upsert(&entry)?;
-            let options: Vec<String> = options.iter().map(|o| (*o).to_string()).collect();
-            let ask = store.open_or_reuse_ask("demo", Some(issue), "escalate", "Spent", &options, "drover")?;
-            store.answer_ask(&ask.id, answer, "owner")?;
-            assert_eq!(
-                store.queue_get("demo", issue)?.map(|e| e.round),
-                Some(want_round),
-                "answer {answer:?} to {options:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn park_answer_leaves_an_issue_outside_waiting_ask_alone() -> Result<()> {
-        let store = Store::open_memory()?;
-        let ask = waiting_ask(&store, 4)?;
-        let mut entry = store
-            .queue_get("demo", 4)?
-            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
-        entry.stage = IssueStage::Impl;
-        store.queue_upsert(&entry)?;
-        store.answer_ask(&ask.id, "Park issue", "owner")?;
-        assert_eq!(store.queue_get("demo", 4)?.map(|e| e.stage), Some(IssueStage::Impl));
-        Ok(())
-    }
-
-    #[test]
     fn drive_asks_reuse_an_open_ask_for_same_repo_issue_kind() -> Result<()> {
         let store = Store::open_memory()?;
         let first = store.open_or_reuse_ask("demo", Some(9), "recovery", "Stuck: retry or park?", &[], "drover")?;
@@ -638,58 +446,6 @@ mod tests {
         let a = store.open_or_reuse_ask("demo", None, "deploy", "Promote?", &[], "drover")?;
         let b = store.open_or_reuse_ask("demo", None, "deploy", "Promote again?", &[], "drover")?;
         assert_ne!(a.id, b.id);
-        Ok(())
-    }
-
-    #[test]
-    fn drive_never_takes_over_an_ask_opened_by_hand() -> Result<()> {
-        let store = Store::open_memory()?;
-        let manual = store.create_ask("demo", Some(5), "escalate", "Should we split this issue?", &[], "cli")?;
-        let drive = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review — proceed?", &[], "drover")?;
-        assert_ne!(drive.id, manual.id, "drive must not reuse a hand-made ask");
-        assert_eq!(drive.question, "Failed review — proceed?");
-        let again = store.open_or_reuse_ask("demo", Some(5), "escalate", "Failed review again?", &[], "drover")?;
-        assert_eq!(again.id, drive.id);
-        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn drive_owned_column_is_added_to_an_old_asks_table() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-asks-migrate-{}.db", std::process::id()));
-        drop(std::fs::remove_file(&path));
-        {
-            let conn = rusqlite::Connection::open(&path)?;
-            conn.execute_batch(
-                "CREATE TABLE asks (id TEXT PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, kind TEXT NOT NULL,
-                 question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', answer TEXT,
-                 answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER);
-                 INSERT INTO asks (id, repo, issue, kind, question, options, created_at)
-                 VALUES ('q1', 'demo', 2, 'escalate', 'Old card', '[]', 0);",
-            )?;
-        }
-        let store = Store::open(&path)?;
-        let drive = store.open_or_reuse_ask("demo", Some(2), "escalate", "New card", &[], "drover")?;
-        assert_ne!(drive.id, "q1");
-        drop(store);
-        drop(std::fs::remove_file(&path));
-        Ok(())
-    }
-
-    #[test]
-    fn explicit_asks_are_never_merged_into_an_open_ask() -> Result<()> {
-        let store = Store::open_memory()?;
-        let first = waiting_ask(&store, 3)?;
-        let second = store.create_ask("demo", Some(3), "recovery", "A different question", &[], "owner")?;
-        assert_ne!(second.id, first.id);
-        assert_eq!(second.question, "A different question");
-        assert_eq!(store.list_asks(Some("demo"), true)?.len(), 2);
-        store.answer_ask(&first.id, "Retry", "owner")?;
-        let open = store.list_asks(Some("demo"), true)?;
-        assert_eq!(
-            open.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            vec![second.id.as_str()]
-        );
         Ok(())
     }
 
@@ -757,116 +513,6 @@ mod tests {
         assert_eq!(svc.drive_now(None, "daemon")?.len(), 0);
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
-    }
-
-    #[test]
-    fn a_corrupt_queue_json_column_is_an_error_not_a_reset() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-corrupt-row-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let db = dir.join("drover.db");
-        let store = Store::open(&db)?;
-        let mut entry = sample_entry(9, IssueStage::Design);
-        entry.workflow.done.push("design".into());
-        store.queue_upsert(&entry)?;
-
-        for (column, bad) in [
-            ("workflow", "{not json"),
-            ("blocked_by", "[1,"),
-            ("failed_heads", "oops"),
-        ] {
-            let raw = rusqlite::Connection::open(&db)?;
-            raw.execute(&format!("UPDATE queue_items SET {column} = ?1 WHERE issue = 9"), [bad])?;
-            let err = store
-                .queue_get("demo", 9)
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("corrupt {column} parsed as a default"))?;
-            assert!(format!("{err:#}").contains("Conversion error"), "{column}: {err:#}");
-            assert!(store.queue_list(Some("demo"), true).is_err(), "{column}");
-            store.queue_upsert(&entry)?;
-        }
-        let back = store.queue_get("demo", 9)?.ok_or_else(|| anyhow::anyhow!("row gone"))?;
-        assert_eq!(back.workflow.done, vec!["design".to_string()]);
-        drop(std::fs::remove_dir_all(&dir));
-        Ok(())
-    }
-
-    #[test]
-    fn fleet_wide_asks_and_agent_keys_work() -> Result<()> {
-        let store = Store::open_memory()?;
-        let ask = store.create_ask(
-            "demo",
-            None,
-            "deploy",
-            "Promote staging to main?",
-            &["Yes".into(), "Hold".into()],
-            "drover",
-        )?;
-        assert_eq!(ask.issue, None);
-        assert_eq!(store.list_asks(None, true)?.len(), 1);
-
-        let answered = store.answer_ask(&ask.id, "Yes", "t3-code")?;
-        assert_eq!(answered.status, "answered");
-        assert_eq!(answered.answered_by.as_deref(), Some("t3-code"));
-        assert_eq!(store.list_asks(None, true)?.len(), 0);
-
-        let tok = store.create_agent_key("t3-code", false)?;
-        let access = |tok: &str| -> Result<_> { Ok(store.verify_agent_key(tok)?.map(|k| (k.name, k.read_only))) };
-        assert_eq!(access(&tok)?, Some(("t3-code".into(), false)));
-        let watcher = store.create_agent_key("watcher", true)?;
-        assert_eq!(access(&watcher)?, Some(("watcher".into(), true)));
-        assert!(store.revoke_agent_key("t3-code")?);
-        assert_eq!(access(&tok)?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn pr_matcher_prefers_pr_issue_ignores_closed_merged_and_foreign_mentions() {
-        let mk = |number: u64, issue: Option<u64>, state: &str, branch: &str, title: &str, body: &str| HostPr {
-            number,
-            issue,
-            title: title.into(),
-            body: body.into(),
-            state: state.into(),
-            head_branch: branch.into(),
-            head_sha: "b".repeat(40),
-            base_branch: "staging".into(),
-            same_repo: true,
-            mergeable: true,
-            draft: false,
-            author: None,
-            url: format!("https://anvil.local/prs/{number}"),
-            ..HostPr::default()
-        };
-
-        let prs = vec![
-            mk(
-                4922,
-                Some(4919),
-                "merged",
-                "issue-4919",
-                "Other (#4919)",
-                "Related #4920",
-            ),
-            mk(
-                5000,
-                Some(3791),
-                "closed",
-                "issue-3791",
-                "Closed PR",
-                "Touches #4901 and #4887",
-            ),
-            mk(5010, Some(5007), "open", "issue-5007", "Work for #5007 (see #5009)", ""),
-            mk(6000, None, "open", "misc-branch", "Fix #49010", ""),
-            mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
-        ];
-
-        assert_eq!(crate::drive::match_pr_for_issue(4920, "staging", &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(4887, "staging", &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(5009, "staging", &prs), None);
-        assert_eq!(
-            crate::drive::match_pr_for_issue(4901, "staging", &prs).map(|p| p.number),
-            Some(5099)
-        );
     }
 
     #[test]
@@ -948,88 +594,6 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn pre_impl_stage_needs_role_and_matching_label() {
-        let roles = strings(&["impl", "rev", "design", "architect"]);
-        let none = BTreeMap::new();
-        let labels = strings(&["Design", "architect"]);
-
-        assert_eq!(
-            next_pre_impl_stage(&strings(&["impl", "rev"]), &none, &labels, &[]),
-            None
-        );
-        assert_eq!(next_pre_impl_stage(&roles, &none, &strings(&["bug"]), &[]), None);
-
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &[]),
-            Some(PreImplStage::Design)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design"])),
-            Some(PreImplStage::Architect)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
-            None
-        );
-
-        let mut custom = BTreeMap::new();
-        custom.insert("design".to_string(), strings(&["needs-design"]));
-        custom.insert("architect".to_string(), strings(&["*"]));
-        assert_eq!(
-            next_pre_impl_stage(&roles, &custom, &labels, &[]),
-            Some(PreImplStage::Architect)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &custom, &strings(&["needs-design"]), &[]),
-            Some(PreImplStage::Design)
-        );
-    }
-
-    #[test]
-    fn pre_impl_stages_run_in_roles_order() {
-        let none = BTreeMap::new();
-        let labels = strings(&["design", "architect"]);
-        let roles = strings(&["Architect", "design", "impl", "rev"]);
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &[]),
-            Some(PreImplStage::Architect)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["architect"])),
-            Some(PreImplStage::Design)
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &labels, &strings(&["design", "architect"])),
-            None
-        );
-        assert_eq!(
-            next_pre_impl_stage(&roles, &none, &strings(&["design"]), &[]),
-            Some(PreImplStage::Design)
-        );
-        assert_eq!(PreImplStage::from_role(" DESIGN "), Some(PreImplStage::Design));
-        assert_eq!(PreImplStage::from_role("impl"), None);
-    }
-
-    fn green_pr(sha: &str) -> HostPr {
-        HostPr {
-            number: 70,
-            issue: Some(7),
-            title: "Fix #7".into(),
-            body: String::new(),
-            state: "open".into(),
-            head_branch: "drover/issue-7".into(),
-            head_sha: sha.into(),
-            base_branch: "staging".into(),
-            same_repo: true,
-            mergeable: true,
-            draft: false,
-            author: None,
-            url: "https://example/70".into(),
-            ..HostPr::default()
-        }
     }
 
     fn decide_reviewed(verify_role: bool, verify: Option<StageVerdict>) -> FlowAction {
@@ -1899,50 +1463,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn followup_line_that_leaves_the_digest_and_returns_counts_as_new() -> Result<()> {
-        let store = Store::open_memory()?;
-        let lines = strings(&["a", "b"]);
-        assert_eq!(store.followup_first_seen("demo", &lines, 100)?, vec![100, 100]);
-        assert_eq!(store.followup_first_seen("demo", &strings(&["b"]), 200)?, vec![100]);
-        assert_eq!(store.followup_first_seen("demo", &lines, 300)?, vec![300, 100]);
-        Ok(())
-    }
-
-    #[test]
-    fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
-        drop(std::fs::remove_file(&path));
-        {
-            let conn = rusqlite::Connection::open(&path)?;
-            conn.execute_batch(
-                "CREATE TABLE queue_items (
-                    repo TEXT NOT NULL, issue INTEGER NOT NULL, position INTEGER NOT NULL,
-                    stage TEXT NOT NULL DEFAULT 'queued', round INTEGER NOT NULL DEFAULT 0,
-                    blocked_by TEXT NOT NULL DEFAULT '[]', lane TEXT, pr_number INTEGER, pr_url TEXT,
-                    issue_url TEXT, title TEXT, head_sha TEXT, failed_heads TEXT NOT NULL DEFAULT '[]',
-                    last_verdict TEXT, waiting TEXT, updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (repo, issue)
-                );
-                INSERT INTO queue_items (repo, issue, position, updated_at) VALUES ('demo', 3, 1, 0);",
-            )?;
-        }
-        let store = Store::open(&path)?;
-        let mut entry = store
-            .queue_get("demo", 3)?
-            .ok_or_else(|| anyhow::anyhow!("old row missing"))?;
-        assert_eq!(entry.workflow, WorkflowState::default());
-        entry.workflow.done.push("design".into());
-        store.queue_upsert(&entry)?;
-        assert_eq!(
-            store.queue_get("demo", 3)?.map(|e| e.workflow.done),
-            Some(strings(&["design"]))
-        );
-        drop(store);
-        drop(std::fs::remove_file(&path));
-        Ok(())
-    }
-
     fn push_service(
         lanes: Arc<FakeLaneRunner>,
         subject: Option<&str>,
@@ -2420,78 +1940,7 @@ mod tests {
         }
     }
 
-    pub(crate) fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", test_git_config())
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    pub(crate) fn test_git_config() -> &'static Path {
-        static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        CFG.get_or_init(|| {
-            let path = std::env::temp_dir().join(format!("drover-test-gitconfig-{}", std::process::id()));
-            let body = concat!(
-                "[core]\n\tfsync = none\n",
-                "[user]\n\tuseConfigOnly = true\n",
-                "[gc]\n\tauto = 0\n\tautoDetach = false\n",
-                "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
-                "[receive]\n\tautogc = false\n",
-            );
-            if std::fs::write(&path, body).is_ok() {
-                path
-            } else {
-                PathBuf::from("/dev/null")
-            }
-        })
-        .as_path()
-    }
-
-    #[test]
-    fn test_git_config_disables_detached_maintenance_autogc_and_guessed_identity() -> Result<()> {
-        let out = std::process::Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", test_git_config())
-            .args(["config", "--list"])
-            .output()?;
-        anyhow::ensure!(out.status.success(), "git config --list failed");
-        let text = String::from_utf8_lossy(&out.stdout);
-        for expected in [
-            "core.fsync=none",
-            "user.useconfigonly=true",
-            "gc.auto=0",
-            "maintenance.auto=false",
-            "receive.autogc=false",
-        ] {
-            assert!(text.contains(expected), "missing {expected} in:\n{text}");
-        }
-        Ok(())
-    }
-
-    pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-        use anyhow::Context;
-        std::fs::create_dir_all(dst).with_context(|| format!("create_dir_all {}", dst.display()))?;
-        for entry in std::fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            let dst_path = dst.join(entry.file_name());
-            if ty.is_dir() {
-                copy_dir_all(&entry.path(), &dst_path)?;
-            } else {
-                std::fs::copy(entry.path(), &dst_path)
-                    .with_context(|| format!("copy {} -> {}", entry.path().display(), dst_path.display()))?;
-            }
-        }
-        Ok(())
-    }
+    pub(crate) use drover_checks::test_support::copy_dir_all;
 
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
         let out = std::process::Command::new("git")

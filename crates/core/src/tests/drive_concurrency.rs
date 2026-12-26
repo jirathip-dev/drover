@@ -1,10 +1,10 @@
 use super::{finish, set_pr_head};
-use crate::amend::OWNER_NOTES_KEY;
 use crate::config::{Config, ProviderKind, PushConfig, RepoConfig, WebhookConfig};
 use crate::db::Store;
 use crate::drive::{DriveReport, WorktreeManager};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
+use crate::model::notes::OWNER_NOTES_KEY;
 use crate::model::IssueStage;
 use crate::push::{self, PushSubscription, PushTransport};
 use crate::service::DroverService;
@@ -496,7 +496,7 @@ fn daemon_gatekeeper_check_publishes_despite_drovers_own_body_files() -> Result<
     let issue = h.ready_issue_one_for_checks()?;
     let (wt, head) = real_check_worktree(&h, issue, false)?;
     h.daemon_tick()?;
-    assert!(wt.join(crate::drive::GATE_PR_BODY_DIR).join("pr-body.md").is_file());
+    assert!(wt.join(crate::needs::GATE_DIR).join("pr-body.md").is_file());
     assert_eq!(h.gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         h.host.with_state(|s| s.checks.get(&head).copied())?,

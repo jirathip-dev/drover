@@ -1,7 +1,7 @@
 use super::liveness::{acct, backdate};
 use super::update::{git, init_git_fixture, push_change};
 use super::{acted, entry, finish, service_on, set_pr_head};
-use crate::cloud::CloudConfig;
+use crate::config::cloud::CloudConfig;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::GitWorktreeManager;

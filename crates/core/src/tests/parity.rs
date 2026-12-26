@@ -1,6 +1,5 @@
-use super::{acted, demo_service_with, finish, sample_entry};
+use super::{acted, demo_service_with, finish};
 use crate::config::{scrub_names, ProviderKind, RepoConfig, PRIVATE_NAMES_ENV};
-use crate::db::{is_round_grant_answer, Store};
 use crate::drive::{anvil_pr_howto, WorktreeManager};
 use crate::host::RepoHost;
 use crate::model::IssueStage;
@@ -420,32 +419,6 @@ fn service_kicks_on_answered_ask_and_queued_issue() -> Result<()> {
             (Some("demo".to_string()), "ask answered".to_string()),
         ]
     );
-    Ok(())
-}
-
-#[test]
-fn extra_round_options_grant_a_round_however_worded() -> Result<()> {
-    let opts = |o: &[&str]| o.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    assert!(is_round_grant_answer("Give one more fix round", &[]));
-    assert!(is_round_grant_answer("Rebase in another fix round", &[]));
-    let v1 = opts(&["Give one more fix round (round 4 of 3)", "Park"]);
-    assert!(is_round_grant_answer("give one more fix round (round 4 of 3)", &v1));
-    let other = opts(&["Try another fix round with a rebase", "Park issue"]);
-    assert!(is_round_grant_answer("Try another fix round with a rebase", &other));
-    assert!(!is_round_grant_answer("sure, one more fix round I guess", &v1));
-    assert!(!is_round_grant_answer("Park", &v1));
-    assert!(!is_round_grant_answer("Retry impl lane", &opts(&["Retry impl lane"])));
-
-    let store = Store::open_memory()?;
-    let mut entry = sample_entry(30, IssueStage::WaitingAsk);
-    entry.round = 3;
-    store.queue_upsert(&entry)?;
-    let ask = store.open_or_reuse_ask("demo", Some(30), "escalate", "Spent", &v1, "drover")?;
-    store.answer_ask(&ask.id, "1", "owner")?;
-    let after = store
-        .queue_get("demo", 30)?
-        .ok_or_else(|| anyhow!("queue row missing"))?;
-    assert_eq!((after.stage, after.round), (IssueStage::Queued, 2));
     Ok(())
 }
 

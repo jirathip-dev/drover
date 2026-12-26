@@ -1039,10 +1039,12 @@ fn mirror_watch_rotates_only_eligible_repos_independently_of_sync() -> Result<()
     })?;
     let gh = super::FakeGh::new();
     let watch = |repo| -> Result<Vec<String>> {
-        Ok(crate::mirror_watch::watch_mirrors(&fleet.svc, &gh, repo, "test")?
-            .into_iter()
-            .map(|r| r.repo)
-            .collect())
+        Ok(
+            crate::mirror_watch::watch_mirrors(fleet.svc.as_ref(), &gh, repo, "test")?
+                .into_iter()
+                .map(|r| r.repo)
+                .collect(),
+        )
     };
     assert_eq!(watch(None)?, ["app", "web"]);
     assert_eq!(watch(Some("big"))?, ["big"]);

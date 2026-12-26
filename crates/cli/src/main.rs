@@ -2263,7 +2263,7 @@ fn main() -> Result<()> {
                 } => {
                     let text = std::fs::read_to_string(&spec).with_context(|| format!("--spec {}", spec.display()))?;
                     let lane = managed_lane();
-                    let ask = drover_core::bundle::BundleAsk {
+                    let ask = drover_core::triage::bundling::BundleAsk {
                         repo: &repo,
                         issues: &issues,
                         title: &title,
@@ -2287,12 +2287,13 @@ fn main() -> Result<()> {
             print_triage(&rep, json)?;
         }
         Cmd::Ratchet { sub } => match sub {
-            RatchetCmd::Ls { repo } => emit(json, &drover_core::ratchet::job::ls(&svc, &repo)?, |ls| {
+            RatchetCmd::Ls { repo } => emit(json, &drover_core::ratchet::job::ls(svc.as_ref(), &repo)?, |ls| {
                 print_ratchet_ls(ls);
             })?,
             RatchetCmd::Measure { repo, job, metric, dir } => {
                 let dir = dir.map_or_else(std::env::current_dir, Ok)?;
-                let lines = drover_core::ratchet::job::measure_for_repo(&svc, &repo, &dir, &job, metric.as_deref())?;
+                let lines =
+                    drover_core::ratchet::job::measure_for_repo(svc.as_ref(), &repo, &dir, &job, metric.as_deref())?;
                 emit(json, &lines, |ls| {
                     for l in ls {
                         println!(
@@ -2316,8 +2317,15 @@ fn main() -> Result<()> {
                         let Some(share) = share else {
                             anyhow::bail!("--share is required for --kind idea (e.g. `40x`, `50%`, or `all`)");
                         };
-                        let filed =
-                            drover_core::ratchet::file::file_idea(&svc, &repo, from, &share, &title, &body, "cli")?;
+                        let filed = drover_core::ratchet::file::file_idea(
+                            svc.as_ref(),
+                            &repo,
+                            from,
+                            &share,
+                            &title,
+                            &body,
+                            "cli",
+                        )?;
                         emit(json, &filed, |f| {
                             let place = if f.ahead {
                                 "ahead of the other ideas"
@@ -2332,14 +2340,25 @@ fn main() -> Result<()> {
                             anyhow::bail!("--share only applies to --kind idea");
                         }
                         if matches!(kind, CliFileKind::Removal) {
-                            let filed =
-                                drover_core::ratchet::file::file_removal(&svc, &repo, from, &title, &body, "cli")?;
+                            let filed = drover_core::ratchet::file::file_removal(
+                                svc.as_ref(),
+                                &repo,
+                                from,
+                                &title,
+                                &body,
+                                "cli",
+                            )?;
                             emit(json, &filed, |f| {
                                 println!("filed #{} ({}, unqueued; owner ask {})", f.issue, f.title, f.ask_id);
                             })?;
                         } else {
                             let filed = drover_core::ratchet::file::file_counterexample(
-                                &svc, &repo, from, &title, &body, "cli",
+                                svc.as_ref(),
+                                &repo,
+                                from,
+                                &title,
+                                &body,
+                                "cli",
                             )?;
                             emit(json, &filed, |f| {
                                 println!("filed #{} ({} counterexample): queued at front", f.issue, f.job);
@@ -2354,7 +2373,7 @@ fn main() -> Result<()> {
                 lang,
                 mutants,
             } => {
-                let fixed = drover_core::ratchet::bugs::fixed_bug_issues(&svc, &repo)?;
+                let fixed = drover_core::ratchet::bugs::fixed_bug_issues(svc.as_ref(), &repo)?;
                 run_ratchet_bugs(&root, lang.as_deref(), mutants, Some(&fixed), json)?;
             }
             RatchetCmd::Bugs { repo: None, .. } | RatchetCmd::Invariants { .. } => {}

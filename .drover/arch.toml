@@ -19,19 +19,63 @@ paths = ["crates/hosts/**"]
 may_use = ["laws", "har"]
 
 [[layer]]
+name = "base"
+paths = ["crates/base/**"]
+may_use = ["laws", "hosts"]
+
+[[layer]]
+name = "store"
+paths = ["crates/store/**"]
+may_use = ["base"]
+
+[[layer]]
+name = "ratchet"
+paths = ["crates/ratchet/**"]
+may_use = ["laws", "har", "base", "store"]
+
+[[layer]]
+name = "mirrors"
+paths = ["crates/mirrors/**"]
+may_use = ["har", "base", "store"]
+
+[[layer]]
+name = "lanes"
+paths = ["crates/lanes/**"]
+may_use = ["leakscan", "base", "store"]
+
+[[layer]]
+name = "checks"
+paths = ["crates/checks/**"]
+may_use = ["laws", "leakscan", "base", "store", "ratchet", "lanes"]
+
+[[layer]]
+name = "runners"
+paths = ["crates/runners/**"]
+may_use = ["base", "store", "ratchet", "checks"]
+
+[[layer]]
+name = "queue"
+paths = ["crates/queue/**"]
+may_use = ["laws", "base", "store", "ratchet", "lanes", "checks", "runners"]
+
+[[layer]]
 name = "core"
 paths = ["crates/core/**"]
-may_use = ["laws", "leakscan", "har", "hosts"]
+may_use = ["laws", "leakscan", "har", "hosts", "base", "store", "ratchet", "mirrors", "lanes", "checks", "runners", "queue"]
 
 [[layer]]
 name = "server"
 paths = ["crates/server/**"]
-may_use = ["laws", "leakscan", "har", "hosts", "core"]
+may_use = ["laws", "leakscan", "har", "hosts", "base", "store", "ratchet", "mirrors", "lanes", "checks", "runners", "queue", "core"]
 
 [[layer]]
 name = "cli"
 paths = ["crates/cli/**"]
-may_use = ["laws", "leakscan", "har", "hosts", "core", "server"]
+may_use = ["laws", "leakscan", "har", "hosts", "base", "store", "ratchet", "mirrors", "lanes", "checks", "runners", "queue", "core", "server"]
+
+[[size]]
+paths = ["crates/**/*.rs"]
+max_file_lines = 600
 
 [comments]
 policy = "strict"

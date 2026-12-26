@@ -83,8 +83,8 @@ fn confirmed(addr: SocketAddr, call: &PauseCall<'_>, wait: Duration) -> Result<R
         segment(call.repo),
         body.len()
     );
-    let raw = crate::self_update::local_call(&addr.to_string(), &head, &body, wait)?;
-    let answer = crate::self_update::json_body(&raw);
+    let raw = crate::local_http::local_call(&addr.to_string(), &head, &body, wait)?;
+    let answer = crate::local_http::json_body(&raw);
     if raw.split_whitespace().nth(1) != Some("200") {
         let answer = answer.unwrap_or_default();
         let said = answer.get("error").and_then(Value::as_str);

@@ -5,10 +5,11 @@ use crate::config::ProviderKind;
 use crate::db::Store;
 use crate::host::RepoHost;
 use crate::model::{IssueStage, RETRY_IMPL_OPTION};
-use crate::shed::cloud_close::tests::{at_limit, end_turn, said, say, Said, KEPT, LIMIT_TEXT, NOT_COPIED, UNSAVED};
-use crate::shed::tests::cloud_server;
 use crate::shed::{FakeLaneRunner, ShedRunner};
 use anyhow::{anyhow, Context, Result};
+use drover_lanes::test_support::{
+    at_limit, cloud_server, end_turn, said, say, Said, KEPT, LIMIT_TEXT, NOT_COPIED, UNSAVED,
+};
 use shed_client::fake::{Server, World};
 use shed_client::proto::{ErrorCode, Method, Reported, RpcError, RunParams};
 use std::path::PathBuf;

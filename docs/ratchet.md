@@ -155,9 +155,10 @@ drover ratchet invariants --root . --kind laws               # count [law] gates
 
 ## Setup gaps and the daily `setup` job (S2)
 
-Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) is declared once in `crates/core/needs/*.toml`
-and mirrored in `crates/core/src/needs.rs` (`Need` enum and `needs::path(Need)`, parity-checked by unit test). A unit
-test enforces that no non-test code in `crates/core/src/` names those paths literally outside `needs.rs`.
+Every repo convention path (`.drover/`, `.gatekeeper/`, `.agents/`) is declared once in `crates/base/needs/*.toml`
+and mirrored in `crates/base/src/needs.rs` (`Need` enum and `needs::path(Need)`, parity-checked by unit test). A unit
+test enforces that no non-test code in core, or in a crate split from it, names those paths literally outside
+`needs.rs`.
 
 `drover setup scan <repo>` (and the built-in daily `setup` job) evaluates each applicable need, checks built-in and
 configured ratchet jobs' recipes, and runs `<tool> setup --json` on declared tools (`gatekeeper`, `shed`, plus any

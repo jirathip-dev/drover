@@ -1,0 +1,157 @@
+use crate::config::{ProviderKind, RepoConfig};
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+pub fn raw(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&bytes(dir, args)?).into_owned())
+}
+
+pub fn out(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(raw(dir, args)?.trim().to_string())
+}
+
+pub fn ok(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+pub fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    git_with_stdin(cfg, args, cwd, Stdio::null())
+}
+
+pub fn git_command(cfg: &RepoConfig) -> Result<Command> {
+    let mut cmd = Command::new("git");
+    if cfg.provider == ProviderKind::Forgejo {
+        if let Some(tok) = cfg.load_token()? {
+            cmd.arg("-c")
+                .arg(format!("http.extraHeader=Authorization: token {tok}"));
+        }
+    }
+    Ok(cmd)
+}
+
+pub fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
+    let mut cmd = git_command(cfg)?;
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.stdin(stdin).output().context("running git")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git {} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<String> {
+    if mirror_branch == "*" {
+        let mut out = vec![repo_cfg.integration.clone()];
+        if repo_cfg.integration != "main" {
+            out.push("main".into());
+        }
+        out
+    } else {
+        vec![mirror_branch.to_string()]
+    }
+}
+
+pub fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
+    let url = repo_cfg.resolved_clone_url();
+    let p = Path::new(&url);
+    if !p.exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .args([
+            "--git-dir",
+            &url,
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
+pub fn valid_oid(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha.bytes().any(|b| b != b'0')
+}
+
+pub fn commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && s.bytes().any(|b| b != b'0')
+}
+
+pub fn snapshot_git(root: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()?;
+    anyhow::ensure!(out.status.success(), "cannot verify snapshot checkout");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// `owner/repo` for a GitHub remote URL (`https://`, `ssh://` or scp-style), else `None`.
+#[must_use]
+pub fn github_slug(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| {
+            let no_scheme = url.split_once("://").map_or(url, |(_, r)| r);
+            let host_and_path = no_scheme.rsplit_once('@').map_or(no_scheme, |(_, r)| r);
+            host_and_path
+                .strip_prefix("github.com/")
+                .or_else(|| host_and_path.strip_prefix("www.github.com/"))
+        })?
+        .trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}

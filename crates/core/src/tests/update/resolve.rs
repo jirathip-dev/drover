@@ -1,6 +1,6 @@
 use super::{
-    acted, demo_service_with, git, init_git_fixture, interrupt_fix_in, push_change, set_pr_head, sha, strings,
-    Interrupted, ScriptedWorktree,
+    acted, demo_service_with, git, interrupt_fix_in, push_change, set_pr_head, sha, strings, Interrupted,
+    ScriptedWorktree,
 };
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
@@ -12,134 +12,30 @@ use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use crate::tests::{entry, service_on};
 use crate::worktree::resolve::{left_at, Merging, Prepared};
-use crate::worktree::{ensure_issue_worktree, is_dirty, merge_parent, update_branch, UpdateOutcome};
+use crate::worktree::{merge_parent, update_branch, UpdateOutcome};
 use anyhow::{anyhow, ensure, Result};
+use drover_checks::test_support::{Clash, BRANCH, LOCK, REBUILD};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-const BRANCH: &str = "drover/issue-1";
-const REBUILD: &str = "echo rebuilt > gen.txt; git add gen.txt";
-const COMMIT: &str = "git -c user.name=t -c user.email=t@t commit -qm mine";
-const LOCK: &str = "touch \"$(git rev-parse --git-path index.lock)\"";
 const DOOMED: &str = "DROVER_TEST_DOOMED_UPDATE";
 
-struct Clash {
-    tmp: PathBuf,
-    seed: PathBuf,
-    work: PathBuf,
-    wt: PathBuf,
-    cfg: RepoConfig,
-    head: String,
-}
-
-impl Drop for Clash {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.tmp));
-    }
-}
-
-impl Clash {
-    fn new(tag: &str, conflicts: &[&str]) -> Result<Self> {
-        let (tmp, seed, work, mut cfg) = init_git_fixture(&format!("resolve-{tag}"))?;
-        let git_config = crate::tests::test_git_config().display().to_string();
-        cfg.env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
-        cfg.env.insert("GIT_CONFIG_GLOBAL".into(), git_config);
-        for file in ["gen.txt", "code.txt", "list.txt", "old.txt", "plain.txt"] {
-            std::fs::write(seed.join(file), "base\n")?;
-        }
-        git(&seed, &["add", "."])?;
-        push_change(
-            &seed,
-            "staging",
-            "",
-            ".gitattributes",
-            "gen.txt linguist-generated\nlist.txt linguist-generated=true\nold.txt -linguist-generated\n",
-        )?;
-        let base = git(&seed, &["rev-parse", "HEAD"])?;
-        let mut head = push_change(&seed, BRANCH, &base, "feature.txt", "feature\n")?;
-        for file in conflicts {
-            head = push_change(&seed, BRANCH, "", file, "from the pr\n")?;
-        }
-        git(&seed, &["checkout", "-q", "-B", "staging", &base])?;
-        for file in conflicts {
-            push_change(&seed, "staging", "", file, "from staging\n")?;
-        }
-        let wt = ensure_issue_worktree(&work, "demo", &cfg, 1, BRANCH)?.worktree;
-        Ok(Self {
-            tmp,
-            seed,
-            work,
-            wt,
-            cfg,
-            head,
-        })
-    }
-
-    fn update(&mut self, cmd: &str) -> Result<UpdateOutcome> {
-        self.cfg.resolve_cmd = Some(cmd.into());
-        update_branch(&self.cfg, &self.wt, BRANCH, &self.head)
-    }
-
-    fn drive_service(&self, mut fleet: Config) -> Result<(DroverService, FakeHost)> {
-        let mut repo = self.cfg.clone();
-        repo.check_cmd = Some("true".into());
-        fleet.repo.insert("demo".into(), repo);
-        let host = FakeHost::new();
-        let work_dir = self.work.clone();
-        let trees = Arc::new(GitWorktreeManager { work_dir });
-        let svc = service_on(
-            fleet,
-            Store::open_memory()?,
-            Arc::new(FakeLaneRunner::new()),
-            trees,
-            &host,
-        );
-        Ok((svc, host))
-    }
-
-    fn one_slot(&mut self) -> Result<(Config, crate::heavy::commands::Pool)> {
-        self.cfg.heavy = true;
-        let mut fleet = Config {
-            state_db: self.tmp.canonicalize()?.join("state.db"),
-            heavy_commands: true,
-            max_heavy_in_flight: Some(1),
-            ..Config::default()
-        };
-        fleet.repo.insert("demo".into(), self.cfg.clone());
-        crate::heavy::commands::configure(&mut fleet, None);
-        self.cfg = fleet.repo("demo")?.clone();
-        let pool = self.cfg.command_pool.clone().ok_or_else(|| anyhow!("no pool"))?;
-        Ok((fleet, pool))
-    }
-
-    fn published(&self) -> Result<String> {
-        git(&self.tmp.join("origin.git"), &["rev-parse", BRANCH])
-    }
-
-    fn assert_untouched(&self, why: &str) -> Result<()> {
-        assert_eq!(git(&self.wt, &["status", "--porcelain"])?, "", "{why}");
-        assert!(!is_dirty(&self.cfg, &self.wt)?, "{why}");
-        assert_eq!(left_at(&self.wt), None, "{why}");
-        assert_eq!(merge_parent(&self.cfg, &self.wt)?, None, "{why}");
-        assert_eq!(git(&self.wt, &["symbolic-ref", "--short", "HEAD"])?, BRANCH, "{why}");
-        assert_eq!(git(&self.wt, &["rev-parse", "HEAD"])?, self.head, "{why}");
-        assert_eq!(self.published()?, self.head, "{why}");
-        Ok(())
-    }
-
-    fn assert_refused(&mut self, cmd: &str, files: &[&str], expected: &str) -> Result<()> {
-        let UpdateOutcome::Conflict {
-            files: named,
-            refused: Some(why),
-        } = self.update(cmd)?
-        else {
-            return Err(anyhow!("`{cmd}` was not refused"));
-        };
-        assert_eq!(named, strings(files), "{cmd}");
-        assert!(why.contains(expected), "{cmd}: {why}");
-        self.assert_untouched(cmd)
-    }
+fn drive_service(clash: &Clash, mut fleet: Config) -> Result<(DroverService, FakeHost)> {
+    let mut repo = clash.cfg.clone();
+    repo.check_cmd = Some("true".into());
+    fleet.repo.insert("demo".into(), repo);
+    let host = FakeHost::new();
+    let work_dir = clash.work.clone();
+    let trees = Arc::new(GitWorktreeManager { work_dir });
+    let svc = service_on(
+        fleet,
+        Store::open_memory()?,
+        Arc::new(FakeLaneRunner::new()),
+        trees,
+        &host,
+    );
+    Ok((svc, host))
 }
 
 fn open_changes(svc: &DroverService, host: &FakeHost, heads: &[(u64, String)]) -> Result<()> {
@@ -152,150 +48,6 @@ fn open_changes(svc: &DroverService, host: &FakeHost, heads: &[(u64, String)]) -
         let pr = host.create_pr("Change", &format!("Closes #{issue}"), &branch, "staging")?;
         set_pr_head(host, pr.number, head)?;
     }
-    Ok(())
-}
-
-#[test]
-fn a_rebuilt_conflict_is_committed_and_pushed_as_a_merge() -> Result<()> {
-    let mut clash = Clash::new("success", &["gen.txt"])?;
-    let tip = git(&clash.seed, &["rev-parse", "staging"])?;
-    let got = clash.update(&format!("{REBUILD}; echo rebuilt > list.txt; git add list.txt"))?;
-    let UpdateOutcome::Updated { head, files, rebuilt } = got else {
-        return Err(anyhow!("not merged: {got:?}"));
-    };
-    assert_eq!(
-        (files, rebuilt),
-        (strings(&["gen.txt"]), strings(&["gen.txt", "list.txt"]))
-    );
-    assert_eq!(clash.published()?, head);
-    assert_eq!(
-        git(&clash.wt, &["show", "-s", "--format=%P", "HEAD"])?,
-        format!("{} {tip}", clash.head)
-    );
-    assert_eq!(
-        git(&clash.wt, &["show", "-s", "--format=%B", "HEAD"])?,
-        format!("Merge origin/staging into {BRANCH}")
-    );
-    assert_eq!(git(&clash.wt, &["show", "HEAD:gen.txt"])?, "rebuilt");
-    assert!(!is_dirty(&clash.cfg, &clash.wt)? && left_at(&clash.wt).is_none());
-    clash.head = head;
-    ensure_issue_worktree(&clash.work, "demo", &clash.cfg, 1, BRANCH)?;
-    assert_eq!(clash.update("exit 9")?, UpdateOutcome::UpToDate);
-    assert_eq!(left_at(&clash.wt), None);
-    Ok(())
-}
-
-#[test]
-fn a_run_that_fails_or_leaves_the_conflict_open_is_refused() -> Result<()> {
-    let mut clash = Clash::new("refused", &["gen.txt"])?;
-    for (cmd, expected) in [
-        (format!("{REBUILD}; echo oh no; exit 3"), "exited 3: oh no"),
-        (format!("{REBUILD}; kill -9 $$"), "killed by a signal"),
-        ("true".into(), "left unmerged paths: gen.txt"),
-        ("git add gen.txt".into(), "left a conflict marker in gen.txt"),
-        (
-            "sed -i.bak '/^[<>]/d' gen.txt; rm gen.txt.bak; git add gen.txt".into(),
-            "left a conflict marker in gen.txt",
-        ),
-    ] {
-        clash.assert_refused(&cmd, &["gen.txt"], expected)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_run_that_touches_more_than_it_may_is_refused() -> Result<()> {
-    let mut clash = Clash::new("strays", &["gen.txt"])?;
-    for (cmd, expected) in [
-        (format!("{REBUILD}; echo more >> code.txt"), "did not stage: code.txt"),
-        (format!("{REBUILD}; echo log > new.log"), "did not stage: new.log"),
-        (
-            format!("{REBUILD}; echo x > plain.txt; echo x > old.txt; echo x > list.txt; git add ."),
-            "not marked linguist-generated: old.txt, plain.txt",
-        ),
-        (
-            format!("{REBUILD}; echo '* linguist-generated' > .gitattributes; git add ."),
-            "not marked linguist-generated: .gitattributes",
-        ),
-        (format!("{REBUILD}; git rm -q plain.txt"), "plain.txt"),
-    ] {
-        clash.assert_refused(&cmd, &["gen.txt"], expected)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_run_that_takes_over_the_merge_is_refused() -> Result<()> {
-    let mut clash = Clash::new("moved", &["gen.txt"])?;
-    let moved = "resolve_cmd moved HEAD or ended the merge itself";
-    for (cmd, expected) in [
-        (format!("{REBUILD}; {COMMIT}"), moved),
-        ("git merge --abort".into(), moved),
-        ("git checkout -qf -B elsewhere".into(), moved),
-        (format!("{REBUILD}; {LOCK}"), "index.lock"),
-    ] {
-        clash.assert_refused(&cmd, &["gen.txt"], expected)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_run_past_its_limit_is_stopped() -> Result<()> {
-    let mut clash = Clash::new("timeout", &["gen.txt"])?;
-    clash.cfg.resolve_timeout_secs = 1;
-    clash.assert_refused(
-        &format!("{REBUILD}; echo x > left; sleep 60"),
-        &["gen.txt"],
-        "resolve_cmd: timed out after 1s",
-    )
-}
-
-#[test]
-fn a_code_conflict_beside_a_generated_one_goes_to_a_lane() -> Result<()> {
-    let mut clash = Clash::new("mixed", &["gen.txt", "code.txt"])?;
-    clash.assert_refused(REBUILD, &["code.txt", "gen.txt"], "left unmerged paths: code.txt")
-}
-
-#[test]
-fn marker_lines_both_sides_already_had_are_not_leftovers() -> Result<()> {
-    let mut clash = Clash::new("known-markers", &["gen.txt"])?;
-    let title = "Title\n=======\n";
-    clash.head = push_change(&clash.seed, BRANCH, BRANCH, "gen.txt", &format!("{title}pr\n"))?;
-    let wt = ensure_issue_worktree(&clash.work, "demo", &clash.cfg, 1, BRANCH)?.worktree;
-    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, clash.head);
-    let twice = "printf 'Title\\n=======\\n=======\\n' > gen.txt; git add gen.txt";
-    clash.assert_refused(twice, &["gen.txt"], "left a conflict marker")?;
-    let got = clash.update("printf 'Title\\n=======\\nboth\\n' > gen.txt; git add gen.txt")?;
-    assert!(matches!(got, UpdateOutcome::Updated { .. }), "{got:?}");
-    Ok(())
-}
-
-#[test]
-fn a_rejected_push_leaves_no_local_merge() -> Result<()> {
-    let mut clash = Clash::new("push", &["gen.txt"])?;
-    let origin = clash.tmp.join("origin.git");
-    let hook = origin.join("hooks/pre-receive");
-    std::fs::create_dir_all(origin.join("hooks"))?;
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n")?;
-    std::process::Command::new("chmod").arg("+x").arg(&hook).status()?;
-    assert!(clash.update(REBUILD).is_err());
-    clash.assert_untouched("rejected push")
-}
-
-#[test]
-fn a_run_counts_as_a_heavy_command_and_waits_when_the_host_is_full() -> Result<()> {
-    let mut clash = Clash::new("slots", &["gen.txt"])?;
-    let (_, pool) = clash.one_slot()?;
-    let busy = pool.check(7, Duration::ZERO)?.ok_or_else(|| anyhow!("no slot"))?;
-    assert_eq!(clash.update(REBUILD)?, UpdateOutcome::NoCapacity);
-    clash.assert_untouched("no slot")?;
-    drop(busy);
-    let queue = clash.tmp.canonicalize()?.join("state.heavy/queue.json");
-    let got = clash.update(&format!(
-        "grep -q resolve_cmd '{}' && {{ {REBUILD}; }}",
-        queue.display()
-    ))?;
-    assert!(matches!(got, UpdateOutcome::Updated { .. }), "{got:?}");
     Ok(())
 }
 
@@ -314,7 +66,7 @@ fn a_full_host_never_starts_the_merge_of_a_conflicted_pr() -> Result<()> {
     let (fleet, pool) = clash.one_slot()?;
     let busy = pool.check(9, Duration::ZERO)?;
     assert!(busy.is_some());
-    let (svc, host) = clash.drive_service(fleet)?;
+    let (svc, host) = drive_service(&clash, fleet)?;
     open_changes(&svc, &host, &heads)?;
     let wait = Some(crate::heavy::commands::WAIT);
     for _ in 0..2 {
@@ -337,33 +89,6 @@ fn a_full_host_never_starts_the_merge_of_a_conflicted_pr() -> Result<()> {
     drop(busy);
     svc.drive_now(Some("demo"), "test")?;
     assert_eq!(behind()?, Vec::<u64>::new());
-    Ok(())
-}
-
-#[test]
-fn every_merge_is_marked_before_it_starts_and_unmarked_after_it_ends() -> Result<()> {
-    let mut clash = Clash::new("marked", &["gen.txt"])?;
-    let seen = clash.tmp.join("seen");
-    let info = clash.work.join("demo/repo.git/info");
-    std::fs::create_dir_all(&info)?;
-    std::fs::write(info.join("attributes"), "gen.txt merge=probe\n")?;
-    for (cmd, driver_exit) in [(None, 1), (Some("exit 3"), 1), (None, 0)] {
-        let driver = format!(
-            "cp \"$(git rev-parse --git-path drover-resolve)\" '{}'; exit {driver_exit}",
-            seen.display()
-        );
-        git(&clash.wt, &["config", "merge.probe.driver", &driver])?;
-        clash.cfg.resolve_cmd = cmd.map(Into::into);
-        let got = update_branch(&clash.cfg, &clash.wt, BRANCH, &clash.head)?;
-        assert_eq!(
-            matches!(got, UpdateOutcome::Updated { .. }),
-            driver_exit == 0,
-            "{got:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&seen)?, clash.head);
-        std::fs::remove_file(&seen)?;
-        assert_eq!(left_at(&clash.wt), None);
-    }
     Ok(())
 }
 
@@ -414,7 +139,7 @@ fn redone_after(cases: &[(&str, &[&str], String)]) -> Result<()> {
             .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_EMAIL"), "drover@localhost")))
             .output()?;
         assert!(ran.status.success(), "{stop}: {ran:?}");
-        let (svc, host) = clash.drive_service(Config::default())?;
+        let (svc, host) = drive_service(&clash, Config::default())?;
         open_changes(&svc, &host, &[(1, clash.head.clone())])?;
         let reports = svc.drive_now(Some("demo"), "test")?;
         assert!(acted(&reports, "pure-update"), "{stop}: {reports:?}");
@@ -464,7 +189,7 @@ fn a_run_that_outlives_a_killed_drover_is_waited_for_before_the_update_starts_ag
     drover.wait()?;
     running?;
     clash.cfg.resolve_cmd = Some(REBUILD.into());
-    let (svc, host) = clash.drive_service(Config::default())?;
+    let (svc, host) = drive_service(&clash, Config::default())?;
     open_changes(&svc, &host, &[(1, clash.head.clone())])?;
     for _ in 0..2 {
         svc.drive_now(Some("demo"), "test")?;
@@ -494,7 +219,7 @@ fn a_shutdown_stops_the_run_and_restores_the_checkout() -> Result<()> {
     let mut clash = Clash::new("shutdown", &["gen.txt"])?;
     let started = clash.tmp.join("started");
     clash.cfg.resolve_cmd = Some(format!("{REBUILD}; touch '{}'; sleep 60", started.display()));
-    let (svc, host) = clash.drive_service(Config::default())?;
+    let (svc, host) = drive_service(&clash, Config::default())?;
     open_changes(&svc, &host, &[(1, clash.head.clone())])?;
     std::thread::scope(|scope| {
         let pass = scope.spawn(|| svc.drive_now(Some("demo"), "test"));

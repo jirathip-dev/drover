@@ -3,10 +3,11 @@ use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{IssueStage, LaneInfo, QueueEntry, SpikeState, WorkflowState, DEFAULT_DONE_HOURS};
+use crate::model::{IssueStage, LaneInfo, SpikeState};
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
+use drover_store::test_support::queue_entry;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,34 +37,6 @@ fn test_service(lanes: Arc<FakeLaneRunner>) -> Result<(DroverService, FakeHost)>
         Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
     );
     Ok((svc, host))
-}
-
-fn queue_entry(repo: &str, issue: u64, position: i64, stage: IssueStage) -> QueueEntry {
-    QueueEntry {
-        repo: repo.into(),
-        issue,
-        position,
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
-        title: None,
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        updated_at: 0,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        bundle: None,
-    }
 }
 
 fn seed_enrichment_queue(svc: &DroverService) -> Result<()> {
@@ -218,100 +191,6 @@ fn status_and_list_lanes_enrich_branch_pr_number_and_fallback_since() -> Result<
         assert_eq!(job.pr_number, None);
         assert_eq!(job.since, Some(1_700_000_999));
     }
-    Ok(())
-}
-
-fn seed_merged_events(store: &Store, now: i64) -> Result<()> {
-    let hour = 3600_i64;
-    let mut q1 = queue_entry("demo", 10, 0, IssueStage::Merged);
-    q1.title = Some("Legacy merged title".into());
-    q1.pr_number = Some(101);
-    q1.head_sha = Some("aaaa1111".into());
-    store.queue_upsert(&q1)?;
-    store.append_event_at(
-        now - 5 * hour,
-        "demo",
-        Some(10),
-        "merged",
-        "drover",
-        &json!({"pr": 101}),
-    )?;
-    store.append_event_at(
-        now - 2 * hour,
-        "demo",
-        Some(10),
-        "merged",
-        "drover",
-        &json!({"pr": 101, "head_sha": "bbbb2222", "title": "Updated title"}),
-    )?;
-    store.append_event_at(
-        now - hour,
-        "other",
-        Some(20),
-        "merged",
-        "drover",
-        &json!({"pr": 202, "merge_sha": "cccc3333", "title": "Other repo fix"}),
-    )?;
-    store.append_event_at(
-        now - 36 * hour,
-        "demo",
-        Some(30),
-        "merged",
-        "drover",
-        &json!({"pr": 303, "head_sha": "dddd4444", "title": "Older merge"}),
-    )?;
-    store.append_event_at(now - 60, "demo", Some(40), "spawn-impl", "drover", &json!({}))?;
-    Ok(())
-}
-
-#[test]
-fn recent_done_filters_window_orders_newest_first_and_dedupes() -> Result<()> {
-    let store = Store::open_memory()?;
-    let now = 1_800_000_000_i64;
-    seed_merged_events(&store, now)?;
-
-    let day = store.recent_done_at(None, DEFAULT_DONE_HOURS, now)?;
-    assert_eq!(day.len(), 2, "{day:?}");
-    let first = day.first().ok_or_else(|| anyhow!("missing first recent_done"))?;
-    assert_eq!(first.repo, "other");
-    assert_eq!(first.issue, 20);
-    assert_eq!(first.title.as_deref(), Some("Other repo fix"));
-    assert_eq!(first.pr_number, Some(202));
-    assert_eq!(first.merge_sha.as_deref(), Some("cccc3333"));
-    assert_eq!(first.merged_at, now - 3600);
-
-    let second = day.get(1).ok_or_else(|| anyhow!("missing second recent_done"))?;
-    assert_eq!(second.repo, "demo");
-    assert_eq!(second.issue, 10);
-    assert_eq!(second.title.as_deref(), Some("Updated title"));
-    assert_eq!(second.merge_sha.as_deref(), Some("bbbb2222"));
-
-    let demo_72: Vec<u64> = store
-        .recent_done_at(Some("demo"), 72, now)?
-        .into_iter()
-        .map(|i| i.issue)
-        .collect();
-    assert_eq!(demo_72, vec![10, 30]);
-    assert_eq!(store.recent_done_at(None, 0, now)?, Vec::new());
-    Ok(())
-}
-
-#[test]
-fn recent_done_falls_back_to_queue_row_for_historical_merged_events() -> Result<()> {
-    let store = Store::open_memory()?;
-    let now = 1_800_000_000_i64;
-    let mut q = queue_entry("demo", 10, 0, IssueStage::Merged);
-    q.title = Some("Legacy merged title".into());
-    q.pr_number = Some(101);
-    q.head_sha = Some("aaaa1111".into());
-    store.queue_upsert(&q)?;
-    store.append_event_at(now - 60, "demo", Some(10), "merged", "drover", &json!({}))?;
-
-    let rows = store.recent_done_at(Some("demo"), 24, now)?;
-    let item = rows.first().ok_or_else(|| anyhow!("missing fallback item"))?;
-    assert_eq!(item.title.as_deref(), Some("Legacy merged title"));
-    assert_eq!(item.pr_number, Some(101));
-    assert_eq!(item.merge_sha.as_deref(), Some("aaaa1111"));
     Ok(())
 }
 

@@ -3,6 +3,7 @@ use crate::db::Store;
 use crate::drive::WorktreeManager;
 use crate::host::fake::FakeHost;
 use crate::model::{IssueStage, QueueEntry, WorkflowState};
+use crate::ratchet::recipe::package_has_script;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, bail, Context, Result};
@@ -399,23 +400,6 @@ fn ensure_pm_installed(cwd: &Path, pm: PackageManager) -> Result<()> {
     Ok(())
 }
 
-fn is_npm_placeholder_script(script: &str, cmd: &str) -> bool {
-    if script != "test" {
-        return false;
-    }
-    let lower = cmd.to_ascii_lowercase();
-    lower.contains("error: no test specified") && lower.contains("exit 1")
-}
-
-pub(crate) fn package_has_script(package_json: &str, script: &str) -> Result<bool> {
-    let val: serde_json::Value = serde_json::from_str(package_json).context("parsing package.json")?;
-    Ok(val
-        .get("scripts")
-        .and_then(|s| s.get(script))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|cmd| !cmd.trim().is_empty() && !is_npm_placeholder_script(script, cmd)))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RustWorkspaceMeta {
     pub target_dir: PathBuf,
@@ -720,16 +704,6 @@ mod tests {
             pm_install_args(&dir, PackageManager::Pnpm),
             &["install", "--frozen-lockfile"]
         );
-
-        assert!(package_has_script(r#"{"scripts":{"build":"tsc"}}"#, "build")?);
-        assert!(!package_has_script(r#"{"scripts":{"build":"  "}}"#, "build")?);
-        assert!(!package_has_script(r#"{"scripts":{"build":"tsc"}}"#, "test")?);
-        assert!(!package_has_script("{}", "build")?);
-        assert!(!package_has_script(
-            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
-            "test"
-        )?);
-        assert!(package_has_script(r#"{"scripts":{"test":"vitest run"}}"#, "test")?);
 
         std::fs::write(dir.join("package.json"), r#"{"name":"a"}"#)?;
         let fp1 = pm_install_fingerprint(&dir, PackageManager::Pnpm);

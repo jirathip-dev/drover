@@ -412,20 +412,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "drover-base"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-hosts",
+ "drover-laws",
+ "rustix",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "drover-checks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-lanes",
+ "drover-laws",
+ "drover-leakscan",
+ "drover-ratchet",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "drover-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "drover-base",
+ "drover-checks",
  "drover-har",
- "drover-hosts",
+ "drover-lanes",
  "drover-laws",
  "drover-leakscan",
+ "drover-mirrors",
+ "drover-queue",
+ "drover-ratchet",
+ "drover-runners",
+ "drover-store",
  "farrier-service",
  "hkdf",
  "p256",
- "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -458,6 +492,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "drover-lanes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-leakscan",
+ "drover-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "shed-client",
+ "toml",
+]
+
+[[package]]
 name = "drover-laws"
 version = "0.1.0"
 
@@ -467,6 +516,67 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+]
+
+[[package]]
+name = "drover-mirrors"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-har",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "drover-queue"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-checks",
+ "drover-lanes",
+ "drover-laws",
+ "drover-ratchet",
+ "drover-runners",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
+name = "drover-ratchet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-har",
+ "drover-laws",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
+name = "drover-runners"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-checks",
+ "drover-ratchet",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -481,6 +591,18 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
+]
+
+[[package]]
+name = "drover-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

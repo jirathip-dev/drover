@@ -250,35 +250,6 @@ fn drive_candidates_and_lazy_done_issues_preserve_semantics() -> Result<()> {
 }
 
 #[test]
-fn push_escalation_swap_elides_noop_writes_and_persists_transitions() -> Result<()> {
-    let store = Store::open_memory()?;
-    let v0 = store.state_version()?;
-
-    let (before, now) = store.push_escalation_swap("alpha", Some(false), false)?;
-    assert_eq!((before, now), ((false, false), (false, false)));
-    assert_eq!(store.state_version()?, v0);
-
-    let (before, now) = store.push_escalation_swap("alpha", Some(true), false)?;
-    assert_eq!((before, now), ((false, false), (true, false)));
-    let v1 = store.state_version()?;
-    assert_ne!(v1, v0);
-
-    let (before, now) = store.push_escalation_swap("alpha", Some(true), false)?;
-    assert_eq!((before, now), ((true, false), (true, false)));
-    assert_eq!(store.state_version()?, v1);
-
-    let (before, now) = store.push_escalation_swap("alpha", Some(false), false)?;
-    assert_eq!((before, now), ((true, false), (false, false)));
-    let v2 = store.state_version()?;
-    assert_ne!(v2, v1);
-
-    let (before, now) = store.push_escalation_swap("alpha", Some(false), false)?;
-    assert_eq!((before, now), ((false, false), (false, false)));
-    assert_eq!(store.state_version()?, v2);
-    Ok(())
-}
-
-#[test]
 fn drive_unblocks_sole_blocked_issue_when_blocker_is_merged() -> Result<()> {
     let host = FakeHost::new();
     let i1 = host.create_issue("Blocker", "body", &[])?;

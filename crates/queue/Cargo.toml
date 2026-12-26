@@ -1,0 +1,37 @@
+[package]
+name = "drover-queue"
+description = "What Drover does next to each issue: the flow, the queue tick, bundles, spikes, rethinks and lane liveness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+test-support = ["drover-checks/test-support", "drover-lanes/test-support", "drover-ratchet/test-support", "drover-store/test-support"]
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+drover-base.workspace = true
+drover-checks.workspace = true
+drover-lanes.workspace = true
+drover-laws.workspace = true
+drover-ratchet.workspace = true
+drover-runners.workspace = true
+drover-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+drover-checks = { workspace = true, features = ["test-support"] }
+drover-lanes = { workspace = true, features = ["test-support"] }
+drover-ratchet = { workspace = true, features = ["test-support"] }
+drover-store = { workspace = true, features = ["test-support"] }

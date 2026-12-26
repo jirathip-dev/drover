@@ -1,6 +1,9 @@
 # Module boundaries and statecharts
 
-## Modules (all in `crates/core/src` unless named)
+## Modules
+
+The ratchet, HAR and setup modules are in `crates/ratchet/src/features/`, `needs.rs` and `jobs.rs` are in
+`crates/base/src/`, and the doctor is in `crates/core/src/features/doctor/`.
 
 | Module | Owns | May call | Called by |
 |---|---|---|---|
@@ -11,11 +14,11 @@
 | `ratchet/verdict.rs` | `verdict(&Row) -> Verdict`, `Refusal` | nothing (pure; a proptest law in S1: monotone in head, symmetric in `Better`) | `gate` (merge), the check part |
 | `ratchet/store.rs` | `Held` projection, the `ratchet-*` events | `events` | `jobs`, `gate` (writes `ratchet-moved` at merge), `api` (read only) |
 | `ratchet/file.rs` | `drover ratchet file`, `place(&Share)` | `hygiene::file`, `queue`, `curator::propose` (removal), the ask path | `cli` |
-| `needs.rs` + `crates/core/needs/*.toml` | the registry, generated `Need`, `path(Need)` | nothing | every module that names a repo path |
+| `needs.rs` + `crates/base/needs/*.toml` | the registry, generated `Need`, `path(Need)` | nothing | every module that names a repo path |
 | `setup_scan.rs` | `drover setup scan`: evaluate needs, run tools' `setup --json` | `needs`, `runner`, `tools` (the `.agents/tools.toml` CLIs), `ratchet/recipe`, `events` | `cli` (the `setup` job's check runs it as a command) |
 | `jobs.rs` | `ratchet`, `playbook`, `close_gone` keys, item `fleet` | `ratchet/recipe`, `ratchet/measure`, `ratchet/store` | `timer` tick, `cli` |
 | `gate.rs` | `RATCHET_WORSE`, `RATCHET_FLAT`, the law-digest `OWNER_APPROVE` | `ratchet/verdict`, `ratchet/link`, `ratchet/store` | `merge` |
-| `doctor.rs` | one row per open gap | `events` (last `setup-scanned`) | `cli` |
+| `doctor` | one row per open gap | `events` (last `setup-scanned`) | `cli` |
 | `crates/api` `/api/v1/setup`, the Setup screen | read model | events only: no git, no runner on the request path | the board |
 
 Rules:

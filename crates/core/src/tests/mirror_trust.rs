@@ -1,9 +1,11 @@
 use super::*;
 use serde_json::{json, Value};
 
-impl crate::mirror_watch::GhRunner for Value {
+struct Runs(Value);
+
+impl crate::mirror_watch::GhRunner for Runs {
     fn gh(&self, _: &[String]) -> Result<String> {
-        Ok(self.to_string())
+        Ok(self.0.to_string())
     }
 }
 
@@ -21,7 +23,7 @@ fn watch(clone: &str, runs: &[(u64, &str, &str, &str)]) -> Result<String> {
         json!({"databaseId":id, "workflowName":"HOSTILE", "event":event, "status":"completed",
             "conclusion":conclusion, "headSha":sha, "url":format!("https://gh/run/{id}")})
     });
-    let reports = watch_mirrors(&svc, &runs.collect::<Value>(), Some("demo"), "test")?;
+    let reports = watch_mirrors(&svc, &Runs(runs.collect()), Some("demo"), "test")?;
     let issues = host.list_issues(true)?;
     assert_eq!(svc.queue_list(None, true)?.len(), issues.len());
     drop(std::fs::remove_dir_all(&tmp));

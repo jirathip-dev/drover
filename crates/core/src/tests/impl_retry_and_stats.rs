@@ -41,18 +41,6 @@ fn assert_retry_after_window(
 }
 
 #[test]
-fn impl_retry_backoff_schedule_and_fast_exit_threshold() {
-    assert_eq!(impl_retry_backoff_secs(0, Some(0)), None);
-    assert_eq!(impl_retry_backoff_secs(1, Some(5)), Some(30));
-    assert_eq!(impl_retry_backoff_secs(2, Some(30)), Some(60));
-    assert_eq!(impl_retry_backoff_secs(3, Some(119)), Some(120));
-    assert_eq!(impl_retry_backoff_secs(4, Some(10)), Some(300));
-    assert_eq!(impl_retry_backoff_secs(9, None), Some(300));
-    assert_eq!(impl_retry_backoff_secs(1, Some(IMPL_FAST_EXIT_SECS)), None);
-    assert_eq!(impl_retry_backoff_secs(3, Some(IMPL_FAST_EXIT_SECS + 60)), None);
-}
-
-#[test]
 fn decide_waits_during_impl_retry_backoff_and_spawns_once_elapsed() {
     let mut e = sample_entry(1, IssueStage::Impl);
     e.workflow.impl_retry_after = Some(1000);
@@ -201,20 +189,6 @@ fn pre_inflated_round_resets_when_open_pr_is_first_observed_even_on_wait_tick() 
     let fix = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&fix, "spawned fix round 1"), "{fix:?}");
     assert_eq!(entry(&svc, issue.number)?.round, 1);
-    Ok(())
-}
-
-#[test]
-fn hand_made_retry_impl_ask_does_not_reset_impl_attempts() -> Result<()> {
-    let store = Store::open_memory()?;
-    let mut e = sample_entry(10, IssueStage::WaitingAsk);
-    e.workflow.impl_attempts = 3;
-    store.queue_upsert(&e)?;
-    let opts = vec!["Retry impl lane".into(), "Park issue".into()];
-    let manual = store.create_ask("demo", Some(10), "owner", "Manual", &opts, "owner")?;
-    store.answer_ask(&manual.id, "Retry impl lane", "owner")?;
-    let after = store.queue_get("demo", 10)?.ok_or_else(|| anyhow!("missing entry"))?;
-    assert_eq!(after.workflow.impl_attempts, 3);
     Ok(())
 }
 

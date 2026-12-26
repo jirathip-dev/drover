@@ -1,6 +1,6 @@
 use super::{park_initial_issues, retire_merged_lane, seed_heavy_pr, seed_queued_issue, Fleet, PrSeed};
 use crate::config::RepoConfig;
-use crate::heavy::{classify_heavy_action, order_heavy_dispatch, DispatchCandidate, DispatchClass, HEAVY_WAIT};
+use crate::heavy::HEAVY_WAIT;
 use crate::model::IssueStage;
 use anyhow::Result;
 
@@ -86,37 +86,6 @@ fn backlog_mode_requires_an_opt_in_and_a_positive_bypass_limit() -> Result<()> {
     assert_eq!(fleet.entry("app", new)?.stage, IssueStage::Impl);
     assert_eq!(fleet.events("spawn-fix")?, 0);
     Ok(())
-}
-
-#[test]
-fn ready_landings_and_reviews_precede_check_and_update_work() {
-    use crate::flow::FlowAction;
-    let review = FlowAction::SpawnReview {
-        pr_number: 5,
-        head_sha: "a".repeat(40),
-    };
-    let update = FlowAction::Update {
-        pr_number: 4,
-        head_sha: "b".repeat(40),
-    };
-    let check = FlowAction::RunChecks {
-        pr_number: 6,
-        head_sha: "c".repeat(40),
-    };
-    let actions = [update, FlowAction::SpawnImpl, review, FlowAction::MarkMerged, check];
-    let rows: Vec<_> = actions
-        .iter()
-        .enumerate()
-        .map(|(index, action)| DispatchCandidate {
-            index,
-            position: 10,
-            issue: u64::try_from(index).unwrap_or_default(),
-            class: classify_heavy_action(action, 2, false, true),
-            heavy_bypasses: 0,
-        })
-        .collect();
-    assert!(rows.iter().any(|r| r.class == DispatchClass::Landing));
-    assert_eq!(order_heavy_dispatch(&rows, 2), [3, 2, 4, 1, 0]);
 }
 
 #[test]

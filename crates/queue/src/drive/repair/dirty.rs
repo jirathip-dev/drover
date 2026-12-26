@@ -1,0 +1,458 @@
+use super::{idle, unowned, FlowAction, HostPr, IssueStage, Path, QueueEntry};
+use crate::db::ExpectedPrState;
+use crate::drive::{lane_push, prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
+use crate::flow::{fix_or_escalate, IssueFacts};
+use crate::git::git_with_auth;
+use crate::model::{name_files, PARK_OPTION, RETRY_MERGE_OPTION};
+use crate::worktree::{
+    broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_branch,
+    unpushed_commit_times, unpushed_commits,
+};
+use anyhow::{anyhow, ensure, Result};
+use std::path::PathBuf;
+
+pub(in crate::drive) const WAIT: &str = "update blocked by local edits";
+pub(in crate::drive) const RECOVER: &str = "Resume the interrupted fix in place.";
+pub(in crate::drive) const PUBLISH: &str = "Publish the unpushed commits in place.";
+const PUBLISH_ATTEMPTS: usize = 3;
+const UNPUBLISHED: &str = "local commits are not on the published head";
+
+fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
+    let events = ctx.store.with(|s| {
+        ensure!(!s.has_open_ask(&entry.repo, entry.issue)?, "owner answer pending");
+        s.conflict_attempt(entry)
+    })?;
+    let [end, start, ..] = events.as_slice() else {
+        anyhow::bail!("missing fix history")
+    };
+    let round = start.data.get("round").and_then(serde_json::Value::as_u64);
+    let registered = start.data.get("lane").and_then(serde_json::Value::as_str);
+    ensure!(
+        end.kind == "lane-ended"
+            && start.kind == "spawn-fix"
+            && end.data.get("stage").and_then(serde_json::Value::as_str) == Some("fix")
+            && registered.is_some_and(|name| !name.is_empty())
+            && end.data.get("lane") == start.data.get("lane")
+            && start.data.get("pr").and_then(serde_json::Value::as_u64) == Some(pr.number)
+            && start.data.get("branch").and_then(serde_json::Value::as_str) == Some(&pr.head_branch)
+            && (round == Some(u64::from(entry.round))
+                || (entry.stage == IssueStage::Queued && round == Some(u64::from(entry.round) + 1))),
+        "no matching ended fix for this PR and round"
+    );
+    let recorded = start.data.get("head_sha").and_then(serde_json::Value::as_str);
+    let prior = entry.workflow.notes.get(crate::model::notes::LAST_FAILURE_HEAD_NOTE);
+    let conflict = events
+        .get(2)
+        .filter(|e| matches!(e.kind.as_str(), "update-conflict" | "conflict-resumed"));
+    ensure!(
+        recorded.map_or_else(
+            || entry.failed_heads.contains(&pr.head_sha)
+                && (prior == Some(&pr.head_sha)
+                    || conflict.is_some_and(
+                        |e| e.data.get("head_sha").and_then(serde_json::Value::as_str) == Some(&pr.head_sha)
+                    )),
+            |head| head == pr.head_sha
+        ),
+        "previous fix belongs to another or unknown head"
+    );
+    Ok(())
+}
+
+pub(in crate::drive) fn verify(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -> Result<()> {
+    let cfg = ctx.cfg;
+    ensure!(
+        entry.pr_number == Some(pr.number)
+            && entry.head_sha.as_ref() == Some(&pr.head_sha)
+            && entry.workflow.pr_head_branch.as_ref() == Some(&pr.head_branch)
+            && pr.same_repo
+            && pr.base_branch == cfg.integration
+            && !pr.draft
+            && pr.state.eq_ignore_ascii_case("open"),
+        "PR or head changed"
+    );
+    idle(entry, ctx.lanes, cwd, &[IssueStage::Fix, IssueStage::Queued])?;
+    history(ctx, entry, pr)?;
+    let bare = cwd.parent().ok_or_else(|| anyhow!("missing repo"))?.join("repo.git");
+    ensure!(!broken_checkout(cwd, &bare)?, "unregistered checkout");
+    let git = |args: &[&str]| git_with_auth(cfg, args, Some(cwd));
+    ensure!(
+        git(&["symbolic-ref", "HEAD"])?.trim() == format!("refs/heads/{}", pr.head_branch)
+            && git(&["rev-parse", "--verify", "HEAD"])?.trim() == pr.head_sha
+            && git(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/remotes/origin/{}", pr.head_branch)
+            ])?
+            .trim()
+                == pr.head_sha,
+        "checkout or published head changed"
+    );
+    ensure!(merge_parent(cfg, cwd)?.is_none(), "pending Git operation (MERGE_HEAD)");
+    operations(ctx, cwd)?;
+    ensure!(
+        git(&["ls-files", "--unmerged"])?.is_empty() && is_dirty(cfg, cwd)?,
+        "index or local edits changed"
+    );
+    Ok(())
+}
+
+fn operations(ctx: &LaneCtx<'_>, cwd: &Path) -> Result<()> {
+    match pending_operation(ctx.cfg, cwd)? {
+        Some(marker) => anyhow::bail!("pending Git operation ({marker})"),
+        None => Ok(()),
+    }
+}
+
+fn inspect(ctx: &LaneCtx<'_>, entry: &QueueEntry, cwd: &Path) -> Result<Option<bool>> {
+    match state(ctx, cwd)? {
+        State::Broken => Ok(None),
+        State::Merge => unrecorded_merge(ctx, entry).map(|()| None),
+        State::Plain => is_dirty(ctx.cfg, cwd).map(Some),
+    }
+}
+
+enum State {
+    Broken,
+    Merge,
+    Plain,
+}
+
+fn state(ctx: &LaneCtx<'_>, cwd: &Path) -> Result<State> {
+    let repo = cwd.parent().ok_or_else(|| anyhow!("missing repo"))?.join("repo.git");
+    if broken_checkout(cwd, &repo)? {
+        return Ok(State::Broken);
+    }
+    operations(ctx, cwd)?;
+    Ok(if merge_parent(ctx.cfg, cwd)?.is_some() {
+        State::Merge
+    } else {
+        State::Plain
+    })
+}
+
+fn absent(cwd: &Path) -> bool {
+    matches!(cwd.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn unrecorded_merge(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<()> {
+    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    let recovery = events.iter().find(|e| e.kind == "spawn-fix").is_some_and(|e| {
+        e.data
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| reason.starts_with(RECOVER))
+    });
+    ensure!(
+        !recovery,
+        "the in-place recovery lane left a merge (MERGE_HEAD) that Drover cannot verify; finish or abort it by hand, keeping the edits"
+    );
+    Ok(())
+}
+
+fn missing(ctx: &LaneCtx<'_>, cwd: &Path, branch: &str) -> Result<()> {
+    let repo = cwd.parent().ok_or_else(|| anyhow!("missing repo"))?.join("repo.git");
+    if !repo.join("HEAD").exists() {
+        return Ok(());
+    }
+    ensure!(
+        !unpublished_branch(ctx.cfg, &repo, branch)?,
+        "the checkout is missing and local branch {branch} has commits no remote has; preserve them before Drover rebuilds it"
+    );
+    Ok(())
+}
+
+fn clean(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path, action: FlowAction) -> Result<FlowAction> {
+    unowned(&facts.entry, ctx.lanes, cwd)?;
+    if unpushed_commits(ctx.cfg, cwd, &pr.head_branch)? {
+        publish(ctx, facts, pr, cwd)
+    } else {
+        Ok(action)
+    }
+}
+
+fn unpublished(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -> Result<()> {
+    let cfg = ctx.cfg;
+    ensure!(
+        entry.pr_number == Some(pr.number)
+            && entry.lane.is_none()
+            && pr.same_repo
+            && pr.base_branch == cfg.integration
+            && !pr.draft
+            && pr.state.eq_ignore_ascii_case("open"),
+        "PR changed"
+    );
+    unowned(entry, ctx.lanes, cwd)?;
+    ensure!(
+        matches!(state(ctx, cwd)?, State::Plain),
+        "pending merge or broken checkout"
+    );
+    ensure!(!is_dirty(cfg, cwd)?, "uncommitted local edits");
+    let git = |args: &[&str]| git_with_auth(cfg, args, Some(cwd));
+    let published = format!("refs/remotes/origin/{}", pr.head_branch);
+    ensure!(
+        git(&["symbolic-ref", "HEAD"])?.trim() == format!("refs/heads/{}", pr.head_branch)
+            && git(&["rev-parse", "--verify", &published])?.trim() == pr.head_sha,
+        "checkout or published head changed"
+    );
+    ensure!(
+        lane_push::has_leak(entry) || git(&["merge-base", "HEAD", &pr.head_sha])?.trim() == pr.head_sha,
+        "the branch diverged from the PR head"
+    );
+    let lanes = ["impl", "fix"].map(|role| crate::shed::default_lane_name(&entry.repo, entry.issue, role));
+    let ended = ctx
+        .store
+        .with(|s| {
+            ensure!(!s.has_open_ask(&entry.repo, entry.issue)?, "owner answer pending");
+            s.last_lane_end(&entry.repo, entry.issue, &lanes)
+        })?
+        .ok_or_else(|| anyhow!("no ended lane made them"))?;
+    ensure!(
+        unpushed_commit_times(cfg, cwd)?.iter().all(|&at| at <= ended),
+        "they are newer than the last lane"
+    );
+    Ok(())
+}
+
+fn publish(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> Result<FlowAction> {
+    let entry = &facts.entry;
+    unpublished(ctx, entry, pr, cwd).map_err(|err| anyhow!("{UNPUBLISHED} ({err})"))?;
+    let tried = ctx
+        .store
+        .with(|s| s.fix_attempts(&entry.repo, entry.issue, &pr.head_sha, PUBLISH))?;
+    ensure!(
+        tried < PUBLISH_ATTEMPTS,
+        "{UNPUBLISHED} after {tried} lanes were asked to push them"
+    );
+    let work = if lane_push::has_leak(entry) {
+        "Rewrite them as the leak scan section below says, keep every other change, and run the checks."
+    } else if ctx.cfg.drover_pushes() {
+        "Run the checks and fix any failure in new commits. Never reset, rebase, amend, stash or discard this work."
+    } else {
+        "Run the checks, fix any failure in new commits and push the branch. Never reset, rebase, amend, stash or discard this work."
+    };
+    let reason = format!(
+        "{PUBLISH} The last lane ended with local commits that are not on the PR head. Review `git log {}..HEAD`. {work} Stop if ownership or HEAD changes unexpectedly.",
+        pr.head_sha
+    );
+    Ok(fix_or_escalate(facts, pr, reason, "has unpushed local commits"))
+}
+
+pub(super) fn needs_checkout(action: &FlowAction) -> bool {
+    matches!(
+        action,
+        FlowAction::RunChecks { .. } | FlowAction::SpawnReview { .. } | FlowAction::SpawnVerify { .. }
+    )
+}
+
+fn uses_published_head(action: &FlowAction) -> bool {
+    needs_checkout(action) || matches!(action, FlowAction::Merge { .. })
+}
+
+fn stranded(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> bool {
+    !absent(cwd)
+        && facts.entry.workflow.pending_merge.is_none()
+        && matches!(inspect(ctx, &facts.entry, cwd), Ok(Some(false)))
+        && unpushed_commits(ctx.cfg, cwd, &pr.head_branch).unwrap_or(false)
+        && unpublished(ctx, &facts.entry, pr, cwd).is_ok()
+}
+
+pub(in crate::drive) fn route(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    facts: &IssueFacts,
+    action: FlowAction,
+) -> FlowAction {
+    let Some(pr) = facts.pr.as_ref() else { return action };
+    let resets = matches!(action, FlowAction::Update { .. } | FlowAction::SpawnFix { .. });
+    if !resets && !uses_published_head(&action) {
+        return action;
+    }
+    let Some(cwd) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, facts.entry.issue) else {
+        return action;
+    };
+    let wait = |err: anyhow::Error| FlowAction::Wait {
+        reason: format!(
+            "{WAIT} on PR #{} at {}: {err}. Inspect git status and preserve the edits before retrying.",
+            pr.number, pr.head_sha
+        ),
+    };
+    if !resets {
+        return if stranded(ctx, facts, pr, &cwd) {
+            publish(ctx, facts, pr, &cwd).unwrap_or_else(wait)
+        } else {
+            action
+        };
+    }
+    if absent(&cwd) {
+        return missing(ctx, &cwd, &pr.head_branch).map_or_else(wait, |()| action);
+    }
+    match inspect(ctx, &facts.entry, &cwd) {
+        Ok(None) => return action,
+        Ok(Some(false)) => return clean(ctx, facts, pr, &cwd, action).unwrap_or_else(wait),
+        Ok(Some(true)) => {
+            if let Err(err) = verify(ctx, &facts.entry, pr, &cwd) {
+                return wait(err);
+            }
+        }
+        Err(err) => return wait(err),
+    }
+    let base = format!("origin/{}", ctx.cfg.integration);
+    let mut files = shared_changed_files(ctx.cfg, &cwd, &base, &pr.head_sha);
+    files.truncate(12);
+    let overlap = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" Check overlapping files for conflicts: {}.", files.join(", "))
+    };
+    let reason = format!("{RECOVER} Inspect git status and both staged and unstaged diffs, including untracked files. Preserve all existing edits. Resolve the prior findings and integrate {base} safely.{overlap} Never reset, stash, overwrite or discard work. Stop if ownership or HEAD changes or any edit is unclear.");
+    fix_or_escalate(
+        facts,
+        pr,
+        reason,
+        "has unfinished edits and needs an integration update",
+    )
+}
+
+fn resumed_merge_ended(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<bool> {
+    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    let [end, start, conflict] = events.as_slice() else {
+        return Ok(false);
+    };
+    Ok(end.kind == "lane-ended"
+        && start.kind == "spawn-fix"
+        && conflict.kind == "conflict-resumed"
+        && end.data.get("lane") == start.data.get("lane"))
+}
+
+fn leftovers(ctx: &LaneCtx<'_>, cwd: &Path) -> Vec<String> {
+    match state(ctx, cwd) {
+        Ok(State::Plain) => edited_files(ctx.cfg, cwd).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+pub(in crate::drive) fn ask_again(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    facts: &IssueFacts,
+    action: FlowAction,
+) -> Result<FlowAction> {
+    let entry = &facts.entry;
+    let waits = matches!(&action, FlowAction::Wait { reason } if reason.starts_with(WAIT));
+    if !waits && !needs_checkout(&action) {
+        return Ok(action);
+    }
+    let (Some(pr), Some(cwd)) = (
+        facts.pr.as_ref(),
+        worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue),
+    ) else {
+        return Ok(action);
+    };
+    let answered = ctx.store.with(|s| s.merge_retry_answered(&entry.repo, entry.issue))?;
+    if !(answered || resumed_merge_ended(ctx, entry)?) || unowned(entry, ctx.lanes, &cwd).is_err() {
+        return Ok(action);
+    }
+    let left = leftovers(ctx, &cwd);
+    let since = match (answered, left.is_empty()) {
+        (true, _) => "is still blocked after your last answer",
+        (false, false) => "is blocked after a fix lane resumed its interrupted merge and left edits",
+        (false, true) => return Ok(action),
+    };
+    let left = if left.is_empty() {
+        String::new()
+    } else {
+        format!(" Uncommitted files: {}.", name_files(&left))
+    };
+    let why = match &action {
+        FlowAction::Wait { reason } => reason.clone(),
+        _ => match settled(ctx, entry, &pr.head_branch, &cwd, true) {
+            Ok(()) => return Ok(action),
+            Err(err) => format!("{err:#}."),
+        },
+    };
+    Ok(FlowAction::EscalateAsk {
+        question: format!(
+            "{}#{} (PR #{}) {since} in {}: {why}{left} Drover left the checkout as it is. \
+             Commit and push what belongs to {}, or move local work out of the checkout, then retry.",
+            entry.repo,
+            entry.issue,
+            pr.number,
+            cwd.display(),
+            pr.head_branch
+        ),
+        options: vec![RETRY_MERGE_OPTION.into(), PARK_OPTION.into()],
+    })
+}
+
+pub(in crate::drive) fn settled(
+    ctx: &LaneCtx<'_>,
+    entry: &QueueEntry,
+    branch: &str,
+    cwd: &Path,
+    clean: bool,
+) -> Result<()> {
+    let branch = branch.strip_prefix("origin/").unwrap_or(branch);
+    if absent(cwd) {
+        return missing(ctx, cwd, branch);
+    }
+    if !matches!(state(ctx, cwd)?, State::Plain) {
+        return Ok(());
+    }
+    unowned(entry, ctx.lanes, cwd)?;
+    ensure!(!unpushed_commits(ctx.cfg, cwd, branch)?, UNPUBLISHED);
+    ensure!(!clean || !is_dirty(ctx.cfg, cwd)?, "uncommitted local edits");
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dispatch guard threads lane context, worktrees, entry, expected PR, branch, spec, PR, reason, actor and report"
+)]
+pub(in crate::drive) fn fix_checkout(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    entry: &mut QueueEntry,
+    expected_pr: &ExpectedPrState,
+    branch: &str,
+    spec: &CheckoutSpec<'_>,
+    pr: Option<&HostPr>,
+    reason: &str,
+    actor: &str,
+    report: &mut DriveReport,
+) -> Result<Option<PathBuf>> {
+    let existing = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue);
+    let checked = if reason.starts_with(RECOVER) || reason.starts_with(PUBLISH) {
+        let Some(cwd) = existing else { return Ok(None) };
+        let check = if reason.starts_with(PUBLISH) {
+            unpublished
+        } else {
+            verify
+        };
+        pr.ok_or_else(|| anyhow!("missing PR"))
+            .and_then(|pr| check(ctx, entry, pr, &cwd))
+            .map(|()| cwd)
+    } else if let Err(err) = existing.map_or(Ok(()), |cwd| settled(ctx, entry, branch, &cwd, false)) {
+        Err(err)
+    } else {
+        let Some(cwd) = prepare_verified_checkout(ctx, worktrees, entry, expected_pr, branch, spec, actor, report)?
+        else {
+            return Ok(None);
+        };
+        let verified = settled(ctx, entry, branch, &cwd, true)
+            .and_then(|()| super::verify_dispatch(ctx.store, entry, ctx.cfg, ctx.lanes, &cwd, pr));
+        if let Ok(Some(merge)) = verified {
+            super::relist(ctx.store, entry, expected_pr, merge, actor)?;
+            return Ok(None);
+        }
+        verified.map(|_| cwd)
+    };
+    match checked {
+        Ok(cwd) => Ok(Some(cwd)),
+        Err(err) => {
+            entry.waiting = Some(format!("refused fix: {err}"));
+            entry.updated_at = Store::now_ts();
+            ctx.store.with(|s| s.queue_save_drive_expected(entry, expected_pr))?;
+            Ok(None)
+        }
+    }
+}

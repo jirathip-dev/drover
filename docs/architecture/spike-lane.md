@@ -12,13 +12,13 @@ with a findings note and one promote-or-drop ask. Promote files new issues that 
 ## Context
 
 - Lanes today run `queued → [design] → [architect] → impl → checking → review → [verify] → fix* → ready-to-merge →
-  merged` (`IssueStage` in `crates/core/src/model.rs`, `FlowAction` in `crates/core/src/flow.rs`).
+  merged` (`IssueStage` in `crates/base/src/model.rs`, `FlowAction` in `crates/queue/src/flow.rs`).
 - Optional stages are lane kinds the flow schedules (`PreImplStage`). They hand their output on through
   `WorkflowState.notes`.
 - Slots: `max_in_flight` per repo, the global `max_heavy` for `heavy = true` repos, and `serial` locks
   (`service.rs`, drive tick).
-- Liveness: `stall_timeout_secs` nudges, then closes, a silent lane (`liveness.rs`). There is no wall-clock cap.
-- `drover clean` already prunes `wip/` branches older than `wip_days` (default 14) that have no open PR (`clean.rs`).
+- Liveness: `stall_timeout_secs` nudges, then closes, a silent lane (`crates/queue/src/liveness.rs`). There is no wall-clock cap.
+- `drover clean` already prunes `wip/` branches older than `wip_days` (default 14) that have no open PR (`crates/core/src/features/clean/`).
 
 ## Decisions
 

@@ -1,6 +1,6 @@
 [package]
 name = "drover-core"
-description = "Lean agent-lane workflow engine: flow, queue, recovery, RepoHost (Forgejo/GitHub), shed, SQLite projections"
+description = "The service that ties Drover's crates together, its scheduled jobs, and the features that need the whole service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-test-support = []
+test-support = ["drover-checks/test-support", "drover-lanes/test-support", "drover-mirrors/test-support", "drover-queue/test-support", "drover-ratchet/test-support", "drover-store/test-support"]
 
 [lints]
 workspace = true
@@ -19,15 +19,20 @@ workspace = true
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
+drover-base.workspace = true
 drover-har.workspace = true
-drover-hosts.workspace = true
 drover-laws.workspace = true
+drover-checks.workspace = true
+drover-lanes.workspace = true
 drover-leakscan.workspace = true
+drover-mirrors.workspace = true
+drover-queue.workspace = true
+drover-ratchet.workspace = true
+drover-runners.workspace = true
+drover-store.workspace = true
 farrier-service.workspace = true
 hkdf.workspace = true
 p256.workspace = true
-rusqlite.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -35,4 +40,10 @@ shed-client.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+drover-checks = { workspace = true, features = ["test-support"] }
+drover-lanes = { workspace = true, features = ["test-support"] }
+drover-mirrors = { workspace = true, features = ["test-support"] }
+drover-queue = { workspace = true, features = ["test-support"] }
+drover-ratchet = { workspace = true, features = ["test-support"] }
+drover-store = { workspace = true, features = ["test-support"] }
 shed-client = { workspace = true, features = ["fake"] }

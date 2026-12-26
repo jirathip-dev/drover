@@ -3,7 +3,7 @@
 How a queued issue becomes a merge. `staging` stands for the repo's integration branch. The word in brackets is the
 stage that `drover queue ls` and `drover waiting` show.
 
-<!-- workflow diagram: generated from crates/core/src/workflow.rs, do not edit -->
+<!-- workflow diagram: generated from crates/queue/src/workflow.rs, do not edit -->
 ```mermaid
 flowchart TD
     Queued["Queued<br/>(queued)"]
@@ -170,7 +170,7 @@ A merged commit gets its own result only when someone checks that exact commit, 
 
 ## Changing this page
 
-The first diagram is generated from the table in `crates/core/src/workflow.rs`. A test compares that table with what
+The first diagram is generated from the table in `crates/queue/src/workflow.rs`. A test compares that table with what
 `flow::decide` really does and fails when either one has a move the other lacks. After changing the table, run:
 
 ```sh

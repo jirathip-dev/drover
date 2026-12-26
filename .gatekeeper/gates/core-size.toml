@@ -1,0 +1,5 @@
+about = "crates/core stays at 60,500 lines of Rust or fewer, tests included (#336)"
+fix = "put the new code or its tests in the crate that owns the feature (listed in .drover/docs.md), or move something out of core; raising the limit is the owner's decision"
+budget_secs = 5
+run = "ci/core-size.sh crates/core 60500"
+paths = ["crates/core/**", "ci/core-size.sh"]

@@ -1,5 +1,5 @@
 use super::{set_pr_head, sh_git, temp_dir, test_repo_cfg};
-use crate::check_runner::{RunnerConfig, RunnerName};
+use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{GitWorktreeManager, WorktreeManager};
@@ -154,7 +154,7 @@ guard = \"pr\"
 paths = [\"**\"]
 ";
         (self.measure == Measure::Fake).then(|| -> Box<dyn Lab> {
-            Box::new(crate::ratchet::check::tests::FakeLab {
+            Box::new(drover_ratchet::test_support::FakeLab {
                 recipes: [("speed-build".to_string(), recipe.to_string())].into(),
                 values: BTreeMap::new(),
                 changed: vec!["a.rs".into()],
