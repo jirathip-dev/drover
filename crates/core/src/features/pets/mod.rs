@@ -37,10 +37,10 @@ const DOWNLOAD: FetchLimits = FetchLimits {
 
 static BUILT_IN: LazyLock<Vec<Stored>> = LazyLock::new(|| {
     let pictures: [(&str, &str, &'static [u8]); 4] = [
-        ("horse", "Horse", include_bytes!("../pets/horse.png")),
-        ("sheepdog", "Sheepdog", include_bytes!("../pets/sheepdog.png")),
-        ("drop", "Drop", include_bytes!("../pets/drop.png")),
-        ("bunny", "Bunny", include_bytes!("../pets/bunny.png")),
+        ("horse", "Horse", include_bytes!("../../../pets/horse.png")),
+        ("sheepdog", "Sheepdog", include_bytes!("../../../pets/sheepdog.png")),
+        ("drop", "Drop", include_bytes!("../../../pets/drop.png")),
+        ("bunny", "Bunny", include_bytes!("../../../pets/bunny.png")),
     ];
     pictures
         .into_iter()

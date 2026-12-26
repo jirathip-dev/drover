@@ -17,8 +17,8 @@ with a findings note and one promote-or-drop ask. Promote files new issues that 
   `WorkflowState.notes`.
 - Slots: `max_in_flight` per repo, the global `max_heavy` for `heavy = true` repos, and `serial` locks
   (`service.rs`, drive tick).
-- Liveness: `stall_timeout_secs` nudges, then closes, a silent lane (`liveness.rs`). There is no wall-clock cap.
-- `drover clean` already prunes `wip/` branches older than `wip_days` (default 14) that have no open PR (`clean.rs`).
+- Liveness: `stall_timeout_secs` nudges, then closes, a silent lane (`crates/queue/src/liveness.rs`). There is no wall-clock cap.
+- `drover clean` already prunes `wip/` branches older than `wip_days` (default 14) that have no open PR (`crates/core/src/features/clean/`).
 
 ## Decisions
 

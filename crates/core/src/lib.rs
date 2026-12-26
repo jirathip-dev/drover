@@ -1,21 +1,12 @@
-pub mod clean;
-pub mod doctor;
+mod features;
 pub mod host;
-pub mod migrate;
-pub mod needs_you;
 pub mod ops;
-pub mod pets;
-pub mod push;
 pub mod ratchet;
 pub(crate) mod release;
-pub mod self_update;
 pub mod service;
 mod serving;
-pub mod signal;
 pub mod timer;
-pub mod triage;
 pub(crate) mod ui_sync;
-pub mod webhook;
 pub use drover_base::{config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
 pub use drover_checks::{ci_guard, git_push, worktree};
@@ -32,6 +23,7 @@ use drover_ratchet::{hotspots, setup_runner};
 use drover_runners::check_runner;
 pub use drover_store::db;
 use drover_store::{records, service_api};
+pub use features::{clean, doctor, migrate, needs_you, pets, push, self_update, signal, triage, webhook};
 pub use service::DroverService;
 
 /// The commit this binary was built from (`DROVER_BUILD_SHA` at build time, set by the release workflow), or `unknown` for a local build, which `drover self-update` always replaces.

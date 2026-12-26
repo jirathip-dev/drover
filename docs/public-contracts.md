@@ -838,7 +838,7 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 - macOS deletes files in `/tmp` that nothing touched for three days, which a sleeping lane can reach. Housekeeping
   refreshes the timestamps of live lanes' directories, launchers and records.
 
-## [`crates/core/src/needs_you.rs`](../crates/core/src/needs_you.rs)
+## [`crates/core/src/features/needs_you/mod.rs`](../crates/core/src/features/needs_you/mod.rs)
 
 - The answer is `ok` only when every source was read. A failed read is named in `unreadable` and never becomes an
   empty list.
