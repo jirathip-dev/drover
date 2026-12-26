@@ -4860,8 +4860,9 @@ impl DroverService {
 
 #[cfg(any(test, feature = "test-support"))]
 impl DroverService {
-    /// Backdates `lane`'s stall watch timestamp by `secs` seconds for deterministic stall tests.
+    /// Backdates `lane`'s stall watch by `secs` seconds, after any job spawn in progress has recorded that watch.
     pub fn backdate_lane_watch_for_test(&self, lane: &str, secs: i64) -> Result<()> {
+        let _lane_guard = self.lock_job_lanes();
         self.with_store(|s| s.lane_watch_backdate(lane, secs))
     }
 

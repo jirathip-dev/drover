@@ -270,6 +270,33 @@ fn backdate_job(svc: &DroverService, lane: &str, secs: i64) -> Result<()> {
     svc.with_store_ro(|s| s.lane_watch_backdate(lane, secs))?
 }
 
+#[test]
+fn backdating_a_job_lane_waits_for_the_spawn_that_records_its_watch() -> Result<()> {
+    let (svc, _, _) = demo_service(three_jobs(1))?;
+    let lane = "drv-demo-job-audit";
+    let svc = &svc;
+    std::thread::scope(|scope| -> Result<()> {
+        let spawning = svc.lock_job_lanes();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let backdate = scope.spawn(move || -> Result<()> {
+            svc.backdate_lane_watch_for_test(lane, 400)?;
+            Ok(done_tx.send(())?)
+        });
+        assert_eq!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        svc.with_store(|s| s.lane_watch_observe_job(lane, "spawned", 1000))?;
+        drop(spawning);
+        backdate
+            .join()
+            .map_err(|_| anyhow::anyhow!("backdate thread panicked"))?
+    })?;
+    let watch = svc.with_store(|s| s.lane_watch_observe_job(lane, "spawned", 1000))?;
+    assert_eq!(watch.changed_at, 600);
+    Ok(())
+}
+
 fn assert_no_lane_ended(svc: &DroverService) -> Result<()> {
     assert_eq!(lane_ended_events(svc)?, Vec::<serde_json::Value>::new());
     Ok(())
