@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::db::StoreAccess;
+use crate::disk::usage::DiskUsage;
 use crate::model::{IssueStage, LaneInfo};
-use crate::ops::{self, DiskUsage};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime};
 pub(crate) mod evict;
 mod locks;
 mod outputs;
+pub(crate) mod report;
+pub(crate) mod usage;
 pub(crate) use locks::checkout_locks;
 use locks::Held;
 
@@ -93,7 +95,7 @@ impl Inventory {
     }
 
     pub(crate) fn in_use(&self, wt: &Path, name: &str) -> bool {
-        if ops::is_live_cwd(&self.protected, wt) {
+        if crate::worktree::hold::is_live_cwd(&self.protected, wt) {
             return true;
         }
         let Some(issue) = issue_number(name) else { return false };
@@ -102,11 +104,12 @@ impl Inventory {
         } else {
             format!("issue-{issue}-ratchet-base")
         };
-        ops::is_live_cwd(&self.protected, &wt.with_file_name(sibling))
+        crate::worktree::hold::is_live_cwd(&self.protected, &wt.with_file_name(sibling))
     }
 
     pub(crate) fn hold(&self, bare: &Path, wt: &Path) -> Option<String> {
-        registration(bare, wt).or_else(|| crate::clean::worktree_hold(wt, self.merged.get(wt).map(String::as_str)))
+        registration(bare, wt)
+            .or_else(|| crate::worktree::hold::worktree_hold(wt, self.merged.get(wt).map(String::as_str)))
     }
 }
 
@@ -114,7 +117,7 @@ fn registration(bare: &Path, wt: &Path) -> Option<String> {
     if !real_dir(bare) || !matches!(crate::worktree::broken_checkout(wt, bare), Ok(false)) {
         return Some("unverified worktree registration".into());
     }
-    let settled = ops::worktree_gitdir(wt).is_some_and(|admin| {
+    let settled = crate::worktree::hold::worktree_gitdir(wt).is_some_and(|admin| {
         ["locked", "index.lock"]
             .iter()
             .all(|name| matches!(admin.join(name).try_exists(), Ok(false)))
@@ -138,7 +141,9 @@ pub(crate) fn maintain(
     actor: &str,
     lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
 ) -> Pressure {
-    maintain_with(cfg, store, actor, lanes, || ops::disk_usage(&cfg.work_dir))
+    maintain_with(cfg, store, actor, lanes, || {
+        crate::disk::usage::disk_usage(&cfg.work_dir)
+    })
 }
 
 pub(crate) fn maintain_with(

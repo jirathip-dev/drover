@@ -1,3 +1,5 @@
+pub mod bundling;
+
 use crate::host::{civil_date, days_from_civil, RepoHost};
 use crate::model::{claim_wait_reason, AskRecord, HostIssue, HostPr, LaneInfo, QueueEntry};
 use crate::records::bundle::Member;

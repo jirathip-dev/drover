@@ -8,11 +8,11 @@ use super::{
 use crate::check_runner::Runner;
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
+use crate::drive::slot::Slot;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, RunningCheck};
 use crate::process::{is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
-use crate::service::ci::Slot;
 use anyhow::{ensure, Result};
 use serde_json::json;
 use std::fs::File;
@@ -281,7 +281,7 @@ pub(crate) struct Watch<'a> {
 
 pub(super) fn finishes(entry: &QueueEntry, head: &str, base: &str, body: &str) -> bool {
     let pass = entry.workflow.remote_pass.as_ref();
-    pass.is_some_and(|p| p.head == head && p.base == base && p.body_digest == super::pr_body::digest(body))
+    pass.is_some_and(|p| p.head == head && p.base == base && p.body_digest == crate::check_runner::digest(body))
 }
 
 fn with_ratchet(outcome: &Outcome, tail: String) -> (bool, String) {
@@ -766,7 +766,7 @@ impl Check {
             head: self.head.clone(),
             branch: self.branch.clone(),
             base: cfg.integration.clone(),
-            body_digest: super::pr_body::digest(&self.body),
+            body_digest: crate::check_runner::digest(&self.body),
             retried_unchanged: false,
             refused: self.refused.clone(),
         };

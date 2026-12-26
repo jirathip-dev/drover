@@ -1827,7 +1827,10 @@ fn lane_blocks_worktree_repair_truth_table() {
         (mk("other", 8, "/other", "working"), wt, false),
     ];
     for (lane, path, want) in cases {
-        assert_eq!(super::lane_blocks_worktree_repair(&lane, "demo", 7, path), want);
+        assert_eq!(
+            crate::worktree::manager::lane_blocks_worktree_repair(&lane, "demo", 7, path),
+            want
+        );
     }
 }
 

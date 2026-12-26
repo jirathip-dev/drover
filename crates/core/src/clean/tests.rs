@@ -1,4 +1,4 @@
-use super::{branch_prunable, lane_prunable, worktree_hold, WIP_STALE_DAYS};
+use super::{branch_prunable, lane_prunable, WIP_STALE_DAYS};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::GitWorktreeManager;
@@ -6,6 +6,7 @@ use crate::host::fake::FakeHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
+use crate::worktree::hold::worktree_hold;
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

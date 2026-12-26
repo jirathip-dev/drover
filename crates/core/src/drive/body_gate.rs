@@ -244,7 +244,7 @@ impl Early<'_> {
         cwd: &Path,
         body: &str,
     ) -> Result<Option<String>> {
-        let body_digest = pr_body::digest(body);
+        let body_digest = crate::check_runner::digest(body);
         let known = entry.workflow.body_gate.as_ref().filter(|g| g.pr == pr.number);
         if let Some(failure) = known
             .and_then(|g| g.failed.as_ref())

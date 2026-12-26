@@ -2,8 +2,9 @@ use crate::config::RepoConfig;
 use crate::git::git_with_auth;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
-use crate::ops::{claude_worktree_is_live, claude_worktrees, is_live_cwd, prune_git_worktrees, remove_worktree_dir};
+use crate::ops::{claude_worktree_is_live, claude_worktrees, remove_worktree_dir};
 use crate::service::DroverService;
+use crate::worktree::hold::{git, is_live_cwd, prune_git_worktrees, worktree_hold};
 use crate::worktree::{push_delete, FETCH_BRANCHES};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -106,54 +107,6 @@ fn branch_issue(branch: &str) -> Option<u64> {
 fn unqueued_issue(repo: &str, branch: &str, entries: &[QueueEntry]) -> Option<u64> {
     let n = branch_issue(branch)?;
     (!entries.iter().any(|e| e.repo == repo && e.issue == n)).then_some(n)
-}
-
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    crate::git::raw(dir, args).ok()
-}
-
-pub(crate) fn worktree_hold(wt: &Path, merged_head: Option<&str>) -> Option<String> {
-    let Some(status) = git(
-        wt,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ],
-    ) else {
-        return Some("not a readable git worktree".into());
-    };
-    if !status.trim().is_empty() {
-        return Some("uncommitted changes".into());
-    }
-    let Some(tagged) = git(wt, &["--no-optional-locks", "ls-files", "-v", "-z"]) else {
-        return Some("unreadable index, so could not check hidden edits".into());
-    };
-    if tagged
-        .split('\0')
-        .filter_map(|entry| entry.chars().next())
-        .any(|tag| tag == 'S' || tag.is_ascii_lowercase())
-    {
-        return Some("tracked files marked assume-unchanged or skip-worktree may hide uncommitted edits".into());
-    }
-    if git(wt, &["remote", "get-url", "origin"]).is_none() {
-        return Some("no `origin` remote, so could not check unpushed commits".into());
-    }
-    let Some(unpushed) = git(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"])
-        .and_then(|n| n.trim().parse::<u64>().ok())
-    else {
-        return Some("unreadable history, so could not check unpushed commits".into());
-    };
-    if unpushed == 0 {
-        return None;
-    }
-    let head = git(wt, &["rev-parse", "HEAD"]).map(|h| h.trim().to_string());
-    if merged_head.is_some_and(|m| !m.is_empty() && head.as_deref() == Some(m)) {
-        return None;
-    }
-    Some(format!("{unpushed} commit(s) not on origin"))
 }
 
 fn unmerged_hold(bare: &Path, branch: &str, integration: &str) -> Option<String> {

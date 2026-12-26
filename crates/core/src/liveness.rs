@@ -1,8 +1,9 @@
 use crate::cloud::close::Closing;
+use crate::config::RepoConfig;
 use crate::db::{LaneWatch, PendingDriveAsk, StoreAccess};
 use crate::drive::DriveReport;
 use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, StallRetry, PARK_OPTION};
-use crate::shed::{provider_of, LaneRunner};
+use crate::shed::{close_paused_lane, provider_of, LaneRunner};
 use anyhow::Result;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -385,6 +386,48 @@ pub(crate) fn watch_lanes(
         w.check_stall(entry, &lane, report, opened_asks)?;
     }
     Ok(())
+}
+
+pub(crate) fn format_job_tail(cfg: Option<&RepoConfig>, raw_tail: &str) -> String {
+    let scrubbed = cfg.map_or_else(|| raw_tail.to_string(), |r| r.scrub(raw_tail));
+    let trimmed = scrubbed.trim();
+    let skip = trimmed.chars().count().saturating_sub(1200);
+    trimmed.chars().skip(skip).collect()
+}
+
+pub(crate) fn finish_job_lane(
+    cfg: Option<&RepoConfig>,
+    lanes: &dyn LaneRunner,
+    store: StoreAccess<'_>,
+    lane: &LaneInfo,
+    actor: &str,
+) -> Result<bool> {
+    let repo = lane.repo.as_deref().unwrap_or("drover");
+    let raw = lanes.read_lane(&lane.name, 120).unwrap_or_default();
+    if cfg.is_some_and(|r| r.paused) {
+        if !close_paused_lane(lanes, repo, lane).is_ok_and(|closed| closed.is_some()) {
+            return Ok(false);
+        }
+    } else if lanes.close_lane(&lane.name).is_err() {
+        return Ok(false);
+    }
+    let tail = format_job_tail(cfg, &raw);
+    store.with(|s| {
+        s.append_event(
+            repo,
+            None,
+            "lane-ended",
+            actor,
+            &json!({
+                "lane": lane.name,
+                "job": lane.role,
+                "state": lane.state,
+                "exit": lane.exit,
+                "tail": tail,
+            }),
+        )
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]

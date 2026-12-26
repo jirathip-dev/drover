@@ -2263,7 +2263,7 @@ fn main() -> Result<()> {
                 } => {
                     let text = std::fs::read_to_string(&spec).with_context(|| format!("--spec {}", spec.display()))?;
                     let lane = managed_lane();
-                    let ask = drover_core::bundle::BundleAsk {
+                    let ask = drover_core::triage::bundling::BundleAsk {
                         repo: &repo,
                         issues: &issues,
                         title: &title,

@@ -26,285 +26,13 @@ use crate::records::pr_match::{default_impl_branch, match_pr_for_issue, pr_links
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::{Fleet, SpikeCtx};
-use crate::worktree::{
-    branch_facts, ensure_job_worktree, prepare_issue, resolve::Prepared, run_check_command, update_branch,
-    update_prepared, BranchFacts, Change, UpdateOutcome,
-};
+pub use crate::worktree::manager::GitWorktreeManager;
+pub use crate::worktree::manager::WorktreeManager;
+use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-
-pub trait WorktreeManager: Send + Sync {
-    fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
-
-    fn prepare_for_lane(
-        &self,
-        repo_name: &str,
-        cfg: &RepoConfig,
-        issue: u64,
-        branch: &str,
-        _lanes: &dyn LaneRunner,
-    ) -> Result<(PathBuf, Option<PathBuf>)> {
-        self.prepare(repo_name, cfg, issue, branch).map(|cwd| (cwd, None))
-    }
-    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)>;
-
-    fn run_checks_limited(
-        &self,
-        cwd: &Path,
-        check_cmd: &str,
-        env: &BTreeMap<String, String>,
-        _lease: Option<&std::fs::File>,
-        _limit: Option<std::time::Duration>,
-    ) -> Result<(bool, String)> {
-        self.run_checks(cwd, check_cmd, env)
-    }
-
-    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
-
-    fn branch_facts(
-        &self,
-        _repo_name: &str,
-        _cfg: &RepoConfig,
-        _heads: &[String],
-    ) -> Result<HashMap<String, BranchFacts>> {
-        Ok(HashMap::new())
-    }
-
-    fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
-        false
-    }
-
-    fn conflicts_with_integration(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn changed_lines(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<Option<usize>> {
-        Ok(None)
-    }
-
-    fn law_list_change(
-        &self,
-        _repo_name: &str,
-        _cfg: &RepoConfig,
-        _head: &str,
-    ) -> Result<Option<crate::ratchet::invariants::LawListChange>> {
-        Ok(None)
-    }
-
-    fn ratchet_lab(
-        &self,
-        _cfg: &RepoConfig,
-        _cwd: &Path,
-        _fixed_bugs: BTreeSet<u64>,
-    ) -> Option<Box<dyn crate::ratchet::check::Lab>> {
-        None
-    }
-
-    fn update(
-        &self,
-        _repo_name: &str,
-        _cfg: &RepoConfig,
-        _issue: u64,
-        _branch: &str,
-        _head: &str,
-    ) -> Result<UpdateOutcome> {
-        Ok(UpdateOutcome::UpToDate)
-    }
-
-    fn update_prepared(
-        &self,
-        repo_name: &str,
-        cfg: &RepoConfig,
-        issue: u64,
-        update: &Prepared<'_>,
-    ) -> Result<UpdateOutcome> {
-        self.update(repo_name, cfg, issue, update.branch, update.head)
-    }
-
-    fn remote_head(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn batch_tree(&self) -> Option<&dyn batch::BatchTree> {
-        None
-    }
-
-    fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
-        None
-    }
-
-    fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn checked_out_head(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn checked_out_branch(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn is_dirty(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<bool>> {
-        Ok(None)
-    }
-}
-
-pub struct GitWorktreeManager {
-    pub work_dir: PathBuf,
-}
-
-fn lane_blocks_worktree_repair(lane: &LaneInfo, repo_name: &str, issue: u64, wt: &Path) -> bool {
-    let same_issue = lane.repo.as_deref() == Some(repo_name) && lane.issue == Some(issue);
-    let inside = !lane.cwd.is_empty() && crate::process::path_eq_or_inside(Path::new(&lane.cwd), wt);
-    (same_issue || inside) && !crate::shed::is_reapable_lane_state(&lane.state)
-}
-
-impl WorktreeManager for GitWorktreeManager {
-    fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf> {
-        let (paths, _) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |_, change| {
-            anyhow::ensure!(change != Change::Repair, "worktree repair requires a live lane check");
-            Ok(())
-        })?;
-        Ok(paths.worktree)
-    }
-
-    fn prepare_for_lane(
-        &self,
-        repo_name: &str,
-        cfg: &RepoConfig,
-        issue: u64,
-        branch: &str,
-        lanes: &dyn LaneRunner,
-    ) -> Result<(PathBuf, Option<PathBuf>)> {
-        let (paths, saved) = prepare_issue(&self.work_dir, repo_name, cfg, issue, branch, |wt, change| {
-            let what = match change {
-                Change::Repair => "repair",
-                Change::Move => "move",
-                Change::Create => "creation",
-            };
-            for lane in lanes.list_lanes(None)? {
-                if lane_blocks_worktree_repair(&lane, repo_name, issue, wt) {
-                    anyhow::bail!("worktree {what} deferred while {} is active", lane.name);
-                }
-            }
-            Ok(())
-        })?;
-        Ok((paths.worktree, saved))
-    }
-
-    fn batch_tree(&self) -> Option<&dyn batch::BatchTree> {
-        Some(self)
-    }
-
-    fn issue_worktree(&self, repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
-        Some(self.work_dir.join(repo_name).join(format!("issue-{issue}")))
-    }
-
-    fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        run_check_command(cwd, check_cmd, env)
-    }
-
-    fn run_checks_limited(
-        &self,
-        cwd: &Path,
-        check_cmd: &str,
-        env: &BTreeMap<String, String>,
-        lease: Option<&std::fs::File>,
-        limit: Option<std::time::Duration>,
-    ) -> Result<(bool, String)> {
-        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, limit)
-    }
-
-    fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
-        Ok(ensure_job_worktree(&self.work_dir, repo_name, cfg, job)?.worktree)
-    }
-
-    fn branch_facts(
-        &self,
-        repo_name: &str,
-        cfg: &RepoConfig,
-        heads: &[String],
-    ) -> Result<HashMap<String, BranchFacts>> {
-        branch_facts(&self.work_dir, repo_name, cfg, heads)
-    }
-
-    fn heads_merge_cleanly(&self, repo_name: &str, earlier: &str, later: &str) -> bool {
-        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, earlier, later)
-    }
-
-    fn conflicts_with_integration(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<bool> {
-        crate::worktree::conflicts_with_integration(&self.work_dir, repo_name, cfg, head)
-    }
-
-    fn changed_lines(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<usize>> {
-        crate::worktree::changed_lines(&self.work_dir, repo_name, cfg, head).map(Some)
-    }
-
-    fn law_list_change(
-        &self,
-        repo_name: &str,
-        cfg: &RepoConfig,
-        head: &str,
-    ) -> Result<Option<crate::ratchet::invariants::LawListChange>> {
-        crate::worktree::law_list_change(&self.work_dir, repo_name, cfg, head)
-    }
-
-    fn ratchet_lab(
-        &self,
-        cfg: &RepoConfig,
-        cwd: &Path,
-        fixed_bugs: BTreeSet<u64>,
-    ) -> Option<Box<dyn crate::ratchet::check::Lab>> {
-        Some(Box::new(
-            crate::ratchet::lab::GitLab::new(
-                cwd,
-                &cfg.integration,
-                cfg.ratchet_measure_max_minutes,
-                cfg.ratchet_check_max_minutes,
-            )
-            .with_fixed_bugs(fixed_bugs),
-        ))
-    }
-
-    fn update(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str, head: &str) -> Result<UpdateOutcome> {
-        let cwd = self.prepare(repo_name, cfg, issue, branch)?;
-        update_branch(cfg, &cwd, branch, head)
-    }
-
-    fn update_prepared(
-        &self,
-        _repo_name: &str,
-        cfg: &RepoConfig,
-        _issue: u64,
-        update: &Prepared<'_>,
-    ) -> Result<UpdateOutcome> {
-        update_prepared(cfg, update)
-    }
-
-    fn remote_head(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
-        crate::worktree::remote_head(&self.work_dir, repo_name, cfg, branch)
-    }
-
-    fn delete_branch(&self, repo_name: &str, cfg: &RepoConfig, branch: &str) -> Result<()> {
-        crate::worktree::delete_remote_branch(&self.work_dir, repo_name, cfg, branch)
-    }
-
-    fn checked_out_head(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
-        crate::worktree::checked_out_head(cfg, cwd).map(Some)
-    }
-
-    fn checked_out_branch(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
-        let name = crate::git::git_with_auth(cfg, &["branch", "--show-current"], Some(cwd))?;
-        Ok(Some(name.trim().to_owned()))
-    }
-
-    fn is_dirty(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<bool>> {
-        crate::worktree::is_dirty(cfg, cwd).map(Some)
-    }
-}
 
 fn is_pr_tracked_by_other(issue: u64, pr: &HostPr, entries: &[QueueEntry]) -> bool {
     entries.iter().any(|e| {
@@ -494,7 +222,7 @@ pub(crate) struct LaneCtx<'a> {
     policy_file: Option<&'a Path>,
     pub(crate) store: StoreAccess<'a>,
     accounts: LaneAccounts<'a>,
-    slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
+    slots: Option<std::sync::Arc<crate::drive::slot::Slot>>,
     cloud: bool,
     trusted_authors: &'a [String],
 }
@@ -2604,7 +2332,7 @@ fn paused_entries(
     let tracked: HashSet<_> = entries.iter().filter_map(|e| e.lane.as_deref()).collect();
     for (&name, &lane) in &idle {
         if lane.issue == Some(0) {
-            crate::ops::finish_job_lane(Some(cfg), lanes, store, lane, actor)?;
+            crate::liveness::finish_job_lane(Some(cfg), lanes, store, lane, actor)?;
         } else if !tracked.contains(name) {
             let closed = match close_paused_lane(lanes, repo, lane) {
                 Err(_) if lane.cloud => None,
@@ -2641,7 +2369,7 @@ pub(crate) struct DriveTurn {
     pub(crate) background: bool,
     pub(crate) checking: Vec<checks::Reservation>,
     pub(crate) offers: Offers,
-    pub(crate) slots: Option<std::sync::Arc<crate::service::ci::Slot>>,
+    pub(crate) slots: Option<std::sync::Arc<crate::drive::slot::Slot>>,
     pub(crate) cloud: bool,
     cloud_miss: Option<Miss>,
     pub(crate) retry_cursor: Option<u64>,
@@ -4529,6 +4257,7 @@ mod landing;
 mod lane_push;
 mod pr_body;
 mod remote;
+pub(crate) mod slot;
 pub(crate) mod stuck_merge;
 pub(crate) use crate::needs::GATE_DIR as GATE_PR_BODY_DIR;
 pub(crate) mod repair;

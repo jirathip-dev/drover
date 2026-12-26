@@ -179,7 +179,7 @@ fn is_bug(issue: &HostIssue) -> bool {
         .any(|l| BUG_LABELS.iter().any(|b| l.eq_ignore_ascii_case(b)))
 }
 
-fn is_open(issue: &HostIssue) -> bool {
+pub(crate) fn is_open(issue: &HostIssue) -> bool {
     issue.state.eq_ignore_ascii_case("open")
 }
 

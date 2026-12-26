@@ -335,7 +335,7 @@ pub struct DroverService {
     drive_lock: Option<PathBuf>,
     maintenance: maintenance::Periodic,
     heavy_bypass_told: AtomicBool,
-    ci: Arc<ci::Slot>,
+    ci: Arc<crate::drive::slot::Slot>,
     update: Mutex<update::Phase>,
     runner_error: Mutex<Option<String>>,
     kick_hook: RwLock<Option<KickHook>>,
@@ -395,7 +395,7 @@ impl DroverService {
             worktrees,
             host_factory,
             Some(drive_lock_path(&config_state_db)),
-            ci::Slot::new(Some(&config_state_db)),
+            crate::drive::slot::Slot::new(Some(&config_state_db)),
             Some(ratchet_lock_path(&config_state_db)),
             job_locks_root,
         ))
@@ -410,7 +410,7 @@ impl DroverService {
     ) -> Self {
         let read_store_path = store.path();
         let ratchet_lock = read_store_path.as_deref().map(ratchet_lock_path);
-        let ci = ci::Slot::new(read_store_path.as_deref());
+        let ci = crate::drive::slot::Slot::new(read_store_path.as_deref());
         let job_locks_root = if config.work_dir == Config::default().work_dir {
             read_store_path.as_deref().map(|p| p.with_extension("job-locks"))
         } else {
@@ -440,7 +440,7 @@ impl DroverService {
         worktrees: Arc<dyn WorktreeManager>,
         host_factory: HostFactory,
         drive_lock: Option<PathBuf>,
-        ci: ci::Slot,
+        ci: crate::drive::slot::Slot,
         ratchet_lock: Option<PathBuf>,
         job_locks_root: Option<PathBuf>,
     ) -> Self {
@@ -1283,7 +1283,7 @@ impl DroverService {
 
     pub fn queue_remove(&self, repo: &str, issue: u64, actor: &str) -> Result<bool> {
         self.with_store_projected(|s| {
-            crate::bundle::refuse_removal(repo, issue, &s.bundle_members(repo, issue)?)?;
+            crate::triage::bundling::refuse_removal(repo, issue, &s.bundle_members(repo, issue)?)?;
             let (removed, event) = s.queue_remove_with_event(repo, issue, actor)?;
             let delta = removed.then(|| ProjectionDelta::QueueRemoved {
                 repo: repo.to_string(),
@@ -2639,7 +2639,9 @@ impl DroverService {
             return Err(e);
         }
         rep.removed_caches = pressure.removed;
-        rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || crate::ops::disk_usage(&cfg_all.work_dir));
+        rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || {
+            crate::disk::usage::disk_usage(&cfg_all.work_dir)
+        });
         rep.harvested_job_lanes = harvested;
         rep.removed_lane_tmp = lane_tmp.removed;
         rep.held.extend(lane_tmp.held);
@@ -2675,7 +2677,7 @@ impl DroverService {
             let _claim =
                 self.try_claim_job_worktree_eviction(&repo, &dir, &c.path, &mut pass.job_cwds, &mut pass.job_gen)?;
             during(&c.path);
-            Some(crate::clean::worktree_hold(&c.path, None).map_or_else(|| c.discard(trash), Verdict::Held))
+            Some(crate::worktree::hold::worktree_hold(&c.path, None).map_or_else(|| c.discard(trash), Verdict::Held))
         };
         let claimed = batch.iter().take(jobs);
         claimed.map(|c| evict_job(c).unwrap_or(Verdict::InUse)).collect()
@@ -2778,7 +2780,7 @@ impl DroverService {
                 if crate::ops::claude_worktree_is_live(root, base, path, &inventory.protected, now) {
                     return Ok(Verdict::InUse);
                 }
-                crate::clean::worktree_hold(path, None)
+                crate::worktree::hold::worktree_hold(path, None)
             }
             Eviction::Orphan(n) if inventory.active.contains(&(repo.to_string(), *n)) => return Ok(Verdict::InUse),
             Eviction::Budget | Eviction::Job | Eviction::Orphan(_) => inventory.hold(base, path),
@@ -2808,7 +2810,7 @@ impl DroverService {
                     .collect();
                 *known_gen = gen_now;
             }
-            if crate::ops::is_live_cwd(live_shed_cwds, wt_path) {
+            if crate::worktree::hold::is_live_cwd(live_shed_cwds, wt_path) {
                 return None;
             }
             let mut state = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2849,7 +2851,7 @@ impl DroverService {
                     .map(|l| PathBuf::from(l.cwd))
                     .collect();
                 *known_gen = self.job_lane_gen.load(Ordering::Acquire);
-                if crate::ops::is_live_cwd(live_shed_cwds, wt_path) {
+                if crate::worktree::hold::is_live_cwd(live_shed_cwds, wt_path) {
                     return None;
                 }
             }

@@ -1,4 +1,5 @@
 use super::DriveReport;
+use crate::check_runner::digest;
 use crate::db::StoreAccess;
 use crate::git_push::{folder_stays_inside, is_plain_inside};
 use crate::host::RepoHost;
@@ -18,14 +19,6 @@ pub(crate) struct LaneBody {
     /// The worktree-relative file it came from.
     pub source: &'static str,
     pub body: String,
-}
-
-pub(super) fn digest(body: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(body.trim().as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 pub(super) fn status(

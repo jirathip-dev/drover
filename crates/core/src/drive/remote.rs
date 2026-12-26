@@ -152,7 +152,7 @@ enum Seen {
 }
 
 impl Seen {
-    fn of(outcome: &Value) -> Result<Self> {
+    pub(crate) fn of(outcome: &Value) -> Result<Self> {
         if outcome == "over-budget" {
             return Ok(Self::Red);
         }
@@ -243,7 +243,7 @@ impl Remote<'_> {
                 machine,
                 head: self.check.head.clone(),
                 base: self.cfg.integration.clone(),
-                body_digest: super::pr_body::digest(&self.check.body),
+                body_digest: crate::check_runner::digest(&self.check.body),
                 passed: judged.passed,
                 here,
                 left: if red { Vec::new() } else { judged.left },

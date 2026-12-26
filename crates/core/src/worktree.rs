@@ -1,3 +1,6 @@
+pub(crate) mod batch_tree;
+pub(crate) mod hold;
+pub(crate) mod manager;
 pub(crate) mod resolve;
 #[cfg(all(test, unix))]
 mod tests;

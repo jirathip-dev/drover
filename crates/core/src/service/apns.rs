@@ -216,7 +216,7 @@ impl Pusher {
             }
             queue.lanes
         };
-        let disk = crate::ops::disk_usage(&cfg.work_dir);
+        let disk = crate::disk::usage::disk_usage(&cfg.work_dir);
         Ok(Counters {
             open_asks: count(open_asks),
             active_lanes,

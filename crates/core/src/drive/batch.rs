@@ -1,10 +1,9 @@
 mod form;
 mod land;
-mod tree;
 
 use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
+pub(crate) use crate::worktree::batch_tree::{BatchTree, CheckRun, DIR};
 pub(crate) use form::Pool;
-pub(crate) use tree::{BatchTree, DIR};
 
 use super::checks::{gate_invocation, record_failure, Reservation, Work};
 use super::fix_check::Report;
@@ -155,13 +154,6 @@ impl Verdict {
             Self::LeftOut(_) => "left PRs out",
         }
     }
-}
-
-/// How one check command ended. `code` is `None` when a signal killed it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckRun {
-    pub code: Option<i32>,
-    pub tail: String,
 }
 
 const HOST_FAULTS: [&str; 5] = [

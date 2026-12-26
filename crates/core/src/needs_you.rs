@@ -249,7 +249,7 @@ impl Answer<'_> {
             return;
         };
         let wait = blocked.iter().find_map(|e| e.waiting.clone());
-        if crate::disk::settle(self.cfg, wait, || crate::ops::disk_usage(&self.cfg.work_dir)).is_none() {
+        if crate::disk::settle(self.cfg, wait, || crate::disk::usage::disk_usage(&self.cfg.work_dir)).is_none() {
             return;
         }
         let since = self.svc.with_read_store(Store::disk_block_since);

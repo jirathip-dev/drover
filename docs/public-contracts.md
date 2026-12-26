@@ -177,7 +177,7 @@ brand-new ask was inserted.
   proven safe aborts the whole batch and the pass, whatever the directory order, and the count of earlier
   removals is kept.
 
-## [`crates/core/src/drive.rs`](../crates/core/src/drive.rs)
+## [`crates/core/src/worktree/manager.rs`](../crates/core/src/worktree/manager.rs)
 
 - `WorktreeManager::prepare_for_lane` — A drive must check for live users before recovering a broken checkout. Return any recovery path.
 

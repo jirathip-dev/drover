@@ -1,5 +1,4 @@
-use super::super::GitWorktreeManager;
-use super::CheckRun;
+use super::manager::GitWorktreeManager;
 use crate::config::RepoConfig;
 use crate::git::git_with_auth;
 use crate::worktree::{
@@ -10,6 +9,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) const DIR: &str = "batch";
+
+/// How one check command ended. `code` is `None` when a signal killed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    pub code: Option<i32>,
+    pub tail: String,
+}
 
 /// Builds, checks and pushes the combined tree of a batch in a scratch worktree.
 pub trait BatchTree {

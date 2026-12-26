@@ -1,6 +1,6 @@
 use super::{disposable, issue_number, only_ignored, real_dir, registration, relative, Inventory};
 use crate::git;
-use crate::ops::{self, HeldWorktree, HousekeepReport, StopReason};
+use crate::ops::{HeldWorktree, HousekeepReport, StopReason};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -118,7 +118,9 @@ pub(crate) fn outputs(base: &Path, wt: &Path) -> Vec<(u64, Candidate)> {
         .chain(nested)
         .filter(|p| p.join(".cargo-lock").symlink_metadata().is_ok_and(|m| m.is_file()))
         .filter_map(|profile| {
-            let newest = cargo_dirs(&profile).map(|dir| ops::mtime_secs(&dir)).max()?;
+            let newest = cargo_dirs(&profile)
+                .map(|dir| crate::disk::usage::mtime_secs(&dir))
+                .max()?;
             let candidate = Candidate {
                 base: base.to_path_buf(),
                 path: wt.to_path_buf(),
@@ -133,7 +135,7 @@ impl Candidate {
     fn hold(&self, inventory: &Inventory, now: SystemTime) -> Option<String> {
         match &self.kind {
             Eviction::Output(profile) => cargo_dirs(profile)
-                .any(|dir| ops::has_recent_mtime(&dir, now, super::IDLE.as_secs()) != Some(false))
+                .any(|dir| crate::disk::usage::has_recent_mtime(&dir, now, super::IDLE.as_secs()) != Some(false))
                 .then(|| "recent build output".into()),
             _ => inventory.hold(&self.base, &self.path),
         }
@@ -141,10 +143,12 @@ impl Candidate {
 
     fn bytes(&self) -> u64 {
         if let Eviction::Output(profile) = &self.kind {
-            return cargo_dirs(profile).map(|dir| ops::dir_size_bytes(&dir)).sum();
+            return cargo_dirs(profile)
+                .map(|dir| crate::disk::usage::dir_size_bytes(&dir))
+                .sum();
         }
-        let har = har_sibling(&self.path).map_or(0, |har| ops::dir_size_bytes(&har));
-        ops::dir_size_bytes(&self.path).saturating_add(har)
+        let har = har_sibling(&self.path).map_or(0, |har| crate::disk::usage::dir_size_bytes(&har));
+        crate::disk::usage::dir_size_bytes(&self.path).saturating_add(har)
     }
 
     pub(crate) fn discard(&self, trash: &mut Trash) -> Verdict {
@@ -172,7 +176,7 @@ impl Candidate {
             return Verdict::held(STUCK);
         };
         drop(fs::remove_file(slot.join(".git")));
-        ops::prune_git_worktrees(&self.base);
+        crate::worktree::hold::prune_git_worktrees(&self.base);
         if let Some(har) = har {
             trash.take(&har);
         }
@@ -282,7 +286,7 @@ impl Sweep<'_, '_> {
             }
             batch.sort_by_key(|candidate| candidate.kind != Eviction::Job);
             if self.run(&batch) > 0 {
-                self.rep.bytes_after = ops::dir_size_bytes(self.root);
+                self.rep.bytes_after = crate::disk::usage::dir_size_bytes(self.root);
             }
         }
     }

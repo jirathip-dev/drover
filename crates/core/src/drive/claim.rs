@@ -23,7 +23,7 @@ pub(super) enum Expiry {
     Hold(String),
 }
 
-fn is_open(pr: &HostPr) -> bool {
+pub(crate) fn is_open(pr: &HostPr) -> bool {
     pr.state.eq_ignore_ascii_case("open")
 }
 

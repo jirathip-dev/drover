@@ -1,6 +1,5 @@
 use super::claims::entry;
 use super::{acted, demo_service, demo_service_with, finish};
-use crate::bundle::BundleAsk;
 use crate::config::{BundleConfig, RepoConfig};
 use crate::drive::WorktreeManager;
 use crate::host::fake::FakeHost;
@@ -8,6 +7,7 @@ use crate::host::RepoHost;
 use crate::model::{BundleLink, IssueStage, QueueEntry};
 use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner};
+use crate::triage::bundling::BundleAsk;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
