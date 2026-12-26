@@ -18,7 +18,7 @@ fn wanted(cfg: &RepoConfig) -> bool {
     cfg.outbound_ci.as_ref().is_some_and(|r| r.enabled && r.publish_checks)
 }
 
-pub(crate) fn landed(cfg: &RepoConfig, host: &dyn RepoHost, target: &PendingMerge) -> Option<SameTree> {
+pub fn landed(cfg: &RepoConfig, host: &dyn RepoHost, target: &PendingMerge) -> Option<SameTree> {
     if !wanted(cfg) || target.base != cfg.integration {
         return None;
     }
@@ -26,7 +26,7 @@ pub(crate) fn landed(cfg: &RepoConfig, host: &dyn RepoHost, target: &PendingMerg
     compare(cfg, target.pr, &target.head, &merge)
 }
 
-pub(crate) fn compare(cfg: &RepoConfig, pr: u64, checked: &str, merge: &str) -> Option<SameTree> {
+pub fn compare(cfg: &RepoConfig, pr: u64, checked: &str, merge: &str) -> Option<SameTree> {
     if !wanted(cfg) || !commit(checked) || !commit(merge) || checked == merge {
         return None;
     }

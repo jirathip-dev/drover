@@ -547,7 +547,7 @@ pub fn check_agent_may_answer(svc: &impl ServiceApi, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_choice(svc: &impl ServiceApi, id: &str, choice: &str) -> Result<()> {
+pub fn check_choice(svc: &impl ServiceApi, id: &str, choice: &str) -> Result<()> {
     let Some(ask) = svc
         .with_read_store(|s| s.get_ask(id))?
         .filter(|a| a.kind == INTAKE_ASK_KIND)

@@ -3,30 +3,20 @@ use super::snapshot::check_snapshot_at;
 use super::worker::{outbound_pass, verified, Evidence};
 use super::*;
 use crate::config::outbound::{Linux, Provider, Route};
-use crate::config::{Config, MirrorConfig, ProviderKind, RepoConfig};
+use crate::config::{Config, RepoConfig};
 use crate::db::outbound::{Check, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
-use crate::db::Store;
-use crate::service::DroverService;
-use anyhow::Context;
+use crate::db::{Store, StoreAccess};
+use crate::host::RepoHost;
+use crate::model::{AskRecord, HostIssue, QueueEntry};
+use crate::service_api::ServiceApi;
+use crate::test_support::{checks, config, gate, mirror, repo, route, tip, Script, Source, FORGE, SHA, VALIDATED_DB};
+use anyhow::{anyhow, bail, Context};
+use drover_base::schedule::Schedule;
 use serde_json::{json, Value};
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
-mod same_tree;
-
-const SHA: &str = "123456789abcdef0123456789abcdef012345678";
 const OTHER: &str = "0000000000000000000000000000000000000001";
-const FORGE: &str = "git@github.com:example/demo.git";
-
-fn route() -> Route {
-    Route {
-        enabled: true,
-        provider: Provider::Github,
-        project: "example/demo".into(),
-        publish_checks: true,
-        linux: None,
-    }
-}
 
 fn github() -> Linux {
     Linux {
@@ -35,61 +25,109 @@ fn github() -> Linux {
     }
 }
 
-fn repo(r: Route) -> Result<RepoConfig> {
-    Ok(RepoConfig {
-        provider: ProviderKind::Anvil,
-        slug: "demo".into(),
-        batch_mirrors: true,
-        integration: "staging".into(),
-        outbound_ci: Some(r),
-        mirror: vec![serde_json::from_value::<MirrorConfig>(
-            json!({"remote_url":FORGE,"branch":"*"}),
-        )?],
-        ..Default::default()
-    })
+struct TestService {
+    store: Mutex<Store>,
+    config: RwLock<Arc<Config>>,
+    schedule: Arc<Schedule>,
 }
 
-fn config(cfg: RepoConfig) -> Config {
-    Config {
-        state_db: VALIDATED_DB.into(),
-        repo: [("demo".into(), cfg)].into(),
-        ..Default::default()
+impl TestService {
+    fn open(config: Config) -> Result<Self> {
+        let store = if config.state_db.as_os_str() == ":memory:" {
+            Store::open_memory()?
+        } else {
+            Store::open(&config.state_db)?
+        };
+        Ok(Self {
+            store: Mutex::new(store),
+            config: RwLock::new(Arc::new(config)),
+            schedule: Arc::default(),
+        })
+    }
+
+    fn replace_config(&self, config: Config) -> Result<()> {
+        *self.config.write().map_err(|_| anyhow!("config lock poisoned"))? = Arc::new(config);
+        Ok(())
     }
 }
 
-const VALIDATED_DB: &str = "/srv/drover/state.db";
+impl ServiceApi for TestService {
+    fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        f(&*self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?)
+    }
+    fn with_read_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        self.with_store(f)
+    }
+    fn store_access(&self) -> StoreAccess<'_> {
+        StoreAccess::Locked(&self.store)
+    }
+    fn read_cfg(&self) -> Result<Arc<Config>> {
+        Ok(Arc::clone(
+            &*self.config.read().map_err(|_| anyhow!("config lock poisoned"))?,
+        ))
+    }
+    fn scheduling_snapshot(&self) -> Result<(Arc<Config>, Arc<Schedule>)> {
+        Ok((self.read_cfg()?, Arc::clone(&self.schedule)))
+    }
+    fn append_event(&self, repo: &str, issue: Option<u64>, kind: &str, actor: &str, data: &Value) -> Result<()> {
+        self.with_store(|s| s.append_event(repo, issue, kind, actor, data).map(drop))
+    }
+    fn host(&self, _: &str) -> Result<Arc<dyn RepoHost>> {
+        bail!("not an outbound call")
+    }
+    fn list_issues(&self, _: &str, _: bool) -> Result<Vec<HostIssue>> {
+        bail!("not an outbound call")
+    }
+    fn create_issue(&self, _: &str, _: &str, _: &str, _: &[String], _: bool, _: &str) -> Result<HostIssue> {
+        bail!("not an outbound call")
+    }
+    fn queue_add(&self, _: &str, _: u64, _: &str) -> Result<QueueEntry> {
+        bail!("not an outbound call")
+    }
+    fn queue_add_front_known(
+        &self,
+        _: &str,
+        _: u64,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &[String],
+        _: &str,
+    ) -> Result<QueueEntry> {
+        bail!("not an outbound call")
+    }
+    fn create_ask(&self, _: &str, _: Option<u64>, _: &str, _: &str, _: &[String], _: &str) -> Result<AskRecord> {
+        bail!("not an outbound call")
+    }
+    fn create_ask_with_state(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &str,
+        _: &str,
+        _: impl FnOnce(&str) -> Value,
+    ) -> Result<AskRecord> {
+        bail!("not an outbound call")
+    }
+    fn announce_ask(&self, _: &AskRecord) {}
+    fn kick(&self, _: Option<&str>, _: &str) {}
+    fn prepare_job_worktree(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
+        bail!("not an outbound call")
+    }
+}
 
-fn open(cfg: Config) -> Result<DroverService> {
-    DroverService::open(Config {
+fn open(cfg: Config) -> Result<TestService> {
+    TestService::open(Config {
         state_db: ":memory:".into(),
         ..cfg
     })
 }
 
-fn service(r: Route) -> Result<DroverService> {
+fn service(r: Route) -> Result<TestService> {
     let cfg = config(repo(r)?);
     cfg.validate()?;
     open(cfg)
-}
-
-fn mirror(s: &DroverService, sha: &str, scan: bool) -> Result<()> {
-    s.append_event(
-        "demo",
-        None,
-        "mirror-pushed",
-        "daemon",
-        &json!({"sha":sha,"remote_url":FORGE,"branch":"staging","leak_check":scan}),
-    )
-}
-
-fn gate(s: &DroverService, sha: &str, ok: bool) -> Result<()> {
-    s.append_event(
-        "demo",
-        Some(1),
-        if ok { "checks-pass" } else { "checks-fail" },
-        "daemon",
-        &json!({"head_sha":sha,"pr":11,"tail":"sensitive data"}),
-    )
 }
 
 fn own(passed: bool) -> Check {
@@ -97,48 +135,6 @@ fn own(passed: bool) -> Check {
         seq: 1,
         passed,
         head: SHA.into(),
-    }
-}
-
-fn checks(sha: &str, state: &str) -> Value {
-    json!([{"repo":"demo","name":"drover/checks","state":state,"sha":sha,"summary":"private text"}])
-}
-
-struct Source<'a>(&'a str, &'a str);
-impl Evidence for Source<'_> {
-    fn head(&self, _: &RepoConfig) -> Option<String> {
-        Some(self.0.into())
-    }
-    fn checks(&self, _: &RepoConfig, sha: &str) -> Result<Value> {
-        Ok(checks(sha, self.1))
-    }
-}
-
-fn tip(sha: &str) -> Value {
-    json!({"ref":"refs/heads/staging","object":{"type":"commit","sha":sha}})
-}
-
-#[derive(Default)]
-struct Script {
-    replies: RefCell<VecDeque<Value>>,
-    posts: RefCell<Vec<(Provider, String, Value)>>,
-}
-
-impl Script {
-    fn new(values: impl IntoIterator<Item = Value>) -> Self {
-        Self {
-            replies: RefCell::new(values.into_iter().collect()),
-            ..Default::default()
-        }
-    }
-}
-
-impl Transport for Script {
-    fn send(&self, provider: Provider, path: &str, body: Option<Value>) -> Result<Value> {
-        if let Some(b) = body {
-            self.posts.borrow_mut().push((provider, path.into(), b));
-        }
-        self.replies.borrow_mut().pop_front().context("no more network replies")
     }
 }
 
@@ -509,7 +505,7 @@ fn each_adapter_validates_its_project_and_acknowledgement() -> Result<()> {
 
 #[test]
 fn a_route_disabled_during_ref_lookup_cannot_send_a_status() -> Result<()> {
-    struct Disable<'a>(&'a DroverService);
+    struct Disable<'a>(&'a TestService);
     impl Transport for Disable<'_> {
         fn send(&self, _: Provider, _: &str, body: Option<Value>) -> Result<Value> {
             assert!(body.is_none());
@@ -524,7 +520,7 @@ fn a_route_disabled_during_ref_lookup_cannot_send_a_status() -> Result<()> {
     mirror(&svc, SHA, true)?;
     outbound_pass(&svc, &Source(SHA, "pass"), &Disable(&svc))?;
     assert!(!svc
-        .recent_events(Some("demo"), 10)?
+        .with_read_store(|db| db.recent_events(Some("demo"), 10))?
         .iter()
         .any(|e| e.kind == "outbound-ci"));
     Ok(())
@@ -599,49 +595,6 @@ fn azure_fails_closed_on_wrong_commit_project_or_unrelated_step() -> Result<()> 
     Ok(())
 }
 #[test]
-fn scheduler_and_queue_writes_finish_while_status_post_is_blocked() -> Result<()> {
-    use crate::drive::GitWorktreeManager;
-    use crate::host::fake::FakeHost;
-    use crate::shed::FakeLaneRunner;
-    use std::sync::{mpsc, Arc};
-    use std::time::Duration;
-    struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
-    impl Transport for Blocked {
-        fn send(&self, _: Provider, _: &str, body: Option<Value>) -> Result<Value> {
-            if body.is_none() {
-                return Ok(tip(SHA));
-            }
-            self.0.send(())?;
-            self.1.recv_timeout(Duration::from_secs(10))?;
-            Ok(json!({"id":7,"state":"success","context":"drover/checks"}))
-        }
-    }
-
-    let svc = Arc::new(DroverService::with_components(
-        config(repo(route())?),
-        Store::open_memory()?,
-        Arc::new(FakeLaneRunner::new()),
-        Arc::new(GitWorktreeManager {
-            work_dir: "unused".into(),
-        }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
-    ));
-    mirror(&svc, SHA, true)?;
-    gate(&svc, SHA, true)?;
-    let (entered, wait) = mpsc::channel();
-    let (release, hold) = mpsc::channel();
-    let worker = Arc::clone(&svc);
-    let thread =
-        std::thread::spawn(move || outbound_pass(worker.as_ref(), &Source(SHA, "pass"), &Blocked(entered, hold)));
-    wait.recv_timeout(Duration::from_secs(5))?;
-    svc.append_event("demo", None, "other", "daemon", &json!({}))?;
-    assert_eq!(svc.drive_now(Some("demo"), "test")?.len(), 1);
-    release.send(())?;
-    thread.join().map_err(|_| anyhow::anyhow!("worker failed"))??;
-    Ok(())
-}
-
-#[test]
 fn change_of_local_head_during_remote_lookup_cancels_publication() -> Result<()> {
     use std::cell::Cell;
     struct Moved(Cell<bool>);
@@ -662,7 +615,7 @@ fn change_of_local_head_during_remote_lookup_cancels_publication() -> Result<()>
     Ok(())
 }
 
-fn receipt(s: &DroverService, require_scan: bool, now: i64) -> Result<Option<String>> {
+fn receipt(s: &TestService, require_scan: bool, now: i64) -> Result<Option<String>> {
     let tip = MirrorTip {
         repo: "demo",
         remote: FORGE,
@@ -732,46 +685,6 @@ fn batched_mirrors_need_a_local_bare_clone() -> Result<()> {
 }
 
 #[test]
-fn batched_mirror_reports_an_unreadable_source_while_ordinary_mirrors_stay_quiet() -> Result<()> {
-    let tmp = crate::scratch::ScratchDir::new("batch-src")?;
-    let (bare, tree, missing) = (tmp.join("bare.git"), tmp.join("tree"), tmp.join("missing"));
-    for (dir, bare_flag) in [(&bare, "--bare"), (&tree, "--quiet")] {
-        let ok = std::process::Command::new("git")
-            .args(["init", "-q", bare_flag])
-            .arg(dir)
-            .status()?;
-        ensure!(ok.success(), "git init fixture failed");
-    }
-    for (path, batched, fails) in [
-        (&missing, true, true),
-        (&tree, true, true),
-        (&bare, true, false),
-        (&missing, false, false),
-        (&tree, false, false),
-    ] {
-        let mut cfg = repo(Route {
-            enabled: false,
-            ..route()
-        })?;
-        cfg.batch_mirrors = batched;
-        cfg.clone_url = Some(path.display().to_string());
-        let s = open(config(cfg))?;
-        let results = s.sync_mirrors(Some("demo"), "test")?;
-        let failed = s.with_read_store(|db| db.events_of_kinds("demo", &["mirror-failed"]))?;
-        if fails {
-            assert!(!results.is_empty(), "{path:?}");
-            assert!(results
-                .iter()
-                .all(|r| !r.ok && r.detail.contains("not a readable bare repository")));
-            assert_eq!(failed.len(), results.len());
-        } else {
-            assert!(results.is_empty() && failed.is_empty(), "{path:?} batched={batched}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn linux_dispatch_budgets_require_a_persistent_state_db() -> Result<()> {
     let linux = repo(Route {
         linux: Some(github()),
@@ -822,7 +735,7 @@ fn github_repository_identity_ignores_case() -> Result<()> {
     Ok(())
 }
 
-fn azure_pilot() -> Result<DroverService> {
+fn azure_pilot() -> Result<TestService> {
     let mut cfg = repo(Route {
         publish_checks: false,
         ..azure_route()
@@ -1003,7 +916,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
             })
         }
 
-        fn check(&self, svc: &DroverService, tag: &str) -> Result<()> {
+        fn check(&self, svc: &TestService, tag: &str) -> Result<()> {
             let path = self.tmp.0.join("body");
             fs::write(&path, tag)?;
             check_snapshot_at(svc, "demo", &self.head, &self.main, &path, &self.root)
@@ -1013,7 +926,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
     #[test]
     fn exact_snapshot_records_only_status_and_does_not_contact_the_provider() -> Result<()> {
         let f = Fixture::new("exact")?;
-        let s = DroverService::open(f.cfg.clone())?;
+        let s = TestService::open(f.cfg.clone())?;
         f.check(&s, "private evidence")?;
         let record = s.with_read_store(|db| db.checked_event("demo", &f.head))?;
         assert!(record.is_some_and(|c| c.passed));
@@ -1039,7 +952,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
     #[test]
     fn refuses_stale_missing_or_changed_gate_inputs() -> Result<()> {
         let f = Fixture::new("changed")?;
-        let s = DroverService::open(f.cfg.clone())?;
+        let s = TestService::open(f.cfg.clone())?;
         assert!(f.check(&s, "skip").is_err());
         assert!(f.check(&s, "change").is_err());
         assert!(f.check(&s, "valid").is_err());
@@ -1051,7 +964,7 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
     fn hidden_index_edits_and_sparse_entries_are_not_certified() -> Result<()> {
         for flag in ["--assume-unchanged", "--skip-worktree"] {
             let f = Fixture::new(&format!("hidden{flag}"))?;
-            let s = DroverService::open(f.cfg.clone())?;
+            let s = TestService::open(f.cfg.clone())?;
             git(&f.root, &["update-index", flag, "code"])?;
             fs::write(f.root.join("code"), "tampered")?;
             assert_eq!(git(&f.root, &["status", "--porcelain"])?, "");
@@ -1065,10 +978,10 @@ echo '{"affected":{"all":"forced"},"jobs":[{"gates":[{"id":"core/pin","outcome":
     #[test]
     fn rejects_head_drift_even_after_a_green_command_and_blocks_custom_gates() -> Result<()> {
         let mut f = Fixture::new("drift")?;
-        let s = DroverService::open(f.cfg.clone())?;
+        let s = TestService::open(f.cfg.clone())?;
         let cfg = f.cfg.repo.get_mut("demo").context("missing fixture")?;
         cfg.check_cmd = Some("echo ok".into());
-        let custom = DroverService::open(f.cfg.clone())?;
+        let custom = TestService::open(f.cfg.clone())?;
         assert!(f.check(&custom, "valid").is_err());
         assert!(!f.root.join("target/gatekeeper/report.json").exists());
         assert!(f.check(&s, "move").is_err());

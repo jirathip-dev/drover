@@ -12,7 +12,7 @@ pub(super) enum ResultState {
     Done(bool),
 }
 
-pub(super) trait Transport {
+pub trait Transport {
     fn send(&self, provider: Provider, path: &str, body: Option<Value>) -> Result<Value>;
 }
 

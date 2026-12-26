@@ -1,0 +1,29 @@
+[package]
+name = "drover-mirrors"
+description = "Drover's mirror watch and outbound checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+test-support = []
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+drover-base.workspace = true
+drover-har.workspace = true
+drover-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+drover-store = { workspace = true, features = ["test-support"] }

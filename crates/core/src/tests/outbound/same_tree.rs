@@ -1,4 +1,4 @@
-use super::{checks, config, mirror, repo, route, tip, Script};
+use super::{checks, config, mirror, outbound_pass, repo, route, tip, Evidence, Script};
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
 use crate::drive::GitWorktreeManager;
@@ -6,7 +6,6 @@ use crate::git::bare_branch_sha;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, IssueStage};
-use crate::outbound::worker::{outbound_pass, Evidence};
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;

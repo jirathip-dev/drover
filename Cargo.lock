@@ -434,6 +434,7 @@ dependencies = [
  "drover-har",
  "drover-laws",
  "drover-leakscan",
+ "drover-mirrors",
  "drover-ratchet",
  "drover-store",
  "farrier-service",
@@ -481,6 +482,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+]
+
+[[package]]
+name = "drover-mirrors"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-har",
+ "drover-store",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

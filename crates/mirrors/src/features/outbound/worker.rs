@@ -10,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub(super) trait Evidence {
+pub trait Evidence {
     fn head(&self, cfg: &RepoConfig) -> Option<String>;
     fn checks(&self, cfg: &RepoConfig, sha: &str) -> Result<Value>;
 }
@@ -177,11 +177,11 @@ impl<S: ServiceApi> Worker<'_, S> {
     }
 }
 
-pub(crate) fn deliver(svc: &impl ServiceApi) -> Result<()> {
+pub fn deliver(svc: &impl ServiceApi) -> Result<()> {
     outbound_pass(svc, &Local, &Cli)
 }
 
-pub(super) fn outbound_pass(svc: &impl ServiceApi, local: &dyn Evidence, transport: &dyn Transport) -> Result<()> {
+pub fn outbound_pass(svc: &impl ServiceApi, local: &dyn Evidence, transport: &dyn Transport) -> Result<()> {
     let (config, schedule) = svc.scheduling_snapshot()?;
     let targets = schedule.outbound_ci.targets(&config, None, |cfg| {
         !cfg.paused && cfg.outbound_ci.as_ref().is_some_and(|r| r.enabled)

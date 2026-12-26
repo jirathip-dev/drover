@@ -116,7 +116,7 @@ fn full_report(root: &Path, started: SystemTime) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_snapshot(svc: &impl ServiceApi, repo: &str, head: &str, base: &str, body: &Path) -> Result<()> {
+pub fn check_snapshot(svc: &impl ServiceApi, repo: &str, head: &str, base: &str, body: &Path) -> Result<()> {
     check_snapshot_at(svc, repo, head, base, body, &std::env::current_dir()?)
 }
 

@@ -473,7 +473,7 @@ given is not sent, so the host keeps it as it is.
 - `RepoHost::list_pr_comments` returns the PR's conversation and, where the adapter reads them, its reviews.
 - `RepoHost::unread_history` names what `drover move` cannot read from that host, in words for the move report.
 
-## [`crates/core/src/mirror_watch.rs`](../crates/core/src/mirror_watch.rs)
+## [`crates/mirrors/src/features/mirror_watch/mod.rs`](../crates/mirrors/src/features/mirror_watch/mod.rs)
 
 - `GhRunner::gh_upload` — A call that sends release assets (`gh release upload`), which can take far longer.
 
@@ -495,7 +495,7 @@ given is not sent, so the host keeps it as it is.
   pull request from a fork can reuse the branch and workflow names.
   Without a local branch to compare with, nothing is filed.
 
-## [`crates/core/src/mirror_watch/intake.rs`](../crates/core/src/mirror_watch/intake.rs)
+## [`crates/mirrors/src/features/mirror_watch/intake.rs`](../crates/mirrors/src/features/mirror_watch/intake.rs)
 
 - An intake ask has no `issue`: a GitHub number must never match an issue on the repo's own host, where an open
   ask holds the queue entry. The ask and its `mirror-intake-asked` event are written in one transaction.

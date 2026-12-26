@@ -4,13 +4,13 @@ use crate::model::EventRecord;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-pub(crate) const RUN: &str = "mirror-nightly-run";
+pub const RUN: &str = "mirror-nightly-run";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RemoteNightly {
-    pub(crate) run_at: i64,
-    pub(crate) status: &'static str,
-    pub(crate) summary: String,
+pub struct RemoteNightly {
+    pub run_at: i64,
+    pub status: &'static str,
+    pub summary: String,
 }
 
 fn text<'e>(data: &'e Value, key: &str) -> Option<&'e str> {
@@ -40,7 +40,7 @@ pub(super) fn event_data(slug: &str, watched: &WatchedBranch, run: &GhRun) -> Va
     })
 }
 
-pub(crate) fn latest(rcfg: &RepoConfig, events: &[&EventRecord]) -> Option<RemoteNightly> {
+pub fn latest(rcfg: &RepoConfig, events: &[&EventRecord]) -> Option<RemoteNightly> {
     let watched: BTreeSet<(String, String, String)> = rcfg
         .mirror
         .iter()

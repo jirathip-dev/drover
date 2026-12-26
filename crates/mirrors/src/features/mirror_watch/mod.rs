@@ -1,6 +1,6 @@
 mod capacity;
 pub mod intake;
-pub(crate) mod nightly;
+pub mod nightly;
 
 use crate::config::{Config, MirrorConfig, RepoConfig};
 pub use crate::git::github_slug;
@@ -38,9 +38,9 @@ pub trait GhRunner: Send + Sync {
     }
 }
 
-pub(crate) struct GhCli {
-    pub(crate) timeout: Duration,
-    pub(crate) upload_timeout: Duration,
+pub struct GhCli {
+    pub timeout: Duration,
+    pub upload_timeout: Duration,
 }
 
 impl GhRunner for GhCli {
@@ -848,11 +848,11 @@ fn release_assets(dir: Option<&Path>, tag: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub(crate) fn lock_path(cfg: &Config) -> PathBuf {
+pub fn lock_path(cfg: &Config) -> PathBuf {
     cfg.state_db.with_extension("mirror-watch.lock")
 }
 
-pub(crate) fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
+pub fn pass_lock(path: &Path) -> Result<crate::lockfile::LockGuard> {
     crate::lockfile::acquire(path, crate::lockfile::Mode::Exclusive)
 }
 

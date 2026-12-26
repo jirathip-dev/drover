@@ -250,7 +250,7 @@ even if the source branch advances during the push. Drover rejects mismatched
 receipts. It cannot reverse a remote push.
 
 The worker and database own eligibility, budgets, deduplication and evidence.
-Implement the adapter in `crates/core/src/outbound/provider/`. The adapter
+Implement the adapter in `crates/mirrors/src/features/outbound/provider/`. The adapter
 owns the project path format, approved Git URLs, exact ref lookup, status
 request and acknowledgement, dispatch, run verification and trusted log links.
 The shared worker enforces the time limit and sends a fixed public description.
