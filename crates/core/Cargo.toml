@@ -27,6 +27,7 @@ drover-lanes.workspace = true
 drover-leakscan.workspace = true
 drover-mirrors.workspace = true
 drover-ratchet.workspace = true
+drover-runners.workspace = true
 drover-store.workspace = true
 farrier-service.workspace = true
 hkdf.workspace = true

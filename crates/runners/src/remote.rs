@@ -19,7 +19,7 @@ use std::time::Duration;
 
 mod outgoing;
 
-pub(super) const REPORT: &str = "target/gatekeeper/report.json";
+pub const REPORT: &str = "target/gatekeeper/report.json";
 const RECEIPT: &str = "target/gatekeeper/drover-run.json";
 const STATUS: &str = "target/gatekeeper/drover-runner.status";
 const BODY_ENV: &str = "DROVER_PR_BODY";
@@ -40,26 +40,26 @@ printf '{"run":"%s","head":"%s","exit":%s}\n' "$run" "$(git rev-parse HEAD)" "$c
 exit "$code"
 "#;
 
-pub(super) enum Finished {
+pub enum Finished {
     Red(String, Vec<String>, Option<RemotePass>),
     Passed(RemotePass, String),
 }
 
-pub(super) struct Request<'a> {
-    pub(super) cwd: &'a Path,
-    pub(super) head: &'a str,
-    pub(super) body: &'a str,
-    pub(super) command: &'a str,
+pub struct Request<'a> {
+    pub cwd: &'a Path,
+    pub head: &'a str,
+    pub body: &'a str,
+    pub command: &'a str,
 }
 
-pub(super) struct Remote<'a> {
-    pub(super) request: Request<'a>,
-    pub(super) runner: &'a Runner,
-    pub(super) cfg: &'a RepoConfig,
-    pub(super) worktrees: &'a dyn WorktreeManager,
-    pub(super) slot: Option<&'a File>,
-    pub(super) stop: &'a dyn Fn() -> bool,
-    pub(super) clock: Clock,
+pub struct Remote<'a> {
+    pub request: Request<'a>,
+    pub runner: &'a Runner,
+    pub cfg: &'a RepoConfig,
+    pub worktrees: &'a dyn WorktreeManager,
+    pub slot: Option<&'a File>,
+    pub stop: &'a dyn Fn() -> bool,
+    pub clock: Clock,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,15 +136,15 @@ impl Plan {
     }
 }
 
-pub(super) fn one_gate(command: &str, gate: &str) -> String {
+pub fn one_gate(command: &str, gate: &str) -> String {
     format!("{command} --gate '{gate}'")
 }
 
-pub(super) fn is_gate_id(id: &str) -> bool {
+pub fn is_gate_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
 }
 
-pub(super) fn rows(doc: &Value) -> Result<impl Iterator<Item = &Value>> {
+pub fn rows(doc: &Value) -> Result<impl Iterator<Item = &Value>> {
     let jobs = doc
         .get("jobs")
         .and_then(Value::as_array)
@@ -162,7 +162,7 @@ enum Seen {
 }
 
 impl Seen {
-    pub(crate) fn of(outcome: &Value) -> Result<Self> {
+    fn of(outcome: &Value) -> Result<Self> {
         if outcome == "over-budget" {
             return Ok(Self::Red);
         }
@@ -197,14 +197,14 @@ fn ran_on(status: &str) -> Result<(String, i64)> {
     Ok((machine.into(), fact("exit").context("no exit code")?.parse()?))
 }
 
-pub(super) fn remove(path: &Path) -> Result<()> {
+pub fn remove(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
 }
 
-pub(super) fn read_json(path: &Path, what: &str) -> Result<Value> {
+pub fn read_json(path: &Path, what: &str) -> Result<Value> {
     let raw = std::fs::read(path).with_context(|| format!("no {what} came back"))?;
     serde_json::from_slice(&raw).with_context(|| format!("the {what} is cut short"))
 }
@@ -223,7 +223,7 @@ impl Remote<'_> {
         Ok(())
     }
 
-    pub(super) fn run(&self) -> Result<Finished> {
+    pub fn run(&self) -> Result<Finished> {
         self.sendable()?;
         let plan = Plan::read(self.request.cwd, self.clock.left()?)?;
         let mut here = Vec::new();
@@ -311,7 +311,7 @@ impl Remote<'_> {
     }
 }
 
-pub(super) fn where_ran(pass: &RemotePass) -> String {
+pub fn where_ran(pass: &RemotePass) -> String {
     let here: Vec<_> = pass.here.iter().chain(&pass.left).map(String::as_str).collect();
     format!(
         "gates passed on {} ({}): {}; gates run on this host: {} (a remote {HYGIENE} failure does not count)",
@@ -326,13 +326,13 @@ pub(super) fn where_ran(pass: &RemotePass) -> String {
     )
 }
 
-pub(super) struct ReadingLab {
-    pub(super) lab: Box<dyn Lab>,
-    pub(super) must_measure: bool,
+pub struct ReadingLab {
+    pub lab: Box<dyn Lab>,
+    pub must_measure: bool,
 }
 
 impl ReadingLab {
-    pub(super) fn as_lab(&mut self) -> &mut (dyn Lab + 'static) {
+    pub fn as_lab(&mut self) -> &mut (dyn Lab + 'static) {
         self
     }
 }

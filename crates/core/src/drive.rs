@@ -4262,7 +4262,7 @@ mod fix_check;
 mod landing;
 mod lane_push;
 mod pr_body;
-mod remote;
+use drover_runners::remote;
 pub(crate) mod repair;
 pub(crate) mod slot;
 pub(crate) mod stuck_merge;

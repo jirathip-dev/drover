@@ -8,20 +8,20 @@ use std::path::Path;
 use std::time::Duration;
 
 const REMOTE_TIMEOUT_SECS: u64 = 3600;
-pub(crate) const WORKER_WAIT: &str = "waiting for local check worker";
+pub const WORKER_WAIT: &str = "waiting for local check worker";
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Runner {
-    pub(crate) name: RunnerName,
-    pub(crate) settings: RunnerConfig,
+pub struct Runner {
+    pub name: RunnerName,
+    pub settings: RunnerConfig,
 }
 
 impl Runner {
-    pub(crate) fn is_local(&self) -> bool {
+    pub fn is_local(&self) -> bool {
         self.name == RunnerName::Local
     }
 
-    pub(crate) fn limit(&self) -> Option<Duration> {
+    pub fn limit(&self) -> Option<Duration> {
         let default = (!self.is_local()).then_some(REMOTE_TIMEOUT_SECS);
         self.settings.timeout_secs.or(default).map(Duration::from_secs)
     }
@@ -42,29 +42,29 @@ struct Offer {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Offers {
+pub struct Offers {
     listed: Vec<Offer>,
     local: Offer,
     held: Option<String>,
 }
 
 #[derive(Debug)]
-pub(crate) enum Pick {
+pub enum Pick {
     Run(Runner),
     Busy,
     HeavyFull,
     Nowhere(String),
 }
 
-pub(crate) struct Need<'a> {
-    pub(crate) head: &'a str,
-    pub(crate) plain_gate: bool,
-    pub(crate) finishing: bool,
-    pub(crate) heavy_full: bool,
+pub struct Need<'a> {
+    pub head: &'a str,
+    pub plain_gate: bool,
+    pub finishing: bool,
+    pub heavy_full: bool,
 }
 
 impl Offers {
-    pub(crate) fn new(cfg: &Config, repo: &str, rcfg: &RepoConfig, running: &[RunnerName]) -> Self {
+    pub fn new(cfg: &Config, repo: &str, rcfg: &RepoConfig, running: &[RunnerName]) -> Self {
         let offer = |name: RunnerName| {
             let settings = cfg.check_runner.get(&name).cloned().unwrap_or_default();
             let running = running.iter().filter(|r| **r == name).count();
@@ -89,7 +89,8 @@ impl Offers {
         }
     }
 
-    pub(crate) fn held(mut self, reason: Option<String>) -> Self {
+    #[must_use]
+    pub fn held(mut self, reason: Option<String>) -> Self {
         self.held = reason;
         self
     }
@@ -102,19 +103,19 @@ impl Offers {
         }
     }
 
-    pub(crate) fn local(&self) -> Runner {
+    pub fn local(&self) -> Runner {
         self.local.runner.clone()
     }
 
-    pub(crate) fn local_busy(&self) -> bool {
+    pub fn local_busy(&self) -> bool {
         self.held.is_some() || self.local.state == State::Busy
     }
 
-    pub(crate) fn all_busy(&self, finishing: bool) -> bool {
+    pub fn all_busy(&self, finishing: bool) -> bool {
         self.held.is_some() || self.order(finishing).iter().all(|o| o.state == State::Busy)
     }
 
-    pub(crate) fn wait_reason(&self, finishing: bool) -> String {
+    pub fn wait_reason(&self, finishing: bool) -> String {
         if let Some(reason) = &self.held {
             return reason.clone();
         }
@@ -126,7 +127,7 @@ impl Offers {
         }
     }
 
-    pub(crate) fn pick(&self, entry: &QueueEntry, need: &Need<'_>, now: i64) -> Pick {
+    pub fn pick(&self, entry: &QueueEntry, need: &Need<'_>, now: i64) -> Pick {
         if self.held.is_some() {
             return Pick::Busy;
         }
@@ -177,13 +178,13 @@ struct Choice {
 }
 
 #[derive(Debug)]
-pub(crate) struct Adopted {
-    pub(crate) config: Config,
-    pub(crate) runners: Vec<String>,
-    pub(crate) paused: Vec<String>,
+pub struct Adopted {
+    pub config: Config,
+    pub runners: Vec<String>,
+    pub paused: Vec<String>,
 }
 
-pub(crate) fn adopt(cfg: &Config, path: &Path) -> Result<Option<Adopted>> {
+pub fn adopt(cfg: &Config, path: &Path) -> Result<Option<Adopted>> {
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -218,7 +219,7 @@ pub(crate) fn adopt(cfg: &Config, path: &Path) -> Result<Option<Adopted>> {
     }))
 }
 
-pub(crate) fn digest(body: &str) -> String {
+pub fn digest(body: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(body.trim().as_bytes())
         .iter()

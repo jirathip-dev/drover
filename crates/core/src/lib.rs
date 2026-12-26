@@ -1,7 +1,6 @@
 pub mod amend;
 mod ask_images;
 pub mod bundle;
-mod check_runner;
 pub mod clean;
 mod dispatch;
 pub mod doctor;
@@ -36,6 +35,7 @@ pub use drover_mirrors::mirror_watch;
 use drover_mirrors::outbound;
 pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};
 use drover_ratchet::{hotspots, setup_runner};
+use drover_runners::check_runner;
 pub use drover_store::db;
 use drover_store::{records, service_api};
 pub use service::DroverService;
