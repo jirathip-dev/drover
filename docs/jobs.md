@@ -80,7 +80,7 @@ so long benchmarks never delay `nightly`, `rethink`, `hotspots`, or `setup`. A c
 | `nightly` | off (`local_nightly = true` turns it on) | Runs the full check on the integration branch; files a `bug` issue when it fails. |
 | `rethink` | on, daily | Turns a run of bugs in one subsystem into one architect issue (below). |
 | `hotspots` | on, weekly | Bundles high-churn or conflict-prone source files into at most one weekly summary issue per repo (below). |
-| `setup` | on, daily (`close_gone = true`) | Scans declared feature needs (`crates/core/needs/*.toml`) and `<tool> setup --json`, files each required gap once into the backlog (`setup: <fleet> <item>`, never auto-queued), and auto-closes resolved gaps (`gap fixed at <sha7>`). |
+| `setup` | on, daily (`close_gone = true`) | Scans declared feature needs (`crates/base/needs/*.toml`) and `<tool> setup --json`, files each required gap once into the backlog (`setup: <fleet> <item>`, never auto-queued), and auto-closes resolved gaps (`gap fixed at <sha7>`). |
 | `speed-app` | on, weekly (`ratchet`) | Runtime speed and memory ratchet ([ratchet.md](ratchet.md)); runs when `.drover/ratchet/speed-app.toml` is present and skips quietly otherwise. |
 | `speed-build` | on, weekly (`ratchet`) | Build and test wall-clock ratchet ([ratchet.md](ratchet.md)); resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust (`Cargo.toml`), TS (`package.json`), and Swift (`Package.swift`) recipes, and skips quietly otherwise. |
 | `shrink` | on, weekly (`ratchet`) | Cuts non-test source lines per detected language (absorbs retired `prune`; resolves a repo-owned `.drover/ratchet/<job>.toml` or built-in Rust/TS/Swift/Python/Go recipes, and skips quietly otherwise; see [ratchet.md](ratchet.md)). |

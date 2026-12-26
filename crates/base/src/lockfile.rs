@@ -5,12 +5,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Mode {
+pub enum Mode {
     Exclusive,
     Shared,
 }
 
-pub(crate) fn open(path: &Path) -> Result<File> {
+pub fn open(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -23,7 +23,7 @@ pub(crate) fn open(path: &Path) -> Result<File> {
         .map_err(|e| anyhow!("open lock {}: {e}", path.display()))
 }
 
-pub(crate) fn acquire(path: &Path, mode: Mode) -> Result<LockGuard> {
+pub fn acquire(path: &Path, mode: Mode) -> Result<LockGuard> {
     let file = open(path)?;
     match mode {
         Mode::Exclusive => file.lock(),
@@ -33,11 +33,11 @@ pub(crate) fn acquire(path: &Path, mode: Mode) -> Result<LockGuard> {
     Ok(LockGuard::new(file))
 }
 
-pub(crate) fn try_acquire(path: &Path) -> Result<Option<LockGuard>> {
+pub fn try_acquire(path: &Path) -> Result<Option<LockGuard>> {
     try_lock(open(path)?, path)
 }
 
-pub(crate) fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
+pub fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(LockGuard::new(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -47,11 +47,11 @@ pub(crate) fn try_lock(file: File, path: &Path) -> Result<Option<LockGuard>> {
 
 const MAX_PAUSE: Duration = Duration::from_millis(250);
 
-pub(crate) fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
+pub fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
     wait_within(wait, || try_once(file)).map(|slot| slot.is_some())
 }
 
-pub(crate) fn try_once(file: &File) -> io::Result<Option<()>> {
+pub fn try_once(file: &File) -> io::Result<Option<()>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(())),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -59,10 +59,7 @@ pub(crate) fn try_once(file: &File) -> io::Result<Option<()>> {
     }
 }
 
-pub(crate) fn wait_within<T, E>(
-    wait: Duration,
-    mut attempt: impl FnMut() -> Result<Option<T>, E>,
-) -> Result<Option<T>, E> {
+pub fn wait_within<T, E>(wait: Duration, mut attempt: impl FnMut() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
     let start = Instant::now();
     let mut pause = Duration::from_millis(10);
     loop {
@@ -78,14 +75,14 @@ pub(crate) fn wait_within<T, E>(
     }
 }
 
-pub(crate) struct LockGuard(File);
+pub struct LockGuard(File);
 
 impl LockGuard {
-    pub(crate) fn new(file: File) -> Self {
+    pub fn new(file: File) -> Self {
         Self(file)
     }
 
-    pub(crate) fn file(&self) -> &File {
+    pub fn file(&self) -> &File {
         &self.0
     }
 }

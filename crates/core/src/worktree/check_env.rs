@@ -17,21 +17,6 @@ pub(super) struct CheckDirs {
     _tools: Option<ScratchDir>,
 }
 
-#[cfg(test)]
-#[allow(
-    clippy::used_underscore_binding,
-    reason = "production only holds these to drop them with the check"
-)]
-impl CheckDirs {
-    fn tmp(&self) -> &Path {
-        &self._tmp
-    }
-
-    fn tools(&self) -> Option<&Path> {
-        self._tools.as_deref()
-    }
-}
-
 pub(super) fn prepare(env: &mut Env, cwd: &Path) -> io::Result<Option<CheckDirs>> {
     prepare_with(env, cwd, &|key| std::env::var(key).ok())
 }
@@ -135,6 +120,21 @@ fn write_shim(at: &Path, exec: &str, tmp: &Path) -> io::Result<()> {
     let tmp = quote(&tmp.display().to_string());
     std::fs::write(at, format!("#!/bin/sh\nTMPDIR={tmp}\nexport TMPDIR\n{exec} \"$@\"\n"))?;
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::used_underscore_binding,
+    reason = "production only holds these to drop them with the check"
+)]
+impl CheckDirs {
+    fn tmp(&self) -> &Path {
+        &self._tmp
+    }
+
+    fn tools(&self) -> Option<&Path> {
+        self._tools.as_deref()
+    }
 }
 
 #[cfg(test)]

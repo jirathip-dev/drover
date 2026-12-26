@@ -179,92 +179,6 @@ fn all_lanes_receive_guarded_paths_and_preserve_existing_environment() -> Result
     Ok(())
 }
 
-#[test]
-fn checks_jobs_and_measures_keep_the_lease_after_resetting_stdin() -> Result<()> {
-    use crate::ratchet::measure::Runner;
-    let dir = Fixture::make()?;
-    let cfg = dir.config(Some(1))?;
-    let app = pool(&cfg, "app")?;
-    let cmd = format!("exec 0</dev/null; cat; printf held >&{}", super::LEASE_FD);
-    let lease_text = |permit: &super::Permit| -> Result<String> {
-        Ok(fs::read_to_string(app.slot(permit.slot))?
-            .trim_start_matches(char::from(0))
-            .to_owned())
-    };
-
-    let permit = app.check(1, Duration::ZERO)?.context(WAIT)?;
-    let env = std::collections::BTreeMap::from([("HOME".into(), dir.0.display().to_string())]);
-    let (ok, tail) = crate::worktree::run_check_command_leased(&dir.0, &cmd, &env, Some(permit.lease()), None)?;
-    assert!(ok, "{tail}");
-    assert_eq!(tail.trim(), "", "stdin must be empty");
-    assert_eq!(lease_text(&permit)?, "held");
-
-    fs::write(app.slot(permit.slot), "")?;
-    let runner = crate::ratchet::lab::ShellRunner::default().leased(Some(permit.lease().try_clone()?));
-    assert_eq!(runner.run(&dir.0, &cmd, 30)?, "");
-    assert_eq!(lease_text(&permit)?, "held");
-    fs::write(app.slot(permit.slot), "")?;
-    drop((runner, permit));
-
-    let unleased = format!("[ ! -e /dev/fd/{} ] && cat", super::LEASE_FD);
-    let (ok, tail) = crate::worktree::run_check_command(&dir.0, &unleased, &env)?;
-    assert!(ok && tail.trim().is_empty(), "{tail}");
-
-    let repo = cfg.repo("app")?;
-    let (ok, tail) = crate::worktree::run_repo_check(repo, &dir.0, &cmd)?;
-    assert!(ok, "{tail}");
-    let held = fs::read_dir(&app.root)?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("lease-"))
-        .filter(|e| fs::read_to_string(e.path()).is_ok_and(|s| s == "held"))
-        .count();
-    assert_eq!(held, 1);
-    assert_eq!(settle(app, 0)?, Vec::<Command>::new());
-    Ok(())
-}
-
-#[test]
-fn a_normal_exit_keeps_the_slot_while_a_detached_child_holds_the_lease() -> Result<()> {
-    let dir = Fixture::make()?;
-    let cfg = dir.config(Some(1))?;
-    let app = pool(&cfg, "app")?;
-    let lib = pool(&cfg, "lib")?;
-    let env = std::collections::BTreeMap::from([("HOME".into(), dir.0.display().to_string())]);
-    for (n, (redirect, job)) in [("", true), ("</dev/null", true), ("", false), ("</dev/null", false)]
-        .into_iter()
-        .enumerate()
-    {
-        let go = dir.0.join(format!("go-{n}"));
-        let cmd = format!(
-            "(while [ ! -e '{}' ]; do sleep 0.05; done) {redirect} >/dev/null 2>&1 &",
-            go.display()
-        );
-        let (ok, tail) = if job {
-            crate::worktree::run_repo_check(cfg.repo("app")?, &dir.0, &cmd)?
-        } else {
-            let permit = app.check(1, Duration::ZERO)?.context(WAIT)?;
-            crate::worktree::run_check_command_leased(&dir.0, &cmd, &env, Some(permit.lease()), None)?
-        };
-        assert!(ok, "{tail}");
-        let active = app.snapshot()?.iter().filter(|c| c.started_at.is_some()).count();
-        assert_eq!(active, 1, "case {n}: the finished command's slot must stay active");
-        assert!(
-            lib.check(2, Duration::ZERO)?.is_none(),
-            "case {n}: another repo started"
-        );
-        fs::write(&go, "")?;
-        let next = lib.check(3, Duration::from_secs(10))?;
-        assert!(next.is_some(), "case {n}: slot not released after the child exited");
-        drop(next);
-        assert_eq!(
-            settle(app, 0)?,
-            Vec::<Command>::new(),
-            "case {n}: released entries remain"
-        );
-    }
-    Ok(())
-}
-
 fn script(path: &std::path::Path, body: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::write(path, body)?;
@@ -541,7 +455,7 @@ fn a_failed_check_is_reused_briefly_but_never_by_a_lasting_decision() -> Result<
 
     let record = cfg.state_db.with_extension("heavy").join("shells.json");
     let mut stored: serde_json::Value = serde_json::from_str(&fs::read_to_string(&record)?)?;
-    stored["at"] = (crate::db::Store::now_ts() - 61).into();
+    stored["at"] = (crate::schedule::now_ts() - 61).into();
     fs::write(&record, stored.to_string())?;
     super::enforce_recent(&mut cfg.clone());
     assert_eq!(starts(), 6, "a stored failure expires");

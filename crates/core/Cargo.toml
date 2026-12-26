@@ -19,8 +19,8 @@ workspace = true
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
+drover-base.workspace = true
 drover-har.workspace = true
-drover-hosts.workspace = true
 drover-laws.workspace = true
 drover-leakscan.workspace = true
 farrier-service.workspace = true

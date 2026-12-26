@@ -3,7 +3,7 @@
     dead_code,
     reason = "all registry schema variants are supported by needs/*.toml and setup_scan"
 )]
-pub(crate) enum When {
+pub enum When {
     Always,
     Role(&'static str),
     Job(&'static str),
@@ -15,7 +15,7 @@ pub(crate) enum When {
     dead_code,
     reason = "all registry schema variants are supported by needs/*.toml and setup_scan"
 )]
-pub(crate) enum Kind {
+pub enum Kind {
     File(&'static str),
     Key(&'static str),
     Secret(&'static str),
@@ -24,20 +24,20 @@ pub(crate) enum Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NeedSpec {
+pub struct NeedSpec {
     #[allow(dead_code, reason = "links every declared Need variant into ALL")]
-    pub(crate) need: Need,
-    pub(crate) id: &'static str,
-    pub(crate) feature: &'static str,
-    pub(crate) when: When,
-    pub(crate) kind: Kind,
-    pub(crate) fix: &'static str,
-    pub(crate) required: bool,
-    pub(crate) check: bool,
+    pub need: Need,
+    pub id: &'static str,
+    pub feature: &'static str,
+    pub when: When,
+    pub kind: Kind,
+    pub fix: &'static str,
+    pub required: bool,
+    pub check: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Need {
+pub enum Need {
     RulesMd,
     DocsMd,
     ArchToml,
@@ -197,7 +197,7 @@ pub(crate) const ALL: &[NeedSpec] = &[
     },
 ];
 
-pub(crate) const fn path(n: Need) -> &'static str {
+pub const fn path(n: Need) -> &'static str {
     match n {
         Need::RulesMd => ".drover/rules.md",
         Need::DocsMd => ".drover/docs.md",
@@ -216,21 +216,21 @@ pub(crate) const fn path(n: Need) -> &'static str {
     }
 }
 
-pub(crate) fn all() -> &'static [NeedSpec] {
+pub fn all() -> &'static [NeedSpec] {
     ALL
 }
 
-pub(crate) fn gatekeeper_check_cmd() -> String {
+pub fn gatekeeper_check_cmd() -> String {
     format!("./{} check", path(Need::GatekeeperRun))
 }
 
-pub(crate) fn gatekeeper_baseline_prefix() -> String {
+pub fn gatekeeper_baseline_prefix() -> String {
     format!("{}/", path(Need::GatekeeperBaseline))
 }
 
-pub(crate) const LANE_BODY: &str = path(Need::PrBody);
+pub const LANE_BODY: &str = path(Need::PrBody);
 
-pub(crate) const GATE_DIR: &str = "target/gatekeeper/";
+pub const GATE_DIR: &str = "target/gatekeeper/";
 
 #[cfg(test)]
 mod tests {
@@ -412,24 +412,41 @@ mod tests {
         let actual: Vec<_> = all().iter().map(spec_row).collect();
         assert_eq!(
             actual, expected,
-            "crates/core/src/needs.rs static table drifted from crates/core/needs/*.toml"
+            "crates/base/src/needs.rs static table drifted from crates/base/needs/*.toml"
         );
         Ok(())
     }
 
+    const NOT_FROM_CORE: [&str; 6] = ["laws", "leakscan", "har", "hosts", "server", "cli"];
+
     #[test]
-    fn no_undeclared_repo_path_literals_in_core_src() {
-        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    fn no_undeclared_repo_path_literals_in_core_and_the_crates_split_from_it() -> Result<()> {
+        let crates_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut checked = BTreeSet::new();
         let mut files = Vec::new();
-        collect_rs_files(&src_dir, &mut files);
+        for entry in std::fs::read_dir(&crates_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let src_dir = entry.path().join("src");
+            if src_dir.is_dir() && !NOT_FROM_CORE.contains(&name.as_str()) {
+                let mut found = Vec::new();
+                collect_rs_files(&src_dir, &mut found);
+                files.extend(found.into_iter().map(|file| (name.clone(), src_dir.clone(), file)));
+                checked.insert(name);
+            }
+        }
         files.sort();
+        assert!(
+            ["base", "core"].iter().all(|name| checked.contains(*name)),
+            "{checked:?}"
+        );
 
         let forbidden = [".drover/", ".gatekeeper/", ".agents/", "secret:"];
         let mut violations = Vec::new();
 
-        for file in files {
+        for (name, src_dir, file) in files {
             let rel = file.strip_prefix(&src_dir).unwrap_or(&file);
-            if rel == Path::new("needs.rs") || rel.starts_with("tests") {
+            if (name == "base" && rel == Path::new("needs.rs")) || rel.starts_with("tests") {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&file) else {
@@ -438,7 +455,10 @@ mod tests {
             let prod = strip_cfg_test(&text);
             for (line, lit) in extract_string_literals(&prod) {
                 if let Some(bad) = forbidden.iter().find(|pat| lit.contains(*pat)) {
-                    violations.push(format!("{}:{line}: literal contains `{bad}` -> {lit:?}", rel.display()));
+                    violations.push(format!(
+                        "{name}/{}:{line}: literal contains `{bad}` -> {lit:?}",
+                        rel.display()
+                    ));
                 }
             }
         }
@@ -448,6 +468,7 @@ mod tests {
             "undeclared repo path literals found outside needs.rs (use needs::path instead):\n{}",
             violations.join("\n")
         );
+        Ok(())
     }
 
     #[test]

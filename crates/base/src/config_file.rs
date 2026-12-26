@@ -20,13 +20,13 @@ struct Entry {
     paused: Option<Spanned<bool>>,
 }
 
-pub(crate) fn real(path: &Path) -> Result<PathBuf> {
+pub fn real(path: &Path) -> Result<PathBuf> {
     path.canonicalize()
         .or_else(|_| std::path::absolute(path))
         .with_context(|| format!("resolving config {}", path.display()))
 }
 
-pub(crate) fn beside(path: &Path, suffix: &str) -> Result<PathBuf> {
+pub fn beside(path: &Path, suffix: &str) -> Result<PathBuf> {
     let path = real(path)?;
     let name = path.file_name().context("the config path names no file")?;
     Ok(path.with_file_name(format!(".{}.{suffix}", name.to_string_lossy())))
@@ -80,7 +80,7 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))
 }
 
-pub(crate) fn set_paused(path: &Path, repo: &str, paused: bool) -> Result<LockGuard> {
+pub fn set_paused(path: &Path, repo: &str, paused: bool) -> Result<LockGuard> {
     let guard = lock(path)?;
     loop {
         let raw = read(path)?;

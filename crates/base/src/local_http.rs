@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-pub(crate) fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
+pub fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
     json_body(&local_call(
         bind,
         &format!("GET {path} HTTP/1.0"),
@@ -12,7 +12,7 @@ pub(crate) fn local_get(bind: &str, path: &str) -> Result<serde_json::Value> {
     )?)
 }
 
-pub(crate) fn local_call(bind: &str, head: &str, body: &str, wait: Duration) -> Result<String> {
+pub fn local_call(bind: &str, head: &str, body: &str, wait: Duration) -> Result<String> {
     let addr = bind
         .replacen("0.0.0.0:", "127.0.0.1:", 1)
         .replacen("[::]:", "[::1]:", 1);
@@ -29,12 +29,12 @@ pub(crate) fn local_call(bind: &str, head: &str, body: &str, wait: Duration) -> 
     Ok(raw)
 }
 
-pub(crate) fn json_body(raw: &str) -> Result<serde_json::Value> {
+pub fn json_body(raw: &str) -> Result<serde_json::Value> {
     let body = raw.split_once("\r\n\r\n").map_or(raw, |(_, b)| b);
     serde_json::from_str(body.trim()).context("the answer is not JSON")
 }
 
-pub(crate) fn check_relay_url(url: &str) -> Result<()> {
+pub fn check_relay_url(url: &str) -> Result<()> {
     let bad = || anyhow!("push.apns.relay_url must be http:// on a loopback host, such as http://127.0.0.1:7790/push");
     let rest = url.strip_prefix("http://").ok_or_else(bad)?;
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {

@@ -6,7 +6,7 @@ use crate::model::LaneInfo;
 use drover_laws::heavy::{lane_holds_slot, HeavyCap};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const HEAVY_WAIT: &str = "heavy build slot busy";
+pub const HEAVY_WAIT: &str = "heavy build slot busy";
 
 /// One lane holding a heavy slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +40,7 @@ pub struct HeavySlots {
 }
 
 impl HeavySlots {
-    pub(crate) fn cap(&self) -> HeavyCap {
+    pub fn cap(&self) -> HeavyCap {
         HeavyCap {
             active: self.active,
             max: self.max,
@@ -48,7 +48,7 @@ impl HeavySlots {
     }
 
     #[must_use]
-    pub(crate) fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
+    pub fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
         let holders = lanes
             .iter()
             .filter_map(|l| {
@@ -81,7 +81,7 @@ impl HeavySlots {
         Ok(slots)
     }
 
-    pub(crate) fn refresh_commands(&mut self, cfg: &Config) -> anyhow::Result<()> {
+    pub fn refresh_commands(&mut self, cfg: &Config) -> anyhow::Result<()> {
         if self.command_mode {
             self.commands = commands::status(cfg)?;
             self.holders = self
@@ -100,25 +100,25 @@ impl HeavySlots {
         Ok(())
     }
 
-    pub(crate) fn grants(&self) -> (usize, usize) {
+    pub fn grants(&self) -> (usize, usize) {
         (self.active, self.checks_used)
     }
 
-    pub(crate) fn allows_overflow(&self) -> bool {
+    pub fn allows_overflow(&self) -> bool {
         self.command_mode || (self.max > 0 && self.check_max > 0)
     }
 
     #[must_use]
-    pub(crate) fn free(&self) -> bool {
+    pub fn free(&self) -> bool {
         self.command_mode || self.cap().free()
     }
 
     #[must_use]
-    pub(crate) fn can_run_check(&self) -> bool {
+    pub fn can_run_check(&self) -> bool {
         self.max > 0 && (self.free() || self.checks_used < self.check_max)
     }
 
-    pub(crate) fn record_check_run(&mut self) -> bool {
+    pub fn record_check_run(&mut self) -> bool {
         if self.free() {
             false
         } else {
@@ -127,7 +127,7 @@ impl HeavySlots {
         }
     }
 
-    pub(crate) fn take(&mut self, holder: HeavyHolder) {
+    pub fn take(&mut self, holder: HeavyHolder) {
         if self.command_mode {
             return;
         }

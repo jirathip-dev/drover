@@ -1,7 +1,8 @@
-pub(crate) mod events;
-pub(crate) mod notes;
-pub(crate) mod report;
-pub(crate) mod stage;
+mod claim;
+pub mod events;
+pub mod notes;
+pub mod report;
+pub mod stage;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -9,31 +10,31 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-pub(crate) const PARK_OPTION: &str = "Park issue";
-pub(crate) const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
+pub const PARK_OPTION: &str = "Park issue";
+pub const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
 pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
-pub(crate) const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
-pub(crate) const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
-pub(crate) const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
-pub(crate) const APPROVE_STAGE_OPTION: &str = "Approve and continue";
-pub(crate) const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
-pub(crate) const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
-pub(crate) const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
-pub(crate) const RETRY_IMPL_OPTION: &str = "Retry impl lane";
-pub(crate) const RETRY_STUCK_MERGE_OPTION: &str = "Retry the merge";
-pub(crate) const MERGE_ASK_KIND: &str = "merge-stuck";
-pub(crate) const RETRY_BODY_OPTION: &str = "Try the PR body again";
-pub(crate) const BODY_ASK_KIND: &str = "pr-body-stuck";
+pub const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
+pub const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
+pub const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
+pub const APPROVE_STAGE_OPTION: &str = "Approve and continue";
+pub const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
+pub const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
+pub const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
+pub const RETRY_IMPL_OPTION: &str = "Retry impl lane";
+pub const RETRY_STUCK_MERGE_OPTION: &str = "Retry the merge";
+pub const MERGE_ASK_KIND: &str = "merge-stuck";
+pub const RETRY_BODY_OPTION: &str = "Try the PR body again";
+pub const BODY_ASK_KIND: &str = "pr-body-stuck";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
-pub(crate) const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
+pub const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
 
 #[must_use]
-pub(crate) fn adopt_pr_option(number: u64, head_branch: &str) -> String {
+pub fn adopt_pr_option(number: u64, head_branch: &str) -> String {
     format!("{ADOPT_PR_OPTION_PREFIX}{number} ({head_branch})")
 }
 
 #[must_use]
-pub(crate) fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>)> {
+pub fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>)> {
     let trimmed = answer.trim();
     let lower = trimmed.to_ascii_lowercase();
     let prefix_lower = "adopt pr #";
@@ -57,7 +58,7 @@ pub(crate) fn parse_adopt_pr_answer(answer: &str) -> Option<(u64, Option<String>
 }
 
 #[must_use]
-pub(crate) fn resolve_ask_choice(options: &[String], choice: &str) -> String {
+pub fn resolve_ask_choice(options: &[String], choice: &str) -> String {
     choice
         .parse::<usize>()
         .ok()
@@ -68,13 +69,13 @@ pub(crate) fn resolve_ask_choice(options: &[String], choice: &str) -> String {
 }
 
 #[must_use]
-pub(crate) fn is_park_answer(answer: &str) -> bool {
+pub fn is_park_answer(answer: &str) -> bool {
     let trimmed = answer.trim();
     PARK_ANSWERS.iter().any(|p| trimmed.eq_ignore_ascii_case(p))
 }
 
 #[must_use]
-pub(crate) fn match_offered_adopt_pr(options: &[String], answer: &str) -> Option<u64> {
+pub fn match_offered_adopt_pr(options: &[String], answer: &str) -> Option<u64> {
     let (num, answer_branch) = parse_adopt_pr_answer(answer)?;
     let (_, offered_branch) = options
         .iter()
@@ -88,7 +89,7 @@ pub(crate) fn match_offered_adopt_pr(options: &[String], answer: &str) -> Option
 }
 
 #[must_use]
-pub(crate) fn offered_adopt_prs(options: &[String]) -> Vec<(u64, Option<String>)> {
+pub fn offered_adopt_prs(options: &[String]) -> Vec<(u64, Option<String>)> {
     let mut out: Vec<(u64, Option<String>)> = Vec::new();
     for opt in options {
         if let Some((n, branch)) = parse_adopt_pr_answer(opt) {
@@ -101,7 +102,7 @@ pub(crate) fn offered_adopt_prs(options: &[String]) -> Vec<(u64, Option<String>)
 }
 
 #[must_use]
-pub(crate) fn allocate_fresh_branch(issue: u64, is_occupied: impl Fn(&str) -> bool) -> String {
+pub fn allocate_fresh_branch(issue: u64, is_occupied: impl Fn(&str) -> bool) -> String {
     let base = format!("drover/issue-{issue}");
     if !is_occupied(&base) {
         return base;
@@ -281,9 +282,9 @@ impl LaneInfo {
     }
 }
 
-pub(crate) const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;
+pub const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;
 
-pub(crate) fn parse_duration_secs(raw: &str, label: &str, example: &str) -> anyhow::Result<u64> {
+pub fn parse_duration_secs(raw: &str, label: &str, example: &str) -> anyhow::Result<u64> {
     let t = raw.trim().to_ascii_lowercase();
     let (num, mult) = if let Some(n) = t.strip_suffix('h') {
         (n, 3600)
@@ -313,7 +314,7 @@ pub fn parse_claim_ttl(raw: &str) -> anyhow::Result<u64> {
 }
 
 #[must_use]
-pub(crate) fn claim_wait_reason(by: &str, until: i64) -> String {
+pub fn claim_wait_reason(by: &str, until: i64) -> String {
     format!("claimed by {by} until {}", crate::host::format_utc_timestamp(until))
 }
 
@@ -376,7 +377,7 @@ pub enum BundleLink {
 }
 
 impl BundleLink {
-    pub(crate) fn is_unsettled(&self) -> bool {
+    pub fn is_unsettled(&self) -> bool {
         matches!(self, Self::Of { issues } if issues.iter().any(|i| i.open))
     }
 }
@@ -401,16 +402,16 @@ impl QueueEntry {
     }
 
     #[must_use]
-    pub(crate) fn is_claim_expired_at(&self, now: i64) -> bool {
+    pub fn is_claim_expired_at(&self, now: i64) -> bool {
         self.claimed_by.is_some() && self.claimed_until.is_some_and(|until| now >= until)
     }
 
     #[must_use]
-    pub(crate) fn has_claim(&self) -> bool {
+    pub fn has_claim(&self) -> bool {
         self.claimed_by.is_some() || self.claimed_until.is_some()
     }
 
-    pub(crate) fn show_batch(&mut self, batching: bool) {
+    pub fn show_batch(&mut self, batching: bool) {
         self.batch.clone_from(&self.workflow.batch);
         self.checks_alone = if batching && self.last_verdict.as_deref() == Some("PASS") {
             self.checked_alone()
@@ -451,11 +452,11 @@ pub struct MergeRetry {
 }
 
 impl MergeRetry {
-    pub(crate) fn is_for(&self, pr: &HostPr) -> bool {
+    pub fn is_for(&self, pr: &HostPr) -> bool {
         self.pr == pr.number && self.head == pr.head_sha
     }
 
-    pub(crate) fn note(&self) -> String {
+    pub fn note(&self) -> String {
         self.update_error.as_ref().map_or_else(
             || self.reason.clone(),
             |why| format!("{} (updating the PR failed: {why})", self.reason),
@@ -477,11 +478,11 @@ pub struct FailedInput {
 }
 
 impl FailedInput {
-    pub(crate) fn matches(&self, pr: &HostPr) -> bool {
+    pub fn matches(&self, pr: &HostPr) -> bool {
         self.pr == pr.number && self.head == pr.head_sha && self.branch == pr.head_branch && self.base == pr.base_branch
     }
 
-    pub(crate) fn tried(&self, digest: &str, fingerprint: &str) -> bool {
+    pub fn tried(&self, digest: &str, fingerprint: &str) -> bool {
         self.body_digest == digest || self.refused.iter().any(|f| f == fingerprint)
     }
 }
@@ -507,9 +508,9 @@ pub struct WorkflowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) failed_check: Option<FailedCheck>,
+    pub failed_check: Option<FailedCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) body_gate: Option<BodyGate>,
+    pub body_gate: Option<BodyGate>,
     /// Check runners that could not finish this head's check, each left out until its time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_skips: Vec<RunnerSkip>,
@@ -543,9 +544,9 @@ pub struct WorkflowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_mark: Option<BatchMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) batch: Option<BatchPlace>,
+    pub batch: Option<BatchPlace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) taken_out: Option<TakenOut>,
+    pub taken_out: Option<TakenOut>,
     /// Persisted implementation branch when the default `drover/issue-<N>` is already occupied (e.g. declined PR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_branch: Option<String>,
@@ -606,42 +607,42 @@ pub struct RemotePass {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FailedCheck {
-    pub(crate) pr: u64,
-    pub(crate) gates: Vec<String>,
-    pub(crate) fix_rounds: u32,
+pub struct FailedCheck {
+    pub pr: u64,
+    pub gates: Vec<String>,
+    pub fix_rounds: u32,
     round_counted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct BodyGate {
-    pub(crate) pr: u64,
-    pub(crate) requests: u32,
-    pub(crate) failed: Option<BodyFailure>,
-    pub(crate) asked: Option<BodyAsk>,
-    pub(crate) push_tries: u32,
-    pub(crate) push_at: i64,
+pub struct BodyGate {
+    pub pr: u64,
+    pub requests: u32,
+    pub failed: Option<BodyFailure>,
+    pub asked: Option<BodyAsk>,
+    pub push_tries: u32,
+    pub push_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BodyFailure {
-    pub(crate) head: String,
-    pub(crate) body_digest: String,
-    pub(crate) output: String,
+pub struct BodyFailure {
+    pub head: String,
+    pub body_digest: String,
+    pub output: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BodyAsk {
-    pub(crate) lane: String,
-    pub(crate) turn_ended: Option<i64>,
-    pub(crate) sent_at: i64,
+pub struct BodyAsk {
+    pub lane: String,
+    pub turn_ended: Option<i64>,
+    pub sent_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TakenOut {
-    pub(crate) issues: Vec<u64>,
-    pub(crate) why: String,
+pub struct TakenOut {
+    pub issues: Vec<u64>,
+    pub why: String,
     #[serde(default)]
     pub(crate) sent: bool,
 }
@@ -651,17 +652,17 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 impl WorkflowState {
-    pub(crate) fn still_holds(&self) -> Option<&TakenOut> {
+    pub fn still_holds(&self) -> Option<&TakenOut> {
         self.taken_out.as_ref().filter(|t| !t.sent)
     }
 
-    pub(crate) fn told_to_take_out(&mut self) {
+    pub fn told_to_take_out(&mut self) {
         if let Some(gone) = self.taken_out.as_mut() {
             gone.sent = true;
         }
     }
 
-    pub(crate) fn take_out(&mut self, issues: &[u64], why: &str) {
+    pub fn take_out(&mut self, issues: &[u64], why: &str) {
         let earlier = self.still_holds().cloned();
         let (mut all, mut reasons) = earlier.map_or_else(Default::default, |t| (t.issues, vec![t.why]));
         all.extend(issues.iter().filter(|n| !all.contains(n)).copied().collect::<Vec<_>>());
@@ -674,7 +675,7 @@ impl WorkflowState {
         });
     }
 
-    pub(crate) fn keep_taken_out(&mut self, saved: Option<&TakenOut>) {
+    pub fn keep_taken_out(&mut self, saved: Option<&TakenOut>) {
         let sent = self.taken_out.take().filter(|t| t.sent);
         self.taken_out = saved.cloned().map(|t| {
             let told = sent.is_some_and(|s| s.issues == t.issues);
@@ -685,18 +686,18 @@ impl WorkflowState {
         });
     }
 
-    pub(crate) fn forget_runners(&mut self) {
+    pub fn forget_runners(&mut self) {
         self.runner_skips.clear();
         self.remote_pass = None;
     }
 
-    pub(crate) fn merge_landed(&mut self) {
+    pub fn merge_landed(&mut self) {
         self.pending_merge = None;
         self.merge_retry = None;
         self.heavy_bypasses = 0;
     }
 
-    pub(crate) fn record_failed_check(&mut self, pr: u64, round: u32, gates: &[String]) {
+    pub fn record_failed_check(&mut self, pr: u64, round: u32, gates: &[String]) {
         let mut failed = self.failed_check.take().filter(|f| f.pr == pr).unwrap_or_default();
         failed.pr = pr;
         failed.gates = gates.to_vec();
@@ -707,7 +708,7 @@ impl WorkflowState {
         self.failed_check = Some(failed);
     }
 
-    pub(crate) fn body_gate_for(&mut self, pr: u64) -> &mut BodyGate {
+    pub fn body_gate_for(&mut self, pr: u64) -> &mut BodyGate {
         let kept = self.body_gate.take().filter(|g| g.pr == pr);
         self.body_gate.insert(kept.unwrap_or(BodyGate {
             pr,
@@ -715,17 +716,17 @@ impl WorkflowState {
         }))
     }
 
-    pub(crate) fn start_fix_round(&mut self) {
+    pub fn start_fix_round(&mut self) {
         if let Some(failed) = self.failed_check.as_mut() {
             failed.round_counted = false;
         }
     }
 
-    pub(crate) fn failed_own_check(&self, pr: &HostPr) -> bool {
+    pub fn failed_own_check(&self, pr: &HostPr) -> bool {
         self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
     }
 
-    pub(crate) fn lane_started(&mut self, cloud: bool) {
+    pub fn lane_started(&mut self, cloud: bool) {
         self.stall_retry = None;
         self.cloud_lane = cloud;
         self.cloud_tried |= cloud;
@@ -733,15 +734,15 @@ impl WorkflowState {
         self.cloud_unclosed = None;
     }
 
-    pub(crate) fn clear_impl_retry(&mut self) {
+    pub fn clear_impl_retry(&mut self) {
         self.impl_attempts = 0;
         self.impl_retry_after = None;
         self.impl_started_at = None;
     }
 }
 
-pub(crate) const SPIKE_PROMOTE_OPTION: &str = "Promote";
-pub(crate) const SPIKE_DROP_OPTION: &str = "Drop";
+pub const SPIKE_PROMOTE_OPTION: &str = "Promote";
+pub const SPIKE_DROP_OPTION: &str = "Drop";
 
 /// The owner's answer to a finished spike's promote-or-drop ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,7 +754,7 @@ pub enum SpikeDecision {
 
 impl SpikeDecision {
     #[must_use]
-    pub(crate) fn from_answer(answer: &str) -> Option<Self> {
+    pub fn from_answer(answer: &str) -> Option<Self> {
         let a = answer.trim().to_ascii_lowercase();
         if a.starts_with("promote") {
             Some(Self::Promote)
@@ -826,7 +827,7 @@ pub struct ChecksAlone {
 }
 
 impl ChecksAlone {
-    pub(crate) fn new(code: AloneCode, reason: impl Into<String>) -> Self {
+    pub fn new(code: AloneCode, reason: impl Into<String>) -> Self {
         Self {
             code,
             reason: reason.into(),
@@ -869,7 +870,7 @@ pub struct BatchPeer {
 }
 
 impl BatchMark {
-    pub(crate) fn alone(head: &str, why: ChecksAlone) -> Self {
+    pub fn alone(head: &str, why: ChecksAlone) -> Self {
         Self {
             head: head.to_string(),
             failed: None,
@@ -878,7 +879,7 @@ impl BatchMark {
         }
     }
 
-    pub(crate) fn culprit(head: &str, batch: &str) -> Self {
+    pub fn culprit(head: &str, batch: &str) -> Self {
         let why = ChecksAlone::new(AloneCode::FailedCheck, format!("it failed the check of batch {batch}"));
         Self {
             failed: Some(batch.to_string()),
@@ -886,11 +887,11 @@ impl BatchMark {
         }
     }
 
-    pub(crate) fn holds(&self, head: &str) -> bool {
+    pub fn holds(&self, head: &str) -> bool {
         self.head == head && (self.failed.is_some() || self.why.is_some())
     }
 
-    pub(crate) fn failed_at(&self, head: &str) -> Option<&str> {
+    pub fn failed_at(&self, head: &str) -> Option<&str> {
         self.failed.as_deref().filter(|_| self.head == head)
     }
 }
@@ -906,7 +907,7 @@ pub struct UpdateConflict {
 }
 
 impl UpdateConflict {
-    pub(crate) fn scope(&self) -> String {
+    pub fn scope(&self) -> String {
         let files = self.files.join(", ");
         if self.extra.is_empty() {
             return files;
@@ -915,7 +916,7 @@ impl UpdateConflict {
     }
 }
 
-pub(crate) fn name_files(files: &[String]) -> String {
+pub fn name_files(files: &[String]) -> String {
     const SHOWN: usize = 12;
     let shown: Vec<&str> = files.iter().take(SHOWN).map(String::as_str).collect();
     let more = match files.len().saturating_sub(SHOWN) {
@@ -1342,7 +1343,7 @@ pub struct AccountInfo {
 
 impl AccountInfo {
     #[must_use]
-    pub(crate) fn is_signed_in(&self) -> bool {
+    pub fn is_signed_in(&self) -> bool {
         self.state != "signed_out" && self.state != "unknown"
     }
 
@@ -1356,7 +1357,7 @@ impl AccountInfo {
     }
 
     #[must_use]
-    pub(crate) fn has_headroom(&self, now: u64) -> bool {
+    pub fn has_headroom(&self, now: u64) -> bool {
         self.state == "signed_in"
             && !self.ending
             && self.limited_until.is_none_or(|t| t <= now)
@@ -1422,8 +1423,21 @@ pub struct DashboardStats {
 
 #[cfg(test)]
 mod tests {
-    use super::IssueStage;
+    use super::{IssueStage, QueueEntry};
     use drover_laws::stage::Stage;
+
+    pub(super) fn queued_entry(blocked_by: &[u64]) -> serde_json::Result<QueueEntry> {
+        serde_json::from_value(serde_json::json!({
+            "repo": "demo",
+            "issue": 7,
+            "position": 7,
+            "stage": IssueStage::Queued,
+            "round": 0,
+            "blocked_by": blocked_by,
+            "failed_heads": [],
+            "updated_at": 0,
+        }))
+    }
 
     #[test]
     fn issue_stages_map_one_to_one_onto_the_verified_statechart() {

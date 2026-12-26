@@ -166,9 +166,9 @@ flat. Ambition is in what a lane tries, never in what it claims.
 |---|---|
 | a Rust `const` list in one file | a central list: every feature PR edits it (a hot file) |
 | each feature's code checks its own needs | the Setup screen, doctor and the filer can't see them all; forgettable |
-| **one TOML file per feature in `crates/core/needs/`, collected by `build.rs` into a `Need` enum** | none that matter |
+| **one TOML file per feature in `crates/base/needs/`, collected by `build.rs` into a `Need` enum** | none that matter |
 
-**Decided:** `crates/core/needs/<feature>.toml` declares when the feature is on (`always`, a role, a job, a
+**Decided:** `crates/base/needs/<feature>.toml` declares when the feature is on (`always`, a role, a job, a
 config key) and its needs (`file`, `key`, `secret`, `tool`, `recipe`), each with `fix` and `required`. `build.rs`
 collects them as it collects `roles/jobs`, generating `Need` and `needs::path(Need)`. **Can't be forgotten:** a
 suite test fails when a `.drover/`, `.gatekeeper/` or `.agents/` path literal or a `secret:` name in
@@ -236,7 +236,7 @@ itself, so no cross-repo issue is hand-filed.
 | # | Slice | Builds | Blocked on |
 |---|---|---|---|
 | S1 | ratchet and recipe core | job keys `ratchet`, `playbook`; `ratchet::{recipe, measure, store, verdict, link}`; the `ratchet` check part; `RATCHET_WORSE`/`FLAT`/`AIM`; `drover ratchet ls|measure|file --kind idea --share`; `roles/ratchet.md` (the moon head) and its hedging test; `job-skipped`; `NO_BASELINE` reads a row | none |
-| S2 | gap registry and `setup` job | `crates/core/needs/`, `Need`, the path test, `drover setup scan`, tool `setup --json`, job keys `close_gone` and item `fleet`, doctor rows | S1 (job keys land together) |
+| S2 | gap registry and `setup` job | `crates/base/needs/`, `Need`, the path test, `drover setup scan`, tool `setup --json`, job keys `close_gone` and item `fleet`, doctor rows | S1 (job keys land together) |
 | S3 | Setup screen | queued `--design`; `/api/v1/setup`, the screen | S2 |
 | S4 | speed-app | `roles/jobs/speed-app.toml`, `roles/speed-app.md`, `drover-bench`, drover's `.drover/ratchet/speed-app.toml` (idle-pass memory first) | S1, #3211 |
 | S5 | speed-build | job, prompt, `roles/ratchet/speed-build/any.toml` | S1 |
@@ -262,7 +262,7 @@ S2 adds:
 
 ```toml
 [[collect]]
-dir = "crates/core/needs"
+dir = "crates/base/needs"
 glob = "*.toml"
 ```
 

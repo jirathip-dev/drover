@@ -30,16 +30,16 @@ impl CloudConfig {
         *self == Self::default()
     }
 
-    pub(crate) fn vm_ttl(&self) -> Duration {
+    pub fn vm_ttl(&self) -> Duration {
         Duration::from_secs(self.vm_ttl_mins.saturating_mul(60))
     }
 
-    pub(crate) fn allows(&self, repo: &str) -> bool {
+    pub fn allows(&self, repo: &str) -> bool {
         self.enabled && self.repos.iter().any(|r| r == repo)
     }
 }
 
-pub(crate) fn validate(cfg: &Config) -> Result<()> {
+pub fn validate(cfg: &Config) -> Result<()> {
     if let Some(name) = cfg.cloud.repos.iter().find(|r| !cfg.repo.contains_key(*r)) {
         anyhow::bail!("cloud.repos names `{name}`, which is not an attached repo");
     }

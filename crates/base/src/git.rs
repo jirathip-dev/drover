@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub(crate) fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -20,15 +20,15 @@ pub(crate) fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-pub(crate) fn raw(dir: &Path, args: &[&str]) -> Result<String> {
+pub fn raw(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes(dir, args)?).into_owned())
 }
 
-pub(crate) fn out(dir: &Path, args: &[&str]) -> Result<String> {
+pub fn out(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(raw(dir, args)?.trim().to_string())
 }
 
-pub(crate) fn ok(dir: &Path, args: &[&str]) -> bool {
+pub fn ok(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -37,11 +37,11 @@ pub(crate) fn ok(dir: &Path, args: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-pub(crate) fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+pub fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     git_with_stdin(cfg, args, cwd, Stdio::null())
 }
 
-pub(crate) fn git_command(cfg: &RepoConfig) -> Result<Command> {
+pub fn git_command(cfg: &RepoConfig) -> Result<Command> {
     let mut cmd = Command::new("git");
     if cfg.provider == ProviderKind::Forgejo {
         if let Some(tok) = cfg.load_token()? {
@@ -52,7 +52,7 @@ pub(crate) fn git_command(cfg: &RepoConfig) -> Result<Command> {
     Ok(cmd)
 }
 
-pub(crate) fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
+pub fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
     let mut cmd = git_command(cfg)?;
     cmd.args(args);
     if let Some(dir) = cwd {
@@ -70,7 +70,7 @@ pub(crate) fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub(crate) fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<String> {
+pub fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str) -> Vec<String> {
     if mirror_branch == "*" {
         let mut out = vec![repo_cfg.integration.clone()];
         if repo_cfg.integration != "main" {
@@ -82,7 +82,7 @@ pub(crate) fn resolve_mirror_branches(repo_cfg: &RepoConfig, mirror_branch: &str
     }
 }
 
-pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
+pub fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<String> {
     let url = repo_cfg.resolved_clone_url();
     let p = Path::new(&url);
     if !p.exists() {
@@ -109,7 +109,7 @@ pub(crate) fn bare_branch_sha(repo_cfg: &RepoConfig, branch: &str) -> Option<Str
     }
 }
 
-pub(crate) fn valid_oid(sha: &str) -> bool {
+pub fn valid_oid(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha.bytes().any(|b| b != b'0')
 }
 

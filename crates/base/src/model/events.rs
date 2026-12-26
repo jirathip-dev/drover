@@ -1,0 +1,14 @@
+pub const BUNDLE_FILED_EVENT: &str = "triage-bundle";
+
+pub const BUNDLE_IN_EVENT: &str = "bundled";
+
+pub const BUNDLE_RETURNED_EVENT: &str = "bundle-returned";
+
+pub const BUNDLE_CLOSED_EVENT: &str = "bundle-closed";
+
+pub const CI_EDIT_ASK_KIND: &str = "ci-edit";
+
+pub const INTAKE_ASK_KIND: &str = "mirror-intake";
+
+pub const INTAKE_WITHHELD: &str =
+    "A GitHub issue is waiting for the owner. Its text comes from outside and is withheld from agents.";

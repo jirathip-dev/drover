@@ -10,7 +10,7 @@ pub enum Provider {
 }
 
 impl Provider {
-    pub(crate) fn valid_project(self, project: &str) -> bool {
+    pub fn valid_project(self, project: &str) -> bool {
         match self {
             Self::Github => project.split('/').count() == 2,
             Self::Azure => project.split('/').count() == 3,
@@ -83,7 +83,7 @@ impl Route {
         self.provider.matches(&self.project, url)
     }
 
-    pub(crate) fn remote<'a>(&self, cfg: &'a RepoConfig) -> Result<&'a str> {
+    pub fn remote<'a>(&self, cfg: &'a RepoConfig) -> Result<&'a str> {
         let mut mirrors = cfg
             .mirror
             .iter()
@@ -98,7 +98,7 @@ impl Route {
         Ok(&mirror.remote_url)
     }
 
-    pub(crate) fn validate(&self, cfg: &RepoConfig) -> Result<()> {
+    pub fn validate(&self, cfg: &RepoConfig) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }

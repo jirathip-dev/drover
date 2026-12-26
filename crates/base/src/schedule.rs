@@ -6,28 +6,28 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) fn now_ts() -> i64 {
+pub fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 #[derive(Default)]
-pub(crate) struct Schedule {
-    pub(crate) jobs: Rotation,
-    pub(crate) ratchets: Rotation,
-    pub(crate) mirror_sync: Rotation,
-    pub(crate) mirror_watch: Rotation,
-    pub(crate) outbound_ci: Rotation,
+pub struct Schedule {
+    pub jobs: Rotation,
+    pub ratchets: Rotation,
+    pub mirror_sync: Rotation,
+    pub mirror_watch: Rotation,
+    pub outbound_ci: Rotation,
     drive: Rotation,
     history: Mutex<History>,
 }
 
 #[derive(Default)]
-pub(crate) struct Rotation(AtomicUsize);
+pub struct Rotation(AtomicUsize);
 
 impl Rotation {
-    pub(crate) fn targets(
+    pub fn targets(
         &self,
         cfg: &Config,
         repo: Option<&str>,
@@ -47,13 +47,13 @@ impl Rotation {
     }
 }
 
-pub(crate) struct DriveBudget {
-    pub(crate) heavy: HeavySlots,
-    pub(crate) held_serial: HashSet<String>,
+pub struct DriveBudget {
+    pub heavy: HeavySlots,
+    pub held_serial: HashSet<String>,
 }
 
 impl DriveBudget {
-    pub(crate) fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
+    pub fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
         let held_serial = lanes
             .iter()
             .filter(|lane| lane.is_live())
@@ -81,9 +81,9 @@ struct LastTurn {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Waiting {
-    pub(crate) heavy: bool,
-    pub(crate) serial: bool,
+pub struct Waiting {
+    pub heavy: bool,
+    pub serial: bool,
 }
 
 impl Waiting {
@@ -96,7 +96,7 @@ impl Waiting {
 }
 
 impl Schedule {
-    pub(crate) fn drive_order<'a>(
+    pub fn drive_order<'a>(
         &self,
         cfg: &'a Config,
         kicked: Option<&BTreeSet<String>>,
@@ -125,14 +125,14 @@ impl Schedule {
         targets
     }
 
-    pub(crate) fn order_checks<T>(&self, turns: &mut VecDeque<(&str, T)>) {
+    pub fn order_checks<T>(&self, turns: &mut VecDeque<(&str, T)>) {
         let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
         turns
             .make_contiguous()
             .sort_by_key(|(name, _)| history.repos.get(*name).map_or(0, |last| last.overflow));
     }
 
-    pub(crate) fn record(&self, name: &str, lane: bool, overflow: bool, waiting: Waiting) {
+    pub fn record(&self, name: &str, lane: bool, overflow: bool, waiting: Waiting) {
         let mut history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
         history.sequence = history.sequence.wrapping_add(1);
         let seq = history.sequence;

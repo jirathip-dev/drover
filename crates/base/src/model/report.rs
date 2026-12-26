@@ -8,17 +8,17 @@ pub struct DriveReport {
     pub effective_cap: usize,
     pub in_flight: usize,
     #[serde(skip)]
-    pub(crate) merged: Vec<Merged>,
+    pub merged: Vec<Merged>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Merged {
-    pub(crate) issue: u64,
-    pub(crate) summary: String,
+pub struct Merged {
+    pub issue: u64,
+    pub summary: String,
 }
 
 impl DriveReport {
-    pub(crate) fn landed(&mut self, issue: u64, summary: String) {
+    pub fn landed(&mut self, issue: u64, summary: String) {
         self.actions.push(summary.clone());
         self.merged.push(Merged { issue, summary });
     }

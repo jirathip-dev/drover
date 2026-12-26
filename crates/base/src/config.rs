@@ -1,7 +1,7 @@
-pub(crate) mod cloud;
-pub(crate) mod labels;
-pub(crate) mod outbound;
-pub(crate) mod runners;
+pub mod cloud;
+pub mod labels;
+pub mod outbound;
+pub mod runners;
 
 use crate::config::cloud::CloudConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
@@ -49,7 +49,7 @@ const MIRROR_WATCHES: [&str; 2] = ["push", "nightly"];
 
 impl MirrorConfig {
     #[must_use]
-    pub(crate) fn active_watches(&self, local_nightly: bool) -> Vec<&'static str> {
+    pub fn active_watches(&self, local_nightly: bool) -> Vec<&'static str> {
         MIRROR_WATCHES
             .into_iter()
             .filter(|w| match &self.watch {
@@ -60,21 +60,21 @@ impl MirrorConfig {
     }
 
     #[must_use]
-    pub(crate) fn nightly_is_implicit(&self) -> bool {
+    pub fn nightly_is_implicit(&self) -> bool {
         self.watch.is_none() && self.nightly_workflow.is_none()
     }
 
     #[must_use]
-    pub(crate) fn is_prerelease(&self, tag: &str) -> bool {
+    pub fn is_prerelease(&self, tag: &str) -> bool {
         self.prerelease_prefixes.iter().any(|p| tag.starts_with(p.as_str()))
     }
 
     #[must_use]
-    pub(crate) fn nightly_workflow(&self) -> &str {
+    pub fn nightly_workflow(&self) -> &str {
         self.nightly_workflow.as_deref().unwrap_or("nightly.yml")
     }
 
-    pub(crate) fn validate(&self, repo: &str) -> Result<()> {
+    pub fn validate(&self, repo: &str) -> Result<()> {
         let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
         for w in self.watch.iter().flatten() {
             if !MIRROR_WATCHES.contains(&w.as_str()) {
@@ -95,12 +95,12 @@ impl MirrorConfig {
         Ok(())
     }
 
-    pub(crate) fn validate_intake(&self, repo: &str, rcfg: &RepoConfig) -> Result<()> {
+    pub fn validate_intake(&self, repo: &str, rcfg: &RepoConfig) -> Result<()> {
         if !self.issue_intake {
             return Ok(());
         }
         let at = format!("repo.{repo}.mirror `{}`", self.remote_url);
-        let Some(slug) = crate::mirror_watch::github_slug(&self.remote_url) else {
+        let Some(slug) = crate::git::github_slug(&self.remote_url) else {
             return Err(anyhow!("{at}: issue_intake needs a GitHub mirror"));
         };
         if rcfg.provider == ProviderKind::Github && rcfg.slug.eq_ignore_ascii_case(&slug) {
@@ -160,18 +160,18 @@ impl WebhookConfig {
         Ok(())
     }
 
-    pub(crate) fn wants(&self, event: &str) -> bool {
+    pub fn wants(&self, event: &str) -> bool {
         self.events.is_empty() || self.events.iter().any(|e| e == "*" || e == event)
     }
 
-    pub(crate) fn load_url(&self) -> Result<String> {
+    pub fn load_url(&self) -> Result<String> {
         match &self.url_file {
             Some(file) => read_private_file("url_file", file),
             None => Ok(self.url.clone()),
         }
     }
 
-    pub(crate) fn load_secret(&self) -> Result<Option<String>> {
+    pub fn load_secret(&self) -> Result<Option<String>> {
         match &self.secret_file {
             Some(file) => read_private_file("secret_file", file).map(Some),
             None => Ok(Some(self.secret.clone()).filter(|s| !s.is_empty())),
@@ -189,7 +189,7 @@ fn read_private_file(key: &str, file: &Path) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn parse_without_values<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+pub fn parse_without_values<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     toml::from_str(raw).map_err(|err| {
         let said = err.message();
         let said = if said.starts_with("invalid ") {
@@ -586,12 +586,12 @@ impl PushConfig {
     }
 
     #[must_use]
-    pub(crate) fn active_subject(&self) -> Option<&str> {
+    pub fn active_subject(&self) -> Option<&str> {
         self.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
     #[must_use]
-    pub(crate) fn ttl(&self) -> u64 {
+    pub fn ttl(&self) -> u64 {
         self.ttl_secs.unwrap_or(86_400)
     }
 }
@@ -918,27 +918,27 @@ fn default_host_timeout_secs() -> u64 {
 }
 
 impl RepoConfig {
-    pub(crate) fn role_enabled(&self, role: &str) -> bool {
+    pub fn role_enabled(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
     }
 
-    pub(crate) fn batch_limit(&self) -> Option<usize> {
+    pub fn batch_limit(&self) -> Option<usize> {
         let local_first = self.check_runners.first().is_none_or(|n| *n == RunnerName::Local);
         self.batch_max
             .filter(|n| *n > 1 && self.serial.is_empty() && local_first)
     }
 
-    pub(crate) fn prefer_open_prs(&self) -> bool {
+    pub fn prefer_open_prs(&self) -> bool {
         self.heavy && self.finish_prs_first && self.fast_path_max_bypasses > 0
     }
 
     #[must_use]
-    pub(crate) fn uses_host_ci(&self) -> bool {
+    pub fn uses_host_ci(&self) -> bool {
         self.provider.uses_host_ci()
     }
 
     #[must_use]
-    pub(crate) fn drover_pushes(&self) -> bool {
+    pub fn drover_pushes(&self) -> bool {
         self.remote
             .drover_push
             .unwrap_or_else(|| self.provider.drover_pushes_by_default())
@@ -1014,7 +1014,7 @@ impl RepoConfig {
     }
 
     #[must_use]
-    pub(crate) fn private_names_env(&self) -> String {
+    pub fn private_names_env(&self) -> String {
         self.private_names
             .iter()
             .map(|n| n.trim())
@@ -1024,7 +1024,7 @@ impl RepoConfig {
     }
 
     #[must_use]
-    pub(crate) fn lane_env(&self) -> BTreeMap<String, String> {
+    pub fn lane_env(&self) -> BTreeMap<String, String> {
         let mut env = self.env.clone();
         let names = self.private_names_env();
         if !names.is_empty() {
@@ -1034,12 +1034,12 @@ impl RepoConfig {
     }
 
     #[must_use]
-    pub(crate) fn scrub(&self, text: &str) -> String {
+    pub fn scrub(&self, text: &str) -> String {
         scrub_names(text, &self.private_names)
     }
 
     #[must_use]
-    pub(crate) fn holds_private_name(&self, text: &str) -> bool {
+    pub fn holds_private_name(&self, text: &str) -> bool {
         let text = text.to_lowercase();
         let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
         self.private_names
@@ -1055,7 +1055,7 @@ impl RepoConfig {
             })
     }
 
-    pub fn load_token(&self) -> Result<Option<String>> {
+    pub(crate) fn load_token(&self) -> Result<Option<String>> {
         self.token_file
             .as_deref()
             .map(|file| read_private_file("token_file", file))
@@ -1137,7 +1137,7 @@ impl Config {
         Ok(cfg)
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.heavy_commands && !self.state_db.is_absolute() {
             return Err(anyhow!("heavy_commands requires an absolute state_db"));
         }
@@ -1195,12 +1195,12 @@ impl Config {
     }
 
     #[must_use]
-    pub(crate) fn mirror_watch_timeout(&self) -> std::time::Duration {
+    pub fn mirror_watch_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.mirror_watch_timeout_secs.max(1))
     }
 
     #[must_use]
-    pub(crate) fn mirror_upload_timeout(&self) -> std::time::Duration {
+    pub fn mirror_upload_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.mirror_upload_timeout_secs.max(1))
     }
 
@@ -1221,7 +1221,7 @@ impl Config {
         crate::config_file::write(path, &toml::to_string_pretty(&cfg)?)
     }
 
-    pub(crate) fn target_repos(&self, repo: Option<&str>) -> Result<Vec<String>> {
+    pub fn target_repos(&self, repo: Option<&str>) -> Result<Vec<String>> {
         match repo {
             Some(r) => self.repo(r).map(|_| vec![r.to_string()]),
             None => Ok(self.repo.keys().cloned().collect()),
@@ -1232,13 +1232,13 @@ impl Config {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
     }
 
-    pub(crate) fn scrub_all(&self, text: &str) -> String {
+    pub fn scrub_all(&self, text: &str) -> String {
         let mut names: Vec<String> = self.repo.values().flat_map(|r| r.private_names.clone()).collect();
         names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
         scrub_names(text, &names)
     }
 
-    pub(crate) fn stuck_lane_limit(&self, repo: &str) -> Option<i64> {
+    pub fn stuck_lane_limit(&self, repo: &str) -> Option<i64> {
         let own = self.repo.get(repo).and_then(|r| r.stuck_lane_secs);
         let secs = own.unwrap_or(self.stuck_lane_secs);
         (secs > 0).then(|| i64::try_from(secs).unwrap_or(i64::MAX))
@@ -1251,7 +1251,7 @@ impl Config {
     }
 
     #[must_use]
-    pub(crate) fn heavy_cap(&self) -> usize {
+    pub fn heavy_cap(&self) -> usize {
         self.max_heavy_in_flight.or(self.max_heavy).unwrap_or_else(|| {
             if self.command_mode() {
                 4
@@ -1337,10 +1337,10 @@ fn validate_repo_jobs<'a>(
     Ok(())
 }
 
-pub(crate) const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
+pub const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
 
 #[must_use]
-pub(crate) fn scrub_names(text: &str, names: &[String]) -> String {
+pub fn scrub_names(text: &str, names: &[String]) -> String {
     let mut out = text.to_string();
     for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
         out = replace_ascii_ci(&out, name, "***");
@@ -1445,7 +1445,7 @@ fn default_max_rounds() -> u32 {
     3
 }
 
-pub(crate) const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1200;
+pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1200;
 
 fn default_stuck_lane_secs() -> u64 {
     28_800
@@ -1547,7 +1547,7 @@ impl ScheduledJobConfig {
     }
 
     #[must_use]
-    pub(crate) fn close_gone(&self) -> bool {
+    pub fn close_gone(&self) -> bool {
         self.close_gone.unwrap_or(false)
     }
 }

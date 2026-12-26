@@ -412,13 +412,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "drover-base"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-hosts",
+ "drover-laws",
+ "rustix",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "drover-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "drover-base",
  "drover-har",
- "drover-hosts",
  "drover-laws",
  "drover-leakscan",
  "farrier-service",

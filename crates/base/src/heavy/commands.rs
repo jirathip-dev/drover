@@ -14,7 +14,7 @@ mod tests;
 
 pub use launch::{run, run_shim};
 
-pub(crate) const WAIT: &str = "waiting for heavy command capacity";
+pub const WAIT: &str = "waiting for heavy command capacity";
 const PRIORITY_BURST: u8 = 2;
 
 #[derive(Clone, Debug)]
@@ -102,7 +102,7 @@ impl Queue {
     }
 }
 
-pub(crate) struct Permit {
+pub struct Permit {
     lease: File,
     nonce: String,
     slot: usize,
@@ -239,15 +239,15 @@ impl Pool {
         Ok((ready == Some(true)).then_some(permit))
     }
 
-    pub(crate) fn check(&self, issue: u64, timeout: Duration) -> Result<Option<Permit>> {
+    pub fn check(&self, issue: u64, timeout: Duration) -> Result<Option<Permit>> {
         self.acquire(self.command("check", Some(issue), "checks"), timeout)
     }
 
-    pub(crate) fn rebuild(&self) -> Result<Option<Permit>> {
+    pub fn rebuild(&self) -> Result<Option<Permit>> {
         self.acquire(self.command("check", None, "resolve_cmd"), Duration::ZERO)
     }
 
-    pub(crate) fn job(&self, label: &str) -> Result<Permit> {
+    pub fn job(&self, label: &str) -> Result<Permit> {
         self.acquire(self.command("job", None, label), Duration::from_secs(30))?
             .context(WAIT)
     }
@@ -257,9 +257,9 @@ impl Pool {
     }
 }
 
-pub(crate) const LEASE_FD: u8 = 8;
+pub const LEASE_FD: u8 = 8;
 
-pub(crate) fn leased_shell(script: &str, lease: Option<&File>) -> Result<(std::process::Stdio, String)> {
+pub fn leased_shell(script: &str, lease: Option<&File>) -> Result<(std::process::Stdio, String)> {
     Ok(match lease {
         Some(file) => (
             file.try_clone().context("sharing heavy command lease")?.into(),
@@ -281,13 +281,13 @@ pub fn enforce(cfg: &mut Config) {
     apply(cfg, shells::bypasses);
 }
 
-pub(crate) fn enforce_recent(cfg: &mut Config) {
+pub fn enforce_recent(cfg: &mut Config) {
     apply(cfg, shells::recent_bypasses);
 }
 
-pub(crate) use shells::{bypasses, remember_report, reported};
+pub use shells::{bypasses, remember_report, reported};
 
-pub(crate) fn configure(cfg: &mut Config, path: Option<&Path>) {
+pub fn configure(cfg: &mut Config, path: Option<&Path>) {
     let limit = cfg.heavy_cap();
     let command_mode = cfg.command_mode();
     for (name, repo) in &mut cfg.repo {
@@ -302,7 +302,7 @@ pub(crate) fn configure(cfg: &mut Config, path: Option<&Path>) {
     }
 }
 
-pub(crate) fn status(cfg: &Config) -> Result<Vec<Command>> {
+pub fn status(cfg: &Config) -> Result<Vec<Command>> {
     match cfg.repo.values().find_map(|r| r.command_pool.as_ref()) {
         Some(pool) => pool.snapshot(),
         None => Ok(Vec::new()),

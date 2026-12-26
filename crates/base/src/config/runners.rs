@@ -3,7 +3,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub(crate) const MAX_RUNNING: usize = 16;
+pub const MAX_RUNNING: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,9 +16,9 @@ pub enum RunnerName {
 }
 
 impl RunnerName {
-    pub(crate) const RUNNABLE: [Self; 2] = [Self::Local, Self::Runners];
+    pub const RUNNABLE: [Self; 2] = [Self::Local, Self::Runners];
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Runners => "runners",
@@ -37,7 +37,7 @@ pub enum MachineTag {
 }
 
 impl MachineTag {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Linux => "linux",
             Self::Macos => "macos",
@@ -69,16 +69,16 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
-    pub(crate) fn slots(&self) -> usize {
+    pub fn slots(&self) -> usize {
         self.max_running.unwrap_or(1)
     }
 
-    pub(crate) fn bin(&self) -> PathBuf {
+    pub fn bin(&self) -> PathBuf {
         self.bin.as_deref().map_or_else(|| "runners".into(), expand_tilde)
     }
 }
 
-pub(crate) fn validate(cfg: &Config) -> Result<()> {
+pub fn validate(cfg: &Config) -> Result<()> {
     let listed = cfg.repo.iter().flat_map(|(repo, r)| {
         r.check_runners
             .iter()

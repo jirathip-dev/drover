@@ -403,7 +403,7 @@ Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleti
 When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
 Always processes all files in `dir` before returning any error so no raw HAR is left behind.
 
-## [`crates/core/src/heavy.rs`](../crates/core/src/heavy.rs)
+## [`crates/base/src/heavy.rs`](../crates/base/src/heavy.rs)
 
 - `HeavySlots::check_max` — Per-tick overflow heavy check passes allowed while `active >= max` (0 when `max == 0`).
 
@@ -444,7 +444,7 @@ stray builds on failure. A concurrent fork can hold a duplicate until exec.
 Only the cleanup assertion waits for the final close, for up to five seconds.
 Capacity and admission checks stay immediate.
 
-## [`crates/core/src/host/mod.rs`](../crates/core/src/host/mod.rs)
+## [`crates/base/src/host.rs`](../crates/base/src/host.rs)
 
 - `RepoHost::list_issues` — Recent issues, as one bounded host page: what the drive loop, asks and listings need every tick.
 
@@ -514,7 +514,7 @@ given is not sent, so the host keeps it as it is.
 - For a fix that landed in a batch, the commit comes from the event's `batch_pr`. The member PR never merges.
 - Every copied line is quoted and `<!--` is escaped, so outside text cannot forge a drover marker.
 
-## [`crates/core/src/model.rs`](../crates/core/src/model.rs)
+## [`crates/base/src/model.rs`](../crates/base/src/model.rs)
 
 - `IssueStage::Spike` — A time-boxed spike lane is researching the issue's question (drover#2): no PR, review or merge.
 
@@ -607,7 +607,7 @@ or `bug`-labelled issues from drover's event log) are counted.
 
 - `Resolved::Skip` — Why the job skips quietly: no issue, no lane, one `job-skipped` line.
 
-## [`crates/core/src/scratch.rs`](../crates/core/src/scratch.rs)
+## [`crates/base/src/scratch.rs`](../crates/base/src/scratch.rs)
 
 - Scratch paths stay short on macOS: test servers append their own paths, and Darwin limits a Unix socket
   path to 103 bytes.

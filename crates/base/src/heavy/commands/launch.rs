@@ -63,7 +63,7 @@ fn install(pool: &Pool, exe: &Path) -> Result<PathBuf> {
 }
 
 impl RepoConfig {
-    pub(crate) fn agent_env(&self, role: &str, issue: Option<u64>) -> Result<Env> {
+    pub fn agent_env(&self, role: &str, issue: Option<u64>) -> Result<Env> {
         let mut values = self.lane_env();
         let Some(pool) = &self.command_pool else {
             return Ok(values);
@@ -93,11 +93,11 @@ impl RepoConfig {
 }
 
 impl Permit {
-    pub(crate) fn lease(&self) -> &std::fs::File {
+    pub fn lease(&self) -> &std::fs::File {
         &self.lease
     }
 
-    pub(crate) fn mark(&self, env: &mut Env) {
+    pub fn mark(&self, env: &mut Env) {
         env.insert(LEASE.into(), self.nonce.clone());
     }
 

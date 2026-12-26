@@ -136,7 +136,7 @@ close_gone = true
 ```
 
 ```rust
-// crates/core/needs/verify.toml declares it; code reads the path only through the registry
+// crates/base/needs/verify.toml declares it; code reads the path only through the registry
 let recipe = needs::path(Need::VerifyRecipe);
 ```
 

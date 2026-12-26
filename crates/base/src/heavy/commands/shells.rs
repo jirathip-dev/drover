@@ -300,7 +300,7 @@ fn reasons(cfg: &Config, failed_secs: i64) -> Vec<String> {
     verify(cfg, failed_secs).unwrap_or_else(|e| vec![format!("the shell check failed: {e:#}")])
 }
 
-pub(crate) fn bypasses(cfg: &Config) -> Vec<String> {
+pub fn bypasses(cfg: &Config) -> Vec<String> {
     reasons(cfg, 0)
 }
 
@@ -312,11 +312,11 @@ fn report_file(cfg: &Config) -> PathBuf {
     cfg.state_db.with_extension("heavy").join("reported.json")
 }
 
-pub(crate) fn reported(cfg: &Config, report: &str) -> bool {
+pub fn reported(cfg: &Config, report: &str) -> bool {
     fs::read_to_string(report_file(cfg)).is_ok_and(|last| last == report)
 }
 
-pub(crate) fn remember_report(cfg: &Config, report: Option<&str>) -> Result<()> {
+pub fn remember_report(cfg: &Config, report: Option<&str>) -> Result<()> {
     let file = report_file(cfg);
     match report {
         Some(report) => replace(&file, report),

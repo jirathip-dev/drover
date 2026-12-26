@@ -12,7 +12,7 @@ const WHOLE_SECOND: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
-pub(crate) struct TimedOut(pub(crate) Duration);
+pub struct TimedOut(pub Duration);
 
 impl std::fmt::Display for TimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -22,20 +22,20 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
-pub(crate) struct Clock {
+pub struct Clock {
     limit: Duration,
     started: Instant,
 }
 
 impl Clock {
-    pub(crate) fn start(limit: Duration) -> Self {
+    pub fn start(limit: Duration) -> Self {
         Self {
             limit,
             started: Instant::now(),
         }
     }
 
-    pub(crate) fn left(&self) -> Result<Duration> {
+    pub fn left(&self) -> Result<Duration> {
         let left = self.limit.saturating_sub(self.started.elapsed());
         if left.is_zero() {
             return Err(TimedOut(self.limit).into());
@@ -43,13 +43,13 @@ impl Clock {
         Ok(left)
     }
 
-    pub(crate) fn end(&self) -> Option<Instant> {
+    pub fn end(&self) -> Option<Instant> {
         self.started.checked_add(self.limit)?.checked_add(WHOLE_SECOND)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct Stopped;
+pub struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,15 +84,15 @@ enum Stderr {
     Hold(File),
 }
 
-pub(crate) fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
     run(cmd, timeout, false, Stderr::Capture)
 }
 
-pub(crate) fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+pub fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> {
     run(cmd, timeout, true, Stderr::Capture)
 }
 
-pub(crate) fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
+pub fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
     cmd.stdin(stdin);
     let until = Until {
         timeout,
@@ -102,11 +102,11 @@ pub(crate) fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdi
     spawn_and_wait(cmd, &until, Stderr::Discard)
 }
 
-pub(crate) fn run_until(cmd: &mut Command, timeout: Duration, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
+pub fn run_until(cmd: &mut Command, timeout: Duration, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
     run_holding(cmd, timeout, stdin, None, stop)
 }
 
-pub(crate) fn run_holding(
+pub fn run_holding(
     cmd: &mut Command,
     timeout: Duration,
     stdin: Stdio,
@@ -122,7 +122,7 @@ pub(crate) fn run_holding(
     spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
 }
 
-pub(crate) fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String> {
+pub fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String> {
     let out = run_capture(cmd, timeout).with_context(|| what.to_string())?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
@@ -131,12 +131,12 @@ pub(crate) fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub(crate) fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<(Output, std::io::Result<()>)> {
+pub fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<(Output, std::io::Result<()>)> {
     let (child, written) = spawn_feeding(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()), input)?;
     Ok((child.wait_with_output()?, written))
 }
 
-pub(crate) fn feed_stdin(cmd: &mut Command, input: &[u8]) -> Result<(ExitStatus, std::io::Result<()>)> {
+pub fn feed_stdin(cmd: &mut Command, input: &[u8]) -> Result<(ExitStatus, std::io::Result<()>)> {
     let (mut child, written) = spawn_feeding(cmd.stdout(Stdio::null()).stderr(Stdio::null()), input)?;
     Ok((child.wait()?, written))
 }
@@ -147,7 +147,7 @@ fn spawn_feeding(cmd: &mut Command, input: &[u8]) -> Result<(Child, std::io::Res
     Ok((child, written))
 }
 
-pub(crate) fn is_timeout(err: &anyhow::Error) -> bool {
+pub fn is_timeout(err: &anyhow::Error) -> bool {
     err.downcast_ref::<TimedOut>().is_some()
 }
 
@@ -252,7 +252,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<std::io::R
     rx
 }
 
-pub(crate) fn read_pipe<R: Read>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+pub fn read_pipe<R: Read>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     if let Some(mut p) = pipe {
         p.read_to_end(&mut buf)?;
@@ -260,7 +260,7 @@ pub(crate) fn read_pipe<R: Read>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub(crate) fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
+pub fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
     if candidate == root || candidate.starts_with(root) {
         return true;
     }
