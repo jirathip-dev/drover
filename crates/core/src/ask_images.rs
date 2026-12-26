@@ -1,3 +1,4 @@
+use crate::records::ask_images::AskImage;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -5,12 +6,6 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) const DESIGN_IMAGES_DIR: &str = "docs/design";
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AskImage {
-    pub name: String,
-    pub bytes: Vec<u8>,
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Collected {

@@ -241,7 +241,7 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
             Some(format!("drover land resume{scope_arg}")),
         ));
     }
-    if waiting.contains(crate::drive::batch::MEMBER_WAIT) {
+    if waiting.contains(crate::records::batch::MEMBER_WAIT) {
         let kind = if waiting.contains(crate::drive::batch::RETRYING) {
             WaitKind::Other
         } else {

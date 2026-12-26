@@ -1,5 +1,5 @@
 use super::Store;
-use crate::push::apns::{ApnsEnv, ApnsToken, TokenFilter, TokenKind, TokenRow, Warning};
+use crate::records::apns::{ApnsEnv, ApnsToken, TokenFilter, TokenKind, TokenRow, Warning};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 

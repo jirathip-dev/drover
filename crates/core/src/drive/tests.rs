@@ -1,10 +1,10 @@
 use super::{
-    clear_findings, diff_excerpt, findings_section, follow_through_pending, land_hold_wait_reason, match_pr_for_issue,
-    record_failed_head,
+    clear_findings, diff_excerpt, findings_section, follow_through_pending, land_hold_wait_reason, record_failed_head,
 };
 use crate::host::fake::FakeHost;
 use crate::model::notes::record_findings;
 use crate::model::{HostPr, IssueStage, LandHold, QueueEntry, WorkflowState, FLEET_SCOPE};
+use crate::records::pr_match::match_pr_for_issue;
 use crate::rethink::FOLLOW_THROUGH_PENDING;
 
 fn entry(stage: IssueStage) -> QueueEntry {
@@ -544,10 +544,13 @@ fn match_pr_for_issue_and_closing_issues_edges() {
 
     assert!(match_pr_for_issue(12, "staging", &[unowned_pr("Fix #12")]).is_some());
 
-    assert_eq!(super::closing_issues("fixes#12"), Vec::<u64>::new());
-    assert_eq!(super::closing_issues("fixes 12"), Vec::<u64>::new());
-    assert_eq!(super::closing_issues("fixes # "), Vec::<u64>::new());
-    assert_eq!(super::closing_issues("Fixes #12 and closes: #13"), vec![12, 13]);
+    assert_eq!(crate::records::pr_match::closing_issues("fixes#12"), Vec::<u64>::new());
+    assert_eq!(crate::records::pr_match::closing_issues("fixes 12"), Vec::<u64>::new());
+    assert_eq!(crate::records::pr_match::closing_issues("fixes # "), Vec::<u64>::new());
+    assert_eq!(
+        crate::records::pr_match::closing_issues("Fixes #12 and closes: #13"),
+        vec![12, 13]
+    );
 }
 
 #[test]

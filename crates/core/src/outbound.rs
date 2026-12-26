@@ -7,7 +7,7 @@ mod snapshot;
 mod tests;
 mod worker;
 
-pub(crate) use same_tree::SameTree;
+pub(crate) use crate::records::outbound::SameTree;
 
 fn commit(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && s.bytes().any(|b| b != b'0')

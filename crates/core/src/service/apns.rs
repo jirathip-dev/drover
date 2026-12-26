@@ -3,10 +3,10 @@ use crate::config::Config;
 use crate::db::Store;
 use crate::model::{AskRecord, IssueStage};
 use crate::push::apns::{
-    covers, plan, Alert, ApnsToken, Counters, Event, Outcome, Push, Relay, Step, TokenFilter, TokenKind, TokenRow,
-    Warning, ENDED,
+    covers, plan, Alert, ApnsToken, Counters, Event, Outcome, Push, Relay, Step, TokenFilter, TokenKind, ENDED,
 };
 use crate::push::PushMessage;
+use crate::records::apns::{TokenRow, Warning};
 use crate::shed::LaneRunner;
 use anyhow::{anyhow, Result};
 use serde_json::json;

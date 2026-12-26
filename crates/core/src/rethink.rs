@@ -1,9 +1,9 @@
 use crate::config::labels::{architect_label, BUG_LABELS};
 use crate::config::{RepoConfig, ScheduledJobConfig};
 use crate::db::{Store, StoreAccess};
-use crate::drive::match_pr_for_issue;
 use crate::host::RepoHost;
 use crate::model::{HostIssue, HostPr, LaneInfo};
+use crate::records::pr_match::match_pr_for_issue;
 use crate::shed::LaneRunner;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};

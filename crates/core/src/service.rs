@@ -15,8 +15,8 @@ use crate::model::{
     FleetIssue, HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus,
     SelfUpdateStatus, SharedSlice, StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
-use crate::push::apns::Warning;
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
+use crate::records::apns::Warning;
 use crate::schedule::{DriveBudget, Schedule};
 use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
@@ -1337,8 +1337,9 @@ impl DroverService {
         let hi = host
             .get_issue(issue)
             .map_err(|e| anyhow!("{repo}#{issue}: no such issue on the host ({e:#})"))?;
-        let open_ready_pr = crate::drive::linked_pr(issue, &prs, |p| p.state.eq_ignore_ascii_case("open") && !p.draft)
-            .map(|p| p.number);
+        let open_ready_pr =
+            crate::records::pr_match::linked_pr(issue, &prs, |p| p.state.eq_ignore_ascii_case("open") && !p.draft)
+                .map(|p| p.number);
         self.with_store_projected(|s| {
             let (entry, ev) = s.queue_claim_with_event(
                 repo,
@@ -4137,7 +4138,7 @@ fn enrich_lanes_with_queue(store: &Store, lanes: &mut [LaneInfo], queue: &[Queue
                             .workflow
                             .pr_head_branch
                             .clone()
-                            .unwrap_or_else(|| crate::drive::default_impl_branch(entry)),
+                            .unwrap_or_else(|| crate::records::pr_match::default_impl_branch(entry)),
                     );
                 }
             }
@@ -4610,7 +4611,7 @@ fn refresh_repo_queue_entries(
             if let Some(branch) = &entry.workflow.pr_head_branch {
                 tracked_branches.insert(branch.clone());
             } else if entry.workflow.spike.is_none() && (entry.pr_number.is_some() || entry.stage.is_in_flight()) {
-                tracked_branches.insert(crate::drive::default_impl_branch(entry));
+                tracked_branches.insert(crate::records::pr_match::default_impl_branch(entry));
             }
         }
     }
@@ -4693,7 +4694,7 @@ fn collect_external_prs(
             head_branch: pr.head_branch.clone(),
             base_branch: pr.base_branch.clone(),
             draft: pr.draft,
-            issue: crate::drive::pr_linked_issue(pr),
+            issue: crate::records::pr_match::pr_linked_issue(pr),
             author: pr.author.clone(),
             url: pr.url.clone(),
             updated_at: pr.updated_at,

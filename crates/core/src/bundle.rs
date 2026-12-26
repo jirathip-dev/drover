@@ -3,11 +3,11 @@ use crate::db::{Store, StoreAccess, TakeOut};
 use crate::drive::{DriveReport, LaneCtx, WorktreeManager};
 use crate::flow::{FlowAction, IssueFacts, PreImplStage};
 use crate::host::RepoHost;
-use crate::model::{BundleLink, HostIssue, HostPr, IssueStage, LaneInfo, QueueEntry};
+use crate::model::{HostIssue, HostPr, IssueStage, LaneInfo, QueueEntry};
+use crate::records::bundle::{busy, started, Member};
 use crate::service::DroverService;
 use crate::triage::{protection, LiveFacts, TriageReport};
 use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -18,16 +18,6 @@ const TAKEN_OUT_HEADING: &str = "## Taken out";
 const MAX: usize = 6;
 const AUTO_MAX: usize = 5;
 const SPECIAL_TITLES: [&str; 4] = ["rethink:", "follow-ups:", "hotspots:", "setup:"];
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Member {
-    pub(crate) bundle: u64,
-    pub(crate) issue: u64,
-    pub(crate) title: String,
-    pub(crate) keep_open: bool,
-    pub(crate) entry: Option<QueueEntry>,
-    pub(crate) waiters: Vec<u64>,
-}
 
 /// What `drover triage bundle` was asked to file.
 #[derive(Debug, Clone, Copy)]
@@ -63,60 +53,6 @@ fn is_triage_lane(repo: &str, cfg: &RepoConfig, lane: &str) -> bool {
 
 pub(crate) fn is_bundle_body(body: &str) -> bool {
     body.lines().any(|l| l.trim_end() == LIST_HEADING)
-}
-
-pub(crate) fn started(entry: &QueueEntry) -> Option<String> {
-    let wf = &entry.workflow;
-    if entry.stage != IssueStage::Queued {
-        return Some(format!("is already at `{}`", entry.stage.as_str()));
-    }
-    if let Some(pr) = entry.pr_number {
-        return Some(format!("has PR #{pr}"));
-    }
-    if let Some(lane) = &entry.lane {
-        return Some(format!("has lane `{lane}`"));
-    }
-    if entry.has_claim() {
-        let by = entry.claimed_by.as_deref().unwrap_or("an outside agent");
-        return Some(format!("is claimed by {by}"));
-    }
-    if wf.spike.is_some() {
-        return Some("is queued as a spike".into());
-    }
-    if let Some(stage) = wf.done.first() {
-        return Some(format!("already has a finished {stage} stage"));
-    }
-    let tried = entry.round > 0
-        || !entry.failed_heads.is_empty()
-        || wf.impl_attempts > 0
-        || wf.impl_branch.is_some()
-        || !wf.declined_prs.is_empty();
-    tried.then(|| "was started before".into())
-}
-
-fn blockers(queue: &[QueueEntry], issue: u64) -> &[u64] {
-    let entry = queue.iter().find(|e| e.issue == issue);
-    entry.map_or(&[][..], |e| e.blocked_by.as_slice())
-}
-
-fn waited_on(queue: &[QueueEntry], from: &[u64]) -> BTreeSet<u64> {
-    let mut todo = from.to_vec();
-    let mut seen = BTreeSet::new();
-    while let Some(n) = todo.pop() {
-        todo.extend(blockers(queue, n).iter().filter(|b| seen.insert(**b)));
-    }
-    seen
-}
-
-pub(crate) fn waits_on_itself(queue: &[QueueEntry], bundled: &[u64]) -> Option<u64> {
-    let comes_back = |n: &u64| !bundled.contains(n) && blockers(queue, *n).iter().any(|b| bundled.contains(b));
-    waited_on(queue, bundled).into_iter().find(comes_back)
-}
-
-pub(crate) fn waits_through(queue: &[QueueEntry], issue: u64, bundles: &BTreeSet<u64>) -> Option<u64> {
-    waited_on(queue, &[issue])
-        .into_iter()
-        .find(|b| bundles.contains(b) && waited_on(queue, &[*b]).contains(&issue))
 }
 
 fn words(text: &str) -> String {
@@ -205,7 +141,7 @@ fn ends_sentence(word: &str) -> bool {
 }
 
 fn is_closing(word: &str) -> bool {
-    crate::drive::CLOSING_KEYWORDS
+    crate::records::pr_match::CLOSING_KEYWORDS
         .iter()
         .any(|k| word.eq_ignore_ascii_case(k))
 }
@@ -672,12 +608,15 @@ impl HostPrs {
 
     fn read(host: &dyn RepoHost, bundle: u64, entry: Option<&QueueEntry>) -> Result<Self> {
         let tracked = entry.and_then(|e| e.pr_number);
-        let own = entry.map_or_else(|| format!("drover/issue-{bundle}"), crate::drive::default_impl_branch);
+        let own = entry.map_or_else(
+            || format!("drover/issue-{bundle}"),
+            crate::records::pr_match::default_impl_branch,
+        );
         let belongs = |p: &HostPr| {
             Some(p.number) == tracked
                 || p.issue == Some(bundle)
                 || (p.same_repo && p.head_branch == own)
-                || crate::drive::closing_issues(&p.body).contains(&bundle)
+                || crate::records::pr_match::closing_issues(&p.body).contains(&bundle)
         };
         let is_merged = |p: &HostPr| p.state.eq_ignore_ascii_case("merged");
         let mut landed = tracked.map(|n| host.get_pr(n)).transpose()?.filter(is_merged);
@@ -688,7 +627,9 @@ impl HostPrs {
             .list_open_prs()?
             .iter()
             .filter(|p| {
-                belongs(p) || entry.is_some_and(|e| crate::drive::unrecorded_pr(e, std::slice::from_ref(*p)).is_some())
+                belongs(p)
+                    || entry
+                        .is_some_and(|e| crate::records::pr_match::unrecorded_pr(e, std::slice::from_ref(*p)).is_some())
             })
             .map(|p| p.number)
             .collect();
@@ -726,34 +667,6 @@ fn in_use(entry: &QueueEntry, prs: &HostPrs) -> Option<String> {
             "has PR #{pr}, which is still open: close it on the host first, or park the bundle if the host can't close a PR"
         ))
     })
-}
-
-pub(crate) fn busy(entry: &QueueEntry) -> Option<String> {
-    if let Some(lane) = &entry.lane {
-        return Some(format!(
-            "has lane `{lane}`: stop that lane first, which parks the bundle"
-        ));
-    }
-    let by = entry.claimed_by.as_deref().filter(|_| entry.has_claim())?;
-    Some(format!(
-        "is claimed by {by}: `drover queue unclaim {} {}` releases it first",
-        entry.repo, entry.issue
-    ))
-}
-
-pub(crate) fn building(issue: u64, pr: &HostPr, queue: &[QueueEntry]) -> Option<u64> {
-    let own = queue
-        .iter()
-        .find(|e| e.issue == issue)
-        .map_or_else(|| format!("drover/issue-{issue}"), crate::drive::default_impl_branch);
-    if pr.head_branch == own {
-        return None;
-    }
-    queue
-        .iter()
-        .filter(|e| e.issue != issue && !e.stage.is_terminal() && matches!(e.bundle, Some(BundleLink::Of { .. })))
-        .find(|e| crate::drive::unrecorded_pr(e, std::slice::from_ref(pr)).is_some())
-        .map(|e| e.issue)
 }
 
 fn rethink_child(entry: &QueueEntry, queue: &[QueueEntry]) -> Option<String> {

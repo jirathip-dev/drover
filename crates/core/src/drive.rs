@@ -22,6 +22,7 @@ use crate::model::{
     LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION,
     RETRY_MERGE_OPTION, START_FRESH_PR_OPTION,
 };
+use crate::records::pr_match::{default_impl_branch, match_pr_for_issue, pr_links_issue};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::{Fleet, SpikeCtx};
@@ -305,151 +306,12 @@ impl WorktreeManager for GitWorktreeManager {
     }
 }
 
-fn title_mentions_issue_exact(title: &str, issue: u64) -> bool {
-    let needle = format!("#{issue}");
-    let bytes = title.as_bytes();
-    let mut start = 0;
-    while let Some(rel) = title[start..].find(&needle) {
-        let idx = start + rel;
-        let before_ok = idx == 0 || !bytes.get(idx.saturating_sub(1)).is_some_and(u8::is_ascii_alphanumeric);
-        let after = idx + needle.len();
-        let after_ok = !bytes.get(after).is_some_and(u8::is_ascii_digit);
-        if before_ok && after_ok {
-            return true;
-        }
-        start = after;
-    }
-    false
-}
-
-/// Strictly match an OPEN same-repo PR to an issue: 1.
-#[must_use]
-pub fn match_pr_for_issue(issue: u64, integration: &str, prs: &[HostPr]) -> Option<HostPr> {
-    find_pr_for_issue(issue, prs, |p| {
-        p.state.eq_ignore_ascii_case("open") && p.same_repo && !is_forbidden_head_branch(&p.head_branch, integration)
-    })
-}
-
-#[must_use]
-pub(crate) fn linked_pr(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> bool) -> Option<HostPr> {
-    find_pr_for_issue(issue, prs, &wanted)
-        .or_else(|| prs.iter().find(|p| wanted(p) && pr_links_issue(p, issue)).cloned())
-}
-
-pub(crate) fn unrecorded_pr(entry: &QueueEntry, prs: &[HostPr]) -> Option<HostPr> {
-    let wanted = |p: &HostPr| {
-        p.state.eq_ignore_ascii_case("open")
-            && p.same_repo
-            && !is_forbidden_head_branch(&p.head_branch, "")
-            && !entry.workflow.declined_prs.contains(&p.number)
-    };
-    let own = default_impl_branch(entry);
-    prs.iter()
-        .find(|p| wanted(p) && p.head_branch == own)
-        .cloned()
-        .or_else(|| linked_pr(entry.issue, prs, wanted))
-}
-
-fn find_pr_for_issue(issue: u64, prs: &[HostPr], wanted: impl Fn(&HostPr) -> bool) -> Option<HostPr> {
-    let found: Vec<&HostPr> = prs.iter().filter(|p| wanted(p)).collect();
-
-    if let Some(pr) = found.iter().find(|p| p.issue == Some(issue)) {
-        return Some((*pr).clone());
-    }
-
-    let unowned: Vec<&HostPr> = found.into_iter().filter(|p| p.issue.is_none()).collect();
-
-    let branch_markers = [
-        format!("issue-{issue}"),
-        format!("drover/{issue}"),
-        format!("fix/{issue}"),
-        format!("feat/{issue}"),
-    ];
-    if let Some(pr) = unowned.iter().find(|p| {
-        let b = p.head_branch.to_ascii_lowercase();
-        branch_markers.iter().any(|m| b == *m || b.ends_with(&format!("/{m}")))
-    }) {
-        return Some((*pr).clone());
-    }
-
-    unowned
-        .iter()
-        .find(|p| title_mentions_issue_exact(&p.title, issue))
-        .map(|p| (*p).clone())
-}
-
-pub(crate) const CLOSING_KEYWORDS: [&str; 9] = [
-    "closes", "closed", "close", "fixes", "fixed", "fix", "resolves", "resolved", "resolve",
-];
-
-#[must_use]
-pub(crate) fn closing_issues(text: &str) -> Vec<u64> {
-    let bytes = text.as_bytes();
-    let lower = text.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while bytes.get(i).is_some() {
-        let before_ok = i == 0
-            || !bytes
-                .get(i.saturating_sub(1))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        if before_ok {
-            let rest = lower.get(i..).unwrap_or("");
-            if let Some(kw) = CLOSING_KEYWORDS.iter().find(|k| rest.starts_with(**k)) {
-                let mut pos = i + kw.len();
-                let mut saw_sep = false;
-                while let Some(&b) = lower_bytes.get(pos) {
-                    if b.is_ascii_whitespace() || b == b':' {
-                        saw_sep = true;
-                        pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if saw_sep && lower_bytes.get(pos) == Some(&b'#') {
-                    pos += 1;
-                    let digit_start = pos;
-                    while lower_bytes.get(pos).is_some_and(u8::is_ascii_digit) {
-                        pos += 1;
-                    }
-                    let after_ok = !lower_bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric);
-                    if after_ok {
-                        if let Some(n) = text.get(digit_start..pos).and_then(|s| s.parse::<u64>().ok()) {
-                            if n > 0 && !out.contains(&n) {
-                                out.push(n);
-                            }
-                            i = pos;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-#[must_use]
-pub(crate) fn pr_linked_issue(pr: &HostPr) -> Option<u64> {
-    pr.issue.or_else(|| closing_issues(&pr.body).into_iter().next())
-}
-
-#[must_use]
-pub(crate) fn pr_links_issue(pr: &HostPr, issue: u64) -> bool {
-    if let Some(linked) = pr.issue {
-        return linked == issue;
-    }
-    closing_issues(&pr.body).contains(&issue)
-}
-
 fn is_pr_tracked_by_other(issue: u64, pr: &HostPr, entries: &[QueueEntry]) -> bool {
     entries.iter().any(|e| {
         !e.stage.is_terminal()
             && e.issue != issue
             && (e.pr_number == Some(pr.number) || e.workflow.pr_head_branch.as_deref() == Some(pr.head_branch.as_str()))
-    }) || crate::bundle::building(issue, pr, entries).is_some()
+    }) || crate::records::bundle::building(issue, pr, entries).is_some()
 }
 
 fn is_own_impl_branch(entry: &QueueEntry, pr: &HostPr) -> bool {
@@ -1008,14 +870,6 @@ fn review_guidance(round: u32, max_rounds: u32) -> String {
          After a pure-update merge, a passing `drover/checks` on this exact head is authoritative for those \
          checks. Do not fail solely because the PR body still cites the pre-merge SHA."
     )
-}
-
-pub(crate) fn default_impl_branch(entry: &QueueEntry) -> String {
-    entry
-        .workflow
-        .impl_branch
-        .clone()
-        .unwrap_or_else(|| format!("drover/issue-{}", entry.issue))
 }
 
 fn pr_branch(matched_pr: Option<&HostPr>, entry: &QueueEntry) -> String {
@@ -1636,7 +1490,7 @@ fn harvest_impl_or_fix(
     } else {
         if entry.stage == IssueStage::Impl && has_open_pr {
             entry.workflow.clear_impl_retry();
-            cloud::close::forget_left(entry);
+            crate::records::cloud::forget_left(entry);
         }
         (None, None)
     };

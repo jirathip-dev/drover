@@ -25,6 +25,7 @@ pub mod outbound;
 pub mod pets;
 pub mod push;
 pub mod ratchet;
+mod records;
 pub(crate) mod release;
 pub mod repo_ctx;
 pub(crate) mod rethink;
@@ -854,11 +855,20 @@ mod tests {
             mk(5099, Some(4901), "open", "custom-branch", "Unrelated title", ""),
         ];
 
-        assert_eq!(crate::drive::match_pr_for_issue(4920, "staging", &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(4887, "staging", &prs), None);
-        assert_eq!(crate::drive::match_pr_for_issue(5009, "staging", &prs), None);
         assert_eq!(
-            crate::drive::match_pr_for_issue(4901, "staging", &prs).map(|p| p.number),
+            crate::records::pr_match::match_pr_for_issue(4920, "staging", &prs),
+            None
+        );
+        assert_eq!(
+            crate::records::pr_match::match_pr_for_issue(4887, "staging", &prs),
+            None
+        );
+        assert_eq!(
+            crate::records::pr_match::match_pr_for_issue(5009, "staging", &prs),
+            None
+        );
+        assert_eq!(
+            crate::records::pr_match::match_pr_for_issue(4901, "staging", &prs).map(|p| p.number),
             Some(5099)
         );
     }

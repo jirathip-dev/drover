@@ -68,7 +68,7 @@ impl Reservation {
         !self.batch && self.repo == repo && self.issue == issue
     }
 
-    pub(super) fn runs_batch(&self, repo: &str, batch: &super::batch::Batch) -> bool {
+    pub(super) fn runs_batch(&self, repo: &str, batch: &crate::records::batch::Batch) -> bool {
         self.batch && self.repo == repo && batch.members.iter().any(|m| m.commit == self.head)
     }
 

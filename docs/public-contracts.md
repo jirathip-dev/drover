@@ -216,14 +216,6 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
 
-**`match_pr_for_issue`**
-
-Strictly match an OPEN same-repo PR to an issue:
-1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
-2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
-3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
-4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
-
 ## [`crates/core/src/drive/batch.rs`](../crates/core/src/drive/batch.rs)
 
 - A pass belongs to the exact commit the check ran on. It is recorded on the batch commit and on no member head,
@@ -606,6 +598,16 @@ or `bug`-labelled issues from drover's event log) are counted.
 - `Lang::Any` — A built-in that applies whatever the language (`<job>/any.toml`). Never detected.
 
 - `Resolved::Skip` — Why the job skips quietly: no issue, no lane, one `job-skipped` line.
+
+## [`crates/core/src/records/pr_match.rs`](../crates/core/src/records/pr_match.rs)
+
+**`match_pr_for_issue`**
+
+Strictly match an OPEN same-repo PR to an issue:
+1. Authoritative `pr.issue == Some(issue)` (e.g. Anvil).
+2. Reject any PR explicitly belonging to another issue (`pr.issue == Some(other)`).
+3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
+4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
 
 ## [`crates/base/src/scratch.rs`](../crates/base/src/scratch.rs)
 

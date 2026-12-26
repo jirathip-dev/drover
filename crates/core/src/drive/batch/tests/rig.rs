@@ -1,4 +1,4 @@
-use super::super::{Batch, MAX_ERRORS};
+use super::super::MAX_ERRORS;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{GitWorktreeManager, WorktreeManager, LANE_PR_BODY};
@@ -7,6 +7,7 @@ use crate::host::RepoHost;
 use crate::model::{
     CheckState, EventRecord, HostIssue, HostPr, IssueStage, PendingMerge, QueueEntry, StageVerdict, WorkflowState,
 };
+use crate::records::batch::Batch;
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;

@@ -1,10 +1,11 @@
-use super::{check_alone, numbers, one_line, record_left_out, short, show, Batch, BatchCtx, Member, Phase};
+use super::{check_alone, one_line, record_left_out, show, BatchCtx};
 use crate::drive::{
     body_gate, checks, is_lane_live_for_entry, lane_push, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot,
 };
 use crate::flow::{decide, FlowAction};
 use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
+use crate::records::batch::{numbers, short, Batch, Member, Phase};
 use anyhow::Result;
 use serde_json::json;
 use std::cell::OnceCell;

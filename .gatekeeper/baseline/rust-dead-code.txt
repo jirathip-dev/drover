@@ -1,7 +1,6 @@
 crates/core/src/db.rs: pub fn queue_get: no other crate names it
 crates/core/src/db.rs: pub fn queue_upsert: no other crate names it
 crates/core/src/drive.rs: pub fn drive_repo: only tests name it
-crates/core/src/drive.rs: pub fn match_pr_for_issue: no other crate names it
 crates/core/src/drive.rs: pub fn parse_review_verdict: no other crate names it
 crates/core/src/flow.rs: pub fn decide: no other crate names it
 crates/core/src/flow.rs: pub fn effective_in_flight_cap: no other crate names it

@@ -2,13 +2,13 @@ use crate::config::RepoConfig;
 use crate::db::{PendingDriveAsk, Store, StoreAccess};
 use crate::drive::DriveReport;
 use crate::model::{AskRecord, CloudUnclosed, LaneInfo, QueueEntry, PARK_OPTION, RETRY_IMPL_OPTION};
+use crate::records::cloud::{mark_unclosed, remember_left, LEFT_NOTE};
 use crate::shed::cloud_close::AtLimit;
 use crate::shed::{close_paused_lane, default_lane_name, Closed, LaneRunner};
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashMap;
 
-const LEFT_NOTE: &str = "cloud_left";
 const GONE: &str = "the lane is gone from Shed";
 
 pub(crate) fn left_section(entry: &QueueEntry) -> String {
@@ -20,23 +20,6 @@ pub(crate) fn left_section(entry: &QueueEntry) -> String {
              start, and bring over what is still right. Check that work the branch already has is finished.\n"
         )
     })
-}
-
-pub(crate) fn remember_left(entry: &mut QueueEntry, left: &str) {
-    entry.workflow.notes.insert(LEFT_NOTE.into(), left.into());
-}
-
-pub(crate) fn forget_left(entry: &mut QueueEntry) {
-    entry.workflow.notes.remove(LEFT_NOTE);
-}
-
-pub(crate) fn mark_unclosed(entry: &mut QueueEntry, stopped: bool, note: String) -> Option<CloudUnclosed> {
-    let before = entry.workflow.cloud_unclosed.take();
-    entry.workflow.cloud_unclosed = Some(CloudUnclosed {
-        stopped: stopped || before.as_ref().is_some_and(|b| b.stopped),
-        note,
-    });
-    before
 }
 
 pub(crate) fn has_cloud_lane(lanes: &dyn LaneRunner, repo: &str, name: &str) -> Result<bool> {

@@ -8,8 +8,8 @@ mod pets;
 
 pub(crate) use bundle::{NewBundle, TakeOut};
 
-use crate::flow::{stage_feedback_key, PreImplStage};
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
+use crate::model::stage::{stage_feedback_key, PreImplStage};
 use crate::model::{
     allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
     resolve_ask_choice, AgentKeyInfo, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
@@ -17,7 +17,7 @@ use crate::model::{
     MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS,
     ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
 };
-use crate::push::PushSubscription;
+use crate::records::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -1167,7 +1167,7 @@ impl Store {
         }
         let mut active = self.queue_list(Some(repo), false)?;
         self.show_bundles(Some(repo), &mut active)?;
-        if let Some(bundle) = crate::bundle::building(issue, pr, &active) {
+        if let Some(bundle) = crate::records::bundle::building(issue, pr, &active) {
             return Err(anyhow!(
                 "PR #{} (`{}`) belongs to the bundle {repo}#{bundle}",
                 pr.number,
@@ -1431,7 +1431,7 @@ impl Store {
             let Some(mut entry) = entry.filter(|e| !e.workflow.cloud_late) else {
                 return Ok(());
             };
-            crate::cloud::close::remember_left(&mut entry, left);
+            crate::records::cloud::remember_left(&mut entry, left);
             entry.workflow.cloud_unclosed = None;
             s.queue_upsert(&entry)
         })
@@ -1445,7 +1445,7 @@ impl Store {
             let Some(mut entry) = s.queue_get(&repo, issue)? else {
                 return Ok(());
             };
-            let before = crate::cloud::close::mark_unclosed(&mut entry, true, note.into());
+            let before = crate::records::cloud::mark_unclosed(&mut entry, true, note.into());
             s.queue_upsert(&entry)?;
             if before.is_none() {
                 let data = serde_json::json!({"lane": lane, "note": note});
@@ -1787,7 +1787,7 @@ impl Store {
             if s.has_open_ask(repo, issue)? {
                 return Ok(None);
             }
-            if !crate::flow::unresolved_blockers(&fresh, done_issues).is_empty() {
+            if !crate::model::stage::unresolved_blockers(&fresh, done_issues).is_empty() {
                 return Ok(None);
             }
             let prev_waiting = fresh.waiting;

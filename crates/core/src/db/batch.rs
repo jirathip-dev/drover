@@ -1,5 +1,5 @@
 use super::Store;
-use crate::drive::batch::Batch;
+use crate::records::batch::Batch;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 

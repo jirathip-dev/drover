@@ -1,7 +1,7 @@
 use super::Store;
-use crate::bundle::{busy, started, waits_on_itself, waits_through, Member};
 use crate::model::events::{BUNDLE_CLOSED_EVENT, BUNDLE_FILED_EVENT, BUNDLE_IN_EVENT, BUNDLE_RETURNED_EVENT};
 use crate::model::{BundleLink, BundledIssue, HostIssue, IssueStage, QueueEntry, WorkflowState, PARK_OPTION};
+use crate::records::bundle::{busy, started, waits_on_itself, waits_through, Member};
 use anyhow::{bail, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;

@@ -1,5 +1,5 @@
 use super::Store;
-use crate::needs_you::{LaneProgress, NeedItem, PushFailure};
+use crate::records::needs_you::{LaneProgress, NeedItem, PushFailure};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;

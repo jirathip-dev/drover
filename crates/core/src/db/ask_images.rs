@@ -1,5 +1,5 @@
 use super::Store;
-use crate::ask_images::AskImage;
+use crate::records::ask_images::AskImage;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 

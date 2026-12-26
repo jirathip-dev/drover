@@ -2,6 +2,7 @@ mod form;
 mod land;
 mod tree;
 
+use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
 pub(crate) use form::Pool;
 pub(crate) use tree::{BatchTree, DIR};
 
@@ -14,213 +15,25 @@ use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::host::MergeDeferred;
-use crate::model::{
-    AloneCode, BatchMark, BatchPeer, BatchPlace, BatchState, ChecksAlone, HostPr, IssueStage, QueueEntry,
-};
+use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, HostPr, IssueStage, QueueEntry};
 use crate::process::{is_timeout, Clock, TimedOut};
 use crate::ratchet::check::{run_guards, run_with_access, Lab, Pr};
 use crate::repo_ctx::RepoConventions;
 use anyhow::{anyhow, ensure, Result};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-pub(crate) const BRANCH_PREFIX: &str = "drover/batch-";
 pub(crate) const LANDED_TITLE: &str = "MERGED via #";
-pub(crate) const MEMBER_WAIT: &str = "(in batch ";
+
 pub(crate) const RETRYING: &str = "hit a host error, retrying";
-const RUNNING: &str = "checks running";
+
 const MAX_ERRORS: u32 = 5;
 const RETRY_SECS: i64 = 60;
-const BODY_CHARS: usize = 50_000;
+
 const WHY_CHARS: usize = 300;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum Phase {
-    Checking,
-    Landing,
-    Settling,
-    Dropped,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Member {
-    pub(crate) issue: u64,
-    pub(crate) pr: u64,
-    pub(crate) head: String,
-    pub(crate) branch: String,
-    pub(crate) title: String,
-    pub(crate) body: String,
-    pub(crate) commit: String,
-    #[serde(default)]
-    guarded: bool,
-    #[serde(default)]
-    commented: bool,
-    #[serde(default)]
-    close_failed: bool,
-    #[serde(default)]
-    done: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Batch {
-    pub(crate) repo: String,
-    pub(crate) id: String,
-    pub(crate) base: String,
-    pub(crate) members: Vec<Member>,
-    pub(crate) phase: Phase,
-    good: usize,
-    bad: Option<usize>,
-    log: String,
-    #[serde(default)]
-    measured: bool,
-    #[serde(default)]
-    failed_gates: Vec<String>,
-    pr: Option<u64>,
-    errors: u32,
-    retry_at: i64,
-    tree_checked: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Step {
-    Check(usize),
-    Culprit(usize),
-    Land,
-}
-
-impl Batch {
-    fn step(&self) -> Step {
-        match self.bad {
-            None if self.good == self.members.len() => Step::Land,
-            None => Step::Check(self.members.len()),
-            Some(bad) if bad <= self.good.saturating_add(1) => Step::Culprit(bad.saturating_sub(1)),
-            Some(bad) => Step::Check(self.good.midpoint(bad)),
-        }
-    }
-
-    pub(crate) fn active(&self) -> bool {
-        matches!(self.phase, Phase::Checking | Phase::Landing)
-    }
-
-    fn paused(&self) -> bool {
-        self.retry_at > Store::now_ts()
-    }
-
-    fn needs_worker(&self) -> bool {
-        self.active() && (matches!(self.step(), Step::Check(_)) || self.paused())
-    }
-
-    fn work(&self) -> &'static str {
-        if self.step() == Step::Land {
-            "landing"
-        } else {
-            "batch check"
-        }
-    }
-
-    fn state(&self, note: &str) -> BatchState {
-        if note.starts_with(RUNNING) {
-            BatchState::Checking
-        } else if self.phase == Phase::Landing || self.step() == Step::Land {
-            BatchState::Landing
-        } else {
-            BatchState::Waiting
-        }
-    }
-
-    pub(crate) fn lands(&self, issue: u64) -> bool {
-        matches!(self.phase, Phase::Landing | Phase::Settling) && self.members.iter().any(|m| m.issue == issue)
-    }
-
-    fn holds(&self, issue: u64) -> bool {
-        self.active() && self.members.iter().any(|m| m.issue == issue)
-    }
-
-    pub(super) fn requeue(&self, remaining: &mut std::collections::VecDeque<u64>) {
-        remaining.retain(|n| !self.holds(*n));
-        for m in self.members.iter().rev() {
-            remaining.push_front(m.issue);
-        }
-    }
-
-    fn head(&self, count: usize) -> Result<&str> {
-        self.members
-            .get(count.saturating_sub(1))
-            .map(|m| m.commit.as_str())
-            .ok_or_else(|| anyhow!("batch {} has no member {count}", self.id))
-    }
-
-    fn branch(&self) -> Result<String> {
-        let head = self.head(self.members.len())?;
-        Ok(format!("{BRANCH_PREFIX}{}", short(head)))
-    }
-
-    fn wait_text(&self, issue: u64, note: &str) -> String {
-        let peers = numbers(self.members.iter().map(|m| m.issue).filter(|n| *n != issue));
-        if peers.is_empty() {
-            format!("{note} {MEMBER_WAIT}{})", self.id)
-        } else {
-            format!("{note} {MEMBER_WAIT}{} with {peers})", self.id)
-        }
-    }
-
-    fn pr_text(&self) -> Result<(String, String)> {
-        let title = format!("batch: {}", numbers(self.members.iter().map(|m| m.issue)));
-        Ok((title, self.body(self.members.len())?))
-    }
-
-    fn body(&self, count: usize) -> Result<String> {
-        let head = self.head(count)?;
-        let members: Vec<&Member> = self.members.iter().take(count).collect();
-        let list: String = members
-            .iter()
-            .map(|m| format!("- #{} in PR #{} at `{}`: {}\n", m.issue, m.pr, m.head, m.title))
-            .collect();
-        let closes: String = members.iter().map(|m| format!("Closes #{}\n", m.issue)).collect();
-        let room = BODY_CHARS.checked_div(count).unwrap_or(BODY_CHARS);
-        let notes: String = members.iter().map(|m| member_notes(m, room)).collect();
-        Ok(format!(
-            "Batch of {count} reviewed pull requests on `{}`.\n\nChecked head: `{head}`\n\n{list}\n{closes}\n\
-             ## For humans\n\n\
-             This lands {count} pull requests together.\n\
-             Each one passed its own review first.\n\
-             The checks ran once on all of them combined, at the head named above.\n{notes}",
-            self.base
-        ))
-    }
-}
-
-fn member_notes(member: &Member, room: usize) -> String {
-    let mut skipping = false;
-    let kept: Vec<&str> = member
-        .body
-        .lines()
-        .filter(|line| {
-            if line.starts_with("## ") {
-                skipping = line.trim().eq_ignore_ascii_case("## for humans");
-            }
-            !skipping
-        })
-        .collect();
-    let text: String = kept.join("\n").trim().chars().take(room).collect();
-    if text.is_empty() {
-        return String::new();
-    }
-    format!("\n## From PR #{}\n\n{text}\n", member.pr)
-}
 
 pub(crate) fn is_batch_leftover(pr: &HostPr) -> bool {
     pr.head_branch.starts_with(BRANCH_PREFIX) || pr.title.starts_with(LANDED_TITLE)
-}
-
-fn short(sha: &str) -> &str {
-    sha.get(..12).unwrap_or(sha)
-}
-
-fn numbers(issues: impl Iterator<Item = u64>) -> String {
-    issues.map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
 }
 
 fn save_member(store: &Store, repo: &str, issue: u64, edit: impl FnOnce(&mut QueueEntry)) -> Result<bool> {
@@ -480,7 +293,7 @@ impl BatchCheck {
                     Verdict::Green => {
                         batch.good = self.count;
                         batch.measured = true;
-                        batch.settled_check(s)?;
+                        settled_check(&mut batch, s)?;
                         ("batch-checks-pass", "of", json!(batch.members.len()))
                     }
                     Verdict::Red(tail, failed) => {
@@ -491,11 +304,11 @@ impl BatchCheck {
                             fields.insert("failed_gates".into(), json!(failed));
                         }
                         batch.failed_gates = failed;
-                        batch.settled_check(s)?;
+                        settled_check(&mut batch, s)?;
                         ("batch-checks-fail", "tail", json!(tail))
                     }
                     Verdict::HostError(why) => {
-                        batch.host_error(&why, 0, s)?;
+                        host_error(&mut batch, &why, 0, s)?;
                         ("batch-error", "error", json!(why))
                     }
                 };
@@ -615,27 +428,25 @@ impl Guards<'_> {
     }
 }
 
-impl Batch {
-    fn settled_check(&mut self, store: &Store) -> Result<()> {
-        self.errors = 0;
-        self.retry_at = 0;
-        show(store, self, "checks finished")
-    }
+fn settled_check(batch: &mut Batch, store: &Store) -> Result<()> {
+    batch.errors = 0;
+    batch.retry_at = 0;
+    show(store, batch, "checks finished")
+}
 
-    fn host_error(&mut self, why: &str, least_secs: i64, store: &Store) -> Result<()> {
-        self.errors = self.errors.saturating_add(1);
-        let backoff = RETRY_SECS
-            .saturating_mul(1_i64 << self.errors.saturating_sub(1).min(6))
-            .max(least_secs);
-        self.retry_at = Store::now_ts().saturating_add(backoff);
-        let why = one_line(why);
-        let note = format!(
-            "{} {RETRYING} in {backoff}s (try {} of {MAX_ERRORS}): {why}",
-            self.work(),
-            self.errors
-        );
-        show(store, self, &note)
-    }
+fn host_error(batch: &mut Batch, why: &str, least_secs: i64, store: &Store) -> Result<()> {
+    batch.errors = batch.errors.saturating_add(1);
+    let backoff = RETRY_SECS
+        .saturating_mul(1_i64 << batch.errors.saturating_sub(1).min(6))
+        .max(least_secs);
+    batch.retry_at = Store::now_ts().saturating_add(backoff);
+    let why = one_line(why);
+    let note = format!(
+        "{} {RETRYING} in {backoff}s (try {} of {MAX_ERRORS}): {why}",
+        batch.work(),
+        batch.errors
+    );
+    show(store, batch, &note)
 }
 
 pub(super) enum Admit {
@@ -890,7 +701,7 @@ impl BatchCtx<'_> {
             let Some(mut fresh) = s.batch_get(self.repo(), &batch.id)?.filter(Batch::active) else {
                 return Ok(());
             };
-            fresh.host_error(&why, least_secs, s)?;
+            host_error(&mut fresh, &why, least_secs, s)?;
             s.batch_put(&fresh)?;
             self.event(s, None, "batch-error", &json!({"batch": batch.id, "error": why}))
         })

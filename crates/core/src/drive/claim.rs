@@ -1,12 +1,13 @@
 use super::{
-    auto_adopt_candidates_trusted, default_impl_branch, is_first_impl_candidate, linked_pr, match_default_branch_pr,
-    match_eligible_pr_for_entry, match_pr_for_issue, sync_snapshot_entry, DriveReport, LaneCtx, PrSnapshot,
+    auto_adopt_candidates_trusted, is_first_impl_candidate, match_default_branch_pr, match_eligible_pr_for_entry,
+    sync_snapshot_entry, DriveReport, LaneCtx, PrSnapshot,
 };
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store};
 use crate::flow::next_pre_impl_stage;
 use crate::host::RepoHost;
 use crate::model::{claim_wait_reason, HostPr, IssueStage, QueueEntry};
+use crate::records::pr_match::{default_impl_branch, linked_pr, match_pr_for_issue};
 use anyhow::{anyhow, Result};
 use serde_json::json;
 

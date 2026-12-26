@@ -1,5 +1,5 @@
 use super::Store;
-use crate::outbound::SameTree;
+use crate::records::outbound::SameTree;
 use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;

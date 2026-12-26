@@ -1,4 +1,5 @@
 use crate::model::AskRecord;
+pub use crate::records::push::PushSubscription;
 use aes_gcm::aead::{Aead, Generate, KeyInit};
 use aes_gcm::Aes128Gcm;
 use anyhow::{anyhow, bail, Context, Result};
@@ -13,18 +14,6 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::process::Command;
 
 pub mod apns;
-
-/// One browser/PWA push subscription (`PushSubscription.toJSON()` shape, keys base64url).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushSubscription {
-    pub endpoint: String,
-    pub p256dh: String,
-    pub auth: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub created_at: i64,
-}
 
 /// What the service worker shows: `title`, `body`, and the page `url` a tap opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

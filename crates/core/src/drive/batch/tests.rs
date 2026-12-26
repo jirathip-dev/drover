@@ -2,82 +2,17 @@ mod guards;
 mod recheck;
 mod rig;
 
-use super::{host_fault, member_notes, Batch, CheckRun, Member, Phase, Step};
+use super::{host_fault, CheckRun};
 use crate::config::runners::RunnerName;
 use crate::config::ProviderKind;
 use crate::db::Store;
 use crate::host::RepoHost;
 use crate::model::IssueStage;
+use crate::records::batch::Phase;
 use anyhow::{anyhow, ensure, Result};
 use rig::{git, Crash, Rig, GATE};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-
-fn member(n: u64) -> Member {
-    Member {
-        issue: n,
-        pr: n * 10,
-        head: format!("{n:040x}"),
-        branch: format!("drover/issue-{n}"),
-        title: format!("Change {n}"),
-        body: format!("Fixes #{n}"),
-        commit: format!("{:040x}", n * 100),
-        guarded: false,
-        commented: false,
-        close_failed: false,
-        done: false,
-    }
-}
-
-fn batch(size: u64) -> Batch {
-    Batch {
-        repo: "demo".into(),
-        id: "b1".into(),
-        base: "f".repeat(40),
-        members: (1..=size).map(member).collect(),
-        phase: Phase::Checking,
-        good: 0,
-        bad: None,
-        log: String::new(),
-        measured: false,
-        pr: None,
-        errors: 0,
-        retry_at: 0,
-        tree_checked: false,
-        failed_gates: vec![],
-    }
-}
-
-fn split(size: u64, first_bad: usize) -> (usize, Option<usize>) {
-    let mut b = batch(size);
-    let mut checks = 0;
-    loop {
-        match b.step() {
-            Step::Land => return (checks, None),
-            Step::Culprit(index) => return (checks, Some(index)),
-            Step::Check(count) => {
-                checks += 1;
-                if count > first_bad {
-                    b.bad = Some(count);
-                } else {
-                    b.good = count;
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn splitting_names_the_first_bad_member_in_few_checks() {
-    assert_eq!(split(4, 9), (1, None));
-    for size in 2..=9_usize {
-        for bad in 0..size {
-            let (checks, found) = split(u64::try_from(size).unwrap_or(0), bad);
-            assert_eq!(found, Some(bad), "{size} members, {bad} bad");
-            assert!(checks <= 5, "{checks} checks for {size} members");
-        }
-    }
-}
 
 #[test]
 fn only_host_trouble_counts_as_a_host_fault() {
@@ -108,26 +43,6 @@ fn only_host_trouble_counts_as_a_host_fault() {
     ] {
         assert_eq!(host_fault(&real, &cwd), None, "{real:?}");
     }
-}
-
-#[test]
-fn the_batch_body_names_its_head_members_and_has_one_human_summary() -> Result<()> {
-    let mut b = batch(3);
-    let first = b.members.first_mut().ok_or_else(|| anyhow!("empty"))?;
-    first.body = "Fixes #1\n\n## For humans\nown words\n\n## Mockup check\nmatches".into();
-    let body = b.body(2)?;
-    assert!(body.contains(b.head(2)?) && !body.contains(b.head(3)?), "{body}");
-    assert!(
-        body.contains("Closes #1\nCloses #2\n") && !body.contains("#3"),
-        "{body}"
-    );
-    assert_eq!(body.matches("## For humans").count(), 1);
-    assert!(
-        body.contains("## Mockup check\nmatches") && !body.contains("own words"),
-        "{body}"
-    );
-    assert_eq!(member_notes(&member(4), 5), "\n## From PR #40\n\nFixes\n");
-    Ok(())
 }
 
 #[test]

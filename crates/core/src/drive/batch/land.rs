@@ -1,10 +1,11 @@
-use super::{save_member, show, Batch, BatchCtx, Member, Phase, LANDED_TITLE};
+use super::{save_member, show, BatchCtx, LANDED_TITLE};
 use crate::db::Store;
 use crate::drive::{attach_issue_labels, follow_through_merge, land_hold_wait_reason, mirror_targets, DriveReport};
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
 use crate::model::{HostPr, IssueStage, PendingMerge};
 use crate::outbound::same_tree;
+use crate::records::batch::{Batch, Member, Phase};
 use anyhow::{anyhow, ensure, Result};
 use drover_laws::merge::{MayMerge, Refused};
 use serde_json::json;

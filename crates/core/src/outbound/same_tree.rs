@@ -2,15 +2,8 @@ use super::{commit, snapshot::git};
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
 use crate::model::PendingMerge;
+use crate::records::outbound::SameTree;
 use std::path::Path;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SameTree {
-    pub(crate) pr: u64,
-    pub(crate) checked: String,
-    pub(crate) merge: String,
-    pub(crate) tree: String,
-}
 
 fn tree(cfg: &RepoConfig, sha: &str) -> Option<String> {
     let bare = cfg.resolved_clone_url();

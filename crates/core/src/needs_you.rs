@@ -5,6 +5,8 @@ use crate::db::Store;
 use crate::git::resolve_mirror_branches;
 use crate::liveness::{fingerprint, TAIL_LINES};
 use crate::model::{AskRecord, LaneInfo, QueueEntry, FLEET_SCOPE};
+use crate::records::needs_you::{LaneProgress, PushFailure};
+pub use crate::records::needs_you::{NeedItem, NeedKind};
 use crate::service::DroverService;
 use crate::shed::{is_drover_lane_name, provider_of};
 use anyhow::Result;
@@ -16,42 +18,6 @@ const DISK_ID: &str = "stuck-lane:disk";
 const FAILED_PUSHES: usize = 3;
 const TITLE_CHARS: usize = 200;
 const INTAKE_TITLE: &str = "Issues from the GitHub mirror wait for your decision";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NeedKind {
-    Ask,
-    StuckLane,
-    Mirror,
-}
-
-impl NeedKind {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::StuckLane => "stuck-lane",
-            Self::Mirror => "mirror",
-        }
-    }
-}
-
-/// One thing that waits for the owner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NeedItem {
-    /// Stays the same while the problem lasts.
-    pub id: String,
-    pub kind: NeedKind,
-    /// The repo, or [`FLEET_SCOPE`] for a full disk.
-    pub repo: String,
-    pub issue: Option<u64>,
-    pub pr: Option<u64>,
-    pub title: String,
-    /// When the problem began, in Unix seconds.
-    pub since: i64,
-    /// The agent that works on it, when there is one.
-    pub agent: Option<String>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,37 +43,6 @@ pub struct NeedsYou {
     pub ok: bool,
     pub items: Vec<NeedItem>,
     pub unreadable: Vec<Unreadable>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LaneProgress {
-    pub fingerprint: String,
-    pub since: i64,
-    pub seen_at: i64,
-    pub prodded_at: Option<i64>,
-}
-
-impl LaneProgress {
-    fn moved(&self, fingerprint: &str, now: i64, stall_secs: i64) -> bool {
-        let prodded = self.prodded_at.is_some_and(|at| now.saturating_sub(at) < stall_secs);
-        self.fingerprint != fingerprint && !prodded
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PushFailure {
-    pub at: i64,
-    pub error: String,
-}
-
-impl PushFailure {
-    fn is_leak_refusal(&self) -> bool {
-        self.error.contains("mirror push refused") && self.error.contains("leak detected")
-    }
-
-    fn is_unconfirmed(&self) -> bool {
-        self.error.contains("timed out")
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
