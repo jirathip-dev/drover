@@ -1,5 +1,6 @@
-pub(crate) mod check_env;
 pub(crate) mod resolve;
+#[cfg(all(test, unix))]
+mod tests;
 
 use crate::config::RepoConfig;
 use crate::git::{git_with_auth, git_with_stdin};
@@ -563,7 +564,7 @@ pub(crate) fn run_check_command_code(
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String)> {
     let mut check_env = env.clone();
-    let _scratch = check_env::prepare(&mut check_env, cwd)?;
+    let _scratch = drover_lanes::check_env::prepare(&mut check_env, cwd)?;
     let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, bounds)?;
     Ok((code, tail))
 }

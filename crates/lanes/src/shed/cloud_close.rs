@@ -139,4 +139,4 @@ pub(super) fn close(client: &Shed, name: &str, ttl: Duration) -> Result<Closed> 
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

@@ -432,6 +432,7 @@ dependencies = [
  "anyhow",
  "drover-base",
  "drover-har",
+ "drover-lanes",
  "drover-laws",
  "drover-leakscan",
  "drover-mirrors",
@@ -440,7 +441,6 @@ dependencies = [
  "farrier-service",
  "hkdf",
  "p256",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -470,6 +470,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "drover-lanes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "drover-base",
+ "drover-leakscan",
+ "drover-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "shed-client",
+ "toml",
 ]
 
 [[package]]

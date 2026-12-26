@@ -1,6 +1,6 @@
 mod background;
 pub(crate) mod cloud_close;
-mod lane_tmp;
+pub(crate) mod lane_tmp;
 
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const OWNER_LABEL_KEY: &str = "owner";
-pub const OWNER_LABEL_VAL: &str = "drover";
+pub(crate) const OWNER_LABEL_VAL: &str = "drover";
 const LANE_NAME_PREFIX: &str = "drv-";
 const MANAGED_LANE_ENV: &str = "DROVER_MANAGED_LANE";
 const CLOUD_WAIT: Duration = Duration::from_mins(3);
@@ -41,10 +41,17 @@ pub struct SpawnSpec {
     pub mcp_servers: Vec<Value>,
 }
 
+/// An orphan kept by `housekeep`: a worktree with uncommitted or unpushed work (or unreadable git state), or a lane temporary directory it could not remove.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldWorktree {
+    pub target: String,
+    pub why: String,
+}
+
 #[derive(Debug, Default)]
 pub struct PrunedLaneTmp {
     pub removed: Vec<String>,
-    pub held: Vec<crate::ops::HeldWorktree>,
+    pub held: Vec<HeldWorktree>,
 }
 
 pub trait LaneRunner: Send + Sync {
@@ -87,7 +94,7 @@ pub trait LaneRunner: Send + Sync {
 }
 
 #[must_use]
-pub(crate) fn provider_of(agent: &str) -> String {
+pub fn provider_of(agent: &str) -> String {
     match resolve_acp_agent(agent).as_str() {
         "claude-acp" => "claude".into(),
         "codex-acp" => "codex".into(),
@@ -146,14 +153,16 @@ impl ShedRunner {
         }
     }
 
-    pub(crate) fn sharing_tmp_bases(self, file: PathBuf) -> Self {
+    #[must_use]
+    pub fn sharing_tmp_bases(self, file: PathBuf) -> Self {
         Self {
             tmp: self.tmp.sharing_bases(file),
             ..self
         }
     }
 
-    pub(crate) fn vm_ttl(self, vm_ttl: Duration) -> Self {
+    #[must_use]
+    pub fn vm_ttl(self, vm_ttl: Duration) -> Self {
         Self { vm_ttl, ..self }
     }
 
@@ -362,7 +371,7 @@ pub(crate) fn is_vm_limit(err: &anyhow::Error) -> bool {
 }
 
 #[must_use]
-pub(crate) fn is_reapable_lane_state(state: &str) -> bool {
+pub fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
 }
 
@@ -428,11 +437,11 @@ fn terminal_since(
     }
 }
 
-pub(crate) fn paused_candidate(lane: &LaneInfo, repo: &str) -> bool {
+pub fn paused_candidate(lane: &LaneInfo, repo: &str) -> bool {
     lane.repo.as_deref() == Some(repo) && is_drover_lane_name(&lane.name) && is_reapable_lane_state(&lane.state)
 }
 
-pub(crate) fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneInfo) -> Result<Option<Closed>> {
+pub fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneInfo) -> Result<Option<Closed>> {
     let current = lanes.list_lanes(Some(repo))?;
     if !current.iter().any(|now| {
         now.name == lane.name
@@ -474,7 +483,7 @@ fn menu_model_name(session: &shed_client::proto::AcpSession) -> Option<String> {
 }
 
 #[must_use]
-pub(crate) fn is_drover_lane_name(name: &str) -> bool {
+pub fn is_drover_lane_name(name: &str) -> bool {
     name.starts_with(LANE_NAME_PREFIX)
 }
 
@@ -538,7 +547,7 @@ fn acp_mcp_server(name: &str, entry: &Value) -> Result<Value> {
     Ok(json!({"name": name, "command": command, "args": args, "env": name_values(entry.get("env"))}))
 }
 
-pub(crate) fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
+pub fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -558,7 +567,7 @@ pub(crate) fn lane_mcp_servers(cwd: &Path, names: &[String]) -> Result<Vec<Value
 }
 
 #[must_use]
-pub(crate) fn kick_reason(event: &Event) -> Option<&'static str> {
+pub fn kick_reason(event: &Event) -> Option<&'static str> {
     if event.replay {
         return None;
     }
@@ -1029,14 +1038,9 @@ pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
     format!("{LANE_NAME_PREFIX}{clean}-{issue}-{role}")
 }
 
-#[must_use]
-pub fn shed_socket_exists(path: &Path) -> bool {
-    path.exists()
-}
-
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl FakeLaneRunner {
-    pub(crate) fn on_next_list(&self, hook: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+    pub fn on_next_list(&self, hook: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
         let mut guard = self
             .on_next_list
             .lock()
@@ -1046,9 +1050,9 @@ impl FakeLaneRunner {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ShedRunner {
-    pub(crate) fn beside(server: &shed_client::fake::Server) -> Self {
+    pub fn beside(server: &shed_client::fake::Server) -> Self {
         let socket = server.socket();
         let base = socket.parent().unwrap_or(socket).to_path_buf();
         Self {
@@ -1062,9 +1066,10 @@ impl ShedRunner {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use shed_client::fake::{Server, World};
+    use crate::test_support::*;
+    use shed_client::fake::Server;
     use shed_client::proto::flow::{Flow, Life};
-    use shed_client::proto::{AcpSession, Matched, Method, Reported, RpcError};
+    use shed_client::proto::{AcpSession, Method, Reported, RpcError};
 
     pub(crate) fn test_spec(name: &str) -> SpawnSpec {
         SpawnSpec {
@@ -1083,39 +1088,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn drover_labels() -> BTreeMap<String, String> {
-        BTreeMap::from([
-            (OWNER_LABEL_KEY.to_string(), OWNER_LABEL_VAL.to_string()),
-            ("repo".to_string(), "plush".to_string()),
-            ("issue".to_string(), "50".to_string()),
-            ("role".to_string(), "fix".to_string()),
-        ])
-    }
-
     fn reported(state: &str) -> Result<Reported> {
         Ok(serde_json::from_value(json!({ "state": state }))?)
-    }
-
-    fn flow(state: Life) -> Flow<Life> {
-        Flow {
-            state,
-            since: 0,
-            row: String::new(),
-            stuck: None,
-        }
-    }
-
-    fn seed_terminal(server: &Server, name: &str, labels: BTreeMap<String, String>) -> Result<String> {
-        let info = server
-            .with(|w| {
-                w.run(RunParams {
-                    name: Some(name.to_string()),
-                    labels,
-                    ..RunParams::default()
-                })
-            })
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok(info.id)
     }
 
     #[test]
@@ -1236,97 +1210,6 @@ pub(crate) mod tests {
                 "{expected_state} must not be reapable"
             );
         }
-        Ok(())
-    }
-
-    fn seed_paused_lane(server: &Server, name: &str, state: Life, labels: BTreeMap<String, String>) -> Result<()> {
-        seed_terminal(server, name, labels)?;
-        server.with(|w| {
-            let term = w.terminal(name).map_err(|e| anyhow!("{e}"))?;
-            term.flow = flow(state);
-            Ok(())
-        })
-    }
-
-    fn plush_service(server: &Server) -> Result<crate::DroverService> {
-        use crate::config::{Config, RepoConfig};
-
-        let work_dir = server.socket().with_extension("work");
-        let mut cfg = Config {
-            work_dir: work_dir.clone(),
-            derived_data_max_age_hours: 0,
-            min_free_disk_gb: Some(0),
-            ..Config::default()
-        };
-        cfg.repo.insert("plush".into(), RepoConfig::default());
-        let store = crate::db::Store::open_memory()?;
-        store.queue_add("plush", 51, Some("waiting"), None, "test")?;
-        Ok(crate::DroverService::with_components(
-            cfg,
-            store,
-            Arc::new(ShedRunner::beside(server)),
-            Arc::new(crate::drive::GitWorktreeManager { work_dir }),
-            Arc::new(|_| Ok(Box::new(crate::host::fake::FakeHost::new()))),
-        ))
-    }
-
-    #[test]
-    fn housekeep_reports_and_records_pruned_lane_tmpdirs() -> Result<()> {
-        let server = Server::start()?;
-        let svc = plush_service(&server)?;
-        seed_paused_lane(&server, "drv-plush-51-impl", Life::Running, drover_labels())?;
-        let base = server.socket().parent().unwrap_or(server.socket());
-        let scratch = lane_tmp::LaneTmp::in_base(server.socket(), base.into(), base.into());
-        for lane in ["drv-plush-51-impl", "drv-plush-60-impl"] {
-            let made = scratch.create(lane, Path::new("/"), &mut BTreeMap::new())?;
-            made.ok_or_else(|| anyhow!("no lane TMPDIR"))?.keep();
-        }
-        assert_eq!(svc.housekeep("test")?.removed_lane_tmp.len(), 0);
-        for dir in std::fs::read_dir(base)? {
-            if let Ok(owner) = std::fs::File::open(dir?.path().join("owner.json")) {
-                owner.set_modified(std::time::UNIX_EPOCH)?;
-            }
-        }
-        assert_eq!(svc.housekeep("test")?.removed_lane_tmp.len(), 1);
-        let events = svc.list_events(Some("drover"), None, &["housekeep".into()], 1)?;
-        let data = &events.first().ok_or_else(|| anyhow!("no housekeep event"))?.data;
-        assert_eq!(
-            (&data["removed_lane_tmp"], &data["outcome"]),
-            (&json!(1), &json!("reclaimed"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn pause_drive_and_housekeep_reap_only_idle_owned_lanes_without_starting_work() -> Result<()> {
-        let server = Server::start()?;
-        let svc = plush_service(&server)?;
-        let seed = |name, state| seed_paused_lane(&server, name, state, drover_labels());
-        seed("drv-plush-50-fix", Life::Asleep)?;
-        seed("drv-plush-51-impl", Life::Running)?;
-        seed("manual", Life::Done)?;
-        for (key, value) in [(OWNER_LABEL_KEY, "elsewhere"), ("repo", "other")] {
-            let mut labels = drover_labels();
-            labels.insert(key.into(), value.into());
-            seed_paused_lane(&server, &format!("drv-{value}"), Life::Done, labels)?;
-        }
-        let exists = |name: &str| server.with(|w| w.terminal(name).is_ok());
-        svc.set_repo_paused("plush", true, "test")?;
-        assert!(!exists("drv-plush-50-fix"));
-        seed("drv-plush-52-fix", Life::Done)?;
-        seed("drv-plush-53-fix", Life::Gone)?;
-        assert!(svc.drive_now(Some("plush"), "test")?.is_empty());
-        assert!(!exists("drv-plush-52-fix") && !exists("drv-plush-53-fix"));
-        seed("drv-plush-54-fix", Life::Exited)?;
-        svc.housekeep("test")?;
-        assert!(!exists("drv-plush-54-fix"));
-        for kept in ["manual", "drv-elsewhere", "drv-other", "drv-plush-51-impl"] {
-            assert!(exists(kept), "removed {kept}");
-        }
-        assert!(!server
-            .seen()
-            .iter()
-            .any(|(m, _)| matches!(m, Method::Run | Method::Send)));
         Ok(())
     }
 
@@ -1491,29 +1374,6 @@ pub(crate) mod tests {
             .ok_or_else(|| anyhow!("expected NAME_TAKEN error for running lane"))?;
         assert!(format!("{err:#}").contains("NAME_TAKEN"), "unexpected error: {err:#}");
         Ok(())
-    }
-
-    fn cloud_info(place: &str) -> Value {
-        json!({"place": place, "name": "vm-1", "workspace": "git"})
-    }
-
-    pub(crate) fn run_at(world: &mut World, value: Value, place: &str) -> Result<Value, RpcError> {
-        let run: RunParams = serde_json::from_value(value).unwrap_or_default();
-        let name = run.name.clone().unwrap_or_default();
-        let on_vm = run.cloud.is_some();
-        world.run(run)?;
-        let term = world.terminal(&name)?;
-        if on_vm {
-            term.cloud = serde_json::from_value(cloud_info(place)).ok();
-        }
-        Ok(json!(term))
-    }
-
-    pub(crate) fn cloud_server(place: &'static str) -> Result<Server> {
-        let server = Server::start()?;
-        server.handle(Method::Run, move |world, value| run_at(world, value, place));
-        server.answer(Method::AgentsMatch, json!(Matched::default()));
-        Ok(server)
     }
 
     fn last_run(server: &Server) -> Result<RunParams> {

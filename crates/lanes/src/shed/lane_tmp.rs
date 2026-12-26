@@ -1,9 +1,8 @@
+use crate::check_env::intercept_cache;
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::LaneInfo;
-use crate::ops::HeldWorktree;
 use crate::scratch::{short_base, ScratchDir};
-use crate::shed::PrunedLaneTmp;
-use crate::worktree::check_env::intercept_cache;
+use crate::shed::{HeldWorktree, PrunedLaneTmp};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,20 +25,20 @@ struct Owner {
     lane: String,
 }
 
-pub(super) struct LaneTmp {
+pub(crate) struct LaneTmp {
     socket: PathBuf,
     host: PathBuf,
     base: PathBuf,
     known_bases: Option<PathBuf>,
 }
 
-pub(super) struct Fresh {
+pub(crate) struct Fresh {
     root: ScratchDir,
     _starting: LockGuard,
 }
 
 impl Fresh {
-    pub(super) fn keep(self) {
+    pub(crate) fn keep(self) {
         self.root.keep();
     }
 }
@@ -63,7 +62,7 @@ impl LaneTmp {
         Self::in_base(socket, host, base)
     }
 
-    pub(super) fn in_base(socket: &Path, host: PathBuf, base: PathBuf) -> Self {
+    pub(crate) fn in_base(socket: &Path, host: PathBuf, base: PathBuf) -> Self {
         Self {
             socket: std::path::absolute(socket).unwrap_or_else(|_| socket.to_path_buf()),
             host,
@@ -94,7 +93,7 @@ impl LaneTmp {
         Ok(())
     }
 
-    pub(super) fn create(&self, lane: &str, cwd: &Path, env: &mut BTreeMap<String, String>) -> Result<Option<Fresh>> {
+    pub(crate) fn create(&self, lane: &str, cwd: &Path, env: &mut BTreeMap<String, String>) -> Result<Option<Fresh>> {
         if env.contains_key("TMPDIR") {
             return Ok(None);
         }

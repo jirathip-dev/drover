@@ -21,6 +21,7 @@ use crate::process::path_eq_or_inside;
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
+pub use crate::shed::HeldWorktree;
 use crate::shed::{close_paused_lane, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
@@ -39,13 +40,6 @@ pub struct MirrorSyncResult {
     pub branch: String,
     pub ok: bool,
     pub detail: String,
-}
-
-/// An orphan kept by `housekeep`: a worktree with uncommitted or unpushed work (or unreadable git state), or a lane temporary directory it could not remove.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldWorktree {
-    pub target: String,
-    pub why: String,
 }
 
 /// Why a housekeeping pass stopped removing checkouts and build output.

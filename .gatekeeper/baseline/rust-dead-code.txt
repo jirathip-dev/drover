@@ -4,10 +4,6 @@ crates/core/src/flow.rs: pub fn decide: no other crate names it
 crates/core/src/flow.rs: pub fn effective_in_flight_cap: no other crate names it
 crates/core/src/flow.rs: pub fn is_dependency_of_occupied: no other crate names it
 crates/core/src/flow.rs: pub fn is_repeated_failure: no other crate names it
-crates/core/src/shed.rs: pub const OWNER_LABEL_KEY: no other crate names it
-crates/core/src/shed.rs: pub const OWNER_LABEL_VAL: no other crate names it
-crates/core/src/shed.rs: pub fn default_lane_name: no other crate names it
-crates/core/src/shed.rs: pub fn shed_socket_exists: no other crate names it
 crates/core/src/worktree.rs: pub fn ensure_bare: no other crate names it
 crates/core/src/worktree.rs: pub fn ensure_issue_worktree: no other crate names it
 crates/core/src/worktree.rs: pub fn run_check_command: no other crate names it

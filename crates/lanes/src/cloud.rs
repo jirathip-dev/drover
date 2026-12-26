@@ -6,42 +6,42 @@ use drover_leakscan::{scan_commits, scan_labeled_texts};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) mod close;
+pub mod close;
 
 const ROLES: [&str; 1] = ["impl"];
 const BODY_START: &str = "DROVER PR BODY START";
 const BODY_END: &str = "DROVER PR BODY END";
 const BODY_FILE: &str = "/tmp/drover-pr-body.md";
 const TEMPLATE_MARK: &str = "[REPLACE:";
-pub(crate) const FULL_WAIT: &str = "cloud VMs and heavy build slots busy";
+pub const FULL_WAIT: &str = "cloud VMs and heavy build slots busy";
 
-pub(crate) fn fits(role: &str, cfg: &RepoConfig, entry: &QueueEntry) -> bool {
+pub fn fits(role: &str, cfg: &RepoConfig, entry: &QueueEntry) -> bool {
     let past = &entry.workflow;
     let first_try = !past.cloud_tried && past.impl_attempts == 0 && past.stall_retry.is_none();
     ROLES.contains(&role) && cfg.mcp.is_empty() && first_try
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Miss {
+pub enum Miss {
     MayNotLeave,
     NoFreeVm,
     NotStarted,
 }
 
 impl Miss {
-    pub(crate) fn ends_tries(self) -> bool {
+    pub fn ends_tries(self) -> bool {
         self != Self::MayNotLeave
     }
 }
 
-pub(crate) struct CloudPrompt<'a> {
-    pub(crate) text: String,
-    pub(crate) may_fall_back: bool,
-    pub(crate) miss: &'a mut Option<Miss>,
+pub struct CloudPrompt<'a> {
+    pub text: String,
+    pub may_fall_back: bool,
+    pub miss: &'a mut Option<Miss>,
 }
 
 impl CloudPrompt<'_> {
-    pub(crate) fn start(self, lanes: &dyn LaneRunner, cfg: &RepoConfig, spec: &SpawnSpec) -> Option<(Miss, String)> {
+    pub fn start(self, lanes: &dyn LaneRunner, cfg: &RepoConfig, spec: &SpawnSpec) -> Option<(Miss, String)> {
         let (miss, why) = start(lanes, cfg, spec, self.text).err()?;
         *self.miss = Some(miss);
         Some((miss, cfg.scrub(&format!("{why:#}"))))
@@ -91,7 +91,7 @@ pub(crate) fn may_leave(cfg: &RepoConfig, cwd: &Path, prompt: &str) -> Result<()
     Ok(())
 }
 
-pub(crate) fn howto(body_rules: Option<&str>, branch: &str, integration: &str, issue: u64) -> String {
+pub fn howto(body_rules: Option<&str>, branch: &str, integration: &str, issue: u64) -> String {
     let rules = body_rules.map_or_default(|r| {
         let outside = r.replace(crate::needs::path(crate::needs::Need::PrBody), BODY_FILE);
         format!("{outside}\nThat file does not leave this machine either.\n")
@@ -109,7 +109,7 @@ pub(crate) fn howto(body_rules: Option<&str>, branch: &str, integration: &str, i
     )
 }
 
-pub(crate) fn read_pr_body(lanes: &dyn LaneRunner, lane: &str, cfg: &RepoConfig, text: Option<&str>) -> Option<String> {
+pub fn read_pr_body(lanes: &dyn LaneRunner, lane: &str, cfg: &RepoConfig, text: Option<&str>) -> Option<String> {
     let messages = lanes.lane_messages(lane).unwrap_or_default();
     let said = messages.iter().rev().find_map(|m| pr_body(&cfg.scrub(m)));
     said.or_else(|| text.and_then(pr_body))

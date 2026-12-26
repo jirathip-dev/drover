@@ -1,112 +1,12 @@
 use super::AtLimit;
-use crate::shed::tests::{cloud_server, test_spec};
+use crate::shed::tests::test_spec;
 use crate::shed::{Closed, LaneRunner, ShedRunner};
+use crate::test_support::*;
 use anyhow::{Context, Result};
-use serde_json::json;
 use shed_client::fake::Server;
-use shed_client::proto::{
-    AcpSession, ErrorCode, EventKind, Logged, MatchParams, Matched, Method, ReadParams, ReadResult, Reported, RpcError,
-};
-use std::sync::{Arc, Mutex};
+use shed_client::proto::{ErrorCode, Method, Reported, RpcError};
 
 const LANE: &str = "drv-plush-50-impl";
-pub(crate) const NOT_COPIED: &str =
-    "cloud: vm-1 stays up until its TTL, its commits could not be copied: reading VM branch failed: network";
-pub(crate) const KEPT: &str =
-    "cloud: the cloud lane's commits are kept at refs/shed-cloud/abc, not on the branch: the local \
-     worktree has uncommitted changes";
-
-pub(crate) const UNSAVED: &str = "cloud: vm-1 had uncommitted changes, which are lost";
-
-pub(crate) type Said = Arc<Mutex<(Option<String>, u64)>>;
-
-pub(crate) fn said(server: &Server) -> Said {
-    let said = Said::default();
-    let given = said.clone();
-    server.handle(Method::Kill, move |world, value| {
-        let name = value
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        world.exit(&name, 143)?;
-        let term = world.terminal(&name)?;
-        if let Ok(given) = given.lock() {
-            term.flow.since = given.1;
-            if let Some(note) = &given.0 {
-                term.reported = Some(Reported {
-                    state: "error".into(),
-                    note: Some(note.clone()),
-                    ..Reported::default()
-                });
-            }
-        }
-        Ok(json!(term))
-    });
-    said
-}
-
-pub(crate) fn say(said: &Said, note: &str, since: u64) {
-    if let Ok(mut said) = said.lock() {
-        *said = (Some(note.into()), since);
-    }
-}
-
-pub(crate) const LIMIT_TEXT: &str = "You've hit your limit · resets 3pm";
-
-pub(crate) fn logs(server: &Server, events: Vec<EventKind>) {
-    server.handle(Method::Read, move |world, value| {
-        let asked: ReadParams = serde_json::from_value(value).unwrap_or_default();
-        let logged = events.iter().filter(|_| asked.events).cloned().zip(1..);
-        Ok(json!(ReadResult {
-            text: world.screen(&asked.name).to_owned(),
-            events: logged.map(|(kind, seq)| Logged { seq, kind }).collect(),
-            ..ReadResult::default()
-        }))
-    });
-    server.handle(Method::AgentsMatch, |_, value| {
-        let asked: MatchParams = serde_json::from_value(value).unwrap_or_default();
-        let limit = (asked.id.ends_with("-acp") && asked.text == LIMIT_TEXT).then_some(asked.text);
-        Ok(json!(Matched {
-            limit,
-            ..Matched::default()
-        }))
-    });
-}
-
-pub(crate) fn turn() -> EventKind {
-    EventKind::Turn {
-        prompt: "go on".into(),
-        agent: Vec::new(),
-    }
-}
-
-pub(crate) fn reply(text: &str, stop: &str) -> EventKind {
-    EventKind::Reply {
-        text: text.into(),
-        stop_reason: stop.into(),
-    }
-}
-
-pub(crate) fn end_turn(server: &Server, lane: &str, text: &str, stop: &str) -> Result<()> {
-    logs(server, vec![turn(), reply(text, stop)]);
-    let session = AcpSession {
-        turn_ended: Some(1),
-        ..AcpSession::default()
-    };
-    let set = server.with(|w| w.terminal(lane).map(|t| t.session = Some(session)));
-    set.map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-pub(crate) fn at_limit(server: &Server, lane: &str) -> Result<()> {
-    let limited = Reported {
-        state: "rate-limited".into(),
-        ..Reported::default()
-    };
-    let set = server.with(|w| w.report(lane, limited).map(drop));
-    set.map_err(|e| anyhow::anyhow!("{e}"))
-}
-
 fn started() -> Result<(Server, ShedRunner, Said)> {
     let server = cloud_server("cloud")?;
     let runner = ShedRunner::beside(&server);

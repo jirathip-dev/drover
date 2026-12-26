@@ -768,7 +768,7 @@ completes, errors, panics, or is never called).
 - A moved checkout loses its Git registration under the same hold, so a drive can recreate it on the same branch
   while the old files are still being deleted.
 
-## [`crates/core/src/shed.rs`](../crates/core/src/shed.rs)
+## [`crates/lanes/src/shed.rs`](../crates/lanes/src/shed.rs)
 
 - `LaneRunner::lane_messages` — Every message the lane's agent wrote, each whole and oldest first, without prompts,
   tool calls or subagent text. Shed's plain text of a lane joins all messages of a turn with nothing between them, so a
@@ -817,7 +817,7 @@ Follow Shed's event stream for drover's lanes and call `kick(repo, reason)` for 
 names, `repo` being the lane's `repo` label. Reconnects after `retry` when the stream ends or Shed is down,
 resuming after the last event seen. Runs until `keep_going` returns false (checked at least every `retry`).
 
-## [`crates/core/src/shed/lane_tmp.rs`](../crates/core/src/shed/lane_tmp.rs)
+## [`crates/lanes/src/shed/lane_tmp.rs`](../crates/lanes/src/shed/lane_tmp.rs)
 
 - Shed keeps a lane's environment in memory and never reports it, so an `owner.json` beside the lane's `TMPDIR`
   records the Shed socket and lane name. Without a readable record naming this socket, nothing is removed.
@@ -932,7 +932,7 @@ resolved, and is empty when the merge was clean.
   lock. A local tip that is an ancestor of a published ref is safe.
 - Right before an update resets the branch, the checkout must have no uncommitted change, pending operation
   or local commit no remote has: someone may have edited, committed or started an operation since routing.
-## [`crates/core/src/worktree/check_env.rs`](../crates/core/src/worktree/check_env.rs)
+## [`crates/lanes/src/check_env.rs`](../crates/lanes/src/check_env.rs)
 
 - A check owns its scratch space, while the compiler cache server can outlive many checks. Its `TMPDIR` is
   the check's alone, and generated executables live in a separate `tools` directory, so a check may fill or

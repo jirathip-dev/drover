@@ -1,6 +1,6 @@
 use crate::config::RepoConfig;
 use crate::db::{PendingDriveAsk, Store, StoreAccess};
-use crate::drive::DriveReport;
+use crate::model::report::DriveReport;
 use crate::model::{AskRecord, CloudUnclosed, LaneInfo, QueueEntry, PARK_OPTION, RETRY_IMPL_OPTION};
 use crate::records::cloud::{mark_unclosed, remember_left, LEFT_NOTE};
 use crate::shed::cloud_close::AtLimit;
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 const GONE: &str = "the lane is gone from Shed";
 
-pub(crate) fn left_section(entry: &QueueEntry) -> String {
+pub fn left_section(entry: &QueueEntry) -> String {
     entry.workflow.notes.get(LEFT_NOTE).map_or_default(|left| {
         format!(
             "\n## Work a cloud lane left behind\n\
@@ -22,7 +22,7 @@ pub(crate) fn left_section(entry: &QueueEntry) -> String {
     })
 }
 
-pub(crate) fn has_cloud_lane(lanes: &dyn LaneRunner, repo: &str, name: &str) -> Result<bool> {
+pub fn has_cloud_lane(lanes: &dyn LaneRunner, repo: &str, name: &str) -> Result<bool> {
     let listed = lanes.list_lanes(Some(repo))?;
     Ok(listed.iter().any(|l| l.cloud && l.name == name))
 }
@@ -36,23 +36,23 @@ fn gone(before: Option<&CloudUnclosed>) -> String {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Ended {
+pub struct Ended {
     left: Option<String>,
     stopped: bool,
 }
 
 impl Ended {
-    pub(crate) fn left_commits(&self) -> bool {
+    pub fn left_commits(&self) -> bool {
         self.left.is_some()
     }
 }
 
-pub(crate) struct Closing<'a> {
-    pub(crate) repo_name: &'a str,
-    pub(crate) cfg: &'a RepoConfig,
-    pub(crate) store: StoreAccess<'a>,
-    pub(crate) lanes: &'a dyn LaneRunner,
-    pub(crate) actor: &'a str,
+pub struct Closing<'a> {
+    pub repo_name: &'a str,
+    pub cfg: &'a RepoConfig,
+    pub store: StoreAccess<'a>,
+    pub lanes: &'a dyn LaneRunner,
+    pub actor: &'a str,
 }
 
 impl Closing<'_> {
@@ -61,7 +61,7 @@ impl Closing<'_> {
         report.actions.push(line);
     }
 
-    pub(crate) fn close(
+    pub fn close(
         &self,
         entry: &mut QueueEntry,
         lane: &LaneInfo,
@@ -125,7 +125,7 @@ impl Closing<'_> {
         Ok(())
     }
 
-    pub(crate) fn settle(
+    pub fn settle(
         &self,
         entry: &mut QueueEntry,
         lane: &str,
@@ -172,7 +172,7 @@ impl Closing<'_> {
         Ok(true)
     }
 
-    pub(crate) fn settle_missing(
+    pub fn settle_missing(
         &self,
         entry: &mut QueueEntry,
         lane: &str,
@@ -219,7 +219,7 @@ impl Closing<'_> {
         Ok(true)
     }
 
-    pub(crate) fn sweep_late(
+    pub fn sweep_late(
         &self,
         entries: &[QueueEntry],
         lane_by_name: &mut HashMap<String, LaneInfo>,
@@ -248,7 +248,7 @@ impl Closing<'_> {
         Ok(has_cloud_lane(self.lanes, self.repo_name, &name)? && !self.close_late(entry, &name, report)?)
     }
 
-    pub(crate) fn holds_leftover(
+    pub fn holds_leftover(
         &self,
         entry: &mut QueueEntry,
         lane_by_name: &HashMap<String, LaneInfo>,
