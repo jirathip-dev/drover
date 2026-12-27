@@ -145,6 +145,8 @@ All notable changes to this project are documented here. The format follows
   running (#433).
 - On Linux, Drover no longer keeps every merged folder because of the user's own `systemd` or a process that has just
   ended. Neither can be read, and Drover took that for a process that may use the folder (#432).
+- On Linux, a running `sudo` of the user no longer makes Drover keep every merged folder. It acts as root and cannot be
+  read, and Drover took it for a process of the user that may use the folder (#448).
 - A batch no longer splits while its merge is still running. When Anvil says the PR is busy, or Drover restarts before
   the answer, the batch waits, looks at every tick whether its PR merged, and asks again after 10 minutes. Until then
   no member is checked alone and no other batch is planned. It gives up after 30 minutes and says why. Members count as

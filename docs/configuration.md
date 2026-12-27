@@ -1013,7 +1013,8 @@ is true, and is looked at again a minute later when something cannot be read:
 - No lane, check or job uses it, and no process of this user has its working directory, program or an open file there.
   On Linux, a process of this user that `/proc` does not let Drover read keeps every folder, except the session helpers
   `(sd-pam)`, `sshd`, `sshd-session`, `ssh-agent` and `systemd` (the user's service manager), which are often not
-  readable and do not work in a checkout. What can be read of such a helper still counts.
+  readable and do not work in a checkout, and programs that act as another user, such as a running `sudo`. What can be
+  read of such a process still counts.
 - The checkout is clean, and its commits are on origin or are the merged head.
 - Every Cargo lock below a `target` directory, at any depth, can be read and is free.
 - Nothing below a `target` directory changed within five minutes: not the libraries, not a finished binary directly in a

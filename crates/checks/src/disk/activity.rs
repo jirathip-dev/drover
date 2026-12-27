@@ -85,10 +85,11 @@ fn uses(process: &Path, wt: &Path, own: u32) -> Option<bool> {
         if who.ended && who.alone || !who.uids.contains(&own) {
             return Some(false);
         }
+        let hidden = who.uids.get(1) != Some(&own) || SESSION_HELPERS.contains(&who.name.as_str());
         match look(process, wt) {
             Sight::Inside => return Some(true),
             Sight::Outside if !who.ended => return Some(false),
-            Sight::Denied if !who.ended && SESSION_HELPERS.contains(&who.name.as_str()) => return Some(false),
+            Sight::Denied if !who.ended && hidden => return Some(false),
             _ => std::thread::sleep(REREAD_GAP),
         }
     }
@@ -268,6 +269,38 @@ mod tests {
             process(&proc, "self", "drover", 501)?;
             damage(&process(&proc, "12", name, uid)?)?;
             assert_eq!(open_in_proc(&proc, wt), expected, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bug_448_a_running_sudo_is_idle_only_when_all_that_can_be_read_is_elsewhere() -> anyhow::Result<()> {
+        let tmp = ScratchDir::new("activity-sudo")?;
+        let wt = Path::new(WT);
+        for (case, uids, refused) in [
+            ("sudo", "501\t0\t0\t0", Some(false)),
+            ("own", "501\t501\t501\t501", None),
+            ("acts-as-us", "0\t501\t0\t501", None),
+        ] {
+            let proc = tmp.join(case);
+            process(&proc, "self", "drover", 501)?;
+            let dir = process(&proc, "12", "sudo", 501)?;
+            fs::write(
+                dir.join("status"),
+                format!("Name:\tsudo\nState:\tS (sleeping)\nUid:\t{uids}\nThreads:\t1\n"),
+            )?;
+            let fds = dir.join("fd");
+            allow(&fds, 0o000)?;
+            let denied = open_in_proc(&proc, wt);
+            point(&dir.join("cwd"), wt)?;
+            let inside = open_in_proc(&proc, wt);
+            point(&dir.join("cwd"), "/")?;
+            fs::write(dir.join("exe"), "")?;
+            let other_error = open_in_proc(&proc, wt);
+            allow(&fds, 0o700)?;
+            assert_eq!(denied, refused, "{case}");
+            assert_eq!(inside, Some(true), "{case}");
+            assert_eq!(other_error, None, "{case}");
         }
         Ok(())
     }

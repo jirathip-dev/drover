@@ -205,8 +205,10 @@ brand-new ask was inserted.
   so that a process that starts to end during the look is noticed.
 - `(sd-pam)`, `sshd`, `sshd-session` and `ssh-agent` may not be dumped, so this user can never read them, and most Linux
   sessions have one. `systemd`, the user's service manager, can hold `CAP_WAKE_ALARM`, and the kernel then refuses its
-  `cwd` and `exe` to a process without that capability. A process with such a name counts as idle only when every error is
-  a refused permission and nothing that can be read is in the folder. Any other error is unknown.
+  `cwd` and `exe` to a process without that capability. A running `sudo` keeps this user's real user id but acts as root,
+  so it may not be read either, and what it starts belongs to root. A process with such a name, or whose effective user id
+  is not Drover's, counts as idle only when every error is a refused permission and nothing that can be read is in the
+  folder. Any other error is unknown.
 
 ## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
