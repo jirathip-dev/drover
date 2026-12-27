@@ -119,13 +119,13 @@ it. This setting never moves agent lanes; see [cloud lanes](#cloud-lanes). Remot
 ```toml
 [check_runner.local]                # optional; this host, always on
 max_running = 1                     # checks at once, 1 to 16; default 1
-timeout_secs = 7200                 # one check, with its retries and ratchet; default: no limit
+timeout_secs = 7200                 # one run of a check; a repeat gets its own; default: no limit
 
 [check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
 enabled = true                      # default false
 repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
 max_running = 3                     # default 1
-timeout_secs = 3600                 # default 3600; includes the wait for a new VM
+timeout_secs = 3600                 # one run; default 3600; includes the wait for a new VM
 tag = "linux"                       # or "macos"
 # bin = "~/.local/bin/runners"      # default: `runners` on PATH
 
@@ -150,10 +150,28 @@ budget, too slow, or returns no usable report, a `checks-fallback` event gives t
 check, and the first one is left out for that commit for 15 minutes. This never counts as a failed check or uses a fix
 round. If no runner is left, the issue says why and waits. A list without `local` never uses this host for a full check.
 
-**What counts as a pass.** Only a full report from the repo's pinned Gatekeeper version, for the exact commit. So a
-remote runner needs `check_cmd` to be unset or exactly `./.gatekeeper/run check`, and a pinned release. If you change
-`check_cmd` before the local part has run, the remote pass is dropped and the new command runs in full. A pass also
-counts for one PR body only. If the body changes before the local part starts, the check starts over.
+**Repeats.** A failed check is repeated up to `ci_flaky_retries` times (default 1, set per repo) before it counts as
+failed. The repeat runs only the gates that failed, one `--gate` run each. The plan comes from `list --json` of the same
+Gatekeeper that the check command calls, so the pinned wrapper and an installed `gatekeeper` both work. It runs the
+whole command instead if the report does not cover every shard of every planned gate, if a gate could not run on this
+host, if a failed gate is in a leg with `after` or in a leg that another one runs after, or if the check command is more
+than one plain Gatekeeper call. A repeated gate passes only if its own report is from the pinned version, has exactly
+one outcome for each planned shard, says passed or cached, and agrees with the exit code. A gate with `shards` is
+repeated once with all its shards; an empty shard is fine, a missing one is not. A skipped gate is no pass. On this host
+a gate without such a report still counts as failed, and the next repeat runs everything this host was asked to run: the
+whole command, or after a remote pass only the gates that were left for this host. If those cannot be planned, none of
+them runs and the run counts as failed. On another machine it is no result at all, as above. Each run has the full
+`timeout_secs` for itself, including the time to work out which gates to repeat, so a check with one repeat can take
+twice as long. The ratchet part shares the limit of the last run. When a repeat starts, a `checks-repeat` event names
+the `failed_gates` of the run before it, says in `whole` if the whole command runs again, and keeps the end of the
+failed output in `tail`. For a batch the event is `batch-checks-repeat`, and a host error while the repeat is planned
+ends the batch check as a host error, without a repeat.
+
+**What counts as a pass.** Only a full report from the repo's pinned Gatekeeper version, for the exact commit. After a
+repeat, the first report counts for the gates that passed there, and the repeat must have a verdict for each of its
+gates. So a remote runner needs `check_cmd` to be unset or exactly `./.gatekeeper/run check`, and a pinned release. If
+you change `check_cmd` before the local part has run, the remote pass is dropped and the new command runs in full. A
+pass also counts for one PR body only. If the body changes before the local part starts, the check starts over.
 
 **What is sent.** The PR's commits, the integration branch with its history, and the PR body. No other branch is sent.
 
@@ -480,12 +498,12 @@ is dissolved, and the other PRs form a new one without it. After the command pas
 the combined commit, compared with the integration commit the batch is built on. A refusal there is a failed batch
 check. If that measurement itself fails, no PR is blamed and the members go alone.
 
-A PR that conflicts drops out and keeps its own path,
-also with [`resolve_cmd`](#conflicts-in-generated-files) set. A failed run is repeated at least once, or
-`ci_flaky_retries` times if that is higher. Until its checks end, a batch gets the check worker before any other PR of
-the repo, also between the steps of a split and while it pauses after a host error. Once a batch check runs or has
-finished a step, a PR outside the batch waits to merge too, since that merge would void the work. The base and every
-member are compared again right before each check starts.
+A PR that conflicts drops out and keeps its own path, also with [`resolve_cmd`](#conflicts-in-generated-files) set. A
+failed run is repeated at least once, or `ci_flaky_retries` times if that is higher, as described under [check
+runners](#check-runners). Until its checks end, a batch gets the check worker before any other PR of the repo, also
+between the steps of a split and while it pauses after a host error. Once a batch check runs or has finished a step, a
+PR outside the batch waits to merge too, since that merge would void the work. The base and every member are compared
+again right before each check starts.
 
 **Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
 is posted on that commit only, never on a member's head. If the integration branch or a member changed since the

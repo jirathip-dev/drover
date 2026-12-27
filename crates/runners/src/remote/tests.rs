@@ -45,6 +45,8 @@ fn refused(limit: Duration, stop_in_filter: bool) -> Result<anyhow::Error> {
         slot: None,
         stop: &stop,
         clock: Clock::start(limit),
+        limit,
+        note: &|_| Ok(()),
     };
     let err = remote.run().err().context("nothing ended the preparation")?;
     anyhow::ensure!(filtering.exists(), "the filter never ran: {err:#}");

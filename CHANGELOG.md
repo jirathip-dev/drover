@@ -289,6 +289,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A failed check is repeated for its failed gates only, when the Gatekeeper report covers every planned gate, and not
+  for the whole command. Gates in legs that run after one another still repeat with the whole command. Each run gets the
+  full `timeout_secs`, so a slow first run no longer makes the repeat time out. A `checks-repeat` event
+  (`batch-checks-repeat` for a batch) names the gates that failed first. See [check
+  runners](docs/configuration.md#check-runners) (#440).
 - Outgoing webhooks send only the event, repo, issue, ask id and ask kind. Set `full_data = true` on a `[[webhook]]` to
   get the full record in `data` again (#351).
 - The scheduled GitHub nightly always tests `staging`, whichever branch is GitHub's default, and its job summary

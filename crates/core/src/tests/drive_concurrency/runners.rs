@@ -25,7 +25,7 @@ const NAME: &str = "quillmoor";
 const GATEKEEPER: &str = r#"#!/bin/sh
 ctl=CTL
 if [ "$1" = list ]; then
-  echo '{"jobs":[{"gates":[{"gate":{"id":"core/hygiene"},"decision":"run"},{"gate":{"id":"core/pin"},"decision":"run"},{"gate":{"id":"swift/test"},"decision":"run"},{"gate":{"id":"rust/deep"},"decision":{"skip":"nightly"}}]}]}'
+  echo '{"jobs":[{"leg":"all","shard":"1/1","gates":[{"gate":{"id":"core/hygiene"},"decision":"run"},{"gate":{"id":"core/pin"},"decision":"run"},{"gate":{"id":"swift/test"},"decision":"run"},{"gate":{"id":"rust/deep"},"decision":{"skip":"nightly"}}]}]}'
   [ ! -p "$ctl/list" ] || read -r _ <"$ctl/list"; exit 0
 fi
 { cat target/gatekeeper/pr-body.md; echo; } >>"$ctl/bodies"
@@ -36,9 +36,9 @@ if [ -z "${ON_MACHINE:-}" ]; then
     *core/pr-body*)
       code=0 seen='{"passed":{}}'
       grep -q "For humans" target/gatekeeper/pr-body.early.md || code=1 seen='{"failed":{"exit":1}}'
-      printf '{"jobs":[{"gates":[{"id":"core/pr-body","outcome":%s}]}]}' "$seen" >target/gatekeeper/report.json
-      exit $code ;;
+      printf '{"jobs":[{"gates":[{"id":"core/pr-body","outcome":%s}]}]}' "$seen" >target/gatekeeper/report.json; exit $code ;;
     *core/hygiene*) [ ! -p "$ctl/hygiene" ] || read -r _ <"$ctl/hygiene"; [ ! -f "$ctl/hygiene-red" ] ;;
+    *swift/test*) echo '{"version":"1.15.0","jobs":[{"leg":"all","shard":"1/1","gates":[{"id":"swift/test","outcome":{"passed":{"slow":false}}}]}]}' >target/gatekeeper/report.json ;;
     *) [ ! -f "$ctl/here-red" ] || exit 1; [ ! -p "$ctl/here" ] || read -r _ <"$ctl/here" ;;
   esac
   exit $?
@@ -56,7 +56,7 @@ esac
 rest=',{"id":"swift/test","outcome":'$swift'},{"id":"rust/deep","outcome":{"skipped":"nightly"}}'
 [ "$mode" != partial ] || rest=
 [ "$mode" != missing ] || exit 1
-printf '{"version":"%s","jobs":[{"gates":[{"id":"core/hygiene","outcome":{"failed":{"exit":1}}},{"id":"core/pin","outcome":%s}%s]}]}' \
+printf '{"version":"%s","jobs":[{"leg":"all","shard":"1/1","gates":[{"id":"core/hygiene","outcome":{"failed":{"exit":1}}},{"id":"core/pin","outcome":%s}%s]}]}' \
   "$version" "$pin" "$rest" >target/gatekeeper/report.json
 [ "$mode" != torn ] || printf '{"version":' >target/gatekeeper/report.json
 exit "$code"
@@ -654,7 +654,7 @@ fn a_local_check_that_overruns_its_limit_moves_on_too() -> Result<()> {
 }
 
 #[test]
-fn a_local_limit_covers_every_retry_and_the_ratchet() -> Result<()> {
+fn a_local_limit_covers_each_run_and_the_ratchet() -> Result<()> {
     let local_first = |secs| {
         move |cfg: &mut Config| {
             cfg.check_runner.entry(RunnerName::Local).or_default().timeout_secs = Some(secs);
@@ -671,7 +671,7 @@ fn a_local_limit_covers_every_retry_and_the_ratchet() -> Result<()> {
     assert_eq!(r.state(&head)?, Some(CheckState::Fail));
     let limits = r.limits.lock().map_or_else(|_| Vec::new(), |l| l.clone());
     assert_eq!(limits.len(), 3);
-    assert!(limits.is_sorted_by(|a, b| a > b), "{limits:?}");
+    assert!(limits.iter().all(|l| l.as_secs() >= 590), "{limits:?}");
 
     let r = Rig::measuring("runner-hangs", "pass", Measure::Hangs, local_first(2))?;
     let (issue, head) = r.pr("evidence")?;

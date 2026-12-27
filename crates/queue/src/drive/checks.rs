@@ -1,6 +1,7 @@
+pub(super) mod repeat;
+
 use super::batch::BatchCheck;
-use super::fix_check::Report;
-use super::remote::{one_gate, where_ran, Finished, ReadingLab, Remote, Request};
+use super::remote::{where_ran, Finished, ReadingLab, Remote, Repeat, Request};
 use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
@@ -15,6 +16,7 @@ use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::Bounds;
 use anyhow::{ensure, Result};
+use repeat::Rounds;
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -436,6 +438,10 @@ impl Check {
         }
         let limit = self.runner.limit().unwrap_or(Duration::MAX);
         let stop = || (watch.stop)() || watch.changed().is_some();
+        let note = |again: &Repeat<'_>| {
+            go_on(Some(&stop))?;
+            self.note_repeat(again, cfg, store, actor)
+        };
         let remote = Remote {
             request: Request {
                 cwd: &self.cwd,
@@ -449,6 +455,8 @@ impl Check {
             slot: watch.slot,
             stop: &stop,
             clock: Clock::start(limit),
+            limit,
+            note: &note,
         };
         match remote.run() {
             Ok(Finished::Red(tail, failed, ran)) => Ok(Self::done(cfg, false, &tail, failed, None, ran)),
@@ -509,14 +517,6 @@ impl Check {
         Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
     }
 
-    fn command_here(&self, remote: Option<&RemotePass>) -> String {
-        let Some(pass) = remote else {
-            return self.command.clone();
-        };
-        let gates: Vec<_> = pass.left.iter().map(|g| one_gate(&self.command, g)).collect();
-        gates.join(" &&\n")
-    }
-
     fn run_here(
         &self,
         cfg: &RepoConfig,
@@ -538,46 +538,43 @@ impl Check {
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let remote = self.finishing(cfg);
-        let command = self.command_here(remote);
-        let clock = self.runner.limit().map(Clock::start);
         let stop = outdated.map(HeadWatch::stop);
-        let left = || {
+        let run = |command: &str, limit| {
             go_on(stop.as_deref())?;
-            clock.as_ref().map(Clock::left).transpose()
-        };
-        let once = || -> Result<_> {
-            let report = Report::before(&self.cwd);
             let bounds = Bounds {
-                limit: left()?,
+                limit,
                 stop: stop.as_deref(),
                 hold: None,
             };
-            let (ok, tail) = worktrees.run_checks_limited(&self.cwd, &command, &env, lease, &bounds)?;
-            let failed = if ok { Vec::new() } else { report.failed_gates(cfg) };
-            Ok((ok, tail, failed))
+            worktrees.run_checks_limited(&self.cwd, command, &env, lease, &bounds)
         };
-        let (mut ok, mut tail, mut failed) = if command.is_empty() {
-            (true, String::new(), Vec::new())
-        } else {
-            once()?
+        let limit = self.runner.limit();
+        let rounds = Rounds {
+            cfg,
+            cwd: &self.cwd,
+            command: &self.command,
+            limit,
+            run: &run,
+            note: &|again| {
+                go_on(stop.as_deref())?;
+                self.note_repeat(again, cfg, store, actor)
+            },
         };
-        for _ in 0..cfg.ci_flaky_retries {
-            if ok {
-                break;
-            }
-            (ok, tail, failed) = once()?;
-        }
+        let only = remote.map(|p| p.left.as_slice());
+        let ended = rounds.go(only, limit.map(Clock::start), cfg.ci_flaky_retries)?;
+        let (mut ok, mut tail, clock) = (ended.ok, ended.tail, ended.clock);
         let ratchet = if ok {
             let end = clock.as_ref().and_then(Clock::end);
             let mut lab = self.lab(cfg, store, worktrees, lease, end, stop.clone())?;
             let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
-            left()?;
+            go_on(stop.as_deref())?;
+            clock.as_ref().map(Clock::left).transpose()?;
             (ok, tail) = with_ratchet(&outcome, tail);
             Some(outcome)
         } else {
             None
         };
-        Ok(Self::done(cfg, ok, &tail, failed, ratchet, remote.cloned()))
+        Ok(Self::done(cfg, ok, &tail, ended.failed, ratchet, remote.cloned()))
     }
 
     pub(crate) fn hold(&self, held: Held, entry: &mut QueueEntry) -> (&'static str, serde_json::Value) {

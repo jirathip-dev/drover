@@ -1,6 +1,7 @@
 use super::{drive_turn, HeadWatch, Settled};
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
+use crate::drive::checks::repeat::tests::Rig as Gates;
 use crate::drive::checks::{Check, Held, Ran, Watch};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
@@ -54,26 +55,28 @@ impl Rig {
     }
 
     fn run(&self, command: &str, during: Change) -> Result<Ran> {
-        let check = self.check(command);
-        let head = HeadWatch::start(Arc::new(self.host.clone()), &check, LOOK)?;
+        let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
+        self.run_check(&self.check(command), &cfg, &store, &self.dir.join("ready"), during)
+    }
+
+    fn run_check(&self, check: &Check, cfg: &RepoConfig, store: &Store, ready: &Path, during: Change) -> Result<Ran> {
+        let head = HeadWatch::start(Arc::new(self.host.clone()), check, LOOK)?;
         let watch = Watch {
             slot: None,
             stop: &|| false,
             outdated: Some(&head),
         };
-        let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
         let trees = GitWorktreeManager {
             work_dir: self.dir.clone(),
         };
         std::thread::scope(|scope| {
-            let ready = self.dir.join("ready");
             let change = scope.spawn(move || {
                 let seen = || Ok::<_, anyhow::Error>(ready.exists().then_some(()));
                 crate::lockfile::wait_within(Duration::from_secs(30), seen)?.context("the command never started")?;
                 during(&self.host, self.pr.number)
             });
             let wait = Duration::ZERO;
-            let ran = check.run(&cfg, StoreAccess::Direct(&store), &trees, "test", wait, &watch);
+            let ran = check.run(cfg, StoreAccess::Direct(store), &trees, "test", wait, &watch);
             change.join().map_err(|_| anyhow::anyhow!("the change panicked"))??;
             ran
         })
@@ -118,6 +121,26 @@ fn a_new_head_a_close_or_a_merge_ends_the_command_with_term() -> Result<()> {
         });
         assert_eq!(rig.check("").stale(&now), stale, "{tag}");
     }
+    Ok(())
+}
+
+#[test]
+fn issue_440_a_new_head_ends_a_repeat_and_the_planning_of_one() -> Result<()> {
+    let push: Change = |host, n| edit(host, n, |pr| pr.head_sha = "b".repeat(40));
+    let rig = Rig::new("repeat")?;
+    let repeat = format!("[ -f once ] || {{ echo >once; exit 1; }}; {UNTIL_TERM}");
+    let ran = rig.run(&repeat, push)?;
+    assert!(matches!(ran, Ran::Held(Held::Outdated(_))) && rig.has("cleaned"));
+
+    let gates = Gates::new(&[("rust/test", "red")])?;
+    let planning = gates.block_the_plan()?;
+    let rig = Rig::new("plan")?;
+    let mut check = rig.check(&gates.command());
+    check.cwd.clone_from(&gates.cwd);
+    let ran = rig.run_check(&check, &gates.cfg, &gates.store, &planning, push)?;
+    assert!(matches!(ran, Ran::Held(Held::Outdated(_))));
+    assert_eq!(gates.log()?, ["here all"]);
+    assert_eq!(gates.events("checks-repeat")?.len(), 0);
     Ok(())
 }
 

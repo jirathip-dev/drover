@@ -1,6 +1,7 @@
 mod form;
 mod land;
 mod merging;
+mod rounds;
 
 use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
 pub(crate) use crate::worktree::batch_tree::{BatchTree, CheckRun, DIR};
@@ -9,7 +10,6 @@ pub(crate) use merging::MERGING;
 use merging::{clock, Seen};
 
 use super::checks::{gate_invocation, record_failure, Reservation, Work};
-use super::fix_check::Report;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
 use crate::check_runner::Runner;
 use crate::config::RepoConfig;
@@ -223,8 +223,7 @@ impl BatchCheck {
             None => None,
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-        let clock = self.runner.limit().map(Clock::start);
-        let guards = Guards {
+        let mut guards = Guards {
             check: self,
             cfg,
             store,
@@ -232,28 +231,16 @@ impl BatchCheck {
             tree,
             actor,
             lease,
-            clock: clock.as_ref(),
+            clock: self.runner.limit().map(Clock::start),
         };
         let left_out = guards.members()?;
         if !left_out.is_empty() {
             return Ok(Some(Verdict::LeftOut(left_out)));
         }
-        let mut tail = String::new();
-        let mut failed = Vec::new();
-        for _ in 0..=cfg.ci_flaky_retries.max(1) {
-            let left = clock.as_ref().map(Clock::left).transpose()?;
-            let report = Report::before(&self.cwd);
-            let run = tree.check(&self.cwd, &self.command, &env, lease, left)?;
-            if run.code == Some(0) {
-                return guards.combined().map(Some);
-            }
-            if let Some(fault) = host_fault(&run, &self.cwd) {
-                return Ok(Some(Verdict::HostError(cfg.scrub(&fault))));
-            }
-            tail = run.tail;
-            failed = report.failed_gates(cfg);
+        match guards.rounds(&env)? {
+            Some(verdict) => Ok(Some(verdict)),
+            None => guards.combined().map(Some),
         }
-        Ok(Some(Verdict::Red(cfg.scrub(&tail), failed)))
     }
 
     pub fn defer_capacity(&self, store: StoreAccess<'_>) -> Result<()> {
@@ -354,7 +341,7 @@ struct Guards<'a> {
     tree: &'a dyn BatchTree,
     actor: &'a str,
     lease: Option<&'a std::fs::File>,
-    clock: Option<&'a Clock>,
+    clock: Option<Clock>,
 }
 
 impl Guards<'_> {
@@ -367,14 +354,14 @@ impl Guards<'_> {
         if let Some(lease) = self.lease {
             lab.hold_lease(lease.try_clone()?);
         }
-        if let Some(end) = self.clock.and_then(Clock::end) {
+        if let Some(end) = self.clock.as_ref().and_then(Clock::end) {
             lab.finish_by(end);
         }
         Ok(Some(lab))
     }
 
     fn in_time(&self) -> Result<()> {
-        self.clock.map(Clock::left).transpose().map(|_| ())
+        self.clock.as_ref().map(Clock::left).transpose().map(|_| ())
     }
 
     fn scrubbed(&self, why: &ChecksAlone) -> ChecksAlone {

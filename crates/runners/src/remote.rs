@@ -10,25 +10,32 @@ use crate::ratchet::recipe::{Metric, Network, Resolved};
 use crate::worktree::{manager::WorktreeManager, Bounds};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod outcome;
 mod outgoing;
+mod repeat;
 #[cfg(test)]
 mod tests;
 
+use outcome::Seen;
+pub use repeat::{gate_passed, gates_to_repeat, Repeat};
+
 pub const REPORT: &str = "target/gatekeeper/report.json";
+pub const PLAN: &str = "target/gatekeeper/drover-plan.json";
 const RECEIPT: &str = "target/gatekeeper/drover-run.json";
 const STATUS: &str = "target/gatekeeper/drover-runner.status";
 const BODY_ENV: &str = "DROVER_PR_BODY";
 const HYGIENE: &str = "core/hygiene";
 
 const SCRIPT: &str = r#"set -u
-head=$1 base=$2 run=$3 gate=$4 out=target/gatekeeper
+head=$1 base=$2 run=$3 check=$4 out=target/gatekeeper
+shift 4
 mkdir -p "$out" && rm -f "$out/report.json" "$out/drover-run.json" || exit 1
 if [ "$(git rev-parse HEAD)" != "$head" ] || ! git diff --quiet HEAD --; then
   echo "drover: this machine does not hold commit $head" >&2
@@ -37,7 +44,23 @@ fi
 printf %s "$DROVER_PR_BODY" >"$out/pr-body.md" || exit 1
 unset DROVER_PR_BODY
 code=0
-GATEKEEPER_HEAD=$head $gate --base "origin/$base" --pr-body "$out/pr-body.md" || code=$?
+check() {
+  GATEKEEPER_HEAD=$head $check --base "origin/$base" --pr-body "$out/pr-body.md" "$@"
+}
+if [ "$#" = 0 ]; then
+  check || code=$?
+else
+  all='' sep='['
+  for gate in "$@"; do
+    rm -f "$out/report.json"
+    one=0
+    check --gate "$gate" || one=$?
+    [ "$one" = 0 ] || code=$one
+    [ -f "$out/report.json" ] || { all=''; break; }
+    all="$all$sep{\"gate\":\"$gate\",\"exit\":$one,\"report\":$(cat "$out/report.json")}" sep=,
+  done
+  [ -z "$all" ] || printf '%s]' "$all" >"$out/report.json"
+fi
 printf '{"run":"%s","head":"%s","exit":%s}\n' "$run" "$(git rev-parse HEAD)" "$code" >"$out/drover-run.json"
 exit "$code"
 "#;
@@ -62,28 +85,61 @@ pub struct Remote<'a> {
     pub slot: Option<&'a File>,
     pub stop: &'a dyn Fn() -> bool,
     pub clock: Clock,
+    pub limit: Duration,
+    pub note: &'a dyn Fn(&Repeat<'_>) -> Result<()>,
 }
 
+type Shards = BTreeSet<(String, String)>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Planned {
+    runs: bool,
+    shards: Shards,
+}
+
+impl Planned {
+    fn alone(&self) -> Self {
+        let mut alone = self.clone();
+        if self.shards.len() == 1 {
+            let first = |(leg, shard): &(String, String)| shard.starts_with("1/").then(|| (leg.clone(), "1/1".into()));
+            alone.shards = self.shards.iter().filter_map(first).collect();
+        }
+        alone
+    }
+}
+
+/// The pinned Gatekeeper version and every gate it plans, with the shards of each and the legs that wait for another.
 #[derive(Debug, PartialEq, Eq)]
-struct Plan {
+pub struct Plan {
     version: String,
-    gates: BTreeMap<String, bool>,
+    gates: BTreeMap<String, Planned>,
+    after: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Judged {
     failed: Vec<String>,
     passed: Vec<String>,
-    left: Vec<String>,
+    after: Vec<String>,
+    elsewhere: Vec<String>,
 }
 
 impl Plan {
-    fn read(cwd: &Path, limit: Duration, stop: &dyn Fn() -> bool) -> Result<Self> {
+    fn pinned(cwd: &Path) -> Result<String> {
         let config = std::fs::read_to_string(cwd.join(needs::path(Need::GatekeeperConfig)))?;
-        let version = toml::from_str::<toml::Value>(&config)?
+        toml::from_str::<toml::Value>(&config)?
             .get("pin")
             .and_then(|pin| pin.get("version")?.as_str().map(String::from))
-            .context("the repo pins no Gatekeeper release")?;
+            .context("the repo pins no Gatekeeper release")
+    }
+
+    /// The plan in `cwd` that the check's own Gatekeeper wrote to `PLAN`.
+    pub fn listed(cwd: &Path) -> Result<Self> {
+        Self::parse(Self::pinned(cwd)?, &read_json(&cwd.join(PLAN), "Gatekeeper plan")?)
+    }
+
+    fn read(cwd: &Path, limit: Duration, stop: &dyn Fn() -> bool) -> Result<Self> {
+        let version = Self::pinned(cwd)?;
         let mut list = Command::new(cwd.join(needs::path(Need::GatekeeperRun)));
         list.args(["list", "--json"]).current_dir(cwd);
         let out = process::run_until(&mut list, limit, Stdio::null(), stop)?;
@@ -92,17 +148,24 @@ impl Plan {
     }
 
     fn parse(version: String, list: &Value) -> Result<Self> {
-        let mut gates = BTreeMap::new();
-        for row in rows(list)? {
+        let mut gates = BTreeMap::<String, Planned>::new();
+        for (shard, row) in sharded_rows(list)? {
             let id = row
                 .pointer("/gate/id")
                 .and_then(Value::as_str)
                 .context("unnamed gate")?;
             ensure!(is_gate_id(id), "unexpected gate name");
-            gates.insert(id.to_string(), row.get("decision") == Some(&json!("run")));
+            let planned = gates.entry(id.to_string()).or_default();
+            planned.runs |= row.get("decision") == Some(&json!("run"));
+            ensure!(planned.shards.insert(shard), "{id} is planned twice in one shard");
         }
         ensure!(!gates.is_empty(), "Gatekeeper plans no gate");
-        Ok(Self { version, gates })
+        let jobs = list.get("jobs").and_then(Value::as_array).into_iter().flatten();
+        let name = |job: &Value, key: &str| job.get(key)?.as_str().map(String::from);
+        let after = jobs
+            .filter_map(|job| name(job, "leg").zip(name(job, "after")))
+            .collect();
+        Ok(Self { version, gates, after })
     }
 
     fn judge(&self, report: &Value, exit: i64) -> Result<Judged> {
@@ -111,30 +174,47 @@ impl Plan {
             "the report is not from Gatekeeper {}",
             self.version
         );
-        let mut judged = Judged::default();
-        let mut failed = false;
-        let mut missing = self.gates.clone();
-        for row in rows(report)? {
+        let mut found = BTreeMap::<&str, (Shards, Seen)>::new();
+        for (shard, row) in sharded_rows(report)? {
             let id = row
                 .get("id")
                 .and_then(Value::as_str)
                 .context("unnamed gate in the report")?;
             ensure!(self.gates.contains_key(id), "the report has an unplanned gate");
-            missing.remove(id);
             let outcome = row.get("outcome").context("a gate without an outcome")?;
             let seen = Seen::of(outcome).with_context(|| format!("{id} has no usable outcome"))?;
-            failed |= matches!(seen, Seen::Red | Seen::WrongHost);
-            match seen {
-                _ if id == HYGIENE => {}
+            let (shards, worst) = found.entry(id).or_insert_with(|| (Shards::new(), Seen::EmptyShard));
+            ensure!(shards.insert(shard), "the report has {id} twice in one shard");
+            *worst = seen.max(*worst);
+        }
+        let whole = |id: &str, planned: &Planned| found.get(id).is_some_and(|(seen, _)| *seen == planned.shards);
+        let missing = self.gates.iter().filter(|(id, planned)| !whole(id, planned)).count();
+        ensure!(
+            missing == 0,
+            "partial report: {missing} gate(s) missing or without all shards"
+        );
+        let mut judged = Judged::default();
+        for (id, (_, worst)) in found {
+            match worst {
                 Seen::Red => judged.failed.push(id.into()),
                 Seen::Passed => judged.passed.push(id.into()),
-                Seen::WrongHost | Seen::After => judged.left.push(id.into()),
-                Seen::NotRun => {}
+                Seen::WrongHost => judged.elsewhere.push(id.into()),
+                Seen::After => judged.after.push(id.into()),
+                Seen::NotRun | Seen::EmptyShard => {}
             }
         }
-        ensure!(missing.is_empty(), "partial report: {} gate(s) missing", missing.len());
+        let failed = !(judged.failed.is_empty() && judged.elsewhere.is_empty());
         ensure!(failed == (exit != 0), "the report and exit code {exit} disagree");
         Ok(judged)
+    }
+}
+
+impl Judged {
+    fn without_hygiene(mut self) -> Self {
+        for gates in [&mut self.failed, &mut self.passed, &mut self.after, &mut self.elsewhere] {
+            gates.retain(|g| g != HYGIENE);
+        }
+        self
     }
 }
 
@@ -155,33 +235,22 @@ pub fn rows(doc: &Value) -> Result<impl Iterator<Item = &Value>> {
     Ok(gates.context("a Gatekeeper job without gates")?.into_iter().flatten())
 }
 
-enum Seen {
-    Passed,
-    Red,
-    WrongHost,
-    After,
-    NotRun,
-}
-
-impl Seen {
-    fn of(outcome: &Value) -> Result<Self> {
-        if outcome == "over-budget" {
-            return Ok(Self::Red);
-        }
-        let (kind, detail) = outcome
-            .as_object()
-            .and_then(|o| o.iter().next())
-            .context("unknown outcome")?;
-        Ok(match kind.as_str() {
-            "passed" | "cached" => Self::Passed,
-            "skipped" if detail == "after-failed" => Self::After,
-            "off" | "skipped" => Self::NotRun,
-            "failed" if detail.get("cannot-run-here").is_some() => Self::WrongHost,
-            "failed" if detail.get("missing-tool").is_some() => bail!("the machine lacks its tool"),
-            "failed" => Self::Red,
-            _ => bail!("unknown outcome"),
-        })
+fn sharded_rows(doc: &Value) -> Result<Vec<((String, String), &Value)>> {
+    let mut all = Vec::new();
+    for job in doc
+        .get("jobs")
+        .and_then(Value::as_array)
+        .context("no Gatekeeper jobs")?
+    {
+        let name = |key: &str| job.get(key).and_then(Value::as_str);
+        let (leg, shard) = name("leg")
+            .zip(name("shard"))
+            .context("a Gatekeeper job without a shard")?;
+        let gates = job.get("gates").and_then(Value::as_array);
+        let gates = gates.context("a Gatekeeper job without gates")?;
+        all.extend(gates.iter().map(|gate| ((leg.into(), shard.into()), gate)));
     }
+    Ok(all)
 }
 
 fn ran_on(status: &str) -> Result<(String, i64)> {
@@ -234,7 +303,7 @@ impl Remote<'_> {
         self.sendable()?;
         let plan = Plan::read(self.request.cwd, self.clock.left()?, self.stop)?;
         let mut here = Vec::new();
-        if plan.gates.get(HYGIENE) == Some(&true) {
+        if plan.gates.get(HYGIENE).is_some_and(|planned| planned.runs) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
             let env = self.cfg.lane_env();
             let (ok, tail) = self
@@ -247,33 +316,49 @@ impl Remote<'_> {
             here.push(HYGIENE.to_string());
         }
         let dir = self.outgoing()?;
-        let mut retries = self.cfg.ci_flaky_retries;
-        loop {
-            let (judged, machine, tail) = self.once(&plan, &dir.canonicalize()?)?;
-            let red = !judged.failed.is_empty();
-            if red && retries > 0 {
-                retries = retries.saturating_sub(1);
-                continue;
+        let at = dir.canonicalize()?;
+        let (mut judged, mut machine, mut tail) = self.once(&plan, &[], &at, &self.clock)?;
+        for _ in 0..self.cfg.ci_flaky_retries {
+            if judged.failed.is_empty() {
+                break;
             }
-            let pass = RemotePass {
-                runner: self.runner.name,
-                machine,
-                head: self.request.head.into(),
-                base: self.cfg.integration.clone(),
-                body_digest: crate::check_runner::digest(self.request.body),
-                passed: judged.passed,
-                here,
-                left: if red { Vec::new() } else { judged.left },
-            };
-            return Ok(if red {
-                Finished::Red(tail, judged.failed, Some(pass))
+            let gates = judged.repeat(&plan).unwrap_or_default();
+            (self.note)(&Repeat {
+                failed: &judged.failed,
+                gates: &gates,
+                tail: &tail,
+            })?;
+            let (next, on, said) = self.once(&plan, &gates, &at, &Clock::start(self.limit))?;
+            tail = said;
+            if gates.is_empty() {
+                (judged, machine) = (next, on);
             } else {
-                Finished::Passed(pass, tail)
-            });
+                judged = judged.then(next);
+                if !machine.split(", ").any(|m| m == on) {
+                    machine = format!("{machine}, {on}");
+                }
+            }
         }
+        let red = !judged.failed.is_empty();
+        let left = judged.elsewhere.into_iter().chain(judged.after);
+        let pass = RemotePass {
+            runner: self.runner.name,
+            machine,
+            head: self.request.head.into(),
+            base: self.cfg.integration.clone(),
+            body_digest: crate::check_runner::digest(self.request.body),
+            passed: judged.passed,
+            here,
+            left: if red { Vec::new() } else { left.collect() },
+        };
+        Ok(if red {
+            Finished::Red(tail, judged.failed, Some(pass))
+        } else {
+            Finished::Passed(pass, tail)
+        })
     }
 
-    fn once(&self, plan: &Plan, dir: &Path) -> Result<(Judged, String, String)> {
+    fn once(&self, plan: &Plan, gates: &[String], dir: &Path, clock: &Clock) -> Result<(Judged, String, String)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let c = &self.request;
         let [report, receipt, status] = [REPORT, RECEIPT, STATUS].map(|f| dir.join(f));
@@ -299,10 +384,11 @@ impl Remote<'_> {
             .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
             .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
             .arg(needs::gatekeeper_check_cmd())
+            .args(gates)
             .env(BODY_ENV, c.body)
             .env_remove(PRIVATE_NAMES_ENV)
             .current_dir(dir);
-        let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;
+        let out = process::run_until(&mut cmd, clock.left()?, stdin, self.stop)?;
         let said = std::fs::read_to_string(&status).context("`runners` left no outcome")?;
         let (machine, exit) = ran_on(&said)?;
         let proof = read_json(&receipt, "receipt")?;
@@ -311,7 +397,12 @@ impl Remote<'_> {
             "{machine} did not check commit {}",
             c.head
         );
-        let judged = plan.judge(&read_json(&report, "Gatekeeper report")?, exit)?;
+        let report = read_json(&report, "Gatekeeper report")?;
+        let judged = if gates.is_empty() {
+            plan.judge(&report, exit)?.without_hygiene()
+        } else {
+            repeat::judge_each(plan, gates, &report, exit)?
+        };
         let tail = crate::worktree::output_tail(&out);
         let tail = tail.replace(&*dir.to_string_lossy(), &c.cwd.to_string_lossy());
         Ok((judged, machine, tail))
