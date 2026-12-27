@@ -219,7 +219,7 @@ function renderBody() {
               ${stageBadge(it.stage)}
               ${prLink}
               ${blockers}
-              ${it.round ? `<span class="badge">r${it.round}</span>` : ""}
+              ${it.round || it.workflow?.review_rounds ? `<span class="badge">r${it.round + (it.workflow?.review_rounds?.free || 0)}</span>` : ""}
               <button onclick="removeQueue(&quot;${esc(it.repo)}&quot;, ${it.issue})">Remove</button>
             </div>
           </div>

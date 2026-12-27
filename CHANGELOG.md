@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `blockers_only_from_round` under `[repo.<name>]` sets the review of a PR from which only P0 and P1 findings fail it.
+  The default is 5, which is now the fifth review and was the one after the fifth fix round. See
+  [review rounds](docs/configuration.md#review-rounds) (#454).
 - `drover needs-you` lists a database whose backup keeps failing (`backup`), and `max_lag_secs` under `[backup]` sets how
   long that takes. See [the backup stream](docs/configuration.md#the-backup-stream) (#433).
 - Drover clears the build output of a merged issue within minutes, not only when disk space runs low. The folder must be
@@ -132,6 +135,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Every failed review of a PR now counts as a review round, also when an outside agent claims the issue, repairs the PR
+  and gives it back. Before, such a PR stayed at the same round and never reached the reviews that only P0 and P1
+  findings fail. The second review (`verify`) now follows the same limit on what fails a PR. `max_rounds` still counts
+  only Drover's own rounds, so these repairs do not bring its question closer (#454).
+- A review that ends just as its lane is stopped, its issue is parked, its PR gets a new head or another PR replaces it
+  is dropped whole. Before, Drover could still post a comment that promised a fix round or another review. Drover now
+  asks the host for the PR before it uses a review, so a push it has not seen yet counts too. The old findings are not
+  posted and add no round, and the new head or PR gets its own review. While the host does not answer, the finished
+  review is kept (#454).
+- HAR captures of a second review are scrubbed as soon as its lane has ended, also while the host is down. Before, raw
+  tokens stayed on disk until the host answered. Findings from the captures are filed only after the result is saved, so
+  a result that is dropped files no issues (#454).
 - A PR no longer repeats its full check each time another PR merges first. After one repeat it has a place in line, and
   later merges in that repo wait until it lands or fails, for at most `merge_turn_secs` under `[repo.<name>]` (default 4
   hours, `0` turns it off). See [merge turns](docs/configuration.md#merge-turns) (#381).
@@ -154,7 +169,7 @@ All notable changes to this project are documented here. The format follows
   them, also when the last message only sums them up. The latest verdict counts. `VERDICT: PASS` counts only alone on
   its line and not in code, in a quote or struck out, also when the code or the quote goes on over several lines, and a
   later fail such as `Final verdict: FAIL (blocking)`, `__Verdict__: FAIL` or `Correction: FAIL` takes an earlier pass
-  back and keeps the findings before it. When the host refuses a comment, the event (`comment_error`) and the drive
+  back and keeps the findings before it. When the host refuses a comment, a `review-comment-failed` event and the drive
   report say so. A review whose turn ended with an error, such as a provider's safety filter, a login failure or a lane
   killed while it worked or waited for an approval, is never a pass, also when the lane has hibernated or finished
   another turn since. Drover keeps its text on the issue, runs the review again, and asks the owner after a second

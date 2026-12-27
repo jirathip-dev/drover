@@ -320,19 +320,19 @@ fn open_pr_facts_respects_config_flags_terminal_stages_and_pr_number() {
 
 #[test]
 fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
-    for max_rounds in [3u32, 5, 12] {
-        for round in 0..=15u32 {
-            let g = super::review_guidance(round, max_rounds);
-            assert!(g.contains(&format!("round {round}/{max_rounds}")), "{g}");
+    for from in [1u32, 3, 5, 12] {
+        for round in 1..=15u32 {
+            let g = super::review::guidance(round, from);
+            assert!(g.contains(&format!("Review round {round}.")), "{g}");
             assert!(
                 g.contains("correctness, invariants, security, tests, and edge cases"),
                 "{g}"
             );
-            assert_eq!(g.contains("P0/P1"), round >= 5, "round={round} max={max_rounds}");
+            assert_eq!(g.contains("P0/P1"), round >= from, "round={round} from={from}");
             assert_eq!(
                 g.contains("follow-up recommendations"),
-                round >= 5,
-                "round={round} max={max_rounds}"
+                round >= from,
+                "round={round} from={from}"
             );
         }
     }
@@ -355,11 +355,11 @@ fn bug_155_review_guidance_convergence_threshold_and_fix_handoff_invariants() {
 }
 
 fn light_handoff(check_cmd: &str, light: bool, queued: &QueueEntry) -> String {
-    let cfg = crate::config::RepoConfig {
+    let mut cfg = crate::config::RepoConfig {
         check_cmd: Some(check_cmd.into()),
-        light_fix_checks: light,
         ..Default::default()
     };
+    cfg.rounds.light_fix_checks = light;
     super::fix_check::handoff(&cfg, queued, 7, "drover/issue-12", std::path::Path::new("/nowhere"))
 }
 
@@ -409,10 +409,10 @@ fn bug_337_a_fix_lane_is_never_told_to_push_when_drover_pushes() {
             let mut cfg = crate::config::RepoConfig {
                 provider,
                 check_cmd: Some(wrapper.clone()),
-                light_fix_checks: light,
                 ..Default::default()
             };
             cfg.remote.drover_push = drover_push;
+            cfg.rounds.light_fix_checks = light;
             let cwd = std::path::Path::new("/nowhere");
             let handoff = super::fix_check::handoff(&cfg, &queued, 7, "drover/issue-12", cwd);
             let ban = "(do NOT run `git push`: Drover will leak-scan and push `drover/issue-12` after you finish)";
@@ -1759,7 +1759,7 @@ fn drive_loop_parked_pr_matches_own_number_and_merge_keeps_sibling_pr() -> anyho
     Ok(())
 }
 
-fn sample_har_json(url: &str, size: u64) -> String {
+pub(super) fn sample_har_json(url: &str, size: u64) -> String {
     serde_json::json!({
         "log": {
             "version": "1.2",
@@ -2003,12 +2003,12 @@ fn harvest_verify_hars_uses_speed_app_recipe() -> anyhow::Result<()> {
 
     let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
     let mut report = super::DriveReport::default();
-    super::harvest_verify_hars(
+    super::file_har_findings_for_drive(
         "demo",
         &cfg,
         StoreAccess::Direct(&store),
         &host,
-        &tmp,
+        &super::scrub_verify_hars("demo", &tmp, &mut report),
         "t",
         &mut report,
         &mut Vec::new(),

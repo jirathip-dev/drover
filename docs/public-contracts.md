@@ -374,6 +374,26 @@ Default: none, so the part applies its rules to no measured rows.
   of the queue get `None`.
 - `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
   and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+- `QueueEntry::round` is the only count `max_rounds` is compared with. `WorkflowState::review_rounds` holds the rounds it
+  leaves out. A failed review or second review adds one to `free` at once, and a fix round Drover starts at the same head
+  moves it to `round`, so one failed review is never two rounds. A review or second review that ends without a verdict
+  adds one to `free` under a claim, and to `round` otherwise. A round the owner grants moves back to `free`.
+- `Store::queue_end_lane` saves how a review or second review ended. In one transaction it takes over the claim the issue
+  has at that moment, so a claim or an unclaim after the drive read the queue loses no round. If the issue was
+  parked since, or its lane or PR head changed, nothing is saved or posted on the issue and the drive report says so.
+- Before Drover uses a review or second review, it reads the PR from the host again, past any cache. The result is
+  dropped if the head is not the reviewed one, if the PR was closed, or if the queue no longer knows the reviewed PR and
+  head, as after another PR took its place. The lane then ends with a `lane-ended` event that has the `stage`, the reason
+  in `note`, the `pr`, the reviewed `head_sha` and, after a push, the `new_head_sha`. It adds no round, verdict or
+  comment. If the host does not answer, the lane and its result are kept for the next tick, and the lane does not count
+  as stalled.
+- HAR captures of a second review are scrubbed as soon as its lane has ended, before the host is asked, and again after
+  the lane is closed. A drive that fails scrubs them too, as when the host is down. Findings are filed only after the
+  end of the lane is saved, so a dropped or unsaved result files none.
+- `review-comment-failed` says the host refused a comment with the text of a saved review or second review. It has the
+  `stage`, the `head_sha` and the reason in `comment_error`.
+- `QueueEntry::all_rounds` is `round` plus `free`, and is the `round` of an issue in the API's issue list. The next
+  review's number, `QueueEntry::review_round`, is one more. Adopting a different PR starts both over.
 - `WorkflowState::failed_check` holds the gates the last official check of one PR failed and how many fix rounds in a row
   failed it. A pass clears it, another PR starts over, and a round counts once however often its check is repeated.
 - `failed_gates` on `checks-fail` and `batch-checks-fail` comes from the Gatekeeper report of that run only. The old
@@ -545,6 +565,8 @@ requests differing only by redacted secret values are not conflated in `net-dupe
 Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file.
 When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
 Always processes all files in `dir` before returning any error so no raw HAR is left behind.
+Scrubbing a scrubbed file again changes nothing and gives the same findings, because `REDACTED` in a URL counts as a
+secret that was there. `net-dupes` can grow, because the fingerprints then come from the redacted text.
 
 ## [`crates/base/src/backup.rs`](../crates/base/src/backup.rs)
 

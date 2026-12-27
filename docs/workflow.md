@@ -96,8 +96,12 @@ one, the command that moves it. The limits and switches behind each step are in 
   review over 12,000 characters is saved in the lane's worktree as `target/gatekeeper/findings.md`, and the prompt holds
   its beginning and names the file. The `tail` of a `review-verdict` or `verify-verdict` event is the start of the
   review, up to 1,200 characters. If the review is longer, the text before its first finding is held to 400 characters.
-  Text that is cut says so. If the host refuses a comment, the event has the reason in `comment_error` and the drive
-  report says it too.
+  Text that is cut says so. Drover posts on the issue only after the result is saved, so a result it drops, for example
+  because the lane was stopped, or the PR was replaced or has a new head on the host, leaves no comment. If the host
+  refuses a comment, a `review-comment-failed` event has the reason in `comment_error` and the drive report says it too.
+- **Later reviews are less strict.** From the fifth review of a PR on, only P0 and P1 findings fail it, also in the
+  second review (`verify`). Every failed review counts, whoever repaired the PR. `blockers_only_from_round` sets another
+  number for a repo. See [review rounds](configuration.md#review-rounds).
 - **A review that ended with an error** is never a pass. That is a turn the provider ended with an error, a refusal or a
   limit, or a lane that ended in the middle of its turn, also while it waited for an approval or an answer. A lane that
   is over counts as finished only if its last report to Shed says so. The transcript must also show that the last turn,

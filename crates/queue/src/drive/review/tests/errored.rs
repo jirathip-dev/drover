@@ -7,7 +7,7 @@ use drover_lanes::test_support::{lane_from_shed, reply, transcript, turn};
 use serde_json::{json, Value};
 use std::path::Path;
 
-fn errored() -> LaneInfo {
+pub(super) fn errored() -> LaneInfo {
     LaneInfo {
         state: "error".into(),
         ..LaneInfo::default()
@@ -23,7 +23,7 @@ fn stopped_early() -> LaneInfo {
 }
 
 impl Bench {
-    fn spawned(&self, role: &str) -> Result<usize> {
+    pub(super) fn spawned(&self, role: &str) -> Result<usize> {
         self.lanes
             .with_state(|s| s.spawned.iter().filter(|l| l.role == role).count())
     }
@@ -34,7 +34,7 @@ impl Bench {
         Ok(actions)
     }
 
-    fn at(cwd: &Path, stage: &str) -> Result<Self> {
+    pub(super) fn at(cwd: &Path, stage: &str) -> Result<Self> {
         let mut bench = Self::new(cwd)?;
         if stage == "verify" {
             bench.at_verify()?;
@@ -69,7 +69,7 @@ impl Bench {
         self.host.with_state(|s| s.merged_prs.len())
     }
 
-    fn event(&self, kind: &str, key: &str) -> Result<Option<String>> {
+    pub(super) fn event(&self, kind: &str, key: &str) -> Result<Option<String>> {
         let events = self.store.events_of_kinds("demo", &[kind])?;
         Ok(events.last().and_then(|e| Some(e.data.get(key)?.as_str()?.to_string())))
     }
@@ -156,6 +156,22 @@ fn a_fail_from_an_errored_turn_goes_to_the_fix_lane_and_says_so() -> Result<()> 
         );
     }
     assert_eq!(bench.event("review-verdict", "tail")?.as_deref(), Some(said));
+    std::fs::remove_dir_all(&cwd)?;
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_review_the_host_refuses_is_saved_and_reported() -> Result<()> {
+    let cwd = folder("errored-refused")?;
+    let bench = Bench::new(&cwd)?;
+    bench.host.with_state(|s| s.refuse_comments_after = Some(0))?;
+    bench.review_ends(errored(), &["[P1] Lost rows."], "")?;
+    let actions = bench.drive()?;
+    let error = bench.event("review-comment-failed", "comment_error")?;
+    let error = error.ok_or_else(|| anyhow!("no event has the error: {actions:?}"))?;
+    let told = |a: &String| a.contains("posting the unfinished review on the issue failed") && a.contains(&error);
+    assert!(actions.iter().any(told), "{actions:?}");
+    assert_eq!(bench.event("lane-ended", "tail")?.as_deref(), Some("[P1] Lost rows."));
     std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }

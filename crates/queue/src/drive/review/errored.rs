@@ -1,14 +1,16 @@
 use super::markdown::with_closed_fence;
 use super::progress::is_progress;
-use super::{event_text, final_review, last_verdict, parse_review_verdict, reviewed_at, shorten};
+use super::{
+    comment_on_saved, event_text, final_review, last_verdict, not_saved, parse_review_verdict, reviewed_at, shorten,
+};
 use crate::config::RepoConfig;
-use crate::db::StoreAccess;
+use crate::db::{Store, StoreAccess};
 use crate::drive::{retry_ask, DriveReport};
 use crate::host::RepoHost;
 use crate::model::{AskRecord, LaneInfo, QueueEntry};
 use crate::shed::Unfinished;
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const ERRORED_NOTE: &str = "errored_review";
 const REASON_MAX_CHARS: usize = 300;
@@ -48,6 +50,50 @@ pub(super) fn forget(entry: &mut QueueEntry) {
     entry.workflow.notes.remove(ERRORED_NOTE);
 }
 
+fn next_step(entry: &QueueEntry, turn: &str) -> (bool, &'static str) {
+    if entry.has_claim() {
+        (false, "the issue is claimed, so Drover does not run it again")
+    } else if entry.workflow.notes.get(ERRORED_NOTE).is_some_and(|t| t == turn) {
+        (true, "this is the second time, so Drover asks the owner")
+    } else {
+        (false, "Drover runs it again")
+    }
+}
+
+fn save_end(
+    s: &Store,
+    actor: &str,
+    entry: &mut QueueEntry,
+    lane_name: &str,
+    (why, turn): (&str, &str),
+    event: (&str, Value),
+    opened_asks: &mut Vec<AskRecord>,
+) -> Result<(&'static str, Option<String>)> {
+    let stage = entry.stage.as_str();
+    let (is_second, next) = next_step(entry, turn);
+    if !is_second {
+        if !entry.has_claim() {
+            entry.workflow.notes.insert(ERRORED_NOTE.into(), turn.into());
+        }
+        s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[event], actor)?;
+        return Ok((next, Some(format!("the {stage} ended with an error ({why}); {next}"))));
+    }
+    forget(entry);
+    let question = format!(
+        "{}#{} {stage} lane `{lane_name}` ended with an error twice ({why}) — how should we proceed?",
+        entry.repo, entry.issue
+    );
+    let store = StoreAccess::Direct(s);
+    let ask = retry_ask::open(store, actor, entry, lane_name, &question, event, opened_asks)?;
+    let done = ask.map(|ask| {
+        format!(
+            "the {stage} ended with an error twice ({why}), escalated ask {}",
+            ask.id
+        )
+    });
+    Ok((next, done))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "harvest helper updates store, host comments, entry and report"
@@ -61,59 +107,34 @@ pub(super) fn harvest(
     (out, why): (&str, &str),
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<()> {
+) -> Result<bool> {
     let stage = entry.stage.as_str();
     let issue = format!("{}#{}", entry.repo, entry.issue);
     let turn = format!("{stage}@{}", entry.head_sha.as_deref().unwrap_or_default());
-    let is_second = !entry.has_claim() && entry.workflow.notes.get(ERRORED_NOTE) == Some(&turn);
-    let next = if entry.has_claim() {
-        "the issue is claimed, so Drover does not run it again"
-    } else if is_second {
-        "this is the second time, so Drover asks the owner"
-    } else {
-        "Drover runs it again"
-    };
-    let posted = if out.trim().is_empty() {
-        Ok(())
-    } else {
-        host.comment_issue_in_parts(
-            entry.issue,
-            &format!(
-                "### {stage} ended with an error{}\n\nIt does not count as a {stage}: {next}. The error: {why}\n\nThis is \
-                 what the reviewer wrote before it.\n\n{}",
-                reviewed_at(entry),
-                out.trim_end()
-            ),
-        )
-    };
-    let comment_error = posted.err().map(|e| format!("{e:#}"));
-    if let Some(err) = &comment_error {
-        report.actions.push(format!(
-            "{issue}: posting the unfinished {stage} on the issue failed: {err}"
-        ));
-    }
     let event = (
         "lane-ended",
-        json!({"lane": lane_name, "stage": stage, "note": "the turn ended with an error", "error": why, "head_sha": entry.head_sha, "tail": event_text(out), "comment_error": comment_error, "round": entry.round}),
+        json!({"lane": lane_name, "stage": stage, "note": "the turn ended with an error", "error": why, "head_sha": entry.head_sha, "tail": event_text(out), "round": entry.round}),
     );
-    if is_second {
-        forget(entry);
-        let question =
-            format!("{issue} {stage} lane `{lane_name}` ended with an error twice ({why}) — how should we proceed?");
-        if let Some(ask) = retry_ask::open(store, actor, entry, lane_name, &question, event, opened_asks)? {
-            report.actions.push(format!(
-                "{issue}: the {stage} ended with an error twice ({why}), escalated ask {}",
-                ask.id
-            ));
-        }
-        return Ok(());
+    let saved = store.with(|s| {
+        s.queue_end_lane(entry, lane_name, |s, entry| {
+            save_end(s, actor, entry, lane_name, (why, &turn), event, opened_asks)
+        })
+    })?;
+    let Some((next, done)) = saved else {
+        report.actions.push(not_saved(entry, stage, lane_name));
+        return Ok(false);
+    };
+    report.actions.extend(done.map(|done| format!("{issue}: {done}")));
+    if out.trim().is_empty() {
+        return Ok(true);
     }
-    if !entry.has_claim() {
-        entry.workflow.notes.insert(ERRORED_NOTE.into(), turn);
-    }
-    store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[event], actor))?;
-    report
-        .actions
-        .push(format!("{issue}: the {stage} ended with an error ({why}); {next}"));
-    Ok(())
+    let text = format!(
+        "### {stage} ended with an error{}\n\nIt does not count as a {stage}: {next}. The error: {why}\n\nThis is what \
+         the reviewer wrote before it.\n\n{}",
+        reviewed_at(entry),
+        out.trim_end()
+    );
+    let what = format!("posting the unfinished {stage}");
+    comment_on_saved(host, store, actor, entry, (stage, &what), &text, report)?;
+    Ok(true)
 }

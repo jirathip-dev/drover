@@ -183,7 +183,7 @@ fn build_fleet_issue(
         url: hi.url,
         queued: q.is_some(),
         stage: q.map(|x| x.stage),
-        round: q.map_or(0, |x| x.round),
+        round: q.map_or(0, QueueEntry::all_rounds),
         pr_number: q.and_then(|x| x.pr_number),
         lane: q.and_then(|x| x.lane.clone()),
         blocked_by: q.map_or_else(Vec::new, |x| x.blocked_by.clone()),
@@ -2110,10 +2110,10 @@ impl DroverService {
                 open: &|other| self.host(other),
             },
         );
-        if rep.is_ok() {
-            if let Some(prs) = open_prs_snapshot {
-                self.store_open_prs_cache(name, prs);
-            }
+        if rep.is_err() {
+            crate::drive::captures::scrub_ended(name, StoreAccess::Locked(&self.store), self.lanes.as_ref());
+        } else if let Some(prs) = open_prs_snapshot {
+            self.store_open_prs_cache(name, prs);
         }
         for ask in &opened {
             self.announce_ask(ask);

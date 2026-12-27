@@ -1,5 +1,6 @@
 use crate::db::Store;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
+use crate::model::rounds::ReviewRounds;
 use crate::model::{MergeTurn, QueueEntry, WorkflowState};
 use anyhow::Result;
 
@@ -37,6 +38,33 @@ impl ExpectedPrState {
 }
 
 impl Store {
+    /// Run `save` for ended `lane` in one transaction, with the claim the issue has now. `None` if it was parked, or its lane or PR head changed.
+    pub fn queue_end_lane<R>(
+        &self,
+        entry: &mut QueueEntry,
+        lane: &str,
+        save: impl FnOnce(&Self, &mut QueueEntry) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let expected_pr = ExpectedPrState::from_entry(entry);
+        self.in_immediate_tx(|s| {
+            let fresh = s.queue_get(&entry.repo, entry.issue)?;
+            let Some(fresh) = fresh.filter(|f| f.lane.as_deref() == Some(lane) && expected_pr.matches(f)) else {
+                s.lane_watch_forget(lane)?;
+                return Ok(None);
+            };
+            if (&entry.claimed_by, entry.claimed_until) != (&fresh.claimed_by, fresh.claimed_until) {
+                entry.claimed_by.clone_from(&fresh.claimed_by);
+                entry.claimed_until = fresh.claimed_until;
+                entry.waiting.clone_from(&fresh.waiting);
+            }
+            if !s.drive_save_allowed(&fresh, entry, &expected_pr, false)? {
+                s.lane_watch_forget(lane)?;
+                return Ok(None);
+            }
+            save(s, entry).map(Some)
+        })
+    }
+
     pub(super) fn end_merge_turn(&self, repo: &str, issue: Option<u64>) -> Result<()> {
         let entry = issue.map(|n| self.queue_get(repo, n)).transpose()?.flatten();
         if let Some(mut entry) = entry.filter(|e| e.workflow.merge_turn.is_some()) {
@@ -51,6 +79,7 @@ pub(super) fn sync_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, re
     let mut changed = reset_round;
     if reset_round {
         fresh.clear_impl_retry();
+        fresh.review_rounds = ReviewRounds::default();
     }
     if fresh.pr_head_branch != entry.pr_head_branch {
         fresh.pr_head_branch.clone_from(&entry.pr_head_branch);
@@ -134,6 +163,37 @@ mod tests {
         entry.workflow.merge_turn = taken;
         assert!(store.queue_save_drive_expected(&entry, &expected)?);
         assert_eq!(queued(&store)?.workflow.merge_turn, taken);
+        Ok(())
+    }
+
+    #[test]
+    fn bug_454_the_end_of_a_lane_is_saved_with_the_claim_of_now_and_only_for_its_lane_and_head() -> Result<()> {
+        let store = with_turns()?;
+        let mut before = queued(&store)?;
+        (before.lane, before.head_sha) = (Some("rev".into()), Some("aaa".into()));
+        store.queue_upsert(&before)?;
+        store.queue_claim_with_event("demo", 1, None, None, "alice", None, true, None, "t")?;
+        let claimed = queued(&store)?;
+
+        for (lane, head) in [("other", "aaa"), ("rev", "bbb")] {
+            let mut entry = before.clone();
+            entry.head_sha = Some(head.into());
+            let saved = store.queue_end_lane(&mut entry, lane, |s, e| s.queue_save_drive(e))?;
+            assert_eq!((saved, entry.claimed_by), (None, None), "{lane} {head}");
+            assert_eq!(queued(&store)?, claimed, "{lane} {head}");
+        }
+
+        let mut entry = before;
+        entry.lane = None;
+        entry.add_free_round();
+        let saved = store.queue_end_lane(&mut entry, "rev", |s, e| s.queue_save_drive(e))?;
+        assert_eq!(saved, Some(true));
+        let after = queued(&store)?;
+        assert_eq!((after.review_round(), after.lane), (claimed.review_round() + 1, None));
+        assert_eq!(
+            (after.claimed_by, after.claimed_until, after.waiting),
+            (claimed.claimed_by, claimed.claimed_until, claimed.waiting)
+        );
         Ok(())
     }
 }

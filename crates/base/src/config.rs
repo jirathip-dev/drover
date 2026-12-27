@@ -3,6 +3,7 @@ mod bundle;
 pub mod cloud;
 pub mod labels;
 pub mod outbound;
+pub mod rounds;
 pub mod runners;
 
 pub use crate::config::backup::BackupConfig;
@@ -658,7 +659,7 @@ pub struct RepoConfig {
     #[serde(default = "default_cap")]
     pub max_in_flight: usize,
     /// Max fix rounds before escalating to an owner ask (default: 3).
-    #[serde(default = "default_max_rounds")]
+    #[serde(default = "rounds::default_max_rounds")]
     pub max_rounds: u32,
     /// Seconds a live lane may go without new output before drover nudges it once, then closes and respawns it (at most `max_rounds` times before an owner ask). `0` disables (default: 1200).
     #[serde(default = "default_stall_timeout_secs")]
@@ -730,9 +731,6 @@ pub struct RepoConfig {
     pub nightly_cmd: Option<String>,
     #[serde(default = "default_flaky_retries")]
     pub ci_flaky_retries: u32,
-    /// Fix lanes of a Gatekeeper repo rerun the failed gates, the core gates and related tests, not the full check (default: off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub light_fix_checks: bool,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
@@ -783,6 +781,9 @@ pub struct RepoConfig {
     /// Issue bundling settings (flattened into `[repo.<name>]`).
     #[serde(flatten, default)]
     pub bundle: BundleConfig,
+    /// Review and fix round settings (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub rounds: rounds::RoundsConfig,
 }
 
 impl Default for RepoConfig {
@@ -800,7 +801,7 @@ impl Default for RepoConfig {
             resolve_timeout_secs: default_resolve_timeout_secs(),
             check_runners: Vec::new(),
             max_in_flight: default_cap(),
-            max_rounds: default_max_rounds(),
+            max_rounds: rounds::default_max_rounds(),
             stall_timeout_secs: default_stall_timeout_secs(),
             stuck_lane_secs: None,
             spike_timebox_secs: default_spike_timebox_secs(),
@@ -827,7 +828,6 @@ impl Default for RepoConfig {
             local_nightly: false,
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
-            light_fix_checks: false,
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
             ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
@@ -846,6 +846,7 @@ impl Default for RepoConfig {
             auto_adopt_draft_authors: None,
             remote: RemoteHostConfig::default(),
             bundle: BundleConfig::default(),
+            rounds: rounds::RoundsConfig::default(),
         }
     }
 }
@@ -1384,10 +1385,6 @@ fn default_fast_path_max_bypasses() -> u32 {
 
 fn default_merge_turn_secs() -> u64 {
     14_400
-}
-
-fn default_max_rounds() -> u32 {
-    3
 }
 
 pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1200;

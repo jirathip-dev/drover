@@ -81,7 +81,7 @@ fn full_steps(integration: &str) -> String {
 }
 
 fn light_steps(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> Option<String> {
-    if !cfg.light_fix_checks {
+    if !cfg.rounds.light_fix_checks {
         return None;
     }
     let configured = RepoConventions::load(cwd).resolve_check_cmd(cfg.check_cmd.as_deref(), cwd)?;

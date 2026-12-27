@@ -23,8 +23,8 @@ fn last_fix_prompt(lanes: &FakeLaneRunner) -> Result<String> {
 }
 
 #[test]
-fn review_converges_only_from_round_five() -> Result<()> {
-    for round in [0, 4, 5, 12] {
+fn review_converges_only_from_the_fifth_review() -> Result<()> {
+    for round in [0, 3, 4, 12] {
         let (svc, host, lanes) = demo_service(RepoConfig {
             max_rounds: 12,
             ..RepoConfig::default()
@@ -38,11 +38,11 @@ fn review_converges_only_from_round_five() -> Result<()> {
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks passed"));
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
         let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|l| l.prompt.clone()))?;
-        assert!(prompt.contains(&format!("round {round}/12")), "{prompt}");
+        assert!(prompt.contains(&format!("Review round {}.", round + 1)), "{prompt}");
         assert!(prompt.contains(&pr.head_sha));
         assert!(prompt.contains("correctness, invariants, security, tests, and edge cases"));
-        assert_eq!(prompt.contains("P0/P1"), round >= 5);
-        assert_eq!(prompt.contains("follow-up recommendations"), round >= 5);
+        assert_eq!(prompt.contains("P0/P1"), round >= 4);
+        assert_eq!(prompt.contains("follow-up recommendations"), round >= 4);
     }
     Ok(())
 }

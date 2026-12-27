@@ -25,6 +25,9 @@ impl crate::drive::WorktreeManager for OneFolder {
     fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
         Ok((true, String::new()))
     }
+    fn issue_worktree(&self, _: &str, _: &RepoConfig, _: u64) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
     fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         Ok(self.0.clone())
     }
@@ -135,10 +138,11 @@ fn after_review_on(cwd: &Path, messages: &[&str], comments_taken: Option<usize>)
     let prompt = bench.lanes.with_state(spawned)?;
     let events = bench.store.events_of_kinds("demo", &["review-verdict"])?;
     let text = |key: &str| events.first().and_then(|e| e.data.get(key)?.as_str());
+    let comment_error = bench.event("review-comment-failed", "comment_error")?;
     Ok(Reviewed {
         prompt: prompt.ok_or_else(|| anyhow!("no fix lane: {actions:?}"))?,
         comments: bench.comments()?,
-        comment_error: text("comment_error").map(Into::into),
+        comment_error,
         tail: text("tail").ok_or_else(|| anyhow!("no verdict event"))?.to_string(),
         actions,
     })
@@ -264,7 +268,7 @@ fn a_part_of_the_findings_the_host_refuses_is_reported() -> Result<()> {
     let (review, _) = long_review();
     let got = after_review_on(&cwd, &[&review], Some(1))?;
     assert_eq!(got.comments.len(), 1, "the host took the first part only");
-    let error = got.comment_error.ok_or_else(|| anyhow!("the event has no error"))?;
+    let error = got.comment_error.ok_or_else(|| anyhow!("no event has the error"))?;
     assert!(error.contains("refused the comment"), "{error}");
     let told = |a: &String| a.contains("posting all of them on the issue failed") && a.contains(&error);
     assert!(got.actions.iter().any(told), "{:?}", got.actions);
@@ -476,7 +480,11 @@ fn a_cut_counts_characters_and_what_is_left() {
     assert!(long.ends_with("é [drover: cut here, 7 more characters]"), "{long}");
 }
 
+mod captures;
 mod delivery;
 mod errored;
+mod late_claim;
 mod quoted;
+mod rounds;
+mod superseded;
 mod withdrawn;

@@ -729,6 +729,32 @@ import may temporarily leave no eligible new starts. Check `drover waiting` for 
 set `finish_prs_first = false` and reload the configuration. Setting the bypass limit to zero also
 disables this ordering. Queue positions are preserved throughout.
 
+## Review rounds
+
+```toml
+[repo.my-repo]
+blockers_only_from_round = 5   # default 5; 1 is the first review
+max_rounds = 3                 # default 3
+```
+
+**Which findings fail a PR.** A full review fails a PR for any defect worth fixing. From review round
+`blockers_only_from_round` on, only P0 and P1 findings fail it: wrong behaviour, security holes, data loss, broken
+requirements and regressions. Smaller findings are then listed as follow-ups in a passing review. The second review
+(`verify`) follows the same rule. A lower number ends long reviews sooner, a higher one lets fewer small defects through.
+
+**What counts as a review round.** The first review of a PR is round 1. Every failed review adds one, whoever repairs
+the PR: a fix lane, an outside agent that claimed the issue, or a person who pushes. A claim or an unclaim changes
+nothing, also when it comes while Drover saves the review. Fix rounds for a failed check or a conflict add one too, and
+so does a lane that ended without a result. For a review that includes one that ended while the issue was claimed. A
+review that ended with an error adds none, unless it says `VERDICT: FAIL`. Such a fail counts like any other. A review
+of a commit that is no longer the PR's head on the host, or of a PR that was closed or replaced, adds none either: Drover
+drops it, and the new head or PR gets its own review.
+`spawn-review` events carry the review's number in `round`.
+
+**When Drover asks you.** `max_rounds` counts only the rounds Drover spent itself: fix lanes it started and lanes that
+ended without a result while nobody had claimed the issue. A repair by someone else is not counted, so it never brings
+the question closer. "Give one more fix round" gives one back, and the review round still goes on from where it was.
+
 ## Stalled lanes and account rotation
 
 ```toml

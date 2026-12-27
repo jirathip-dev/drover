@@ -5,6 +5,7 @@ mod merge;
 pub mod notes;
 mod remote_check;
 pub mod report;
+pub mod rounds;
 pub mod stage;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -478,6 +479,9 @@ pub struct WorkflowState {
     /// Pre-PR `impl` lane attempts that ended without opening a PR (separate from post-PR fix/review `round`).
     #[serde(default, skip_serializing_if = "is_default")]
     pub impl_attempts: u32,
+    /// Rounds of the PR that `max_rounds` does not count, such as a repair under a claim.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub review_rounds: rounds::ReviewRounds,
     /// Unix timestamp (seconds) before which a quickly exited pre-PR `impl` lane waits before respawning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_retry_after: Option<i64>,
@@ -610,13 +614,6 @@ impl WorkflowState {
             pr,
             ..BodyGate::default()
         }))
-    }
-
-    pub fn start_fix_round(&mut self) {
-        self.merge_turn = None;
-        if let Some(failed) = self.failed_check.as_mut() {
-            failed.round_counted = false;
-        }
     }
 
     pub fn failed_own_check(&self, pr: &HostPr) -> bool {

@@ -2975,7 +2975,7 @@ impl Store {
             let mut keep_waiting = false;
             if drive_owned {
                 if is_round_grant_answer(resolved, &ask.options) {
-                    entry.round = entry.round.saturating_sub(1);
+                    entry.grant_round();
                 }
                 if is_retry_impl_answer(resolved) {
                     entry.workflow.clear_impl_retry();
@@ -3108,7 +3108,7 @@ impl Store {
         };
         entry.workflow.done.retain(|d| !d.eq_ignore_ascii_case(name));
         entry.workflow.notes.insert(stage_feedback_key(stage), feedback);
-        entry.round = 0;
+        entry.reset_rounds();
         events.push(self.append_event(
             &ask.repo,
             Some(entry.issue),
@@ -3548,7 +3548,7 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
             entry.workflow.notes.remove(LAST_FAILURE_NOTE);
             entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
             if pr_changed {
-                entry.round = 0;
+                entry.reset_rounds();
                 entry.failed_heads.clear();
                 entry.workflow.merge_turn = None;
             }
