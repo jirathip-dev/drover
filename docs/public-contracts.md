@@ -196,8 +196,17 @@ brand-new ask was inserted.
   `/proc/<pid>/status` is Drover's effective one. The owner of `/proc/<pid>` is not used, because it is root for a process
   that may not be dumped.
 - A process or file descriptor that disappears while it is read counts as gone. Every other error is unknown.
+- On Linux the open files of a process that has ended, but was not waited for, belong to root. A process in state `Z` or
+  `X` without other threads counts as gone. A process that is just ending gives the same error before its state changes,
+  so an unreadable process is read again for about 100 ms before the answer is unknown.
+- The first thread of a process can end while others still run. Linux then shows no `cwd` and no open files for the
+  process, although another thread may use the folder. A process in state `Z` or `X` is therefore unknown when it has
+  other threads or its `Threads` count cannot be read, and so is any process whose `cwd` is missing. `cwd` is read last,
+  so that a process that starts to end during the look is noticed.
 - `(sd-pam)`, `sshd`, `sshd-session` and `ssh-agent` may not be dumped, so this user can never read them, and most Linux
-  sessions have one. An unreadable process with such a name counts as idle. A readable one is judged like any other.
+  sessions have one. `systemd`, the user's service manager, can hold `CAP_WAKE_ALARM`, and the kernel then refuses its
+  `cwd` and `exe` to a process without that capability. A process with such a name counts as idle only when every error is
+  a refused permission and nothing that can be read is in the folder. Any other error is unknown.
 
 ## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
