@@ -363,7 +363,7 @@ With `serialize_overlaps = true` (the default), each eligible PR can run its own
 another PR's review. A branch behind integration still updates first when `update_before_review` is enabled.
 A failed check can go straight to repair.
 
-Before a green PR starts review, Drover tries a local `git merge-tree --write-tree --quiet` for each earlier
+Before a green PR starts review, Drover tries a local `git merge-tree --write-tree` for each earlier
 eligible PR sharing a changed file, in queue order. A clean result lets it check the next peer. The first
 conflict or inconclusive probe holds review. The probe uses the two exact heads in the bare cache and makes
 no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.

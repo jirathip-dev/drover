@@ -709,7 +709,7 @@ fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["merge-tree", "--write-tree", "--quiet", ours, theirs])
+        .args(["merge-tree", "--write-tree", ours, theirs])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
