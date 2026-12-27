@@ -322,7 +322,7 @@ pub fn resume(
     idle(entry, lanes, cwd, &RESUMABLE)?;
     if apply {
         let mut next = entry.clone();
-        next.workflow.update_conflict = Some(conflict.clone());
+        next.workflow.conflicted(conflict.clone());
         next.updated_at = Store::now_ts();
         next.waiting = Some("interrupted merge ready for fix lane".into());
         let previous = entry

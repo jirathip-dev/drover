@@ -1,10 +1,12 @@
 pub mod backup;
+mod bundle;
 pub mod cloud;
 pub mod labels;
 pub mod outbound;
 pub mod runners;
 
 pub use crate::config::backup::BackupConfig;
+pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
@@ -607,60 +609,6 @@ pub struct RemoteHostConfig {
     pub host_timeout_secs: u64,
 }
 
-/// Bundling small related issues into one issue and one PR.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BundleConfig {
-    /// Let the scheduled `triage` job bundle 2 to 5 queued issues of one area by itself (default: off).
-    #[serde(default)]
-    pub auto_bundle: bool,
-    /// Most changed lines a bundle's PR may have before it goes back to a fix round (default: 800; `0` disables).
-    #[serde(default = "default_bundle_max_lines")]
-    pub bundle_max_lines: usize,
-    /// Finished PRs waiting for a check or review at which no new bundle is filed (default: 3; `0` disables).
-    #[serde(default = "default_bundle_max_waiting")]
-    pub bundle_max_waiting: usize,
-    /// Words that keep an issue out of every bundle when its title or a label has them, such as `security`.
-    #[serde(default = "default_bundle_never")]
-    pub bundle_never: Vec<String>,
-}
-
-impl Default for BundleConfig {
-    fn default() -> Self {
-        Self {
-            auto_bundle: false,
-            bundle_max_lines: default_bundle_max_lines(),
-            bundle_max_waiting: default_bundle_max_waiting(),
-            bundle_never: default_bundle_never(),
-        }
-    }
-}
-
-fn default_bundle_max_lines() -> usize {
-    800
-}
-
-fn default_bundle_max_waiting() -> usize {
-    3
-}
-
-fn default_bundle_never() -> Vec<String> {
-    [
-        "security",
-        "vulnerability",
-        "cve",
-        "secret",
-        "secrets",
-        "production",
-        "prod",
-        "deploy",
-        "rollout",
-        "design first",
-        "plan first",
-    ]
-    .map(String::from)
-    .to_vec()
-}
-
 impl Default for RemoteHostConfig {
     fn default() -> Self {
         Self {
@@ -736,6 +684,9 @@ pub struct RepoConfig {
     /// Hold review for shared files unless Git proves the earlier and later heads merge cleanly (default: on).
     #[serde(default = "default_true")]
     pub serialize_overlaps: bool,
+    /// Longest a PR that repeats a passed check, because `integration` moved, may hold later merges (default: 14400; `0` disables).
+    #[serde(default = "default_merge_turn_secs")]
+    pub merge_turn_secs: u64,
     /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.
     #[serde(default)]
     pub heavy: bool,
@@ -858,6 +809,7 @@ impl Default for RepoConfig {
             paused: false,
             update_before_review: true,
             serialize_overlaps: true,
+            merge_turn_secs: default_merge_turn_secs(),
             heavy: false,
             command_pool: None,
             fast_path_max_files: default_fast_path_max_files(),
@@ -1428,6 +1380,10 @@ fn default_fast_path_max_files() -> usize {
 
 fn default_fast_path_max_bypasses() -> u32 {
     2
+}
+
+fn default_merge_turn_secs() -> u64 {
+    14_400
 }
 
 fn default_max_rounds() -> u32 {

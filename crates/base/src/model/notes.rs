@@ -5,6 +5,7 @@ pub const LAST_FAILURE_NOTE: &str = "last_failure";
 pub const LAST_FAILURE_HEAD_NOTE: &str = "last_failure_head";
 
 pub fn record_findings(entry: &mut QueueEntry, head: Option<&str>, findings: &str) {
+    entry.workflow.merge_turn = None;
     if findings.trim().is_empty() {
         return;
     }
@@ -31,7 +32,7 @@ pub fn short_digest(digest: &str) -> &str {
 mod tests {
     use super::{record_findings, short_digest, LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
     use crate::model::tests::queued_entry;
-    use crate::model::QueueEntry;
+    use crate::model::{MergeTurn, QueueEntry};
 
     fn recorded(entry: &QueueEntry) -> (Option<&str>, Option<&str>) {
         let note = |key| entry.workflow.notes.get(key).map(String::as_str);
@@ -49,6 +50,17 @@ mod tests {
 
         record_findings(&mut entry, None, "the lane died");
         assert_eq!(recorded(&entry), (Some("the lane died"), None));
+        Ok(())
+    }
+
+    #[test]
+    fn bug_381_recording_a_failure_gives_up_the_merge_turn_also_without_a_text() -> serde_json::Result<()> {
+        for findings in ["the parser drops a byte", " \n"] {
+            let mut entry = queued_entry(&[])?;
+            entry.workflow.merge_turn = Some(MergeTurn { place: 1, since: 1 });
+            record_findings(&mut entry, Some("aaa"), findings);
+            assert_eq!(entry.workflow.merge_turn, None);
+        }
         Ok(())
     }
 

@@ -17,6 +17,7 @@ use std::time::Duration;
 pub(crate) const GATE: &str = "core/pr-body";
 pub const MAX_REQUESTS: u32 = 3;
 pub const MAX_PUSHES: u32 = 5;
+pub(super) const PUSH_WAIT: &str = "the PR body update failed";
 const PUSH_PAUSE_SECS: i64 = 30;
 const REPLY_SECS: i64 = 120;
 const GATE_LIMIT: Duration = Duration::from_secs(120);
@@ -582,7 +583,7 @@ pub(super) fn fix_action(entry: &QueueEntry, pr: &HostPr) -> FlowAction {
 }
 
 fn push_wait(tries: u32) -> String {
-    format!("the PR body update failed, trying again ({tries}/{MAX_PUSHES})")
+    format!("{PUSH_WAIT}, trying again ({tries}/{MAX_PUSHES})")
 }
 
 fn correction(gate: &Gate, cfg: &RepoConfig) -> String {

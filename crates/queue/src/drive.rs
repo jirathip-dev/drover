@@ -30,6 +30,7 @@ pub use crate::worktree::manager::GitWorktreeManager;
 pub use crate::worktree::manager::WorktreeManager;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
+use landing::pre_merge_aborted;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1345,7 +1346,7 @@ fn run_update(
     entry: &mut QueueEntry,
     expected_pr: &ExpectedPrState,
     branch: &str,
-    (pr_number, head_sha): (u64, String),
+    (pr_number, head_sha, checks): (u64, String, CheckState),
     heavy: Option<&mut HeavySlots>,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
@@ -1376,6 +1377,9 @@ fn run_update(
         .err()
         .and_then(|err| repair::owner_question(ctx, worktrees, entry, pr_number, err));
     let (kind, note) = update_result(entry, &base, pr_number, &head_sha, update);
+    if kind == "pure-update" && checks == CheckState::Pass {
+        merge_turn::take(ctx, entry)?;
+    }
     let recorded =
         kind == "update-failed" && store.with(|s| s.update_failure_recorded(repo_name, entry.issue, &note))?;
     if !recorded {
@@ -1485,7 +1489,7 @@ fn update_result(
         Ok(UpdateOutcome::Conflict { files, refused }) => {
             entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
             entry.workflow.merge_retry = None;
-            entry.workflow.update_conflict = Some(UpdateConflict {
+            entry.workflow.conflicted(UpdateConflict {
                 head: head_sha.to_string(),
                 files: files.clone(),
                 extra: Vec::new(),
@@ -1795,6 +1799,9 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
     if pr_changed || (head_changed && !lane_live) {
         clear_findings(entry);
     }
+    if pr_changed {
+        entry.workflow.merge_turn = None;
+    }
     if pr_changed
         || entry
             .workflow
@@ -1945,24 +1952,6 @@ fn record_heavy_fast_check(tracker: &mut HeavyTickTracker, fast_path_pr: bool, e
     if fast_path_pr {
         tracker.record_fast_check(entry);
     }
-}
-
-fn pre_merge_aborted(
-    fresh: &QueueEntry,
-    loaded_stage: IssueStage,
-    pr_number: u64,
-    expected_pr: &ExpectedPrState,
-    head_sha: &str,
-    open_ask_now: bool,
-    done_issues: &HashSet<u64>,
-) -> bool {
-    fresh.stage != loaded_stage
-        || fresh.pr_number != Some(pr_number)
-        || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
-        || fresh.head_sha.as_deref() != Some(head_sha)
-        || open_ask_now
-        || fresh.workflow.still_holds().is_some()
-        || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
 }
 
 fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str, issue: u64) {
@@ -2704,7 +2693,7 @@ pub fn drive_repo_with_context(
         let snapshot_entries = entries.clone();
         let pr_facts = open_pr_facts(repo_name, cfg, &entries, &pr_snapshot.prs, &trusted_authors, worktrees);
         let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
-        let remaining = if let Some(slots) = heavy.as_deref() {
+        let mut remaining = if let Some(slots) = heavy.as_deref() {
             let plan = HeavyPlanCtx {
                 worktrees,
                 cfg,
@@ -2727,6 +2716,8 @@ pub fn drive_repo_with_context(
         } else {
             entries.into_iter().map(|entry| entry.issue).collect()
         };
+        let queues = [&mut remaining, &mut turn.deferred_checks];
+        merge_turn::first(cfg, turn.batching, queues, &snapshot_entries);
         report.in_flight = in_flight;
         PendingDrive {
             remaining,
@@ -2934,15 +2925,7 @@ pub fn drive_repo_with_context(
                 ));
             }
             if pr.state.eq_ignore_ascii_case("closed") || foreign_issue || forbidden_head {
-                entry.pr_number = None;
-                entry.pr_url = None;
-                entry.pr_draft = false;
-                entry.head_sha = None;
-                entry.last_verdict = None;
-                entry.workflow.verify = None;
-                entry.workflow.update_conflict = None;
-                entry.workflow.pr_head_branch = None;
-                clear_findings(entry);
+                landing::detach_pr(entry);
                 matched_pr =
                     match_eligible_pr_for_entry(entry, cfg, &pr_snapshot.prs, &snapshot_entries, &trusted_authors);
             }
@@ -3026,6 +3009,7 @@ pub fn drive_repo_with_context(
         let decided = lane_push::fix_leak(&facts, decided);
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
+        merge_turn::give_up(&ctx, entry, &expected_pr, &facts, &decided)?;
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
@@ -3564,7 +3548,7 @@ pub fn drive_repo_with_context(
                     entry,
                     &expected_pr,
                     &branch,
-                    (pr_number, head_sha),
+                    (pr_number, head_sha, checks),
                     heavy.as_deref_mut(),
                     &mut report,
                     opened_asks,
@@ -3808,12 +3792,12 @@ pub fn drive_repo_with_context(
                 else {
                     continue;
                 };
-                let batch_wait = if turn.batching {
+                let merge_wait = if turn.batching {
                     batch_ctx.holds_merges(&turn.checking)?
                 } else {
-                    None
+                    merge_turn::wait(&ctx, entry, pr, &done_issues, &mut pr_snapshot)?
                 };
-                if let Some(reason) = batch_wait {
+                if let Some(reason) = merge_wait {
                     checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
                     continue;
                 }
@@ -4155,6 +4139,7 @@ pub mod claim;
 mod fix_check;
 mod landing;
 mod lane_push;
+mod merge_turn;
 mod pr_body;
 use drover_runners::remote;
 pub mod repair;

@@ -1,0 +1,139 @@
+use crate::db::Store;
+use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
+use crate::model::{MergeTurn, QueueEntry, WorkflowState};
+use anyhow::Result;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedPrState {
+    pub pr_number: Option<u64>,
+    pub pr_head_branch: Option<String>,
+    pub head_sha: Option<String>,
+    merge_turn: Option<MergeTurn>,
+}
+
+impl ExpectedPrState {
+    pub fn from_entry(entry: &QueueEntry) -> Self {
+        Self {
+            pr_number: entry.pr_number,
+            pr_head_branch: entry.workflow.pr_head_branch.clone(),
+            head_sha: entry.head_sha.clone(),
+            merge_turn: entry.workflow.merge_turn,
+        }
+    }
+
+    pub fn matches(&self, fresh: &QueueEntry) -> bool {
+        self.pr_number == fresh.pr_number
+            && self.pr_head_branch == fresh.workflow.pr_head_branch
+            && self.head_sha == fresh.head_sha
+    }
+
+    pub(super) fn workflow_to_save(&self, fresh: &WorkflowState, entry: &WorkflowState) -> WorkflowState {
+        let mut saved = entry.clone();
+        if fresh.merge_turn.is_none() && saved.merge_turn == self.merge_turn {
+            saved.merge_turn = None;
+        }
+        saved
+    }
+}
+
+impl Store {
+    pub(super) fn end_merge_turn(&self, repo: &str, issue: Option<u64>) -> Result<()> {
+        let entry = issue.map(|n| self.queue_get(repo, n)).transpose()?.flatten();
+        if let Some(mut entry) = entry.filter(|e| e.workflow.merge_turn.is_some()) {
+            entry.workflow.merge_turn = None;
+            self.queue_upsert(&entry)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn sync_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, reset_round: bool) -> bool {
+    let mut changed = reset_round;
+    if reset_round {
+        fresh.clear_impl_retry();
+    }
+    if fresh.pr_head_branch != entry.pr_head_branch {
+        fresh.pr_head_branch.clone_from(&entry.pr_head_branch);
+        changed = true;
+    }
+    if fresh.verify.is_some() && entry.verify.is_none() {
+        fresh.verify = None;
+        changed = true;
+    }
+    if fresh.update_conflict.is_some() && entry.update_conflict.is_none() {
+        fresh.update_conflict = None;
+        changed = true;
+    }
+    if fresh.merge_turn.is_some() && entry.merge_turn.is_none() {
+        fresh.merge_turn = None;
+        changed = true;
+    }
+    for key in [LAST_FAILURE_NOTE, LAST_FAILURE_HEAD_NOTE] {
+        if !entry.notes.contains_key(key) && fresh.notes.remove(key).is_some() {
+            changed = true;
+        }
+    }
+    if fresh.heavy_bypasses != entry.heavy_bypasses {
+        fresh.heavy_bypasses = entry.heavy_bypasses;
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExpectedPrState;
+    use crate::db::Store;
+    use crate::model::{IssueStage, MergeTurn, QueueEntry};
+    use crate::test_support::queue_entry;
+    use anyhow::{anyhow, Result};
+
+    fn queued(store: &Store) -> Result<QueueEntry> {
+        store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("not queued"))
+    }
+
+    fn with_turns() -> Result<Store> {
+        let store = Store::open_memory()?;
+        for issue in [1, 2] {
+            let mut entry = queue_entry("demo", issue, 1, IssueStage::Review);
+            entry.workflow.merge_turn = Some(MergeTurn { place: issue, since: 1 });
+            store.queue_upsert(&entry)?;
+        }
+        Ok(store)
+    }
+
+    #[test]
+    fn bug_381_opening_an_ask_ends_only_the_merge_turn_of_its_issue() -> Result<()> {
+        let store = with_turns()?;
+        let before = queued(&store)?;
+        store.create_ask("demo", None, "deploy", "Promote?", &[], "test")?;
+        store.create_ask("other", Some(1), "ci-edit", "May it?", &[], "test")?;
+        assert_eq!(queued(&store)?, before);
+
+        store.create_ask("demo", Some(1), "ci-edit", "May it?", &[], "test")?;
+        let mut ended = before;
+        ended.workflow.merge_turn = None;
+        assert_eq!(queued(&store)?, ended);
+        let other = store.queue_get("demo", 2)?.and_then(|e| e.workflow.merge_turn);
+        assert_eq!(other.map(|t| t.place), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn bug_381_a_save_from_before_the_ask_does_not_bring_the_turn_back_but_a_new_turn_is_saved() -> Result<()> {
+        let store = with_turns()?;
+        let mut entry = queued(&store)?;
+        let expected = ExpectedPrState::from_entry(&entry);
+        store.create_ask("demo", Some(1), "ci-edit", "May it?", &[], "test")?;
+        entry.waiting = Some("waiting for owner approval".into());
+        assert!(store.queue_save_drive_expected(&entry, &expected)?);
+        let saved = queued(&store)?;
+        assert_eq!((&saved.waiting, saved.workflow.merge_turn), (&entry.waiting, None));
+
+        let taken = Some(MergeTurn { place: 3, since: 2 });
+        entry.workflow.merge_turn = taken;
+        assert!(store.queue_save_drive_expected(&entry, &expected)?);
+        assert_eq!(queued(&store)?.workflow.merge_turn, taken);
+        Ok(())
+    }
+}

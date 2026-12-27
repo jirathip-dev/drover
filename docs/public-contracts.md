@@ -404,6 +404,33 @@ Default: none, so the part applies its rules to no measured rows.
 - `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
   returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
 
+## [`crates/queue/src/drive/merge_turn.rs`](../crates/queue/src/drive/merge_turn.rs)
+
+- `WorkflowState::merge_turn` has a place in line and the time it was taken. A new place is always later than every other
+  in the repo, and only the time counts for `merge_turn_secs`. It is taken when an update replaces a head whose check
+  passed, and when a ready merge is held.
+- It only delays merges. It never lets a PR merge without a passing check and review at its exact head.
+- A fix round, a new impl lane, a failed check at the PR's current head (also while a lane still works), an owner ask
+  about the PR, a merge, and a detached or different PR clear it. Clearing reads and writes the row in one transaction,
+  and only while it still has the same PR, branch and head.
+- Every new ask for an issue clears it in the transaction that opens the ask, whoever opens it, so a quick answer does
+  not keep the place. A drive save that loaded the row before that (`ExpectedPrState`) does not bring it back.
+- Recording findings (`record_findings`) or a conflict (`WorkflowState::conflicted`) clears it in the same save, so a push
+  before the next decision does not keep it. A correction of only the PR body keeps it.
+- A PR holds others only while the host shows it open, ready, from the same repo, without a conflict and with the
+  integration branch as its target. A PR that cannot be looked up holds nobody.
+- A place older than `merge_turn_secs` holds nobody, but its PR still goes before later ones.
+- A PR holds others only while its `waiting` text is one of the known waits that end by themselves (`MOVING`). Any other
+  text, also a new one, holds nobody, so a stuck PR cannot stop the repo.
+- A PR whose last update for a merge retry failed (`MergeRetry::update_error`) at the head the host shows now holds nobody,
+  whatever it waits for, until an update works or its head changes. The stored head does not count: it stays the older
+  one while a new push waits for host CI.
+- A PR in `queued` holds others like one in `checking`, `review` or `verify`. An answered ask puts it back there, and it
+  stays there while its merge is tried again.
+- A merge of the current head already sent to the host (`pending_merge`) is never held, so its result is looked up as
+  before. One of an older head does not count.
+- With `merge_turn_secs = 0` or batches on, a stored place changes nothing, also not the order of the checks.
+
 ## [`crates/queue/src/drive/repair.rs`](../crates/queue/src/drive/repair.rs)
 
 - A fix lane can exit in the middle of merging the integration branch. Only a known, interrupted Drover

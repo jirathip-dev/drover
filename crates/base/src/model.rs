@@ -1,7 +1,9 @@
 mod claim;
 pub mod events;
 mod lane;
+mod merge;
 pub mod notes;
+mod remote_check;
 pub mod report;
 pub mod stage;
 
@@ -211,6 +213,8 @@ impl IssueStage {
 }
 
 pub use lane::LaneInfo;
+pub use merge::{MergeRetry, MergeTurn};
+pub use remote_check::{RemotePass, RunnerSkip};
 
 pub use drover_hosts::model::{
     is_forbidden_head_branch, CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr,
@@ -376,39 +380,6 @@ impl QueueEntry {
     }
 }
 
-/// Why the merge of one PR head keeps failing, and what Drover does before the next try.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MergeRetry {
-    pub pr: u64,
-    pub head: String,
-    pub tries: u32,
-    /// Unix timestamp (seconds) before which no new merge is requested.
-    pub retry_at: i64,
-    pub reason: String,
-    /// The host never answered the last request, so that merge may still be running.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unconfirmed: bool,
-    /// The integration branch must be merged into the PR before the next try.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub refresh: bool,
-    /// Why the last such update failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_error: Option<String>,
-}
-
-impl MergeRetry {
-    pub fn is_for(&self, pr: &HostPr) -> bool {
-        self.pr == pr.number && self.head == pr.head_sha
-    }
-
-    pub fn note(&self) -> String {
-        self.update_error.as_ref().map_or_else(
-            || self.reason.clone(),
-            |why| format!("{} (updating the PR failed: {why})", self.reason),
-        )
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedInput {
     pub pr: u64,
@@ -485,6 +456,9 @@ pub struct WorkflowState {
     /// Failed tries to merge the current PR head, and when the next one is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_retry: Option<MergeRetry>,
+    /// Place in the order of merges: later places wait while this PR can still land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_turn: Option<MergeTurn>,
     /// What a batch learned about one head: it takes its own check, and may need a fix round first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_mark: Option<BatchMark>,
@@ -525,30 +499,6 @@ pub struct WorkflowState {
     /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
-}
-
-/// Why a check runner is left out for one PR head, and until when (unix seconds).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunnerSkip {
-    pub runner: crate::config::runners::RunnerName,
-    pub head: String,
-    pub until: i64,
-    pub why: String,
-}
-
-/// The gates a remote runner passed at one PR head, body and base, and those it could not run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemotePass {
-    pub runner: crate::config::runners::RunnerName,
-    pub machine: String,
-    pub head: String,
-    pub base: String,
-    pub body_digest: String,
-    pub passed: Vec<String>,
-    /// Gates that already passed on this host.
-    pub here: Vec<String>,
-    /// Gates still to run on this host.
-    pub left: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,6 +589,7 @@ impl WorkflowState {
     pub fn merge_landed(&mut self) {
         self.pending_merge = None;
         self.merge_retry = None;
+        self.merge_turn = None;
         self.heavy_bypasses = 0;
     }
 
@@ -662,6 +613,7 @@ impl WorkflowState {
     }
 
     pub fn start_fix_round(&mut self) {
+        self.merge_turn = None;
         if let Some(failed) = self.failed_check.as_mut() {
             failed.round_counted = false;
         }

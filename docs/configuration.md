@@ -353,6 +353,33 @@ A PR whose issue is parked, waits on an ask or is claimed by an outside agent ho
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 
+## Merge turns
+
+When a PR has passed its full check but the integration branch moved in the meantime, Drover updates the PR and checks
+it again before the review. Without a limit, another merge during each check would repeat this for ever. So a PR that
+has to repeat a passed check gets the next free place in line:
+
+- PRs behind it can still be checked and reviewed, but their merges wait until it lands or fails. A ready PR that has to
+  wait gets a place too, so PRs that join the line later cannot pass it. `drover waiting` names the PR it waits for
+  and its issue.
+- The check of a PR with a place runs before the repo's other waiting checks.
+- A failed check or review, a conflict, an owner ask or another PR for the same issue gives up the place at once, also
+  when a new push follows, a review still runs or the ask is answered right away. After that the PR joins at the back
+  when it needs a place again. The rules for a merge stay the same: the full check and the review must pass at the
+  exact head.
+- A PR that cannot move holds nobody: it is parked, claimed or a draft, targets another branch (also while its
+  checks still run), waits on an ask, a blocker, an overlap hold, local edits or disk space, or its update or
+  check hit an error.
+
+```toml
+[repo.my-repo]
+merge_turn_secs = 14400   # default 4 hours; 0 turns merge turns off
+```
+
+A PR holds others for at most `merge_turn_secs` from the moment it got its place. Set it above the time of one full
+check plus one review. Merges you make yourself, on the host or through Drover, do not wait. With `batch_max` above 1
+there are no turns, because the review and the update then come before the check.
+
 ## Conflicts in generated files
 
 Before a review, Drover merges the integration branch into a PR that is behind it (`update_before_review`). A conflict

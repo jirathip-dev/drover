@@ -9,6 +9,9 @@ use std::time::Duration;
 
 const REMOTE_TIMEOUT_SECS: u64 = 3600;
 pub const WORKER_WAIT: &str = "waiting for local check worker";
+pub const RUNNER_WAIT: &str = "waiting for a free check runner";
+pub const FELL_BACK: &str = "check runner `";
+pub const REST_HERE: &str = "remote gates passed, the rest runs on this host";
 
 #[derive(Debug, Clone, Default)]
 pub struct Runner {
@@ -123,7 +126,7 @@ impl Offers {
         if names == ["local"] {
             WORKER_WAIT.into()
         } else {
-            format!("waiting for a free check runner ({})", names.join(", "))
+            format!("{RUNNER_WAIT} ({})", names.join(", "))
         }
     }
 

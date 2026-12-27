@@ -5,7 +5,7 @@ use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
 };
-use crate::check_runner::Runner;
+use crate::check_runner::{Runner, FELL_BACK, REST_HERE};
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
 use crate::drive::slot::Slot;
@@ -117,7 +117,7 @@ impl Reservation {
     }
 }
 
-const RUNNING: &str = "checks running";
+pub(super) const RUNNING: &str = "checks running";
 const SKIP_SECS: i64 = 900;
 
 pub const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
@@ -600,7 +600,7 @@ impl Check {
                     why: why.clone(),
                 });
                 (
-                    format!("check runner `{}` could not finish: {why}", runner.as_str()),
+                    format!("{FELL_BACK}{}` could not finish: {why}", runner.as_str()),
                     "checks-fallback",
                     json!({"runner": runner, "reason": why, "skip_secs": SKIP_SECS}),
                 )
@@ -608,11 +608,7 @@ impl Check {
             Held::Here(pass) => {
                 let data = json!({"runner": runner, "machine": pass.machine, "gates": gates(&pass)});
                 entry.workflow.remote_pass = Some(pass);
-                (
-                    "remote gates passed, the rest runs on this host".into(),
-                    "checks-remote-pass",
-                    data,
-                )
+                (REST_HERE.into(), "checks-remote-pass", data)
             }
         };
         entry.waiting = Some(self.retry_wait(waiting));

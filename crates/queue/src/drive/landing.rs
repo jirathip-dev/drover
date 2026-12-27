@@ -1,4 +1,7 @@
-use super::{attach_issue_labels, close_issue_best_effort, follow_through_merge, mirror_targets, DriveReport, LaneCtx};
+use super::{
+    attach_issue_labels, clear_findings, close_issue_best_effort, follow_through_merge, mirror_targets, DriveReport,
+    LaneCtx,
+};
 use crate::db::{ExpectedPrState, Store};
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
@@ -6,6 +9,38 @@ use crate::records::outbound::SameTree;
 use crate::same_tree;
 use anyhow::Result;
 use serde_json::json;
+use std::collections::HashSet;
+
+pub(super) fn pre_merge_aborted(
+    fresh: &QueueEntry,
+    loaded_stage: IssueStage,
+    pr_number: u64,
+    expected_pr: &ExpectedPrState,
+    head_sha: &str,
+    open_ask_now: bool,
+    done_issues: &HashSet<u64>,
+) -> bool {
+    fresh.stage != loaded_stage
+        || fresh.pr_number != Some(pr_number)
+        || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
+        || fresh.head_sha.as_deref() != Some(head_sha)
+        || open_ask_now
+        || fresh.workflow.still_holds().is_some()
+        || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
+}
+
+pub(super) fn detach_pr(entry: &mut QueueEntry) {
+    entry.pr_number = None;
+    entry.pr_url = None;
+    entry.pr_draft = false;
+    entry.head_sha = None;
+    entry.last_verdict = None;
+    entry.workflow.verify = None;
+    entry.workflow.update_conflict = None;
+    entry.workflow.pr_head_branch = None;
+    entry.workflow.merge_turn = None;
+    clear_findings(entry);
+}
 
 impl LaneCtx<'_> {
     fn refuse_foreign_merge(

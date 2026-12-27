@@ -2,11 +2,13 @@ mod apns;
 mod ask_images;
 mod batch;
 mod bundle;
+mod drive_wait;
 mod needs_you;
 pub mod outbound;
 mod pets;
 
 pub use bundle::{NewBundle, TakeOut};
+pub use drive_wait::ExpectedPrState;
 
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::stage::{stage_feedback_key, PreImplStage};
@@ -229,29 +231,6 @@ pub enum PendingDriveAsk<'a> {
 
 pub struct SpawnClaim {
     pub prev_waiting: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExpectedPrState {
-    pub pr_number: Option<u64>,
-    pub pr_head_branch: Option<String>,
-    pub head_sha: Option<String>,
-}
-
-impl ExpectedPrState {
-    pub fn from_entry(entry: &QueueEntry) -> Self {
-        Self {
-            pr_number: entry.pr_number,
-            pr_head_branch: entry.workflow.pr_head_branch.clone(),
-            head_sha: entry.head_sha.clone(),
-        }
-    }
-
-    pub fn matches(&self, fresh: &QueueEntry) -> bool {
-        self.pr_number == fresh.pr_number
-            && self.pr_head_branch == fresh.workflow.pr_head_branch
-            && self.head_sha == fresh.head_sha
-    }
 }
 
 pub struct StoppedLane {
@@ -1695,7 +1674,7 @@ impl Store {
         if !self.drive_save_allowed(fresh, entry, expected_pr, allow_enter_waiting_ask)? {
             return Ok(false);
         }
-        let mut workflow = entry.workflow.clone();
+        let mut workflow = expected_pr.workflow_to_save(&fresh.workflow, &entry.workflow);
         workflow.keep_taken_out(fresh.workflow.taken_out.as_ref());
         if entry.stage.is_terminal() || matches!(entry.stage, IssueStage::WaitingAsk | IssueStage::Parked) {
             workflow.stall_retry = None;
@@ -1941,7 +1920,7 @@ impl Store {
         let issue_i64 = i64::try_from(entry.issue).unwrap_or(0);
         let pr_draft = i64::from(entry.pr_draft);
         let reset_round = reset_for_new_pr && fresh.pr_number != entry.pr_number;
-        if sync_drive_wait_workflow(&mut fresh.workflow, &entry.workflow, reset_round) {
+        if drive_wait::sync_workflow(&mut fresh.workflow, &entry.workflow, reset_round) {
             let workflow_json = serde_json::to_string(&fresh.workflow)?;
             let round = if reset_round { 0 } else { i64::from(fresh.round) };
             Ok(self.conn.execute(
@@ -2051,6 +2030,7 @@ impl Store {
                     }
                 };
                 entry.stage = IssueStage::WaitingAsk;
+                entry.workflow.merge_turn = None;
                 entry.waiting = Some(wait_text);
                 Some((rec, created))
             } else {
@@ -2723,6 +2703,7 @@ impl Store {
                 drive_owned,
                 images_json
             ])?;
+        self.end_merge_turn(repo, issue)?;
         let logged = if kind == crate::model::events::INTAKE_ASK_KIND {
             crate::model::events::INTAKE_WITHHELD
         } else {
@@ -3569,6 +3550,7 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
             if pr_changed {
                 entry.round = 0;
                 entry.failed_heads.clear();
+                entry.workflow.merge_turn = None;
             }
         }
         if !matches!(entry.stage, IssueStage::Parked | IssueStage::WaitingAsk) {
@@ -3590,35 +3572,6 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
     }
     entry.updated_at = now;
     Ok(())
-}
-
-fn sync_drive_wait_workflow(fresh: &mut WorkflowState, entry: &WorkflowState, reset_round: bool) -> bool {
-    let mut changed = reset_round;
-    if reset_round {
-        fresh.clear_impl_retry();
-    }
-    if fresh.pr_head_branch != entry.pr_head_branch {
-        fresh.pr_head_branch.clone_from(&entry.pr_head_branch);
-        changed = true;
-    }
-    if fresh.verify.is_some() && entry.verify.is_none() {
-        fresh.verify = None;
-        changed = true;
-    }
-    if fresh.update_conflict.is_some() && entry.update_conflict.is_none() {
-        fresh.update_conflict = None;
-        changed = true;
-    }
-    for key in [LAST_FAILURE_NOTE, LAST_FAILURE_HEAD_NOTE] {
-        if !entry.notes.contains_key(key) && fresh.notes.remove(key).is_some() {
-            changed = true;
-        }
-    }
-    if fresh.heavy_bypasses != entry.heavy_bypasses {
-        fresh.heavy_bypasses = entry.heavy_bypasses;
-        changed = true;
-    }
-    changed
 }
 
 fn validate_pr_adopt_resolution<'a>(

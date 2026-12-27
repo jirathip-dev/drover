@@ -115,6 +115,9 @@ one, the command that moves it. The limits and switches behind each step are in 
 - **Overlap holds**: when two PRs change the same files and may not merge cleanly together, the later one passes its
   check and then waits for the earlier one to land before its review.
   See [overlapping pull requests](configuration.md#overlapping-pull-requests).
+- **Merge turns**: when the integration branch moves while a PR is checked, the PR is updated and checked again. It then
+  has a place in line, and later merges in that repo wait until it lands or fails.
+  See [merge turns](configuration.md#merge-turns).
 - **Batches** are off by default. With `batch_max` above 1, the reviews come before the first check. Drover then checks
   several reviewed PRs once on their combined commit and merges that commit. If the check fails, it finds the PR that
   broke it, and only that PR goes to a fix lane. The diagram shows the default order.

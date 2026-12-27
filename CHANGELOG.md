@@ -132,6 +132,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A PR no longer repeats its full check each time another PR merges first. After one repeat it has a place in line, and
+  later merges in that repo wait until it lands or fails, for at most `merge_turn_secs` under `[repo.<name>]` (default 4
+  hours, `0` turns it off). See [merge turns](docs/configuration.md#merge-turns) (#381).
 - A running check ends within about a minute when its PR gets a new commit, is closed or is merged. Before, the old check
   ran to its end first. The new commit is checked next, no fix round is used, and `checks-stale` names both commits. A
   waiting self-update no longer waits for such a check. See

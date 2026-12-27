@@ -418,10 +418,10 @@ fn record_fail_verdict(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str,
     if let Some(sha) = &head {
         record_failed_head(entry, sha);
     }
+    record_findings(entry, head.as_deref(), findings);
     if findings.is_empty() {
         return Ok(());
     }
-    record_findings(entry, head.as_deref(), findings);
     let at = reviewed_at(entry);
     host.comment_issue_in_parts(
         entry.issue,
