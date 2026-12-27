@@ -1,4 +1,4 @@
-use super::{health_ok, judge_accounts, shed_checks, stream_quiet, worktree_check, AccountRow, Status};
+use super::{health_ok, judge_accounts, shed_checks, worktree_check, AccountRow, Status};
 use crate::config::{Config, RepoConfig};
 use crate::model::{IssueStage, QueueEntry, WorkflowState};
 use anyhow::Result;
@@ -8,7 +8,6 @@ use shed_client::proto::Method;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, SystemTime};
 
 fn acct(provider: &str, name: &str, state: &str) -> AccountRow {
     AccountRow {
@@ -56,16 +55,10 @@ fn accounts_need_a_signed_in_one_per_agent_and_every_named_one() {
 }
 
 #[test]
-fn anvil_health_and_stream_freshness() {
+fn anvil_health_needs_ok_true() {
     assert!(health_ok(r#"{"ok": true, "service": "anvil"}"#));
     assert!(!health_ok(r#"{"ok": false}"#));
     assert!(!health_ok("<html>bad gateway</html>"));
-    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-    assert!(!stream_quiet(Some(t0), Some(t0)));
-    assert!(!stream_quiet(Some(t0 + Duration::from_secs(500)), Some(t0)));
-    assert!(stream_quiet(Some(t0 + Duration::from_secs(700)), Some(t0)));
-    assert!(stream_quiet(Some(t0), None), "written but never streamed");
-    assert!(!stream_quiet(None, None));
 }
 
 fn entry(issue: u64, stage: IssueStage) -> QueueEntry {

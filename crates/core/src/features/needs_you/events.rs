@@ -21,6 +21,7 @@ impl NeedsYou {
             NeedKind::StuckLane if item.id == DISK_ID => NeedSource::Queue,
             NeedKind::StuckLane => NeedSource::Lanes,
             NeedKind::Mirror => NeedSource::Mirrors,
+            NeedKind::Backup => NeedSource::Backup,
         };
         self.unreadable
             .iter()

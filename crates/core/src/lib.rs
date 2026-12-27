@@ -7,7 +7,7 @@ pub mod service;
 mod serving;
 pub mod timer;
 pub(crate) mod ui_sync;
-pub use drover_base::{config, heavy, model};
+pub use drover_base::{backup, config, heavy, model};
 use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
 pub use drover_checks::{ci_guard, git_push, worktree};
 use drover_checks::{disk, same_tree};

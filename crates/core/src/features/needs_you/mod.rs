@@ -26,6 +26,7 @@ pub enum NeedSource {
     Queue,
     Lanes,
     Mirrors,
+    Backup,
 }
 
 /// A source that could not be read, so a problem there would be missing from the items.
@@ -307,6 +308,22 @@ impl Answer<'_> {
         }
     }
 
+    fn backup(&mut self) {
+        let failing = crate::backup::health::failing(self.cfg, self.now);
+        for (db, since) in self.read(NeedSource::Backup, None, failing) {
+            self.list(NeedItem {
+                id: format!("backup:{db}"),
+                kind: NeedKind::Backup,
+                repo: FLEET_SCOPE.into(),
+                issue: None,
+                pr: None,
+                title: format!("The backup of {db} keeps failing"),
+                since,
+                agent: None,
+            });
+        }
+    }
+
     fn unmatched_mirror_asks(&mut self, asks: Vec<AskRecord>) {
         for ask in asks {
             let listed = |i: &NeedItem| i.kind == NeedKind::Mirror && i.repo == ask.repo;
@@ -336,7 +353,7 @@ fn ask_item(ask: AskRecord, pr: Option<u64>, agent: Option<String>) -> NeedItem 
 }
 
 impl DroverService {
-    /// Everything that needs the owner: open asks, stuck lanes and failing mirrors.
+    /// Everything that needs the owner: open asks, stuck lanes, failing mirrors and a failing backup.
     pub fn needs_you(&self) -> Result<NeedsYou> {
         self.needs_you_at(Store::now_ts())
     }
@@ -357,6 +374,7 @@ impl DroverService {
         answer.lanes(&lanes, &queue);
         answer.disk(&queue);
         answer.mirrors();
+        answer.backup();
         answer.unmatched_mirror_asks(mirror_asks);
         let Answer { items, unreadable, .. } = answer;
         Ok(NeedsYou {

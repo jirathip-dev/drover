@@ -4,6 +4,7 @@
     reason = "CLI binary prints user-facing output to stdout/stderr"
 )]
 
+mod backup;
 mod promote;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -274,7 +275,7 @@ enum Cmd {
     #[command(about = "Encrypted R2 backup via Litestream (drover.db + anvil.db)")]
     Backup {
         #[command(subcommand)]
-        sub: BackupCmd,
+        sub: backup::BackupCmd,
     },
     #[command(about = "Run one workflow drive tick immediately")]
     Drive {
@@ -694,14 +695,6 @@ enum JobsCmd {
         #[arg(long)]
         force: bool,
     },
-}
-
-#[derive(Subcommand)]
-enum BackupCmd {
-    #[command(about = "Write ~/.config/drover/backup/litestream.yml")]
-    Install,
-    #[command(about = "Stream drover.db + `extra_dbs` to R2 with SSE-C encryption")]
-    Stream,
 }
 
 #[derive(Subcommand)]
@@ -2417,13 +2410,7 @@ fn main() -> Result<()> {
                 print_json(&res)?;
             }
         },
-        Cmd::Backup { sub } => {
-            let cfg_snap = svc.config_snapshot()?;
-            match sub {
-                BackupCmd::Install => println!("{}", drover_core::ops::write_litestream_config(&cfg_snap)?.display()),
-                BackupCmd::Stream => drover_core::ops::run_backup_stream(&cfg_snap)?,
-            }
-        }
+        Cmd::Backup { sub } => backup::run(&svc.config_snapshot()?, &sub)?,
         Cmd::Drive { repo } => print_json(&svc.drive_now(repo.as_deref(), "cli")?)?,
         Cmd::Serve {
             bind,

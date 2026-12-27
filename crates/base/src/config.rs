@@ -1,8 +1,10 @@
+pub mod backup;
 pub mod cloud;
 pub mod labels;
 pub mod outbound;
 pub mod runners;
 
+pub use crate::config::backup::BackupConfig;
 use crate::config::cloud::CloudConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
@@ -217,19 +219,6 @@ pub struct HostToolConfig {
     #[serde(default)]
     pub fleets: Vec<String>,
     pub hint: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BackupConfig {
-    pub bucket: String,
-    pub endpoint: String,
-    pub access_key_file: PathBuf,
-    pub secret_key_file: PathBuf,
-    pub ssec_key_file: PathBuf,
-    #[serde(default = "default_sync_interval")]
-    pub sync_interval: String,
-    #[serde(default)]
-    pub extra_dbs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1529,10 +1518,6 @@ fn default_drive_lock_wait_ms() -> u64 {
 
 fn default_resolve_timeout_secs() -> u64 {
     300
-}
-
-fn default_sync_interval() -> String {
-    "1m".into()
 }
 
 fn default_job_kind() -> String {

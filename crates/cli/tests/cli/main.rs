@@ -1,3 +1,4 @@
+mod backup;
 mod bundle;
 mod heavy;
 mod invariants;

@@ -90,7 +90,7 @@ fn backup_job(cfg: &Config, cfg_path: &Path, exe: &Path) -> Result<Job> {
         .log(Log::File(state_dir(cfg).join("backup.log")))
         .launchd(Launchd {
             process_type: ProcessType::Interactive,
-            abandon_process_group: true,
+            abandon_process_group: false,
         });
     Ok(job)
 }
@@ -254,6 +254,7 @@ pub(crate) mod tests {
                 ssec_key_file: "k".into(),
                 sync_interval: "1m".into(),
                 extra_dbs: Vec::new(),
+                max_lag_secs: 600,
             });
         }
         c
@@ -279,7 +280,11 @@ pub(crate) mod tests {
         }
         assert!(serve.contains("serve.log"));
         let (_, backup) = &files[1][0];
-        assert!(backup.contains("<string>stream</string>") && backup.contains("AbandonProcessGroup"));
+        assert!(backup.contains("<string>stream</string>"));
+        assert!(
+            !backup.contains("AbandonProcessGroup"),
+            "launchd ends what the stream leaves behind"
+        );
         assert!(backup.contains("SuccessfulExit"));
         std::fs::remove_dir_all(&home)?;
         Ok(())

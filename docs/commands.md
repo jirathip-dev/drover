@@ -51,7 +51,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover lanes tail <name> [--lines n]` | The last lines (default 120) of a lane's output |
 | `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
 | `drover drive [--repo r]` | Runs one drive tick now: spawn lanes, sync checks, harvest reviews, merge verified PRs |
-| `drover needs-you` | Everything that needs you: open asks, stuck lanes and failing mirrors, and what could not be read ([what counts](api.md#what-needs-you)) |
+| `drover needs-you` | Everything that needs you: open asks, stuck lanes, failing mirrors and a failing backup, and what could not be read ([what counts](api.md#what-needs-you)) |
 | `drover waiting [--repo r]` | Why each queued or in-flight issue waits, who it waits on, and the command that moves it ([operations](operations.md#drover-waiting---repo-r)) |
 | `drover workflow [--write page]` | Prints the [workflow diagram](workflow.md) as Mermaid; `--write` rewrites the generated block in a page |
 | `drover amend <repo> <issue> "<line>" [--replace]` | An owner note on a queued or in-flight issue: its body, every later prompt, and its live lane ([operations](operations.md#drover-amend-repo-issue-line---replace)) |
@@ -116,7 +116,7 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover mirror-sync [--repo r]` | Pushes the configured external mirrors after a leak check |
 | `drover mirror-watch [--repo r]` | Reads GitHub Actions runs on mirrors, files a `nightly` bug for a red run, publishes releases, and raises [intake asks](configuration.md#issues-from-a-github-mirror) for new GitHub issues |
 | `drover backup install` | Writes `~/.config/drover/backup/litestream.yml` |
-| `drover backup stream` | Streams `drover.db` (and `extra_dbs`) to object storage with Litestream |
+| `drover backup stream` | Streams `drover.db` (and `extra_dbs`) to object storage with Litestream, [one stream at a time](configuration.md#the-backup-stream) |
 
 ## Serving
 

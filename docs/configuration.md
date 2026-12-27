@@ -846,6 +846,58 @@ thread, never under the drive lock. A failed alert is not retried; a failed Live
 next drive. The `apns-sent` and `apns-activity` events count what was sent, started, ended and pruned, and never hold
 a token. The endpoints and the relay contract are in the [HTTP API](api.md#ios-pushes-apns).
 
+## The backup stream
+
+```toml
+[backup]
+bucket = "my-bucket"
+endpoint = "https://account.r2.example.com"
+access_key_file = "~/.config/drover/secrets/r2-access-key"
+secret_key_file = "~/.config/drover/secrets/r2-secret-key"
+ssec_key_file = "~/.config/drover/secrets/r2-ssec-key"
+extra_dbs = ["~/.local/state/anvil/anvil.db"]
+sync_interval = "1m"                  # default
+max_lag_secs = 600                    # default: 10 minutes
+```
+
+`drover backup stream` runs `litestream replicate` for the state DB and the `extra_dbs`. Only one Litestream may
+replicate a database, so:
+
+- A lock beside `~/.config/drover/backup/litestream.yml` refuses a second stream. `drover backup install` takes the same
+  lock, so it is refused while a stream runs. The stream writes these settings again before each start of Litestream. To
+  apply a changed `drover.toml`, restart the stream.
+- On `TERM`, `INT` or `HUP` the stream ends its Litestream, waits up to 35 seconds for the last upload and exits with 143.
+- A stream that was killed cannot do that. Before each start and each automatic restart of Litestream, the stream looks
+  for another one that uses this settings file and ends it first. It compares the files themselves, so a symlink, a hard
+  link or a relative path to the settings counts too. A `..` in a path is read as Litestream reads it, which is by the
+  text of the path and not through symlinks. A Litestream with other settings is never touched.
+- The process list does not show where a path ends. When more flags or a `--` follow the path, the stream does not end that
+  Litestream. It names the process and stops, so that you can decide.
+- The stream also names the process and stops when it cannot tell which settings another Litestream uses. That is so for a
+  path or a working directory that it may not read, and for `litestream replicate` without `-config` when its environment,
+  which may hold `LITESTREAM_CONFIG`, cannot be read. Start such a Litestream with `-config` and the full path of its own
+  settings, in a folder that Drover may read.
+- Two databases with the same file name, or with the same folder in the bucket, are refused. The folder is
+  `drover-stream` for the state DB and the file name without its extension for the others, such as `anvil-stream`. The
+  same database under two names, such as a symlink or a hard link, is refused too.
+- A database or a key file in the place of a file that the stream writes, such as `backup-status.json` beside the state
+  DB, is refused, also through a link. So is a path with control characters, or one whose symlinks never end.
+- A path with a `..` after a symlink, such as `link/../a.db`, is refused when Litestream would open another file than
+  Drover. Write it without `..`. Litestream gets every database as a full path without `..`, and all other names and
+  values exactly as you wrote them.
+
+The stream reads Litestream's log and saves the last upload and the open errors of each database in
+`backup-status.json`, beside the state DB, at most five seconds later. Debug lines are read but not printed. A database that is `max_lag_secs`
+behind, or whose errors repeat for that long, fails [`drover doctor`](operations.md#drover-doctor). Repeated errors are
+also listed in [what needs you](api.md#what-needs-you).
+
+A database that was never uploaded gets `max_lag_secs` from the first time Litestream started with it. A refused start or
+a restart does not begin that time again. When the database file, the endpoint, the bucket or the folder changes, the
+saved uploads and errors no longer count, and the time begins again when the stream starts with the new settings.
+
+A `dev.drover.backup` job from before this change still tells launchd to leave child processes running. Run
+`drover timer install --force` once to replace it.
+
 ## Outgoing webhooks
 
 Drover can POST a small event to an address of yours, for example to wake an agent when an ask opens:

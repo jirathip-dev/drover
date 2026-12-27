@@ -482,6 +482,54 @@ Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleti
 When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
 Always processes all files in `dir` before returning any error so no raw HAR is left behind.
 
+## [`crates/base/src/backup.rs`](../crates/base/src/backup.rs)
+
+- The stream takes its lock before it writes the settings or ends a leftover copy. A refused second stream therefore
+  changes nothing.
+- `install` takes the same lock. The stream makes the settings once and writes them before every start of Litestream, so
+  a restart never uses the bucket of another configuration with the credentials of this one.
+- Every configured value is a double-quoted YAML string, with `$` escaped because Litestream expands variables in the
+  whole file first. The bucket folder that `databases` compares is therefore the one that Litestream uses.
+- A process counts as a copy only when its executable is `litestream`, its command is `replicate` and its `-config` is
+  this settings file, by device and inode. A relative path is resolved against the working directory of the process, and
+  `~/` against the home folder, as Litestream does. A `..` is removed from the text of the path before any symlink is
+  followed, and the working directory is the `PWD` of the process when that names the same folder, because Go does both.
+  When the environment cannot be read, or fits two folders, a relative path with `..` cannot be told. Without
+  `-config`, `LITESTREAM_CONFIG` from the environment of the process or `/etc/litestream.yml` counts; such a copy is named, not ended. A shell that names the same
+  words and every other settings file do not count.
+- When the settings of a Litestream cannot be told, the stream does not start, and `doctor` counts it beside a known
+  copy. Alone it is a warning. This covers a path or a working directory that Drover may not read, and a missing
+  `-config` when the environment of the process cannot be read.
+- The stream looks for copies before every start of Litestream, also after a crash. It ends a copy only when `-config`
+  and the whole path are its only arguments, because `ps` does not show where an argument ends. Any other copy that may
+  use the settings makes the stream fail, and `doctor` counts it. That includes a path followed by `--`.
+- `databases` fails when two databases share a file name or a bucket folder. Litestream logs only the file name, so one
+  database could hide the errors of the other. It also fails for a database that is the status file, the settings or the
+  lock, also through a link, and for a key file in such a place, because a lost SSE-C key makes the backups unreadable. Two paths to one file, by device and inode, are one database and are refused: Litestream
+  looks for the WAL beside the path it was given, so it finds none for the second one. Nothing is then written, and `doctor` and `needs-you` say why, whichever
+  Litestream runs.
+- `databases` also fails when a database, or the settings file through `HOME`, is one file to Drover and another to
+  Litestream because of a `..` after a symlink. It returns full paths without `..`, so the checks, the settings and
+  Litestream use the same file.
+- Every path is followed through at most 40 symlinks in all. One that leads further is an error of the configuration.
+- The status is written to a new file beside it that no other file can stand in for, and then renamed. A link in the place
+  of the status file is replaced, and its target stays as it was.
+- Litestream writes a name with special characters as a quoted Go string. Its escapes are decoded, so the history belongs
+  to the database as it is named in `drover.toml`.
+- Each history in the status file names its database after all links, its endpoint, its bucket and its folder. A history
+  with another origin is ignored by `doctor` and `needs-you`, and replaced when Litestream starts.
+- `first_started_at` is saved only after Litestream was started, and stays while the origin stays. Retries of a service
+  can therefore not keep a database without uploads healthy.
+- A change of the status is saved at most five seconds after it was read, and always when the log ends. A new or cleared
+  error is saved at once.
+- The stream waits 35 seconds for a Litestream to end before it kills it, because Litestream itself gives its last
+  upload 30 seconds.
+- `uploaded_at` moves only when Litestream uploaded a file, or found the replica at the same transaction while it could
+  read the database. A finished compaction is no proof, because it only rewrites files that were uploaded before.
+- A database counts as failing after three errors of one kind without a success, the first at least `max_lag_secs` ago.
+  Litestream logs a repeated error at most every 30 seconds, so its `consecutive_errors` counts when it is higher than the
+  number of logged errors.
+
 ## [`crates/base/src/heavy.rs`](../crates/base/src/heavy.rs)
 
 - `HeavySlots::check_max` — Per-tick overflow heavy check passes allowed while `active >= max` (0 when `max == 0`).

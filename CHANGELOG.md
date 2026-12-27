@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `drover needs-you` lists a database whose backup keeps failing (`backup`), and `max_lag_secs` under `[backup]` sets how
+  long that takes. See [the backup stream](docs/configuration.md#the-backup-stream) (#433).
 - Drover clears the build output of a merged issue within minutes, not only when disk space runs low. The folder must be
   idle, clean and published, and reports, logs and unknown files stay. This covers every target triple, and each cleared
   folder gets a `disk-reclaimed` event with the bytes freed. See
@@ -130,6 +132,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `drover backup stream` ends its Litestream and waits for it when it is stopped, and a start first ends one that a killed
+  stream left behind, also before each automatic restart. A second stream with the same settings is refused, and so are
+  two databases with the same file name or bucket folder, one database under two names, and a database or key file in the
+  place of a file that the stream writes. A copy is found by the settings file itself, also through a link or a relative
+  path, and a Litestream whose settings cannot be told stops the start. A symlink without an end in the
+  configuration is an error, and so is a database path with a `..` that Litestream would read as another file. The status
+  file is never written through a link.
+  `drover backup install` is refused while a stream runs. `drover doctor` fails when two Litestreams use the settings, or
+  when the newest upload is too old. Before, two copies could run on the same databases, lock them and break the backup.
+  Run `drover timer install --force` once: the old `dev.drover.backup` job tells launchd to leave child processes
+  running (#433).
 - On Linux, Drover no longer keeps every merged folder because of the user's own `systemd` or a process that has just
   ended. Neither can be read, and Drover took that for a process that may use the folder (#432).
 - A batch no longer splits while its merge is still running. When Anvil says the PR is busy, or Drover restarts before

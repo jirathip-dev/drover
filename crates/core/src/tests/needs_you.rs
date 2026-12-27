@@ -1,3 +1,5 @@
+mod backup;
+
 use super::{demo_service, sample_entry};
 use crate::config::{MirrorConfig, ProviderKind, RepoConfig};
 use crate::db::Store;

@@ -1,13 +1,13 @@
-crates/base/src/config.rs 1557
+crates/base/src/config.rs 1542
 crates/base/src/model.rs 1498
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
 crates/checks/src/worktree.rs 1181
-crates/cli/src/main.rs 3539
+crates/cli/src/main.rs 3526
 crates/core/src/features/migrate/mod.rs 710
 crates/core/src/features/triage/mod.rs 869
 crates/core/src/lib.rs 2650
-crates/core/src/ops.rs 2238
+crates/core/src/ops.rs 2158
 crates/core/src/ratchet/bench.rs 888
 crates/core/src/service.rs 4830
 crates/core/src/tests/batch.rs 1047

@@ -22,7 +22,7 @@ endpoints and the relay they feed. Other endpoints are described with their feat
 - `ok`: `true` only when `items` and `unreadable` are both empty.
 - `id`: stays the same while the problem lasts. `since` is when it began, in Unix seconds.
 - `issue`, `pr` and `agent` are `null` when they do not apply. `agent` is the agent that works on the issue or lane.
-- `unreadable`: what could not be read, as `source` (`asks`, `queue`, `lanes` or `mirrors`), `repo` (or `null`) and
+- `unreadable`: what could not be read, as `source` (`asks`, `queue`, `lanes`, `mirrors` or `backup`), `repo` (or `null`) and
   `detail`. A problem there may be missing from `items`.
 
 | `kind` | Listed | Cleared |
@@ -31,6 +31,7 @@ endpoints and the relay they feed. Other endpoints are described with their feat
 | `stuck-lane` | A live lane without progress for [`stuck_lane_secs`](configuration.md#stuck-lanes), 8 hours by default. This includes job lanes and lanes of a paused repo | The lane shows new output or ends |
 | `stuck-lane`, id `stuck-lane:disk` | A full disk keeps Drover from starting a lane. One item for the whole fleet, with `repo` set to `*` | There is room again, or no lane waits for it |
 | `mirror` | Three failed pushes in a row for one repo, remote and branch, or one push refused by the leak scan. A paused repo counts too. Entries that push the same branch to the same place, such as `*` and `main` or an SSH and an HTTPS address, are one item | A push of that branch to that remote succeeds, for every address that failed |
+| `backup` | Litestream could not sync a database at least three times, for `max_lag_secs` without a success ([the backup stream](configuration.md#the-backup-stream)). One item for each database, with `repo` set to `*` | The database syncs again |
 
 A push that timed out may still have landed, so it does not count as a failure. When it leaves three or more pushes in a
 row without a success, and fewer than three of them are real failures, the mirror is listed under `unreadable`.
