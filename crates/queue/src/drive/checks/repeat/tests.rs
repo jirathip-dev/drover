@@ -553,7 +553,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
             Ok(true)
         }
         Ok(Finished::Red(tail, ..)) => bail!("still red: {tail}"),
-        Err(err) if is_timeout(&err) && !rig.log()?.contains(&"boat all".to_string()) => Ok(false),
+        Err(err) if is_timeout(&err) && !rig.log()?.contains(&"boat rust/test".to_string()) => Ok(false),
         Err(err) => Err(err),
     }
 }
