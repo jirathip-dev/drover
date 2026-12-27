@@ -87,10 +87,8 @@ fn verdictless_review_lanes_count_rounds_and_escalate_at_max_rounds() -> Result<
     assert!(acted(&reports, "spawned review"), "{reports:?}");
     assert_eq!(entry(&svc, issue.number)?.round, 1);
 
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    lanes.with_state(|s| s.fail_read = true)?;
+    finish(&lanes, "drv-demo-1-review", "The tests still run.")?;
     let reports = svc.drive_now(Some("demo"), "test")?;
-    lanes.with_state(|s| s.fail_read = false)?;
     assert!(acted(&reports, "escalated ask"), "{reports:?}");
     assert!(!acted(&reports, "spawned"), "{reports:?}");
     let e = entry(&svc, issue.number)?;

@@ -38,6 +38,7 @@ pub struct FakeState {
     pub comments: Vec<(u64, String)>,
     pub comment_max_bytes: Option<usize>,
     pub fail_comment_issue: BTreeSet<u64>,
+    pub refuse_comments_after: Option<usize>,
     pub issue_comments: BTreeMap<u64, Vec<HostComment>>,
     pub pr_comments: BTreeMap<u64, Vec<HostComment>>,
     pub merged_prs: Vec<(u64, String)>,
@@ -188,7 +189,9 @@ impl RepoHost for FakeHost {
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         self.with_state(|s| {
-            if s.fail_comment_issue.contains(&number) || s.comment_max_bytes.is_some_and(|max| body.len() > max) {
+            let full = s.refuse_comments_after.is_some_and(|max| s.comments.len() >= max);
+            let long = s.comment_max_bytes.is_some_and(|max| body.len() > max);
+            if full || long || s.fail_comment_issue.contains(&number) {
                 return Err(anyhow!("fake host: refused the comment on #{number}"));
             }
             s.comments.push((number, body.to_string()));

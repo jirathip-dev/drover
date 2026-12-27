@@ -1,5 +1,6 @@
 mod claim;
 pub mod events;
+mod lane;
 pub mod notes;
 pub mod report;
 pub mod stage;
@@ -209,6 +210,8 @@ impl IssueStage {
     }
 }
 
+pub use lane::LaneInfo;
+
 pub use drover_hosts::model::{
     is_forbidden_head_branch, CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr,
     HostComment, HostIssue, HostPr, ImportSummary, PendingMerge, ProviderKind,
@@ -222,64 +225,6 @@ pub struct CloudUnclosed {
     /// Drover ended the lane in the middle of its work, so its commits are not a finished result.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaneInfo {
-    pub name: String,
-    pub repo: Option<String>,
-    pub issue: Option<u64>,
-    pub role: Option<String>,
-    pub state: String,
-    pub cwd: String,
-    pub exit: Option<i32>,
-    pub acp: Option<String>,
-    /// The Shed account the lane runs on, when it was started on one by name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    /// The active ACP model id/name reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The name of `model` on the agent's own model menu, exactly as Shed reports it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_name: Option<String>,
-    /// The active ACP reasoning/thinking effort reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    /// When the lane started or entered its current state, unix seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<i64>,
-    /// Output tokens per generating second reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tok_s: Option<u64>,
-    /// Process tree resident memory in bytes reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rss_bytes: Option<u64>,
-    /// Process tree CPU usage in percent of one core reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_pct: Option<u64>,
-    /// Git branch the lane is working on, from its queue row or spawn event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    /// Pull request number linked to this lane, from its queue row or spawn event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_number: Option<u64>,
-    /// The lane's turn ended while a task it started still runs, so it stays live for a limited time.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub background: bool,
-    /// The lane runs on a throwaway cloud VM instead of this host.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cloud: bool,
-}
-
-impl LaneInfo {
-    #[must_use]
-    pub fn is_live(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "starting" | "running" | "working" | "blocked" | "waiting-approval" | "rate-limited"
-        )
-    }
 }
 
 pub const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;

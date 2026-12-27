@@ -1,6 +1,7 @@
 mod background;
 pub(crate) mod cloud_close;
 pub(crate) mod lane_tmp;
+pub(crate) mod turn;
 
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
@@ -12,10 +13,12 @@ use shed_client::proto::{
     RunParams, TerminalInfo,
 };
 use shed_client::{Calls, Shed, Streamed};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use turn::{transcript, turn_error};
+pub use turn::{Transcript, Unfinished};
 
 pub const OWNER_LABEL_KEY: &str = "owner";
 pub(crate) const OWNER_LABEL_VAL: &str = "drover";
@@ -64,8 +67,12 @@ pub trait LaneRunner: Send + Sync {
 
     fn read_lane(&self, name: &str, lines: usize) -> Result<String>;
 
-    fn lane_messages(&self, _name: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+    fn lane_transcript(&self, _name: &str) -> Result<Transcript> {
+        Err(anyhow!("this lane runner keeps no transcript"))
+    }
+
+    fn lane_messages(&self, name: &str) -> Result<Vec<String>> {
+        self.lane_transcript(name).map(|t| t.messages)
     }
 
     fn close_lane(&self, name: &str) -> Result<Closed>;
@@ -191,6 +198,7 @@ impl ShedRunner {
             .and_then(|s| s.parse::<u64>().ok());
         let background = background && !is_reapable_lane_state(&state);
         let cloud = on_cloud(&t);
+        let turn_error = turn_error(&t);
         LaneInfo {
             name: t.name,
             repo: t.labels.get("repo").cloned(),
@@ -212,6 +220,7 @@ impl ShedRunner {
             pr_number,
             background,
             cloud,
+            turn_error,
         }
     }
 
@@ -324,42 +333,6 @@ fn lane_params(spec: &SpawnSpec) -> RunParams {
         policy: Some(Policy::Allow),
         ..RunParams::default()
     }
-}
-
-fn agent_messages(events: impl IntoIterator<Item = EventKind>) -> Vec<String> {
-    let mut messages: Vec<String> = Vec::new();
-    let mut tools = HashSet::new();
-    let (mut open, mut said) = (false, false);
-    for event in events {
-        match event {
-            EventKind::Text {
-                text,
-                parent_call: None,
-            } => {
-                match messages.last_mut().filter(|_| open) {
-                    Some(message) => message.push_str(&text),
-                    None => messages.push(text),
-                }
-                (open, said) = (true, true);
-            }
-            EventKind::ToolCall { id, parent_call, .. } => {
-                if tools.insert(id) && parent_call.is_none() {
-                    open = false;
-                }
-            }
-            EventKind::Plan { parent_call: None, .. } => open = false,
-            EventKind::Turn { .. } => (open, said) = (false, false),
-            EventKind::Reply { text, .. } => {
-                if !said {
-                    messages.push(text);
-                }
-                (open, said) = (false, false);
-            }
-            _ => {}
-        }
-    }
-    messages.retain(|m| !m.trim().is_empty());
-    messages
 }
 
 fn may_have_started(err: &anyhow::Error) -> bool {
@@ -728,7 +701,7 @@ impl LaneRunner for ShedRunner {
         Ok(res.text)
     }
 
-    fn lane_messages(&self, name: &str) -> Result<Vec<String>> {
+    fn lane_transcript(&self, name: &str) -> Result<Transcript> {
         let res = self
             .client()
             .read(&ReadParams {
@@ -737,7 +710,7 @@ impl LaneRunner for ShedRunner {
                 ..ReadParams::default()
             })
             .with_context(|| format!("reading the transcript of shed lane `{name}`"))?;
-        Ok(agent_messages(res.events.into_iter().map(|logged| logged.kind)))
+        Ok(transcript(&res.events.into_iter().map(|e| e.kind).collect::<Vec<_>>()))
     }
 
     fn close_lane(&self, name: &str) -> Result<Closed> {
@@ -806,6 +779,8 @@ pub struct FakeLaneState {
     pub tails: BTreeMap<String, String>,
     /// What `lane_messages` returns, per lane.
     pub messages: BTreeMap<String, Vec<String>>,
+    /// The `unfinished` turn of a lane's transcript, per lane. Without one, every turn finished.
+    pub unfinished: BTreeMap<String, Unfinished>,
     pub spawned: Vec<SpawnSpec>,
     /// Every `send_lane` call: `(lane, text)`.
     pub sent: Vec<(String, String)>,
@@ -850,12 +825,16 @@ impl FakeLaneRunner {
         Ok(f(&mut g))
     }
 
+    /// Ends the lane with `output` on its screen, and also in the transcript of a review.
     pub fn finish_lane(&self, name: &str, exit: i32, output: &str) -> Result<()> {
         self.with_state(|s| {
             if let Some(l) = s.lanes.get_mut(name) {
                 l.state = "exited".into();
                 l.exit = Some(exit);
                 l.since = Some(crate::db::Store::now_ts());
+                if matches!(l.role.as_deref(), Some("review" | "verify")) {
+                    s.messages.insert(name.to_string(), vec![output.to_string()]);
+                }
             }
             s.tails.insert(name.to_string(), output.to_string());
         })
@@ -942,11 +921,14 @@ impl LaneRunner for FakeLaneRunner {
         })
     }
 
-    fn lane_messages(&self, name: &str) -> Result<Vec<String>> {
+    fn lane_transcript(&self, name: &str) -> Result<Transcript> {
         if self.with_state(|s| s.fail_read)? {
             return Err(anyhow!("fake lane read failed"));
         }
-        self.with_state(|s| s.messages.get(name).cloned().unwrap_or_default())
+        self.with_state(|s| Transcript {
+            messages: s.messages.get(name).cloned().unwrap_or_default(),
+            unfinished: s.unfinished.get(name).cloned(),
+        })
     }
 
     fn close_lane(&self, name: &str) -> Result<Closed> {
@@ -1090,52 +1072,6 @@ pub(crate) mod tests {
 
     fn reported(state: &str) -> Result<Reported> {
         Ok(serde_json::from_value(json!({ "state": state }))?)
-    }
-
-    #[test]
-    fn bug_365_lane_messages_keep_each_message_whole_and_apart() -> Result<()> {
-        let server = Server::start()?;
-        let call = |id: &str, status: &str, parent: Option<&str>| json!({"event": "tool_call", "id": id, "title": "run", "status": status, "parent_call": parent});
-        let text = |text: &str| json!({"event": "text", "text": text});
-        let events: Vec<Value> = [
-            json!({"event": "turn", "prompt": "answer it"}),
-            text("Pushing while the "),
-            text("cleanup finishes."),
-            call("a", "pending", None),
-            json!({"event": "text", "text": "from a subagent", "parent_call": "a"}),
-            text("## Spike findings\n"),
-            call("a", "completed", None),
-            call("b", "pending", Some("a")),
-            text("### Answer\nYes."),
-            json!({"event": "reply", "stop_reason": "end_turn",
-                   "text": "Pushing while the cleanup finishes.## Spike findings\n### Answer\nYes."}),
-            json!({"event": "turn", "prompt": "time is up"}),
-            json!({"event": "reply", "text": "Done.", "stop_reason": "end_turn"}),
-        ]
-        .into_iter()
-        .zip(1..)
-        .map(|(mut event, seq)| {
-            if let Some(event) = event.as_object_mut() {
-                event.insert("seq".into(), json!(seq));
-            }
-            event
-        })
-        .collect();
-        server.answer(
-            shed_client::proto::Method::Read,
-            json!({"text": "", "events": events, "cursor": {"seq": 12, "screen": 0}}),
-        );
-        assert_eq!(
-            ShedRunner::beside(&server).lane_messages("drv-demo-1-spike")?,
-            [
-                "Pushing while the cleanup finishes.",
-                "## Spike findings\n### Answer\nYes.",
-                "Done."
-            ]
-        );
-        let asked = server.seen().into_iter().next_back().map(|(_, params)| params);
-        assert_eq!(asked.and_then(|p| p.get("events").cloned()), Some(json!(true)));
-        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 crates/base/src/config.rs 1542
-crates/base/src/model.rs 1498
+crates/base/src/model.rs 1443
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
 crates/checks/src/worktree.rs 1181
@@ -33,10 +33,10 @@ crates/har/src/scrub.rs 3910
 crates/hosts/src/azure.rs 1602
 crates/hosts/src/forgejo.rs 611
 crates/hosts/src/github.rs 1487
-crates/lanes/src/shed.rs 1807
+crates/lanes/src/shed.rs 1743
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 992
-crates/queue/src/drive.rs 4280
+crates/queue/src/drive.rs 4176
 crates/queue/src/drive/batch.rs 838
 crates/queue/src/drive/checks.rs 792
 crates/queue/src/drive/pr_body.rs 770

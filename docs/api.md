@@ -113,6 +113,13 @@ event is Shed's note on what a closed cloud lane left behind. `cloud-late-closed
 after Drover stopped waiting for it, and that its unused lane was closed. See
 [cloud lanes](configuration.md#cloud-lanes).
 
+## A turn that did not finish
+
+A lane whose last turn did not finish has the reason in `turn_error`, in `GET /api/v1/lanes`, `active_lanes` in the status
+and the MCP tool `drover_lanes_list`. Examples are a provider error, a refusal and a lane that ended in the middle of its
+turn or while it waited for an approval. The field is left out otherwise, and also for a hibernated lane, because Shed no
+longer reports the reason then. Reviews read it from the transcript instead. The text is for people and can change.
+
 ## The model of a lane
 
 `GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool `drover_lanes_list` give each lane's model twice:

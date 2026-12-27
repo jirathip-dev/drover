@@ -132,6 +132,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A long review no longer loses its first, most serious findings. Drover takes the reviewer's whole final message,
+  without the progress text before it, and posts all of it on the issue, in parts where the host limits a comment. The
+  fix lane gets every finding. Those too long for its prompt are in `target/gatekeeper/findings.md` in the worktree, and
+  the prompt names that file. The short text in the `review-verdict` event starts with the review's opening and first
+  finding, and any text that is cut says so. Findings spread over several messages stay together with the text between
+  them, also when the last message only sums them up. The latest verdict counts. `VERDICT: PASS` counts only alone on
+  its line and not in code, in a quote or struck out, also when the code or the quote goes on over several lines, and a
+  later fail such as `Final verdict: FAIL (blocking)`, `__Verdict__: FAIL` or `Correction: FAIL` takes an earlier pass
+  back and keeps the findings before it. When the host refuses a comment, the event (`comment_error`) and the drive
+  report say so. A review whose turn ended with an error, such as a provider's safety filter, a login failure or a lane
+  killed while it worked or waited for an approval, is never a pass, also when the lane has hibernated or finished
+  another turn since. Drover keeps its text on the issue, runs the review again, and asks the owner after a second
+  error. A review without a message from the reviewer counts as such an error too: Drover no longer reads a verdict or
+  findings from the screen, which also shows the prompt. See [the workflow](docs/workflow.md#around-the-main-path)
+  (#434).
 - `drover backup stream` ends its Litestream and waits for it when it is stopped, and a start first ends one that a killed
   stream left behind, also before each automatic restart. A second stream with the same settings is refused, and so are
   two databases with the same file name or bucket folder, one database under two names, and a database or key file in the
