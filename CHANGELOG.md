@@ -132,6 +132,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A running check ends within about a minute when its PR gets a new commit, is closed or is merged. Before, the old check
+  ran to its end first. The new commit is checked next, no fix round is used, and `checks-stale` names both commits. A
+  waiting self-update no longer waits for such a check. See
+  [local checks](docs/operations.md#local-checks-during-a-daemon-drive) (#443).
+- A finished check no longer gets a verdict when its checkout was edited, or its PR got a new commit, while the result
+  waited for another drive to end. Drover looks at the checkout again after such a wait and reads the PR from the host
+  instead of its cache (#443).
+- A check command that Drover stops now has 10 seconds to clean up even when a shell started it. Before, its cleanup was
+  cut off as soon as that shell ended (#443).
+- A check no longer waits for a built-in ratchet scan (bug tests, invariants) once it is stopped or the scan's time budget
+  is over. Before, a scan that had started ignored both (#443).
 - A long review no longer loses its first, most serious findings. Drover takes the reviewer's whole final message,
   without the progress text before it, and posts all of it on the issue, in parts where the host limits a comment. The
   fix lane gets every finding. Those too long for its prompt are in `target/gatekeeper/findings.md` in the worktree, and

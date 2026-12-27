@@ -249,6 +249,8 @@ brand-new ask was inserted.
 
 - `WorktreeManager::run_checks` — Run `check_cmd` in `cwd` with `env` added. Whether it passed, and its output tail.
 
+- `WorktreeManager::run_checks_limited` — The same within `Bounds`: a time limit, and a `stop` that ends the command with `TERM` when it turns true. The error is then `Stopped`. The default ignores the bounds.
+
 - `WorktreeManager::prepare_job` — The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
 
 - `WorktreeManager::branch_facts` — `BranchFacts` for each open PR head, keyed by head SHA. Default: none known.
@@ -281,6 +283,39 @@ Default: none, so the part applies its rules to no measured rows.
 - `WorktreeManager::checked_out_branch` — Local branch at publication time. A detached Git HEAD has an empty branch name.
 
 - `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
+
+- `WorktreeManager::checkout_within` — The commit, the branch and the uncommitted changes of `cwd` as one `Checkout`, read within `Bounds`. The time limit covers all its Git commands together, and a stop or the limit also ends the filters and hooks they run. The default reads `checked_out_head`, `checked_out_branch` and `is_dirty` and ignores the bounds.
+
+## [`crates/queue/src/drive/checks/outdated.rs`](../crates/queue/src/drive/checks/outdated.rs)
+
+- `HeadWatch` reads the PR on a thread of its own, so a slow host never delays the end of a check or its time limit. The
+  thread ends when the `HeadWatch` is dropped.
+- A failed lookup, an answer with another PR number and an empty head are not a change. Only another head, or a state
+  other than open, is.
+- A check that already has its result still has to pass `Check::settle`. `Settled::Fits` holds the drive lock until the
+  result is stored. `Settled::Stale` has the PR as it is now.
+- `Check::settle` first looks at the commit, branch and uncommitted changes of the checkout, without the drive lock. A
+  look may take at most `CHECKOUT_LIMIT` (5 minutes).
+- A look counts only when the drive lock is free right after it. Otherwise the worker waits for the lock, lets it go and
+  looks again, so an edit during the wait gives no verdict and a slow Git filter never holds the lock.
+- Under the lock it compares the settings, the PR and the queue. It reads the PR with `RepoHost::get_pr_fresh`, so a
+  cached answer cannot hide a push. A failed read is an error, never a verdict.
+- A change `HeadWatch` sees ends the look and the wait for the lock. It also counts more than any error after it, such as
+  a host that stops answering: the result is `Stale`.
+
+## [`crates/base/src/process.rs`](../crates/base/src/process.rs)
+
+- A command that is stopped, or runs out of time while it can be stopped, gets `TERM` for its whole process group. The
+  group has 10 seconds to end before `KILL`, even when its first process ends at once: a shell dies on `TERM` while the
+  script it started still cleans up.
+- A process that left the group can hold the output open after the command ended. The stop and the time limit end that
+  wait too. Drover does not end such a process, but it closes its own end of both output pipes, so nothing more is read
+  or kept in memory, and the next write of that process fails.
+- `call_until` runs `work` on a thread of its own and stops waiting for it at a stop or at the time limit. A thread cannot
+  be ended from outside: work given up on goes on until it ends by itself, and its result is dropped. Such work must
+  only read and hold no lock.
+- `go_on` is the error `Stopped` once `stop` is true. `unless_stopped` passes that error on as `Err` and hands back any
+  other one, for a caller that collects errors.
 
 ## [`crates/queue/src/drive/batch.rs`](../crates/queue/src/drive/batch.rs)
 
@@ -607,6 +642,9 @@ given is not sent, so the host keeps it as it is.
 - `RepoHost::confirmed_merge_commit` — The commit a PR landed as, only when the host confirms that exact merge: same
   repo, PR, head, branch and base. `None` otherwise. Only Anvil answers it.
 - `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
+- `RepoHost::get_pr_fresh` — One PR as the host has it now, for a last look before a verdict. It clears the repo's cached
+  answers first, and an answer that was asked for before that is not cached. A failed read is an error, with no older
+  answer in its place. `get_pr` can answer from the cache (`poll_ttl_secs`), and with an older answer when the host fails.
 - `RepoHost::list_pr_comments` returns the PR's conversation and, where the adapter reads them, its reviews.
 - `RepoHost::unread_history` names what `drover move` cannot read from that host, in words for the move report.
 
@@ -712,6 +750,13 @@ When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs
 or `bug`-labelled issues from drover's event log) are counted.
 
 ## [`crates/ratchet/src/features/ratchet/check.rs`](../crates/ratchet/src/features/ratchet/check.rs)
+
+- A `Stopped` measurement ends the part with that error. No later metric, network capture or built-in scanner starts. Any
+  other failed measurement is listed in `Outcome::errors`, and the part goes on.
+- The built-in scanners `{drover} ratchet bugs` and `{drover} ratchet invariants` run inside Drover through `call_until`,
+  so a stop and the metric's budget also end the wait for a scan that is already reading.
+- A stop also ends the Git commands that check out the base, with the hooks and filters they run. These commands count
+  towards `ratchet_check_max_minutes`.
 
 - `Lab::base_sha` — The PR's merge base with the integration branch.
 

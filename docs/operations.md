@@ -41,8 +41,19 @@ the drive lock. Before removing a checkout it checks live lanes and the current 
 A busy drive defers the removal. The worker's checkout and measurement base stay protected, and
 `clean --yes` asks you to retry after the run. An unlocked file left by a stopped daemon is harmless. Do not remove the lock file.
 
-Before posting a status the worker reacquires the drive lock and checks the current PR, branch, commit,
-body, checkout and queue state. A changed input produces `checks-stale` and a fresh pass. A command
+While a check runs, the daemon looks at the PR on its host about once a minute. If the PR has another head, or was closed
+or merged, the check ends early: its command gets `TERM` and up to 10 seconds to clean up, then `KILL`. A
+`checks-stale` event names both commits as `head_sha` and `new_head_sha`, with the PR's state in `pr_state`. It uses no
+fix round, the old commit is not tried again, and the new one is checked next. A push that only merges the base counts
+as a new commit too. When the host cannot be reached, or only the PR text changed, the check goes on. Batch checks and
+the checks of a manual `drover drive` are not stopped this way.
+
+Before posting a status the worker looks at the checkout: its commit, branch and uncommitted changes. This runs outside
+the drive lock, ends when the PR changes and may take 5 minutes, after which the check counts as an error and is tried
+again. The worker then reacquires the drive lock. If another drive holds it, the worker waits and looks at the checkout
+again, and a change of the PR ends that wait. Under the lock it reads the PR from the host, not from the cache, and
+checks its branch, commit and body and the queue state.
+A changed input produces `checks-stale` and a fresh pass. A command
 failure still goes through the normal fix and review process. On `checks-error`, inspect the event for
 an infrastructure error. The reservation is released and the next periodic pass can retry. Graceful
 shutdown drains the current worker and stops a running

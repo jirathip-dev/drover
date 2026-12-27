@@ -1,7 +1,7 @@
 use super::batch_tree;
 use super::{
     branch_facts, ensure_job_worktree, prepare_issue, resolve::Prepared, run_check_command, update_branch,
-    update_prepared, BranchFacts, Change, UpdateOutcome,
+    update_prepared, Bounds, BranchFacts, Change, Checkout, UpdateOutcome,
 };
 use crate::config::RepoConfig;
 use crate::model::LaneInfo;
@@ -31,7 +31,7 @@ pub trait WorktreeManager: Send + Sync {
         check_cmd: &str,
         env: &BTreeMap<String, String>,
         _lease: Option<&std::fs::File>,
-        _limit: Option<std::time::Duration>,
+        _bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
         self.run_checks(cwd, check_cmd, env)
     }
@@ -125,6 +125,14 @@ pub trait WorktreeManager: Send + Sync {
     fn is_dirty(&self, _cfg: &RepoConfig, _cwd: &Path) -> Result<Option<bool>> {
         Ok(None)
     }
+
+    fn checkout_within(&self, cfg: &RepoConfig, cwd: &Path, _bounds: &Bounds<'_>) -> Result<Checkout> {
+        Ok(Checkout {
+            head: self.checked_out_head(cfg, cwd)?,
+            branch: self.checked_out_branch(cfg, cwd)?,
+            dirty: self.is_dirty(cfg, cwd)?,
+        })
+    }
 }
 
 pub struct GitWorktreeManager {
@@ -188,9 +196,9 @@ impl WorktreeManager for GitWorktreeManager {
         check_cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
-        limit: Option<std::time::Duration>,
+        bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
-        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, limit)
+        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, bounds)
     }
 
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
@@ -272,12 +280,15 @@ impl WorktreeManager for GitWorktreeManager {
     }
 
     fn checked_out_branch(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
-        let name = crate::git::git_with_auth(cfg, &["branch", "--show-current"], Some(cwd))?;
-        Ok(Some(name.trim().to_owned()))
+        super::checkout::checked_out_branch(cfg, cwd).map(Some)
     }
 
     fn is_dirty(&self, cfg: &RepoConfig, cwd: &Path) -> Result<Option<bool>> {
         crate::worktree::is_dirty(cfg, cwd).map(Some)
+    }
+
+    fn checkout_within(&self, cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) -> Result<Checkout> {
+        Checkout::read(cfg, cwd, bounds)
     }
 }
 
@@ -308,6 +319,41 @@ mod tests {
         for (lane, path, want) in cases {
             assert_eq!(super::lane_blocks_worktree_repair(&lane, "demo", 7, path), want);
         }
+    }
+
+    #[test]
+    fn a_manager_without_bounded_reads_reports_its_own_checkout() -> anyhow::Result<()> {
+        use super::{Bounds, Checkout, WorktreeManager};
+        use crate::config::RepoConfig;
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        struct Edited;
+        impl WorktreeManager for Edited {
+            fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> anyhow::Result<PathBuf> {
+                anyhow::bail!("not used")
+            }
+            fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> anyhow::Result<(bool, String)> {
+                anyhow::bail!("not used")
+            }
+            fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> anyhow::Result<PathBuf> {
+                anyhow::bail!("not used")
+            }
+            fn checked_out_head(&self, _: &RepoConfig, _: &Path) -> anyhow::Result<Option<String>> {
+                Ok(Some("abc".into()))
+            }
+            fn checked_out_branch(&self, _: &RepoConfig, _: &Path) -> anyhow::Result<Option<String>> {
+                Ok(Some("drover/issue-7".into()))
+            }
+            fn is_dirty(&self, _: &RepoConfig, _: &Path) -> anyhow::Result<Option<bool>> {
+                Ok(Some(true))
+            }
+        }
+
+        let seen = Edited.checkout_within(&RepoConfig::default(), Path::new("/tmp"), &Bounds::default())?;
+        let (head, branch, dirty) = (Some("abc".into()), Some("drover/issue-7".into()), Some(true));
+        assert_eq!(seen, Checkout { head, branch, dirty });
+        Ok(())
     }
 
     #[test]
@@ -344,7 +390,13 @@ mod tests {
         assert!(!MinimalWorktree.conflicts_with_integration("demo", &cfg, "abc")?);
         let lane = MinimalWorktree.prepare_for_lane("demo", &cfg, 1, "b", &FakeLaneRunner::new())?;
         assert_eq!(lane, (PathBuf::from("/tmp"), None));
-        let limited = MinimalWorktree.run_checks_limited(Path::new("/tmp"), "c", &BTreeMap::new(), None, None)?;
+        let limited = MinimalWorktree.run_checks_limited(
+            Path::new("/tmp"),
+            "c",
+            &BTreeMap::new(),
+            None,
+            &crate::worktree::Bounds::default(),
+        )?;
         assert_eq!(limited, (true, "ran c".into()));
         Ok(())
     }

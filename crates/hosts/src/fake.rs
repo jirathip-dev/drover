@@ -44,6 +44,7 @@ pub struct FakeState {
     pub merged_prs: Vec<(u64, String)>,
     pub fail_get_issue: BTreeSet<u64>,
     pub fail_get_pr: BTreeSet<u64>,
+    pub cached_prs: BTreeMap<u64, HostPr>,
     pub on_get_pr: Option<fn(&mut FakeState, u64) -> Result<()>>,
     pub fail_close_issue: BTreeSet<u64>,
     pub fail_reopen_issue: BTreeSet<u64>,
@@ -305,6 +306,9 @@ impl RepoHost for FakeHost {
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
         self.with_state(|s| {
+            if let Some(seen) = s.cached_prs.get(&number) {
+                return Ok(seen.clone());
+            }
             if let Some(run) = s.on_get_pr {
                 run(s, number)?;
             }
@@ -357,7 +361,10 @@ impl RepoHost for FakeHost {
     }
 
     fn invalidate_cache(&self) {
-        drop(self.with_state(|s| s.cache_invalidations += 1));
+        drop(self.with_state(|s| {
+            s.cache_invalidations += 1;
+            s.cached_prs.clear();
+        }));
     }
 
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {

@@ -1,3 +1,4 @@
+use crate::process::go_on;
 use anyhow::{anyhow, Result};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -75,6 +76,16 @@ pub fn wait_within<T, E>(wait: Duration, mut attempt: impl FnMut() -> Result<Opt
     }
 }
 
+pub fn acquire_until(path: &Path, stop: &dyn Fn() -> bool) -> Result<LockGuard> {
+    let file = open(path)?;
+    wait_within(Duration::MAX, || {
+        go_on(Some(stop))?;
+        try_once(&file).map_err(|e| anyhow!("lock {}: {e}", path.display()))
+    })?
+    .ok_or_else(|| anyhow!("lock {} is still held", path.display()))?;
+    Ok(LockGuard::new(file))
+}
+
 pub struct LockGuard(File);
 
 impl LockGuard {
@@ -115,4 +126,23 @@ fn dropping_guard_unlocks_with_an_inherited_descriptor_still_open() -> io::Resul
     }
     drop(inherited);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_for_a_held_lock_ends_with_its_stop_and_a_free_lock_is_taken() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("drover-lock-until-{}.lock", std::process::id()));
+    let held = acquire(&path, Mode::Exclusive)?;
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    };
+    let stopped = acquire_until(&path, &stop).err();
+    assert!(stopped.is_some_and(|err| err.is::<crate::process::Stopped>()));
+    drop(held);
+    let taken = acquire_until(&path, &|| false)?;
+    assert!(try_acquire(&path)?.is_none());
+    drop(taken);
+    Ok(std::fs::remove_file(&path)?)
 }

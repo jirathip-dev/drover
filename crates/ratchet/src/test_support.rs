@@ -10,7 +10,7 @@ pub struct FakeLab {
     pub values: BTreeMap<String, (f64, f64)>,
     pub changed: Vec<String>,
     pub measured: Vec<String>,
-    /// Doors that fail: `"base"`, `"changed"`, `"network"`.
+    /// Doors that fail: `"base"`, `"changed"`, `"network"`, and `"stopped"` for a stop during any measurement.
     pub broken: Vec<&'static str>,
     /// Optional pre-baked `[network]` A/B outcome for tests.
     pub network_ab: Option<NetworkAb>,
@@ -23,6 +23,11 @@ impl FakeLab {
             anyhow::bail!("{name} is broken");
         }
         Ok(())
+    }
+
+    fn measure(&mut self, what: String) -> Result<()> {
+        self.measured.push(what);
+        crate::process::go_on(Some(&|| self.broken.contains(&"stopped")))
     }
 }
 
@@ -52,12 +57,12 @@ impl Lab for FakeLab {
         Ok(self.changed.clone())
     }
     fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)> {
-        self.measured.push(metric.name.clone());
+        self.measure(metric.name.clone())?;
         let (b, h) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
         Ok((vec![b], vec![h]))
     }
     fn ab_network(&mut self, job: &str, _net: &Network) -> Result<NetworkAb> {
-        self.measured.push(format!("{job}[network]"));
+        self.measure(format!("{job}[network]"))?;
         self.door("network")?;
         self.network_ab
             .clone()

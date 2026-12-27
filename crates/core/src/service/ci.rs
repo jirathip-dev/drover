@@ -1,9 +1,10 @@
 use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
 use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
-use crate::drive::checks::{Check, Held, Ran, Reservation, Work};
+use crate::drive::checks::{Check, HeadWatch, Held, Ran, Reservation, Settled, Work, STALE};
 use crate::drive::slot::{Claimed, Place};
 use crate::lockfile::{self, LockGuard, Mode};
+use crate::model::HostPr;
 use anyhow::{ensure, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -156,7 +157,9 @@ impl DroverService {
     fn complete_check(&self, check: Check, cfg: &RepoConfig, actor: &str, held: &Claimed) -> Result<bool> {
         let store = self.store_access();
         let stop = || self.ci.stopping();
-        let watch = held.watch(&stop);
+        let host = self.host(&check.entry.repo)?;
+        let newer = HeadWatch::start(host, &check, self.ci.look_every)?;
+        let watch = held.watch(&stop, Some(&newer));
         let wait = Duration::from_secs(15);
         let result = match check.run(cfg, store, self.worktrees.as_ref(), actor, wait, &watch)? {
             Ran::Done(result) => *result,
@@ -164,31 +167,23 @@ impl DroverService {
                 check.defer_capacity(store)?;
                 return Ok(false);
             }
+            Ran::Held(Held::Outdated(now)) => return self.record_stale(&check, &now, actor),
             Ran::Held(held) => {
                 let wake = !matches!(held, Held::Stopped);
                 check.hold_running(held, store, actor)?;
                 return Ok(wake);
             }
         };
-        let _guard = self
-            .drive_lock
-            .as_deref()
-            .map(|p| lockfile::acquire(p, Mode::Exclusive))
-            .transpose()?;
         let repo = check.entry.repo.clone();
-        let live = self.read_cfg()?;
-        let current = live.repo(&repo)?;
-        let host = self.host(&repo)?;
-        if !same_check(current, cfg)? || !check.current(current, store, host.as_ref(), self.worktrees.as_ref())? {
-            self.append_event(
-                &repo,
-                Some(check.entry.issue),
-                "checks-stale",
-                actor,
-                &json!({"pr": check.pr, "head_sha": check.head}),
-            )?;
-            return Ok(true);
-        }
+        let live = || {
+            let same = same_check(self.read_cfg()?.repo(&repo)?, cfg)?;
+            Ok((same, self.host(&repo)?))
+        };
+        let lock = self.drive_lock.as_deref();
+        let (host, _guard) = match check.settle(cfg, store, self.worktrees.as_ref(), &newer, lock, live)? {
+            Settled::Fits(host, guard) => (host, guard),
+            Settled::Stale(now) => return self.record_stale(&check, &now, actor),
+        };
         let expected = ExpectedPrState::from_entry(&check.entry);
         let mut opened = Vec::new();
         let published = check.publish(
@@ -206,6 +201,15 @@ impl DroverService {
         }
         published.map(|()| true)
     }
+
+    fn record_stale(&self, check: &Check, now: &HostPr, actor: &str) -> Result<bool> {
+        let entry = &check.entry;
+        if let Ok(host) = self.host(&entry.repo) {
+            host.invalidate_cache();
+        }
+        self.append_event(&entry.repo, Some(entry.issue), STALE, actor, &check.stale(now))?;
+        Ok(true)
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -219,6 +223,13 @@ impl DroverService {
 
 #[cfg(test)]
 impl DroverService {
+    pub(crate) fn look_every(mut self, every: Duration) -> Self {
+        if let Some(slots) = Arc::get_mut(&mut self.ci) {
+            slots.look_every = every;
+        }
+        self
+    }
+
     pub(crate) fn wait_check_worker(&self) {
         self.wait_idle(self.ci.running.lock().unwrap_or_else(PoisonError::into_inner));
     }

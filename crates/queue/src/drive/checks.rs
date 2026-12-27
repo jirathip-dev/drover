@@ -11,14 +11,20 @@ use crate::config::RepoConfig;
 use crate::drive::slot::Slot;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, RunningCheck};
-use crate::process::{is_timeout, Clock, Stopped, TimedOut};
+use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
+use crate::worktree::Bounds;
 use anyhow::{ensure, Result};
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+mod lab;
+mod outdated;
+pub(crate) use outdated::LOOK_EVERY;
+pub use outdated::{HeadWatch, Settled, STALE};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Reservation {
@@ -270,12 +276,14 @@ pub enum Ran {
 pub enum Held {
     NotRun(String),
     Stopped,
+    Outdated(Box<HostPr>),
     Here(RemotePass),
 }
 
 pub struct Watch<'a> {
     pub slot: Option<&'a File>,
     pub stop: &'a dyn Fn() -> bool,
+    pub outdated: Option<&'a HeadWatch>,
 }
 
 pub(super) fn finishes(entry: &QueueEntry, head: &str, base: &str, body: &str) -> bool {
@@ -387,8 +395,9 @@ impl Check {
             Watch {
                 slot: None,
                 stop: &stop,
+                outdated: None,
             },
-            |held| held.watch(&stop),
+            |held| held.watch(&stop, None),
         );
         self.run(cfg, store, worktrees, actor, Duration::ZERO, &watch)
     }
@@ -402,13 +411,31 @@ impl Check {
         wait: Duration,
         watch: &Watch<'_>,
     ) -> Result<Ran> {
+        let ran = self.run_on_runner(cfg, store, worktrees, actor, wait, watch);
+        match (ran, watch.changed()) {
+            (Err(_) | Ok(Ran::Held(_)), Some(now)) => Ok(Ran::Held(Held::Outdated(Box::new(now.clone())))),
+            (ran, _) => ran,
+        }
+    }
+
+    fn run_on_runner(
+        &self,
+        cfg: &RepoConfig,
+        store: StoreAccess<'_>,
+        worktrees: &dyn WorktreeManager,
+        actor: &str,
+        wait: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Ran> {
         if self.runner.is_local() {
-            return match (self.run_here(cfg, store, worktrees, actor, wait), self.runner.limit()) {
+            let ran = self.run_here(cfg, store, worktrees, actor, wait, watch.outdated);
+            return match (ran, self.runner.limit()) {
                 (Err(err), Some(limit)) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
                 (ran, _) => ran,
             };
         }
         let limit = self.runner.limit().unwrap_or(Duration::MAX);
+        let stop = || (watch.stop)() || watch.changed().is_some();
         let remote = Remote {
             request: Request {
                 cwd: &self.cwd,
@@ -420,7 +447,7 @@ impl Check {
             cfg,
             worktrees,
             slot: watch.slot,
-            stop: watch.stop,
+            stop: &stop,
             clock: Clock::start(limit),
         };
         match remote.run() {
@@ -482,6 +509,14 @@ impl Check {
         Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
     }
 
+    fn command_here(&self, remote: Option<&RemotePass>) -> String {
+        let Some(pass) = remote else {
+            return self.command.clone();
+        };
+        let gates: Vec<_> = pass.left.iter().map(|g| one_gate(&self.command, g)).collect();
+        gates.join(" &&\n")
+    }
+
     fn run_here(
         &self,
         cfg: &RepoConfig,
@@ -489,6 +524,7 @@ impl Check {
         worktrees: &dyn WorktreeManager,
         actor: &str,
         wait: Duration,
+        outdated: Option<&HeadWatch>,
     ) -> Result<Ran> {
         let mut env = cfg.lane_env();
         let permit = if let Some(pool) = &cfg.command_pool {
@@ -502,21 +538,21 @@ impl Check {
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let remote = self.finishing(cfg);
-        let command = remote.map_or_else(
-            || self.command.clone(),
-            |p| {
-                p.left
-                    .iter()
-                    .map(|g| one_gate(&self.command, g))
-                    .collect::<Vec<_>>()
-                    .join(" &&\n")
-            },
-        );
+        let command = self.command_here(remote);
         let clock = self.runner.limit().map(Clock::start);
-        let left = || clock.as_ref().map(Clock::left).transpose();
+        let stop = outdated.map(HeadWatch::stop);
+        let left = || {
+            go_on(stop.as_deref())?;
+            clock.as_ref().map(Clock::left).transpose()
+        };
         let once = || -> Result<_> {
             let report = Report::before(&self.cwd);
-            let (ok, tail) = worktrees.run_checks_limited(&self.cwd, &command, &env, lease, left()?)?;
+            let bounds = Bounds {
+                limit: left()?,
+                stop: stop.as_deref(),
+                hold: None,
+            };
+            let (ok, tail) = worktrees.run_checks_limited(&self.cwd, &command, &env, lease, &bounds)?;
             let failed = if ok { Vec::new() } else { report.failed_gates(cfg) };
             Ok((ok, tail, failed))
         };
@@ -532,14 +568,8 @@ impl Check {
             (ok, tail, failed) = once()?;
         }
         let ratchet = if ok {
-            let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
-            let mut lab = worktrees.ratchet_lab(cfg, &self.cwd, bugs);
-            if let (Some(lab), Some(lease)) = (lab.as_deref_mut(), lease) {
-                lab.hold_lease(lease.try_clone()?);
-            }
-            if let (Some(lab), Some(end)) = (lab.as_deref_mut(), clock.as_ref().and_then(Clock::end)) {
-                lab.finish_by(end);
-            }
+            let end = clock.as_ref().and_then(Clock::end);
+            let mut lab = self.lab(cfg, store, worktrees, lease, end, stop.clone())?;
             let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
             left()?;
             (ok, tail) = with_ratchet(&outcome, tail);
@@ -558,6 +588,7 @@ impl Check {
                 "checks-stopped",
                 json!({"runner": runner}),
             ),
+            Held::Outdated(now) => ("the PR changed during its check".into(), STALE, self.stale(&now)),
             Held::NotRun(why) => {
                 let now = Store::now_ts();
                 let skips = &mut entry.workflow.runner_skips;
@@ -605,50 +636,6 @@ impl Check {
                 s.append_event(repo, Some(issue), kind, actor, &data)?;
             }
             Ok(())
-        })
-    }
-
-    pub fn current(
-        &self,
-        cfg: &RepoConfig,
-        store: StoreAccess<'_>,
-        host: &dyn RepoHost,
-        worktrees: &dyn WorktreeManager,
-    ) -> Result<bool> {
-        let pr = host.get_pr(self.pr)?;
-        if cfg.paused
-            || pr.number != self.pr
-            || !pr.state.eq_ignore_ascii_case("open")
-            || pr.draft
-            || !pr.same_repo
-            || pr.issue.is_some_and(|n| n != self.entry.issue)
-            || pr.head_branch != self.branch
-            || pr.head_sha != self.head
-            || pr.base_branch != cfg.integration
-            || pr.body != self.body
-        {
-            return Ok(false);
-        }
-        if worktrees
-            .checked_out_head(cfg, &self.cwd)?
-            .is_some_and(|head| head != self.head)
-            || worktrees
-                .checked_out_branch(cfg, &self.cwd)?
-                .is_some_and(|branch| branch != local_branch(&self.branch))
-            || worktrees.is_dirty(cfg, &self.cwd)? == Some(true)
-        {
-            return Ok(false);
-        }
-        store.with(|s| {
-            let Some((fresh, ask)) = s.queue_get_with_open_ask(&self.entry.repo, self.entry.issue)? else {
-                return Ok(false);
-            };
-            Ok(!ask
-                && fresh.stage == IssueStage::Checking
-                && fresh.lane.is_none()
-                && !fresh.pr_draft
-                && fresh.round == self.entry.round
-                && ExpectedPrState::from_entry(&self.entry).matches(&fresh))
         })
     }
 

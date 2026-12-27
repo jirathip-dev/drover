@@ -9,8 +9,8 @@ use super::verdict::{judge, Refusal};
 use crate::db::Store;
 use crate::db::StoreAccess;
 use crate::har::{self, HarFinding};
-use crate::model::notes::short_digest;
-use crate::model::{AloneCode, ChecksAlone};
+use crate::model::{notes::short_digest, AloneCode, ChecksAlone};
+use crate::process::unless_stopped;
 use anyhow::Result;
 use std::cell::Cell;
 
@@ -25,10 +25,9 @@ pub trait Lab {
         let _ = (job, net);
         anyhow::bail!("network capture is not configured on this lab")
     }
-    fn hold_lease(&mut self, lease: std::fs::File) {
-        drop(lease);
-    }
+    fn hold_lease(&mut self, _lease: std::fs::File) {}
     fn finish_by(&mut self, _end: std::time::Instant) {}
+    fn stop_when(&mut self, _stop: crate::process::Stop) {}
     fn compare_with(&mut self, _base: &str) -> Result<()> {
         anyhow::bail!("a fixed base is not supported on this lab")
     }
@@ -234,7 +233,7 @@ fn measure_rows(
                 store.with(|s| store::record_row(s, pr.repo, pr.issue, &at, actor))?;
                 out.rows.push(at);
             }
-            Err(e) => out.errors.push(format!("{j} {}: {e:#}", m.name)),
+            Err(e) => out.errors.push(format!("{j} {}: {:#}", m.name, unless_stopped(e)?)),
         }
     }
     for (j, net) in &wanted.networks {
@@ -362,7 +361,7 @@ fn measure_network_rows(
                 out.network_findings.push((finding, Some(net.capture.clone())));
             }
         }
-        Err(e) => out.errors.push(format!("{job} [network]: {e:#}")),
+        Err(e) => out.errors.push(format!("{job} [network]: {:#}", unless_stopped(e)?)),
     }
     Ok(())
 }

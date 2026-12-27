@@ -7,17 +7,19 @@ use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
 use crate::ratchet::measure::NetworkAb;
 use crate::ratchet::recipe::{Metric, Network, Resolved};
-use crate::worktree::manager::WorktreeManager;
+use crate::worktree::{manager::WorktreeManager, Bounds};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 mod outgoing;
+#[cfg(test)]
+mod tests;
 
 pub const REPORT: &str = "target/gatekeeper/report.json";
 const RECEIPT: &str = "target/gatekeeper/drover-run.json";
@@ -76,7 +78,7 @@ struct Judged {
 }
 
 impl Plan {
-    fn read(cwd: &Path, limit: Duration) -> Result<Self> {
+    fn read(cwd: &Path, limit: Duration, stop: &dyn Fn() -> bool) -> Result<Self> {
         let config = std::fs::read_to_string(cwd.join(needs::path(Need::GatekeeperConfig)))?;
         let version = toml::from_str::<toml::Value>(&config)?
             .get("pin")
@@ -84,7 +86,7 @@ impl Plan {
             .context("the repo pins no Gatekeeper release")?;
         let mut list = Command::new(cwd.join(needs::path(Need::GatekeeperRun)));
         list.args(["list", "--json"]).current_dir(cwd);
-        let out = process::run_group(&mut list, limit)?;
+        let out = process::run_until(&mut list, limit, Stdio::null(), stop)?;
         ensure!(out.status.success(), "`gatekeeper list` failed");
         Self::parse(version, &serde_json::from_slice(&out.stdout)?)
     }
@@ -210,14 +212,19 @@ pub fn read_json(path: &Path, what: &str) -> Result<Value> {
 }
 
 impl Remote<'_> {
+    fn bounds(&self) -> Result<Bounds<'_>> {
+        Ok(Bounds {
+            limit: Some(self.clock.left()?),
+            stop: Some(self.stop),
+            hold: None,
+        })
+    }
+
     fn sendable(&self) -> Result<()> {
         let c = &self.request;
-        let head = self.worktrees.checked_out_head(self.cfg, c.cwd)?;
-        ensure!(head.is_none_or(|h| h == c.head), "the worktree left the PR head");
-        ensure!(
-            self.worktrees.is_dirty(self.cfg, c.cwd)? != Some(true),
-            "the worktree has uncommitted changes"
-        );
+        let seen = self.worktrees.checkout_within(self.cfg, c.cwd, &self.bounds()?)?;
+        ensure!(seen.head.is_none_or(|h| h == c.head), "the worktree left the PR head");
+        ensure!(seen.dirty != Some(true), "the worktree has uncommitted changes");
         let sent = format!("{}\n{}", self.cfg.integration, c.body);
         ensure!(self.cfg.scrub(&sent) == sent, "the PR body holds a private name");
         Ok(())
@@ -225,14 +232,14 @@ impl Remote<'_> {
 
     pub fn run(&self) -> Result<Finished> {
         self.sendable()?;
-        let plan = Plan::read(self.request.cwd, self.clock.left()?)?;
+        let plan = Plan::read(self.request.cwd, self.clock.left()?, self.stop)?;
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE) == Some(&true) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
             let env = self.cfg.lane_env();
             let (ok, tail) = self
                 .worktrees
-                .run_checks_limited(cwd, &gate, &env, None, Some(self.clock.left()?))?;
+                .run_checks_limited(cwd, &gate, &env, None, &self.bounds()?)?;
             if !ok {
                 let tail = format!("{tail}\n{HYGIENE} failed on this host, nothing was sent");
                 return Ok(Finished::Red(tail, vec![HYGIENE.into()], None));

@@ -774,7 +774,8 @@ auto = true               # drover serve installs newer builds of `channel` by i
 `drover serve` needs a restart to pick these settings up. It then looks for a build of the channel's newest commit and:
 
 1. downloads and checks it, as `drover self-update` does;
-2. starts no new check on any runner, and lets the running ones finish and count. Lanes, reviews and merges go on;
+2. starts no new check on any runner, and lets the running ones finish and count. Lanes, reviews and merges go on. A
+   check whose PR got a new commit [ends early](operations.md#local-checks-during-a-daemon-drive), so it is not waited for;
 3. swaps the binary and restarts when no check is left. If the new build is not healthy in time, the old one is put back.
 
 If checks still run after `max_wait_secs`, `"later"` lets checks start again and waits anew after `retry_secs`.

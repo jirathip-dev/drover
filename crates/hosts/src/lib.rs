@@ -62,6 +62,10 @@ pub trait RepoHost: Send + Sync {
         self.list_prs(false)
     }
     fn get_pr(&self, number: u64) -> Result<HostPr>;
+    fn get_pr_fresh(&self, number: u64) -> Result<HostPr> {
+        self.invalidate_cache();
+        self.get_pr(number)
+    }
     fn list_pr_comments(&self, _number: u64) -> Result<Vec<HostComment>> {
         Ok(Vec::new())
     }
@@ -275,6 +279,36 @@ mod tests {
             let pr = host_at(ProviderKind::Forgejo, base)?.get_pr(7)?;
             assert_eq!((pr.head_branch.as_str(), pr.state.as_str()), (branch, "merged"));
             assert!(pr.same_repo);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_fresh_pr_read_skips_the_cached_answer_on_every_remote_host() -> Result<()> {
+        for provider in [ProviderKind::Github, ProviderKind::Azure, ProviderKind::Forgejo] {
+            let (base, seen) = serve({
+                let asked = std::sync::atomic::AtomicUsize::new(0);
+                move |_| {
+                    let asked = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(head) = ["old", "new"].get(asked) else {
+                        return (502, "down".into());
+                    };
+                    let pr = json!({
+                        "number": 7, "title": "t", "body": "", "state": "open",
+                        "head": { "ref": "b", "label": "", "sha": head }, "base": { "ref": "staging", "sha": "c" },
+                        "pullRequestId": 7, "status": "active", "lastMergeSourceCommit": { "commitId": head }
+                    });
+                    (200, pr.to_string())
+                }
+            })?;
+            let host = host_at(provider, base)?;
+            let heads = [host.get_pr(7)?, host.get_pr(7)?, host.get_pr_fresh(7)?].map(|pr| pr.head_sha);
+            assert_eq!(heads, ["old", "old", "new"], "{provider:?}");
+            assert!(
+                host.get_pr_fresh(7).is_err(),
+                "{provider:?}: an old answer for a failed read"
+            );
+            assert_eq!(seen.count("GET "), 3, "{provider:?}");
         }
         Ok(())
     }

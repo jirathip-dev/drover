@@ -1,4 +1,5 @@
 pub mod batch_tree;
+mod checkout;
 pub mod hold;
 pub mod manager;
 pub mod resolve;
@@ -11,6 +12,8 @@ use crate::jobs::job_worktree_dir;
 use crate::model::is_forbidden_head_branch;
 use crate::process::Stopped;
 use anyhow::{ensure, Context, Result};
+pub(crate) use checkout::checked_out_head;
+pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
 use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -381,40 +384,6 @@ const LANE_LOCAL_FILES: [&str; 3] = [
     "skills/system/run-workflow/",
 ];
 
-pub fn merge_parent(cfg: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
-    let name = git_with_auth(cfg, &["rev-parse", "--git-path", "MERGE_HEAD"], Some(cwd))?;
-    let path = cwd.join(name.trim_end());
-    match std::fs::read_to_string(path) {
-        Ok(parent) => Ok(Some(parent.trim_end().to_owned())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
-    Ok(!edited_files(cfg, cwd)?.is_empty() || merge_parent(cfg, cwd)?.is_some())
-}
-
-pub fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> {
-    let lane_body = format!(":(top,exclude){}", crate::needs::LANE_BODY);
-    let gate_dir = format!(":(top,exclude){}", crate::needs::GATE_DIR);
-    let args = [
-        "status",
-        "--porcelain",
-        "--no-renames",
-        "-z",
-        "--",
-        ":/",
-        lane_body.as_str(),
-        gate_dir.as_str(),
-    ];
-    let status = git_with_auth(cfg, &args, Some(cwd))?;
-    Ok(status
-        .split_terminator('\0')
-        .map(|line| line.get(3..).unwrap_or(line).to_owned())
-        .collect())
-}
-
 fn untracked_files(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
     let gate_dir = format!(":(top,exclude){}", crate::needs::GATE_DIR);
     let args = [
@@ -500,15 +469,10 @@ fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&s
     Ok(ahead.trim() != "0")
 }
 
-pub(crate) fn checked_out_head(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
-    let sha = git_with_auth(cfg, &["rev-parse", "--verify", "HEAD"], Some(cwd))?;
-    Ok(sha.trim().to_string())
-}
-
 pub fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, None)?;
+    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, &Bounds::default())?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
@@ -527,7 +491,7 @@ fn check_script(check_cmd: &str) -> String {
 
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines. The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-    run_check_command_leased(cwd, check_cmd, env, None, None)
+    run_check_command_leased(cwd, check_cmd, env, None, &Bounds::default())
 }
 
 pub fn run_check_command_leased(
@@ -535,21 +499,21 @@ pub fn run_check_command_leased(
     check_cmd: &str,
     env: &BTreeMap<String, String>,
     lease: Option<&std::fs::File>,
-    limit: Option<std::time::Duration>,
+    bounds: &Bounds<'_>,
 ) -> Result<(bool, String)> {
-    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease, &Bounds::within(limit))?;
+    let (code, tail) = run_check_command_code(cwd, check_cmd, env, lease, bounds)?;
     Ok((code == Some(0), tail))
 }
 
 #[derive(Default)]
-pub(crate) struct Bounds<'a> {
-    limit: Option<std::time::Duration>,
-    stop: Option<&'a dyn Fn() -> bool>,
-    hold: Option<&'a std::fs::File>,
+pub struct Bounds<'a> {
+    pub limit: Option<std::time::Duration>,
+    pub stop: Option<&'a dyn Fn() -> bool>,
+    pub hold: Option<&'a std::fs::File>,
 }
 
 impl Bounds<'_> {
-    pub(crate) fn within(limit: Option<std::time::Duration>) -> Self {
+    pub fn within(limit: Option<std::time::Duration>) -> Self {
         Self {
             limit,
             ..Self::default()
@@ -590,9 +554,9 @@ fn run_shell_command(
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
         .current_dir(cwd);
-    let out = match bounds.limit {
-        Some(limit) => crate::process::run_holding(&mut sh, limit, stdin, held, bounds.stop.unwrap_or(&|| false)),
-        None => sh.stdin(stdin).output().map_err(Into::into),
+    let out = match (bounds.limit.unwrap_or(std::time::Duration::MAX), bounds.stop) {
+        (std::time::Duration::MAX, None) => sh.stdin(stdin).output().map_err(Into::into),
+        (limit, stop) => crate::process::run_holding(&mut sh, limit, stdin, held, stop.unwrap_or(&|| false)),
     }
     .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
     let tail = output_tail(&out);
