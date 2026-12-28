@@ -1,9 +1,10 @@
 use super::checks::{is_errored, Reservation};
+use super::StoreAccess;
 use crate::check_runner::{Offers, RUNNER_WAIT, WORKER_WAIT};
 use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::Config;
 use crate::db::Store;
-use crate::model::{CheckSlots, HostPr, LaneInfo, Place, QueueEntry, RunsOn, SlotNeed, StatusSnapshot};
+use crate::model::{CheckSlots, HostPr, LaneInfo, Place, QueueEntry, RunnerSkip, RunsOn, SlotNeed, StatusSnapshot};
 use crate::records::batch::Batch;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -37,6 +38,38 @@ impl Running {
         let live = open.find(|pr| entry.pr_number == Some(pr.number));
         live.is_some_and(|pr| !pr.head_sha.is_empty() && entry.head_sha.as_ref() != Some(&pr.head_sha))
     }
+}
+
+pub(super) fn drop_ended_choices(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    offers: &Offers,
+    head: &str,
+) -> Result<()> {
+    let now = Store::now_ts();
+    if offers.drop_ended_choices(&mut entry.workflow.runner_skips, Some(head), now) {
+        store.with(|s| {
+            s.queue_update_workflow(&entry.repo, entry.issue, |_, saved| {
+                Ok(offers.drop_ended_choices(&mut saved.runner_skips, Some(head), now))
+            })
+        })?;
+    }
+    Ok(())
+}
+
+/// Drops the saved choices for this host that `cfg` does not allow, also in a paused repo and in one that `cfg` does not list.
+pub fn end_choices(store: &Store, cfg: &Config) -> Result<()> {
+    let now = Store::now_ts();
+    for mut entry in store.queue_list(None, false)? {
+        let repo = entry.repo.as_str();
+        let offers = cfg.repo.get(repo).map(|r| Offers::new(cfg, repo, r, &[]));
+        let offers = offers.unwrap_or_default();
+        let end = |skips: &mut Vec<RunnerSkip>| offers.drop_ended_choices(skips, None, now);
+        if end(&mut entry.workflow.runner_skips) {
+            store.queue_update_workflow(&entry.repo, entry.issue, |_, saved| Ok(end(&mut saved.runner_skips)))?;
+        }
+    }
+    Ok(())
 }
 
 /// Adds the checks that run now to a status: their build slots, the machine of each lane and check, and the slots of each machine. While `held` says why no check may start, no pull request waits for a slot.
@@ -121,7 +154,9 @@ fn slots(cfg: &Config, running: &[Reservation], waiting: &BTreeMap<RunnerName, u
             waiting: waiting.get(&runner).copied().unwrap_or_default(),
         })
     };
-    RunnerName::RUNNABLE.into_iter().filter_map(row).collect()
+    let set_up = cfg.check_runner.keys().copied().chain(running.iter().map(|r| r.runner));
+    let all: BTreeSet<_> = std::iter::once(RunnerName::Local).chain(set_up).collect();
+    all.into_iter().filter_map(row).collect()
 }
 
 #[cfg(test)]

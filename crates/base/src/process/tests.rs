@@ -1,6 +1,6 @@
 use super::{
-    call_until, collect, feed_stdin, is_timeout, pipe::read_while, run_capture, run_group, run_group_stdout, run_until,
-    run_with_stdin, Stopped, Until,
+    call_until, collect, feed_stdin, is_timeout, pipe::read_while, run_capture, run_group, run_group_stdout,
+    run_last_lines, run_until, run_with_stdin, Stopped, Until,
 };
 use crate::lockfile::{self, Mode};
 use anyhow::{Context, Result};
@@ -74,9 +74,9 @@ fn lock_modes_exclude_each_other_and_release_on_drop() -> Result<()> {
 fn a_failed_pipe_read_is_an_error_not_empty_output() -> Result<()> {
     let wanted = Arc::new(());
     let folder = File::open(std::env::temp_dir())?;
-    let read = read_while(&Arc::downgrade(&wanted), Some(folder));
+    let read = read_while(&Arc::downgrade(&wanted), Some(folder), None);
     assert!(read.is_err_and(|e| e.kind() == std::io::ErrorKind::IsADirectory));
-    assert!(read_while(&Arc::downgrade(&wanted), None::<File>).is_ok_and(|b| b.is_empty()));
+    assert!(read_while(&Arc::downgrade(&wanted), None::<File>, None).is_ok_and(|b| b.is_empty()));
     Ok(())
 }
 
@@ -117,6 +117,33 @@ fn run_group_stdout_discards_stderr() -> Result<()> {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
     assert!(out.stderr.is_empty(), "stderr was buffered: {} bytes", out.stderr.len());
+    Ok(())
+}
+
+#[test]
+fn run_last_lines_keeps_only_whole_lines_at_the_end_of_stderr() -> Result<()> {
+    let noise = "head -c 4000000 /dev/zero | tr '\\0' x";
+    let line = "y".repeat(63);
+    let whole = format!("printf {line}");
+    for (script, kept) in [
+        (
+            format!("{noise}; {noise} >&2; echo >&2; echo one >&2; echo last >&2"),
+            "one\nlast\n",
+        ),
+        ("echo out; echo one >&2; printf last >&2; exit 75".into(), "one\nlast"),
+        (format!("echo early >&2; {noise} >&2"), ""),
+        (
+            format!("{noise} >&2; echo >&2; {whole} >&2; echo >&2"),
+            &format!("{line}\n"),
+        ),
+        (format!("{noise} >&2; echo >&2; {whole} >&2; echo y >&2"), ""),
+        (format!("{whole} >&2; echo >&2"), &format!("{line}\n")),
+    ] {
+        let out = run_last_lines(Command::new("sh").args(["-c", &script]), Duration::from_secs(30), 64)?;
+        assert_eq!(String::from_utf8_lossy(&out.stderr), kept, "{script}");
+        assert!(out.stdout.is_empty(), "stdout was kept: {} bytes", out.stdout.len());
+        assert_eq!(out.status.code() == Some(75), script.ends_with("75"), "{script}");
+    }
     Ok(())
 }
 

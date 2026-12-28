@@ -48,7 +48,15 @@ fn a_flaky_check_is_run_again_after_a_fix_that_changed_nothing() -> Result<()> {
         let issue = rig.reviewed("a.txt", "a")?;
         assert_eq!(
             story(&rig, issue)?,
-            ["checks-fail", "spawn-fix", "checks-pass", "spawn-review", "merged"],
+            [
+                "checks-started",
+                "checks-fail",
+                "spawn-fix",
+                "checks-started",
+                "checks-pass",
+                "spawn-review",
+                "merged"
+            ],
             "{batch_max:?}"
         );
         let entry = rig.entry(issue)?;
@@ -64,7 +72,13 @@ fn a_second_failure_with_nothing_changed_asks_the_owner() -> Result<()> {
         let issue = rig.reviewed("a.txt", "a")?;
         assert_eq!(
             story(&rig, issue)?,
-            ["checks-fail", "spawn-fix", "checks-fail"],
+            [
+                "checks-started",
+                "checks-fail",
+                "spawn-fix",
+                "checks-started",
+                "checks-fail"
+            ],
             "{batch_max:?}"
         );
         assert_eq!(rig.runs(), 2);

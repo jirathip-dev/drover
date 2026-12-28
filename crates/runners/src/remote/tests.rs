@@ -32,6 +32,7 @@ fn refused(limit: Duration, stop_in_filter: bool) -> Result<anyhow::Error> {
     let stop = || stop_in_filter && filtering.exists();
     let remote = Remote {
         request: Request {
+            repo: "demo",
             cwd: &dir,
             head: &head,
             body: "",

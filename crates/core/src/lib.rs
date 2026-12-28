@@ -14,8 +14,6 @@ use drover_checks::{disk, same_tree};
 pub use drover_lanes::{cloud, shed};
 pub use drover_mirrors::mirror_watch;
 use drover_mirrors::outbound;
-#[cfg(test)]
-use drover_queue::dispatch;
 pub use drover_queue::{amend, bundle, drive, flow, liveness, spike, trust, waiting, workflow};
 use drover_queue::{ask_images, rethink};
 pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};
@@ -85,7 +83,6 @@ mod tests {
     mod stuck_merge;
     mod update;
     mod webhook;
-    mod workflow;
 
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;

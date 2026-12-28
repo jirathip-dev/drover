@@ -1,5 +1,6 @@
 use super::super::GatedHarness;
 use super::Rig;
+use crate::check_runner::{RUNNER_WAIT, WORKER_WAIT};
 use crate::config::Config;
 use crate::drive::checks::ERROR_WAIT;
 use crate::service::DroverService;
@@ -7,7 +8,7 @@ use anyhow::Result;
 use std::fs::File;
 use std::path::Path;
 
-fn busy_host(dir: &Path) -> Result<File> {
+pub(super) fn busy_host(dir: &Path) -> Result<File> {
     let slot = crate::lockfile::open(&dir.join("state.ci.lock"))?;
     slot.try_lock()?;
     slot.set_len(0)?;
@@ -18,12 +19,12 @@ fn busy_host(dir: &Path) -> Result<File> {
     Ok(slot)
 }
 
-fn slots(svc: &DroverService) -> Result<Vec<(String, usize, usize)>> {
+pub(super) fn slots(svc: &DroverService) -> Result<Vec<(String, usize, usize)>> {
     let row = |s: crate::model::CheckSlots| (s.runs_on.name, s.active, s.waiting);
     Ok(svc.status()?.check_slots.into_iter().map(row).collect())
 }
 
-fn row(name: &str, active: usize, waiting: usize) -> (String, usize, usize) {
+pub(super) fn row(name: &str, active: usize, waiting: usize) -> (String, usize, usize) {
     (name.into(), active, waiting)
 }
 
@@ -69,7 +70,8 @@ fn a_pr_that_may_use_each_busy_runner_counts_once_at_the_first() -> Result<()> {
         let (issue, _) = r.pr("evidence")?;
         let (_host, machine) = (busy_host(&r.dir)?, r.busy_machine(900, "h")?);
         r.tick()?;
-        assert!(r.waiting(issue)?.contains(crate::check_runner::RUNNER_WAIT));
+        let reason = [WORKER_WAIT, RUNNER_WAIT][waiting[1]];
+        assert!(r.waiting(issue)?.contains(reason), "{command}");
         assert_eq!(
             slots(&r.svc)?,
             [row("Host", 1, waiting[0]), row("runners", 1, waiting[1])],

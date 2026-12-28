@@ -435,12 +435,14 @@ pub struct WorkflowState {
     pub body_gate: Option<BodyGate>,
     /// Check runners that could not finish this head's check, each left out until its time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "check_skips", alias = "runner_skips")]
     pub runner_skips: Vec<RunnerSkip>,
     /// What the check of this PR needs from a runner, while it waits because the slots it may use were full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_wait: Option<SlotNeed>,
     /// A remote check that passed at this head and still needs the gates only this host can run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "check_pass", alias = "remote_pass")]
     pub remote_pass: Option<RemotePass>,
     /// Pre-impl stages (`design`, `architect`) already run for this issue.
     #[serde(default)]
@@ -591,11 +593,6 @@ impl WorkflowState {
                 ..t
             }
         });
-    }
-
-    pub fn forget_runners(&mut self) {
-        self.runner_skips.clear();
-        self.remote_pass = None;
     }
 
     pub fn merge_landed(&mut self) {

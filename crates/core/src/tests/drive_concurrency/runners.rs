@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+mod named;
 mod outdated;
 mod slots;
+use named::{by, remote};
 
 const NAME: &str = "quillmoor";
 
@@ -229,18 +231,18 @@ impl Rig {
             "demo".into(),
             RepoConfig {
                 check_cmd: Some("./.gatekeeper/run check".into()),
-                check_runners: vec![RunnerName::Runners, RunnerName::Local],
+                check_runners: vec![remote(), RunnerName::Local],
                 private_names: vec![NAME.into()],
                 ci_flaky_retries: 0,
                 ..test_repo_cfg()
             },
         );
         cfg.check_runner.insert(
-            RunnerName::Runners,
+            remote(),
             RunnerConfig {
                 enabled: true,
                 repos: vec!["demo".into()],
-                bin: Some(ctl.join("runners")),
+                bin: Some(named::adapter(&ctl)?),
                 ..RunnerConfig::default()
             },
         );
@@ -301,12 +303,12 @@ impl Rig {
     }
 
     fn busy_machine(&self, issue: u64, head: &str) -> Result<std::fs::File> {
-        let slot = crate::lockfile::open(&self.dir.join("state.ci-runners-0.lock"))?;
+        let slot = crate::lockfile::open(&self.dir.join(format!("state.ci-{}-0.lock", by())))?;
         slot.try_lock()?;
         slot.set_len(0)?;
         let claim = serde_json::json!({
             "repo": "demo", "issue": issue, "pr": issue, "branch": format!("drover/issue-{issue}"), "head": head,
-            "heavy": false, "overflow": false, "runner": "runners",
+            "heavy": false, "overflow": false, "runner": remote(),
         });
         serde_json::to_writer(&slot, &claim)?;
         Ok(slot)
@@ -432,13 +434,13 @@ fn a_remote_pass_counts_for_the_commit_and_keeps_private_names_here() -> Result<
     let log = r.log()?;
     assert_eq!(log.len(), 3, "{log:?}");
     assert!(log[0].starts_with("here check --base origin/staging") && log[0].ends_with("--gate core/hygiene"));
-    assert_eq!(log[1], "runners slot=held names=none run --tag linux --shared");
+    assert_eq!(log[1], format!("runners slot=held names=none {}", named::call()));
     assert!(log[2].starts_with(&format!("remote head={head} names=none body=Fixes #{issue} evidence")));
     let pass = r.event("checks-pass")?.data;
-    assert_eq!((&pass["runner"], &pass["machine"]), (&"runners".into(), &"boat".into()));
+    assert_eq!((&pass["runner"], &pass["machine"]), (&by().into(), &"boat".into()));
     assert_eq!(pass["gates"]["here"], serde_json::json!(["core/hygiene"]));
     assert_eq!(pass["gates"]["remote"], serde_json::json!(["core/pin", "swift/test"]));
-    assert_eq!(r.event("checks-started")?.data["runner"], "runners");
+    assert_eq!(r.event("checks-started")?.data["runner"], by());
     Ok(())
 }
 
@@ -470,7 +472,7 @@ fn a_remote_red_uses_a_fix_round_and_a_private_name_never_leaves() -> Result<()>
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Fail));
     let red = r.event("checks-fail")?.data;
-    assert_eq!((&red["runner"], &red["machine"]), (&"runners".into(), &"boat".into()));
+    assert_eq!((&red["runner"], &red["machine"]), (&by().into(), &"boat".into()));
     assert_eq!(
         red["gates"],
         serde_json::json!({"remote": ["swift/test"], "here": ["core/hygiene"]})
@@ -518,7 +520,7 @@ fn only_the_pr_and_its_base_are_sent_and_every_commit_is_scanned_first() -> Resu
     let (_, head) = r.pr_after("evidence", &[("notes", "a tranquillmoor view")])?;
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Pass));
-    assert_eq!(r.event("checks-pass")?.data["runner"], "runners");
+    assert_eq!(r.event("checks-pass")?.data["runner"], by());
     let sent = r.sent()?;
     assert!(
         sent.contains("tranquillmoor view") && !sent.contains("for quillmoor"),
@@ -571,7 +573,7 @@ fn a_runner_without_a_verdict_falls_back_and_uses_no_fix_round() -> Result<()> {
             (None, 0, 0),
             "{mode}"
         );
-        assert_eq!(r.event("checks-fallback")?.data["runner"], "runners");
+        assert_eq!(r.event("checks-fallback")?.data["runner"], by());
         r.tick()?;
         assert_eq!(r.state(&head)?, Some(CheckState::Pass), "{mode}");
         assert_eq!(
@@ -607,7 +609,7 @@ fn an_old_report_in_the_worktree_is_never_read_as_this_run() -> Result<()> {
 
 fn remote_timeout(secs: u64) -> Result<bool> {
     let r = Rig::new(&format!("runner-timeout-{secs}"), "pass", |cfg| {
-        if let Some(runner) = cfg.check_runner.get_mut(&RunnerName::Runners) {
+        if let Some(runner) = cfg.check_runner.get_mut(&remote()) {
             runner.timeout_secs = Some(secs);
         }
     })?;
@@ -638,7 +640,7 @@ fn a_local_check_that_overruns_its_limit_moves_on_too() -> Result<()> {
     let r = Rig::new("runner-local-limit", "pass", |cfg| {
         cfg.check_runner.entry(RunnerName::Local).or_default().timeout_secs = Some(1);
         if let Some(repo) = cfg.repo.get_mut("demo") {
-            repo.check_runners = vec![RunnerName::Local, RunnerName::Runners];
+            repo.check_runners = vec![RunnerName::Local, remote()];
         }
     })?;
     fifo(&r.ctl.join("here"))?;
@@ -648,7 +650,7 @@ fn a_local_check_that_overruns_its_limit_moves_on_too() -> Result<()> {
     assert_eq!(waiting, "check runner `local` could not finish: timed out after 1s");
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Pass));
-    assert_eq!(r.event("checks-pass")?.data["runner"], "runners");
+    assert_eq!(r.event("checks-pass")?.data["runner"], by());
     Ok(())
 }
 
@@ -658,7 +660,7 @@ fn a_local_limit_covers_each_run_and_the_ratchet() -> Result<()> {
         move |cfg: &mut Config| {
             cfg.check_runner.entry(RunnerName::Local).or_default().timeout_secs = Some(secs);
             for repo in cfg.repo.values_mut() {
-                repo.check_runners = vec![RunnerName::Local, RunnerName::Runners];
+                repo.check_runners = vec![RunnerName::Local, remote()];
                 repo.ci_flaky_retries = 2;
             }
         }
@@ -690,7 +692,7 @@ fn a_manual_drive_holds_a_slot_for_its_remote_check() -> Result<()> {
         let (issue, head) = r.pr(body)?;
         r.svc.drive_now(Some("demo"), "test")?;
         assert_eq!(r.state(&head)?, Some(CheckState::Pass));
-        let claim = std::fs::read_to_string(r.dir.join("state.ci-runners-0.lock"))?;
+        let claim = std::fs::read_to_string(r.dir.join(format!("state.ci-{}-0.lock", by())))?;
         assert!(claim.contains(&format!("\"issue\":{issue},")), "{claim}");
     }
     assert_eq!(r.count("runners slot=held")?, 2);
@@ -735,9 +737,7 @@ fn a_body_edited_during_a_manual_remote_run_is_the_one_the_fallback_checks() -> 
 #[test]
 fn a_body_left_after_the_remote_pass_starts_the_check_over_on_its_first_runner() -> Result<()> {
     let r = Rig::new("runner-body-late", "mac", |cfg| {
-        cfg.repo
-            .values_mut()
-            .for_each(|r| r.check_runners = vec![RunnerName::Runners]);
+        cfg.repo.values_mut().for_each(|r| r.check_runners = vec![remote()]);
     })?;
     let (issue, head) = r.pr("OLDBODY")?;
     r.tick()?;
@@ -810,7 +810,7 @@ fn a_fallback_keeps_the_recheck_a_finished_fix_is_owed() -> Result<()> {
 #[test]
 fn a_local_check_runs_beside_several_remote_ones_without_sharing_a_slot() -> Result<()> {
     let r = Rig::new("runner-beside", "pass", |cfg| {
-        if let Some(runner) = cfg.check_runner.get_mut(&RunnerName::Runners) {
+        if let Some(runner) = cfg.check_runner.get_mut(&remote()) {
             runner.max_running = Some(2);
         }
         if let Some(repo) = cfg.repo.get_mut("demo") {
@@ -832,7 +832,7 @@ fn a_local_check_runs_beside_several_remote_ones_without_sharing_a_slot() -> Res
         .map(|n| r.entry(*n).map(|e| e.waiting.unwrap_or_default()))
         .collect::<Result<_>>()?;
     assert_eq!(waiting[..3], ["checks running"; 3]);
-    assert_eq!(waiting[3], "waiting for a free check runner (runners, local)");
+    assert_eq!(waiting[3], format!("waiting for a free check runner ({}, local)", by()));
     assert!(r.svc.clean(None, true, 14, "test").is_err());
     for gate in ["here", "machine-wt-1", "machine-wt-2"] {
         r.let_go(gate)?;
@@ -864,7 +864,7 @@ fn moving_a_repo_applies_to_the_next_check_and_keeps_the_running_one() -> Result
     r.let_go("machine-wt-1")?;
     svc.wait_check_worker();
     assert_eq!(r.state(&head)?, Some(CheckState::Pass));
-    assert_eq!(r.event("checks-pass")?.data["runner"], "runners");
+    assert_eq!(r.event("checks-pass")?.data["runner"], by());
     assert_eq!(r.event("check-runners")?.repo, "demo");
 
     let (_, head) = r.pr("two")?;
@@ -888,7 +888,7 @@ fn moving_a_repo_applies_to_the_next_check_and_keeps_the_running_one() -> Result
     assert_eq!(told.len(), 1);
     assert!(told[0].data["error"]
         .as_str()
-        .is_some_and(|e| e.contains("cannot run PR checks yet")));
+        .is_some_and(|e| e.contains("there is no [check_runner.github]")));
     assert_eq!(svc.read_cfg()?.repo("demo")?.check_runners, [RunnerName::Local]);
 
     moved.repo.clear();
@@ -932,7 +932,7 @@ fn a_shutdown_ends_the_remote_check_and_the_next_drover_starts_it_over() -> Resu
     let next = r.restarted()?;
     next.drive_daemon(None, "tick")?;
     next.wait_check_worker();
-    assert_eq!(r.event("checks-pass")?.data["runner"], "runners");
+    assert_eq!(r.event("checks-pass")?.data["runner"], by());
     Ok(())
 }
 
@@ -940,7 +940,7 @@ fn a_shutdown_ends_the_remote_check_and_the_next_drover_starts_it_over() -> Resu
 fn gates_the_machine_cannot_run_finish_on_the_local_worker() -> Result<()> {
     let r = Rig::new("runner-mac", "mac", |cfg| {
         if let Some(repo) = cfg.repo.get_mut("demo") {
-            repo.check_runners = vec![RunnerName::Runners];
+            repo.check_runners = vec![remote()];
         }
     })?;
     let (issue, head) = r.pr("evidence")?;
@@ -963,7 +963,7 @@ fn gates_the_machine_cannot_run_finish_on_the_local_worker() -> Result<()> {
     assert_eq!(pass["gates"]["here"], serde_json::json!(["core/hygiene", "swift/test"]));
     assert!(pass["tail"]
         .as_str()
-        .is_some_and(|t| t.contains("gates passed on boat (runners): core/pin")));
+        .is_some_and(|t| t.contains(&format!("gates passed on boat ({}): core/pin", by()))));
     assert!(r.entry(issue)?.workflow.remote_pass.is_none());
     Ok(())
 }
@@ -988,7 +988,7 @@ fn a_remote_runner_needs_the_owners_switch_the_repo_and_a_provable_gate() -> Res
         (
             "other-repo",
             |c| {
-                if let Some(runner) = c.check_runner.get_mut(&RunnerName::Runners) {
+                if let Some(runner) = c.check_runner.get_mut(&remote()) {
                     runner.repos = vec!["other".into()];
                 }
             },
@@ -1051,47 +1051,6 @@ fn a_heavy_repo_checks_remotely_while_this_hosts_build_slots_are_full() -> Resul
     r.tick()?;
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Pass));
-    assert_eq!(r.event("checks-pass")?.data["runner"], "runners");
+    assert_eq!(r.event("checks-pass")?.data["runner"], by());
     Ok(())
-}
-
-#[test]
-fn settings_that_cannot_work_are_refused() {
-    let load = |text: &str| -> String {
-        let cfg: Result<Config, _> = toml::from_str(text);
-        match cfg {
-            Ok(cfg) => cfg.validate().err().map_or_else(String::new, |e| e.to_string()),
-            Err(e) => e.to_string(),
-        }
-    };
-    let repo = "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n";
-    for (text, why) in [
-        (format!("{repo}check_runners = [\"runners\", \"local\"]\n"), ""),
-        (
-            format!("{repo}check_runners = [\"azure\"]\n"),
-            "`azure` cannot run PR checks yet",
-        ),
-        (
-            format!("{repo}check_runners = [\"local\", \"local\"]\n"),
-            "names a runner twice",
-        ),
-        (format!("{repo}check_runners = [\"boat\"]\n"), "unknown variant"),
-        (
-            "[check_runner.github]\nenabled = true\n".into(),
-            "`github` cannot run PR checks yet",
-        ),
-        ("[check_runner.runners]\nmax_running = 17\n".into(), "1 to 16"),
-        ("[check_runner.local]\ntimeout_secs = 0\n".into(), "greater than 0"),
-        ("[check_runner.runners]\nenable = true\n".into(), "unknown field"),
-    ] {
-        let said = load(&text);
-        assert!(
-            if why.is_empty() {
-                said.is_empty()
-            } else {
-                said.contains(why)
-            },
-            "{text}: {said}"
-        );
-    }
 }

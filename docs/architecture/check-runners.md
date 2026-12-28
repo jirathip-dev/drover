@@ -1,6 +1,6 @@
 # ADR: Check runners
 
-Status: **accepted** for `local` and `runners` (drover#295). `github` and `azure` are the next slice.
+Status: **accepted** for `local` and `runners` (drover#295), and for runners of the owner's own (drover#335).
 
 ## In short
 
@@ -43,11 +43,55 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
    work waits for a local slot only, never for a remote one. The kept pass is tied to the head, base, PR body and the
    plain Gatekeeper command. If any of them has changed, it does not count. A manual drive reads the PR from the host
    again before each following runner, so a body published or edited during the run is the one that gets checked.
-7. **Two owner decisions, apart from the choice.** A remote runner needs `enabled = true` and the repo's name in its
+7. **A runner of the owner's own is a program, not code in Drover.** `[check_runner.<name>]` names an adapter that follows
+   the contract below. Slots, scan, report rules and fallback are the same as for `runners`, so a new provider needs no
+   change here, and no provider name belongs in this repo.
+8. **Where a check belongs is asked before it takes a slot.** The adapter answers in seconds from what this host knows.
+   Only a clear "here" keeps the check, for that commit. It is a choice, not a failure of the runner: the check then waits
+   for this host and goes to no other runner. It ends when `local` or that runner leaves the list, or the runner is turned
+   off. A runner is asked when its turn in the list comes and it has a free slot. No answer in 10 seconds or an error
+   counts as "there", so a broken adapter shows up as a normal fallback, and a slow host does not get the extra work.
+   An edit of the settings ends the saved choices it no longer allows when Drover takes it over, also in a paused repo, so
+   putting the old settings back asks the adapter again. An edit made while Drover was stopped does the same at the next
+   start, because the saved choices are first compared with the settings Drover starts with. A daemon check and a manual one both record the choice in
+   `checks-started`.
+9. **Two owner decisions, apart from the choice.** A remote runner needs `enabled = true` and the repo's name in its
    `repos`. A repo's list alone cannot send code anywhere.
 
-8. **Batches stay on this host.** A batch check (`batch_max`) takes a local slot and the local time limit. A repo whose
+10. **Batches stay on this host.** A batch check (`batch_max`) takes a local slot and the local time limit. A repo whose
    first runner is remote does not batch, because that would move its checks back here.
+
+## The adapter contract
+
+`bin` is a full path or starts with `~/`. The two calls run in different folders, both with files of the PR in them, so any
+other path could start another program, or one from the PR. Drover refuses it, at the start and in a live edit.
+
+`bin` is started on this host with two kinds of arguments. It gets the variables of `[repo.<name>.env]`, never the private
+names. What it prints is for people, except where noted.
+
+**`fits --repo <repo> --dir <checkout> --base <ref>`** asks if the checked-out commit belongs on the runner. It must not
+change the checkout or start a machine. Exit code 75 keeps the check on this host, and the last line on stderr is the reason
+that Drover shows. Any other exit code, or no answer within 10 seconds, means the runner gets it. Drover keeps only the last
+16 KiB of stderr and nothing of stdout.
+
+**`run --repo <repo> --status <file> --dir <checkout> --env <NAME> --out <file>... -- <command> <argument>...`** runs one
+command elsewhere:
+
+1. Put the commit at `HEAD` of `--dir` on one machine, with its `refs/remotes/origin/*`, and nothing else. The checkout is
+   temporary, clean, already scanned for private names, and has no other branch.
+2. Run the command there, unchanged, in the root of that checkout, with each `--env` variable set to the value it has here.
+   Its output goes to this process's output. If the repo runs `core/hygiene` there, its result is ignored.
+3. Copy each `--out` file, a path relative to the checkout, back to the same place in `--dir`. Leave out what is missing.
+4. Delete the machine, also after a failure. On `SIGTERM`, stop, delete the machine and end within 10 seconds.
+5. Write one line to `--status`:
+   - `outcome=ran machine=<id> exit=<code>` if the command ended. A failed command is a run too. Drover saves and shows the
+     id with private names replaced by `***`.
+   - `outcome=not-run why=<text to the end of the line>` if there is no result: no machine, no credit, an outage, or too
+     little memory. Drover frees the slot, records `checks-fallback` with the text, and gives the check to the next runner.
+     It uses no fix round.
+
+`--repo` is the name in the Drover config, so that the adapter can pick a prepared machine. Drover calls `run` again for a
+repeat of failed gates. It holds the slot by an open file that `run` inherits, so do not leave a process behind.
 
 ## Why this does not bring back remote lanes
 
@@ -61,9 +105,3 @@ the machines, transport and spend. Drover starts one process and reads three fil
 
 Keep it that way. A change that gives a remote machine an agent, a Drover command or a token needs a new decision.
 [Cloud lanes](cloud-lanes.md) are that decision for agents. Check runners themselves are unchanged.
-
-## Next slice: hosted runners
-
-`github` and `azure` are reserved names that the config refuses today. They still need a generic workflow that takes the
-commit and machine label, daily start limits per repo and for the fleet, and a way to hand over a PR commit without
-pushing its branch to a public mirror. The report rules above apply to them unchanged.

@@ -129,13 +129,31 @@ max_running = 3                     # default 1
 timeout_secs = 3600                 # one run; default 3600; includes the wait for a new VM
 tag = "linux"                       # or "macos"
 label = "Nimbus"                    # default: the runner's name, here "runners"
-# bin = "~/.local/bin/runners"      # default: `runners` on PATH
+# bin = "~/.local/bin/runners"      # default: `runners` on PATH; else a full path or from `~/`
+
+[check_runner.nimbus]               # a runner of your own: any name of a-z, 0-9 and -, up to 24 characters
+enabled = true                      # default false
+repos = ["my-repo"]                 # as above, and so are max_running, timeout_secs and label
+max_running = 5
+bin = "~/bin/nimbus-check"          # needed: your adapter, as a full path or from `~/`
 
 [repo.my-repo]
-check_runners = ["runners", "local"]   # first choice first; default ["local"]
+check_runners = ["nimbus", "local"]    # first choice first; default ["local"]
 ```
 
-**Move a repo** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
+**A runner of your own** is a small program, the adapter, that runs one command on a machine elsewhere and brings the
+report back. Drover knows nothing about the provider. The [contract](architecture/check-runners.md#the-adapter-contract)
+has two calls. Drover first asks `fits` if the commit belongs there, before the check takes one of the runner's slots.
+The adapter can keep it on this host, for example because most of its results are already saved here. The check then takes
+a local slot, or waits for one, and goes to no other runner in the list. `skipped` in the `checks-started` event says
+why. The choice counts for that commit, for up to a day, while the list has both that runner and `local` and the runner
+is on. A list without `local` skips this question. If you remove `local` while such a check waits, the runner gets it.
+
+Each runner has its own slots. A check on another machine takes no local slot, no [heavy build slot](#heavy-build-slots)
+and, with `heavy_commands`, no command slot. When it falls back to this host, it waits for all of those first, so an
+outage never starts more local checks than `[check_runner.local] max_running` allows.
+
+**Move a repo, or move it back,** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
 commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
 use `["local"]` or remove the line. A `check-runners` event confirms the change. If the file has a mistake, Drover keeps
 the settings it had and records `check-runners-invalid` once. Until the mistake is fixed, pausing or resuming a repo is
@@ -178,7 +196,8 @@ pass also counts for one PR body only. If the body changes before the local part
 **What is sent.** The PR's commits, the integration branch with its history, and the PR body. No other branch is sent.
 
 **What stays here.** `core/hygiene` runs on this host before anything is sent, and a failure ends the check there. The
-private names and the `[repo.<name>.env]` variables are never sent. A private name in the PR body, or in any commit on
+private names are never sent, and an adapter does not get them. It does get the `[repo.<name>.env]` variables, as its own
+settings on this host, and must not send them. A private name in the PR body, or in any commit on
 the PR branch, keeps the check here, even if a later commit removed it. Squash those commits to use the remote runner.
 The integration branch's own history is not scanned. Gates that need macOS, and
 ratchet measuring, run on the local worker after the remote gates pass, even if `local` is not in the list. The
@@ -186,8 +205,7 @@ ratchet measuring, run on the local worker after the remote gates pass, even if 
 
 A manual `drover drive` waits for the check it starts, remote or not. If you interrupt it, a remote run keeps its slot
 until it ends, and only then can the check start again. The daemon does not wait. Stopping the daemon ends its
-remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
-now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
+remote checks, and the next start begins them again. The reasons behind this design are in [the decision record](architecture/check-runners.md).
 
 ## Cloud lanes
 

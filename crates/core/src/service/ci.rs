@@ -1,7 +1,7 @@
 use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
 use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
-use crate::drive::checks::{Check, HeadWatch, Held, Ran, Reservation, Settled, Work, STALE};
+use crate::drive::checks::{Check, HeadWatch, Held, Ran, Reservation, Settled, Work, STALE, STARTED};
 use crate::drive::slot::{Claimed, Place};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::HostPr;
@@ -80,8 +80,7 @@ impl DroverService {
                 if check.retry {
                     self.ci.record_retry(&claim.repo, claim.issue);
                 }
-                let data = json!({"pr": check.pr, "head_sha": check.head, "runner": claim.runner});
-                (Some(claim.issue), "checks-started", data)
+                (Some(claim.issue), STARTED, check.started())
             }
             Work::Batch(check) => (None, "batch-checks-started", check.event()),
         };

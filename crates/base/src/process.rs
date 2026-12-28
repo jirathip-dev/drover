@@ -127,6 +127,7 @@ enum Stderr {
     Capture,
     Discard,
     Hold(File),
+    Only(usize),
 }
 
 pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
@@ -158,6 +159,11 @@ pub fn run_group_stdout_until(
 
 pub fn run_until(cmd: &mut Command, timeout: Duration, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
     run_holding(cmd, timeout, stdin, None, stop)
+}
+
+/// Runs `cmd` without input, discards its stdout and keeps only the whole lines in the last `keep` bytes of its stderr.
+pub fn run_last_lines(cmd: &mut Command, timeout: Duration, keep: usize) -> Result<Output> {
+    run(cmd, timeout, true, Stderr::Only(keep))
 }
 
 pub fn run_holding(
@@ -216,18 +222,19 @@ fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result
 }
 
 fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<Output> {
-    let err_to = match err {
-        Stderr::Capture => Stdio::piped(),
-        Stderr::Discard => Stdio::null(),
-        Stderr::Hold(file) => file.into(),
+    let (out_to, err_to, keep) = match err {
+        Stderr::Capture => (Stdio::piped(), Stdio::piped(), None),
+        Stderr::Discard => (Stdio::piped(), Stdio::null(), None),
+        Stderr::Hold(file) => (Stdio::piped(), file.into(), None),
+        Stderr::Only(keep) => (Stdio::null(), Stdio::piped(), Some(keep)),
     };
-    cmd.stdout(Stdio::piped()).stderr(err_to);
+    cmd.stdout(out_to).stderr(err_to);
     if until.group {
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let stdout = Pipe::drain(child.stdout.take());
-    let stderr = Pipe::drain(child.stderr.take());
+    let stdout = Pipe::drain(child.stdout.take(), None);
+    let stderr = Pipe::drain(child.stderr.take(), keep);
     let start = Instant::now();
     let (status, stdout_bytes) = wait(&mut child, &stdout.read, start, until)?;
     let left = || until.timeout.saturating_sub(start.elapsed()).max(POLL);

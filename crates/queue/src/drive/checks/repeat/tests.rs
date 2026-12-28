@@ -26,6 +26,7 @@ use std::time::Duration;
 
 mod chained;
 mod handoff;
+mod private;
 
 const GATEKEEPER: &str = r#"#!/bin/sh
 ctl=CTL sharded='' rows='' more='' sep='' first='' late=''
@@ -535,6 +536,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
     };
     let remote = Remote {
         request: Request {
+            repo: "demo",
             cwd: &rig.cwd,
             head: &rig.head,
             body: "Fixes #1",

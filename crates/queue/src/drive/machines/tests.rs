@@ -1,4 +1,4 @@
-use super::{show, OpenPrs, Running};
+use super::{end_choices, show, OpenPrs, Running};
 use crate::config::runners::RunnerName;
 use crate::config::Config;
 use crate::db::Store;
@@ -21,6 +21,12 @@ repos = ["demo"]
 max_running = 2
 label = "Nimbus"
 
+[check_runner.own-one]
+bin = "own-check"
+enabled = true
+repos = ["third"]
+label = "Barn"
+
 [cloud]
 label = "Far away"
 
@@ -33,6 +39,11 @@ check_runners = ["runners", "local"]
 provider = "anvil"
 slug = "other"
 check_runners = ["runners", "local"]
+
+[repo.third]
+provider = "anvil"
+slug = "third"
+check_runners = ["runners", "own-one", "local"]
 
 [repo.asleep]
 provider = "anvil"
@@ -163,7 +174,7 @@ fn slot(place: &str, name: &str, active: usize, max: usize, waiting: usize) -> V
 
 #[test]
 fn a_status_names_the_machine_of_each_check_and_counts_its_slots() -> Result<()> {
-    let items = [
+    let items = vec![
         entry("demo", 1, "checks running"),
         entry("demo", 2, "checks running"),
         waits(entry("demo", 3, "waiting for a free check runner (runners, local)")),
@@ -175,22 +186,30 @@ fn a_status_names_the_machine_of_each_check_and_counts_its_slots() -> Result<()>
         )),
         waits(entry("asleep", 1, "waiting for local check worker")),
         waits(entry("gone", 1, "waiting for local check worker")),
+        entry("third", 7, "checks running"),
+        waits(entry("third", 8, "waiting for a free check runner (own-one, local)")),
     ];
     let mut on = full()?;
     on.truncate(4);
     on.remove(0);
     on.extend([running("demo", 1, "local", None)?, running("demo", 2, "runners", None)?]);
+    on.push(running("third", 7, "own-one", None)?);
     let seen = status(CONFIG, &items, &json!([]), &on)?;
     let run = |place: &str, name: &str| json!({"runs_on": {"place": place, "name": name}, "since": 1_798_074_063});
     assert_eq!(
         checks(&seen),
-        [(1, run("host", "Workbench")), (2, run("cloud", "Nimbus"))]
+        [
+            (1, run("host", "Workbench")),
+            (2, run("cloud", "Nimbus")),
+            (7, run("cloud", "Barn"))
+        ]
     );
     assert_eq!(
         seen.get("check_slots"),
         Some(&json!([
             slot("host", "Workbench", 3, 3, 2),
-            slot("cloud", "Nimbus", 2, 2, 1)
+            slot("cloud", "Nimbus", 2, 2, 1),
+            slot("cloud", "Barn", 1, 1, 1)
         ]))
     );
     assert_eq!(seen.get("heavy_in_flight"), Some(&json!(3)));
@@ -203,7 +222,7 @@ fn a_saved_wait_counts_only_where_the_pr_may_go_and_no_slot_is_free_now() -> Res
         let seen = status_while(held, cfg, std::slice::from_ref(item), &json!([]), on)?;
         let rows = seen.get("check_slots").and_then(Value::as_array);
         let count = |row: &Value| row.get("waiting").and_then(Value::as_u64);
-        Ok(rows.into_iter().flatten().filter_map(count).collect())
+        Ok(rows.into_iter().flatten().take(2).filter_map(count).collect())
     };
     let either = waits(entry("demo", 3, "waiting for a free check runner (runners, local)"));
     assert_eq!(waiting(None, CONFIG, &either, &full()?)?, [0, 1]);
@@ -223,12 +242,8 @@ fn a_saved_wait_counts_only_where_the_pr_may_go_and_no_slot_is_free_now() -> Res
     assert_eq!(waiting(None, &not_allowed, &either, &full()?)?, [1, 0]);
 
     let mut failed_there = either.clone();
-    failed_there.workflow.runner_skips.push(RunnerSkip {
-        runner: RunnerName::Runners,
-        head: "h".into(),
-        until: 2,
-        why: "no VM".into(),
-    });
+    let skip = RunnerSkip::new(RunnerName::Runners, "h", 2, "no VM".into());
+    failed_there.workflow.runner_skips.push(skip);
     assert_eq!(waiting(None, CONFIG, &failed_there, &full()?)?, [1, 0]);
     failed_there.workflow.runner_skips.iter_mut().for_each(|s| s.until = 1);
     assert_eq!(waiting(None, CONFIG, &failed_there, &full()?)?, [0, 1]);
@@ -461,5 +476,35 @@ fn a_live_lane_names_its_machine_and_an_ended_one_does_not() -> Result<()> {
             None
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn only_the_choices_that_the_settings_allow_stay_saved() -> Result<()> {
+    let list = r#"slug = "demo"
+check_runners = ["runners", "local"]"#;
+    let without_local = CONFIG.replace(list, "slug = \"demo\"\ncheck_runners = [\"runners\"]");
+    let paused = |cfg: &str| cfg.replace("slug = \"demo\"", "slug = \"demo\"\npaused = true");
+    let turned_off = CONFIG.replacen("enabled = true", "enabled = false", 1);
+    for (cfg, stays) in [
+        (CONFIG, true),
+        (&paused(CONFIG), true),
+        (&without_local, false),
+        (&paused(&without_local), false),
+        (&turned_off, false),
+        (&CONFIG.replace("demo", "renamed"), false),
+    ] {
+        let store = Store::open_memory()?;
+        let mut saved = entry("demo", 1, "");
+        let later = Store::now_ts().saturating_add(900);
+        let skip = |head: &str| RunnerSkip::new(RunnerName::Runners, head, later, "why".into());
+        saved.workflow.runner_skips = vec![skip("failed"), skip("here").kept_here()];
+        store.queue_upsert(&saved)?;
+        end_choices(&store, &toml::from_str(cfg)?)?;
+        let left = store.queue_get("demo", 1)?.map(|e| e.workflow.runner_skips);
+        let left: Vec<_> = left.iter().flatten().map(|s| s.head.as_str()).collect();
+        let expected = if stays { &["failed", "here"][..] } else { &["failed"] };
+        assert_eq!(left, expected, "{cfg}");
+    }
     Ok(())
 }

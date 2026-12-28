@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `[check_runner.<name>]` adds a check runner of your own. `bin` is an adapter program that runs one check on a machine
+  elsewhere. The runner has its own switch, repos, slots and time limit, and its adapter says before a check starts if it
+  belongs there. A runner that cannot finish a check falls back to this host without a fix round. Edits apply without a
+  restart. Off by default. `github` and `azure` are no longer reserved names. See
+  [check runners](docs/configuration.md#check-runners) (#335).
 - The status says on which machine each lane and check runs, since when the check runs, and how many check slots each
   machine has, uses and has pull requests waiting for. `label` under `[check_runner.<name>]` and `[cloud]` names the
   machine; an older Drover refuses that key. See [where lanes and checks run](docs/api.md#where-lanes-and-checks-run)
@@ -315,6 +320,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `bin` under `[check_runner.runners]` must be a command name, a full path or start with `~/`. Another relative path was
+  looked up in the checkout of the PR, and is now refused (#483).
+- A manual `drover drive` records `checks-started` for a check of its own, as the daemon does, with the runners it left
+  out and why (#483).
 - A failed check is repeated for its failed gates only, when the Gatekeeper report covers every planned gate, and not
   for the whole command. Gates in legs that run after one another still repeat with the whole command. Each run gets the
   full `timeout_secs`, so a slow first run no longer makes the repeat time out. A `checks-repeat` event

@@ -4,6 +4,7 @@ use crate::lockfile::{self, LockGuard};
 use crate::model::RunningCheck;
 use anyhow::{anyhow, ensure, Result};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,30 @@ impl Slot {
         })
     }
 
+    fn places(&self) -> Result<Vec<Place>> {
+        let Some(db) = &self.path else { return Ok(Vec::new()) };
+        let dir = db.parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = dir.unwrap_or_else(|| Path::new("."));
+        let stem = db.file_stem().and_then(OsStr::to_str).unwrap_or_default();
+        let place = |file: &str| -> Option<Place> {
+            let slot = file.strip_prefix(stem)?.strip_prefix(".ci")?.strip_suffix(".lock")?;
+            if slot.is_empty() {
+                return Some((RunnerName::Local, 0));
+            }
+            let (runner, n) = slot.strip_prefix('-')?.rsplit_once('-')?;
+            let n = n.parse().ok().filter(|n| *n < MAX_RUNNING)?;
+            Some((RunnerName::try_from(runner.to_string()).ok()?, n))
+        };
+        let mut found = Vec::new();
+        if dir.try_exists()? {
+            for file in std::fs::read_dir(dir)? {
+                found.extend(file?.file_name().to_str().and_then(place));
+            }
+        }
+        found.sort_unstable();
+        Ok(found)
+    }
+
     pub fn running_here(&self) -> Vec<RunningCheck> {
         let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         local.values().map(Reservation::shown).collect()
@@ -64,23 +89,20 @@ impl Slot {
         }
     }
 
-    fn claims(&self) -> Vec<Result<Reservation>> {
+    fn claims(&self) -> Result<Vec<Result<Reservation>>> {
         let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let elsewhere = RunnerName::RUNNABLE
-            .into_iter()
-            .flat_map(|r| (0..MAX_RUNNING).map(move |n| (r, n)))
-            .filter(|place| !local.contains_key(place))
-            .filter_map(|place| self.held_elsewhere(place).transpose());
-        local.values().cloned().map(Ok).chain(elsewhere).collect()
+        let places = self.places()?.into_iter().filter(|place| !local.contains_key(place));
+        let elsewhere = places.filter_map(|place| self.held_elsewhere(place).transpose());
+        Ok(local.values().cloned().map(Ok).chain(elsewhere).collect())
     }
 
     pub fn current(&self) -> Result<Vec<Reservation>> {
-        self.claims().into_iter().collect()
+        self.claims()?.into_iter().collect()
     }
 
     /// The running checks to show. It leaves out a slot that another process has locked but not described yet; use `current` to decide what may start or be removed.
     pub fn readable(&self) -> Vec<Reservation> {
-        self.claims().into_iter().flatten().collect()
+        self.claims().into_iter().flatten().flatten().collect()
     }
 
     pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots) -> Result<Vec<Reservation>> {

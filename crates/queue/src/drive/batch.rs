@@ -553,7 +553,7 @@ impl BatchCtx<'_> {
             return Ok(Admit::Wait);
         }
         if turn.offers.local_busy() {
-            self.note(batch, &turn.offers.wait_reason(true))?;
+            self.note(batch, &turn.offers.local_wait())?;
             return Ok(Admit::Wait);
         }
         if !turn.check_pass {

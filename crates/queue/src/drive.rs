@@ -3299,6 +3299,7 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
+                machines::drop_ended_choices(store, entry, &turn.offers, &head_sha)?;
                 if turn.background && !turn.retry_pass && checks::is_errored(entry) {
                     turn.retry_checks.push_back(entry.issue);
                     continue;
@@ -3310,14 +3311,13 @@ pub fn drive_repo_with_context(
                 let finishing = matched_pr
                     .as_ref()
                     .is_some_and(|pr| checks::finishes(entry, &head_sha, &cfg.integration, &pr.body));
-                let own_command = RepoConventions::configured_check_cmd(cfg.check_cmd.as_deref());
-                if let Some(command) = own_command.filter(|_| turn.offers.all_busy(finishing)) {
-                    let need = Need {
-                        head: &head_sha,
-                        plain_gate: checks::plain_gate(cfg, command),
-                        finishing,
-                        heavy_full: false,
-                    };
+                let need = RepoConventions::configured_check_cmd(cfg.check_cmd.as_deref()).map(|command| Need {
+                    head: &head_sha,
+                    plain_gate: checks::plain_gate(cfg, command),
+                    finishing,
+                    heavy_full: false,
+                });
+                if let Some(need) = need.filter(|n| turn.offers.all_busy(entry, n, Store::now_ts())) {
                     checks::wait_for_slot(store, entry, &expected_pr, (&turn.offers, &need), &heavy_tracker)?;
                     continue;
                 }
@@ -3414,7 +3414,7 @@ pub fn drive_repo_with_context(
                     finishing,
                     heavy_full: heavy.as_deref().is_some_and(|slots| !slots.can_run_check()),
                 };
-                let runner = match turn.offers.pick(entry, &need, Store::now_ts()) {
+                let runner = match turn.offers.pick(entry, &need, (cfg, &cwd), Store::now_ts()) {
                     Pick::Run(runner) => runner,
                     Pick::Busy => {
                         checks::wait_for_slot(store, entry, &expected_pr, (&turn.offers, &need), &heavy_tracker)?;

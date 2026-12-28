@@ -1,19 +1,15 @@
-use super::{acted, demo_service_with, entry, finish, green_pr, sample_entry};
+use super::{acted, demo_service_with, entry, finish};
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
-use crate::dispatch::action_needs_slot;
 use crate::drive::WorktreeManager;
-use crate::flow::{decide, FlowAction, IssueFacts};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{
-    CheckState, IssueStage, QueueEntry, SpikeDecision, SpikeState, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
-};
+use crate::model::{IssueStage, SpikeDecision, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION};
 use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -431,74 +427,6 @@ fn a_normally_queued_issue_cannot_become_a_spike_and_spikes_respect_the_cap() ->
         Some("in-flight cap reached")
     );
     Ok(())
-}
-
-fn spike_facts(entry: QueueEntry, pr_branch: &str) -> IssueFacts {
-    let sha = "7".repeat(40);
-    let mut pr = green_pr(&sha);
-    pr.head_branch = pr_branch.into();
-    IssueFacts {
-        entry,
-        pr: Some(pr),
-        checks: CheckState::Pass,
-        lane_live: false,
-        open_ask: false,
-        integration: "staging".into(),
-        max_rounds: 3,
-        pre_impl: None,
-        verify: false,
-        behind: false,
-        overlap: None,
-        review_first: false,
-        now: 0,
-    }
-}
-
-#[test]
-fn flow_never_merges_a_spike_or_a_spike_branch() {
-    let sha = "7".repeat(40);
-    let reviewed = |mut e: QueueEntry| {
-        e.pr_number = Some(70);
-        e.head_sha = Some(sha.clone());
-        e.last_verdict = Some("PASS".into());
-        e
-    };
-    let states = [
-        SpikeState::default(),
-        SpikeState {
-            started_at: Some(1),
-            ..SpikeState::default()
-        },
-        SpikeState {
-            started_at: Some(1),
-            findings: Some("## Spike findings".into()),
-            ..SpikeState::default()
-        },
-        SpikeState {
-            findings: Some("x".into()),
-            decision: Some(SpikeDecision::Promote),
-            ..SpikeState::default()
-        },
-    ];
-    for spike in states {
-        let mut e = reviewed(sample_entry(7, IssueStage::Review));
-        e.workflow.spike = Some(spike.clone());
-        let action = decide(&spike_facts(e, "drover/issue-7"), true, &HashSet::new());
-        assert!(
-            !matches!(
-                action,
-                FlowAction::Merge { .. } | FlowAction::SpawnReview { .. } | FlowAction::RunChecks { .. }
-            ),
-            "{spike:?} -> {action:?}"
-        );
-    }
-    let e = reviewed(sample_entry(7, IssueStage::Review));
-    let action = decide(&spike_facts(e, "wip/spike-7-x"), true, &HashSet::new());
-    assert!(
-        matches!(&action, FlowAction::Wait { reason } if reason.contains("never merged")),
-        "{action:?}"
-    );
-    assert!(!action_needs_slot(&FlowAction::SpawnSpike));
 }
 
 #[test]

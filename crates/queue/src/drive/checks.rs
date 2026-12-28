@@ -1,7 +1,7 @@
 pub(super) mod repeat;
 
 use super::batch::BatchCheck;
-use super::remote::{where_ran, Finished, Remote, Repeat, Request};
+use super::remote::{scrubbed, where_ran, Finished, Remote, Repeat, Request};
 use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
@@ -9,7 +9,6 @@ use super::{
 use crate::check_runner::{Need, Offers, Runner, FELL_BACK, REST_HERE};
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
-use crate::drive::slot::Slot;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
 use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
@@ -20,12 +19,13 @@ use repeat::Rounds;
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
+mod inline;
 mod lab;
 mod outdated;
 mod reservation;
+pub use inline::STARTED;
 pub(crate) use outdated::LOOK_EVERY;
 pub use outdated::{HeadWatch, Settled, STALE};
 pub use reservation::Reservation;
@@ -99,7 +99,7 @@ pub(super) fn wait_for_slot(
     tracker: &super::HeavyTickTracker,
 ) -> Result<()> {
     let bypassed = tracker.bypassed_by_check(entry);
-    let reason = offers.wait_reason(need.finishing);
+    let reason = offers.wait_reason(entry, need, Store::now_ts());
     save_wait(store, entry, expected, (&reason, offers.slot_need(need)), bypassed)
 }
 
@@ -123,7 +123,7 @@ fn save_wait(
         entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
     }
     let errored = is_errored(entry);
-    let moved = entry.workflow.slot_wait != slot;
+    let moved = entry.workflow.slot_wait != slot || entry.workflow.runner_skips.iter().any(|s| s.unsaved);
     if bypassed || moved || (!errored && (entry.waiting.as_deref() != Some(reason) || !expected.matches(entry))) {
         if !errored {
             entry.waiting = Some(reason.into());
@@ -332,29 +332,6 @@ impl Check {
         pass.filter(|_| finishes(&self.entry, &self.head, &cfg.integration, &self.body))
     }
 
-    pub(super) fn run_inline(
-        &self,
-        slots: Option<&Arc<Slot>>,
-        cfg: &RepoConfig,
-        store: StoreAccess<'_>,
-        worktrees: &dyn WorktreeManager,
-        actor: &str,
-    ) -> Result<Ran> {
-        let held = slots
-            .map(|s| s.claim(Reservation::new(self, cfg), self.runner.settings.slots()))
-            .transpose()?;
-        let stop = || slots.is_some_and(|s| s.stopping());
-        let watch = held.as_ref().map_or(
-            Watch {
-                slot: None,
-                stop: &stop,
-                outdated: None,
-            },
-            |held| held.watch(&stop, None),
-        );
-        self.run(cfg, store, worktrees, actor, Duration::ZERO, &watch)
-    }
-
     pub fn run(
         &self,
         cfg: &RepoConfig,
@@ -402,6 +379,7 @@ impl Check {
         };
         let remote = Remote {
             request: Request {
+                repo: &self.entry.repo,
                 cwd: &self.cwd,
                 head: &self.head,
                 body: &self.body,
@@ -438,10 +416,9 @@ impl Check {
         ratchet: Option<Outcome>,
         remote: Option<RemotePass>,
     ) -> Ran {
-        let mut tail = tail.to_string();
-        if let Some(pass) = &remote {
-            tail = format!("{tail}\n{}", where_ran(pass));
-        }
+        let remote = remote.map(|pass| scrubbed(pass, cfg));
+        let ran = remote.as_ref().map(|pass| format!("\n{}", where_ran(pass)));
+        let tail = format!("{tail}{}", ran.unwrap_or_default());
         Ran::Done(Box::new(ResultAtHead {
             ok,
             tail: cfg.scrub(&tail),
@@ -513,7 +490,7 @@ impl Check {
 
     pub(crate) fn hold(&self, held: Held, entry: &mut QueueEntry) -> (&'static str, serde_json::Value) {
         let runner = self.runner.name;
-        let (waiting, kind, data) = match held {
+        let (waiting, kind, mut data) = match held {
             Held::Stopped => (
                 "checks stopped with drover, starting over".into(),
                 "checks-stopped",
@@ -522,14 +499,8 @@ impl Check {
             Held::Outdated(now) => ("the PR changed during its check".into(), STALE, self.stale(&now)),
             Held::NotRun(why) => {
                 let now = Store::now_ts();
-                let skips = &mut entry.workflow.runner_skips;
-                skips.retain(|s| s.head == self.head && s.until > now && s.runner != runner);
-                skips.push(RunnerSkip {
-                    runner,
-                    head: self.head.clone(),
-                    until: now.saturating_add(SKIP_SECS),
-                    why: why.clone(),
-                });
+                let skip = RunnerSkip::new(runner, &self.head, now.saturating_add(SKIP_SECS), why.clone());
+                skip.note(&mut entry.workflow.runner_skips, now);
                 (
                     format!("{FELL_BACK}{}` could not finish: {why}", runner.as_str()),
                     "checks-fallback",
@@ -544,7 +515,6 @@ impl Check {
         };
         entry.waiting = Some(self.retry_wait(waiting));
         entry.updated_at = Store::now_ts();
-        let mut data = data;
         if let Some(map) = data.as_object_mut() {
             map.insert("pr".into(), json!(self.pr));
             map.insert("head_sha".into(), json!(self.head));

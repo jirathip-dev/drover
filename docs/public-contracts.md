@@ -320,6 +320,8 @@ Default: none, so the part applies its rules to no measured rows.
 - A process that left the group can hold the output open after the command ended. The stop and the time limit end that
   wait too. Drover does not end such a process, but it closes its own end of both output pipes, so nothing more is read
   or kept in memory, and the next write of that process fails.
+- `run_last_lines` is for a program whose output only explains its exit code. Its stdout is discarded and its stderr is
+  read to the end, but no more than the last `keep` bytes stay in memory. A line whose start was dropped is dropped whole.
 - `call_until` runs `work` on a thread of its own and stops waiting for it at a stop or at the time limit. A thread cannot
   be ended from outside: work given up on goes on until it ends by itself, and its result is dropped. Such work must
   only read and hold no lock.

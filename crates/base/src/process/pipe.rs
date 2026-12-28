@@ -13,17 +13,17 @@ pub(super) struct Pipe {
 }
 
 impl Pipe {
-    pub(super) fn drain<R: Read + AsFd + Send + 'static>(pipe: Option<R>) -> Self {
+    pub(super) fn drain<R: Read + AsFd + Send + 'static>(pipe: Option<R>, keep: Option<usize>) -> Self {
         let (tx, read) = mpsc::channel();
         let wanted = Arc::new(());
         let reader = Arc::downgrade(&wanted);
-        std::thread::spawn(move || drop(tx.send(read_while(&reader, pipe))));
+        std::thread::spawn(move || drop(tx.send(read_while(&reader, pipe, keep))));
         Self { read, _wanted: wanted }
     }
 }
 
-pub(super) fn read_while<R: Read + AsFd>(wanted: &Weak<()>, pipe: Option<R>) -> Result<Vec<u8>> {
-    let mut all = Vec::new();
+pub(super) fn read_while<R: Read + AsFd>(wanted: &Weak<()>, pipe: Option<R>, keep: Option<usize>) -> Result<Vec<u8>> {
+    let (mut all, mut mid_line) = (Vec::new(), false);
     let Some(mut pipe) = pipe else {
         return Ok(all);
     };
@@ -34,10 +34,23 @@ pub(super) fn read_while<R: Read + AsFd>(wanted: &Weak<()>, pipe: Option<R>) -> 
         }
         match pipe.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => all.extend(chunk.iter().take(n)),
+            Ok(n) => {
+                all.extend(chunk.iter().take(n));
+                let over = keep.map_or(0, |keep| all.len().saturating_sub(keep));
+                if let Some(last) = all.drain(..over).next_back() {
+                    mid_line = last != b'\n';
+                }
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+    }
+    if mid_line {
+        let partial = all
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(all.len(), |end| end.saturating_add(1));
+        all.drain(..partial);
     }
     Ok(all)
 }

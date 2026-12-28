@@ -32,6 +32,7 @@ const RECEIPT: &str = "target/gatekeeper/drover-run.json";
 const STATUS: &str = "target/gatekeeper/drover-runner.status";
 const BODY_ENV: &str = "DROVER_PR_BODY";
 const HYGIENE: &str = "core/hygiene";
+const NO_OUTCOME: &str = "the runner left no outcome";
 
 const SCRIPT: &str = r#"set -u
 head=$1 base=$2 run=$3 check=$4 out=target/gatekeeper
@@ -71,6 +72,7 @@ pub enum Finished {
 }
 
 pub struct Request<'a> {
+    pub repo: &'a str,
     pub cwd: &'a Path,
     pub head: &'a str,
     pub body: &'a str,
@@ -260,11 +262,11 @@ fn ran_on(status: &str) -> Result<(String, i64)> {
             .split_whitespace()
             .find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
     };
-    let outcome = fact("outcome").context("`runners` left no outcome")?;
+    let outcome = fact("outcome").context(NO_OUTCOME)?;
     let said = if why.trim().is_empty() { outcome } else { why.trim() };
     ensure!(outcome == "ran", "{said}");
-    let machine = fact("machine").context("`runners` named no machine")?;
-    ensure!(machine != "local", "`runners` used this host");
+    let machine = fact("machine").context("the runner named no machine")?;
+    ensure!(machine != "local", "the runner used this host");
     Ok((machine.into(), fact("exit").context("no exit code")?.parse()?))
 }
 
@@ -356,9 +358,9 @@ impl Remote<'_> {
             left: if red { Vec::new() } else { left.collect() },
         };
         Ok(if red {
-            Finished::Red(tail, judged.failed, Some(pass))
+            Finished::Red(tail, judged.failed, Some(scrubbed(pass, self.cfg)))
         } else {
-            Finished::Passed(pass, tail, self.clock)
+            Finished::Passed(scrubbed(pass, self.cfg), tail, self.clock)
         })
     }
 
@@ -377,11 +379,17 @@ impl Remote<'_> {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let (stdin, script) = crate::heavy::commands::leased_shell("exec \"$@\"", self.slot)?;
-        let tag = self.runner.settings.tag.unwrap_or_default().as_str();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &script, "drover-check"])
             .arg(self.runner.settings.bin())
-            .args(["run", "--tag", tag, "--shared", "--status"])
+            .arg("run");
+        if self.runner.name.is_named() {
+            cmd.envs(&self.cfg.env).args(["--repo", c.repo]);
+        } else {
+            let tag = self.runner.settings.tag.unwrap_or_default().as_str();
+            cmd.args(["--tag", tag, "--shared"]);
+        }
+        cmd.arg("--status")
             .arg(&status)
             .arg("--dir")
             .arg(dir)
@@ -393,7 +401,7 @@ impl Remote<'_> {
             .env_remove(PRIVATE_NAMES_ENV)
             .current_dir(dir);
         let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;
-        let said = std::fs::read_to_string(&status).context("`runners` left no outcome")?;
+        let said = std::fs::read_to_string(&status).context(NO_OUTCOME)?;
         let (machine, exit) = ran_on(&said)?;
         let proof = read_json(&receipt, "receipt")?;
         ensure!(
@@ -410,6 +418,14 @@ impl Remote<'_> {
         let tail = crate::worktree::output_tail(&out);
         let tail = tail.replace(&*dir.to_string_lossy(), &c.cwd.to_string_lossy());
         Ok((judged, machine, tail))
+    }
+}
+
+/// The pass with the private names of `cfg` taken out of its machine id, which the adapter chose.
+pub fn scrubbed(pass: RemotePass, cfg: &RepoConfig) -> RemotePass {
+    RemotePass {
+        machine: cfg.scrub(&pass.machine),
+        ..pass
     }
 }
 
