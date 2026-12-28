@@ -218,7 +218,7 @@ remote checks, and the next start begins them again. The reasons behind this des
 ## Cloud lanes
 
 An impl lane can run its agent on a throwaway cloud VM instead of this host. [Shed](https://github.com/jirathip-dev/shed)
-(0.4.0 or later) makes the VM, signs the agent in without putting a login on it, copies the commits back into the issue's
+(0.5.0 or later) makes the VM, signs the agent in without putting a login on it, copies the commits back into the issue's
 worktree and deletes the VM. Drover only decides which lanes may go. It ships off, and turning it on is the owner's
 decision.
 
@@ -291,11 +291,11 @@ removes the lane:
 - **Only uncommitted work was lost** after the agent ended its turn: the PR opens as usual, and the drive reports the
   loss.
 
-Shed 0.4.0 can repeat an old "not copied" note after a later copy worked, and Drover cannot tell the two apart. So it
+Shed 0.5 can repeat an old "not copied" note after a later copy worked, and Drover cannot tell the two apart. So it
 waits at most `vm_ttl_mins` and 5 minutes from the lane's end, when the VM must be gone, and then asks you. To be asked on
 the next drive instead, run `shed rm <lane>`.
 
-Antigravity agents do not work on a VM yet (a limit in Shed 0.4.0). Why it is built this way is in
+Antigravity agents do not work on a VM yet (a limit in Shed 0.5). Why it is built this way is in
 [the decision record](architecture/cloud-lanes.md).
 
 ## Light checks in fix lanes

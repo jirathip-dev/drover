@@ -326,6 +326,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Shed 0.5.0 is now the oldest supported version, so update Shed before Drover. A message sent into a running turn with
+  `shed send --steer`, or a question of the agent, no longer makes Drover fail to read the lane's transcript, and a
+  prompt that Shed refuses no longer leaves the lane marked `working`. The bundled SQLite is now 3.55.0 (#435).
 - `bin` under `[check_runner.runners]` must be a command name, a full path or start with `~/`. Another relative path was
   looked up in the checkout of the PR, and is now refused (#483).
 - A manual `drover drive` records `checks-started` for a check of its own, as the daemon does, with the runners it left
