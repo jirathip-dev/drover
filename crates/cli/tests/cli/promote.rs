@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -107,7 +107,13 @@ fn setup(dir: &Path) -> Result<()> {
     fs::write(
         &gh,
         r#"#!/bin/sh
+host=$GH_HOST
+[ "$2" != --hostname ] || host=$3
+[ "$host" = github.com ] || { printf '%s\n' "$*" >> other-host; exit 2; }
 case "$4" in
+*/attempts/1/jobs*) IFS= read -r l < jobs; printf '%s\n' "$l" ;;
+*/annotations*) IFS= read -r l < notes; printf '%s\n' "$l" ;;
+*/check-runs/*) IFS= read -r l < check; printf '%s\n' "$l" ;;
 */ci.yml/runs*) IFS= read -r l < ci; printf '%s\n' "$l" ;;
 */nightly.yml/runs*) IFS= read -r l < nightly; printf '%s\n' "$l" ;;
 */compare/*) printf '{"merge_base_commit":{"sha":"%s"}}\n' "$TIP" ;;
@@ -127,6 +133,33 @@ fn run(sha: &str, file: &str, id: u64, conclusion: &str) -> Value {
     json!({"id":id,"status":"completed","conclusion":conclusion,"run_attempt":1,
         "head_sha":sha,"head_branch":"staging","repository":repo,"head_repository":repo,
         "path":format!(".github/workflows/{file}.yml"),"event":if file=="ci"{"push"}else{"schedule"}})
+}
+
+fn a_run_without_a_machine_says_so(dir: &Path, sha: &str, cli: &dyn Fn(&[&str]) -> Result<String>) -> Result<()> {
+    let job = |conclusion: &str| {
+        json!({"id":9,"run_id":4,"run_attempt":1,"head_sha":sha,"status":"completed","conclusion":conclusion,
+            "steps":[],"labels":["macos-latest"],"runner_id":0,"runner_name":""})
+    };
+    let check = json!({"id":9,"head_sha":sha,"status":"completed","conclusion":"cancelled",
+        "app":{"slug":"github-actions"},"output":{"annotations_count":1}});
+    let note = json!([{"path":".github","annotation_level":"failure",
+        "message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]);
+    fs::write(dir.join("check"), check.to_string())?;
+    fs::write(dir.join("notes"), note.to_string())?;
+    for (conclusion, told) in [("cancelled", true), ("failure", false)] {
+        fs::write(
+            dir.join("jobs"),
+            json!({"total_count":1,"jobs":[job(conclusion)]}).to_string(),
+        )?;
+        let report: Value = serde_json::from_str(&cli(&[])?)?;
+        assert!(!dir.join("other-host").exists(), "a request went to GH_HOST");
+        let nightly = report.pointer("/checks/nightly.yml").context("no nightly check")?;
+        assert_eq!(nightly.get("state"), Some(&json!("failed")), "{report}");
+        let reason = nightly.get("reason").and_then(Value::as_str).unwrap_or_default();
+        assert_eq!(reason.contains("GitHub had no machine"), told, "{conclusion}: {report}");
+        assert_eq!(report.pointer("/checks/ci.yml/reason"), Some(&Value::Null));
+    }
+    Ok(())
 }
 
 fn rejects_unscanned_or_wrong_branch_mirrors(dir: &Path, cli: &dyn Fn(&[&str]) -> Result<String>) -> Result<()> {
@@ -159,6 +192,7 @@ fn a_failed_tip_keeps_the_older_release_and_requests_are_pinned_once() -> Result
                 .env("PATH", &path_env)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GH_HOST", "ghe.example.com")
                 .env("TIP", &tip)
                 .args(["--config", "config.toml", "promote", "demo"])
                 .args(args),
@@ -174,6 +208,7 @@ fn a_failed_tip_keeps_the_older_release_and_requests_are_pinned_once() -> Result
     let report: Value = serde_json::from_str(&cli(&[])?)?;
     assert_eq!(report.get("candidate"), Some(&json!(older)));
     assert_eq!(report.get("newer_waiting"), Some(&json!(1)));
+    a_run_without_a_machine_says_so(dir, &tip, &cli)?;
     rejects_unscanned_or_wrong_branch_mirrors(dir, &cli)?;
     mirror(dir, "*", true)?;
     let wildcard: Value = serde_json::from_str(&cli(&[])?)?;

@@ -3,6 +3,7 @@ mod bundle;
 mod heavy;
 mod invariants;
 mod mirror_intake;
+mod mirror_watch;
 mod needs_you;
 mod pause;
 mod promote;

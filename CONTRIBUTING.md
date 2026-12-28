@@ -27,6 +27,18 @@ drover's own law gates in `.gatekeeper/gates/` (the Kani proofs of `crates/laws`
 
 For a quick loop on one crate, `cargo nextest run -p drover-core <filter>`.
 
+## The nightly run on GitHub
+
+`.github/workflows/nightly.yml` runs the gates that only run at night, on Linux and on a Mac: the deep Kani proofs
+every day, and the mutation gate `rust/mutants` on Sundays (UTC). `rust/mutants` runs in the Linux half only, because
+GitHub's Mac cannot finish it within `cap_secs`. The files under `[rust.mutants]` in `.gatekeeper/config.toml` hold no
+code for one system or one processor only, so Linux on x86-64 gives the same answer as the ARM Mac. A test in `ci/tests`
+keeps it so.
+
+Every action in `.github/workflows` is pinned to a full commit, with its version in a comment. A test in `ci/tests`
+refuses a branch or a tag. It also refuses YAML it cannot read, so write workflows in plain block style: no `{ ... }`
+mappings, quoted keys, tags or anchors.
+
 ## Pull requests
 
 - Only when invited (see above). Open the PR against `staging`; `main` is reached by promotion.

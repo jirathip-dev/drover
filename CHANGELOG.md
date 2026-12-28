@@ -148,6 +148,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `drover promote` gives the `reason` when a run failed only because GitHub had no machine for a job. Such a run still
+  does not count. See [tested snapshots](docs/commands.md#tested-snapshots) (#487).
+- `drover mirror-watch` always asks github.com, also when `GH_HOST` names another server. Before, it could read the runs
+  of another repository there and file a false bug (#487).
 - A fetch in one lane no longer deletes `origin/<integration>` for every worktree of the repo when the host's Git config
   has `fetch.prune=true` or `remote.origin.prune=true`. Drover turns both off and sets a fetch refspec in its own clone,
   also in clones it already has, so `git fetch origin staging` in a lane now updates `origin/staging`. A clone that can't

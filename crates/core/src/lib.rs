@@ -1879,10 +1879,10 @@ mod tests {
                 c.push(args.to_vec());
             }
             let joined = args.join(" ");
-            if joined.starts_with("run list") {
+            if joined.starts_with("run list -R github.com/o/r ") {
                 return self.run_list(args);
             }
-            if joined.starts_with("workflow list") {
+            if joined.starts_with("workflow list -R github.com/o/r ") {
                 return Ok(self.workflow_list());
             }
             let tag = args.get(2).cloned().unwrap_or_default();

@@ -218,7 +218,9 @@ workflow file, never the name the run gives itself.
 `drover promote REPO` reads the local Anvil forge and GitHub Actions. It reports the latest fully
 green first-parent staging commit ahead of main, the count of newer commits waiting, and check
 states and run IDs for the requested SHA (default staging tip). A red tip leaves an older green
-candidate available. Review failed run IDs with mirror-watch. No queue drain is needed.
+candidate available. Review failed run IDs with mirror-watch. No queue drain is needed. A `failed` check has a
+`reason` when GitHub had no machine for one of its jobs and no other job failed. The run still does not count: rerun
+its failed jobs on GitHub.
 
 Install the matching Anvil protection hook first. The trusted operator opts in by placing
 `promotion.json` inside the bare repo. This also enables the Anvil main guard. Example policy

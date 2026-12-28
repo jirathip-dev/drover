@@ -1,6 +1,7 @@
 use super::DroverService;
 use crate::config::Config;
 use crate::db::Store;
+use crate::disk::usage::{disk_usage, DiskUsage};
 use crate::model::{AskRecord, IssueStage};
 use crate::push::apns::{
     covers, plan, Alert, ApnsToken, Counters, Event, Outcome, Push, Relay, Step, TokenFilter, TokenKind, ENDED,
@@ -11,6 +12,7 @@ use crate::shed::LaneRunner;
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +33,7 @@ struct Queue {
 pub(super) struct Pusher {
     store: Arc<Mutex<Store>>,
     lanes: Arc<dyn LaneRunner>,
+    disk: fn(&Path) -> Option<DiskUsage>,
     queue: Mutex<Queue>,
     changed: Condvar,
 }
@@ -49,6 +52,7 @@ impl Pusher {
         Self {
             store,
             lanes,
+            disk: disk_usage,
             queue: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -216,12 +220,11 @@ impl Pusher {
             }
             queue.lanes
         };
-        let disk = crate::disk::usage::disk_usage(&cfg.work_dir);
         Ok(Counters {
             open_asks: count(open_asks),
             active_lanes,
             checking: count(checking),
-            disk_free_gb: disk.map_or(0, |d| d.available_bytes >> 30),
+            disk_free_gb: (self.disk)(&cfg.work_dir).map_or(0, |d| d.available_bytes >> 30),
             alerts: count(alerts),
         })
     }
@@ -342,6 +345,12 @@ fn active_warnings(cfg: &Config, rows: &[(String, String)]) -> usize {
 }
 
 impl DroverService {
+    #[cfg(test)]
+    pub(crate) fn with_push_disk_for_test(mut self, disk: fn(&Path) -> Option<DiskUsage>) -> Self {
+        Arc::get_mut(&mut self.apns).unwrap().disk = disk;
+        self
+    }
+
     /// Whether iOS pushes can go out: `[push.apns]` is on and its identity key loads.
     pub fn apns_ready(&self) -> Result<bool> {
         Ok(Relay::open(&self.read_cfg()?.push.apns).is_ok_and(|r| r.is_some()))

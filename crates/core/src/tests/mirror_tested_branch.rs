@@ -11,11 +11,11 @@ struct Runs(Vec<Value>);
 impl GhRunner for Runs {
     fn gh(&self, args: &[String]) -> Result<String> {
         let cmd = args.join(" ");
-        if cmd == "api repos/o/r/actions/runs/20/attempts/1/jobs?per_page=100" {
+        if cmd == "api --hostname github.com repos/o/r/actions/runs/20/attempts/1/jobs?per_page=100" {
             bail!("no evidence of a runner shortage");
         }
         assert!(
-            cmd.starts_with("run list ") && cmd.contains("--workflow nightly.yml"),
+            cmd.starts_with("run list -R github.com/o/r ") && cmd.contains("--workflow nightly.yml"),
             "{cmd}"
         );
         let listed = |run: &&Value| {

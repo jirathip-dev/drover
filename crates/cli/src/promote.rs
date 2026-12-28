@@ -1,5 +1,6 @@
 use super::{print_json, Config, ProviderKind};
 use anyhow::{ensure, Context, Result};
+use drover_core::mirror_watch::{capacity::only_lacked_machines, GhCli};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -7,7 +8,7 @@ use std::{
     fs,
     path::Path,
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(clap::Args)]
@@ -110,6 +111,17 @@ impl Run {
             } else {
                 branch == Some("staging") && self.event == "push"
             }
+    }
+
+    fn failure_reason(&self, slug: &str) -> Option<&'static str> {
+        let gh = GhCli {
+            timeout: Duration::from_secs(30),
+            upload_timeout: Duration::from_secs(30),
+        };
+        (self.state() == "failed"
+            && self.conclusion.as_deref() == Some("failure")
+            && only_lacked_machines(&gh, slug, self.id, self.attempt, &self.head_sha))
+        .then_some("GitHub had no machine for a job, and no check failed: rerun the failed jobs")
     }
 
     fn state(&self) -> &str {
@@ -348,7 +360,7 @@ pub fn run(cfg: &Config, args: &Args) -> Result<()> {
             let run = history.get(file).and_then(|h| h.get(target));
             (
                 file,
-                json!({"state":run.map_or("missing",Run::state),"run":run.map(|r|r.id)}),
+                json!({"state":run.map_or("missing",Run::state),"run":run.map(|r|r.id),"reason":run.and_then(|r|r.failure_reason(&policy.github))}),
             )
         })
         .collect();
