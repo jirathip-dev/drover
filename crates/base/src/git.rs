@@ -1,14 +1,23 @@
 use crate::config::{ProviderKind, RepoConfig};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
+    finished(dir, args, Command::output)
+}
+
+pub fn run_until(dir: &Path, args: &[&str], limit: Duration, stop: &dyn Fn() -> bool) -> Result<()> {
+    let run = |cmd: &mut Command| crate::process::run_until(cmd, limit, Stdio::null(), stop);
+    finished(dir, args, run).map(drop)
+}
+
+fn finished<E>(dir: &Path, args: &[&str], run: impl FnOnce(&mut Command) -> Result<Output, E>) -> Result<Vec<u8>>
+where
+    Result<Output, E>: Context<Output, E>,
+{
+    let out = run(Command::new("git").arg("-C").arg(dir).args(args))
         .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
     if !out.status.success() {
         bail!(
@@ -53,12 +62,32 @@ pub fn git_command(cfg: &RepoConfig) -> Result<Command> {
 }
 
 pub fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
+    authed(cfg, args, cwd, |cmd| Ok(cmd.stdin(stdin).output()?))
+}
+
+pub fn git_until(
+    cfg: &RepoConfig,
+    args: &[&str],
+    cwd: &Path,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<String> {
+    let run = |cmd: &mut Command| crate::process::run_until(cmd, limit, Stdio::null(), stop);
+    authed(cfg, args, Some(cwd), run)
+}
+
+fn authed(
+    cfg: &RepoConfig,
+    args: &[&str],
+    cwd: Option<&Path>,
+    run: impl FnOnce(&mut Command) -> Result<Output>,
+) -> Result<String> {
     let mut cmd = git_command(cfg)?;
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd.stdin(stdin).output().context("running git")?;
+    let out = run(&mut cmd).context("running git")?;
     if !out.status.success() {
         return Err(anyhow!(
             "git {} failed ({}): {}",

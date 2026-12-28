@@ -312,6 +312,9 @@ fn git_worktree_manager_reads_the_real_checkout_and_compares_heads_with_integrat
     assert_eq!(wm.is_dirty(&cfg, &wt)?, Some(false));
     std::fs::write(wt.join("a.txt"), "edited\n")?;
     assert_eq!(wm.is_dirty(&cfg, &wt)?, Some(true));
+    let checkout = wm.checkout_within(&cfg, &wt, &crate::worktree::Bounds::default())?;
+    assert_eq!((checkout.head.as_ref(), checkout.dirty), (Some(&head), Some(true)));
+    assert_eq!(checkout.branch.as_deref(), Some("drover/issue-4"));
 
     assert!(wm.conflicts_with_integration("demo", &cfg, &head)?);
     assert!(!wm.conflicts_with_integration("demo", &cfg, &law)?);
@@ -321,9 +324,9 @@ fn git_worktree_manager_reads_the_real_checkout_and_compares_heads_with_integrat
     assert_eq!(added, Some(strings(&["L1"])));
 
     assert!(wm.batch_tree().is_some());
-    let limit = Some(std::time::Duration::from_secs(60));
+    let limit = crate::worktree::Bounds::within(Some(std::time::Duration::from_secs(60)));
     for (cmd, passed) in [("printf limited", true), ("printf limited; exit 1", false)] {
-        let (ok, out) = wm.run_checks_limited(&wt, cmd, &BTreeMap::new(), None, limit)?;
+        let (ok, out) = wm.run_checks_limited(&wt, cmd, &BTreeMap::new(), None, &limit)?;
         assert_eq!((ok, out.trim()), (passed, "limited"));
     }
     drop(std::fs::remove_dir_all(&tmp));

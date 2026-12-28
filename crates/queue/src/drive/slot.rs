@@ -1,4 +1,4 @@
-use super::checks::{Reservation, Watch};
+use super::checks::{HeadWatch, Reservation, Watch, LOOK_EVERY};
 use crate::config::runners::{RunnerName, MAX_RUNNING};
 use crate::lockfile::{self, LockGuard};
 use crate::model::RunningCheck;
@@ -8,6 +8,7 @@ use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 pub type Place = (RunnerName, usize);
 
@@ -17,6 +18,7 @@ pub struct Slot {
     retried: Mutex<HashMap<String, u64>>,
     pub shutting_down: AtomicBool,
     pub idle: Condvar,
+    pub look_every: Duration,
 }
 
 impl Slot {
@@ -27,6 +29,7 @@ impl Slot {
             retried: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             idle: Condvar::new(),
+            look_every: LOOK_EVERY,
         }
     }
 
@@ -130,10 +133,11 @@ pub struct Claimed {
 }
 
 impl Claimed {
-    pub fn watch<'a>(&'a self, stop: &'a dyn Fn() -> bool) -> Watch<'a> {
+    pub fn watch<'a>(&'a self, stop: &'a dyn Fn() -> bool, outdated: Option<&'a HeadWatch>) -> Watch<'a> {
         Watch {
             slot: self.file.as_ref().map(LockGuard::file),
             stop,
+            outdated,
         }
     }
 }

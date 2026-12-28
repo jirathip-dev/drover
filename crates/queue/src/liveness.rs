@@ -1,7 +1,7 @@
 use crate::cloud::close::Closing;
 use crate::config::RepoConfig;
 use crate::db::{LaneWatch, PendingDriveAsk, StoreAccess};
-use crate::drive::DriveReport;
+use crate::drive::{file_har_findings_for_drive, scrub_verify_hars, DriveReport, HarFindings};
 use crate::model::{AccountInfo, AskRecord, LaneInfo, QueueEntry, StallRetry, PARK_OPTION};
 use crate::shed::{close_paused_lane, provider_of, LaneRunner};
 use anyhow::Result;
@@ -107,29 +107,29 @@ impl Watch<'_> {
         u64::try_from(self.now).unwrap_or(0)
     }
 
-    fn harvest_verify_if_needed(
-        &self,
-        entry: &QueueEntry,
-        lane: &LaneInfo,
-        report: &mut DriveReport,
-        opened_asks: &mut Vec<AskRecord>,
-    ) {
+    fn scrub_captures(&self, entry: &QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> HarFindings {
         if (entry.stage == crate::model::IssueStage::Verify
             || lane.role.as_deref() == Some("verify")
             || lane.name.ends_with("-verify"))
             && !lane.cwd.is_empty()
         {
-            crate::drive::harvest_verify_hars(
-                self.repo_name,
-                self.cfg,
-                self.store,
-                self.host,
-                std::path::Path::new(&lane.cwd),
-                self.actor,
-                report,
-                opened_asks,
-            );
+            scrub_verify_hars(self.repo_name, std::path::Path::new(&lane.cwd), report)
+        } else {
+            Vec::new()
         }
+    }
+
+    fn file_findings(&self, hars: &HarFindings, report: &mut DriveReport, opened_asks: &mut Vec<AskRecord>) {
+        file_har_findings_for_drive(
+            self.repo_name,
+            self.cfg,
+            self.store,
+            self.host,
+            hars,
+            self.actor,
+            report,
+            opened_asks,
+        );
     }
 
     fn close(
@@ -159,12 +159,15 @@ impl Watch<'_> {
         report: &mut DriveReport,
         opened_asks: &mut Vec<AskRecord>,
     ) -> Result<()> {
-        self.harvest_verify_if_needed(entry, lane, report, opened_asks);
+        let hars = self.scrub_captures(entry, lane, report);
         entry.yield_to_claim();
         entry.lane = None;
         entry.waiting = None;
         entry.updated_at = self.now;
-        self.store.with(|s| s.queue_save_drive(entry)).map(|_| ())
+        if self.store.with(|s| s.queue_save_drive(entry))? {
+            self.file_findings(&hars, report, opened_asks);
+        }
+        Ok(())
     }
 
     fn rotate(
@@ -235,7 +238,7 @@ impl Watch<'_> {
         opened_asks: &mut Vec<AskRecord>,
     ) -> Result<()> {
         let (issue, repo) = (entry.issue, self.repo_name);
-        self.harvest_verify_if_needed(entry, lane, report, opened_asks);
+        let hars = self.scrub_captures(entry, lane, report);
         entry.lane = None;
         entry.updated_at = self.now;
         let prompt = format!(
@@ -261,6 +264,7 @@ impl Watch<'_> {
                 "{repo}#{issue}: lane {} stalled after {respawns} respawn(s), escalated ask",
                 lane.name
             ));
+            self.file_findings(&hars, report, opened_asks);
         }
         Ok(())
     }

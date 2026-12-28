@@ -18,8 +18,19 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
    rules. The first run is over by then, so one check never runs in two places. A PR that is owed a recheck after a
    fix keeps it through a fallback.
 3. **The report decides, not the exit code.** A pass needs a receipt for this run and commit, a report from the pinned
-   Gatekeeper version, and a row for every gate that `gatekeeper list` plans. Anything else is an infrastructure error:
-   no pass, no failure, no fix round.
+   Gatekeeper version, and a row for every shard of every gate that `gatekeeper list` plans. Anything else is an
+   infrastructure error: no pass, no failure, no fix round. A repeat after a failure runs only the failed gates, on one
+   machine and with a new time limit (drover#440). If a failed gate is in a leg with `after`, or in a leg that another
+   one runs after, the whole check runs again, so no gate keeps a pass against old output. A repeat has a receipt of its
+   own. Each of its gates runs alone and needs its own report with one verdict per planned shard, from the planned leg,
+   that agrees with its own exit code. Gatekeeper names the only shard of a gate that runs alone `1/1`, also when its
+   leg has more shards; every other report must have exactly the planned legs and shards. One failed shard fails the
+   gate, and a missing shard is no verdict. The other gates keep their pass from the first report, which was for the
+   same commit, base and PR body. A row with more than one outcome, or whose outcome lacks the details that Gatekeeper
+   writes with it (such as `slow` for a pass), is no verdict. Gates that a remote run left for this host are repeated
+   here as those gates only, never as the whole check. If this host cannot plan them, none of them runs, since their
+   order is unknown; that counts as a failed run. If no gate is left, only the ratchet part runs here, without a call to
+   Gatekeeper.
 4. **`core/hygiene` runs here, first.** It needs the private names, so it cannot run remotely. Its remote row always
    fails for want of the names and is ignored.
 5. **Only the PR and its base are sent, after a scan.** `runners` pushes `HEAD` and every `origin/*` branch it finds,

@@ -1,5 +1,5 @@
 use super::report::{HousekeepReport, StopReason};
-use super::{disposable, issue_number, only_ignored, real_dir, registration, relative, Inventory};
+use super::{disposable, issue_number, merged, only_ignored, real_dir, registration, relative, Held, Inventory};
 use crate::git;
 use crate::shed::HeldWorktree;
 use std::fs;
@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const PREFIX: &str = ".drover-evicted-";
-const CARGO_DIRS: [&str; 5] = [".fingerprint", "incremental", "deps", "build", "examples"];
-const BUILDING: &str = "a Cargo build or an unreadable target directory";
-const STUCK: &str = "could not be moved aside";
+pub(super) const CARGO_DIRS: [&str; 5] = [".fingerprint", "incremental", "deps", "build", "examples"];
+pub(super) const BUILDING: &str = "a Cargo build or an unreadable target directory";
+pub(super) const STUCK: &str = "could not be moved aside";
+pub(super) const UNVERIFIED: &str = "recent or unverified build output";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eviction {
@@ -19,6 +20,7 @@ pub enum Eviction {
     Har(u64),
     Subagent,
     Output(PathBuf),
+    Merged(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +31,7 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    fn held(why: &str) -> Self {
+    pub(super) fn held(why: &str) -> Self {
         Self::Held(why.into())
     }
 }
@@ -47,6 +49,8 @@ pub struct Trash {
     root: PathBuf,
     dir: Option<PathBuf>,
     taken: usize,
+    pub(super) moved: Vec<PathBuf>,
+    locks: Option<Held>,
 }
 
 impl Trash {
@@ -55,6 +59,8 @@ impl Trash {
             root: root.to_path_buf(),
             dir: None,
             taken: 0,
+            moved: Vec::new(),
+            locks: None,
         }
     }
 
@@ -66,8 +72,24 @@ impl Trash {
         Some(self.dir.as_ref()?.join(self.taken.to_string()))
     }
 
-    fn take(&mut self, path: &Path) -> bool {
-        self.slot().is_some_and(|slot| fs::rename(path, slot).is_ok())
+    pub(super) fn take(&mut self, path: &Path) -> bool {
+        let done = self.slot().is_some_and(|slot| fs::rename(path, slot).is_ok());
+        if done {
+            self.moved.push(path.to_path_buf());
+        }
+        done
+    }
+
+    pub(super) fn keep_locked(&mut self, locks: Held) {
+        self.locks = Some(locks);
+    }
+
+    pub(super) fn empty(&mut self) -> u64 {
+        let Some(dir) = self.dir.take() else { return 0 };
+        let held = crate::disk::usage::freeable_bytes(&dir);
+        drop(fs::remove_dir_all(&dir));
+        self.locks = None;
+        held.saturating_sub(crate::disk::usage::freeable_bytes(&dir))
     }
 }
 
@@ -89,7 +111,7 @@ pub fn sweep_leftovers(root: &Path) {
     }
 }
 
-fn har_sibling(wt: &Path) -> Option<PathBuf> {
+pub(super) fn har_sibling(wt: &Path) -> Option<PathBuf> {
     let har = crate::har::default_har_dir(wt);
     (crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har)).then_some(har)
 }
@@ -101,7 +123,7 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     entries.flatten().map(|e| e.path()).filter(|p| real_dir(p)).collect()
 }
 
-fn cargo_dirs(profile: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+pub(super) fn cargo_dirs(profile: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     CARGO_DIRS
         .iter()
         .map(|name| profile.join(name))
@@ -137,7 +159,8 @@ impl Candidate {
         match &self.kind {
             Eviction::Output(profile) => cargo_dirs(profile)
                 .any(|dir| crate::disk::usage::has_recent_mtime(&dir, now, super::IDLE.as_secs()) != Some(false))
-                .then(|| "recent build output".into()),
+                .then(|| "recent build output".into())
+                .or_else(|| inventory.output_hold(&self.base, &self.path)),
             _ => inventory.hold(&self.base, &self.path),
         }
     }
@@ -152,21 +175,30 @@ impl Candidate {
         crate::disk::usage::dir_size_bytes(&self.path).saturating_add(har)
     }
 
+    /// Move a candidate that belongs to no merged issue aside, under its Cargo locks.
     pub fn discard(&self, trash: &mut Trash) -> Verdict {
+        self.discard_owned(false, trash)
+    }
+
+    pub(super) fn discard_owned(&self, merged: bool, trash: &mut Trash) -> Verdict {
         match &self.kind {
             Eviction::Har(_) if !crate::har::is_verified_issue_har_dir(&self.path) => {
                 Verdict::held("unverified capture directory")
             }
             Eviction::Har(_) if trash.take(&self.path) => Verdict::Removed,
             Eviction::Har(_) => Verdict::held(STUCK),
-            Eviction::Output(profile) => self.discard_output(profile, trash),
-            Eviction::Budget | Eviction::Job | Eviction::Orphan(_) | Eviction::Subagent => self.discard_checkout(trash),
+            Eviction::Output(profile) => self.discard_output(profile, merged, trash),
+            Eviction::Merged(profiles) => merged::discard(self, profiles, trash),
+            Eviction::Budget | Eviction::Job | Eviction::Orphan(_) | Eviction::Subagent => {
+                self.discard_checkout(merged, trash)
+            }
         }
     }
 
-    fn discard_checkout(&self, trash: &mut Trash) -> Verdict {
-        let Some(_locks) = super::checkout_locks(&self.path) else {
-            return Verdict::held(BUILDING);
+    fn discard_checkout(&self, merged: bool, trash: &mut Trash) -> Verdict {
+        let _locks = match claim(&self.path, merged) {
+            Ok(locks) => locks,
+            Err(why) => return Verdict::held(why),
         };
         let har = har_sibling(&self.path);
         let moved = trash.slot().filter(|slot| {
@@ -184,23 +216,30 @@ impl Candidate {
         Verdict::Removed
     }
 
-    fn discard_output(&self, profile: &Path, trash: &mut Trash) -> Verdict {
-        if let Some(why) = registration(&self.base, &self.path) {
-            return Verdict::Held(why);
-        }
-        let Some(locks) = super::checkout_locks(&self.path) else {
-            return Verdict::held(BUILDING);
-        };
-        let now = SystemTime::now();
-        let safe = locks.verify(&profile.join(".cargo-lock")).is_some()
+    pub(super) fn idle_profile(&self, profile: &Path, locks: &Held, trash: &Trash, now: SystemTime) -> bool {
+        locks.verify(&profile.join(".cargo-lock")).is_some()
             && profile.starts_with(&self.path)
             && profile.ancestors().take_while(|p| *p != self.path).all(real_dir)
             && trash.root.symlink_metadata().is_ok_and(|volume| {
-                cargo_dirs(profile).all(|dir| dir.symlink_metadata().is_ok_and(|meta| disposable(&meta, &volume, now)))
+                cargo_dirs(profile).all(|dir| {
+                    dir.symlink_metadata().is_ok_and(|meta| disposable(&meta, &volume, now))
+                        && crate::disk::usage::has_recent_mtime(&dir, now, super::IDLE.as_secs()) == Some(false)
+                })
             })
-            && only_ignored(&self.path, profile).is_some();
+    }
+
+    fn discard_output(&self, profile: &Path, merged: bool, trash: &mut Trash) -> Verdict {
+        if let Some(why) = registration(&self.base, &self.path) {
+            return Verdict::Held(why);
+        }
+        let locks = match claim(&self.path, merged) {
+            Ok(locks) => locks,
+            Err(why) => return Verdict::held(why),
+        };
+        let safe =
+            self.idle_profile(profile, &locks, trash, SystemTime::now()) && only_ignored(&self.path, profile).is_some();
         if !safe {
-            return Verdict::held("recent or unverified build output");
+            return Verdict::held(UNVERIFIED);
         }
         let mut moved = 0_usize;
         for dir in cargo_dirs(profile) {
@@ -215,6 +254,14 @@ impl Candidate {
             Verdict::held(STUCK)
         }
     }
+}
+
+pub(super) fn claim(wt: &Path, merged: bool) -> Result<Held, &'static str> {
+    let locks = super::checkout_locks(wt).ok_or(BUILDING)?;
+    if merged && !super::targets::idle(wt, SystemTime::now()) {
+        return Err(UNVERIFIED);
+    }
+    Ok(locks)
 }
 
 pub struct Sweep<'a, 'e> {

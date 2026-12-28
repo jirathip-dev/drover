@@ -362,11 +362,11 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
                 },
             }
         }
-        Err(Refused::CiNotGreen) if facts.checks == CheckState::None => FlowAction::RunChecks {
+        Err(Refused::CiNotGreen) => FlowAction::RunChecks {
             pr_number: pr.number,
             head_sha: pr.head_sha.clone(),
         },
-        Err(Refused::CiNotGreen | Refused::NotOurRevert | Refused::RevertNotGreen) => FlowAction::Wait {
+        Err(Refused::NotOurRevert | Refused::RevertNotGreen) => FlowAction::Wait {
             reason: "checks not green".into(),
         },
     }

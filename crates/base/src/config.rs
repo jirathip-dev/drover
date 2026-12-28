@@ -1,8 +1,13 @@
+pub mod backup;
+mod bundle;
 pub mod cloud;
 pub mod labels;
 pub mod outbound;
+pub mod rounds;
 pub mod runners;
 
+pub use crate::config::backup::BackupConfig;
+pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
@@ -217,19 +222,6 @@ pub struct HostToolConfig {
     #[serde(default)]
     pub fleets: Vec<String>,
     pub hint: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BackupConfig {
-    pub bucket: String,
-    pub endpoint: String,
-    pub access_key_file: PathBuf,
-    pub secret_key_file: PathBuf,
-    pub ssec_key_file: PathBuf,
-    #[serde(default = "default_sync_interval")]
-    pub sync_interval: String,
-    #[serde(default)]
-    pub extra_dbs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -618,60 +610,6 @@ pub struct RemoteHostConfig {
     pub host_timeout_secs: u64,
 }
 
-/// Bundling small related issues into one issue and one PR.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BundleConfig {
-    /// Let the scheduled `triage` job bundle 2 to 5 queued issues of one area by itself (default: off).
-    #[serde(default)]
-    pub auto_bundle: bool,
-    /// Most changed lines a bundle's PR may have before it goes back to a fix round (default: 800; `0` disables).
-    #[serde(default = "default_bundle_max_lines")]
-    pub bundle_max_lines: usize,
-    /// Finished PRs waiting for a check or review at which no new bundle is filed (default: 3; `0` disables).
-    #[serde(default = "default_bundle_max_waiting")]
-    pub bundle_max_waiting: usize,
-    /// Words that keep an issue out of every bundle when its title or a label has them, such as `security`.
-    #[serde(default = "default_bundle_never")]
-    pub bundle_never: Vec<String>,
-}
-
-impl Default for BundleConfig {
-    fn default() -> Self {
-        Self {
-            auto_bundle: false,
-            bundle_max_lines: default_bundle_max_lines(),
-            bundle_max_waiting: default_bundle_max_waiting(),
-            bundle_never: default_bundle_never(),
-        }
-    }
-}
-
-fn default_bundle_max_lines() -> usize {
-    800
-}
-
-fn default_bundle_max_waiting() -> usize {
-    3
-}
-
-fn default_bundle_never() -> Vec<String> {
-    [
-        "security",
-        "vulnerability",
-        "cve",
-        "secret",
-        "secrets",
-        "production",
-        "prod",
-        "deploy",
-        "rollout",
-        "design first",
-        "plan first",
-    ]
-    .map(String::from)
-    .to_vec()
-}
-
 impl Default for RemoteHostConfig {
     fn default() -> Self {
         Self {
@@ -721,7 +659,7 @@ pub struct RepoConfig {
     #[serde(default = "default_cap")]
     pub max_in_flight: usize,
     /// Max fix rounds before escalating to an owner ask (default: 3).
-    #[serde(default = "default_max_rounds")]
+    #[serde(default = "rounds::default_max_rounds")]
     pub max_rounds: u32,
     /// Seconds a live lane may go without new output before drover nudges it once, then closes and respawns it (at most `max_rounds` times before an owner ask). `0` disables (default: 1200).
     #[serde(default = "default_stall_timeout_secs")]
@@ -747,6 +685,9 @@ pub struct RepoConfig {
     /// Hold review for shared files unless Git proves the earlier and later heads merge cleanly (default: on).
     #[serde(default = "default_true")]
     pub serialize_overlaps: bool,
+    /// Longest a PR that repeats a passed check, because `integration` moved, may hold later merges (default: 14400; `0` disables).
+    #[serde(default = "default_merge_turn_secs")]
+    pub merge_turn_secs: u64,
     /// Mark repo builds as heavy: its impl/fix lanes and check runs share the global `max_heavy_in_flight` slots.
     #[serde(default)]
     pub heavy: bool,
@@ -790,9 +731,6 @@ pub struct RepoConfig {
     pub nightly_cmd: Option<String>,
     #[serde(default = "default_flaky_retries")]
     pub ci_flaky_retries: u32,
-    /// Fix lanes of a Gatekeeper repo rerun the failed gates, the core gates and related tests, not the full check (default: off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub light_fix_checks: bool,
     #[serde(default)]
     pub job: BTreeMap<String, ScheduledJobConfig>,
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
@@ -843,6 +781,9 @@ pub struct RepoConfig {
     /// Issue bundling settings (flattened into `[repo.<name>]`).
     #[serde(flatten, default)]
     pub bundle: BundleConfig,
+    /// Review and fix round settings (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub rounds: rounds::RoundsConfig,
 }
 
 impl Default for RepoConfig {
@@ -860,7 +801,7 @@ impl Default for RepoConfig {
             resolve_timeout_secs: default_resolve_timeout_secs(),
             check_runners: Vec::new(),
             max_in_flight: default_cap(),
-            max_rounds: default_max_rounds(),
+            max_rounds: rounds::default_max_rounds(),
             stall_timeout_secs: default_stall_timeout_secs(),
             stuck_lane_secs: None,
             spike_timebox_secs: default_spike_timebox_secs(),
@@ -869,6 +810,7 @@ impl Default for RepoConfig {
             paused: false,
             update_before_review: true,
             serialize_overlaps: true,
+            merge_turn_secs: default_merge_turn_secs(),
             heavy: false,
             command_pool: None,
             fast_path_max_files: default_fast_path_max_files(),
@@ -886,7 +828,6 @@ impl Default for RepoConfig {
             local_nightly: false,
             nightly_cmd: None,
             ci_flaky_retries: default_flaky_retries(),
-            light_fix_checks: false,
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
             ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
@@ -905,6 +846,7 @@ impl Default for RepoConfig {
             auto_adopt_draft_authors: None,
             remote: RemoteHostConfig::default(),
             bundle: BundleConfig::default(),
+            rounds: rounds::RoundsConfig::default(),
         }
     }
 }
@@ -1441,8 +1383,8 @@ fn default_fast_path_max_bypasses() -> u32 {
     2
 }
 
-fn default_max_rounds() -> u32 {
-    3
+fn default_merge_turn_secs() -> u64 {
+    14_400
 }
 
 pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1200;
@@ -1529,10 +1471,6 @@ fn default_drive_lock_wait_ms() -> u64 {
 
 fn default_resolve_timeout_secs() -> u64 {
     300
-}
-
-fn default_sync_interval() -> String {
-    "1m".into()
 }
 
 fn default_job_kind() -> String {

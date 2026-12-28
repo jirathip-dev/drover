@@ -242,7 +242,8 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
         ));
     }
     if waiting.contains(crate::records::batch::MEMBER_WAIT) {
-        let kind = if waiting.contains(crate::drive::batch::RETRYING) {
+        let kind = if waiting.contains(crate::drive::batch::RETRYING) || waiting.contains(crate::drive::batch::MERGING)
+        {
             WaitKind::Other
         } else {
             WaitKind::ChecksPending

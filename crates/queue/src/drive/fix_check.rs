@@ -9,7 +9,7 @@ const FULL_CHECK_AFTER: u32 = 2;
 
 pub(super) struct Report {
     path: PathBuf,
-    fresh: bool,
+    pub(super) fresh: bool,
 }
 
 impl Report {
@@ -17,6 +17,10 @@ impl Report {
         let path = cwd.join(remote::REPORT);
         let fresh = remote::remove(&path).is_ok();
         Self { path, fresh }
+    }
+
+    pub(super) fn came_back(&self) -> bool {
+        self.fresh && self.path.is_file()
     }
 
     pub(super) fn failed_gates(&self, cfg: &RepoConfig) -> Vec<String> {
@@ -77,7 +81,7 @@ fn full_steps(integration: &str) -> String {
 }
 
 fn light_steps(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> Option<String> {
-    if !cfg.light_fix_checks {
+    if !cfg.rounds.light_fix_checks {
         return None;
     }
     let configured = RepoConventions::load(cwd).resolve_check_cmd(cfg.check_cmd.as_deref(), cwd)?;

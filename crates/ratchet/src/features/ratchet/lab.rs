@@ -1,23 +1,27 @@
 use super::check::Lab;
 use super::measure::{self, NetworkAb, Runner};
 use super::recipe::{self, Metric, Network, Resolved, Tree};
+use crate::process::{is_timeout, Stop};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod base;
+
 #[derive(Default)]
 pub struct ShellRunner {
     fixed_bugs: Option<BTreeSet<u64>>,
     lease: Option<std::fs::File>,
+    pub(super) stop: Option<Stop>,
 }
 
 impl ShellRunner {
     pub(crate) fn with_fixed_bugs(fixed_bugs: BTreeSet<u64>) -> Self {
         Self {
             fixed_bugs: Some(fixed_bugs),
-            lease: None,
+            ..Self::default()
         }
     }
 
@@ -34,9 +38,13 @@ impl ShellRunner {
     }
 
     pub fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration, env: &[(&str, &str)]) -> Result<String> {
+        crate::process::go_on(self.stop.as_deref())?;
         if env.is_empty() {
-            if let Some(result) = try_run_builtin_scanner(cwd, cmd, self.fixed_bugs.as_ref()) {
-                return result;
+            if let Some(scanner) = parse_builtin_scanner(cwd, cmd) {
+                let bugs = self.fixed_bugs.clone();
+                let scan = move || run_builtin_scanner(scanner, bugs.as_ref());
+                let ran = crate::process::call_until(budget, self.stop.as_deref(), scan);
+                return ran.map_err(|e| past_budget(e, cmd, budget));
             }
         }
         let (stdin, script) = crate::heavy::commands::leased_shell(cmd, self.lease.as_ref())?;
@@ -45,9 +53,10 @@ impl ShellRunner {
         if let Some(ref bugs) = self.fixed_bugs {
             command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
         }
-        let out = crate::process::run_group_stdout(&mut command, budget, stdin).map_err(|e| {
-            if crate::process::is_timeout(&e) {
-                anyhow!("measure `{cmd}` ran past its budget of {}s", budget.as_secs())
+        let ran = crate::process::run_group_stdout_until(&mut command, budget, stdin, self.stop.as_deref());
+        let out = ran.map_err(|e| {
+            if is_timeout(&e) {
+                past_budget(e, cmd, budget)
             } else {
                 e.context(format!("running measure `{cmd}` in {}", cwd.display()))
             }
@@ -56,6 +65,14 @@ impl ShellRunner {
             bail!("measure `{cmd}` failed ({})", out.status);
         }
         String::from_utf8(out.stdout).with_context(|| format!("measure `{cmd}`: its output is not UTF-8"))
+    }
+}
+
+fn past_budget(e: anyhow::Error, cmd: &str, budget: Duration) -> anyhow::Error {
+    if is_timeout(&e) {
+        anyhow!("measure `{cmd}` ran past its budget of {}s", budget.as_secs())
+    } else {
+        e
     }
 }
 
@@ -85,7 +102,7 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub fn drover_exe() -> String {
+pub(crate) fn drover_exe() -> String {
     std::env::current_exe().map_or_else(|_| "drover".into(), |p| p.display().to_string())
 }
 
@@ -282,8 +299,7 @@ pub struct GitLab {
     deadline: Instant,
     base: Option<String>,
     base_dir: Option<PathBuf>,
-    fixed_bugs: Option<BTreeSet<u64>>,
-    lease: Option<std::fs::File>,
+    runner: ShellRunner,
 }
 
 impl GitLab {
@@ -295,53 +311,28 @@ impl GitLab {
             deadline: Instant::now() + Duration::from_secs(total_minutes.saturating_mul(60)),
             base: None,
             base_dir: None,
-            fixed_bugs: None,
-            lease: None,
+            runner: ShellRunner::default(),
         }
-    }
-
-    fn shared_lease(&self) -> Result<Option<std::fs::File>> {
-        Ok(self.lease.as_ref().map(std::fs::File::try_clone).transpose()?)
     }
 
     #[must_use]
     pub fn with_fixed_bugs(mut self, fixed_bugs: BTreeSet<u64>) -> Self {
-        self.fixed_bugs = Some(fixed_bugs);
+        self.runner.fixed_bugs = Some(fixed_bugs);
         self
-    }
-
-    fn base_checkout(&mut self) -> Result<PathBuf> {
-        let sha = self.base_sha()?;
-        if let Some(dir) = &self.base_dir {
-            return Ok(dir.clone());
-        }
-        let name = self
-            .head
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().into_owned());
-        let dir = self.head.with_file_name(format!("{name}-ratchet-base"));
-        if dir.join(".git").exists() {
-            git(&dir, &["checkout", "--quiet", "--force", "--detach", &sha])?;
-            git(&dir, &["clean", "-fdq"])?;
-        } else {
-            let path = dir.display().to_string();
-            git(
-                &self.head,
-                &["worktree", "add", "--quiet", "--force", "--detach", &path, &sha],
-            )?;
-        }
-        self.base_dir = Some(dir.clone());
-        Ok(dir)
     }
 }
 
 impl Lab for GitLab {
     fn hold_lease(&mut self, lease: std::fs::File) {
-        self.lease = Some(lease);
+        self.runner.lease = Some(lease);
     }
 
     fn finish_by(&mut self, end: Instant) {
         self.deadline = self.deadline.min(end);
+    }
+
+    fn stop_when(&mut self, stop: Stop) {
+        self.runner.stop = Some(stop);
     }
 
     fn compare_with(&mut self, base: &str) -> Result<()> {
@@ -404,11 +395,7 @@ impl Lab for GitLab {
             max_secs: self.max_secs,
             left_secs: &left_secs,
         };
-        let runner = ShellRunner {
-            fixed_bugs: self.fixed_bugs.clone(),
-            lease: self.shared_lease()?,
-        };
-        measure::interleaved(&runner, &base, &self.head, metric, &drover_exe(), limits)
+        measure::interleaved(&self.runner, &base, &self.head, metric, &drover_exe(), limits)
     }
 
     fn law_list_change(&mut self) -> Result<Option<super::invariants::LawListChange>> {
@@ -426,15 +413,7 @@ impl Lab for GitLab {
             max_secs: self.max_secs,
             left_secs: &left_secs,
         };
-        measure::interleaved_network(
-            &ShellRunner::default().leased(self.shared_lease()?),
-            &base,
-            &self.head,
-            job,
-            net,
-            &drover_exe(),
-            limits,
-        )
+        measure::interleaved_network(&self.runner, &base, &self.head, job, net, &drover_exe(), limits)
     }
 }
 
@@ -487,11 +466,6 @@ enum BuiltinScanner {
         kind: String,
         lang: Option<recipe::Lang>,
     },
-}
-
-fn try_run_builtin_scanner(cwd: &Path, cmd: &str, fixed_bugs: Option<&BTreeSet<u64>>) -> Option<Result<String>> {
-    let scanner = parse_builtin_scanner(cwd, cmd)?;
-    Some(run_builtin_scanner(scanner, fixed_bugs))
 }
 
 fn strip_drover_prefix(cmd: &str) -> Option<&str> {
@@ -604,3 +578,6 @@ fn run_builtin_scanner(scanner: BuiltinScanner, fixed_bugs: Option<&BTreeSet<u64
     };
     Ok(format!("{count}\n"))
 }
+
+#[cfg(test)]
+mod tests;

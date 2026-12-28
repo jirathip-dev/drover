@@ -1,14 +1,9 @@
-#![allow(
-    clippy::print_stderr,
-    reason = "backup supervisor prints litestream backoff to stderr"
-)]
-
 use crate::config::{
-    expand_tilde, home_dir, Config, MirrorConfig, ProviderKind, RepoConfig, ScheduledJobConfig,
-    DEFAULT_STALL_TIMEOUT_SECS,
+    home_dir, Config, MirrorConfig, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
 };
 use crate::db::{JobHistory, Store, StoreAccess};
-use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash};
+use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash, Verdict};
+use crate::disk::recheck::claude_worktree_is_live;
 pub use crate::disk::report::HousekeepReport;
 pub use crate::disk::report::StopReason;
 use crate::disk::usage::{dir_size_bytes, disk_usage, has_recent_mtime, mtime_secs, DiskUsage};
@@ -19,22 +14,21 @@ use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, N
 use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled, LaneAccounts};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
-use crate::process::path_eq_or_inside;
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 pub use crate::shed::HeldWorktree;
 use crate::shed::{lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
-use crate::worktree::hold::{is_live_cwd, prune_git_worktrees, worktree_gitdir, worktree_hold};
+use crate::worktree::hold::{prune_git_worktrees, worktree_hold};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MirrorSyncResult {
@@ -161,8 +155,6 @@ fn push_branch(
     )))
 }
 
-pub(crate) const CLAUDE_WORKTREE_ACTIVE_GRACE_SECS: u64 = 3600;
-
 pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;
 
 pub(crate) const DISK_WARNING_THRESHOLD_PCT: u8 = 85;
@@ -186,49 +178,6 @@ pub(crate) fn claude_worktrees(base_clone: &Path) -> Vec<(String, PathBuf)> {
         .collect();
     out.sort();
     out
-}
-
-pub(crate) fn claude_worktree_is_live(
-    repo_path: &Path,
-    base_clone: &Path,
-    wt_path: &Path,
-    live_cwds: &[PathBuf],
-    now: SystemTime,
-) -> bool {
-    if is_live_cwd(live_cwds, wt_path) {
-        return true;
-    }
-    let claude_root = base_clone.join(".claude").join("worktrees");
-    let repo_has_live_parent = live_cwds
-        .iter()
-        .any(|cwd| path_eq_or_inside(cwd, repo_path) && !path_eq_or_inside(cwd, &claude_root));
-    if !repo_has_live_parent {
-        return false;
-    }
-    if has_recent_mtime(wt_path, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
-        return true;
-    }
-    if let Some(gitdir) = worktree_gitdir(wt_path) {
-        if gitdir.is_dir() && has_recent_mtime(&gitdir, now, CLAUDE_WORKTREE_ACTIVE_GRACE_SECS) != Some(false) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn remove_worktree_dir(base_clone: &Path, wt: &Path) -> bool {
-    if base_clone.exists() {
-        crate::git::ok(base_clone, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
-    }
-    if wt.exists() {
-        drop(std::fs::remove_dir_all(wt));
-    }
-    let har_dir = crate::har::default_har_dir(wt);
-    if crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har_dir) {
-        drop(std::fs::remove_dir_all(&har_dir));
-    }
-    prune_git_worktrees(base_clone);
-    !wt.exists()
 }
 
 fn default_derived_data_dir() -> Option<PathBuf> {
@@ -478,9 +427,14 @@ pub(crate) fn housekeep_probed(
     now: SystemTime,
     probe: &mut dyn FnMut() -> Option<DiskUsage>,
 ) -> Result<HousekeepReport> {
-    let mut evict = |batch: &[Candidate], trash: &mut Trash| batch.iter().map(|c| c.discard(trash)).collect();
     let access = StoreAccess::Direct(store);
-    let pressure = crate::disk::maintain_with(cfg, access, actor, || live_cwds.map(<[PathBuf]>::to_vec), &mut *probe);
+    let lanes = || live_cwds.map(<[PathBuf]>::to_vec);
+    let mut evict = |batch: &[Candidate], trash: &mut Trash| {
+        let mut verdict = |c| crate::disk::recheck::evict(cfg, access, lanes, c, trash);
+        let kept = |e| Verdict::Held(format!("its activity could not be read: {e:#}"));
+        batch.iter().map(|c| verdict(c).unwrap_or_else(kept)).collect()
+    };
+    let pressure = crate::disk::maintain_with(cfg, access, actor, lanes, &mut *probe);
     let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
     report.removed_caches = pressure.removed;
     report.disk_wait = crate::disk::settle(cfg, pressure.wait, probe);
@@ -2201,78 +2155,4 @@ pub(crate) fn job_lane_wait(running: Option<&[String]>, lane_name: &str, max_job
         ));
     }
     None
-}
-
-/// Generate `~/.config/drover/backup/litestream.yml` replicating `drover.db` + `extra_dbs` (e.g. `anvil.db`) to R2.
-pub fn write_litestream_config(cfg: &Config) -> Result<PathBuf> {
-    let b = cfg
-        .backup
-        .as_ref()
-        .ok_or_else(|| anyhow!("no [backup] section configured in drover.toml"))?;
-    let out_path = home_dir().join(".config/drover/backup/litestream.yml");
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut dbs: Vec<(PathBuf, String)> = vec![(cfg.state_db.clone(), "drover-stream".into())];
-    for extra in &b.extra_dbs {
-        let p = expand_tilde(extra);
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("extra").to_string();
-        dbs.push((p, format!("{stem}-stream")));
-    }
-
-    let mut yml = String::from(
-        "# Generated by `drover backup install`; `drover backup stream` injects R2 + SSE-C keys via env only.\ndbs:\n",
-    );
-    for (db_path, prefix) in dbs {
-        yml.push_str(&format!(
-            "  - path: \"{}\"\n    truncate-page-n: 25450\n    replica:\n      type: s3\n      bucket: \"{}\"\n      path: {}\n      endpoint: \"{}\"\n      region: auto\n      force-path-style: true\n      sync-interval: {}\n      sse-customer-algorithm: AES256\n      sse-customer-key: ${{DROVER_BACKUP_SSE_C_KEY}}\n",
-            db_path.display(),
-            b.bucket,
-            prefix,
-            b.endpoint,
-            b.sync_interval,
-        ));
-    }
-    std::fs::write(&out_path, yml)?;
-    Ok(out_path)
-}
-
-/// Run `litestream replicate` with R2 and SSE-C secrets injected only in the child environment.
-pub fn run_backup_stream(cfg: &Config) -> Result<()> {
-    let b = cfg
-        .backup
-        .as_ref()
-        .ok_or_else(|| anyhow!("no [backup] section configured in drover.toml"))?;
-    let cfg_file = write_litestream_config(cfg)?;
-    let read_secret = |p: &Path| -> Result<String> {
-        let expanded = expand_tilde(p);
-        let s = std::fs::read_to_string(&expanded)
-            .with_context(|| format!("reading backup secret {}", expanded.display()))?;
-        let t = s.trim().to_string();
-        if t.is_empty() {
-            return Err(anyhow!("backup secret {} is empty", expanded.display()));
-        }
-        Ok(t)
-    };
-    let access_key = read_secret(&b.access_key_file)?;
-    let secret_key = read_secret(&b.secret_key_file)?;
-    let ssec_key = read_secret(&b.ssec_key_file)?;
-
-    let mut backoff = Duration::from_secs(2);
-    loop {
-        let status = Command::new("litestream")
-            .args(["replicate", "-config", &cfg_file.to_string_lossy()])
-            .env("LITESTREAM_ACCESS_KEY_ID", &access_key)
-            .env("LITESTREAM_SECRET_ACCESS_KEY", &secret_key)
-            .env("DROVER_BACKUP_SSE_C_KEY", &ssec_key)
-            .status()
-            .context("spawning litestream replicate")?;
-        if status.success() {
-            return Ok(());
-        }
-        eprintln!("litestream exited ({status}); restarting in {}s", backoff.as_secs());
-        std::thread::sleep(backoff);
-        backoff = (backoff * 2).min(Duration::from_secs(60));
-    }
 }

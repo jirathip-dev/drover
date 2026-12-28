@@ -1,3 +1,5 @@
+mod backup;
+
 use crate::config::{Config, ProviderKind};
 use crate::model::QueueEntry;
 use serde::{Deserialize, Serialize};
@@ -6,10 +8,9 @@ use shed_client::{Calls, Shed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const ANVIL_DEFAULT_API: &str = "http://127.0.0.1:7781";
-const QUIET_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -294,103 +295,6 @@ fn gatekeeper_checks(cfg: &Config) -> Vec<Check> {
         .collect()
 }
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-}
-
-fn newest_under(dir: &Path) -> Option<SystemTime> {
-    let mut newest: Option<SystemTime> = None;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Some(t) = mtime(&p) {
-                newest = Some(newest.map_or(t, |n| n.max(t)));
-            }
-        }
-    }
-    newest
-}
-
-fn litestream_meta(db: &Path) -> Option<PathBuf> {
-    let file = db.file_name()?.to_string_lossy().into_owned();
-    Some(db.with_file_name(format!(".{file}-litestream")))
-}
-
-pub(crate) fn stream_quiet(written: Option<SystemTime>, streamed: Option<SystemTime>) -> bool {
-    match (written, streamed) {
-        (Some(w), Some(s)) => w.duration_since(s).is_ok_and(|d| d.as_secs() > QUIET_SECS),
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-fn backup_checks(cfg: &Config) -> Vec<Check> {
-    let Some(b) = cfg.backup.as_ref() else {
-        return vec![Check::ok("backup", "off (no [backup] in drover.toml)")];
-    };
-    let version = Command::new("litestream").arg("version").output();
-    let Ok(v) = version
-        .as_ref()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    else {
-        return vec![Check::new(
-            "backup",
-            Status::Fail,
-            "litestream is not installed",
-            Some("brew install litestream".into()),
-        )];
-    };
-    let mut out = vec![Check::ok("litestream", v)];
-    let yml = crate::config::home_dir().join(".config/drover/backup/litestream.yml");
-    if !yml.exists() {
-        out.push(Check::new(
-            "backup config",
-            Status::Fail,
-            format!("{} missing", yml.display()),
-            Some("drover backup install".into()),
-        ));
-    }
-    let running = Command::new("pgrep")
-        .args(["-f", "litestream replicate"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !running {
-        out.push(Check::new(
-            "backup stream",
-            Status::Fail,
-            format!("no `litestream replicate` running (bucket `{}`)", b.bucket),
-            Some("drover backup stream".into()),
-        ));
-        return out;
-    }
-    let mut dbs = vec![cfg.state_db.clone()];
-    dbs.extend(b.extra_dbs.iter().map(|p| crate::config::expand_tilde(p)));
-    for db in dbs {
-        let file = db
-            .file_name()
-            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-        let label = format!("backup {file}");
-        let wal = db.with_file_name(format!("{file}-wal"));
-        let written = mtime(&wal).max(mtime(&db));
-        let streamed = litestream_meta(&db).and_then(|m| newest_under(&m));
-        out.push(if stream_quiet(written, streamed) {
-            Check::new(
-                label,
-                Status::Warn,
-                format!("written since the stream's last upload (> {QUIET_SECS}s): stream quiet"),
-                Some("restart `drover backup stream`".into()),
-            )
-        } else {
-            Check::ok(label, "streaming")
-        });
-    }
-    out
-}
-
 pub(crate) fn worktree_check(repo: &str, repo_dir: &Path, entries: &[QueueEntry]) -> Check {
     let label = format!("worktrees {repo}");
     let Ok(rd) = std::fs::read_dir(repo_dir) else {
@@ -499,7 +403,7 @@ pub(crate) fn run_with_setup(
     let mut checks = shed_checks(cfg);
     checks.extend(anvil_checks(cfg));
     checks.extend(gatekeeper_checks(cfg));
-    checks.extend(backup_checks(cfg));
+    checks.extend(backup::checks(cfg));
     checks.extend(heavy_command_check(cfg));
     checks.extend(
         cfg.repo

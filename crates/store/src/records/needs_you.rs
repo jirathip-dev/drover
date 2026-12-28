@@ -6,6 +6,7 @@ pub enum NeedKind {
     Ask,
     StuckLane,
     Mirror,
+    Backup,
 }
 
 impl NeedKind {
@@ -15,6 +16,7 @@ impl NeedKind {
             Self::Ask => "ask",
             Self::StuckLane => "stuck-lane",
             Self::Mirror => "mirror",
+            Self::Backup => "backup",
         }
     }
 }
@@ -25,7 +27,7 @@ pub struct NeedItem {
     /// Stays the same while the problem lasts.
     pub id: String,
     pub kind: NeedKind,
-    /// The repo, or [`FLEET_SCOPE`](crate::model::FLEET_SCOPE) for a full disk.
+    /// The repo, or [`FLEET_SCOPE`](crate::model::FLEET_SCOPE) for a full disk or a failing backup.
     pub repo: String,
     pub issue: Option<u64>,
     pub pr: Option<u64>,

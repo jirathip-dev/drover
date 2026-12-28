@@ -120,7 +120,7 @@ fn a_fix_lane_gets_the_failed_gates_and_the_full_check_after_two_failed_rounds()
     let report = rig.dir.join("report.json");
     std::fs::write(&report, red)?;
     let repo = rig.repo_mut()?;
-    (repo.light_fix_checks, repo.max_rounds) = (true, 5);
+    (repo.rounds.light_fix_checks, repo.max_rounds) = (true, 5);
     repo.private_names = vec!["acme".into()];
     rig.commit("origin/staging", "staging", ".gitignore", "target/\n")?;
     rig.gate_script(&format!(

@@ -1428,7 +1428,7 @@ fn public_leak_refuses_unredacted_session_header_xml_and_html_secrets() -> Resul
 }
 
 #[test]
-fn verify_har_is_scrubbed_before_verdict_is_committed() -> Result<()> {
+fn verify_har_is_scrubbed_before_and_filed_after_verdict_is_committed() -> Result<()> {
     let wt = Arc::new(NetworkWorktree::new("verify-order", "", None)?);
     let cfg = RepoConfig {
         roles: vec!["impl".into(), "rev".into(), "verify".into()],
@@ -1451,12 +1451,15 @@ fn verify_har_is_scrubbed_before_verdict_is_committed() -> Result<()> {
     )?;
 
     finish(&lanes, "drv-demo-1-verify", "VERDICT: PASS")?;
+    host.with_state(|s| s.fail_list_prs = true)?;
     svc.drive_now(Some("demo"), "test")?;
 
     let scrubbed = std::fs::read_to_string(&verify_har)?;
     assert!(!scrubbed.contains("order_tok_canary") && !scrubbed.contains("order_sess_canary"));
     assert!(scrubbed.contains("<redacted>"));
 
+    host.with_state(|s| s.fail_list_prs = false)?;
+    svc.drive_now(Some("demo"), "test")?;
     let events = svc.recent_events(Some("demo"), 50)?;
     let har_ev = events
         .iter()
@@ -1466,12 +1469,7 @@ fn verify_har_is_scrubbed_before_verdict_is_committed() -> Result<()> {
         .iter()
         .find(|e| e.kind == "verify-verdict")
         .ok_or_else(|| anyhow!("missing verify-verdict event: {events:?}"))?;
-    assert!(
-        har_ev.seq < verdict_ev.seq,
-        "HAR scrub/finding (seq {}) must occur before verify-verdict commit (seq {})",
-        har_ev.seq,
-        verdict_ev.seq
-    );
+    assert!(har_ev.seq > verdict_ev.seq, "filed before the verdict: {events:?}");
     drop(std::fs::remove_dir_all(&verify_dir));
     Ok(())
 }
@@ -2053,7 +2051,7 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
 
     let job_audit = repo_dir.join("job-audit");
     std::fs::create_dir_all(&job_audit)?;
-    assert!(crate::ops::remove_worktree_dir(&repo_dir.join("repo.git"), &job_audit));
+    assert!(crate::disk::recheck::remove_checkout(&repo_dir.join("repo.git"), &job_audit, false).is_ok());
     assert!(!job_audit.exists());
     assert!(
         job_audit_har.join("README.md").exists(),

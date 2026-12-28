@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-const PR_BUSY: &str = "another merge is running";
 const REFUSAL_CHARS: usize = 200;
 
 #[derive(Deserialize)]
@@ -491,7 +490,7 @@ fn merge_failure(pr_number: u64, status: u16, body: &str) -> anyhow::Error {
     } else {
         format!(": {detail}")
     };
-    if status == 409 && detail.contains(PR_BUSY) {
+    if status == 409 && detail.contains(&format!("#{pr_number} is busy:")) {
         return MergeDeferred(format!("Anvil is still working on PR #{pr_number} (HTTP 409){detail}")).into();
     }
     if status == 409 && said("code") == "merge_conflict" {

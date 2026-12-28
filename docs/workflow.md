@@ -81,12 +81,47 @@ one, the command that moves it. The limits and switches behind each step are in 
   See [design and architect stages](configuration.md#design-and-architect-stages).
 - **Second review** (`verify`) runs only in repos that turn the role on. A merge then needs both reviews to pass on
   the same commit.
+- **A failed review** goes whole to the issue, in several comments if the host limits their length, and to the fix lane.
+  The message with the latest verdict counts. Everything from the first earlier message with a finding or a list is
+  included, and so is a later message with one. The message right before the verdict is included too, unless the verdict
+  message has its own list that starts with a numbered first finding and a severity. A fail that names no finding of its
+  own, with a number or a severity, keeps the last review that does, also when a pass came between. A message that only
+  says what the reviewer does next, such as "Checking the tests now.", is left out. If other earlier messages are left
+  out, the text says how many. `VERDICT: PASS` must stand alone on its line and does not count in a code block, in
+  backticks, in a quote, indented like code or struck out. A quote goes on until a blank line or a heading, also on lines
+  without `>`, and backticks can hold several lines. After a code fence whose end is unclear, no pass counts, so leave a
+  blank line before the verdict and close each fence at its own indentation. A fail may have a label or a reason, such as
+  `Final verdict: FAIL (blocking)` or `Correction: FAIL`, in any Markdown emphasis. If a later line may take a pass back
+  but is not clear, such as "I retract that" or a new P1 finding, the review has no verdict and that round fails. A
+  review over 12,000 characters is saved in the lane's worktree as `target/gatekeeper/findings.md`, and the prompt holds
+  its beginning and names the file. The `tail` of a `review-verdict` or `verify-verdict` event is the start of the
+  review, up to 1,200 characters. If the review is longer, the text before its first finding is held to 400 characters.
+  Text that is cut says so. Drover posts on the issue only after the result is saved, so a result it drops, for example
+  because the lane was stopped, or the PR was replaced or has a new head on the host, leaves no comment. If the host
+  refuses a comment, a `review-comment-failed` event has the reason in `comment_error` and the drive report says it too.
+- **Later reviews are less strict.** From the fifth review of a PR on, only P0 and P1 findings fail it, also in the
+  second review (`verify`). Every failed review counts, whoever repaired the PR. `blockers_only_from_round` sets another
+  number for a repo. See [review rounds](configuration.md#review-rounds).
+- **A review that ended with an error** is never a pass. That is a turn the provider ended with an error, a refusal or a
+  limit, or a lane that ended in the middle of its turn, also while it waited for an approval or an answer. A lane that
+  is over counts as finished only if its last report to Shed says so. The transcript must also show that the last turn,
+  the turn with the verdict and every turn between them ended normally (`end_turn`). Shed's report is only about the
+  last turn, and it drops an early stop when an idle lane hibernates. If the transcript does not show it, cannot be read
+  or has no message from the reviewer, that counts as an error too. Drover never reads a review from the screen, because
+  the screen also shows the prompt with the owner's policy and older verdicts. Drover posts what the reviewer wrote on
+  the issue, or nothing if there is no message, logs a `lane-ended` event with the reason in `error`, and runs the
+  review again. After a second error at the same commit it asks the owner. This does not use up a fix round.
+  A fail from such a turn still counts, and the findings then start with a note that some may be missing. The second
+  review (`verify`) works the same way.
 - **Spikes** answer a question instead of shipping code. They have a time limit and never get a PR, a check, a review
   or a merge. A spike ends with a findings note, and the owner promotes it into new issues or drops it.
   See [spikes](operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h).
 - **Overlap holds**: when two PRs change the same files and may not merge cleanly together, the later one passes its
   check and then waits for the earlier one to land before its review.
   See [overlapping pull requests](configuration.md#overlapping-pull-requests).
+- **Merge turns**: when the integration branch moves while a PR is checked, the PR is updated and checked again. It then
+  has a place in line, and later merges in that repo wait until it lands or fails.
+  See [merge turns](configuration.md#merge-turns).
 - **Batches** are off by default. With `batch_max` above 1, the reviews come before the first check. Drover then checks
   several reviewed PRs once on their combined commit and merges that commit. If the check fails, it finds the PR that
   broke it, and only that PR goes to a fix lane. The diagram shows the default order.

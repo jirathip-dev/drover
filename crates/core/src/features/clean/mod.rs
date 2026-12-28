@@ -1,8 +1,9 @@
 use crate::config::RepoConfig;
+use crate::disk::recheck::{claude_worktree_is_live, remove_checkout};
 use crate::git::git_with_auth;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
-use crate::ops::{claude_worktree_is_live, claude_worktrees, remove_worktree_dir};
+use crate::ops::claude_worktrees;
 use crate::service::DroverService;
 use crate::worktree::hold::{git, is_live_cwd, prune_git_worktrees, worktree_hold};
 use crate::worktree::{push_delete, FETCH_BRANCHES};
@@ -281,10 +282,10 @@ impl DroverService {
             if issue_active(repo, n, entries, lanes) || is_live_cwd(&live_cwds, &wt) {
                 continue;
             }
-            let merged_head = entries
+            let merged = entries
                 .iter()
-                .find(|e| e.repo == repo && e.issue == n && e.stage == IssueStage::Merged)
-                .and_then(|e| e.head_sha.as_deref());
+                .find(|e| e.repo == repo && e.issue == n && e.stage == IssueStage::Merged);
+            let merged_head = merged.and_then(|e| e.head_sha.as_deref());
             if let Some(why) = worktree_hold(&wt, merged_head) {
                 rep.held.push(item(
                     repo,
@@ -295,11 +296,8 @@ impl DroverService {
             }
             let mut it = item(repo, wt_s, format!("#{n} is not queued or in flight"));
             if apply {
-                if remove_worktree_dir(bare, &wt) {
-                    it.done = true;
-                } else {
-                    it.error = Some("the folder is still there".into());
-                }
+                it.error = remove_checkout(bare, &wt, merged.is_some()).err().map(Into::into);
+                it.done = it.error.is_none();
             }
             rep.worktrees.push(it);
         }
@@ -335,11 +333,8 @@ impl DroverService {
                 "orphaned subagent worktree under repo.git/.claude/worktrees",
             );
             if apply {
-                if remove_worktree_dir(bare, &wt) {
-                    it.done = true;
-                } else {
-                    it.error = Some("the folder is still there".into());
-                }
+                it.error = remove_checkout(bare, &wt, false).err().map(Into::into);
+                it.done = it.error.is_none();
             }
             rep.worktrees.push(it);
         }

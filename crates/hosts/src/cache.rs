@@ -28,6 +28,7 @@ struct Inner {
     backoff_reason: Option<String>,
     consecutive_failures: u32,
     circuit_open_until: Option<Duration>,
+    cleared_at: Option<Duration>,
 }
 
 impl Inner {
@@ -77,6 +78,11 @@ impl HostCache {
 
     pub fn store(&self, key: String, body: String, etag: Option<String>, now: Duration, fresh_ttl: Duration) {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.consecutive_failures = 0;
+        g.circuit_open_until = None;
+        if g.cleared_at.is_some_and(|cleared| now <= cleared) {
+            return;
+        }
         if g.entries.len() >= MAX_CACHE_ENTRIES && !g.entries.contains_key(&key) {
             if let Some(oldest) = g
                 .entries
@@ -96,8 +102,6 @@ impl HostCache {
                 fresh_until: now + fresh_ttl,
             },
         );
-        g.consecutive_failures = 0;
-        g.circuit_open_until = None;
     }
 
     pub(crate) fn touch_not_modified(&self, key: &str, now: Duration, fresh_ttl: Duration) -> Option<String> {
@@ -131,6 +135,7 @@ impl HostCache {
     pub(crate) fn invalidate(&self) {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.entries.clear();
+        g.cleared_at = Some(monotonic_now());
     }
 }
 
@@ -199,5 +204,17 @@ mod tests {
         cache.store("k".into(), "v".into(), None, now, Duration::from_secs(60));
         cache.invalidate();
         assert!(matches!(cache.lookup("k", now), CacheLookup::Miss));
+    }
+
+    #[test]
+    fn an_answer_asked_for_before_the_cache_was_cleared_is_not_kept() {
+        let cache = HostCache::new();
+        let asked = monotonic_now();
+        cache.invalidate();
+        cache.store("k".into(), "old".into(), None, asked, Duration::from_secs(60));
+        assert!(matches!(cache.lookup("k", asked), CacheLookup::Miss));
+        let later = monotonic_now() + Duration::from_secs(1);
+        cache.store("k".into(), "new".into(), None, later, Duration::from_secs(60));
+        assert!(matches!(cache.lookup("k", later), CacheLookup::Fresh(e) if e.body == "new"));
     }
 }

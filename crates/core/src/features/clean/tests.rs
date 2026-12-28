@@ -441,6 +441,33 @@ fn clean_prunes_orphaned_claude_worktrees_on_apply_only() -> Result<()> {
 }
 
 #[test]
+fn clean_keeps_checkouts_with_a_nested_cargo_lock_or_fresh_output() -> Result<()> {
+    let root = crate::scratch::ScratchDir::new("clean-builds")?;
+    let (origin, work) = fixture(&root)?;
+    let bare = work.join("demo/repo.git");
+    std::fs::write(bare.join("info/exclude"), "target/\n")?;
+    let building = add_claude_worktree(&bare, "agent-building")?;
+    let merged = work.join("demo/issue-1");
+    let profile = building.join("target/linux/wasm32-wasip2/release");
+    std::fs::create_dir_all(&profile)?;
+    let cargo = std::fs::File::create(profile.join(".cargo-lock"))?;
+    cargo.try_lock()?;
+    std::fs::create_dir_all(merged.join("target/debug"))?;
+    std::fs::write(merged.join("target/debug/app"), "new")?;
+    let (svc, _lanes) = clean_service(&origin, &work)?;
+    let kept = svc.clean(Some("demo"), true, WIP_STALE_DAYS, "test")?.worktrees;
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.iter().all(|i| !i.done && i.error.is_some()), "{kept:?}");
+    assert!(merged.join("target/debug/app").is_file() && profile.is_dir());
+    drop(cargo);
+    std::fs::remove_dir_all(merged.join("target"))?;
+    let done = svc.clean(Some("demo"), true, WIP_STALE_DAYS, "test")?.worktrees;
+    assert!(done.len() == 2 && done.iter().all(|i| i.done), "{done:?}");
+    assert!(!merged.exists() && !building.exists());
+    Ok(())
+}
+
+#[test]
 fn clean_holds_dirty_and_unpushed_claude_worktrees() -> Result<()> {
     let root = std::env::temp_dir().join(format!("drv-clean-claude-hold-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));

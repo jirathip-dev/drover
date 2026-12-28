@@ -3,13 +3,13 @@ use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{GitWorktreeManager, WorktreeManager};
-use crate::host::fake::FakeHost;
-use crate::host::RepoHost;
+use crate::host::{fake::FakeHost, RepoHost};
 use crate::model::{CheckState, EventRecord, IssueStage, QueueEntry};
 use crate::ratchet::check::Lab;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use crate::tests::finish;
+use crate::worktree::{Bounds, Checkout};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -18,14 +18,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+mod outdated;
 
 const NAME: &str = "quillmoor";
 
 const GATEKEEPER: &str = r#"#!/bin/sh
 ctl=CTL
 if [ "$1" = list ]; then
-  echo '{"jobs":[{"gates":[{"gate":{"id":"core/hygiene"},"decision":"run"},{"gate":{"id":"core/pin"},"decision":"run"},{"gate":{"id":"swift/test"},"decision":"run"},{"gate":{"id":"rust/deep"},"decision":{"skip":"nightly"}}]}]}'
-  exit 0
+  echo '{"jobs":[{"leg":"all","shard":"1/1","gates":[{"gate":{"id":"core/hygiene"},"decision":"run"},{"gate":{"id":"core/pin"},"decision":"run"},{"gate":{"id":"swift/test"},"decision":"run"},{"gate":{"id":"rust/deep"},"decision":{"skip":"nightly"}}]}]}'
+  [ ! -p "$ctl/list" ] || read -r _ <"$ctl/list"; exit 0
 fi
 { cat target/gatekeeper/pr-body.md; echo; } >>"$ctl/bodies"
 if [ -z "${ON_MACHINE:-}" ]; then
@@ -35,9 +36,9 @@ if [ -z "${ON_MACHINE:-}" ]; then
     *core/pr-body*)
       code=0 seen='{"passed":{}}'
       grep -q "For humans" target/gatekeeper/pr-body.early.md || code=1 seen='{"failed":{"exit":1}}'
-      printf '{"jobs":[{"gates":[{"id":"core/pr-body","outcome":%s}]}]}' "$seen" >target/gatekeeper/report.json
-      exit $code ;;
-    *core/hygiene*) [ ! -f "$ctl/hygiene-red" ] ;;
+      printf '{"jobs":[{"gates":[{"id":"core/pr-body","outcome":%s}]}]}' "$seen" >target/gatekeeper/report.json; exit $code ;;
+    *core/hygiene*) [ ! -p "$ctl/hygiene" ] || read -r _ <"$ctl/hygiene"; [ ! -f "$ctl/hygiene-red" ] ;;
+    *swift/test*) echo '{"version":"1.15.0","jobs":[{"leg":"all","shard":"1/1","gates":[{"id":"swift/test","outcome":{"passed":{"slow":false}}}]}]}' >target/gatekeeper/report.json ;;
     *) [ ! -f "$ctl/here-red" ] || exit 1; [ ! -p "$ctl/here" ] || read -r _ <"$ctl/here" ;;
   esac
   exit $?
@@ -55,7 +56,7 @@ esac
 rest=',{"id":"swift/test","outcome":'$swift'},{"id":"rust/deep","outcome":{"skipped":"nightly"}}'
 [ "$mode" != partial ] || rest=
 [ "$mode" != missing ] || exit 1
-printf '{"version":"%s","jobs":[{"gates":[{"id":"core/hygiene","outcome":{"failed":{"exit":1}}},{"id":"core/pin","outcome":%s}%s]}]}' \
+printf '{"version":"%s","jobs":[{"leg":"all","shard":"1/1","gates":[{"id":"core/hygiene","outcome":{"failed":{"exit":1}}},{"id":"core/pin","outcome":%s}%s]}]}' \
   "$version" "$pin" "$rest" >target/gatekeeper/report.json
 [ "$mode" != torn ] || printf '{"version":' >target/gatekeeper/report.json
 exit "$code"
@@ -102,17 +103,17 @@ enum Measure {
 }
 
 struct Trees {
-    root: PathBuf,
+    git: GitWorktreeManager,
     measure: Measure,
     limits: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl WorktreeManager for Trees {
     fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<PathBuf> {
-        Ok(self.root.join(format!("wt-{issue}")))
+        Ok(self.git.work_dir.join(format!("wt-{issue}")))
     }
     fn run_checks(&self, cwd: &Path, cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        self.run_checks_limited(cwd, cmd, env, None, None)
+        self.run_checks_limited(cwd, cmd, env, None, &Bounds::default())
     }
     fn run_checks_limited(
         &self,
@@ -120,30 +121,25 @@ impl WorktreeManager for Trees {
         cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
-        limit: Option<Duration>,
+        bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
         if let Ok(mut limits) = self.limits.lock() {
-            limits.extend(limit);
+            limits.extend(bounds.limit);
         }
-        GitWorktreeManager {
-            work_dir: self.root.clone(),
-        }
-        .run_checks_limited(cwd, cmd, env, lease, limit)
+        self.git.run_checks_limited(cwd, cmd, env, lease, bounds)
     }
     fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(self.root.clone())
+        Ok(self.git.work_dir.clone())
     }
     fn checked_out_head(&self, _: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
-        if cwd.exists() {
-            sh_git(cwd, &["rev-parse", "HEAD"]).map(Some)
-        } else {
-            Ok(None)
-        }
+        cwd.exists().then(|| sh_git(cwd, &["rev-parse", "HEAD"])).transpose()
+    }
+    fn checkout_within(&self, cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) -> Result<Checkout> {
+        self.git.checkout_within(cfg, cwd, bounds)
     }
     fn ratchet_lab(&self, cfg: &RepoConfig, cwd: &Path, bugs: BTreeSet<u64>) -> Option<Box<dyn Lab>> {
         if self.measure == Measure::Hangs {
-            let work_dir = self.root.clone();
-            return GitWorktreeManager { work_dir }.ratchet_lab(cfg, cwd, bugs);
+            return self.git.ratchet_lab(cfg, cwd, bugs);
         }
         let recipe = "[[metric]]
 name = \"wall\"
@@ -278,7 +274,9 @@ impl Rig {
             Store::open(&dir.join("state.db"))?,
             lanes.clone(),
             Arc::new(Trees {
-                root: dir.to_path_buf(),
+                git: GitWorktreeManager {
+                    work_dir: dir.to_path_buf(),
+                },
                 measure,
                 limits: Arc::clone(limits),
             }),
@@ -656,7 +654,7 @@ fn a_local_check_that_overruns_its_limit_moves_on_too() -> Result<()> {
 }
 
 #[test]
-fn a_local_limit_covers_every_retry_and_the_ratchet() -> Result<()> {
+fn a_local_limit_covers_each_run_and_the_ratchet() -> Result<()> {
     let local_first = |secs| {
         move |cfg: &mut Config| {
             cfg.check_runner.entry(RunnerName::Local).or_default().timeout_secs = Some(secs);
@@ -673,7 +671,7 @@ fn a_local_limit_covers_every_retry_and_the_ratchet() -> Result<()> {
     assert_eq!(r.state(&head)?, Some(CheckState::Fail));
     let limits = r.limits.lock().map_or_else(|_| Vec::new(), |l| l.clone());
     assert_eq!(limits.len(), 3);
-    assert!(limits.is_sorted_by(|a, b| a > b), "{limits:?}");
+    assert!(limits.iter().all(|l| l.as_secs() >= 590), "{limits:?}");
 
     let r = Rig::measuring("runner-hangs", "pass", Measure::Hangs, local_first(2))?;
     let (issue, head) = r.pr("evidence")?;

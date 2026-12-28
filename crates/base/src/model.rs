@@ -1,7 +1,11 @@
 mod claim;
 pub mod events;
+mod lane;
+mod merge;
 pub mod notes;
+mod remote_check;
 pub mod report;
+pub mod rounds;
 pub mod stage;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -209,6 +213,10 @@ impl IssueStage {
     }
 }
 
+pub use lane::LaneInfo;
+pub use merge::{MergeRetry, MergeTurn};
+pub use remote_check::{RemotePass, RunnerSkip};
+
 pub use drover_hosts::model::{
     is_forbidden_head_branch, CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr,
     HostComment, HostIssue, HostPr, ImportSummary, PendingMerge, ProviderKind,
@@ -222,64 +230,6 @@ pub struct CloudUnclosed {
     /// Drover ended the lane in the middle of its work, so its commits are not a finished result.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaneInfo {
-    pub name: String,
-    pub repo: Option<String>,
-    pub issue: Option<u64>,
-    pub role: Option<String>,
-    pub state: String,
-    pub cwd: String,
-    pub exit: Option<i32>,
-    pub acp: Option<String>,
-    /// The Shed account the lane runs on, when it was started on one by name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    /// The active ACP model id/name reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The name of `model` on the agent's own model menu, exactly as Shed reports it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_name: Option<String>,
-    /// The active ACP reasoning/thinking effort reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    /// When the lane started or entered its current state, unix seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<i64>,
-    /// Output tokens per generating second reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tok_s: Option<u64>,
-    /// Process tree resident memory in bytes reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rss_bytes: Option<u64>,
-    /// Process tree CPU usage in percent of one core reported by Shed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_pct: Option<u64>,
-    /// Git branch the lane is working on, from its queue row or spawn event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    /// Pull request number linked to this lane, from its queue row or spawn event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_number: Option<u64>,
-    /// The lane's turn ended while a task it started still runs, so it stays live for a limited time.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub background: bool,
-    /// The lane runs on a throwaway cloud VM instead of this host.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cloud: bool,
-}
-
-impl LaneInfo {
-    #[must_use]
-    pub fn is_live(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "starting" | "running" | "working" | "blocked" | "waiting-approval" | "rate-limited"
-        )
-    }
 }
 
 pub const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;
@@ -431,39 +381,6 @@ impl QueueEntry {
     }
 }
 
-/// Why the merge of one PR head keeps failing, and what Drover does before the next try.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MergeRetry {
-    pub pr: u64,
-    pub head: String,
-    pub tries: u32,
-    /// Unix timestamp (seconds) before which no new merge is requested.
-    pub retry_at: i64,
-    pub reason: String,
-    /// The host never answered the last request, so that merge may still be running.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unconfirmed: bool,
-    /// The integration branch must be merged into the PR before the next try.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub refresh: bool,
-    /// Why the last such update failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_error: Option<String>,
-}
-
-impl MergeRetry {
-    pub fn is_for(&self, pr: &HostPr) -> bool {
-        self.pr == pr.number && self.head == pr.head_sha
-    }
-
-    pub fn note(&self) -> String {
-        self.update_error.as_ref().map_or_else(
-            || self.reason.clone(),
-            |why| format!("{} (updating the PR failed: {why})", self.reason),
-        )
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedInput {
     pub pr: u64,
@@ -540,6 +457,9 @@ pub struct WorkflowState {
     /// Failed tries to merge the current PR head, and when the next one is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_retry: Option<MergeRetry>,
+    /// Place in the order of merges: later places wait while this PR can still land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_turn: Option<MergeTurn>,
     /// What a batch learned about one head: it takes its own check, and may need a fix round first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_mark: Option<BatchMark>,
@@ -559,6 +479,9 @@ pub struct WorkflowState {
     /// Pre-PR `impl` lane attempts that ended without opening a PR (separate from post-PR fix/review `round`).
     #[serde(default, skip_serializing_if = "is_default")]
     pub impl_attempts: u32,
+    /// Rounds of the PR that `max_rounds` does not count, such as a repair under a claim.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub review_rounds: rounds::ReviewRounds,
     /// Unix timestamp (seconds) before which a quickly exited pre-PR `impl` lane waits before respawning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_retry_after: Option<i64>,
@@ -580,30 +503,6 @@ pub struct WorkflowState {
     /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
-}
-
-/// Why a check runner is left out for one PR head, and until when (unix seconds).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunnerSkip {
-    pub runner: crate::config::runners::RunnerName,
-    pub head: String,
-    pub until: i64,
-    pub why: String,
-}
-
-/// The gates a remote runner passed at one PR head, body and base, and those it could not run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemotePass {
-    pub runner: crate::config::runners::RunnerName,
-    pub machine: String,
-    pub head: String,
-    pub base: String,
-    pub body_digest: String,
-    pub passed: Vec<String>,
-    /// Gates that already passed on this host.
-    pub here: Vec<String>,
-    /// Gates still to run on this host.
-    pub left: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -694,6 +593,7 @@ impl WorkflowState {
     pub fn merge_landed(&mut self) {
         self.pending_merge = None;
         self.merge_retry = None;
+        self.merge_turn = None;
         self.heavy_bypasses = 0;
     }
 
@@ -714,12 +614,6 @@ impl WorkflowState {
             pr,
             ..BodyGate::default()
         }))
-    }
-
-    pub fn start_fix_round(&mut self) {
-        if let Some(failed) = self.failed_check.as_mut() {
-            failed.round_counted = false;
-        }
     }
 
     pub fn failed_own_check(&self, pr: &HostPr) -> bool {

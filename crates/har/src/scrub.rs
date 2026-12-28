@@ -195,13 +195,13 @@ fn scrub_entry(entry: &mut RawEntry) -> Vec<String> {
     entry.request.url = scrub_url_string(&entry.request.url, Some(&mut secret_params));
 
     for q in &mut entry.request.query_string {
-        if is_secret_query_name(&q.name) {
+        if q.name == REDACTED || is_secret_query_name(&q.name) {
             secret_params.insert(SECRET_QUERY_LABEL.to_string());
             q.name = REDACTED.to_string();
             if !q.value.is_empty() {
                 q.value = REDACTED.to_string();
             }
-        } else if is_secret_param_name(&q.name) || is_secret_query_value(&q.value) {
+        } else if is_secret_or_redacted_pair(&q.name, &q.value) {
             secret_params.insert(percent_decode_query(&q.name));
             q.value = REDACTED.to_string();
         }
@@ -292,7 +292,7 @@ fn scrub_query_pairs_str_with_label(
 ) -> String {
     let mut pairs = parse_query_pairs(raw_query);
     for (k, v) in &mut pairs {
-        if is_secret_query_name(k) {
+        if k == REDACTED || is_secret_query_name(k) {
             if let Some(set) = collect_params.as_deref_mut() {
                 set.insert(secret_name_label.to_string());
             }
@@ -300,7 +300,7 @@ fn scrub_query_pairs_str_with_label(
             if !v.is_empty() {
                 *v = REDACTED.to_string();
             }
-        } else if is_secret_param_name(k) || is_secret_query_value(v) {
+        } else if is_secret_or_redacted_pair(k, v) {
             if let Some(set) = collect_params.as_deref_mut() {
                 set.insert(percent_decode_query(k));
             }
@@ -311,10 +311,10 @@ fn scrub_query_pairs_str_with_label(
 }
 
 fn scrub_fragment_str(frag: &str, collect_params: Option<&mut BTreeSet<String>>, depth: usize) -> String {
-    if frag.is_empty() || frag == REDACTED {
+    if frag.is_empty() {
         return frag.to_string();
     }
-    if depth >= 4 || is_secret_value(frag) {
+    if frag == REDACTED || depth >= 4 || is_secret_value(frag) {
         if let Some(set) = collect_params {
             set.insert("fragment".to_string());
         }
@@ -339,13 +339,13 @@ fn scrub_fragment_str(frag: &str, collect_params: Option<&mut BTreeSet<String>>,
 }
 
 fn scrub_path_subpart(part: &str, collect_params: Option<&mut BTreeSet<String>>) -> String {
-    if part.is_empty() || part == REDACTED {
+    if part.is_empty() {
         return part.to_string();
     }
     if part.contains('=') {
         return scrub_query_pairs_str_with_label(part, collect_params, "path");
     }
-    if detect_path_token_secret(part).is_some() || contains_structured_path_secret(part) {
+    if part == REDACTED || detect_path_token_secret(part).is_some() || contains_structured_path_secret(part) {
         if let Some(set) = collect_params {
             set.insert("path".to_string());
         }
@@ -356,7 +356,7 @@ fn scrub_path_subpart(part: &str, collect_params: Option<&mut BTreeSet<String>>)
         let parts: Vec<String> = part
             .split(':')
             .map(|sub| {
-                if detect_path_token_secret(sub).is_some() {
+                if sub == REDACTED || detect_path_token_secret(sub).is_some() {
                     changed = true;
                     REDACTED.to_string()
                 } else {
@@ -377,7 +377,7 @@ fn scrub_path_subpart(part: &str, collect_params: Option<&mut BTreeSet<String>>)
 pub(crate) fn scrub_path_str(path: &str, mut collect_params: Option<&mut BTreeSet<String>>) -> String {
     path.split('/')
         .map(|seg| {
-            if seg.is_empty() || seg == REDACTED {
+            if seg.is_empty() {
                 return seg.to_string();
             }
             if seg.contains(';') {

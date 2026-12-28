@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `blockers_only_from_round` under `[repo.<name>]` sets the review of a PR from which only P0 and P1 findings fail it.
+  The default is 5, which is now the fifth review and was the one after the fifth fix round. See
+  [review rounds](docs/configuration.md#review-rounds) (#454).
+- `drover needs-you` lists a database whose backup keeps failing (`backup`), and `max_lag_secs` under `[backup]` sets how
+  long that takes. See [the backup stream](docs/configuration.md#the-backup-stream) (#433).
+- Drover clears the build output of a merged issue within minutes, not only when disk space runs low. The folder must be
+  idle, clean and published, and reports, logs and unknown files stay. This covers every target triple, and each cleared
+  folder gets a `disk-reclaimed` event with the bytes freed. See
+  [build output of merged issues](docs/configuration.md#build-output-of-merged-issues) (#425).
 - `drover serve` can keep itself on the newest build of its channel, with `auto = true` under `[self_update]`. It starts no
   new checks, lets the running ones finish and count, and then restarts, with the same health check and rollback as
   `drover self-update`. It never goes back to an older build and tries each build once. The status names the build and the
@@ -126,6 +135,75 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Every failed review of a PR now counts as a review round, also when an outside agent claims the issue, repairs the PR
+  and gives it back. Before, such a PR stayed at the same round and never reached the reviews that only P0 and P1
+  findings fail. The second review (`verify`) now follows the same limit on what fails a PR. `max_rounds` still counts
+  only Drover's own rounds, so these repairs do not bring its question closer (#454).
+- A review that ends just as its lane is stopped, its issue is parked, its PR gets a new head or another PR replaces it
+  is dropped whole. Before, Drover could still post a comment that promised a fix round or another review. Drover now
+  asks the host for the PR before it uses a review, so a push it has not seen yet counts too. The old findings are not
+  posted and add no round, and the new head or PR gets its own review. While the host does not answer, the finished
+  review is kept (#454).
+- HAR captures of a second review are scrubbed as soon as its lane has ended, also while the host is down. Before, raw
+  tokens stayed on disk until the host answered. Findings from the captures are filed only after the result is saved, so
+  a result that is dropped files no issues (#454).
+- A PR no longer repeats its full check each time another PR merges first. After one repeat it has a place in line, and
+  later merges in that repo wait until it lands or fails, for at most `merge_turn_secs` under `[repo.<name>]` (default 4
+  hours, `0` turns it off). See [merge turns](docs/configuration.md#merge-turns) (#381).
+- A running check ends within about a minute when its PR gets a new commit, is closed or is merged. Before, the old check
+  ran to its end first. The new commit is checked next, no fix round is used, and `checks-stale` names both commits. A
+  waiting self-update no longer waits for such a check. See
+  [local checks](docs/operations.md#local-checks-during-a-daemon-drive) (#443).
+- A finished check no longer gets a verdict when its checkout was edited, or its PR got a new commit, while the result
+  waited for another drive to end. Drover looks at the checkout again after such a wait and reads the PR from the host
+  instead of its cache (#443).
+- A check command that Drover stops now has 10 seconds to clean up even when a shell started it. Before, its cleanup was
+  cut off as soon as that shell ended (#443).
+- A check no longer waits for a built-in ratchet scan (bug tests, invariants) once it is stopped or the scan's time budget
+  is over. Before, a scan that had started ignored both (#443).
+- A long review no longer loses its first, most serious findings. Drover takes the reviewer's whole final message,
+  without the progress text before it, and posts all of it on the issue, in parts where the host limits a comment. The
+  fix lane gets every finding. Those too long for its prompt are in `target/gatekeeper/findings.md` in the worktree, and
+  the prompt names that file. The short text in the `review-verdict` event starts with the review's opening and first
+  finding, and any text that is cut says so. Findings spread over several messages stay together with the text between
+  them, also when the last message only sums them up. The latest verdict counts. `VERDICT: PASS` counts only alone on
+  its line and not in code, in a quote or struck out, also when the code or the quote goes on over several lines, and a
+  later fail such as `Final verdict: FAIL (blocking)`, `__Verdict__: FAIL` or `Correction: FAIL` takes an earlier pass
+  back and keeps the findings before it. When the host refuses a comment, a `review-comment-failed` event and the drive
+  report say so. A review whose turn ended with an error, such as a provider's safety filter, a login failure or a lane
+  killed while it worked or waited for an approval, is never a pass, also when the lane has hibernated or finished
+  another turn since. Drover keeps its text on the issue, runs the review again, and asks the owner after a second
+  error. A review without a message from the reviewer counts as such an error too: Drover no longer reads a verdict or
+  findings from the screen, which also shows the prompt. See [the workflow](docs/workflow.md#around-the-main-path)
+  (#434).
+- `drover backup stream` ends its Litestream and waits for it when it is stopped, and a start first ends one that a killed
+  stream left behind, also before each automatic restart. A second stream with the same settings is refused, and so are
+  two databases with the same file name or bucket folder, one database under two names, and a database or key file in the
+  place of a file that the stream writes. A copy is found by the settings file itself, also through a link or a relative
+  path, and a Litestream whose settings cannot be told stops the start. A symlink without an end in the
+  configuration is an error, and so is a database path with a `..` that Litestream would read as another file. The status
+  file is never written through a link.
+  `drover backup install` is refused while a stream runs. `drover doctor` fails when two Litestreams use the settings, or
+  when the newest upload is too old. Before, two copies could run on the same databases, lock them and break the backup.
+  Run `drover timer install --force` once: the old `dev.drover.backup` job tells launchd to leave child processes
+  running (#433).
+- On Linux, Drover no longer keeps every merged folder because of the user's own `systemd` or a process that has just
+  ended. Neither can be read, and Drover took that for a process that may use the folder (#432).
+- On Linux, a running `sudo` of the user no longer makes Drover keep every merged folder. It acts as root and cannot be
+  read, and Drover took it for a process of the user that may use the folder (#448).
+- A batch no longer splits while its merge is still running. When Anvil says the PR is busy, or Drover restarts before
+  the answer, the batch waits, looks at every tick whether its PR merged, and asks again after 10 minutes. Until then
+  no member is checked alone and no other batch is planned. It gives up after 30 minutes and says why. Members count as
+  merged only when the host shows that the batch PR merged the checked head into the branch the batch was built for, also
+  after an accepted merge or a changed `integration`. A refused merge is not sent again after a failed lookup.
+  The batch PR is looked up once more right before each merge request, so one moved to another branch is not merged. A
+  change of a member, the batch PR or the integration branch during the wait stops further requests for good, also when
+  another lookup fails in that tick or the host had just accepted the merge.
+  A wait message no longer makes a member that changed meanwhile ready to merge, and each busy answer starts a full
+  pause. A PR that lands alone now also waits on a busy Anvil instead of being updated. See
+  [batches](docs/configuration.md#batches-of-reviewed-pull-requests) (#354).
+- On Forgejo, a merged or closed PR keeps its branch name after the branch is deleted, instead of `refs/pull/<n>/head`
+  (#354).
 - A PR whose head is `main`, `master`, `promote/*` or the integration branch can no longer be adopted by hand or through
   an ask, and one already tracked is dropped. Drover never deletes these branches, also not after a merge on GitHub,
   Forgejo or Azure DevOps (#203).
@@ -226,6 +304,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A failed check is repeated for its failed gates only, when the Gatekeeper report covers every planned gate, and not
+  for the whole command. Gates in legs that run after one another still repeat with the whole command. Each run gets the
+  full `timeout_secs`, so a slow first run no longer makes the repeat time out. A `checks-repeat` event
+  (`batch-checks-repeat` for a batch) names the gates that failed first. See [check
+  runners](docs/configuration.md#check-runners) (#440).
 - Outgoing webhooks send only the event, repo, issue, ask id and ask kind. Set `full_data = true` on a `[[webhook]]` to
   get the full record in `data` again (#351).
 - The scheduled GitHub nightly always tests `staging`, whichever branch is GitHub's default, and its job summary

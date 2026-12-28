@@ -1,4 +1,5 @@
 use super::on_cloud;
+use super::turn::{last_reply, ENDED};
 use crate::db::Store;
 use anyhow::{bail, Result};
 use shed_client::proto::{ErrorCode, EventKind, ReadParams, TerminalInfo};
@@ -18,7 +19,6 @@ const COPIED: [&str; 3] = [
     "after deletion",
     "may still be creating",
 ];
-const ENDED: &str = "end_turn";
 const LIMITED: &str = "rate-limited";
 const SWEEP_GRACE: Duration = Duration::from_mins(5);
 
@@ -88,16 +88,12 @@ fn turn_ended(client: &Shed, term: &TerminalInfo) -> Result<bool> {
         events: true,
         ..ReadParams::default()
     })?;
-    let last = read.events.into_iter().rev().find_map(|logged| match logged.kind {
-        EventKind::Turn { .. } => Some(None),
-        EventKind::Reply { text, stop_reason } => Some((stop_reason == ENDED).then_some(text)),
-        _ => None,
-    });
-    let Some(reply) = last.flatten() else {
+    let events: Vec<EventKind> = read.events.into_iter().map(|logged| logged.kind).collect();
+    let Some((reply, ENDED)) = last_reply(&events) else {
         return Ok(false);
     };
     let agent = term.acp.as_deref().unwrap_or_default();
-    Ok(client.matched(agent, &reply)?.limit.is_none())
+    Ok(client.matched(agent, reply)?.limit.is_none())
 }
 
 pub(super) fn close(client: &Shed, name: &str, ttl: Duration) -> Result<Closed> {

@@ -119,13 +119,13 @@ it. This setting never moves agent lanes; see [cloud lanes](#cloud-lanes). Remot
 ```toml
 [check_runner.local]                # optional; this host, always on
 max_running = 1                     # checks at once, 1 to 16; default 1
-timeout_secs = 7200                 # one check, with its retries and ratchet; default: no limit
+timeout_secs = 7200                 # one run of a check; a repeat gets its own; default: no limit
 
 [check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
 enabled = true                      # default false
 repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
 max_running = 3                     # default 1
-timeout_secs = 3600                 # default 3600; includes the wait for a new VM
+timeout_secs = 3600                 # one run; default 3600; includes the wait for a new VM
 tag = "linux"                       # or "macos"
 # bin = "~/.local/bin/runners"      # default: `runners` on PATH
 
@@ -150,10 +150,28 @@ budget, too slow, or returns no usable report, a `checks-fallback` event gives t
 check, and the first one is left out for that commit for 15 minutes. This never counts as a failed check or uses a fix
 round. If no runner is left, the issue says why and waits. A list without `local` never uses this host for a full check.
 
-**What counts as a pass.** Only a full report from the repo's pinned Gatekeeper version, for the exact commit. So a
-remote runner needs `check_cmd` to be unset or exactly `./.gatekeeper/run check`, and a pinned release. If you change
-`check_cmd` before the local part has run, the remote pass is dropped and the new command runs in full. A pass also
-counts for one PR body only. If the body changes before the local part starts, the check starts over.
+**Repeats.** A failed check is repeated up to `ci_flaky_retries` times (default 1, set per repo) before it counts as
+failed. The repeat runs only the gates that failed, one `--gate` run each. The plan comes from `list --json` of the same
+Gatekeeper that the check command calls, so the pinned wrapper and an installed `gatekeeper` both work. It runs the
+whole command instead if the report does not cover every shard of every planned gate, if a gate could not run on this
+host, if a failed gate is in a leg with `after` or in a leg that another one runs after, or if the check command is more
+than one plain Gatekeeper call. A repeated gate passes only if its own report is from the pinned version, has exactly
+one outcome for each planned shard, says passed or cached, and agrees with the exit code. A gate with `shards` is
+repeated once with all its shards; an empty shard is fine, a missing one is not. A skipped gate is no pass. On this host
+a gate without such a report still counts as failed, and the next repeat runs everything this host was asked to run: the
+whole command, or after a remote pass only the gates that were left for this host. If those cannot be planned, none of
+them runs and the run counts as failed. On another machine it is no result at all, as above. Each run has the full
+`timeout_secs` for itself, including the time to work out which gates to repeat, so a check with one repeat can take
+twice as long. The ratchet part shares the limit of the last run. When a repeat starts, a `checks-repeat` event names
+the `failed_gates` of the run before it, says in `whole` if the whole command runs again, and keeps the end of the
+failed output in `tail`. For a batch the event is `batch-checks-repeat`, and a host error while the repeat is planned
+ends the batch check as a host error, without a repeat.
+
+**What counts as a pass.** Only a full report from the repo's pinned Gatekeeper version, for the exact commit. After a
+repeat, the first report counts for the gates that passed there, and the repeat must have a verdict for each of its
+gates. So a remote runner needs `check_cmd` to be unset or exactly `./.gatekeeper/run check`, and a pinned release. If
+you change `check_cmd` before the local part has run, the remote pass is dropped and the new command runs in full. A
+pass also counts for one PR body only. If the body changes before the local part starts, the check starts over.
 
 **What is sent.** The PR's commits, the integration branch with its history, and the PR body. No other branch is sent.
 
@@ -353,6 +371,33 @@ A PR whose issue is parked, waits on an ask or is claimed by an outside agent ho
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 
+## Merge turns
+
+When a PR has passed its full check but the integration branch moved in the meantime, Drover updates the PR and checks
+it again before the review. Without a limit, another merge during each check would repeat this for ever. So a PR that
+has to repeat a passed check gets the next free place in line:
+
+- PRs behind it can still be checked and reviewed, but their merges wait until it lands or fails. A ready PR that has to
+  wait gets a place too, so PRs that join the line later cannot pass it. `drover waiting` names the PR it waits for
+  and its issue.
+- The check of a PR with a place runs before the repo's other waiting checks.
+- A failed check or review, a conflict, an owner ask or another PR for the same issue gives up the place at once, also
+  when a new push follows, a review still runs or the ask is answered right away. After that the PR joins at the back
+  when it needs a place again. The rules for a merge stay the same: the full check and the review must pass at the
+  exact head.
+- A PR that cannot move holds nobody: it is parked, claimed or a draft, targets another branch (also while its
+  checks still run), waits on an ask, a blocker, an overlap hold, local edits or disk space, or its update or
+  check hit an error.
+
+```toml
+[repo.my-repo]
+merge_turn_secs = 14400   # default 4 hours; 0 turns merge turns off
+```
+
+A PR holds others for at most `merge_turn_secs` from the moment it got its place. Set it above the time of one full
+check plus one review. Merges you make yourself, on the host or through Drover, do not wait. With `batch_max` above 1
+there are no turns, because the review and the update then come before the check.
+
 ## Conflicts in generated files
 
 Before a review, Drover merges the integration branch into a PR that is behind it (`update_before_review`). A conflict
@@ -453,12 +498,12 @@ is dissolved, and the other PRs form a new one without it. After the command pas
 the combined commit, compared with the integration commit the batch is built on. A refusal there is a failed batch
 check. If that measurement itself fails, no PR is blamed and the members go alone.
 
-A PR that conflicts drops out and keeps its own path,
-also with [`resolve_cmd`](#conflicts-in-generated-files) set. A failed run is repeated at least once, or
-`ci_flaky_retries` times if that is higher. Until its checks end, a batch gets the check worker before any other PR of
-the repo, also between the steps of a split and while it pauses after a host error. Once a batch check runs or has
-finished a step, a PR outside the batch waits to merge too, since that merge would void the work. The base and every
-member are compared again right before each check starts.
+A PR that conflicts drops out and keeps its own path, also with [`resolve_cmd`](#conflicts-in-generated-files) set. A
+failed run is repeated at least once, or `ci_flaky_retries` times if that is higher, as described under [check
+runners](#check-runners). Until its checks end, a batch gets the check worker before any other PR of the repo, also
+between the steps of a split and while it pauses after a host error. Once a batch check runs or has finished a step, a
+PR outside the batch waits to merge too, since that merge would void the work. The base and every member are compared
+again right before each check starts.
 
 **Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
 is posted on that commit only, never on a member's head. If the integration branch or a member changed since the
@@ -472,11 +517,32 @@ missing gate log, a killed check, one that overruns the `local` runner's `timeou
 be recorded counts as a host error. The same batch is checked again after a pause that starts at one minute and
 doubles. After five host errors in a row its PRs are checked one by one.
 
-A landing step the host refuses, such as the push of the batch branch, the batch PR, the commit status or an
-unconfirmed merge, is retried with the same pauses and the same limit. After an unconfirmed merge the pause is at
-least 10 minutes, since that merge may still be running. Each try records `batch-error`, and
-`drover waiting` shows the reason. After the fifth, Drover first asks whether the batch PR merged after all. If not,
-it retires the batch PR and branch, and each member lands alone.
+A landing step the host refuses, such as the push of the batch branch, the batch PR or the commit status, is retried
+with the same pauses and the same limit. Each try records `batch-error`, and `drover waiting` shows the reason. After
+the fifth, Drover retires the batch PR and branch, and each member lands alone.
+
+**A merge without a clear answer.** The host may say the PR is busy, not answer in time, or Drover may restart before
+the answer. That merge can still be running, so the batch stays together. `drover waiting` shows `waiting for the merge
+of batch PR #<n>`. Until the outcome is known, no member is checked alone, no other batch is planned for the repo and no
+other PR of it is checked or merged. Every tick looks whether the batch PR merged. If it is still open after 10 minutes,
+Drover asks for the merge again. If a tick sees that the integration branch, a member or the batch PR changed meanwhile,
+Drover never asks again for this batch and only keeps looking. This is saved, so it also holds after a restart and after
+the change is undone. It also counts when another lookup fails in the same tick, or when Drover sees it right after the
+host accepted the merge. Otherwise Drover looks first after a restart and then asks. 30 minutes after the first request
+Drover gives up: `batch-dissolved` gives the reason, the batch PR and branch are retired, and each member lands alone. A
+clear refusal, such as a moved head, a failed check or a conflict, still dissolves the batch at once. If the host cannot
+say right after a refusal whether the PR merged, Drover keeps the refusal, does not send the merge again and only looks
+again, within the same 30 minutes. If the host accepts the merge but does not show it yet, Drover waits in the same way.
+It checks the limit again right before each new request, so none is sent after the 30 minutes.
+
+Only a merge of the checked head from the batch branch into the integration branch counts. If the batch PR merged
+anything else, no member is marked merged: the batch dissolves with a reason that names both, and each member lands
+alone. Drover looks at the open batch PR once more after all other tests and right before each merge request, and sends
+nothing if its head, branch or base changed. Before the first request, such a change counts as a host error. No host
+lets a merge request name the base it expects, so a base that changes in the moment between that look and the merge is
+only found afterwards, as described above. The integration branch is the one the batch was built for. If you change
+`integration` while a merge may be running, that merge still counts, but Drover does not ask for it again. A batch
+without a sent merge dissolves, and its PRs are planned again.
 
 `drover waiting` names the batch of each member, for example `checks running (in batch 0123456789ab with #7, #9)`.
 The events are `batch-planned`, `batch-left-out`, `batch-checks-started`, `batch-checks-pass`, `batch-checks-fail`, `batch-error`,
@@ -663,6 +729,32 @@ import may temporarily leave no eligible new starts. Check `drover waiting` for 
 set `finish_prs_first = false` and reload the configuration. Setting the bypass limit to zero also
 disables this ordering. Queue positions are preserved throughout.
 
+## Review rounds
+
+```toml
+[repo.my-repo]
+blockers_only_from_round = 5   # default 5; 1 is the first review
+max_rounds = 3                 # default 3
+```
+
+**Which findings fail a PR.** A full review fails a PR for any defect worth fixing. From review round
+`blockers_only_from_round` on, only P0 and P1 findings fail it: wrong behaviour, security holes, data loss, broken
+requirements and regressions. Smaller findings are then listed as follow-ups in a passing review. The second review
+(`verify`) follows the same rule. A lower number ends long reviews sooner, a higher one lets fewer small defects through.
+
+**What counts as a review round.** The first review of a PR is round 1. Every failed review adds one, whoever repairs
+the PR: a fix lane, an outside agent that claimed the issue, or a person who pushes. A claim or an unclaim changes
+nothing, also when it comes while Drover saves the review. Fix rounds for a failed check or a conflict add one too, and
+so does a lane that ended without a result. For a review that includes one that ended while the issue was claimed. A
+review that ended with an error adds none, unless it says `VERDICT: FAIL`. Such a fail counts like any other. A review
+of a commit that is no longer the PR's head on the host, or of a PR that was closed or replaced, adds none either: Drover
+drops it, and the new head or PR gets its own review.
+`spawn-review` events carry the review's number in `round`.
+
+**When Drover asks you.** `max_rounds` counts only the rounds Drover spent itself: fix lanes it started and lanes that
+ended without a result while nobody had claimed the issue. A repair by someone else is not counted, so it never brings
+the question closer. "Give one more fix round" gives one back, and the review round still goes on from where it was.
+
 ## Stalled lanes and account rotation
 
 ```toml
@@ -753,7 +845,8 @@ auto = true               # drover serve installs newer builds of `channel` by i
 `drover serve` needs a restart to pick these settings up. It then looks for a build of the channel's newest commit and:
 
 1. downloads and checks it, as `drover self-update` does;
-2. starts no new check on any runner, and lets the running ones finish and count. Lanes, reviews and merges go on;
+2. starts no new check on any runner, and lets the running ones finish and count. Lanes, reviews and merges go on. A
+   check whose PR got a new commit [ends early](operations.md#local-checks-during-a-daemon-drive), so it is not waited for;
 3. swaps the binary and restarts when no check is left. If the new build is not healthy in time, the old one is put back.
 
 If checks still run after `max_wait_secs`, `"later"` lets checks start again and waits anew after `retry_secs`.
@@ -824,6 +917,58 @@ the ask's id, and Live Activities carry five numbers. Alerts reuse `[push] ttl_s
 thread, never under the drive lock. A failed alert is not retried; a failed Live Activity push is tried again on the
 next drive. The `apns-sent` and `apns-activity` events count what was sent, started, ended and pruned, and never hold
 a token. The endpoints and the relay contract are in the [HTTP API](api.md#ios-pushes-apns).
+
+## The backup stream
+
+```toml
+[backup]
+bucket = "my-bucket"
+endpoint = "https://account.r2.example.com"
+access_key_file = "~/.config/drover/secrets/r2-access-key"
+secret_key_file = "~/.config/drover/secrets/r2-secret-key"
+ssec_key_file = "~/.config/drover/secrets/r2-ssec-key"
+extra_dbs = ["~/.local/state/anvil/anvil.db"]
+sync_interval = "1m"                  # default
+max_lag_secs = 600                    # default: 10 minutes
+```
+
+`drover backup stream` runs `litestream replicate` for the state DB and the `extra_dbs`. Only one Litestream may
+replicate a database, so:
+
+- A lock beside `~/.config/drover/backup/litestream.yml` refuses a second stream. `drover backup install` takes the same
+  lock, so it is refused while a stream runs. The stream writes these settings again before each start of Litestream. To
+  apply a changed `drover.toml`, restart the stream.
+- On `TERM`, `INT` or `HUP` the stream ends its Litestream, waits up to 35 seconds for the last upload and exits with 143.
+- A stream that was killed cannot do that. Before each start and each automatic restart of Litestream, the stream looks
+  for another one that uses this settings file and ends it first. It compares the files themselves, so a symlink, a hard
+  link or a relative path to the settings counts too. A `..` in a path is read as Litestream reads it, which is by the
+  text of the path and not through symlinks. A Litestream with other settings is never touched.
+- The process list does not show where a path ends. When more flags or a `--` follow the path, the stream does not end that
+  Litestream. It names the process and stops, so that you can decide.
+- The stream also names the process and stops when it cannot tell which settings another Litestream uses. That is so for a
+  path or a working directory that it may not read, and for `litestream replicate` without `-config` when its environment,
+  which may hold `LITESTREAM_CONFIG`, cannot be read. Start such a Litestream with `-config` and the full path of its own
+  settings, in a folder that Drover may read.
+- Two databases with the same file name, or with the same folder in the bucket, are refused. The folder is
+  `drover-stream` for the state DB and the file name without its extension for the others, such as `anvil-stream`. The
+  same database under two names, such as a symlink or a hard link, is refused too.
+- A database or a key file in the place of a file that the stream writes, such as `backup-status.json` beside the state
+  DB, is refused, also through a link. So is a path with control characters, or one whose symlinks never end.
+- A path with a `..` after a symlink, such as `link/../a.db`, is refused when Litestream would open another file than
+  Drover. Write it without `..`. Litestream gets every database as a full path without `..`, and all other names and
+  values exactly as you wrote them.
+
+The stream reads Litestream's log and saves the last upload and the open errors of each database in
+`backup-status.json`, beside the state DB, at most five seconds later. Debug lines are read but not printed. A database that is `max_lag_secs`
+behind, or whose errors repeat for that long, fails [`drover doctor`](operations.md#drover-doctor). Repeated errors are
+also listed in [what needs you](api.md#what-needs-you).
+
+A database that was never uploaded gets `max_lag_secs` from the first time Litestream started with it. A refused start or
+a restart does not begin that time again. When the database file, the endpoint, the bucket or the folder changes, the
+saved uploads and errors no longer count, and the time begins again when the stream starts with the new settings.
+
+A `dev.drover.backup` job from before this change still tells launchd to leave child processes running. Run
+`drover timer install --force` once to replace it.
 
 ## Outgoing webhooks
 
@@ -918,7 +1063,8 @@ Drover rechecks the current queue, registered lanes, local CI reservation and Gi
 An active check protects both its issue checkout and its ratchet base. A busy drive, unavailable lane
 inventory, unresolved Git state or an occupied Cargo profile leaves the affected checkout for a later pass.
 
-Emptying a profile keeps the checkout, so it also works for an open PR with uncommitted or unpushed work. It removes
+Emptying a profile keeps the checkout, so it also works for an open PR with uncommitted or unpushed work. For a
+merged issue the [stricter rules below](#build-output-of-merged-issues) apply instead. It removes
 `.fingerprint`, `incremental`, `deps`, `build` and `examples` from `target/<profile>` and `target/<triple>/<profile>`
 of issue and ratchet checkouts. The profile must have a `.cargo-lock` that nothing holds, be Git-ignored with nothing
 under `target/` tracked, and have no file changed within five minutes. Binaries directly in the profile and
@@ -929,6 +1075,43 @@ the drive lock, and deletes them after releasing it. It holds the lock for a qua
 five seconds, plus the candidate in progress. It leaves drives a gap of half a second before the next turn. The next pass
 deletes what an interrupted one left behind.
 
+### Build output of merged issues
+
+`drover serve` looks every minute for merged issues whose folder still holds build output, and clears it without
+waiting for low space. This covers `issue-N` and its `issue-N-ratchet-base`. A folder is cleared only when all of this
+is true, and is looked at again a minute later when something cannot be read:
+
+- The issue is merged. A folder whose issue closed without a merge is not part of this.
+- No lane, check or job uses it, and no process of this user has its working directory, program or an open file there.
+  On Linux, a process of this user that `/proc` does not let Drover read keeps every folder, except the session helpers
+  `(sd-pam)`, `sshd`, `sshd-session`, `ssh-agent` and `systemd` (the user's service manager), which are often not
+  readable and do not work in a checkout, and programs that act as another user, such as a running `sudo`. What can be
+  read of such a process still counts.
+- The checkout is clean, and its commits are on origin or are the merged head.
+- Every Cargo lock below a `target` directory, at any depth, can be read and is free.
+- Nothing below a `target` directory changed within five minutes: not the libraries, not a finished binary directly in a
+  profile, not a report. Every file is looked at again once Drover holds the locks, right before the move.
+- Every Cargo profile under `target/` can be read, and no profile appeared or disappeared since the folder was first
+  looked at.
+
+Drover removes `.fingerprint`, `incremental`, `deps`, `build` and `examples` from every Cargo profile under `target/`, for
+any target triple, also below one more directory such as `target/linux/<triple>/debug`, and inside another profile, such as
+`target/debug/<triple>/release`. A profile is a directory with a `.cargo-lock`. Everything else stays: reports, logs,
+`target/gatekeeper`, `target/nextest`, `target/tmp` and files directly in a profile, such as finished binaries. Deeper
+down, a directory with one of these three names is a profile when it has a `.cargo-lock`, as in
+`target/<triple>/nextest`.
+
+Housekeeping also removes whole folders of merged issues, and empties or removes them when `work_dir` is over
+`worktree_budget_gb`. It first makes sure that no process uses the folder and that nothing below a `target` directory
+changed within five minutes, and that the checkout is clean and published. A folder that fails this stays whole and is
+looked at again in a later pass. `drover clean --yes` checks the same. For a folder of any other issue, both keep it
+while a Cargo lock at any depth is held or cannot be read.
+
+The output is moved into a private `.drover-evicted-*` directory under the drive lock and deleted
+after the lock is released, so drives go on. Cargo's locks stay held until the files are gone. Each cleared folder gets
+one `disk-reclaimed` event on its issue, with the freed size in `bytes`. `removed` names each emptied profile, or the
+single directories when only a part of a profile could be moved. `kept` names what could not be moved and is still there.
+
 ### Free space for builds
 
 `min_free_disk_gb` applies to free space on the entire volume containing `work_dir`. Choose a reserve large
@@ -936,8 +1119,11 @@ enough for the remaining output of concurrent builds. Drive checks it before gra
 fix or local check (including overflow checks), and at the end of a drive. Housekeeping also checks it before
 applying the separate worktree budget.
 
-Under pressure, Drover tries the oldest idle Cargo `target/debug/incremental` directories first, including the
-supported Apple debug targets. Only registered issue and ratchet checkouts with clean, published work qualify.
+Under pressure, housekeeping and a drive you ask for first clear [merged issues](#build-output-of-merged-issues) by the
+rules above, one folder at a time until the reserve is met, before they take the drive lock for the rest. The daemon's own
+drives leave that to the pass that runs every minute, and a drive of an unknown repo clears nothing. Then Drover tries the oldest idle Cargo `target/debug/incremental`
+directories, including the supported Apple debug targets. This step never touches the folder of a merged issue, so a
+folder that the rules above protect stays whole. Only registered issue and ratchet checkouts with clean, published work qualify.
 The cache must be Git-ignored, untracked, free of links and recognizable as compiler output. Drover takes Cargo's
 locks without waiting and skips caches modified within five minutes. It checks actual free space after each
 removal. If space is still low it can reclaim hashed debug libraries and metadata from idle `deps` directories

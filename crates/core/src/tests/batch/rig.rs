@@ -176,6 +176,9 @@ impl RepoHost for GitHost {
             let answer = self.fake.merge_pr(target, grant);
             if self.fake.get_pr(target.pr)?.state == "merged" {
                 self.merge_in_git(&target.head, &target.base)?;
+                let mut merged = self.fake.get_pr(target.pr)?;
+                merged.head_sha.clone_from(&target.head);
+                self.fake.with_state(|s| s.prs.insert(target.pr, merged))?;
             }
             answer
         })

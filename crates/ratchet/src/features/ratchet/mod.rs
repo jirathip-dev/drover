@@ -10,5 +10,7 @@ pub mod measure;
 pub(crate) mod prompt;
 pub mod recipe;
 pub(crate) mod share;
+#[cfg(test)]
+mod stop_tests;
 pub mod store;
 pub mod verdict;

@@ -14,13 +14,13 @@ use crate::flow::{
 use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
-use crate::model::notes::{record_findings, LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
+use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 pub use crate::model::report::DriveReport;
 pub use crate::model::report::Merged;
 use crate::model::{
     adopt_pr_option, allocate_fresh_branch, is_forbidden_head_branch, AskRecord, CheckState, HostPr, IssueStage,
-    LandHold, LaneInfo, QueueEntry, StageVerdict, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION,
-    RETRY_MERGE_OPTION, START_FRESH_PR_OPTION,
+    LandHold, LaneInfo, QueueEntry, UpdateConflict, FLEET_SCOPE, PARK_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION,
+    START_FRESH_PR_OPTION,
 };
 use crate::records::pr_match::{default_impl_branch, match_pr_for_issue, pr_links_issue};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
@@ -30,6 +30,7 @@ pub use crate::worktree::manager::GitWorktreeManager;
 pub use crate::worktree::manager::WorktreeManager;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
+use landing::pre_merge_aborted;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -164,21 +165,6 @@ pub(crate) fn is_auto_adopt_eligible(pr: &HostPr, cfg: &RepoConfig) -> bool {
     }
 }
 
-#[must_use]
-pub fn parse_review_verdict(output: &str) -> Option<&str> {
-    for line in output.lines().rev() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.contains("VERDICT: PASS") || upper == "PASS" {
-            return Some("PASS");
-        }
-        if upper.contains("VERDICT: FAIL") || upper == "FAIL" {
-            return Some("FAIL");
-        }
-    }
-    None
-}
-
 fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
     if !sha.is_empty() && !entry.failed_heads.iter().any(|h| h.eq_ignore_ascii_case(sha)) {
         entry.failed_heads.push(sha.to_string());
@@ -188,8 +174,6 @@ fn record_failed_head(entry: &mut QueueEntry, sha: &str) {
 const STAGE_NOTES_MAX_CHARS: usize = 12_000;
 
 pub(crate) const ARCHITECT_NOT_FIXED_NOTE: &str = "architect_not_fixed";
-
-const FINDINGS_MAX_CHARS: usize = 3000;
 
 fn clear_findings(entry: &mut QueueEntry) {
     entry.workflow.notes.remove(LAST_FAILURE_NOTE);
@@ -585,21 +569,6 @@ fn finish_turn(cfg: &RepoConfig) -> &'static str {
     }
 }
 
-fn review_guidance(round: u32, max_rounds: u32) -> String {
-    let scope = if round >= 5 {
-        "Convergence mode. Emit `VERDICT: FAIL` only for P0/P1 blockers (correctness bugs, security \
-         vulnerabilities, data loss, broken requirements or regressions). Otherwise emit `VERDICT: PASS` \
-         and list any minor, theoretical or style concerns as concise follow-up recommendations in the review comment."
-    } else {
-        "Perform a full review and report actionable defects."
-    };
-    format!(
-        "Review round {round}/{max_rounds}. Check correctness, invariants, security, tests, and edge cases. {scope}\n\
-         After a pure-update merge, a passing `drover/checks` on this exact head is authoritative for those \
-         checks. Do not fail solely because the PR body still cites the pre-merge SHA."
-    )
-}
-
 fn pr_branch(matched_pr: Option<&HostPr>, entry: &QueueEntry) -> String {
     matched_pr
         .map(|p| p.head_branch.clone())
@@ -740,84 +709,6 @@ fn attach_issue_labels(host: &dyn RepoHost, issue: u64, data: &mut serde_json::V
     }
 }
 
-fn record_fail_verdict(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str, findings: &str) {
-    let head = entry.head_sha.clone();
-    if let Some(sha) = &head {
-        record_failed_head(entry, sha);
-    }
-    if findings.is_empty() {
-        return;
-    }
-    record_findings(entry, head.as_deref(), findings);
-    let at = match (entry.pr_number, head.as_deref()) {
-        (Some(pr), Some(h)) => format!(" on PR #{pr} at `{h}`"),
-        (Some(pr), None) => format!(" on PR #{pr}"),
-        (None, Some(h)) => format!(" at `{h}`"),
-        (None, None) => String::new(),
-    };
-    drop(host.comment_issue(
-        entry.issue,
-        &format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}"),
-    ));
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "harvest helper updates store, host comments, entry and report"
-)]
-fn harvest_verdict(
-    host: &dyn RepoHost,
-    store: StoreAccess<'_>,
-    repo_name: &str,
-    actor: &str,
-    entry: &mut QueueEntry,
-    lane_name: &str,
-    out: &str,
-    max_rounds: u32,
-    report: &mut DriveReport,
-    opened_asks: &mut Vec<AskRecord>,
-) -> Result<()> {
-    let stage = entry.stage.as_str();
-    let Some(v) = parse_review_verdict(out) else {
-        let ev = (
-            "lane-ended",
-            json!({"lane": lane_name, "stage": stage, "note": "no verdict emitted", "round": entry.round.saturating_add(1)}),
-        );
-        return count_failed_lane_round(
-            store,
-            actor,
-            entry,
-            lane_name,
-            "no verdict emitted",
-            ev,
-            max_rounds,
-            report,
-            opened_asks,
-        );
-    };
-    if entry.stage == IssueStage::Verify {
-        entry.workflow.verify = entry
-            .head_sha
-            .clone()
-            .map(|sha| StageVerdict { sha, pass: v == "PASS" });
-    } else {
-        entry.last_verdict = Some(v.to_string());
-    }
-    let findings = tail_chars(out, FINDINGS_MAX_CHARS);
-    if v == "FAIL" {
-        record_fail_verdict(host, entry, stage, &findings);
-    } else {
-        clear_findings(entry);
-    }
-    let kind = format!("{stage}-verdict");
-    let data = json!({"verdict": v, "head_sha": entry.head_sha, "tail": tail_chars(out, 1200)});
-    store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[(&kind, data)], actor))?;
-    report
-        .actions
-        .push(format!("{repo_name}#{}: harvested {stage} verdict {v}", entry.issue));
-    Ok(())
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "escalation helper updates store, entry, report, and newly opened asks"
@@ -835,6 +726,9 @@ fn count_failed_lane_round(
 ) -> Result<()> {
     let stage = entry.stage.as_str();
     if entry.has_claim() {
+        if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+            entry.add_free_round();
+        }
         let ended = json!({"lane": lane_name, "stage": stage, "note": why, "claimed_by": entry.claimed_by});
         let ended = ("lane-ended", ended);
         store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[ended], actor))?;
@@ -853,20 +747,7 @@ fn count_failed_lane_round(
         "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {} round(s) — how should we proceed?",
         entry.repo, entry.issue, entry.round
     );
-    let options = [format!("Retry {stage} lane"), PARK_OPTION.into()];
-    let pending = PendingDriveAsk::Standard {
-        kind: "owner",
-        question: &prompt,
-        options: &options,
-        images: &[],
-        waiting: None,
-    };
-    if let Some((ask, created)) =
-        store.with(|s| s.queue_save_drive_with_ask(entry, Some(pending), Some(lane_name), &[event], actor))?
-    {
-        if created {
-            opened_asks.push(ask.clone());
-        }
+    if let Some(ask) = retry_ask::open(store, actor, entry, lane_name, &prompt, event, opened_asks)? {
         report.actions.push(format!(
             "{}#{}: {stage} stage left undone ({why}); {} round(s) spent, escalated ask {}",
             entry.repo, entry.issue, entry.round, ask.id
@@ -1272,11 +1153,9 @@ fn harvest_missing_lane(
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
-    if entry.stage == IssueStage::Verify || lane_name.ends_with("-verify") {
-        if let Some(cwd) = worktrees.issue_worktree(repo_name, cfg, entry.issue) {
-            harvest_verify_hars(repo_name, cfg, store, host, &cwd, actor, report, opened_asks);
-        }
-    }
+    let has_captures = entry.stage == IssueStage::Verify || lane_name.ends_with("-verify");
+    let cwd = has_captures.then(|| worktrees.issue_worktree(repo_name, cfg, entry.issue));
+    let hars = cwd.flatten().map(|cwd| scrub_verify_hars(repo_name, &cwd, report));
     entry.lane = None;
     entry.updated_at = Store::now_ts();
     if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
@@ -1293,8 +1172,9 @@ fn harvest_missing_lane(
             report,
             opened_asks,
         )?;
-    } else {
-        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[], actor))?;
+    } else if captures::save_end(store, actor, entry, lane_name)? {
+        let hars = hars.unwrap_or_default();
+        file_har_findings_for_drive(repo_name, cfg, store, host, &hars, actor, report, opened_asks);
     }
     Ok(())
 }
@@ -1453,7 +1333,7 @@ fn run_update(
     entry: &mut QueueEntry,
     expected_pr: &ExpectedPrState,
     branch: &str,
-    (pr_number, head_sha): (u64, String),
+    (pr_number, head_sha, checks): (u64, String, CheckState),
     heavy: Option<&mut HeavySlots>,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
@@ -1484,6 +1364,9 @@ fn run_update(
         .err()
         .and_then(|err| repair::owner_question(ctx, worktrees, entry, pr_number, err));
     let (kind, note) = update_result(entry, &base, pr_number, &head_sha, update);
+    if kind == "pure-update" && checks == CheckState::Pass {
+        merge_turn::take(ctx, entry)?;
+    }
     let recorded =
         kind == "update-failed" && store.with(|s| s.update_failure_recorded(repo_name, entry.issue, &note))?;
     if !recorded {
@@ -1593,7 +1476,7 @@ fn update_result(
         Ok(UpdateOutcome::Conflict { files, refused }) => {
             entry.waiting = Some(format!("merging {base} conflicts in {}", files.join(", ")));
             entry.workflow.merge_retry = None;
-            entry.workflow.update_conflict = Some(UpdateConflict {
+            entry.workflow.conflicted(UpdateConflict {
                 head: head_sha.to_string(),
                 files: files.clone(),
                 extra: Vec::new(),
@@ -1889,7 +1772,7 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
     let mut pr_just_opened = false;
     if entry.pr_number.is_none() && pr.state.eq_ignore_ascii_case("open") {
         pr_just_opened = true;
-        entry.round = 0;
+        entry.reset_rounds();
         entry.workflow.clear_impl_retry();
     }
     entry.pr_number = Some(pr.number);
@@ -1902,6 +1785,9 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
     }
     if pr_changed || (head_changed && !lane_live) {
         clear_findings(entry);
+    }
+    if pr_changed {
+        entry.workflow.merge_turn = None;
     }
     if pr_changed
         || entry
@@ -2053,24 +1939,6 @@ fn record_heavy_fast_check(tracker: &mut HeavyTickTracker, fast_path_pr: bool, e
     if fast_path_pr {
         tracker.record_fast_check(entry);
     }
-}
-
-fn pre_merge_aborted(
-    fresh: &QueueEntry,
-    loaded_stage: IssueStage,
-    pr_number: u64,
-    expected_pr: &ExpectedPrState,
-    head_sha: &str,
-    open_ask_now: bool,
-    done_issues: &HashSet<u64>,
-) -> bool {
-    fresh.stage != loaded_stage
-        || fresh.pr_number != Some(pr_number)
-        || fresh.workflow.pr_head_branch != expected_pr.pr_head_branch
-        || fresh.head_sha.as_deref() != Some(head_sha)
-        || open_ask_now
-        || fresh.workflow.still_holds().is_some()
-        || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
 }
 
 fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str, issue: u64) {
@@ -2297,7 +2165,8 @@ pub fn drive_repo(
             &mut opened_asks,
             None,
             Fleet::default(),
-        )?;
+        )
+        .inspect_err(|_| captures::scrub_ended(repo_name, StoreAccess::Direct(store), lanes))?;
         if let Some(report) = done {
             return Ok(report);
         }
@@ -2621,9 +2490,15 @@ pub fn drive_repo_with_context(
                 asked_lanes.push(lane_name);
                 continue;
             }
-            let mut found = None;
+            let has_captures = should_harvest_verify_hars(entry.stage, lane, &lane_name);
+            if has_captures {
+                drop(scrub_verify_hars(repo_name, Path::new(&lane.cwd), &mut report));
+            }
+            let (mut found, mut review_error) = (None, None);
             let read = if entry.workflow.spike.is_some() {
                 crate::spike::read_findings(lanes, &lane_name, cfg).map(|f| found.insert(f).tail.clone())
+            } else if harvest_kind(entry.stage, false) == HarvestKind::Verdict {
+                review::read(lanes, lane, cfg, &mut review_error)
             } else {
                 lanes
                     .read_lane(&lane_name, harvest_tail_lines(entry.stage, lane.cloud))
@@ -2649,9 +2524,18 @@ pub fn drive_repo_with_context(
             if keeps_unread && read.is_err() && lane.state != "gone" {
                 continue;
             }
+            let Ok(superseded) = pr_snapshot.superseded(entry, &lane_name, &mut report) else {
+                unclosed_lanes.push(lane_name);
+                continue;
+            };
             let Some(ended) = closing.close(entry, lane, false, &mut report)? else {
                 unclosed_lanes.push(lane_name);
                 continue;
+            };
+            let hars = if has_captures {
+                scrub_verify_hars(repo_name, Path::new(&lane.cwd), &mut report)
+            } else {
+                Vec::new()
             };
             if closing.settle(entry, &lane_name, &ended, &mut report, opened_asks)? {
                 continue;
@@ -2667,6 +2551,10 @@ pub fn drive_repo_with_context(
             if !has_findings && ctx.end_claimed_lane(entry, &lane_name, actor, &mut report)? {
                 continue;
             }
+            if let Some(superseded) = superseded {
+                review::superseded::drop_result(store, actor, entry, &lane_name, superseded, &mut report)?;
+                continue;
+            }
             match harvest_kind(entry.stage, entry.workflow.spike.is_some()) {
                 HarvestKind::Spike => {
                     let why = match &read {
@@ -2677,31 +2565,31 @@ pub fn drive_repo_with_context(
                     store.with(|s| s.lane_watch_forget(&lane_name))?;
                 }
                 HarvestKind::Verdict => {
-                    if should_harvest_verify_hars(entry.stage, lane, &lane_name) {
-                        harvest_verify_hars(
-                            repo_name,
-                            cfg,
-                            store,
-                            host,
-                            &PathBuf::from(&lane.cwd),
-                            actor,
-                            &mut report,
-                            opened_asks,
-                        );
-                    }
                     let out = read.unwrap_or_default();
-                    harvest_verdict(
+                    let saved = review::harvest_verdict(
                         host,
                         store,
                         repo_name,
                         actor,
                         entry,
                         &lane_name,
-                        &out,
-                        cfg.max_rounds,
+                        (&out, review_error.as_deref()),
+                        cfg,
                         &mut report,
                         opened_asks,
                     )?;
+                    if saved {
+                        file_har_findings_for_drive(
+                            repo_name,
+                            cfg,
+                            store,
+                            host,
+                            &hars,
+                            actor,
+                            &mut report,
+                            opened_asks,
+                        );
+                    }
                 }
                 HarvestKind::PreImpl => {
                     harvest_pre_impl(
@@ -2739,19 +2627,18 @@ pub fn drive_repo_with_context(
                     )?;
                 }
                 HarvestKind::Other => {
-                    if should_harvest_verify_hars(entry.stage, lane, &lane_name) {
-                        harvest_verify_hars(
+                    if captures::save_end(store, actor, entry, &lane_name)? {
+                        file_har_findings_for_drive(
                             repo_name,
                             cfg,
                             store,
                             host,
-                            &PathBuf::from(&lane.cwd),
+                            &hars,
                             actor,
                             &mut report,
                             opened_asks,
                         );
                     }
-                    store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(&lane_name), &[], actor))?;
                 }
             }
         }
@@ -2810,7 +2697,7 @@ pub fn drive_repo_with_context(
         let snapshot_entries = entries.clone();
         let pr_facts = open_pr_facts(repo_name, cfg, &entries, &pr_snapshot.prs, &trusted_authors, worktrees);
         let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
-        let remaining = if let Some(slots) = heavy.as_deref() {
+        let mut remaining = if let Some(slots) = heavy.as_deref() {
             let plan = HeavyPlanCtx {
                 worktrees,
                 cfg,
@@ -2833,6 +2720,8 @@ pub fn drive_repo_with_context(
         } else {
             entries.into_iter().map(|entry| entry.issue).collect()
         };
+        let queues = [&mut remaining, &mut turn.deferred_checks];
+        merge_turn::first(cfg, turn.batching, queues, &snapshot_entries);
         report.in_flight = in_flight;
         PendingDrive {
             remaining,
@@ -3040,15 +2929,7 @@ pub fn drive_repo_with_context(
                 ));
             }
             if pr.state.eq_ignore_ascii_case("closed") || foreign_issue || forbidden_head {
-                entry.pr_number = None;
-                entry.pr_url = None;
-                entry.pr_draft = false;
-                entry.head_sha = None;
-                entry.last_verdict = None;
-                entry.workflow.verify = None;
-                entry.workflow.update_conflict = None;
-                entry.workflow.pr_head_branch = None;
-                clear_findings(entry);
+                landing::detach_pr(entry);
                 matched_pr =
                     match_eligible_pr_for_entry(entry, cfg, &pr_snapshot.prs, &snapshot_entries, &trusted_authors);
             }
@@ -3132,6 +3013,7 @@ pub fn drive_repo_with_context(
         let decided = lane_push::fix_leak(&facts, decided);
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
+        merge_turn::give_up(&ctx, entry, &expected_pr, &facts, &decided)?;
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
@@ -3670,7 +3552,7 @@ pub fn drive_repo_with_context(
                     entry,
                     &expected_pr,
                     &branch,
-                    (pr_number, head_sha),
+                    (pr_number, head_sha, checks),
                     heavy.as_deref_mut(),
                     &mut report,
                     opened_asks,
@@ -3705,10 +3587,11 @@ pub fn drive_repo_with_context(
                 {
                     pr_snapshot.publish_body(&ctx, &cwd, entry, pr, actor, &mut report);
                 }
+                let round = entry.review_round();
                 let prompt = format!(
-                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Review PR #{pr_number} for {repo_name}#{} at head `{head_sha}`.\n{}\n{}{}\nPut every finding in your final message, whole. Make its last line exactly `VERDICT: PASS` or `VERDICT: FAIL`, without the backticks and with nothing else on it.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
-                    review_guidance(entry.round, cfg.max_rounds),
+                    review::guidance(round, cfg.rounds.blockers_only_from_round),
                     ctx.conventions("rev", &cwd),
                     crate::bundle::reviewer_note(&ctx, host, entry.issue)?,
                     diff_excerpt(host, pr_number),
@@ -3736,7 +3619,7 @@ pub fn drive_repo_with_context(
                     |lane_name| {
                         Some((
                             "spawn-review".into(),
-                            json!({"pr": pr_number, "head_sha": head_sha, "lane": lane_name, "branch": branch}),
+                            json!({"pr": pr_number, "head_sha": head_sha, "round": round, "lane": lane_name, "branch": branch}),
                         ))
                     },
                 )? {
@@ -3776,8 +3659,9 @@ pub fn drive_repo_with_context(
                     har_dir.display()
                 );
                 let prompt = format!(
-                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{har_note}\n\nIssue description:\n{body}\n{}{}\nEnd your final line with exactly `VERDICT: PASS` or `VERDICT: FAIL`.\n\nDiff:\n```diff\n{}\n```",
+                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{}\n{har_note}\n\nIssue description:\n{body}\n{}{}\nPut every finding in your final message, whole. Make its last line exactly `VERDICT: PASS` or `VERDICT: FAIL`, without the backticks and with nothing else on it.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
+                    review::severity(entry.review_round(), cfg.rounds.blockers_only_from_round),
                     ctx.conventions("verify", &cwd),
                     crate::bundle::reviewer_note(&ctx, host, entry.issue)?,
                     diff_excerpt(host, pr_number),
@@ -3846,7 +3730,7 @@ pub fn drive_repo_with_context(
                 };
                 let failure_notes = format!(
                     "{}{}",
-                    findings_section(entry, &head_sha),
+                    review::fix_findings(entry, &head_sha, &cwd, &mut report),
                     lane_push::leak_section(entry, cfg)
                 );
                 let prompt = format!(
@@ -3874,11 +3758,10 @@ pub fn drive_repo_with_context(
                     &done_issues,
                     |e| {
                         record_failed_head(e, &head_sha);
-                        e.round = next_round;
+                        e.start_round(next_round, &head_sha);
                         e.head_sha = Some(head_sha.clone());
                         e.last_verdict = None;
                         e.workflow.verify = None;
-                        e.workflow.start_fix_round();
                         e.workflow.update_conflict = None;
                         if let Some(mark) = e.workflow.batch_mark.as_mut() {
                             mark.failed = None;
@@ -3914,12 +3797,12 @@ pub fn drive_repo_with_context(
                 else {
                     continue;
                 };
-                let batch_wait = if turn.batching {
+                let merge_wait = if turn.batching {
                     batch_ctx.holds_merges(&turn.checking)?
                 } else {
-                    None
+                    merge_turn::wait(&ctx, entry, pr, &done_issues, &mut pr_snapshot)?
                 };
-                if let Some(reason) = batch_wait {
+                if let Some(reason) = merge_wait {
                     checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
                     continue;
                 }
@@ -4170,16 +4053,9 @@ pub fn drive_repo_with_context(
     Ok(Some(report))
 }
 
-pub(crate) fn harvest_verify_hars(
-    repo_name: &str,
-    cfg: &RepoConfig,
-    store: StoreAccess<'_>,
-    host: &dyn RepoHost,
-    cwd: &Path,
-    actor: &str,
-    report: &mut DriveReport,
-    opened_asks: &mut Vec<AskRecord>,
-) {
+pub(crate) type HarFindings = Vec<(crate::har::HarFinding, Option<String>)>;
+
+pub(crate) fn scrub_verify_hars(repo_name: &str, cwd: &Path, report: &mut DriveReport) -> HarFindings {
     let dirs = crate::har::har_dirs_for_worktree(cwd);
     let analysis_cfg = match crate::ratchet::recipe::resolve(&crate::ratchet::recipe::Dir(cwd), "speed-app") {
         Ok(crate::ratchet::recipe::Resolved::Recipe { network: Some(net), .. }) => net.analysis_config(),
@@ -4208,21 +4084,10 @@ pub(crate) fn harvest_verify_hars(
             }
         }
     }
-    if !findings.is_empty() {
-        drop(file_har_findings_for_drive(
-            repo_name,
-            cfg,
-            store,
-            host,
-            &findings,
-            actor,
-            report,
-            opened_asks,
-        ));
-    }
+    findings
 }
 
-fn file_har_findings_for_drive(
+pub(crate) fn file_har_findings_for_drive(
     repo_name: &str,
     cfg: &RepoConfig,
     store: StoreAccess<'_>,
@@ -4256,14 +4121,18 @@ fn file_har_findings_for_drive(
 
 pub mod batch;
 pub mod body_gate;
+pub mod captures;
 pub mod checks;
 pub mod claim;
 mod fix_check;
 mod landing;
 mod lane_push;
+mod merge_turn;
 mod pr_body;
 use drover_runners::remote;
 pub mod repair;
+mod retry_ask;
+mod review;
 pub mod slot;
 pub mod stuck_merge;
 #[cfg(test)]

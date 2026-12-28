@@ -1,5 +1,5 @@
 use crate::db::Store;
-use crate::model::BatchState;
+use crate::model::{BatchState, PendingMerge};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,8 @@ pub struct Batch {
     pub repo: String,
     pub id: String,
     pub base: String,
+    #[serde(default)]
+    pub integration: String,
     pub members: Vec<Member>,
     pub phase: Phase,
     pub good: usize,
@@ -56,6 +58,12 @@ pub struct Batch {
     pub pr: Option<u64>,
     pub errors: u32,
     pub retry_at: i64,
+    #[serde(default)]
+    pub merge_sent: Option<i64>,
+    #[serde(default)]
+    pub merge_refused: Option<String>,
+    #[serde(default)]
+    pub merge_stale: Option<String>,
     pub tree_checked: bool,
 }
 
@@ -80,12 +88,13 @@ impl Batch {
         matches!(self.phase, Phase::Checking | Phase::Landing)
     }
 
-    pub fn paused(&self) -> bool {
-        self.retry_at > Store::now_ts()
+    pub fn paused_at(&self, now: i64) -> bool {
+        self.retry_at > now
     }
 
     pub fn needs_worker(&self) -> bool {
-        self.active() && (matches!(self.step(), Step::Check(_)) || self.paused())
+        self.active()
+            && (matches!(self.step(), Step::Check(_)) || self.paused_at(Store::now_ts()) || self.merge_sent.is_some())
     }
 
     pub fn work(&self) -> &'static str {
@@ -131,6 +140,15 @@ impl Batch {
     pub fn branch(&self) -> Result<String> {
         let head = self.head(self.members.len())?;
         Ok(format!("{BRANCH_PREFIX}{}", short(head)))
+    }
+
+    pub fn target(&self, pr: u64) -> Result<PendingMerge> {
+        Ok(PendingMerge {
+            pr,
+            head: self.head(self.members.len())?.to_string(),
+            branch: self.branch()?,
+            base: self.integration.clone(),
+        })
     }
 
     pub fn wait_text(&self, issue: u64, note: &str) -> String {
@@ -221,6 +239,7 @@ mod tests {
             repo: "demo".into(),
             id: "b1".into(),
             base: "f".repeat(40),
+            integration: "staging".into(),
             members: (1..=size).map(member).collect(),
             phase: Phase::Checking,
             good: 0,
@@ -230,6 +249,9 @@ mod tests {
             pr: None,
             errors: 0,
             retry_at: 0,
+            merge_sent: None,
+            merge_refused: None,
+            merge_stale: None,
             tree_checked: false,
             failed_gates: vec![],
         }

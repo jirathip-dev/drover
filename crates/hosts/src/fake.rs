@@ -38,11 +38,14 @@ pub struct FakeState {
     pub comments: Vec<(u64, String)>,
     pub comment_max_bytes: Option<usize>,
     pub fail_comment_issue: BTreeSet<u64>,
+    pub refuse_comments_after: Option<usize>,
     pub issue_comments: BTreeMap<u64, Vec<HostComment>>,
     pub pr_comments: BTreeMap<u64, Vec<HostComment>>,
     pub merged_prs: Vec<(u64, String)>,
     pub fail_get_issue: BTreeSet<u64>,
     pub fail_get_pr: BTreeSet<u64>,
+    pub cached_prs: BTreeMap<u64, HostPr>,
+    pub on_get_pr: Option<fn(&mut FakeState, u64) -> Result<()>>,
     pub fail_close_issue: BTreeSet<u64>,
     pub fail_reopen_issue: BTreeSet<u64>,
     pub fail_create_issue: BTreeSet<String>,
@@ -59,6 +62,9 @@ pub struct FakeState {
     pub defer_merge: Option<String>,
     pub refuse_merge: Option<String>,
     pub stale_merge: Option<String>,
+    pub merged_meanwhile: bool,
+    pub merge_lands_on: Option<String>,
+    pub merge_shows_late: bool,
     pub merge_calls: usize,
     pub lose_merge_response: bool,
     pub lose_create_response: bool,
@@ -184,7 +190,9 @@ impl RepoHost for FakeHost {
 
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         self.with_state(|s| {
-            if s.fail_comment_issue.contains(&number) || s.comment_max_bytes.is_some_and(|max| body.len() > max) {
+            let full = s.refuse_comments_after.is_some_and(|max| s.comments.len() >= max);
+            let long = s.comment_max_bytes.is_some_and(|max| body.len() > max);
+            if full || long || s.fail_comment_issue.contains(&number) {
                 return Err(anyhow!("fake host: refused the comment on #{number}"));
             }
             s.comments.push((number, body.to_string()));
@@ -298,6 +306,12 @@ impl RepoHost for FakeHost {
 
     fn get_pr(&self, number: u64) -> Result<HostPr> {
         self.with_state(|s| {
+            if let Some(seen) = s.cached_prs.get(&number) {
+                return Ok(seen.clone());
+            }
+            if let Some(run) = s.on_get_pr {
+                run(s, number)?;
+            }
             if s.fail_get_pr.contains(&number) {
                 return Err(anyhow!("host unavailable fetching PR #{number}"));
             }
@@ -347,7 +361,10 @@ impl RepoHost for FakeHost {
     }
 
     fn invalidate_cache(&self) {
-        drop(self.with_state(|s| s.cache_invalidations += 1));
+        drop(self.with_state(|s| {
+            s.cache_invalidations += 1;
+            s.cached_prs.clear();
+        }));
     }
 
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
@@ -484,6 +501,14 @@ impl RepoHost for FakeHost {
         if let Some(reason) = self.with_state(|s| s.defer_merge.clone())? {
             return Err(MergeDeferred(reason).into());
         }
+        let meanwhile = self.with_state(|s| {
+            let pr = s.prs.get_mut(&pr_number).filter(|_| s.merged_meanwhile)?;
+            pr.state = "merged".into();
+            Some(format!("PR #{pr_number} is not open (state=merged)"))
+        })?;
+        if let Some(reason) = meanwhile {
+            return Err(MergeRefused { reason, refresh: false }.into());
+        }
         if let Some(reason) = self.with_state(|s| s.refuse_merge.clone())? {
             return Err(MergeRefused { reason, refresh: false }.into());
         }
@@ -494,8 +519,11 @@ impl RepoHost for FakeHost {
             return Err(anyhow!("{err}"));
         }
         self.with_state(|s| {
-            if let Some(pr) = s.prs.get_mut(&pr_number) {
+            if let Some(pr) = s.prs.get_mut(&pr_number).filter(|_| !s.merge_shows_late) {
                 pr.state = "merged".into();
+                if let Some(base) = s.merge_lands_on.clone() {
+                    pr.base_branch = base;
+                }
             }
             s.merged_prs.push((pr_number, grant.head().to_string()));
             if s.lose_merge_response {

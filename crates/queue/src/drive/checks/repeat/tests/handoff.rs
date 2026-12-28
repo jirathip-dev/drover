@@ -1,0 +1,87 @@
+use super::chained::{chained, runs};
+use super::Rig;
+use crate::config::runners::RunnerName;
+use crate::drive::checks::repeat::Rounds;
+use crate::model::CheckState;
+use crate::process::Clock;
+use anyhow::{bail, Context, Result};
+use serde_json::json;
+use std::time::Duration;
+
+#[test]
+fn issue_440_the_gates_left_by_a_remote_run_never_grow_into_a_whole_local_check() -> Result<()> {
+    for says in ["after", "liar", "cut", "both"] {
+        let left = format!("mac {says} pass");
+        let mut rig = Rig::new(&[("rust/test", "mac pass pass"), ("swift/test", &left)])?;
+        rig.cfg.check_runners = vec![RunnerName::Runners];
+        let held = rig.verdict(RunnerName::Runners, rig.command())?;
+        assert!(held.is_err() && rig.remote_pass.borrow().is_some(), "{held:?}");
+        assert_eq!(rig.check(RunnerName::Local, rig.command())?, CheckState::Pass, "{says}");
+        let log = rig.log()?;
+        let two = ["here rust/test", "here swift/test"];
+        assert_eq!(log[..2], ["here core/hygiene", "boat all"]);
+        assert_eq!(log[2..], [two, two].concat(), "{says}");
+        let repeat = &rig.events("checks-repeat")?[0];
+        assert_eq!(
+            (&repeat["failed_gates"], &repeat["whole"]),
+            (&json!(["swift/test"]), &json!(false))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_440_a_check_with_only_the_measurement_left_never_calls_gatekeeper() -> Result<()> {
+    let rig = Rig::new(&[("rust/test", "mac")])?;
+    assert!(rig.verdict(RunnerName::Runners, rig.command())?.is_err());
+    rig.remote_pass.borrow_mut().as_mut().context("a pass")?.left.clear();
+    let (log, lists) = (rig.log()?, rig.lists()?);
+    rig.break_the_plan("exit 2")?;
+    assert_eq!(rig.check(RunnerName::Local, rig.command())?, CheckState::Pass);
+    assert_eq!((rig.log()?, rig.lists()?), (log, lists));
+
+    let rounds = Rounds {
+        cfg: &rig.cfg,
+        cwd: &rig.cwd,
+        command: &rig.command(),
+        limit: Some(Duration::from_secs(600)),
+        run: &|command, _| bail!("ran {command}"),
+        note: &|_| bail!("a repeat"),
+    };
+    let clock = Clock::start(Duration::from_secs(60));
+    let end = clock.end();
+    let ended = rounds.go(Some(&[]), Some(clock), 1)?;
+    assert!(ended.ok && end.is_some());
+    assert_eq!(ended.clock.context("a clock")?.end(), end);
+    Ok(())
+}
+
+#[test]
+fn issue_440_gates_left_for_this_host_do_not_run_without_a_plan() -> Result<()> {
+    let left = [("rust/test", "mac red"), ("swift/test", "after pass")];
+    for (retries, how, broken) in [(0, "exit 2", 1), (1, "exit 2", 2), (1, "echo '{'; exit 0", 2)] {
+        let rig = chained(&left, retries)?;
+        assert!(rig.verdict(RunnerName::Runners, rig.command())?.is_err());
+        let (before, lists) = (rig.log()?, rig.lists()?);
+        rig.break_the_plan(how)?;
+        assert_eq!(rig.check(RunnerName::Local, rig.command())?, CheckState::Fail);
+        assert_eq!(rig.log()?, before, "{how}");
+        assert_eq!(rig.lists()?, lists + broken, "{how}");
+        let fail = &rig.events("checks-fail")?[0];
+        let tail = fail["tail"].as_str().context("a tail")?;
+        assert!(tail.contains("rust/test, swift/test did not run: no plan"), "{tail}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_440_gates_left_for_this_host_run_once_a_repeat_can_plan_them() -> Result<()> {
+    let rig = chained(&[("rust/test", "mac pass"), ("swift/test", "after pass")], 1)?;
+    assert!(rig.verdict(RunnerName::Runners, rig.command())?.is_err());
+    rig.break_the_plan("rm \"$ctl/broken\"; exit 2")?;
+    assert_eq!(rig.check(RunnerName::Local, rig.command())?, CheckState::Pass);
+    assert_eq!(runs(&rig)?, ["boat all", "here rust/test", "here swift/test"]);
+    let repeat = &rig.events("checks-repeat")?[0];
+    assert_eq!((&repeat["failed_gates"], &repeat["whole"]), (&json!([]), &json!(false)));
+    Ok(())
+}

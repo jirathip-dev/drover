@@ -62,6 +62,10 @@ pub trait RepoHost: Send + Sync {
         self.list_prs(false)
     }
     fn get_pr(&self, number: u64) -> Result<HostPr>;
+    fn get_pr_fresh(&self, number: u64) -> Result<HostPr> {
+        self.invalidate_cache();
+        self.get_pr(number)
+    }
     fn list_pr_comments(&self, _number: u64) -> Result<Vec<HostComment>> {
         Ok(Vec::new())
     }
@@ -181,7 +185,7 @@ mod test_http;
 
 #[cfg(test)]
 mod tests {
-    use super::model::{HostConfig, MergeDeferred, ProviderKind};
+    use super::model::{HostConfig, MergeDeferred, MergeRefused, ProviderKind};
     use super::test_http::{merge_of, serve, NO_ANSWER};
     use super::{build_host, collect_pages, is_temporary, pr_edit_payload, RepoHost};
     use anyhow::{Context, Result};
@@ -237,6 +241,74 @@ mod tests {
                 assert!(error.is::<MergeDeferred>(), "{provider:?} HTTP {status}: {error:#}");
                 assert_eq!(seen.count("/7"), 1, "{provider:?} sent the merge again");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bug_354_only_a_busy_anvil_pr_leaves_the_merge_outcome_open() -> Result<()> {
+        let (target, grant) = merge_of(7, &"b".repeat(40))?;
+        for (detail, open) in [
+            ("PR demo #7 is busy: timed out after 5000ms waiting for PR lock", true),
+            ("PR demo #7 is busy: lock is already held by an enclosing merge", true),
+            ("PR head changed since review or checks, refresh before merging", false),
+            ("base branch moved or was deleted during the merge, retry", false),
+        ] {
+            let (base, _) = serve(move |_| (409, json!({ "error": detail }).to_string()))?;
+            let host = host_at(ProviderKind::Anvil, base)?;
+            let error = host.merge_pr(&target, &grant).err().context("the merge was believed")?;
+            assert_eq!(error.is::<MergeDeferred>(), open, "{detail}: {error:#}");
+            assert_eq!(error.is::<MergeRefused>(), !open, "{detail}: {error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bug_354_forgejo_names_the_head_branch_of_a_pr_after_the_branch_is_deleted() -> Result<()> {
+        for (shown, label, branch) in [
+            ("refs/pull/7/head", "drover/batch-1", "drover/batch-1"),
+            ("refs/pull/7/head", "", "refs/pull/7/head"),
+            ("drover/batch-1", "o:drover/batch-1", "drover/batch-1"),
+        ] {
+            let pr = json!({
+                "number": 7, "title": "batch", "body": "", "state": "closed", "merged": true,
+                "head": { "ref": shown, "label": label, "sha": "aaaa", "repo_id": 1 },
+                "base": { "ref": "staging", "sha": "bbbb", "repo_id": 1 }
+            });
+            let (base, _) = serve(move |_| (200, pr.to_string()))?;
+            let pr = host_at(ProviderKind::Forgejo, base)?.get_pr(7)?;
+            assert_eq!((pr.head_branch.as_str(), pr.state.as_str()), (branch, "merged"));
+            assert!(pr.same_repo);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_fresh_pr_read_skips_the_cached_answer_on_every_remote_host() -> Result<()> {
+        for provider in [ProviderKind::Github, ProviderKind::Azure, ProviderKind::Forgejo] {
+            let (base, seen) = serve({
+                let asked = std::sync::atomic::AtomicUsize::new(0);
+                move |_| {
+                    let asked = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(head) = ["old", "new"].get(asked) else {
+                        return (502, "down".into());
+                    };
+                    let pr = json!({
+                        "number": 7, "title": "t", "body": "", "state": "open",
+                        "head": { "ref": "b", "label": "", "sha": head }, "base": { "ref": "staging", "sha": "c" },
+                        "pullRequestId": 7, "status": "active", "lastMergeSourceCommit": { "commitId": head }
+                    });
+                    (200, pr.to_string())
+                }
+            })?;
+            let host = host_at(provider, base)?;
+            let heads = [host.get_pr(7)?, host.get_pr(7)?, host.get_pr_fresh(7)?].map(|pr| pr.head_sha);
+            assert_eq!(heads, ["old", "old", "new"], "{provider:?}");
+            assert!(
+                host.get_pr_fresh(7).is_err(),
+                "{provider:?}: an old answer for a failed read"
+            );
+            assert_eq!(seen.count("GET "), 3, "{provider:?}");
         }
         Ok(())
     }

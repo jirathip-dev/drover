@@ -1,3 +1,5 @@
+mod branch;
+
 use crate::cache::{shared_cache, HostCache};
 use crate::http::{is_rate_limited, HttpPool, HttpRequest, HttpResponse};
 use crate::model::{
@@ -5,6 +7,7 @@ use crate::model::{
 };
 use crate::{collect_pages, parse_rfc3339, pr_edit_payload, RepoHost};
 use anyhow::{anyhow, bail, Context, Result};
+use branch::FjBranchRef;
 use drover_laws::merge::MayMerge;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -185,7 +188,7 @@ impl ForgejoHost {
             title: r.title,
             body: r.body.unwrap_or_default(),
             state: if r.merged { "merged".into() } else { r.state },
-            head_branch: r.head.ref_name.clone(),
+            head_branch: r.head.branch_name(),
             head_sha: r.head.sha.clone(),
             base_branch: r.base.ref_name.clone(),
             same_repo: self.is_same_repo(&r.head, &r.base),
@@ -529,17 +532,6 @@ struct FjRepo {
     id: Option<i64>,
     #[serde(default)]
     full_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct FjBranchRef {
-    #[serde(rename = "ref")]
-    ref_name: String,
-    sha: String,
-    #[serde(default)]
-    repo_id: Option<i64>,
-    #[serde(default)]
-    repo: Option<FjRepo>,
 }
 
 #[derive(Deserialize)]

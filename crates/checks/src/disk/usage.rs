@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -24,6 +25,29 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
                 } else {
                     total = total.saturating_add(meta.len());
                 }
+            }
+        }
+    }
+    total
+}
+
+pub(super) fn freeable_bytes(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut linked: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let Ok(meta) = path.symlink_metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let seen = linked.entry((meta.dev(), meta.ino())).or_default();
+            *seen += 1;
+            if *seen == meta.nlink() {
+                total = total.saturating_add(meta.len());
             }
         }
     }
@@ -113,7 +137,22 @@ pub fn disk_usage(path: &Path) -> Option<DiskUsage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_df_pk, DiskUsage};
+    use super::{freeable_bytes, parse_df_pk, DiskUsage};
+    use crate::scratch::ScratchDir;
+
+    #[test]
+    fn a_file_counts_as_freeable_once_and_only_with_all_its_names() -> anyhow::Result<()> {
+        let tmp = ScratchDir::new("usage-links")?;
+        let trash = tmp.join("trash");
+        std::fs::create_dir_all(trash.join("deps"))?;
+        std::fs::write(trash.join("deps/a"), [0_u8; 10])?;
+        std::fs::hard_link(trash.join("deps/a"), trash.join("b"))?;
+        std::fs::write(trash.join("c"), [0_u8; 100])?;
+        assert_eq!(freeable_bytes(&trash), 110);
+        std::fs::hard_link(trash.join("c"), tmp.join("kept"))?;
+        assert_eq!(freeable_bytes(&trash), 10);
+        Ok(())
+    }
 
     #[test]
     fn disk_use_is_read_from_df_output() {

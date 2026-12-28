@@ -14,7 +14,7 @@ fails. Read-only.
 | ``account `<name>` `` | a configured `account` / `default_account` is missing from shed or signed out |
 | `anvil <api>` | an Anvil repo's `api_url` `/api/v1/health` is not `{"ok": true}` |
 | `gatekeeper <repo>` | the repo has `.gatekeeper/config.toml` on its integration branch but no `.gatekeeper/run` wrapper and no `gatekeeper` on PATH, so its gate never runs (a configured `check_cmd` wins; no gatekeeper and no `check_cmd` is a warning) |
-| `backup …` | `[backup]` is set but `litestream` is missing, the config was never installed, or `litestream replicate` isn't running; a database written more than 600 s after its last upload is a "stream quiet" warning |
+| `backup …` | `[backup]` is set and one of these is true: `litestream` is missing, the config was never installed, the configured databases cannot be streamed together, no Litestream or more than one runs with it, the newest upload of a database is more than `max_lag_secs` older than its newest write, or its sync errors have repeated for that long. When only a Litestream with other or unknown settings runs, the row is a warning, because Drover cannot see its uploads. See [the backup stream](configuration.md#the-backup-stream) |
 | `worktrees <repo>` | warns on issue worktrees no queued or in-flight issue owns, and names the dirty ones `clean` will keep |
 
 ## `drover waiting [--repo r]`
@@ -41,8 +41,19 @@ the drive lock. Before removing a checkout it checks live lanes and the current 
 A busy drive defers the removal. The worker's checkout and measurement base stay protected, and
 `clean --yes` asks you to retry after the run. An unlocked file left by a stopped daemon is harmless. Do not remove the lock file.
 
-Before posting a status the worker reacquires the drive lock and checks the current PR, branch, commit,
-body, checkout and queue state. A changed input produces `checks-stale` and a fresh pass. A command
+While a check runs, the daemon looks at the PR on its host about once a minute. If the PR has another head, or was closed
+or merged, the check ends early: its command gets `TERM` and up to 10 seconds to clean up, then `KILL`. A
+`checks-stale` event names both commits as `head_sha` and `new_head_sha`, with the PR's state in `pr_state`. It uses no
+fix round, the old commit is not tried again, and the new one is checked next. A push that only merges the base counts
+as a new commit too. When the host cannot be reached, or only the PR text changed, the check goes on. Batch checks and
+the checks of a manual `drover drive` are not stopped this way.
+
+Before posting a status the worker looks at the checkout: its commit, branch and uncommitted changes. This runs outside
+the drive lock, ends when the PR changes and may take 5 minutes, after which the check counts as an error and is tried
+again. The worker then reacquires the drive lock. If another drive holds it, the worker waits and looks at the checkout
+again, and a change of the PR ends that wait. Under the lock it reads the PR from the host, not from the cache, and
+checks its branch, commit and body and the queue state.
+A changed input produces `checks-stale` and a fresh pass. A command
 failure still goes through the normal fix and review process. On `checks-error`, inspect the event for
 an infrastructure error. The reservation is released and the next periodic pass can retry. Graceful
 shutdown drains the current worker and stops a running
@@ -210,7 +221,8 @@ A dry run unless `--yes`. Refuses to run when shed can't list lanes. Prunes:
 - lanes that are not live, whose queued issue is merged or closed, or has moved on to another lane (live lanes,
   lanes with no issue or an unqueued one, and an in-flight issue's lane are never closed);
 - `issue-N` worktrees with no queued or in-flight issue and no live lane in them; dirty or unpushed ones are kept
-  and listed;
+  and listed. One with a running build or recent build output stays too, and its line says why
+  ([rules](configuration.md#build-output-of-merged-issues));
 - orphaned subagent worktrees under `repo.git/.claude/worktrees/*` not owned by a live lane (dirty or unpushed ones
   are kept and listed), followed by `git worktree prune`;
 - remote `drover/issue-N` branches with no open PR and no live lane, whose issue is merged or closed in the queue,

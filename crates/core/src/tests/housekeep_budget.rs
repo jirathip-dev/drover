@@ -240,7 +240,7 @@ fn build_output(wt: &Path) -> Result<PathBuf> {
     std::fs::write(profile.join("app"), "binary")?;
     std::fs::create_dir_all(wt.join("target/gatekeeper"))?;
     std::fs::write(wt.join("target/gatekeeper/report.json"), "evidence")?;
-    set_tree_mtime(&profile, fake_now())?;
+    set_tree_mtime(&wt.join("target"), fake_now())?;
     Ok(profile)
 }
 
@@ -301,5 +301,128 @@ fn build_output_in_use_recent_locked_or_tracked_is_kept() -> Result<()> {
     build.unlock()?;
     let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
     assert_eq!(report.removed_build_output, ["demo/issue-3/target/debug"]);
+    Ok(())
+}
+
+#[test]
+fn a_merged_folder_is_cleared_off_the_drive_lock_unless_a_lane_or_check_uses_it() -> Result<()> {
+    let tmp = ScratchDir::new("budget-merged")?;
+    let (mut cfg, _, checkouts) = fixture(&tmp, 3)?;
+    cfg.state_db = tmp.join("state.db");
+    let [idle, lane, checked] = checkouts.as_slice() else {
+        return Err(anyhow!("three checkouts"));
+    };
+    let store = Store::open(&cfg.state_db)?;
+    for (n, wt) in (1..).zip(&checkouts) {
+        build_output(wt)?;
+        store.queue_add("demo", n, None, None, "test")?;
+        let mut row = store.queue_get("demo", n)?.ok_or_else(|| anyhow!("queue row"))?;
+        row.stage = crate::model::IssueStage::Merged;
+        store.queue_upsert(&row)?;
+    }
+    let lanes = Arc::new(FakeLaneRunner::new());
+    drover_checks::test_support::running_editor(&lanes, &lane.join("src"))?;
+    lanes.with_state(|s| s.fail_list = true)?;
+    let check = lockfile::open(&tmp.join("state.ci.lock"))?;
+    check.try_lock()?;
+    let claim = serde_json::json!({
+        "repo": "demo", "issue": 3, "pr": 30, "branch": "drover/issue-3", "head": "abc",
+        "heavy": false, "overflow": false,
+    });
+    serde_json::to_writer(&check, &claim)?;
+    let lock = tmp.join("drive.lock");
+    let svc = DroverService::with_components(
+        cfg,
+        store,
+        lanes.clone(),
+        Arc::new(DummyWorktree { checks_ok: true }),
+        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+    )
+    .with_drive_lock_for_test(lock.clone());
+
+    assert_eq!(svc.reclaim_merged_output("test")?, []);
+    lanes.with_state(|s| s.fail_list = false)?;
+    let mut free = Vec::new();
+    let done = svc.reclaim_merged_with("test", &mut |path| {
+        free.push((path.to_path_buf(), occupy(&lock).is_ok_and(|turn| turn.is_some())));
+    })?;
+    assert_eq!(
+        free,
+        [(idle.clone(), true)],
+        "a drive can run before the files are deleted"
+    );
+    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [1]);
+    assert!(!idle.join("target/debug/deps").exists());
+    for wt in [lane, checked] {
+        assert!(wt.join("target/debug/deps/libapp.rlib").is_file(), "{}", wt.display());
+    }
+    let events = svc.list_events(Some("demo"), None, &["disk-reclaimed".into()], 5)?;
+    assert_eq!(events.iter().map(|e| e.issue).collect::<Vec<_>>(), [Some(1)]);
+    Ok(())
+}
+
+#[test]
+fn low_space_clears_merged_folders_off_the_drive_lock_before_drives_and_housekeeping() -> Result<()> {
+    let tmp = ScratchDir::new("budget-low-space")?;
+    let (mut cfg, _, checkouts) = fixture(&tmp, 1)?;
+    cfg.state_db = tmp.join("state.db");
+    cfg.drive_lock_wait_ms = 0;
+    let wt = checkouts.first().ok_or_else(|| anyhow!("one checkout"))?;
+    let store = Store::open(&cfg.state_db)?;
+    store.queue_add("demo", 1, None, None, "test")?;
+    let mut row = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("queue row"))?;
+    row.stage = crate::model::IssueStage::Merged;
+    store.queue_upsert(&row)?;
+    let lock = tmp.join("drive.lock");
+    let deps = wt.join("target/debug/deps");
+    build_output(wt)?;
+    let roomy = budget_service(cfg.clone(), Store::open(&cfg.state_db)?).with_drive_lock_for_test(lock.clone());
+    assert_eq!(roomy.make_room(None, "test", &mut |_| {})?, [], "enough space");
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    let svc = budget_service(cfg, store).with_drive_lock_for_test(lock.clone());
+    let busy = occupy(&lock)?.ok_or_else(|| anyhow!("lock is free"))?;
+    assert!(svc.drive_now(None, "test").is_err());
+    assert!(deps.join("libapp.rlib").is_file(), "a busy drive keeps the output");
+    drop(busy);
+
+    let Err(unknown) = svc.drive_now(Some("nope"), "test") else {
+        return Err(anyhow!("an unknown repo was driven"));
+    };
+    assert_eq!(unknown.to_string(), "unknown repo `nope`");
+    assert!(deps.join("libapp.rlib").is_file(), "a refused drive clears nothing");
+
+    let mut free = Vec::new();
+    let done = svc.make_room(None, "test", &mut |_| {
+        free.push(occupy(&lock).is_ok_and(|turn| turn.is_some()));
+    })?;
+    assert_eq!((done.len(), free), (1, vec![true]), "deleted without the lock");
+    build_output(wt)?;
+    svc.drive_now(Some("demo"), "test")?;
+    assert!(!deps.exists(), "a drive makes room first");
+    build_output(wt)?;
+    let report = svc.housekeep("test")?;
+    assert_eq!(report.removed_caches, ["demo/issue-1/target/debug"]);
+    Ok(())
+}
+
+#[test]
+fn housekeeping_keeps_a_merged_checkout_while_a_file_in_it_is_open() -> Result<()> {
+    let tmp = ScratchDir::new("budget-merged-open")?;
+    let (mut cfg, store, checkouts) = fixture(&tmp, 1)?;
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    let wt = checkouts.first().ok_or_else(|| anyhow!("one checkout"))?;
+    let mut row = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("queue row"))?;
+    row.stage = crate::model::IssueStage::Merged;
+    store.queue_upsert(&row)?;
+    let library = build_output(wt)?.join("deps/libapp.rlib");
+    let open = std::fs::File::open(&library)?;
+    let svc = budget_service(cfg, store).with_drive_lock_for_test(tmp.join("drive.lock"));
+    assert_eq!(svc.reclaim_merged_output("test")?, []);
+    let kept = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
+    assert!(library.is_file(), "{kept:?}");
+    assert_eq!(kept.held.len(), 1, "{kept:?}");
+    drop(open);
+    let done = svc.housekeep("test")?;
+    assert!(!wt.exists(), "{done:?}");
     Ok(())
 }

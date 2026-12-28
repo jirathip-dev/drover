@@ -144,6 +144,72 @@ brand-new ask was inserted.
 - A cache's parent may be replaced between discovery and taking the lock, so it is resolved again under the
   lock.
 
+## [`crates/checks/src/disk/merged.rs`](../crates/checks/src/disk/merged.rs)
+
+- Every condition fails closed. A lane list, Git state, process list or directory that cannot be read keeps the folder.
+- The process list is read before the drive lock is taken, so that a busy folder never takes the lock, and again under it
+  by `recheck::evict`. After that only the drive lock, Cargo's locks and the five-minute idle rule guard the folder, and
+  the output is moved, not deleted in place.
+- `busy` guards every other removal in a merged issue's folder too: as an orphan, for the budget, or one profile of it.
+  `recheck::evict` calls it for each of them under the drive lock, and `recheck::remove_checkout` for `clean`. A folder
+  that `reclaim` leaves alone because it is in use or freshly built is therefore not removed by the housekeeping that
+  follows.
+- The Git state guards every removal in a merged issue's folder as well. `Inventory::output_hold` applies `merged_hold` to
+  one profile that goes for the budget, when it is planned and again in `recheck::evict`, because the issue can merge in
+  between. The output of an issue that is not merged has no such hold: only its checkout is kept.
+- The idle rule (`targets::idle`) looks at every file below every `target` directory of the checkout, reports included. It
+  looks twice: in the scan, and again under Cargo's locks (`evict::claim`) right before the move. Rewriting a file does
+  not change the time of its directory, so the directories alone prove nothing. The time of a profile directory itself is
+  ignored, because clearing its output changes it.
+- `gatekeeper`, `nextest` and `tmp` directly in `target` are never cleared. Deeper down they are skipped only without a
+  `.cargo-lock`. Fresh files in them keep the folder at any depth.
+- The profiles are listed again under Cargo's locks, as the last step before the move. A list that differs from the scan,
+  or that cannot be read in full, keeps the folder. A profile with a lock and no output yet is on the list too, so a
+  build that has only just started counts.
+- The search goes on inside a profile, except in the five output directories, and looks three levels below each profile.
+  A build in `target/debug/<triple>/release` therefore keeps `target/debug` as well.
+- The folder is all or nothing: one busy or unverified profile keeps every profile. Cargo's locks move into the trash
+  with the output and are released after the deletion.
+- `bytes` counts a hard-linked file once, and only when all its names were removed.
+- `removed` holds only what was moved. A profile is named as a whole only when none of its output is left. Otherwise its
+  moved directories are named one by one, and the rest is in `kept`. A folder where nothing could be moved has no event.
+- A drive you ask for reloads the config and looks up its repo before it clears anything.
+- Low space uses the same `reclaim`, with `wanted` ending it once the reserve is met. The sweep that runs under the drive
+  lock skips every merged folder, also one that `reclaim` left alone.
+- `reclaim` holds no lock itself. The caller's `evict` takes the drive lock, calls `recheck::evict` and releases the lock
+  before it returns, so the files are deleted without it. `None` means the drive was busy, which ends the pass.
+
+## [`crates/checks/src/disk/locks.rs`](../crates/checks/src/disk/locks.rs)
+
+- `checkout_locks` takes every Cargo lock below every `target` directory, at any depth. One that is held, unreadable or not
+  a file gives `None`, and so does a directory that cannot be read. Every removal of a checkout or of its output takes
+  these locks first.
+- The search goes into the output directories of a profile too, because a build script can run Cargo with a target
+  directory of its own, such as `target/debug/build/<unit>/out/target`.
+- A link in the first two levels gives `None`, because a build may run behind it. Deeper links are ignored: removing one
+  never reaches what it points to.
+
+## [`crates/checks/src/disk/activity.rs`](../crates/checks/src/disk/activity.rs)
+
+- `None` means the activity is unknown, and the caller keeps the folder.
+- Processes of other users are not known to Drover. On Linux a process belongs to this user when any of its user ids in
+  `/proc/<pid>/status` is Drover's effective one. The owner of `/proc/<pid>` is not used, because it is root for a process
+  that may not be dumped.
+- A process or file descriptor that disappears while it is read counts as gone. Every other error is unknown.
+- On Linux the open files of a process that has ended, but was not waited for, belong to root. A process in state `Z` or
+  `X` without other threads counts as gone. A process that is just ending gives the same error before its state changes,
+  so an unreadable process is read again for about 100 ms before the answer is unknown.
+- The first thread of a process can end while others still run. Linux then shows no `cwd` and no open files for the
+  process, although another thread may use the folder. A process in state `Z` or `X` is therefore unknown when it has
+  other threads or its `Threads` count cannot be read, and so is any process whose `cwd` is missing. `cwd` is read last,
+  so that a process that starts to end during the look is noticed.
+- `(sd-pam)`, `sshd`, `sshd-session` and `ssh-agent` may not be dumped, so this user can never read them, and most Linux
+  sessions have one. `systemd`, the user's service manager, can hold `CAP_WAKE_ALARM`, and the kernel then refuses its
+  `cwd` and `exe` to a process without that capability. A running `sudo` keeps this user's real user id but acts as root,
+  so it may not be read either, and what it starts belongs to root. A process with such a name, or whose effective user id
+  is not Drover's, counts as idle only when every error is a refused permission and nothing that can be read is in the
+  folder. Any other error is unknown.
+
 ## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
 - The reserve fallback runs only after `incremental` is exhausted. It accepts only individually identifiable
@@ -183,6 +249,8 @@ brand-new ask was inserted.
 
 - `WorktreeManager::run_checks` — Run `check_cmd` in `cwd` with `env` added. Whether it passed, and its output tail.
 
+- `WorktreeManager::run_checks_limited` — The same within `Bounds`: a time limit, and a `stop` that ends the command with `TERM` when it turns true. The error is then `Stopped`. The default ignores the bounds.
+
 - `WorktreeManager::prepare_job` — The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
 
 - `WorktreeManager::branch_facts` — `BranchFacts` for each open PR head, keyed by head SHA. Default: none known.
@@ -216,6 +284,39 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
 
+- `WorktreeManager::checkout_within` — The commit, the branch and the uncommitted changes of `cwd` as one `Checkout`, read within `Bounds`. The time limit covers all its Git commands together, and a stop or the limit also ends the filters and hooks they run. The default reads `checked_out_head`, `checked_out_branch` and `is_dirty` and ignores the bounds.
+
+## [`crates/queue/src/drive/checks/outdated.rs`](../crates/queue/src/drive/checks/outdated.rs)
+
+- `HeadWatch` reads the PR on a thread of its own, so a slow host never delays the end of a check or its time limit. The
+  thread ends when the `HeadWatch` is dropped.
+- A failed lookup, an answer with another PR number and an empty head are not a change. Only another head, or a state
+  other than open, is.
+- A check that already has its result still has to pass `Check::settle`. `Settled::Fits` holds the drive lock until the
+  result is stored. `Settled::Stale` has the PR as it is now.
+- `Check::settle` first looks at the commit, branch and uncommitted changes of the checkout, without the drive lock. A
+  look may take at most `CHECKOUT_LIMIT` (5 minutes).
+- A look counts only when the drive lock is free right after it. Otherwise the worker waits for the lock, lets it go and
+  looks again, so an edit during the wait gives no verdict and a slow Git filter never holds the lock.
+- Under the lock it compares the settings, the PR and the queue. It reads the PR with `RepoHost::get_pr_fresh`, so a
+  cached answer cannot hide a push. A failed read is an error, never a verdict.
+- A change `HeadWatch` sees ends the look and the wait for the lock. It also counts more than any error after it, such as
+  a host that stops answering: the result is `Stale`.
+
+## [`crates/base/src/process.rs`](../crates/base/src/process.rs)
+
+- A command that is stopped, or runs out of time while it can be stopped, gets `TERM` for its whole process group. The
+  group has 10 seconds to end before `KILL`, even when its first process ends at once: a shell dies on `TERM` while the
+  script it started still cleans up.
+- A process that left the group can hold the output open after the command ended. The stop and the time limit end that
+  wait too. Drover does not end such a process, but it closes its own end of both output pipes, so nothing more is read
+  or kept in memory, and the next write of that process fails.
+- `call_until` runs `work` on a thread of its own and stops waiting for it at a stop or at the time limit. A thread cannot
+  be ended from outside: work given up on goes on until it ends by itself, and its result is dropped. Such work must
+  only read and hold no lock.
+- `go_on` is the error `Stopped` once `stop` is true. `unless_stopped` passes that error on as `Err` and hands back any
+  other one, for a caller that collects errors.
+
 ## [`crates/queue/src/drive/batch.rs`](../crates/queue/src/drive/batch.rs)
 
 - A pass belongs to the exact commit the check ran on. It is recorded on the batch commit and on no member head,
@@ -232,6 +333,29 @@ Default: none, so the part applies its rules to no measured rows.
   itself only ever takes a `local` slot.
 - Errors of a check and of a landing step share one count, pause and limit. At the limit the batch dissolves and its
   members go alone, but never before the host was asked whether the batch PR merged.
+- `Batch::merge_sent` is the Unix time of the first merge request, saved before it is sent. While it is set and the
+  batch is active, that merge may still be running: the batch keeps the check worker, and only a merged or closed PR,
+  a refusal by the host or the time limit ends the wait. Errors do not count towards `MAX_ERRORS` then. A refusal
+  counts only after the host was asked whether the PR merged, since a host also refuses a PR that an earlier request
+  merged.
+- `Batch::merge_refused` is the refusal, saved before that question. While it is set the merge is never sent again. If
+  the question fails, only the question is repeated. At the time limit the batch dissolves with the refusal as reason.
+- `Batch::merge_stale` is the reason why a sent merge must not be sent again: the integration branch, a member or the
+  batch PR changed. Every tick checks for this, also in a pause, and so does the lookup after an accepted merge. A
+  failed lookup never hides a change: the other tests still run, and a change found by any of them is saved. Once set it
+  is never cleared, so an undone change or a restart does not allow another request. Only a merged or closed PR or the
+  time limit ends the wait then.
+- Only planning a batch moves its members to `Checking`. A later wait message changes the message and never the stage, so
+  a member that left `Checking` meanwhile stays unfit to merge.
+- Whether a batch is paused (`Batch::retry_at`) is decided once at the start of a tick for all batches of the repo,
+  before any host lookup or cleanup of another batch. A tick that starts in the pause sends no merge, and a busy answer
+  to a merge always starts a new pause.
+- `Batch::integration` is the integration branch at the time the batch was planned. It never changes, also when the
+  configuration does. A batch stored by an older version has none and takes the configured branch when it is first read.
+- `Batch::target` is the only PR number, head, branch and base a batch may merge. A batch PR in state `merged` lands the
+  members only when all four match and the PR is in the same repo, also after an accepted merge, after a restart and
+  while a dissolved batch is retired. The open PR must match too, in a lookup made after all other gates and right before
+  every merge request. No host API accepts an expected base, so the check after the merge covers the time in between.
 - A PR body published while a batch forms is the body every later step of that turn uses, so a PR left out of the batch
   is checked with it.
 - A host error never counts as a failed check. Exit codes of a killed process, a missing worktree, and full-disk or
@@ -250,6 +374,26 @@ Default: none, so the part applies its rules to no measured rows.
   of the queue get `None`.
 - `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
   and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+- `QueueEntry::round` is the only count `max_rounds` is compared with. `WorkflowState::review_rounds` holds the rounds it
+  leaves out. A failed review or second review adds one to `free` at once, and a fix round Drover starts at the same head
+  moves it to `round`, so one failed review is never two rounds. A review or second review that ends without a verdict
+  adds one to `free` under a claim, and to `round` otherwise. A round the owner grants moves back to `free`.
+- `Store::queue_end_lane` saves how a review or second review ended. In one transaction it takes over the claim the issue
+  has at that moment, so a claim or an unclaim after the drive read the queue loses no round. If the issue was
+  parked since, or its lane or PR head changed, nothing is saved or posted on the issue and the drive report says so.
+- Before Drover uses a review or second review, it reads the PR from the host again, past any cache. The result is
+  dropped if the head is not the reviewed one, if the PR was closed, or if the queue no longer knows the reviewed PR and
+  head, as after another PR took its place. The lane then ends with a `lane-ended` event that has the `stage`, the reason
+  in `note`, the `pr`, the reviewed `head_sha` and, after a push, the `new_head_sha`. It adds no round, verdict or
+  comment. If the host does not answer, the lane and its result are kept for the next tick, and the lane does not count
+  as stalled.
+- HAR captures of a second review are scrubbed as soon as its lane has ended, before the host is asked, and again after
+  the lane is closed. A drive that fails scrubs them too, as when the host is down. Findings are filed only after the
+  end of the lane is saved, so a dropped or unsaved result files none.
+- `review-comment-failed` says the host refused a comment with the text of a saved review or second review. It has the
+  `stage`, the `head_sha` and the reason in `comment_error`.
+- `QueueEntry::all_rounds` is `round` plus `free`, and is the `round` of an issue in the API's issue list. The next
+  review's number, `QueueEntry::review_round`, is one more. Adopting a different PR starts both over.
 - `WorkflowState::failed_check` holds the gates the last official check of one PR failed and how many fix rounds in a row
   failed it. A pass clears it, another PR starts over, and a round counts once however often its check is repeated.
 - `failed_gates` on `checks-fail` and `batch-checks-fail` comes from the Gatekeeper report of that run only. The old
@@ -279,6 +423,33 @@ Default: none, so the part applies its rules to no measured rows.
 - A PR known to conflict is never sent to the host again. If its update fails too, the tries still run out.
 - `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
   returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
+
+## [`crates/queue/src/drive/merge_turn.rs`](../crates/queue/src/drive/merge_turn.rs)
+
+- `WorkflowState::merge_turn` has a place in line and the time it was taken. A new place is always later than every other
+  in the repo, and only the time counts for `merge_turn_secs`. It is taken when an update replaces a head whose check
+  passed, and when a ready merge is held.
+- It only delays merges. It never lets a PR merge without a passing check and review at its exact head.
+- A fix round, a new impl lane, a failed check at the PR's current head (also while a lane still works), an owner ask
+  about the PR, a merge, and a detached or different PR clear it. Clearing reads and writes the row in one transaction,
+  and only while it still has the same PR, branch and head.
+- Every new ask for an issue clears it in the transaction that opens the ask, whoever opens it, so a quick answer does
+  not keep the place. A drive save that loaded the row before that (`ExpectedPrState`) does not bring it back.
+- Recording findings (`record_findings`) or a conflict (`WorkflowState::conflicted`) clears it in the same save, so a push
+  before the next decision does not keep it. A correction of only the PR body keeps it.
+- A PR holds others only while the host shows it open, ready, from the same repo, without a conflict and with the
+  integration branch as its target. A PR that cannot be looked up holds nobody.
+- A place older than `merge_turn_secs` holds nobody, but its PR still goes before later ones.
+- A PR holds others only while its `waiting` text is one of the known waits that end by themselves (`MOVING`). Any other
+  text, also a new one, holds nobody, so a stuck PR cannot stop the repo.
+- A PR whose last update for a merge retry failed (`MergeRetry::update_error`) at the head the host shows now holds nobody,
+  whatever it waits for, until an update works or its head changes. The stored head does not count: it stays the older
+  one while a new push waits for host CI.
+- A PR in `queued` holds others like one in `checking`, `review` or `verify`. An answered ask puts it back there, and it
+  stays there while its merge is tried again.
+- A merge of the current head already sent to the host (`pending_merge`) is never held, so its result is looked up as
+  before. One of an older head does not count.
+- With `merge_turn_secs = 0` or batches on, a stored place changes nothing, also not the order of the checks.
 
 ## [`crates/queue/src/drive/repair.rs`](../crates/queue/src/drive/repair.rs)
 
@@ -394,6 +565,56 @@ requests differing only by redacted secret values are not conflated in `net-dupe
 Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file.
 When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
 Always processes all files in `dir` before returning any error so no raw HAR is left behind.
+Scrubbing a scrubbed file again changes nothing and gives the same findings, because `REDACTED` in a URL counts as a
+secret that was there. `net-dupes` can grow, because the fingerprints then come from the redacted text.
+
+## [`crates/base/src/backup.rs`](../crates/base/src/backup.rs)
+
+- The stream takes its lock before it writes the settings or ends a leftover copy. A refused second stream therefore
+  changes nothing.
+- `install` takes the same lock. The stream makes the settings once and writes them before every start of Litestream, so
+  a restart never uses the bucket of another configuration with the credentials of this one.
+- Every configured value is a double-quoted YAML string, with `$` escaped because Litestream expands variables in the
+  whole file first. The bucket folder that `databases` compares is therefore the one that Litestream uses.
+- A process counts as a copy only when its executable is `litestream`, its command is `replicate` and its `-config` is
+  this settings file, by device and inode. A relative path is resolved against the working directory of the process, and
+  `~/` against the home folder, as Litestream does. A `..` is removed from the text of the path before any symlink is
+  followed, and the working directory is the `PWD` of the process when that names the same folder, because Go does both.
+  When the environment cannot be read, or fits two folders, a relative path with `..` cannot be told. Without
+  `-config`, `LITESTREAM_CONFIG` from the environment of the process or `/etc/litestream.yml` counts; such a copy is named, not ended. A shell that names the same
+  words and every other settings file do not count.
+- When the settings of a Litestream cannot be told, the stream does not start, and `doctor` counts it beside a known
+  copy. Alone it is a warning. This covers a path or a working directory that Drover may not read, and a missing
+  `-config` when the environment of the process cannot be read.
+- The stream looks for copies before every start of Litestream, also after a crash. It ends a copy only when `-config`
+  and the whole path are its only arguments, because `ps` does not show where an argument ends. Any other copy that may
+  use the settings makes the stream fail, and `doctor` counts it. That includes a path followed by `--`.
+- `databases` fails when two databases share a file name or a bucket folder. Litestream logs only the file name, so one
+  database could hide the errors of the other. It also fails for a database that is the status file, the settings or the
+  lock, also through a link, and for a key file in such a place, because a lost SSE-C key makes the backups unreadable. Two paths to one file, by device and inode, are one database and are refused: Litestream
+  looks for the WAL beside the path it was given, so it finds none for the second one. Nothing is then written, and `doctor` and `needs-you` say why, whichever
+  Litestream runs.
+- `databases` also fails when a database, or the settings file through `HOME`, is one file to Drover and another to
+  Litestream because of a `..` after a symlink. It returns full paths without `..`, so the checks, the settings and
+  Litestream use the same file.
+- Every path is followed through at most 40 symlinks in all. One that leads further is an error of the configuration.
+- The status is written to a new file beside it that no other file can stand in for, and then renamed. A link in the place
+  of the status file is replaced, and its target stays as it was.
+- Litestream writes a name with special characters as a quoted Go string. Its escapes are decoded, so the history belongs
+  to the database as it is named in `drover.toml`.
+- Each history in the status file names its database after all links, its endpoint, its bucket and its folder. A history
+  with another origin is ignored by `doctor` and `needs-you`, and replaced when Litestream starts.
+- `first_started_at` is saved only after Litestream was started, and stays while the origin stays. Retries of a service
+  can therefore not keep a database without uploads healthy.
+- A change of the status is saved at most five seconds after it was read, and always when the log ends. A new or cleared
+  error is saved at once.
+- The stream waits 35 seconds for a Litestream to end before it kills it, because Litestream itself gives its last
+  upload 30 seconds.
+- `uploaded_at` moves only when Litestream uploaded a file, or found the replica at the same transaction while it could
+  read the database. A finished compaction is no proof, because it only rewrites files that were uploaded before.
+- A database counts as failing after three errors of one kind without a success, the first at least `max_lag_secs` ago.
+  Litestream logs a repeated error at most every 30 seconds, so its `consecutive_errors` counts when it is higher than the
+  number of logged errors.
 
 ## [`crates/base/src/heavy.rs`](../crates/base/src/heavy.rs)
 
@@ -470,6 +691,9 @@ given is not sent, so the host keeps it as it is.
 - `RepoHost::confirmed_merge_commit` — The commit a PR landed as, only when the host confirms that exact merge: same
   repo, PR, head, branch and base. `None` otherwise. Only Anvil answers it.
 - `RepoHost::close_pr` — Close a PR without merging it. `false`: this host cannot, and the PR stays open.
+- `RepoHost::get_pr_fresh` — One PR as the host has it now, for a last look before a verdict. It clears the repo's cached
+  answers first, and an answer that was asked for before that is not cached. A failed read is an error, with no older
+  answer in its place. `get_pr` can answer from the cache (`poll_ttl_secs`), and with an older answer when the host fails.
 - `RepoHost::list_pr_comments` returns the PR's conversation and, where the adapter reads them, its reviews.
 - `RepoHost::unread_history` names what `drover move` cannot read from that host, in words for the move report.
 
@@ -575,6 +799,13 @@ When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs
 or `bug`-labelled issues from drover's event log) are counted.
 
 ## [`crates/ratchet/src/features/ratchet/check.rs`](../crates/ratchet/src/features/ratchet/check.rs)
+
+- A `Stopped` measurement ends the part with that error. No later metric, network capture or built-in scanner starts. Any
+  other failed measurement is listed in `Outcome::errors`, and the part goes on.
+- The built-in scanners `{drover} ratchet bugs` and `{drover} ratchet invariants` run inside Drover through `call_until`,
+  so a stop and the metric's budget also end the wait for a scan that is already reading.
+- A stop also ends the Git commands that check out the base, with the hooks and filters they run. These commands count
+  towards `ratchet_check_max_minutes`.
 
 - `Lab::base_sha` — The PR's merge base with the integration branch.
 

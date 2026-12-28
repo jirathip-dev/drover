@@ -1,11 +1,16 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+mod pipe;
+
+use pipe::Pipe;
 
 const POLL: Duration = Duration::from_millis(50);
 const WHOLE_SECOND: Duration = Duration::from_secs(1);
@@ -59,6 +64,46 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+pub type Stop = Rc<dyn Fn() -> bool>;
+
+pub fn go_on(stop: Option<&dyn Fn() -> bool>) -> Result<()> {
+    ensure!(!stop.is_some_and(|stop| stop()), Stopped);
+    Ok(())
+}
+
+pub fn call_until<T: Send + 'static>(
+    timeout: Duration,
+    stop: Option<&dyn Fn() -> bool>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let until = Until {
+        timeout,
+        group: false,
+        stop,
+    };
+    let (ended, result) = mpsc::channel();
+    let start = Instant::now();
+    std::thread::Builder::new()
+        .name("drover-call".into())
+        .spawn(move || drop(ended.send(work())))?;
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        match result.recv_timeout(left.min(POLL)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => until.over(start.elapsed()).map_or(Ok(()), Err)?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the work ended without a result"),
+        }
+    }
+}
+
+pub fn unless_stopped(err: anyhow::Error) -> Result<anyhow::Error> {
+    if err.is::<Stopped>() {
+        Err(err)
+    } else {
+        Ok(err)
+    }
+}
+
 struct Until<'a> {
     timeout: Duration,
     group: bool,
@@ -93,11 +138,20 @@ pub fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> {
 }
 
 pub fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
+    run_group_stdout_until(cmd, timeout, stdin, None)
+}
+
+pub fn run_group_stdout_until(
+    cmd: &mut Command,
+    timeout: Duration,
+    stdin: Stdio,
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<Output> {
     cmd.stdin(stdin);
     let until = Until {
         timeout,
         group: true,
-        stop: None,
+        stop,
     };
     spawn_and_wait(cmd, &until, Stderr::Discard)
 }
@@ -162,7 +216,6 @@ fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result
 }
 
 fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<Output> {
-    let timeout = until.timeout;
     let err_to = match err {
         Stderr::Capture => Stdio::piped(),
         Stderr::Discard => Stdio::null(),
@@ -173,21 +226,34 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let stdout = Pipe::drain(child.stdout.take());
+    let stderr = Pipe::drain(child.stderr.take());
     let start = Instant::now();
-    let (status, stdout_bytes) = wait(&mut child, &stdout, start, until)?;
-    let collect = |rx: &mpsc::Receiver<std::io::Result<Vec<u8>>>| {
-        rx.recv_timeout(timeout.saturating_sub(start.elapsed()).max(POLL))
-            .map_err(|_| anyhow!("output not closed within {}s", timeout.as_secs()))
-    };
+    let (status, stdout_bytes) = wait(&mut child, &stdout.read, start, until)?;
+    let left = || until.timeout.saturating_sub(start.elapsed()).max(POLL);
     let stdout = match stdout_bytes {
         Some(read) => read,
-        None => collect(&stdout)?,
+        None => collect(&stdout.read, left(), until)?,
     }
     .context("reading child stdout")?;
-    let stderr = collect(&stderr)?.context("reading child stderr")?;
+    let stderr = collect(&stderr.read, left(), until)?.context("reading child stderr")?;
     Ok(Output { status, stdout, stderr })
+}
+
+fn collect(
+    pipe: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    limit: Duration,
+    until: &Until<'_>,
+) -> Result<std::io::Result<Vec<u8>>> {
+    let start = Instant::now();
+    loop {
+        let left = limit.saturating_sub(start.elapsed());
+        match pipe.recv_timeout(left.min(POLL)) {
+            Ok(read) => return Ok(read),
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => go_on(until.stop)?,
+            Err(_) => bail!("output not closed within {}s", until.timeout.as_secs()),
+        }
+    }
 }
 
 fn wait(
@@ -226,7 +292,12 @@ fn wait(
 fn end(child: &mut Child, until: &Until<'_>) {
     if until.stop.is_some() {
         signal_group("TERM", child.id());
-        drop(crate::lockfile::wait_within(STOP_GRACE, || child.try_wait()));
+        let group = rustix::process::Pid::from_child(child);
+        drop(crate::lockfile::wait_within(STOP_GRACE, || {
+            let ended = child.try_wait()?;
+            let gone = !until.group || rustix::process::test_kill_process_group(group).is_err();
+            Ok::<_, std::io::Error>(ended.filter(|_| gone))
+        }));
     }
     if until.group {
         signal_group("KILL", child.id());
@@ -246,20 +317,6 @@ fn signal_group(signal: &str, pid: u32) {
     );
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || drop(tx.send(read_pipe(pipe))));
-    rx
-}
-
-pub fn read_pipe<R: Read>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    if let Some(mut p) = pipe {
-        p.read_to_end(&mut buf)?;
-    }
-    Ok(buf)
-}
-
 pub fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
     if candidate == root || candidate.starts_with(root) {
         return true;
@@ -269,3 +326,6 @@ pub fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

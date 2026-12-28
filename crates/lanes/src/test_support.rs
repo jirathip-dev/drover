@@ -1,5 +1,6 @@
+use crate::model::LaneInfo;
 use crate::shed::lane_tmp::LaneTmp;
-use crate::shed::{OWNER_LABEL_KEY, OWNER_LABEL_VAL};
+use crate::shed::{ShedRunner, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use shed_client::fake::{Server, World};
@@ -39,6 +40,24 @@ pub fn flow(state: Life) -> Flow<Life> {
         row: String::new(),
         stuck: None,
     }
+}
+
+pub fn lane_from_shed(flow: &str, turn_ended: Option<u64>, reported: &Value) -> Result<LaneInfo> {
+    let is_over = matches!(flow, "exited" | "gone");
+    let terminal = json!({
+        "name": "drv-demo-1-review",
+        "id": "t1",
+        "labels": {"owner": "drover", "repo": "demo", "issue": "1", "role": "review"},
+        "cwd": "/tmp",
+        "cmd": ["shed", "acp-bridge"],
+        "keep": false,
+        "flow": {"state": flow, "since": 0, "row": ""},
+        "exit": is_over.then_some(137),
+        "pid": (!is_over).then_some(1),
+        "reported": reported,
+        "session": {"id": "s1", "turn_ended": turn_ended},
+    });
+    Ok(ShedRunner::map_terminal(serde_json::from_value(terminal)?))
 }
 
 pub(crate) fn seed_terminal(server: &Server, name: &str, labels: BTreeMap<String, String>) -> Result<String> {
@@ -138,6 +157,10 @@ pub(crate) fn logs(server: &Server, events: Vec<EventKind>) {
             ..Matched::default()
         }))
     });
+}
+
+pub fn transcript(events: &[EventKind]) -> Transcript {
+    crate::shed::turn::transcript(events)
 }
 
 pub fn turn() -> EventKind {
