@@ -2108,7 +2108,7 @@ impl DroverService {
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
         let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
-        let mut active = self.ci.accounted(&mut budget.heavy)?;
+        let mut active = (self.ci).accounted(&mut budget.heavy, daemon.map(|_| &*cfg_all.work_dir))?;
         let mut turns = build_drive_turns(&cfg_all, repo, kicked, &schedule, &budget);
         let mut reports = Vec::with_capacity(turns.len());
         let mut checks = VecDeque::new();
@@ -2127,7 +2127,7 @@ impl DroverService {
             }
             turn.background = daemon.is_some();
             let running: Vec<_> = active.iter().map(|c| c.runner).collect();
-            turn.offers = Offers::new(&cfg_all, name, cfg, &running).held(self.checks_held());
+            turn.offers = Offers::new(&cfg_all, name, cfg, &running).held(self.ci.hold(self.checks_held(), name, cfg));
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
             turn.cloud = cfg_all.cloud.allows(name);

@@ -1,5 +1,6 @@
 mod bare;
 pub mod batch_tree;
+mod bounds;
 mod checkout;
 pub mod hold;
 pub mod manager;
@@ -11,15 +12,18 @@ use crate::config::RepoConfig;
 use crate::git::{git_with_auth, git_with_stdin};
 use crate::jobs::job_worktree_dir;
 use crate::model::is_forbidden_head_branch;
-use crate::process::{Clock, Stopped};
+use crate::process::running::{Running, Unsettled, RECORD};
+use crate::process::Stopped;
 use anyhow::{ensure, Context, Result};
 pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
+pub use bounds::Bounds;
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
 use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 pub struct WorktreePaths {
     pub bare: PathBuf,
@@ -482,29 +486,6 @@ pub(crate) fn run_check_command_leased(
     Ok((code == Some(0), tail))
 }
 
-#[derive(Default)]
-pub struct Bounds<'a> {
-    pub limit: Option<std::time::Duration>,
-    pub stop: Option<&'a dyn Fn() -> bool>,
-    pub hold: Option<&'a std::fs::File>,
-}
-
-impl Bounds<'_> {
-    pub fn within(limit: Option<std::time::Duration>) -> Self {
-        Self {
-            limit,
-            ..Self::default()
-        }
-    }
-
-    pub fn after(mut self, first: impl FnOnce(&Self) -> Result<()>) -> Result<Self> {
-        let clock = self.limit.map(Clock::start);
-        first(&self)?;
-        self.limit = clock.as_ref().map(Clock::left).transpose()?;
-        Ok(self)
-    }
-}
-
 const HOLD_FD: u8 = 9;
 
 pub(crate) fn run_check_command_code(
@@ -528,21 +509,22 @@ fn run_shell_command(
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String, String)> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
-    let (stdin, mut script) = crate::heavy::commands::leased_shell(&check_script(cmd), lease)?;
+    let (stdin, mut script) = crate::heavy::commands::leased_shell(&format!("{RECORD}exec sh -lc \"$1\""), lease)?;
     let held = bounds.hold.map(std::fs::File::try_clone).transpose()?;
     if held.is_some() {
         script = format!("exec {HOLD_FD}<&2 2>&1\n{script}");
     }
+    let running = Running::begin(cwd)?;
     let mut sh = Command::new("sh");
-    sh.args(["-lc", &script])
+    sh.args(["-c", &script, "sh", &check_script(cmd)])
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)))
+        .envs(running.envs())
         .current_dir(cwd);
-    let out = match (bounds.limit.unwrap_or(std::time::Duration::MAX), bounds.stop) {
-        (std::time::Duration::MAX, None) => sh.stdin(stdin).output().map_err(Into::into),
-        (limit, stop) => crate::process::run_holding(&mut sh, limit, stdin, held, stop.unwrap_or(&|| false)),
-    }
-    .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
+    let limit = bounds.limit.unwrap_or(Duration::MAX.into());
+    let out = crate::process::run_holding(&mut sh, limit, stdin, held, bounds.stop.unwrap_or(&|| false))
+        .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
+    running.started(&out)?;
     let tail = output_tail(&out);
     Ok((
         out.status.code(),
@@ -852,7 +834,7 @@ pub(crate) fn update_prepared(cfg: &RepoConfig, update: &Prepared<'_>) -> Result
     let outcome = merge_and_push(&merging, &base, &slot);
     if matches!(outcome, Ok(UpdateOutcome::Updated { .. } | UpdateOutcome::UpToDate)) {
         merging.finish()?;
-    } else {
+    } else if !outcome.as_ref().is_err_and(anyhow::Error::is::<Unsettled>) {
         merging.undo()?;
     }
     outcome
@@ -871,12 +853,13 @@ fn merge_and_push(merging: &Merging<'_>, base: &str, slot: &Slot) -> Result<Upda
     let files = start_merge(cfg, cwd, &["-m", &msg, base], merging.held()?)?;
     let mut rebuilt = Vec::new();
     if !files.is_empty() {
-        let resolved = cfg.resolve_cmd.as_ref().map(|cmd| merging.resolve(cmd, &files, slot));
+        let resolved = cfg.resolve_cmd.as_ref().map(|cmd| merging.rebuild(cmd, &files, slot));
         match resolved {
             Some(Ok(changed)) => rebuilt = changed,
+            Some(Err(err)) if err.is::<Unsettled>() => return Err(err),
             Some(Err(_)) if stop() => return Err(Stopped.into()),
             refused => {
-                let refused = refused.and_then(Result::err);
+                let refused = refused.and_then(Result::err).map(|err| cfg.scrub(&format!("{err:#}")));
                 return Ok(UpdateOutcome::Conflict { files, refused });
             }
         }

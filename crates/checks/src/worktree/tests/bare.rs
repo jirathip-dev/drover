@@ -301,7 +301,7 @@ fn issue_439_work_before_a_command_uses_up_its_limit() -> Result<()> {
     };
     let limit = Duration::from_secs(60);
     let left = Bounds::within(Some(limit)).after(work)?.limit.context("no limit")?;
-    assert!(left <= limit.saturating_sub(spent), "{left:?}");
+    assert!(left.run <= limit.saturating_sub(spent), "{left:?}");
     assert!(Bounds::default().after(work)?.limit.is_none());
     let over = Bounds::within(Some(spent)).after(work).err();
     assert!(over.as_ref().is_some_and(is_timeout), "{over:?}");

@@ -26,7 +26,9 @@ use std::time::Duration;
 
 mod chained;
 mod handoff;
+mod planning;
 mod private;
+mod waiting;
 
 const GATEKEEPER: &str = r#"#!/bin/sh
 ctl=CTL sharded='' rows='' more='' sep='' first='' late=''
@@ -75,6 +77,7 @@ for word in "$@"; do
   last=$word
 done
 echo "${MACHINE:-here} ${only:-all}" >>"$ctl/log"
+[ ! -f "$ctl/waits" ] || { : >"$DROVER_CHECK_WAITING"; sleep "$(cat "$ctl/waits")"; rm "$DROVER_CHECK_WAITING"; }
 for gate in core/hygiene core/pin rust/test swift/test; do
   [ -z "$only" ] || [ "$only" = "$gate" ] || continue
   plan=$ctl/$(basename "$(dirname "$gate")")-$(basename "$gate") says=pass
@@ -509,7 +512,7 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
         limit: Some(limit),
         ready: &|_| Ok(()),
         run: &|_, left| {
-            seen.borrow_mut().extend(left);
+            seen.borrow_mut().extend(left.map(|left| left.run));
             Ok((seen.borrow().len() > 1, String::new()))
         },
         note: &|_| Ok(()),
@@ -518,7 +521,7 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
     let seen = seen.borrow();
     assert!(ended.ok && seen.len() == 2, "{seen:?}");
     assert!(seen[0] <= almost_over && seen[1] > almost_over, "{seen:?}");
-    assert!(ended.clock.context("a clock")?.left()? > almost_over);
+    assert!(ended.clock.context("a clock")?.left()?.run > almost_over);
     Ok(())
 }
 
@@ -530,7 +533,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
     let (_open, never) = mpsc::channel::<()>();
     let wait_until_over = |_: &Repeat<'_>| {
         while let Ok(left) = first.left() {
-            assert!(never.recv_timeout(left).is_err());
+            assert!(never.recv_timeout(left.run).is_err());
         }
         Ok(())
     };
@@ -557,7 +560,9 @@ fn slow_first_run(secs: u64) -> Result<bool> {
             Ok(true)
         }
         Ok(Finished::Red(tail, ..)) => bail!("still red: {tail}"),
-        Err(err) if is_timeout(&err) && !rig.log()?.contains(&"boat rust/test".to_string()) => Ok(false),
+        Err(err) if is_timeout(&err) && !rig.log().is_ok_and(|log| log.iter().any(|l| l == "boat rust/test")) => {
+            Ok(false)
+        }
         Err(err) => Err(err),
     }
 }

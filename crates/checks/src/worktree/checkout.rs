@@ -17,7 +17,7 @@ pub struct Checkout {
 
 impl Checkout {
     pub(super) fn read(cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) -> Result<Self> {
-        let clock = Clock::start(bounds.limit.unwrap_or(Duration::MAX));
+        let clock = Clock::start(bounds.limit.unwrap_or(Duration::MAX.into()));
         let stop = bounds.stop.unwrap_or(&|| false);
         let git = |args: &[&str]| git_until(cfg, args, cwd, clock.left()?, stop);
         Ok(Self {

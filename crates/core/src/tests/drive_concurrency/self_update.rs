@@ -279,10 +279,15 @@ fn a_running_drive_or_another_update_is_waited_for() -> Result<()> {
 }
 
 #[test]
-fn without_the_setting_nothing_is_held_and_the_status_has_no_new_field() -> Result<()> {
+fn without_the_setting_only_an_unsettled_leftover_holds_checks_and_the_status_has_no_new_field() -> Result<()> {
     let h = GatedHarness::new("update-off", Config::default(), None)?;
     assert!(!h.svc.read_cfg()?.self_update.auto);
     let [first, second] = h.ready_two_issues_for_checks()?;
+    let left = "work/demo/repo.git/worktrees/i/drover-checks/2-0-gone/record";
+    std::fs::create_dir_all(h.dir.join(left))?;
+    h.daemon_tick()?;
+    assert!(h.started(first)? == 0 && h.waiting(first)?.contains("nothing of an earlier check is left"));
+    std::fs::remove_dir(h.dir.join(left))?;
     h.daemon_tick()?;
     h.daemon_tick()?;
     assert_eq!((h.started(first)?, h.started(second)?), (1, 1));

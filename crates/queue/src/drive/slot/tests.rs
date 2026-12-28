@@ -4,6 +4,8 @@ use anyhow::Result;
 use std::fs::File;
 use std::path::Path;
 
+mod restart;
+
 fn held(dir: &Path, name: &str, text: &str) -> Result<File> {
     let path = dir.join(name);
     std::fs::write(&path, text)?;

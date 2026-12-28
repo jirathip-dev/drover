@@ -127,7 +127,7 @@ impl WorktreeManager for Trees {
         bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
         if let Ok(mut limits) = self.limits.lock() {
-            limits.extend(bounds.limit);
+            limits.extend(bounds.limit.map(|limit| limit.run));
         }
         self.git.run_checks_limited(cwd, cmd, env, lease, bounds)
     }

@@ -126,7 +126,7 @@ label = "Host"                      # the machine's name in apps and status; def
 enabled = true                      # default false
 repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
 max_running = 3                     # default 1
-timeout_secs = 3600                 # one run; default 3600; includes the wait for a new VM
+timeout_secs = 3600                 # one run; default 3600; a wait for a machine can add as much again
 tag = "linux"                       # or "macos"
 label = "Nimbus"                    # default: the runner's name, here "runners"
 # bin = "~/.local/bin/runners"      # default: `runners` on PATH; else a full path or from `~/`
@@ -152,6 +152,14 @@ is on. A list without `local` skips this question. If you remove `local` while s
 Each runner has its own slots. A check on another machine takes no local slot, no [heavy build slot](#heavy-build-slots)
 and, with `heavy_commands`, no command slot. When it falls back to this host, it waits for all of those first, so an
 outage never starts more local checks than `[check_runner.local] max_running` allows.
+
+**Stopping and waiting.** A check that passes its time limit is asked to stop (`SIGTERM` to it and everything it
+started) and is killed 30 seconds later. The same happens to a check that a crashed or killed Drover left running,
+before a new one starts in that folder. If something of a check is still there after the kill, its result does not count.
+While Drover can not make sure that none is left, the checks of that repo wait with the reason, and each drive looks
+again. This needs `ps` on the `PATH` of Drover. A command or adapter that waits for a machine can create the file named in
+`DROVER_CHECK_WAITING` and remove it when the work begins. The time limit stands still meanwhile, for at most
+`timeout_secs` in one run, so a long wait does not use up the time for the check. All commands of a run share that.
 
 **Move a repo, or move it back,** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
 commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
@@ -671,8 +679,9 @@ Gatekeeper, npm, pnpm, Yarn, Bun, Vitest and tsc. Version and help probes can ru
 A nested tool in a live command tree uses the same reservation. A scheduled heavy job or a PR
 check, including its retries and ratchet work, holds one reservation. That command keeps the reservation
 on file descriptor 8 with stdin reset to `/dev/null`, so it stays held until the build exits even if
-Drover stops first. Any descendant that keeps an inherited lease descriptor also keeps the slot. This includes
-a background child left by a command that exited normally. The slot is freed when the last copy closes. A
+Drover stops first. Any descendant that keeps an inherited lease descriptor also keeps the slot. A check, a job or a
+measure ends the background children in its process group when it exits, but not one that moved to its own process group.
+The slot is freed when the last copy closes. A
 long-lived tool daemon first started by a heavy command (for example an sccache, Gradle or Bazel server, a watch
 mode or a build service) can hold the slot after the real build exits, until that daemon stops. Start such daemons
 outside heavy commands, or stop them, when status shows a finished command still active. `lsof` on the

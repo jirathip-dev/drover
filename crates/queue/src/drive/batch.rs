@@ -402,7 +402,7 @@ impl Guards<'_> {
         let Some(mut lab) = self.lab()? else {
             return Ok(Verdict::Green);
         };
-        let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head);
+        let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head)?;
         self.in_time()?;
         if !outcome.refusals.is_empty() {
             return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Vec::new()));

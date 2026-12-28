@@ -3,7 +3,7 @@ use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::drive::fix_check::Report;
 use crate::drive::remote::{self, gate_passed, gates_to_repeat, one_gate, Plan, Repeat};
-use crate::process::{is_timeout, Clock};
+use crate::process::{is_timeout, Clock, Limit};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
@@ -13,8 +13,8 @@ use std::time::Duration;
 const LIST_LIMIT: Duration = Duration::from_secs(60);
 const SHELL: [char; 11] = [';', '&', '|', '<', '>', '(', ')', '`', '$', '#', '\n'];
 
-type Ready<'a> = dyn Fn(Option<Duration>) -> Result<()> + 'a;
-type RunOnce<'a> = dyn Fn(&str, Option<Duration>) -> Result<(bool, String)> + 'a;
+type Ready<'a> = dyn Fn(Option<Limit>) -> Result<()> + 'a;
+type RunOnce<'a> = dyn Fn(&str, Option<Limit>) -> Result<(bool, String)> + 'a;
 
 pub(in crate::drive) struct Rounds<'a> {
     pub cfg: &'a RepoConfig,
@@ -122,7 +122,7 @@ impl Rounds<'_> {
         })
     }
 
-    fn ready(&self, clock: Option<&Clock>) -> Result<Option<Duration>> {
+    fn ready(&self, clock: Option<&Clock>) -> Result<Option<Limit>> {
         let left = || clock.map(Clock::left).transpose();
         (self.ready)(left()?)?;
         left()
@@ -133,12 +133,12 @@ impl Rounds<'_> {
             return Ok(Ok(plan));
         }
         let left = self.ready(clock)?;
-        let plan = self.list(left.map_or(LIST_LIMIT, |left| left.min(LIST_LIMIT)))?;
+        let plan = self.list(left.map_or(LIST_LIMIT.into(), |left| left.at_most(LIST_LIMIT)))?;
         clock.map(Clock::left).transpose()?;
         Ok(plan.map(|plan| known.get_or_init(|| plan)))
     }
 
-    fn list(&self, limit: Duration) -> Result<Result<Plan>> {
+    fn list(&self, limit: Limit) -> Result<Result<Plan>> {
         let Some(list) = list_command(self.command) else {
             return Ok(Err(anyhow!("the check command is not one plain Gatekeeper call")));
         };
@@ -171,7 +171,7 @@ impl Rounds<'_> {
         })
     }
 
-    fn alone(&self, gate: &str, plan: &Plan, left: Option<Duration>) -> Result<(Result<bool>, String)> {
+    fn alone(&self, gate: &str, plan: &Plan, left: Option<Limit>) -> Result<(Result<bool>, String)> {
         let report = Report::before(self.cwd);
         let (ok, tail) = (self.run)(&one_gate(self.command, gate), left)?;
         let seen = || {

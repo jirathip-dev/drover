@@ -2,7 +2,7 @@ crates/base/src/config.rs 1495
 crates/base/src/model.rs 1390
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
-crates/checks/src/worktree.rs 1129
+crates/checks/src/worktree.rs 1114
 crates/cli/src/main.rs 3526
 crates/core/src/features/migrate/mod.rs 710
 crates/core/src/features/triage/mod.rs 869

@@ -114,7 +114,7 @@ fn issue_439_a_slow_recovery_of_the_base_is_no_failed_plan_for_the_gates_left_he
             limit: Some(limit),
             ready: &|left| {
                 let left = left.context("no limit")?;
-                ensure!(left > fetch, "no base");
+                ensure!(left.run > fetch, "no base");
                 Ok(())
             },
             run: &|command, _| {

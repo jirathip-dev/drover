@@ -1,7 +1,8 @@
+use crate::process::running::Unsettled;
 use crate::test_support::{git, push_change, strings, Clash, BRANCH, LOCK, REBUILD};
-use crate::worktree::resolve::left_at;
-use crate::worktree::{ensure_issue_worktree, is_dirty, update_branch, UpdateOutcome};
-use anyhow::{anyhow, Result};
+use crate::worktree::resolve::{left_at, recover, Prepared};
+use crate::worktree::{ensure_issue_worktree, is_dirty, merge_parent, update_branch, update_prepared, UpdateOutcome};
+use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
 
 const COMMIT: &str = "git -c user.name=t -c user.email=t@t commit -qm mine";
@@ -99,6 +100,52 @@ fn a_run_past_its_limit_is_stopped() -> Result<()> {
         &["gen.txt"],
         "resolve_cmd: timed out after 1s",
     )
+}
+
+const UNENDED: &str = "perl -e 'if (!fork) { sleep 60; exit } setpgrp; $shell = getppid; \
+                       open(F, \">$ARGV[0]/away\"); close(F); \
+                       for (1..1200) { last if -e \"$ARGV[0]/go\"; \
+                       if (getppid != $shell) { open(F, \">$ARGV[0]/ended\"); close(F) } \
+                       select(undef, undef, undef, 0.05) }' \"$ctl\" >/dev/null 2>&1 9<&- & \
+                       while ! [ -e \"$ctl/away\" ]; do sleep 0.05; done";
+
+#[test]
+fn a_merge_whose_command_could_not_be_ended_is_left_alone_until_nothing_of_it_runs() -> Result<()> {
+    let mut clash = Clash::new("unended", &["gen.txt"])?;
+    let ctl = clash.tmp.display();
+    clash.cfg.resolve_cmd = Some(format!("ctl='{ctl}'; {REBUILD}; {LOCK}; {UNENDED}"));
+    let shutdown = clash.tmp.join("ended");
+    let update = Prepared {
+        cwd: &clash.wt,
+        branch: BRANCH,
+        head: &clash.head,
+        stop: &|| shutdown.exists(),
+    };
+    let err = update_prepared(&clash.cfg, &update).err().context("it was merged")?;
+    assert!(shutdown.exists() && err.is::<Unsettled>(), "{err:#}");
+    let place = clash.work.join("demo/repo.git/worktrees/issue-1");
+    let left_alone = || -> Result<()> {
+        assert_eq!(left_at(&clash.wt).as_ref(), Some(&clash.head));
+        assert!(merge_parent(&clash.cfg, &clash.wt)?.is_some() && place.join("index.lock").exists());
+        assert_eq!(std::fs::read_to_string(clash.wt.join("gen.txt"))?, "rebuilt\n");
+        Ok(())
+    };
+    left_alone()?;
+
+    let run = std::fs::read_dir(place.join("drover-checks"))?.next();
+    let record = run.context("no record")??.path().join("record");
+    let kept = record.with_file_name("kept");
+    std::fs::rename(&record, &kept)?;
+    std::fs::create_dir(&record)?;
+    let again = || recover(&clash.cfg, &clash.wt, BRANCH, &clash.head);
+    assert!(again().is_err_and(|err| err.is::<Unsettled>()));
+    left_alone()?;
+
+    std::fs::remove_dir(&record)?;
+    std::fs::rename(&kept, &record)?;
+    std::fs::write(clash.tmp.join("go"), "")?;
+    again()?;
+    clash.assert_untouched("nothing of it runs")
 }
 
 #[test]

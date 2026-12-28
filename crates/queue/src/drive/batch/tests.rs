@@ -7,6 +7,7 @@ use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage};
+use crate::process::Limit;
 use crate::records::batch::{Batch, Phase};
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
@@ -20,7 +21,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 const BUSY: &str =
     "Anvil is still working on PR #9 (HTTP 409): PR demo #9 is busy: timed out after 5000ms waiting for PR lock";
@@ -77,7 +77,7 @@ impl BatchTree for Tree {
         _: &str,
         _: &BTreeMap<String, String>,
         _: Option<&File>,
-        _: Option<Duration>,
+        _: Option<Limit>,
     ) -> Result<CheckRun> {
         self.checks.fetch_add(1, SeqCst);
         Ok(CheckRun {

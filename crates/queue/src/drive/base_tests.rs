@@ -8,6 +8,7 @@ use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{CheckState, IssueStage, QueueEntry};
 use crate::needs::{self, Need};
+use crate::process::running::Unsettled;
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
 use crate::test_support::{drive_demo, sample_entry};
@@ -190,6 +191,17 @@ fn issue_439_a_base_lost_while_planning_with_no_host_does_not_skip_the_runner() 
     let check = check(&rig, RunnerName::Runners)?;
     let err = run(&rig, &check).err().context("a skip")?;
     assert!(err.is::<BaseMissing>(), "{err:#}");
+    assert!(rig.log().is_err(), "a gate ran");
+    errored_without_blame(&rig, &check, &err)
+}
+
+#[test]
+fn a_remote_check_that_can_not_be_written_down_here_skips_no_runner() -> Result<()> {
+    let rig = Rig::new(&[])?;
+    std::fs::write(rig.cwd.join(".git/drover-checks"), "")?;
+    let check = check(&rig, RunnerName::Runners)?;
+    let err = run(&rig, &check).err().context("a skip")?;
+    assert!(err.is::<Unsettled>(), "{err:#}");
     assert!(rig.log().is_err(), "a gate ran");
     errored_without_blame(&rig, &check, &err)
 }

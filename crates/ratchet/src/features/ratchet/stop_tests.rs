@@ -4,7 +4,7 @@ use super::measure::Runner;
 use super::recipe::{parse, repo_recipe_path, Metric};
 use super::store;
 use crate::db::Store;
-use crate::process::Stopped;
+use crate::process::{running::Unsettled, Stopped};
 use crate::ratchet::check::Lab;
 use crate::test_support::FakeLab;
 use anyhow::{ensure, Context, Result};
@@ -226,5 +226,40 @@ fn a_base_checkout_ends_with_the_time_of_the_part() -> Result<()> {
     let said = format!("{err:#}");
     assert!(said.contains("ran out of time (`ratchet_check_max_minutes`"), "{said}");
     assert!(!slow.dir.join("finished").exists(), "not cut off");
+    Ok(())
+}
+
+#[test]
+fn a_measurement_of_a_batch_gets_time_to_clean_up_when_its_budget_ends() -> Result<()> {
+    let dir = ScratchDir::new("ratchet-batch-grace")?;
+    let measure = "trap 'sleep 0.5; touch cleaned; exit 1' TERM; while :; do sleep 0.1; done";
+    let ran = ShellRunner::default().run(&dir, measure, 1);
+    let err = ran.err().context("it had no budget")?;
+    assert!(err.to_string().ends_with("ran past its budget of 1s"), "{err:#}");
+    assert!(dir.join("cleaned").exists());
+    Ok(())
+}
+
+#[test]
+fn a_checkout_that_is_not_settled_is_no_failed_measurement() -> Result<()> {
+    let dir = ScratchDir::new("ratchet-unsettled")?;
+    let head = dir.join("head");
+    let file = head.join(repo_recipe_path("speed-app"));
+    std::fs::create_dir_all(file.parent().context("no recipe folder")?)?;
+    std::fs::write(file, metric("first", "echo 1"))?;
+    commit_all(&head)?;
+    let record = head.join(".git/drover-checks/2-0-gone/record");
+    std::fs::create_dir_all(record)?;
+    let store = Store::open_memory()?;
+    store::record_job_issue(&store, "demo", "speed-app", 5, None, "t")?;
+    let pr = Pr {
+        repo: "demo",
+        issue: 5,
+        head_sha: "h1",
+        body: "",
+    };
+    let mut lab = GitLab::new(&head, "staging", 1, 1);
+    let err = run(&store, &pr, Some(&mut lab), "t").err();
+    assert!(err.is_some_and(|err| err.is::<Unsettled>()));
     Ok(())
 }

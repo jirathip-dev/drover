@@ -11,7 +11,7 @@ use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
-use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
+use crate::process::{go_on, is_timeout, unless_stopped, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::{BaseMissing, Bounds};
 use anyhow::{ensure, Result};
@@ -400,10 +400,10 @@ impl Check {
                 let confirm = || self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop));
                 self.after_remote(cfg, store, worktrees, actor, pass, &tail, &confirm)
             }
-            Err(err) if err.is::<Stopped>() || err.is::<BaseMissing>() || is_timeout(&err) => Err(err),
+            Err(err) if is_timeout(&err) || err.is::<BaseMissing>() => Err(err),
             Err(err) => {
-                let why: String = cfg.scrub(&format!("{err:#}")).chars().take(300).collect();
-                Ok(Ran::Held(Held::NotRun(why)))
+                let why = cfg.scrub(&format!("{:#}", unless_stopped(err)?));
+                Ok(Ran::Held(Held::NotRun(why.chars().take(300).collect())))
             }
         }
     }

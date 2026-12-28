@@ -81,7 +81,11 @@ pub(super) fn confirm_base(cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) ->
     let base = format!("refs/remotes/origin/{branch}");
     let commit = format!("{base}^{{commit}}");
     let refspec = format!("+refs/heads/{branch}:{base}");
-    let clock = Clock::start(bounds.limit.map_or(CONFIRM_LIMIT, |limit| limit.min(CONFIRM_LIMIT)));
+    let clock = Clock::start(
+        bounds
+            .limit
+            .map_or(CONFIRM_LIMIT.into(), |limit| limit.at_most(CONFIRM_LIMIT)),
+    );
     let stop = bounds.stop.unwrap_or(&|| false);
     let git = |args: &[&str]| git_until(cfg, args, cwd, clock.left()?, stop);
     let find = || git(&["rev-parse", "--verify", "--quiet", &commit]);

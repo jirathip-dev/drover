@@ -2,7 +2,11 @@ use crate::check_runner::Runner;
 use crate::config::{RepoConfig, PRIVATE_NAMES_ENV};
 use crate::model::RemotePass;
 use crate::needs::{self, Need};
-use crate::process::{self, Clock};
+use crate::process::{
+    self,
+    running::{Running, RECORD},
+    Clock,
+};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
 use crate::ratchet::measure::NetworkAb;
@@ -13,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -140,11 +144,13 @@ impl Plan {
         Self::parse(Self::pinned(cwd)?, &read_json(&cwd.join(PLAN), "Gatekeeper plan")?)
     }
 
-    fn read(cwd: &Path, limit: Duration, stop: &dyn Fn() -> bool) -> Result<Self> {
+    fn read(remote: &Remote<'_>) -> Result<Self> {
+        let cwd = remote.request.cwd;
         let version = Self::pinned(cwd)?;
-        let mut list = Command::new(cwd.join(needs::path(Need::GatekeeperRun)));
-        list.args(["list", "--json"]).current_dir(cwd);
-        let out = process::run_until(&mut list, limit, Stdio::null(), stop)?;
+        let out = remote.recorded(|list| {
+            list.arg(cwd.join(needs::path(Need::GatekeeperRun)));
+            list.args(["list", "--json"]).current_dir(cwd);
+        })?;
         ensure!(out.status.success(), "`gatekeeper list` failed");
         Self::parse(version, &serde_json::from_slice(&out.stdout)?)
     }
@@ -303,7 +309,7 @@ impl Remote<'_> {
 
     pub fn run(mut self) -> Result<Finished> {
         self.sendable()?;
-        let plan = Plan::read(self.request.cwd, self.clock.left()?, self.stop)?;
+        let plan = Plan::read(&self)?;
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE).is_some_and(|planned| planned.runs) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
@@ -364,6 +370,18 @@ impl Remote<'_> {
         })
     }
 
+    fn recorded(&self, call: impl FnOnce(&mut Command)) -> Result<Output> {
+        let (stdin, script) = crate::heavy::commands::leased_shell(&format!("{RECORD}exec \"$@\""), self.slot)?;
+        let running = Running::begin(self.request.cwd)?;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script, "drover-check"]);
+        call(&mut cmd);
+        cmd.envs(running.envs());
+        let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;
+        running.started(&out)?;
+        Ok(out)
+    }
+
     fn once(&self, plan: &Plan, gates: &[String], dir: &Path) -> Result<(Judged, String, String)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let c = &self.request;
@@ -378,29 +396,26 @@ impl Remote<'_> {
             crate::db::Store::now_ts(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        let (stdin, script) = crate::heavy::commands::leased_shell("exec \"$@\"", self.slot)?;
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", &script, "drover-check"])
-            .arg(self.runner.settings.bin())
-            .arg("run");
-        if self.runner.name.is_named() {
-            cmd.envs(&self.cfg.env).args(["--repo", c.repo]);
-        } else {
-            let tag = self.runner.settings.tag.unwrap_or_default().as_str();
-            cmd.args(["--tag", tag, "--shared"]);
-        }
-        cmd.arg("--status")
-            .arg(&status)
-            .arg("--dir")
-            .arg(dir)
-            .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
-            .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
-            .arg(needs::gatekeeper_check_cmd())
-            .args(gates)
-            .env(BODY_ENV, c.body)
-            .env_remove(PRIVATE_NAMES_ENV)
-            .current_dir(dir);
-        let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;
+        let out = self.recorded(|cmd| {
+            cmd.arg(self.runner.settings.bin()).arg("run");
+            if self.runner.name.is_named() {
+                cmd.envs(&self.cfg.env).args(["--repo", c.repo]);
+            } else {
+                let tag = self.runner.settings.tag.unwrap_or_default().as_str();
+                cmd.args(["--tag", tag, "--shared"]);
+            }
+            cmd.arg("--status")
+                .arg(&status)
+                .arg("--dir")
+                .arg(dir)
+                .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
+                .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
+                .arg(needs::gatekeeper_check_cmd())
+                .args(gates)
+                .env(BODY_ENV, c.body)
+                .env_remove(PRIVATE_NAMES_ENV)
+                .current_dir(dir);
+        })?;
         let said = std::fs::read_to_string(&status).context(NO_OUTCOME)?;
         let (machine, exit) = ran_on(&said)?;
         let proof = read_json(&receipt, "receipt")?;

@@ -1,7 +1,9 @@
 use super::checks::{HeadWatch, Reservation, Watch, LOOK_EVERY};
 use crate::config::runners::{RunnerName, MAX_RUNNING};
+use crate::config::RepoConfig;
 use crate::lockfile::{self, LockGuard};
 use crate::model::RunningCheck;
+use crate::process::running;
 use anyhow::{anyhow, ensure, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -13,13 +15,22 @@ use std::time::Duration;
 
 const COMMAND_WAIT: Duration = Duration::from_secs(15);
 
+pub(crate) const LEFTOVER_WAIT: &str = "waiting until nothing of an earlier check is left";
+
 pub type Place = (RunnerName, usize);
+
+#[derive(Default)]
+struct Leftovers {
+    everywhere: Option<String>,
+    repos: BTreeMap<String, String>,
+}
 
 pub struct Slot {
     path: Option<PathBuf>,
     pub running: Mutex<BTreeMap<Place, Reservation>>,
     retried: Mutex<HashMap<String, u64>>,
     pub shutting_down: AtomicBool,
+    leftovers: Mutex<Leftovers>,
     pub idle: Condvar,
     pub look_every: Duration,
     pub command_wait: Duration,
@@ -32,6 +43,7 @@ impl Slot {
             running: Mutex::default(),
             retried: Mutex::default(),
             shutting_down: AtomicBool::new(false),
+            leftovers: Mutex::default(),
             idle: Condvar::new(),
             look_every: LOOK_EVERY,
             command_wait: COMMAND_WAIT,
@@ -109,7 +121,36 @@ impl Slot {
         self.claims().into_iter().flatten().flatten().collect()
     }
 
-    pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots) -> Result<Vec<Reservation>> {
+    fn look_back(&self, work_dir: &Path) {
+        let known = match running::end_leftovers(work_dir) {
+            Ok(left) => Leftovers {
+                everywhere: None,
+                repos: left.unsettled,
+            },
+            Err(err) => Leftovers {
+                everywhere: Some(format!("{err:#}")),
+                ..Leftovers::default()
+            },
+        };
+        *self.leftovers.lock().unwrap_or_else(PoisonError::into_inner) = known;
+    }
+
+    fn unsettled(&self, repo: &str) -> Option<String> {
+        let known = self.leftovers.lock().unwrap_or_else(PoisonError::into_inner);
+        let why = known.everywhere.as_ref().or_else(|| known.repos.get(repo))?;
+        Some(format!("{LEFTOVER_WAIT}: {why}"))
+    }
+
+    /// Why the checks of `repo` have to wait: the reason that holds the checks of every repo, or else that this one is `unsettled`.
+    pub fn hold(&self, every: Option<String>, repo: &str, cfg: &RepoConfig) -> Option<String> {
+        every.or_else(|| Some(cfg.scrub(&self.unsettled(repo)?)))
+    }
+
+    /// Counts the running checks. With a `served` work folder it first ends what a Drover that is gone, or a check that could not be ended, left running there. It looks each time and needs no free slot or lease.
+    pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots, served: Option<&Path>) -> Result<Vec<Reservation>> {
+        if let Some(work_dir) = served {
+            self.look_back(work_dir);
+        }
         let active = self.current()?;
         for claim in &active {
             claim.account(heavy);

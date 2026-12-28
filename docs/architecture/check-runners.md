@@ -11,7 +11,8 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
 
 1. **One slot set per runner.** Each slot is a lock file beside the state database. A remote check holds a remote slot,
    so it never blocks the local worker. The remote process inherits its slot lock. If Drover dies, the slot stays taken
-   until that process ends, and a restarted Drover does not start the same check twice. A manual `drover drive` holds a
+   until that process ends, and a restarted Drover does not start the same check twice. A new `drover serve` first asks
+   such a check to stop, and starts it again once it has ended, because nobody reads its result (drover#473). A manual `drover drive` holds a
    slot for its remote check in the same way.
 2. **Fallback goes through the drive.** A runner that gives no verdict releases its slot and is left out for that head
    for 15 minutes. The next drive offers the check to the next runner in the list, with the usual heavy slot and disk
@@ -82,7 +83,8 @@ command elsewhere:
 2. Run the command there, unchanged, in the root of that checkout, with each `--env` variable set to the value it has here.
    Its output goes to this process's output. If the repo runs `core/hygiene` there, its result is ignored.
 3. Copy each `--out` file, a path relative to the checkout, back to the same place in `--dir`. Leave out what is missing.
-4. Delete the machine, also after a failure. On `SIGTERM`, stop, delete the machine and end within 10 seconds.
+4. Delete the machine, also after a failure. On `SIGTERM`, stop, delete the machine and end within 30 seconds. After that
+   the whole process group is killed.
 5. Write one line to `--status`:
    - `outcome=ran machine=<id> exit=<code>` if the command ended. A failed command is a run too. Drover saves and shows the
      id with private names replaced by `***`.

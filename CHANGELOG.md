@@ -151,6 +151,12 @@ All notable changes to this project are documented here. The format follows
   part, a batch check, the choice of PRs for a batch or an early `core/pr-body` gate that finds the ref missing fetches it
   once, within the time limit of the check. If that fails or takes too long, it is a host error: no failed check, no
   skipped runner, no PR left out of its batch and no fix round (#439).
+- A check that passes its time limit gets 30 seconds to clean up, on this host as well, and then its whole process group
+  is ended. A new `drover serve` ends the checks that a crashed or killed one left running, before others start in their
+  folders. If it can not make sure of that, the checks of that repo wait until it can, and a check that leaves something
+  running that can not be ended does not count. A command that waits for a
+  machine can say so with the file in `DROVER_CHECK_WAITING`, and the time limit stands still meanwhile. See [check
+  runners](docs/configuration.md#check-runners) (#473).
 - Every failed review of a PR now counts as a review round, also when an outside agent claims the issue, repairs the PR
   and gives it back. Before, such a PR stayed at the same round and never reached the reviews that only P0 and P1
   findings fail. The second review (`verify`) now follows the same limit on what fails a PR. `max_rounds` still counts
