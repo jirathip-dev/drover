@@ -46,6 +46,9 @@ pub struct LaneInfo {
     /// The lane runs on a throwaway cloud VM instead of this host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud: bool,
+    /// The machine a live lane runs on. Filled in status only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<super::RunsOn>,
     /// Why the agent's last turn did not finish, such as a provider error. Its result is not complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<String>,

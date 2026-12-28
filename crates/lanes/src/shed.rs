@@ -197,9 +197,9 @@ impl ShedRunner {
             .or_else(|| t.labels.get("pr_number"))
             .and_then(|s| s.parse::<u64>().ok());
         let background = background && !is_reapable_lane_state(&state);
-        let cloud = on_cloud(&t);
-        let turn_error = turn_error(&t);
         LaneInfo {
+            cloud: on_cloud(&t),
+            turn_error: turn_error(&t),
             name: t.name,
             repo: t.labels.get("repo").cloned(),
             issue: t.labels.get("issue").and_then(|s| s.parse::<u64>().ok()),
@@ -219,8 +219,7 @@ impl ShedRunner {
             branch,
             pr_number,
             background,
-            cloud,
-            turn_error,
+            runs_on: None,
         }
     }
 

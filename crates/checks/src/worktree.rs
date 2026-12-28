@@ -494,7 +494,7 @@ pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, Str
     run_check_command_leased(cwd, check_cmd, env, None, &Bounds::default())
 }
 
-pub fn run_check_command_leased(
+pub(crate) fn run_check_command_leased(
     cwd: &Path,
     check_cmd: &str,
     env: &BTreeMap<String, String>,

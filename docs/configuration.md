@@ -120,6 +120,7 @@ it. This setting never moves agent lanes; see [cloud lanes](#cloud-lanes). Remot
 [check_runner.local]                # optional; this host, always on
 max_running = 1                     # checks at once, 1 to 16; default 1
 timeout_secs = 7200                 # one run of a check; a repeat gets its own; default: no limit
+label = "Host"                      # the machine's name in apps and status; default "Host", others: the runner's name
 
 [check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
 enabled = true                      # default false
@@ -127,6 +128,7 @@ repos = ["my-repo"]                 # repos whose code may go there; every other
 max_running = 3                     # default 1
 timeout_secs = 3600                 # one run; default 3600; includes the wait for a new VM
 tag = "linux"                       # or "macos"
+label = "Nimbus"                    # default: the runner's name, here "runners"
 # bin = "~/.local/bin/runners"      # default: `runners` on PATH
 
 [repo.my-repo]
@@ -199,6 +201,7 @@ decision.
 enabled = true                # default false
 repos = ["my-repo"]           # repos whose code may go to a cloud VM; every other repo's lanes stay here
 vm_ttl_mins = 120             # default 120; keep it equal to ttl_mins in Shed's own [cloud]
+label = "Nimbus"              # the machine's name in apps and status, 1 to 40 characters; default "Cloud"
 ```
 
 Restart Drover after a change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of

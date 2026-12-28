@@ -46,26 +46,41 @@ impl Slot {
         local.values().map(Reservation::shown).collect()
     }
 
-    pub fn current(&self) -> Result<Vec<Reservation>> {
+    fn held_elsewhere(&self, place: Place) -> Result<Option<Reservation>> {
+        let Some(path) = self.lock_path(place) else {
+            return Ok(None);
+        };
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let mut file = lockfile::open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                drop(LockGuard::new(file));
+                Ok(None)
+            }
+            Err(TryLockError::WouldBlock) => Ok(Some(serde_json::from_reader(&mut file)?)),
+            Err(TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+
+    fn claims(&self) -> Vec<Result<Reservation>> {
         let local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut all: Vec<_> = local.values().cloned().collect();
-        for place in RunnerName::RUNNABLE
+        let elsewhere = RunnerName::RUNNABLE
             .into_iter()
             .flat_map(|r| (0..MAX_RUNNING).map(move |n| (r, n)))
             .filter(|place| !local.contains_key(place))
-        {
-            let Some(path) = self.lock_path(place) else { break };
-            if !path.try_exists()? {
-                continue;
-            }
-            let mut file = lockfile::open(&path)?;
-            match file.try_lock() {
-                Ok(()) => drop(LockGuard::new(file)),
-                Err(TryLockError::WouldBlock) => all.push(serde_json::from_reader(&mut file)?),
-                Err(TryLockError::Error(err)) => return Err(err.into()),
-            }
-        }
-        Ok(all)
+            .filter_map(|place| self.held_elsewhere(place).transpose());
+        local.values().cloned().map(Ok).chain(elsewhere).collect()
+    }
+
+    pub fn current(&self) -> Result<Vec<Reservation>> {
+        self.claims().into_iter().collect()
+    }
+
+    /// The running checks to show. It leaves out a slot that another process has locked but not described yet; use `current` to decide what may start or be removed.
+    pub fn readable(&self) -> Vec<Reservation> {
+        self.claims().into_iter().flatten().collect()
     }
 
     pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots) -> Result<Vec<Reservation>> {
@@ -151,3 +166,6 @@ impl Drop for Claimed {
         self.slots.idle.notify_all();
     }
 }
+
+#[cfg(test)]
+mod tests;

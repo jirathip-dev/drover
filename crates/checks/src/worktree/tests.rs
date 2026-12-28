@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 mod checkout;
+mod leases;
 mod merge;
 mod resolve;
 

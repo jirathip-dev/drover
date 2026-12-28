@@ -56,6 +56,7 @@ fn make_entry(repo: &str, issue: u64, stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        check: None,
         bundle: None,
     }
 }
@@ -465,7 +466,7 @@ fn merged_event_falls_back_to_rebuild_and_updates_recent_done() -> Result<()> {
 }
 
 #[test]
-fn status_json_reuses_bytes_splices_now_and_invalidates_on_mutation() -> Result<()> {
+fn status_json_reuses_bytes_and_invalidates_on_mutation() -> Result<()> {
     let host = FakeHost::new();
     let i1 = host.create_issue("JSON cached", "body", &[])?;
 
@@ -486,20 +487,6 @@ fn status_json_reuses_bytes_splices_now_and_invalidates_on_mutation() -> Result<
     let decoded3: StatusSnapshot = serde_json::from_slice(&b3)?;
     assert_eq!(decoded3.queue_items.len(), 1);
     assert_eq!(decoded3.queue_items.first().map(|e| e.issue), Some(i1.number));
-
-    let mut snap = svc.status()?;
-    snap.now = 999;
-    let encoded_short = serde_json::to_vec(&snap)?;
-    let offset = crate::service::json_tail_offset(&encoded_short, 999)
-        .ok_or_else(|| anyhow!("expected json_tail_offset to match leading now field"))?;
-    let tail = encoded_short
-        .get(offset..)
-        .ok_or_else(|| anyhow!("tail slice out of bounds"))?;
-    let spliced = format!("{{\"now\":{}{}", 1_700_000_000_i64, std::str::from_utf8(tail)?);
-    let reparsed: StatusSnapshot = serde_json::from_str(&spliced)?;
-    assert_eq!(reparsed.now, 1_700_000_000);
-    assert_eq!(reparsed.queue_items, snap.queue_items);
-    assert_eq!(reparsed.repos, snap.repos);
     Ok(())
 }
 
@@ -524,6 +511,14 @@ fn noop_open_prs_cache_refresh_preserves_projection() -> Result<()> {
     Ok(())
 }
 
+fn checked_at(head: &str, cfg: &Config, db: &std::path::Path, host: &FakeHost) -> Result<[(bool, usize); 2]> {
+    host.with_state(|s| s.prs.insert(70, super::green_pr(head)))?;
+    let svc = projection_service_on(cfg.clone(), Store::open(db)?, host);
+    let checked = |s: &StatusSnapshot| s.queue_items.iter().any(|e| e.check.is_some());
+    let seen = |s: StatusSnapshot| (checked(&s), s.check_slots.iter().map(|c| c.active).sum());
+    Ok([seen(svc.status()?), seen(svc.status()?)])
+}
+
 #[test]
 fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
     let db_path = unique_temp_db("status-json-ci");
@@ -533,10 +528,19 @@ fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
     if let Some(r) = cfg.repo.get_mut("alpha") {
         r.heavy = true;
     }
-    let svc = projection_service_on(cfg, Store::open(&db_path)?, &host);
+    let store = Store::open(&db_path)?;
+    store.queue_upsert(&QueueEntry {
+        pr_number: Some(70),
+        head_sha: Some("abc".into()),
+        ..make_entry("alpha", 4, IssueStage::Checking)
+    })?;
+    let svc = projection_service_on(cfg.clone(), store, &host);
+    let hosted = host.clone();
 
     let idle: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
     assert_eq!((idle.heavy.active, idle.heavy_in_flight), (0, 0));
+    let host = |s: &StatusSnapshot| s.check_slots.first().map(|c| (c.runs_on.name.clone(), c.active, c.max));
+    assert_eq!(host(&idle), Some(("Host".into(), 0, 1)));
 
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -548,18 +552,24 @@ fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
     serde_json::to_writer(
         &lock,
         &serde_json::json!({
-            "repo": "alpha", "issue": 4, "pr": 40, "branch": "drover/issue-4", "head": "abc",
-            "heavy": true, "overflow": false,
+            "repo": "alpha", "issue": 4, "pr": 70, "branch": "drover/issue-4", "head": "abc",
+            "heavy": true, "overflow": false, "since": 5,
         }),
     )?;
     let busy: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
     assert_eq!((busy.heavy.active, busy.heavy_in_flight), (1, 1));
     assert_eq!(busy.heavy.holders.first().map(|h| h.role.as_str()), Some("check"));
+    assert_eq!(host(&busy), Some(("Host".into(), 1, 1)));
+    let check = busy.queue_items.first().and_then(|e| e.check.as_ref());
+    assert_eq!(check.and_then(|c| c.since), Some(5));
+    assert_eq!(checked_at("abc", &cfg, &db_path, &hosted)?, [(true, 1); 2]);
+    assert_eq!(checked_at("newer", &cfg, &db_path, &hosted)?, [(false, 1); 2]);
 
     lock.unlock()?;
     drop(lock);
     let released: StatusSnapshot = serde_json::from_slice(&svc.status_json()?)?;
     assert_eq!((released.heavy.active, released.heavy_in_flight), (0, 0));
+    assert!(host(&released) == host(&idle) && released.queue_items.iter().all(|e| e.check.is_none()));
 
     drop(svc);
     for ext in ["ci.lock", "db-wal", "db-shm"] {

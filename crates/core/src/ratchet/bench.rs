@@ -60,6 +60,7 @@ fn bench_queue_entry(name: &str, i: u64, stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        check: None,
         bundle: None,
     }
 }
@@ -82,13 +83,8 @@ fn seed_repo_state(store: &Store, name: &str, idle: bool) -> Result<()> {
         store.queue_upsert(&bench_queue_entry(name, i, stage))?;
     }
     for e in 0_u64..100 {
-        store.append_event(
-            name,
-            Some((e % 40) + 1),
-            "drive-pass",
-            "bench",
-            &serde_json::json!({"step": e}),
-        )?;
+        let step = serde_json::json!({"step": e});
+        store.append_event(name, Some((e % 40) + 1), "drive-pass", "bench", &step)?;
     }
     for a in 1_u64..=4 {
         store.create_ask(

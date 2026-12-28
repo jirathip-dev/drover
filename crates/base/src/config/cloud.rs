@@ -13,6 +13,8 @@ pub struct CloudConfig {
     pub repos: Vec<String>,
     /// Shed's own `[cloud] ttl_mins`. Drover stops waiting for a VM's commits once it must be gone.
     pub vm_ttl_mins: u64,
+    /// The name of a lane's cloud VM in apps and status.
+    pub label: String,
 }
 
 impl Default for CloudConfig {
@@ -21,6 +23,7 @@ impl Default for CloudConfig {
             enabled: false,
             repos: Vec::new(),
             vm_ttl_mins: 120,
+            label: "Cloud".into(),
         }
     }
 }
@@ -43,5 +46,5 @@ pub fn validate(cfg: &Config) -> Result<()> {
     if let Some(name) = cfg.cloud.repos.iter().find(|r| !cfg.repo.contains_key(*r)) {
         anyhow::bail!("cloud.repos names `{name}`, which is not an attached repo");
     }
-    Ok(())
+    super::runners::valid_label("cloud", &cfg.cloud.label)
 }

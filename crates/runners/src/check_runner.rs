@@ -1,6 +1,6 @@
 use crate::config::runners::{validate, RunnerConfig, RunnerName};
 use crate::config::{Config, RepoConfig};
-use crate::model::QueueEntry;
+use crate::model::{QueueEntry, SlotNeed};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -42,6 +42,24 @@ enum State {
 struct Offer {
     runner: Runner,
     state: State,
+}
+
+impl Offer {
+    fn refusal(&self, entry: &QueueEntry, need: &Need<'_>, now: i64) -> Option<String> {
+        let name = self.runner.name.as_str();
+        if let State::Off(reason) = self.state {
+            return Some(format!("{name} is {reason}"));
+        }
+        if !need.plain_gate && !self.runner.is_local() {
+            let gate = crate::needs::gatekeeper_check_cmd();
+            return Some(format!("{name} needs the plain `{gate}` command"));
+        }
+        let skips = &entry.workflow.runner_skips;
+        skips
+            .iter()
+            .find(|s| s.runner == self.runner.name && s.head == need.head && s.until > now)
+            .map(|s| format!("{name}: {}", s.why))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -130,30 +148,40 @@ impl Offers {
         }
     }
 
+    pub fn slot_need(&self, need: &Need<'_>) -> Option<SlotNeed> {
+        self.held.is_none().then(|| SlotNeed {
+            head: need.head.into(),
+            plain_gate: need.plain_gate,
+            finishing: need.finishing,
+        })
+    }
+
+    pub fn waits_at(&self, entry: &QueueEntry, slot: &SlotNeed, now: i64) -> Option<RunnerName> {
+        let need = Need {
+            head: &slot.head,
+            plain_gate: slot.plain_gate,
+            finishing: slot.finishing,
+            heavy_full: false,
+        };
+        let order = self.order(slot.finishing).iter();
+        let mut usable = order.filter(|o| o.refusal(entry, &need, now).is_none());
+        let first = usable.next()?;
+        let full = first.state == State::Busy && usable.all(|o| o.state == State::Busy);
+        full.then_some(first.runner.name)
+    }
+
     pub fn pick(&self, entry: &QueueEntry, need: &Need<'_>, now: i64) -> Pick {
         if self.held.is_some() {
             return Pick::Busy;
         }
         let (mut busy, mut heavy, mut why) = (false, false, Vec::new());
-        for Offer { runner, state } in self.order(need.finishing) {
-            let skipped = entry
-                .workflow
-                .runner_skips
-                .iter()
-                .find(|s| s.runner == runner.name && s.head == need.head && s.until > now);
-            let name = runner.name.as_str();
-            match state {
-                State::Off(reason) => why.push(format!("{name} is {reason}")),
-                _ if !need.plain_gate && !runner.is_local() => {
-                    why.push(format!(
-                        "{name} needs the plain `{}` command",
-                        crate::needs::gatekeeper_check_cmd()
-                    ));
-                }
-                _ if skipped.is_some() => why.push(format!("{name}: {}", skipped.map_or("", |s| s.why.as_str()))),
-                State::Busy => busy = true,
-                State::Free if runner.is_local() && need.heavy_full => heavy = true,
-                State::Free => return Pick::Run(runner.clone()),
+        for offer in self.order(need.finishing) {
+            let runner = &offer.runner;
+            match (offer.refusal(entry, need, now), offer.state) {
+                (Some(refusal), _) => why.push(refusal),
+                (None, State::Free) if runner.is_local() && need.heavy_full => heavy = true,
+                (None, State::Free) => return Pick::Run(runner.clone()),
+                (None, _) => busy = true,
             }
         }
         match (heavy, busy) {

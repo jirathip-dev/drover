@@ -3694,7 +3694,6 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
 }
 
 fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
-    let issue_i64: i64 = r.get(1)?;
     let stage_s = row_str(r, 3)?;
     let round_i64: i64 = r.get(4)?;
     let blocked_raw = row_str(r, 5)?;
@@ -3704,7 +3703,7 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let workflow_raw = row_str(r, 17)?;
     Ok(QueueEntry {
         repo: r.get(0)?,
-        issue: u64::try_from(issue_i64).unwrap_or(0),
+        issue: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
         position: r.get(2)?,
         stage: IssueStage::parse(stage_s),
         round: u32::try_from(round_i64).unwrap_or(0),
@@ -3737,6 +3736,7 @@ fn parse_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         claimed_until: r.get(19)?,
         batch: None,
         checks_alone: None,
+        check: None,
         bundle: None,
     })
 }

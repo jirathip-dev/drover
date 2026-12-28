@@ -998,21 +998,21 @@ mod tests {
             let answered = tokio::time::timeout(Duration::from_secs(1), call(&app, "GET", uri, None)).await;
             let (code, body) = answered.map_err(|_| anyhow::anyhow!("{uri} hung behind the drive"))??;
             assert_eq!(code, StatusCode::OK, "{uri}: {body}");
-            if uri == "/api/v1/queue" {
-                assert_eq!(body.as_array().map_or(0, Vec::len), 1, "{body}");
-            }
-            if uri == "/api/v1/jobs" {
-                assert!(body.as_array().is_some_and(|a| !a.is_empty()), "{body}");
+            match uri {
+                "/api/v1/queue" => assert_eq!(body.as_array().map_or(0, Vec::len), 1, "{body}"),
+                "/api/v1/jobs" => assert!(body.as_array().is_some_and(|a| !a.is_empty()), "{body}"),
+                "/api/v1/status" => {
+                    assert_eq!(body["check_slots"][0]["active"], 1, "{body}");
+                    assert_eq!(body["queue_items"][0]["check"]["runs_on"]["place"], "host", "{body}");
+                }
+                _ => {}
             }
         }
 
         release.send(())?;
         let reports = drive.join().map_err(|_| anyhow::anyhow!("drive panicked"))??;
-        let checked = reports
-            .iter()
-            .flat_map(|r| &r.actions)
-            .any(|a| a.contains("checks passed"));
-        assert!(checked, "{reports:?}");
+        let mut actions = reports.iter().flat_map(|r| &r.actions);
+        assert!(actions.any(|a| a.contains("checks passed")), "{reports:?}");
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }

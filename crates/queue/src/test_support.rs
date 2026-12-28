@@ -40,6 +40,7 @@ pub fn sample_entry(issue: u64, stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        check: None,
         bundle: None,
     }
 }

@@ -19,6 +19,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 mod outdated;
+mod slots;
 
 const NAME: &str = "quillmoor";
 
@@ -383,9 +384,7 @@ impl Rig {
     }
 
     fn let_go(&self, name: &str) -> Result<()> {
-        let path = self.ctl.join(name);
-        std::fs::write(&path, "go\n")?;
-        Ok(())
+        Ok(std::fs::write(self.ctl.join(name), "go\n")?)
     }
 
     fn log(&self) -> Result<Vec<String>> {

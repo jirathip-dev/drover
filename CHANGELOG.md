@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The status says on which machine each lane and check runs, since when the check runs, and how many check slots each
+  machine has, uses and has pull requests waiting for. `label` under `[check_runner.<name>]` and `[cloud]` names the
+  machine; an older Drover refuses that key. See [where lanes and checks run](docs/api.md#where-lanes-and-checks-run)
+  (#476).
 - `blockers_only_from_round` under `[repo.<name>]` sets the review of a PR from which only P0 and P1 findings fail it.
   The default is 5, which is now the fifth review and was the one after the fifth fix round. See
   [review rounds](docs/configuration.md#review-rounds) (#454).

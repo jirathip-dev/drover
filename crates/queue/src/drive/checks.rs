@@ -6,12 +6,12 @@ use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
 };
-use crate::check_runner::{Runner, FELL_BACK, REST_HERE};
+use crate::check_runner::{Need, Offers, Runner, FELL_BACK, REST_HERE};
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
 use crate::drive::slot::Slot;
 use crate::model::notes::record_findings;
-use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, RunningCheck};
+use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
 use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::Bounds;
@@ -25,99 +25,10 @@ use std::time::Duration;
 
 mod lab;
 mod outdated;
+mod reservation;
 pub(crate) use outdated::LOOK_EVERY;
 pub use outdated::{HeadWatch, Settled, STALE};
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Reservation {
-    pub repo: String,
-    pub issue: u64,
-    pr: u64,
-    branch: String,
-    head: String,
-    heavy: bool,
-    overflow: bool,
-    #[serde(default)]
-    pub runner: RunnerName,
-    #[serde(default)]
-    batch: bool,
-}
-
-impl Reservation {
-    pub(crate) fn new(check: &Check, cfg: &RepoConfig) -> Self {
-        Self {
-            repo: check.entry.repo.clone(),
-            issue: check.entry.issue,
-            pr: check.pr,
-            branch: check.branch.clone(),
-            head: check.head.clone(),
-            heavy: cfg.heavy && cfg.command_pool.is_none() && check.runner.is_local(),
-            overflow: check.overflow,
-            runner: check.runner.name,
-            batch: false,
-        }
-    }
-
-    pub(crate) fn batch(check: &BatchCheck, cfg: &RepoConfig) -> Self {
-        Self {
-            repo: check.repo.clone(),
-            issue: check.lead,
-            pr: 0,
-            branch: String::new(),
-            head: check.head.clone(),
-            heavy: cfg.heavy && cfg.command_pool.is_none(),
-            overflow: check.overflow,
-            runner: check.runner.name,
-            batch: true,
-        }
-    }
-
-    pub(super) fn holds(&self, repo: &str, issue: u64) -> bool {
-        !self.batch && self.repo == repo && self.issue == issue
-    }
-
-    pub(super) fn runs_batch(&self, repo: &str, batch: &crate::records::batch::Batch) -> bool {
-        self.batch && self.repo == repo && batch.members.iter().any(|m| m.commit == self.head)
-    }
-
-    pub(crate) fn shown(&self) -> RunningCheck {
-        RunningCheck {
-            repo: self.repo.clone(),
-            issue: self.issue,
-            pr: (!self.batch).then_some(self.pr),
-            head_sha: self.head.clone(),
-            runner: self.runner,
-        }
-    }
-
-    pub fn checkout(&self, work_dir: &Path) -> PathBuf {
-        let repo = work_dir.join(&self.repo);
-        if self.batch {
-            repo.join(super::batch::DIR)
-        } else {
-            repo.join(format!("issue-{}", self.issue))
-        }
-    }
-
-    pub(super) fn owns(&self, entry: &QueueEntry, pr: Option<&crate::model::HostPr>) -> bool {
-        !self.batch
-            && self.repo == entry.repo
-            && (entry.issue == self.issue
-                || entry.pr_number == Some(self.pr)
-                || pr.is_some_and(|p| p.head_branch == self.branch || p.head_sha == self.head))
-    }
-
-    pub fn account(&self, slots: &mut crate::heavy::HeavySlots) {
-        if self.heavy && !self.overflow {
-            slots.take(crate::heavy::HeavyHolder {
-                repo: self.repo.clone(),
-                issue: Some(self.issue),
-                lane: format!("check-{}-{}", self.repo, self.issue),
-                role: "check".into(),
-            });
-        }
-    }
-}
+pub use reservation::Reservation;
 
 pub(super) const RUNNING: &str = "checks running";
 const SKIP_SECS: i64 = 900;
@@ -126,6 +37,10 @@ pub const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
 
 pub(super) fn is_errored(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Checking && entry.waiting.as_deref().is_some_and(|w| w.starts_with(ERROR_WAIT))
+}
+
+pub(super) fn plain_gate(cfg: &RepoConfig, command: &str) -> bool {
+    super::pr_body::gate_command(cfg, command) == crate::needs::gatekeeper_check_cmd()
 }
 
 fn local_branch(branch: &str) -> &str {
@@ -173,14 +88,47 @@ pub(super) fn wait(
     tracker: &super::HeavyTickTracker,
 ) -> Result<()> {
     let bypassed = tracker.bypassed_by_check(entry);
+    save_wait(store, entry, expected, (reason, None), bypassed)
+}
+
+pub(super) fn wait_for_slot(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected: &ExpectedPrState,
+    (offers, need): (&Offers, &Need<'_>),
+    tracker: &super::HeavyTickTracker,
+) -> Result<()> {
+    let bypassed = tracker.bypassed_by_check(entry);
+    let reason = offers.wait_reason(need.finishing);
+    save_wait(store, entry, expected, (&reason, offers.slot_need(need)), bypassed)
+}
+
+pub(super) fn wait_for_disk(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected: &ExpectedPrState,
+    reason: &str,
+) -> Result<()> {
+    save_wait(store, entry, expected, (reason, None), false)
+}
+
+fn save_wait(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected: &ExpectedPrState,
+    (reason, slot): (&str, Option<SlotNeed>),
+    bypassed: bool,
+) -> Result<()> {
     if bypassed {
         entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
     }
     let errored = is_errored(entry);
-    if bypassed || (!errored && (entry.waiting.as_deref() != Some(reason) || !expected.matches(entry))) {
+    let moved = entry.workflow.slot_wait != slot;
+    if bypassed || moved || (!errored && (entry.waiting.as_deref() != Some(reason) || !expected.matches(entry))) {
         if !errored {
             entry.waiting = Some(reason.into());
         }
+        entry.workflow.slot_wait = slot;
         entry.updated_at = Store::now_ts();
         store.with(|s| s.queue_save_drive_expected(entry, expected))?;
     }
@@ -258,6 +206,10 @@ impl ErrorMarker {
     pub fn record_error(&self, store: StoreAccess<'_>, error: &str) -> Result<bool> {
         let reason = format!("{ERROR_WAIT}: {error}");
         store.with(|s| s.queue_replace_check_wait(&self.repo, self.issue, &self.expected, RUNNING, &reason))
+    }
+
+    pub(super) fn note(&self, cfg: &RepoConfig, store: StoreAccess<'_>, error: &anyhow::Error) {
+        drop(self.record_error(store, &cfg.scrub(&format!("{error:#}"))));
     }
 }
 
@@ -388,7 +340,6 @@ impl Check {
         worktrees: &dyn WorktreeManager,
         actor: &str,
     ) -> Result<Ran> {
-        let slots = slots.filter(|_| !self.runner.is_local());
         let held = slots
             .map(|s| s.claim(Reservation::new(self, cfg), self.runner.settings.slots()))
             .transpose()?;
@@ -762,6 +713,7 @@ impl Check {
         e.head_sha = Some(self.head.clone());
         e.stage = IssueStage::Checking;
         e.waiting = Some(RUNNING.into());
+        e.workflow.slot_wait = None;
         e.updated_at = Store::now_ts();
         ensure!(
             store.with(|s| s.queue_save_drive_expected(e, expected))?,

@@ -10,8 +10,9 @@ pub(crate) use merging::MERGING;
 use merging::{clock, Seen};
 
 use super::checks::{gate_invocation, record_failure, Reservation, Work};
+use super::slot::Slot;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
-use crate::check_runner::Runner;
+use crate::check_runner::{Runner, WORKER_WAIT};
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
@@ -22,6 +23,7 @@ use crate::repo_ctx::RepoConventions;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const LANDED_TITLE: &str = "MERGED via #";
 
@@ -67,6 +69,7 @@ pub fn show(store: &Store, batch: &Batch, note: &str) -> Result<()> {
             let old = e.workflow.batch.take();
             let since = old.filter(|p| p.id == batch.id && p.state == state).map(|p| p.since);
             e.workflow.batch_mark = None;
+            e.workflow.slot_wait = (note == WORKER_WAIT).then(|| crate::model::SlotNeed::local(&m.head));
             e.workflow.batch = Some(BatchPlace {
                 id: batch.id.clone(),
                 state,
@@ -84,6 +87,7 @@ fn release(store: &Store, repo: &str, members: &[Member]) -> Result<()> {
             if e.waiting.as_deref().is_some_and(|w| w.contains(MEMBER_WAIT)) {
                 e.waiting = None;
             }
+            e.workflow.slot_wait = None;
             e.workflow.batch = None;
         })?;
     }
@@ -590,6 +594,11 @@ impl BatchCtx<'_> {
             turn.request = Some(Work::Batch(Box::new(check)));
             return Ok(false);
         }
+        let claim = |s: &Arc<Slot>| s.claim(Reservation::batch(&check, self.cfg()), check.runner.settings.slots());
+        let _held = match turn.slots.as_ref().map(claim).transpose() {
+            Ok(held) => held,
+            Err(err) => return self.host_trouble(batch, &err).map(|()| false),
+        };
         let store = self.lane.store;
         store.with(|s| self.event(s, None, "batch-checks-started", &check.event()))?;
         match check.run(self.cfg(), store, self.worktrees, self.actor, std::time::Duration::ZERO) {

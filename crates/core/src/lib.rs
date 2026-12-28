@@ -50,7 +50,6 @@ mod tests {
     mod drive_concurrency;
     mod external_prs;
     mod har;
-    mod heavy_leases;
     mod heavy_slots;
     mod housekeep;
     mod housekeep_budget;

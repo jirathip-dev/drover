@@ -27,6 +27,7 @@ pub fn queue_entry(repo: &str, issue: u64, position: i64, stage: IssueStage) -> 
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        check: None,
         bundle: None,
     }
 }
