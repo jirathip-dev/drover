@@ -198,7 +198,7 @@ impl Rig {
         format!("GATEKEEPER_HEAD='{}' {}", self.head, needs::gatekeeper_check_cmd())
     }
 
-    fn check(&self, name: RunnerName, command: String) -> Result<CheckState> {
+    pub(in crate::drive) fn check(&self, name: RunnerName, command: String) -> Result<CheckState> {
         self.verdict(name, command)?.map_err(anyhow::Error::msg)
     }
 
@@ -478,6 +478,7 @@ fn planning_a_repeat_ends_with_the_time_limit_of_that_repeat() -> Result<()> {
         cwd: &rig.cwd,
         command: &rig.command(),
         limit: Some(Duration::from_secs(1)),
+        ready: &|_| Ok(()),
         run: &|command, left| {
             runs.set(runs.get() + u32::from(!command.contains(" list ")));
             rig.trees
@@ -505,6 +506,7 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
         cwd: &rig.cwd,
         command: "make check",
         limit: Some(limit),
+        ready: &|_| Ok(()),
         run: &|_, left| {
             seen.borrow_mut().extend(left);
             Ok((seen.borrow().len() > 1, String::new()))
@@ -548,7 +550,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
         note: &wait_until_over,
     };
     match remote.run() {
-        Ok(Finished::Passed(pass, _)) => {
+        Ok(Finished::Passed(pass, ..)) => {
             assert_eq!(pass.passed, ["core/pin", "rust/test", "swift/test"]);
             Ok(true)
         }

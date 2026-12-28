@@ -4,9 +4,14 @@ use crate::config::runners::RunnerName;
 use crate::drive::checks::repeat::Rounds;
 use crate::model::CheckState;
 use crate::process::Clock;
-use anyhow::{bail, Context, Result};
+use crate::worktree::manager::WorktreeManager;
+use anyhow::{bail, ensure, Context, Result};
+use drover_checks::test_support::git;
 use serde_json::json;
+use std::cell::Cell;
 use std::time::Duration;
+
+const BASE: &str = "refs/remotes/origin/staging";
 
 #[test]
 fn issue_440_the_gates_left_by_a_remote_run_never_grow_into_a_whole_local_check() -> Result<()> {
@@ -45,6 +50,7 @@ fn issue_440_a_check_with_only_the_measurement_left_never_calls_gatekeeper() -> 
         cwd: &rig.cwd,
         command: &rig.command(),
         limit: Some(Duration::from_secs(600)),
+        ready: &|_| Ok(()),
         run: &|command, _| bail!("ran {command}"),
         note: &|_| bail!("a repeat"),
     };
@@ -83,5 +89,80 @@ fn issue_440_gates_left_for_this_host_run_once_a_repeat_can_plan_them() -> Resul
     assert_eq!(runs(&rig)?, ["boat all", "here rust/test", "here swift/test"]);
     let repeat = &rig.events("checks-repeat")?[0];
     assert_eq!((&repeat["failed_gates"], &repeat["whole"]), (&json!([]), &json!(false)));
+    Ok(())
+}
+
+fn left_by_a_remote_run() -> Result<Rig> {
+    let mut rig = Rig::new(&[("rust/test", "mac pass")])?;
+    rig.cfg.ci_flaky_retries = 0;
+    assert!(rig.verdict(RunnerName::Runners, rig.command())?.is_err());
+    Ok(rig)
+}
+
+#[test]
+fn issue_439_a_slow_recovery_of_the_base_is_no_failed_plan_for_the_gates_left_here() -> Result<()> {
+    let limit = Duration::from_secs(600);
+    for (fetch, back) in [(Duration::from_secs(65), true), (limit, false)] {
+        let rig = left_by_a_remote_run()?;
+        let left = rig.remote_pass.borrow().as_ref().context("a pass")?.left.clone();
+        assert_eq!(left, ["rust/test"]);
+        let (runs, env) = (Cell::new(0), rig.cfg.lane_env());
+        let rounds = Rounds {
+            cfg: &rig.cfg,
+            cwd: &rig.cwd,
+            command: &rig.command(),
+            limit: Some(limit),
+            ready: &|left| {
+                let left = left.context("no limit")?;
+                ensure!(left > fetch, "no base");
+                Ok(())
+            },
+            run: &|command, _| {
+                runs.set(runs.get() + 1);
+                rig.trees.run_checks(&rig.cwd, command, &env)
+            },
+            note: &|_| bail!("a repeat"),
+        };
+        let ended = rounds.go(Some(&left), Some(Clock::start(limit)), 0);
+        if back {
+            assert!(ended?.ok);
+            assert_eq!(runs.get(), 2, "the plan and the gate");
+        } else {
+            assert!(ended.is_err_and(|err| err.to_string() == "no base"), "a verdict");
+            assert_eq!(runs.get(), 0, "a command ran without a base");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_439_the_gates_left_here_get_a_missing_base_back_or_no_verdict() -> Result<()> {
+    let rig = left_by_a_remote_run()?;
+    let origin = rig.cwd.with_file_name("origin.git");
+    let at = origin.display().to_string();
+    git(&rig.cwd, &["clone", "-q", "--bare", ".", &at])?;
+    git(&rig.cwd, &["remote", "add", "origin", &at])?;
+    let away = origin.with_file_name("away");
+    std::fs::rename(&origin, &away)?;
+    git(&rig.cwd, &["update-ref", "-d", BASE])?;
+    let (log, lists) = (rig.log()?, rig.lists()?);
+    let err = rig.check(RunnerName::Local, rig.command()).err().context("a verdict")?;
+    assert!(format!("{err:#}").contains("`origin/staging` is missing"), "{err:#}");
+    assert_eq!((rig.log()?, rig.lists()?), (log, lists));
+    assert_eq!(rig.events("checks-fail")?.len(), 0);
+    std::fs::rename(&away, &origin)?;
+    assert_eq!(rig.check(RunnerName::Local, rig.command())?, CheckState::Pass);
+    git(&rig.cwd, &["rev-parse", "--verify", BASE])?;
+    Ok(())
+}
+
+#[test]
+fn issue_439_a_base_lost_while_a_remote_check_is_planned_is_back_for_hygiene() -> Result<()> {
+    let rig = Rig::new(&[("rust/test", "mac")])?;
+    git(&rig.cwd, &["remote", "add", "origin", "."])?;
+    rig.break_the_plan(&format!("git update-ref -d {BASE}"))?;
+    assert!(rig.verdict(RunnerName::Runners, rig.command())?.is_err());
+    assert_eq!(rig.log()?, ["here core/hygiene", "boat all"]);
+    git(&rig.cwd, &["rev-parse", "--verify", BASE])?;
     Ok(())
 }

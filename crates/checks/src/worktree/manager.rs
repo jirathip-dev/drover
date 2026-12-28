@@ -36,6 +36,10 @@ pub trait WorktreeManager: Send + Sync {
         self.run_checks(cwd, check_cmd, env)
     }
 
+    fn confirm_base(&self, _cfg: &RepoConfig, _cwd: &Path, _bounds: &Bounds<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
 
     fn branch_facts(
@@ -199,6 +203,10 @@ impl WorktreeManager for GitWorktreeManager {
         bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
         crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, bounds)
+    }
+
+    fn confirm_base(&self, cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) -> Result<()> {
+        super::bare::confirm_base(cfg, cwd, bounds)
     }
 
     fn prepare_job(&self, repo_name: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {

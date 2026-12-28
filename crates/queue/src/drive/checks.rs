@@ -1,7 +1,7 @@
 pub(super) mod repeat;
 
 use super::batch::BatchCheck;
-use super::remote::{where_ran, Finished, ReadingLab, Remote, Repeat, Request};
+use super::remote::{where_ran, Finished, Remote, Repeat, Request};
 use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
@@ -14,7 +14,7 @@ use crate::model::notes::record_findings;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
 use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
-use crate::worktree::Bounds;
+use crate::worktree::{BaseMissing, Bounds};
 use anyhow::{ensure, Result};
 use repeat::Rounds;
 use serde_json::json;
@@ -367,7 +367,16 @@ impl Check {
         let ran = self.run_on_runner(cfg, store, worktrees, actor, wait, watch);
         match (ran, watch.changed()) {
             (Err(_) | Ok(Ran::Held(_)), Some(now)) => Ok(Ran::Held(Held::Outdated(Box::new(now.clone())))),
+            (Err(err), None) => self.unfinished(err),
             (ran, _) => ran,
+        }
+    }
+
+    fn unfinished(&self, err: anyhow::Error) -> Result<Ran> {
+        match self.runner.limit() {
+            _ if err.is::<Stopped>() => Ok(Ran::Held(Held::Stopped)),
+            Some(limit) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
+            _ => Err(err),
         }
     }
 
@@ -381,14 +390,12 @@ impl Check {
         watch: &Watch<'_>,
     ) -> Result<Ran> {
         if self.runner.is_local() {
-            let ran = self.run_here(cfg, store, worktrees, actor, wait, watch.outdated);
-            return match (ran, self.runner.limit()) {
-                (Err(err), Some(limit)) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
-                (ran, _) => ran,
-            };
+            return self.run_here(cfg, store, worktrees, actor, wait, watch.outdated);
         }
         let limit = self.runner.limit().unwrap_or(Duration::MAX);
         let stop = || (watch.stop)() || watch.changed().is_some();
+        let clock = Clock::start(limit);
+        self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop))?;
         let note = |again: &Repeat<'_>| {
             go_on(Some(&stop))?;
             self.note_repeat(again, cfg, store, actor)
@@ -405,15 +412,17 @@ impl Check {
             worktrees,
             slot: watch.slot,
             stop: &stop,
-            clock: Clock::start(limit),
+            clock,
             limit,
             note: &note,
         };
         match remote.run() {
             Ok(Finished::Red(tail, failed, ran)) => Ok(Self::done(cfg, false, &tail, failed, None, ran)),
-            Ok(Finished::Passed(pass, tail)) => self.after_remote(cfg, store, worktrees, actor, pass, &tail),
-            Err(err) if err.downcast_ref::<Stopped>().is_some() => Ok(Ran::Held(Held::Stopped)),
-            Err(err) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
+            Ok(Finished::Passed(pass, tail, clock)) => {
+                let confirm = || self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop));
+                self.after_remote(cfg, store, worktrees, actor, pass, &tail, &confirm)
+            }
+            Err(err) if err.is::<Stopped>() || err.is::<BaseMissing>() || is_timeout(&err) => Err(err),
             Err(err) => {
                 let why: String = cfg.scrub(&format!("{err:#}")).chars().take(300).collect();
                 Ok(Ran::Held(Held::NotRun(why)))
@@ -442,32 +451,6 @@ impl Check {
         }))
     }
 
-    fn after_remote(
-        &self,
-        cfg: &RepoConfig,
-        store: StoreAccess<'_>,
-        worktrees: &dyn WorktreeManager,
-        actor: &str,
-        pass: RemotePass,
-        tail: &str,
-    ) -> Result<Ran> {
-        if !pass.left.is_empty() {
-            return Ok(Ran::Held(Held::Here(pass)));
-        }
-        let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
-        let mut lab = worktrees.ratchet_lab(cfg, &self.cwd, bugs).map(|lab| ReadingLab {
-            lab,
-            must_measure: false,
-        });
-        let reading = lab.as_mut().map(ReadingLab::as_lab);
-        let outcome = crate::ratchet::check::run_with_access(store, &self.part(), reading, actor)?;
-        if lab.is_some_and(|l| l.must_measure) {
-            return Ok(Ran::Held(Held::Here(pass)));
-        }
-        let (ok, tail) = with_ratchet(&outcome, tail.into());
-        Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
-    }
-
     fn run_here(
         &self,
         cfg: &RepoConfig,
@@ -490,14 +473,14 @@ impl Check {
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let remote = self.finishing(cfg);
         let stop = outdated.map(HeadWatch::stop);
+        let bounds = |limit| Bounds {
+            limit,
+            stop: stop.as_deref(),
+            hold: None,
+        };
         let run = |command: &str, limit| {
             go_on(stop.as_deref())?;
-            let bounds = Bounds {
-                limit,
-                stop: stop.as_deref(),
-                hold: None,
-            };
-            worktrees.run_checks_limited(&self.cwd, command, &env, lease, &bounds)
+            worktrees.run_checks_limited(&self.cwd, command, &env, lease, &bounds(limit))
         };
         let limit = self.runner.limit();
         let rounds = Rounds {
@@ -505,6 +488,7 @@ impl Check {
             cwd: &self.cwd,
             command: &self.command,
             limit,
+            ready: &|limit| worktrees.confirm_base(cfg, &self.cwd, &bounds(limit)),
             run: &run,
             note: &|again| {
                 go_on(stop.as_deref())?;
@@ -515,8 +499,7 @@ impl Check {
         let ended = rounds.go(only, limit.map(Clock::start), cfg.ci_flaky_retries)?;
         let (mut ok, mut tail, clock) = (ended.ok, ended.tail, ended.clock);
         let ratchet = if ok {
-            let end = clock.as_ref().and_then(Clock::end);
-            let mut lab = self.lab(cfg, store, worktrees, lease, end, stop.clone())?;
+            let mut lab = self.lab(cfg, store, worktrees, lease, clock.as_ref(), stop.clone())?;
             let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
             go_on(stop.as_deref())?;
             clock.as_ref().map(Clock::left).transpose()?;

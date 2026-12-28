@@ -6,6 +6,7 @@ use crate::flow::{decide, FlowAction};
 use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, IssueStage, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
 use crate::records::batch::{numbers, short, Batch, Member, Phase};
+use crate::worktree::Bounds;
 use anyhow::Result;
 use serde_json::json;
 use std::cell::OnceCell;
@@ -111,6 +112,9 @@ impl BatchCtx<'_> {
         let store = self.lane.store;
         let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, self.repo()))?;
         let mut lab = self.worktrees.ratchet_lab(self.cfg(), &cwd, bugs);
+        if lab.is_some() {
+            self.worktrees.confirm_base(self.cfg(), &cwd, &Bounds::default())?;
+        }
         let pr = Pr {
             repo: self.repo(),
             issue: candidate.entry.issue,
@@ -319,3 +323,6 @@ struct Stack {
     alone: Vec<(Member, ChecksAlone)>,
     later: Vec<(Member, ChecksAlone)>,
 }
+
+#[cfg(test)]
+pub(super) mod tests;

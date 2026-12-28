@@ -139,6 +139,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A fetch in one lane no longer deletes `origin/<integration>` for every worktree of the repo when the host's Git config
+  has `fetch.prune=true` or `remote.origin.prune=true`. Drover turns both off and sets a fetch refspec in its own clone,
+  also in clones it already has, so `git fetch origin staging` in a lane now updates `origin/staging`. A clone that can't
+  save these settings, or that is no valid bare clone, is an error and no other repo is changed. A check, its ratchet
+  part, a batch check, the choice of PRs for a batch or an early `core/pr-body` gate that finds the ref missing fetches it
+  once, within the time limit of the check. If that fails or takes too long, it is a host error: no failed check, no
+  skipped runner, no PR left out of its batch and no fix round (#439).
 - Every failed review of a PR now counts as a review round, also when an outside agent claims the issue, repairs the PR
   and gives it back. Before, such a PR stayed at the same round and never reached the reviews that only P0 and P1
   findings fail. The second review (`verify`) now follows the same limit on what fails a PR. `max_rounds` still counts

@@ -2,7 +2,7 @@ crates/base/src/config.rs 1495
 crates/base/src/model.rs 1393
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
-crates/checks/src/worktree.rs 1145
+crates/checks/src/worktree.rs 1129
 crates/cli/src/main.rs 3526
 crates/core/src/features/migrate/mod.rs 710
 crates/core/src/features/triage/mod.rs 869
@@ -36,9 +36,9 @@ crates/hosts/src/github.rs 1487
 crates/lanes/src/shed.rs 1742
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 992
-crates/queue/src/drive.rs 4153
-crates/queue/src/drive/batch.rs 835
-crates/queue/src/drive/checks.rs 729
+crates/queue/src/drive.rs 4154
+crates/queue/src/drive/batch.rs 837
+crates/queue/src/drive/checks.rs 707
 crates/queue/src/drive/pr_body.rs 770
 crates/queue/src/drive/tests.rs 2259
 crates/queue/src/features/rethink/mod.rs 1160

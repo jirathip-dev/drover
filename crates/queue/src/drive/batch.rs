@@ -380,6 +380,9 @@ impl Guards<'_> {
         }
         for m in check.members.iter().filter(|m| m.guarded) {
             self.tree.switch(self.cfg, &check.cwd, &m.head)?;
+            let left = self.clock.as_ref().map(Clock::left).transpose()?;
+            let bounds = crate::worktree::Bounds::within(left);
+            self.worktrees.confirm_base(self.cfg, &check.cwd, &bounds)?;
             let pr = Pr {
                 repo: &check.repo,
                 issue: m.issue,

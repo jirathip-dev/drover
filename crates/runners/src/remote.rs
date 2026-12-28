@@ -67,7 +67,7 @@ exit "$code"
 
 pub enum Finished {
     Red(String, Vec<String>, Option<RemotePass>),
-    Passed(RemotePass, String),
+    Passed(RemotePass, String, Clock),
 }
 
 pub struct Request<'a> {
@@ -299,13 +299,14 @@ impl Remote<'_> {
         Ok(())
     }
 
-    pub fn run(&self) -> Result<Finished> {
+    pub fn run(mut self) -> Result<Finished> {
         self.sendable()?;
         let plan = Plan::read(self.request.cwd, self.clock.left()?, self.stop)?;
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE).is_some_and(|planned| planned.runs) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
             let env = self.cfg.lane_env();
+            self.worktrees.confirm_base(self.cfg, cwd, &self.bounds()?)?;
             let (ok, tail) = self
                 .worktrees
                 .run_checks_limited(cwd, &gate, &env, None, &self.bounds()?)?;
@@ -315,9 +316,11 @@ impl Remote<'_> {
             }
             here.push(HYGIENE.to_string());
         }
+        self.worktrees
+            .confirm_base(self.cfg, self.request.cwd, &self.bounds()?)?;
         let dir = self.outgoing()?;
         let at = dir.canonicalize()?;
-        let (mut judged, mut machine, mut tail) = self.once(&plan, &[], &at, &self.clock)?;
+        let (mut judged, mut machine, mut tail) = self.once(&plan, &[], &at)?;
         for _ in 0..self.cfg.ci_flaky_retries {
             if judged.failed.is_empty() {
                 break;
@@ -328,7 +331,8 @@ impl Remote<'_> {
                 gates: &gates,
                 tail: &tail,
             })?;
-            let (next, on, said) = self.once(&plan, &gates, &at, &Clock::start(self.limit))?;
+            self.clock = Clock::start(self.limit);
+            let (next, on, said) = self.once(&plan, &gates, &at)?;
             tail = said;
             if gates.is_empty() {
                 (judged, machine) = (next, on);
@@ -354,11 +358,11 @@ impl Remote<'_> {
         Ok(if red {
             Finished::Red(tail, judged.failed, Some(pass))
         } else {
-            Finished::Passed(pass, tail)
+            Finished::Passed(pass, tail, self.clock)
         })
     }
 
-    fn once(&self, plan: &Plan, gates: &[String], dir: &Path, clock: &Clock) -> Result<(Judged, String, String)> {
+    fn once(&self, plan: &Plan, gates: &[String], dir: &Path) -> Result<(Judged, String, String)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let c = &self.request;
         let [report, receipt, status] = [REPORT, RECEIPT, STATUS].map(|f| dir.join(f));
@@ -388,7 +392,7 @@ impl Remote<'_> {
             .env(BODY_ENV, c.body)
             .env_remove(PRIVATE_NAMES_ENV)
             .current_dir(dir);
-        let out = process::run_until(&mut cmd, clock.left()?, stdin, self.stop)?;
+        let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;
         let said = std::fs::read_to_string(&status).context("`runners` left no outcome")?;
         let (machine, exit) = ran_on(&said)?;
         let proof = read_json(&receipt, "receipt")?;

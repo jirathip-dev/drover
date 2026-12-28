@@ -251,6 +251,15 @@ brand-new ask was inserted.
 
 - `WorktreeManager::run_checks_limited` — The same within `Bounds`: a time limit, and a `stop` that ends the command with `TERM` when it turns true. The error is then `Stopped`. The default ignores the bounds.
 
+- `WorktreeManager::confirm_base` — Makes sure `origin/<integration>` resolves in `cwd` before a command or the ratchet part
+  compares with it, with one fetch if it does not. The lookups and the fetch together end at the limit of `Bounds`, or
+  after 2 minutes, and when `stop` turns true. An error is a host error, never a failed check. Default: nothing to confirm.
+
+- `BaseMissing` — The error of `confirm_base` when the ref is not there and the fetch did not bring it back, or the time ran
+  out first, be it the limit of `Bounds` or the 2 minutes. A check ends with it as `checks-error` and skips no runner.
+
+- `Bounds::after` — Runs `first` within the bounds and returns them with the time it left. It is a timeout when none is left.
+
 - `WorktreeManager::prepare_job` — The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
 
 - `WorktreeManager::branch_facts` — `BranchFacts` for each open PR head, keyed by head SHA. Default: none known.

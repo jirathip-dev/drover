@@ -4149,4 +4149,6 @@ pub(crate) fn auto_adopt_candidates<'a>(
 }
 
 #[cfg(test)]
+mod base_tests;
+#[cfg(test)]
 mod tests;

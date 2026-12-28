@@ -1,3 +1,4 @@
+mod bare;
 pub mod batch_tree;
 mod checkout;
 pub mod hold;
@@ -10,8 +11,9 @@ use crate::config::RepoConfig;
 use crate::git::{git_with_auth, git_with_stdin};
 use crate::jobs::job_worktree_dir;
 use crate::model::is_forbidden_head_branch;
-use crate::process::Stopped;
+use crate::process::{Clock, Stopped};
 use anyhow::{ensure, Context, Result};
+pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
 use resolve::{Merging, Prepared, Slot};
@@ -22,31 +24,6 @@ use std::process::{Command, Stdio};
 pub struct WorktreePaths {
     pub bare: PathBuf,
     pub worktree: PathBuf,
-}
-
-pub const FETCH_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
-
-pub(crate) fn bare_repo_path(work_dir: &Path, repo_name: &str) -> PathBuf {
-    work_dir.join(repo_name).join("repo.git")
-}
-
-pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<PathBuf> {
-    let bare = bare_repo_path(work_dir, repo_name);
-    if !bare.exists() {
-        if let Some(parent) = bare.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let url = cfg.resolved_clone_url();
-        let bare_s = bare.to_string_lossy().into_owned();
-        git_with_auth(cfg, &["clone", "--bare", &url, &bare_s], None)?;
-    }
-    drop(git_with_auth(
-        cfg,
-        &["fetch", "--prune", "origin", FETCH_BRANCHES],
-        Some(&bare),
-    ));
-    ensure_lane_excludes(&bare);
-    Ok(bare)
 }
 
 /// Prepare an issue checkout under exclusive access. Drive also checks Shed immediately before a repair.
@@ -253,7 +230,7 @@ pub(crate) fn prepare_issue(
             if movable() {
                 drop(git_with_auth(
                     cfg,
-                    &["checkout", "-B", local_branch, &remote_branch],
+                    &["checkout", "--no-track", "-B", local_branch, &remote_branch],
                     Some(&wt),
                 ));
             }
@@ -273,7 +250,7 @@ pub(crate) fn prepare_issue(
         creatable()?;
         let add = git_with_auth(
             cfg,
-            &["worktree", "add", "-B", local_branch, &wt_s, &start],
+            &["worktree", "add", "--no-track", "-B", local_branch, &wt_s, &start],
             Some(&bare),
         );
         if add.is_err() {
@@ -518,6 +495,13 @@ impl Bounds<'_> {
             limit,
             ..Self::default()
         }
+    }
+
+    pub fn after(mut self, first: impl FnOnce(&Self) -> Result<()>) -> Result<Self> {
+        let clock = self.limit.map(Clock::start);
+        first(&self)?;
+        self.limit = clock.as_ref().map(Clock::left).transpose()?;
+        Ok(self)
     }
 }
 
