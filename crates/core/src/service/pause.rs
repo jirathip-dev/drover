@@ -1,14 +1,22 @@
 use super::{configured_providers_of, DroverService};
+use crate::config::Config;
+use crate::drive::machines::end_choices;
 use crate::model::RepoStatus;
 use crate::serving::{self, Found, PauseCall};
 use crate::{check_runner, config_file, lockfile};
 use anyhow::{anyhow, ensure, Result};
 use std::net::SocketAddr;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 const LEASE_WAIT: Duration = Duration::from_secs(2);
 const CONFIRM_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct RunnerSettings {
+    told: Mutex<Option<String>>,
+    settled: Mutex<Option<Arc<Config>>>,
+}
 
 impl DroverService {
     /// Pause or resume a repo. When another process serves this config, that server makes the change and the call fails unless it confirms.
@@ -113,6 +121,7 @@ impl DroverService {
 
     /// Take over what may change in the config file without a restart: `paused` and the check runners. Returns the repos whose check runners changed.
     pub fn follow_config_file(&self) -> Result<Vec<String>> {
+        self.settle_choices()?;
         let Some(path) = self.config_path.as_deref() else {
             return Ok(Vec::new());
         };
@@ -129,18 +138,29 @@ impl DroverService {
         for repo in &found.paused {
             self.invalidate_open_prs_cache(repo);
         }
+        self.settle_choices()?;
         Ok(found.runners)
+    }
+
+    fn settle_choices(&self) -> Result<()> {
+        let mut settled = self.runners.settled.lock().unwrap_or_else(PoisonError::into_inner);
+        let cfg = self.read_cfg()?;
+        if !settled.as_ref().is_some_and(|done| Arc::ptr_eq(done, &cfg)) {
+            self.with_store(|s| end_choices(s, &cfg))?;
+            *settled = Some(cfg);
+        }
+        Ok(())
     }
 
     pub(super) fn reload_config_file(&self, actor: &str) -> Result<()> {
         let (kind, repos, data) = match self.follow_config_file() {
             Ok(changed) => {
-                *self.runner_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                *self.runners.told.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 ("check-runners", changed, serde_json::json!({}))
             }
             Err(err) => {
                 let error = format!("{err:#}");
-                let mut told = self.runner_error.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut told = self.runners.told.lock().unwrap_or_else(PoisonError::into_inner);
                 if told.as_ref() == Some(&error) {
                     return Ok(());
                 }

@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `[check_runner.<name>]` adds a check runner of your own. `bin` is an adapter program that runs one check on a machine
+  elsewhere. The runner has its own switch, repos, slots and time limit, and its adapter says before a check starts if it
+  belongs there. A runner that cannot finish a check falls back to this host without a fix round. Edits apply without a
+  restart. Off by default. `github` and `azure` are no longer reserved names. See
+  [check runners](docs/configuration.md#check-runners) (#335).
+- The status says on which machine each lane and check runs, since when the check runs, and how many check slots each
+  machine has, uses and has pull requests waiting for. `label` under `[check_runner.<name>]` and `[cloud]` names the
+  machine; an older Drover refuses that key. See [where lanes and checks run](docs/api.md#where-lanes-and-checks-run)
+  (#476).
 - `blockers_only_from_round` under `[repo.<name>]` sets the review of a PR from which only P0 and P1 findings fail it.
   The default is 5, which is now the fifth review and was the one after the fifth fix round. See
   [review rounds](docs/configuration.md#review-rounds) (#454).
@@ -135,6 +144,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A fetch in one lane no longer deletes `origin/<integration>` for every worktree of the repo when the host's Git config
+  has `fetch.prune=true` or `remote.origin.prune=true`. Drover turns both off and sets a fetch refspec in its own clone,
+  also in clones it already has, so `git fetch origin staging` in a lane now updates `origin/staging`. A clone that can't
+  save these settings, or that is no valid bare clone, is an error and no other repo is changed. A check, its ratchet
+  part, a batch check, the choice of PRs for a batch or an early `core/pr-body` gate that finds the ref missing fetches it
+  once, within the time limit of the check. If that fails or takes too long, it is a host error: no failed check, no
+  skipped runner, no PR left out of its batch and no fix round (#439).
+- A check that passes its time limit gets 30 seconds to clean up, on this host as well, and then its whole process group
+  is ended. A new `drover serve` ends the checks that a crashed or killed one left running, before others start in their
+  folders. If it can not make sure of that, the checks of that repo wait until it can, and a check that leaves something
+  running that can not be ended does not count. A command that waits for a
+  machine can say so with the file in `DROVER_CHECK_WAITING`, and the time limit stands still meanwhile. See [check
+  runners](docs/configuration.md#check-runners) (#473).
 - Every failed review of a PR now counts as a review round, also when an outside agent claims the issue, repairs the PR
   and gives it back. Before, such a PR stayed at the same round and never reached the reviews that only P0 and P1
   findings fail. The second review (`verify`) now follows the same limit on what fails a PR. `max_rounds` still counts
@@ -304,6 +326,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Shed 0.5.0 is now the oldest supported version, so update Shed before Drover. A message sent into a running turn with
+  `shed send --steer`, or a question of the agent, no longer makes Drover fail to read the lane's transcript, and a
+  prompt that Shed refuses no longer leaves the lane marked `working`. The bundled SQLite is now 3.55.0 (#435).
+- `bin` under `[check_runner.runners]` must be a command name, a full path or start with `~/`. Another relative path was
+  looked up in the checkout of the PR, and is now refused (#483).
+- A manual `drover drive` records `checks-started` for a check of its own, as the daemon does, with the runners it left
+  out and why (#483).
 - A failed check is repeated for its failed gates only, when the Gatekeeper report covers every planned gate, and not
   for the whole command. Gates in legs that run after one another still repeat with the whole command. Each run gets the
   full `timeout_secs`, so a slow first run no longer makes the repeat time out. A `checks-repeat` event

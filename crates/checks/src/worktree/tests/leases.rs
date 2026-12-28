@@ -90,10 +90,12 @@ fn a_normal_exit_keeps_the_slot_while_a_detached_child_holds_the_lease() -> Resu
         .into_iter()
         .enumerate()
     {
-        let go = dir.join(format!("go-{n}"));
+        let (go, away) = (dir.join(format!("go-{n}")), dir.join(format!("away-{n}")));
+        let child = "setpgrp; open(F, \">\", shift); close(F); select(undef, undef, undef, 0.05) until -e $ARGV[0]";
         let cmd = format!(
-            "(while [ ! -e '{}' ]; do sleep 0.05; done) {redirect} >/dev/null 2>&1 &",
-            go.display()
+            "perl -e '{child}' '{away}' '{go}' {redirect} >/dev/null 2>&1 & while [ ! -e '{away}' ]; do sleep 0.05; done",
+            away = away.display(),
+            go = go.display()
         );
         let (ok, tail) = if job {
             crate::worktree::run_repo_check(cfg.repo("app")?, &dir, &cmd)?

@@ -268,6 +268,58 @@ fn the_status_names_the_batch_of_each_member_and_its_state() -> Result<()> {
 }
 
 #[test]
+fn the_status_shows_the_batch_check_of_a_manual_drive() -> Result<()> {
+    let rig = Rig::new(Some(4), "mkfifo ../go; read -r _ <../go")?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    let svc = std::sync::Arc::clone(rig.svc()?);
+    let drive = std::thread::spawn(move || svc.drive_now(Some("demo"), "test"));
+    let busy = || -> Result<Option<crate::model::StatusSnapshot>> {
+        let now = rig.svc()?.status()?;
+        Ok(now.check_slots.iter().any(|s| s.active == 1).then_some(now))
+    };
+    let seen = crate::lockfile::wait_within(std::time::Duration::from_secs(30), busy);
+    std::fs::write(rig.cfg.work_dir.join("demo/go"), "go\n")?;
+    drive.join().map_err(|_| anyhow!("the drive panicked"))??;
+    let seen = seen?.ok_or_else(|| anyhow!("the batch check never showed"))?;
+    let checked = seen.queue_items.iter().filter(|e| e.check.is_some()).map(|e| e.issue);
+    assert_eq!(checked.collect::<Vec<_>>(), issues);
+    assert!(rig.svc()?.status()?.check_slots.iter().all(|s| s.active == 0));
+    Ok(())
+}
+
+#[test]
+fn a_pr_that_lets_a_batch_go_first_does_not_wait_for_a_slot() -> Result<()> {
+    let mut rig = Rig::new(Some(2), "mkfifo ../go; read -r _ <../go")?;
+    let local = crate::config::runners::RunnerConfig {
+        max_running: Some(2),
+        ..Default::default()
+    };
+    rig.cfg
+        .check_runner
+        .insert(crate::config::runners::RunnerName::Local, local);
+    rig.restart()?;
+    let outside = rig.reviewed("first.txt", "f")?;
+    rig.reviewed("a.txt", "a")?;
+    rig.reviewed("b.txt", "b")?;
+    rig.reviewed_again(outside)?;
+    rig.svc()?.drive_daemon(None, "daemon")?;
+    let entry = rig.entry(outside);
+    let status = rig.svc()?.status();
+    std::fs::write(rig.cfg.work_dir.join("demo/go"), "go\n")?;
+    rig.svc()?.wait_check_worker();
+    let entry = entry?;
+    assert_eq!(entry.waiting.as_deref(), Some(crate::check_runner::WORKER_WAIT));
+    assert_eq!(entry.workflow.slot_wait, None);
+    let slots: Vec<_> = status?
+        .check_slots
+        .iter()
+        .map(|s| (s.active, s.max, s.waiting))
+        .collect();
+    assert_eq!(slots, [(1, 2, 0)]);
+    Ok(())
+}
+
+#[test]
 fn the_status_explains_a_law_change_only_while_the_repo_batches() -> Result<()> {
     let mut rig = Rig::new(Some(4), GATE)?;
     let gates = crate::needs::path(crate::needs::Need::GatekeeperGates);

@@ -3,7 +3,9 @@ use crate::flow::{
     batch_grant, decide, effective_in_flight_cap, is_dependency_of_occupied, is_repeated_failure, next_pre_impl_stage,
     stage_feedback_key, IssueFacts, PreImplStage,
 };
-use crate::model::{BatchMark, CheckState, FailedInput, HostPr, IssueStage, QueueEntry, SpikeState, StageVerdict};
+use crate::model::{
+    BatchMark, CheckState, FailedInput, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, StageVerdict,
+};
 use crate::test_support::{green_pr, sample_entry};
 use drover_checks::test_support::strings;
 use drover_laws::merge::Refused;
@@ -398,4 +400,75 @@ fn a_new_spike_waits_at_the_in_flight_cap_but_a_running_one_goes_on() {
     assert_eq!(spike(IssueStage::Queued, true), FlowAction::SpawnSpike);
     assert_eq!(spike(IssueStage::Spike, false), FlowAction::SpawnSpike);
     assert_eq!(spike(IssueStage::Spike, true), FlowAction::SpawnSpike);
+}
+
+#[test]
+fn decide_waits_during_impl_retry_backoff_and_spawns_once_elapsed() {
+    let mut e = sample_entry(1, IssueStage::Impl);
+    e.workflow.impl_retry_after = Some(1000);
+    let make = |now: i64| IssueFacts {
+        now,
+        ..facts(e.clone(), None, CheckState::None)
+    };
+    assert_eq!(
+        decide(&make(970), true, &HashSet::new()),
+        FlowAction::Wait {
+            reason: "impl retry backoff (30s remaining)".into()
+        }
+    );
+    assert_eq!(decide(&make(1000), true, &HashSet::new()), FlowAction::SpawnImpl);
+}
+
+#[test]
+fn flow_never_merges_a_spike_or_a_spike_branch() {
+    let sha = "7".repeat(40);
+    let reviewed = |mut e: QueueEntry| {
+        e.pr_number = Some(70);
+        e.head_sha = Some(sha.clone());
+        e.last_verdict = Some("PASS".into());
+        e
+    };
+    let facts_on = |e: QueueEntry, branch: &str| {
+        let pr = HostPr {
+            head_branch: branch.into(),
+            ..green_pr(&sha)
+        };
+        facts(e, Some(pr), CheckState::Pass)
+    };
+    let states = [
+        SpikeState::default(),
+        SpikeState {
+            started_at: Some(1),
+            ..SpikeState::default()
+        },
+        SpikeState {
+            started_at: Some(1),
+            findings: Some("## Spike findings".into()),
+            ..SpikeState::default()
+        },
+        SpikeState {
+            findings: Some("x".into()),
+            decision: Some(SpikeDecision::Promote),
+            ..SpikeState::default()
+        },
+    ];
+    for spike in states {
+        let mut e = reviewed(sample_entry(7, IssueStage::Review));
+        e.workflow.spike = Some(spike.clone());
+        let action = decide(&facts_on(e, "drover/issue-7"), true, &HashSet::new());
+        assert!(
+            !matches!(
+                action,
+                FlowAction::Merge { .. } | FlowAction::SpawnReview { .. } | FlowAction::RunChecks { .. }
+            ),
+            "{spike:?} -> {action:?}"
+        );
+    }
+    let e = reviewed(sample_entry(7, IssueStage::Review));
+    let action = decide(&facts_on(e, "wip/spike-7-x"), true, &HashSet::new());
+    assert!(
+        matches!(&action, FlowAction::Wait { reason } if reason.contains("never merged")),
+        "{action:?}"
+    );
+    assert!(!crate::dispatch::action_needs_slot(&FlowAction::SpawnSpike));
 }

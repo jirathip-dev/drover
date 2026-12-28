@@ -36,6 +36,29 @@ fn bare_overlap_probe_checks_each_exact_head_without_touching_a_checkout_or_refs
 }
 
 #[test]
+fn a_conflict_is_seen_when_a_later_directory_merges_cleanly() -> Result<()> {
+    let (tmp, seed, work, cfg) = init_git_fixture("masked-conflict")?;
+    let list = "one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
+    push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let base = push_change(&seed, "staging", "", "b/list.txt", list)?;
+    push_change(&seed, "first", &base, "b/list.txt", &list.replace("one", "first"))?;
+    let clean = push_change(&seed, "second", &base, "b/list.txt", &list.replace("ten", "second"))?;
+    let earlier = push_change(&seed, "first", "first", "a.txt", "ours\n")?;
+    let later = push_change(&seed, "second", "second", "a.txt", "theirs\n")?;
+    push_change(&seed, "staging", &earlier, "c.txt", "landed\n")?;
+    crate::worktree::ensure_bare(&work, "demo", &cfg)?;
+    let wm = crate::worktree::manager::GitWorktreeManager { work_dir: work };
+
+    assert!(!wm.heads_merge_cleanly("demo", &earlier, &later));
+    assert!(!wm.heads_merge_cleanly("demo", &later, &earlier));
+    assert!(wm.conflicts_with_integration("demo", &cfg, &later)?);
+    assert!(wm.heads_merge_cleanly("demo", &earlier, &clean));
+    assert!(!wm.conflicts_with_integration("demo", &cfg, &clean)?);
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
 fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     use crate::worktree::{branch_facts, ensure_issue_worktree, update_branch};
     let (tmp, seed, work, cfg) = init_git_fixture("git")?;

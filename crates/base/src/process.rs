@@ -1,20 +1,27 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod group;
 mod pipe;
+pub mod running;
 
 use pipe::Pipe;
+use rustix::process::Pid;
 
 const POLL: Duration = Duration::from_millis(50);
 const WHOLE_SECOND: Duration = Duration::from_secs(1);
-const STOP_GRACE: Duration = Duration::from_secs(10);
+
+pub(crate) const WAITING_ENV: &str = "DROVER_CHECK_WAITING";
+
+thread_local!(static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) });
 
 #[derive(Debug)]
 pub struct TimedOut(pub Duration);
@@ -27,29 +34,62 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
+/// How long a command may run, and how much waiting for a machine may be added to that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub run: Duration,
+    pub waits: Duration,
+}
+
+impl From<Duration> for Limit {
+    fn from(run: Duration) -> Self {
+        Self { run, waits: run }
+    }
+}
+
+impl Limit {
+    #[must_use]
+    pub fn at_most(self, run: Duration) -> Self {
+        Self {
+            run: self.run.min(run),
+            ..self
+        }
+    }
+}
+
 pub struct Clock {
-    limit: Duration,
+    limit: Limit,
     started: Instant,
+    waited: Duration,
 }
 
 impl Clock {
-    pub fn start(limit: Duration) -> Self {
+    pub fn start(limit: impl Into<Limit>) -> Self {
         Self {
-            limit,
+            limit: limit.into(),
             started: Instant::now(),
+            waited: WAITED.get(),
         }
     }
 
-    pub fn left(&self) -> Result<Duration> {
-        let left = self.limit.saturating_sub(self.started.elapsed());
-        if left.is_zero() {
-            return Err(TimedOut(self.limit).into());
+    fn waited(&self) -> Duration {
+        WAITED.get().saturating_sub(self.waited).min(self.limit.waits)
+    }
+
+    /// What is left for the next command, of the time and of the waiting that all commands under this clock share.
+    pub fn left(&self) -> Result<Limit> {
+        let waited = self.waited();
+        let run = (self.limit.run.saturating_add(waited)).saturating_sub(self.started.elapsed());
+        if run.is_zero() {
+            return Err(TimedOut(self.limit.run).into());
         }
-        Ok(left)
+        let waits = self.limit.waits.saturating_sub(waited);
+        Ok(Limit { run, waits })
     }
 
     pub fn end(&self) -> Option<Instant> {
-        self.started.checked_add(self.limit)?.checked_add(WHOLE_SECOND)
+        let limit = self.limit.run.checked_add(self.waited())?;
+        self.started.checked_add(limit)?.checked_add(WHOLE_SECOND)
     }
 }
 
@@ -77,8 +117,9 @@ pub fn call_until<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let until = Until {
-        timeout,
+        limit: timeout.into(),
         group: false,
+        grace: false,
         stop,
     };
     let (ended, result) = mpsc::channel();
@@ -97,7 +138,7 @@ pub fn call_until<T: Send + 'static>(
 }
 
 pub fn unless_stopped(err: anyhow::Error) -> Result<anyhow::Error> {
-    if err.is::<Stopped>() {
+    if err.is::<Stopped>() || err.is::<running::Unsettled>() {
         Err(err)
     } else {
         Ok(err)
@@ -105,15 +146,16 @@ pub fn unless_stopped(err: anyhow::Error) -> Result<anyhow::Error> {
 }
 
 struct Until<'a> {
-    timeout: Duration,
+    limit: Limit,
     group: bool,
+    grace: bool,
     stop: Option<&'a dyn Fn() -> bool>,
 }
 
 impl Until<'_> {
     fn over(&self, elapsed: Duration) -> Option<anyhow::Error> {
-        if elapsed >= self.timeout {
-            Some(TimedOut(self.timeout).into())
+        if elapsed >= self.limit.run {
+            Some(TimedOut(self.limit.run).into())
         } else if self.stop.is_some_and(|stop| stop()) {
             Some(Stopped.into())
         } else {
@@ -127,6 +169,7 @@ enum Stderr {
     Capture,
     Discard,
     Hold(File),
+    Only(usize),
 }
 
 pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
@@ -138,39 +181,57 @@ pub fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> {
 }
 
 pub fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
-    run_group_stdout_until(cmd, timeout, stdin, None)
+    group_stdout(cmd, timeout, stdin, false, None)
 }
 
+/// Like `run_group_stdout`, for a command that gets time to clean up when `timeout` or `stop` ends it.
 pub fn run_group_stdout_until(
     cmd: &mut Command,
     timeout: Duration,
     stdin: Stdio,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Output> {
+    group_stdout(cmd, timeout, stdin, true, stop)
+}
+
+fn group_stdout(
+    cmd: &mut Command,
+    timeout: Duration,
+    stdin: Stdio,
+    grace: bool,
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<Output> {
     cmd.stdin(stdin);
     let until = Until {
-        timeout,
+        limit: timeout.into(),
         group: true,
+        grace,
         stop,
     };
     spawn_and_wait(cmd, &until, Stderr::Discard)
 }
 
-pub fn run_until(cmd: &mut Command, timeout: Duration, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
-    run_holding(cmd, timeout, stdin, None, stop)
+pub fn run_until(cmd: &mut Command, limit: impl Into<Limit>, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
+    run_holding(cmd, limit, stdin, None, stop)
+}
+
+/// Runs `cmd` without input, discards its stdout and keeps only the whole lines in the last `keep` bytes of its stderr.
+pub fn run_last_lines(cmd: &mut Command, timeout: Duration, keep: usize) -> Result<Output> {
+    run(cmd, timeout, true, Stderr::Only(keep))
 }
 
 pub fn run_holding(
     cmd: &mut Command,
-    timeout: Duration,
+    limit: impl Into<Limit>,
     stdin: Stdio,
     held: Option<File>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Output> {
     cmd.stdin(stdin);
     let until = Until {
-        timeout,
+        limit: limit.into(),
         group: true,
+        grace: true,
         stop: Some(stop),
     };
     spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
@@ -208,29 +269,38 @@ pub fn is_timeout(err: &anyhow::Error) -> bool {
 fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result<Output> {
     cmd.stdin(Stdio::null());
     let until = Until {
-        timeout,
+        limit: timeout.into(),
         group,
+        grace: false,
         stop: None,
     };
     spawn_and_wait(cmd, &until, err)
 }
 
 fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<Output> {
-    let err_to = match err {
-        Stderr::Capture => Stdio::piped(),
-        Stderr::Discard => Stdio::null(),
-        Stderr::Hold(file) => file.into(),
+    let (out_to, err_to, keep) = match err {
+        Stderr::Capture => (Stdio::piped(), Stdio::piped(), None),
+        Stderr::Discard => (Stdio::piped(), Stdio::null(), None),
+        Stderr::Hold(file) => (Stdio::piped(), file.into(), None),
+        Stderr::Only(keep) => (Stdio::null(), Stdio::piped(), Some(keep)),
     };
-    cmd.stdout(Stdio::piped()).stderr(err_to);
+    cmd.stdout(out_to).stderr(err_to);
     if until.group {
         cmd.process_group(0);
     }
+    let waiting = cmd.get_envs().find(|(name, _)| *name == WAITING_ENV);
+    let waiting = waiting.and_then(|(_, file)| Some(PathBuf::from(file?)));
     let mut child = cmd.spawn()?;
-    let stdout = Pipe::drain(child.stdout.take());
-    let stderr = Pipe::drain(child.stderr.take());
+    let stdout = Pipe::drain(child.stdout.take(), None);
+    let stderr = Pipe::drain(child.stderr.take(), keep);
     let start = Instant::now();
-    let (status, stdout_bytes) = wait(&mut child, &stdout.read, start, until)?;
-    let left = || until.timeout.saturating_sub(start.elapsed()).max(POLL);
+    let before = WAITED.get();
+    let (status, stdout_bytes) = wait(&mut child, &stdout.read, start, until, waiting.as_deref())?;
+    let waited = WAITED.get().saturating_sub(before);
+    let left = || {
+        let worked = start.elapsed().saturating_sub(waited);
+        until.limit.run.saturating_sub(worked).max(POLL)
+    };
     let stdout = match stdout_bytes {
         Some(read) => read,
         None => collect(&stdout.read, left(), until)?,
@@ -251,7 +321,7 @@ fn collect(
         match pipe.recv_timeout(left.min(POLL)) {
             Ok(read) => return Ok(read),
             Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => go_on(until.stop)?,
-            Err(_) => bail!("output not closed within {}s", until.timeout.as_secs()),
+            Err(_) => bail!("output not closed within {}s", until.limit.run.as_secs()),
         }
     }
 }
@@ -261,22 +331,29 @@ fn wait(
     stdout: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
     start: Instant,
     until: &Until<'_>,
+    waiting: Option<&Path>,
 ) -> Result<(ExitStatus, Option<std::io::Result<Vec<u8>>>)> {
     let mut stdout_bytes = None;
     let mut poll = Duration::from_millis(1);
+    let (mut waited, mut looked) = (Duration::ZERO, start);
     loop {
         if let Some(status) = child.try_wait()? {
-            if until.group {
-                signal_group("KILL", child.id());
-            }
+            end_group(child, until)?;
             return Ok((status, stdout_bytes));
         }
-        let elapsed = start.elapsed();
+        let since = std::mem::replace(&mut looked, Instant::now());
+        let allowed = until.limit.waits.saturating_sub(waited);
+        if !allowed.is_zero() && waiting.is_some_and(Path::exists) {
+            let more = looked.saturating_duration_since(since).min(allowed);
+            waited = waited.saturating_add(more);
+            WAITED.set(WAITED.get().saturating_add(more));
+        }
+        let elapsed = start.elapsed().saturating_sub(waited);
         if let Some(over) = until.over(elapsed) {
-            end(child, until);
+            end(child, until)?;
             return Err(over);
         }
-        let pause = poll.min(until.timeout.saturating_sub(elapsed));
+        let pause = poll.min(until.limit.run.saturating_sub(elapsed));
         if stdout_bytes.is_none() {
             if let Ok(bytes) = stdout.recv_timeout(pause) {
                 stdout_bytes = Some(bytes);
@@ -289,32 +366,36 @@ fn wait(
     }
 }
 
-fn end(child: &mut Child, until: &Until<'_>) {
-    if until.stop.is_some() {
-        signal_group("TERM", child.id());
-        let group = rustix::process::Pid::from_child(child);
-        drop(crate::lockfile::wait_within(STOP_GRACE, || {
-            let ended = child.try_wait()?;
-            let gone = !until.group || rustix::process::test_kill_process_group(group).is_err();
-            Ok::<_, std::io::Error>(ended.filter(|_| gone))
-        }));
+fn end_group(child: &Child, until: &Until<'_>) -> Result<()> {
+    if !until.group {
+        return Ok(());
     }
-    if until.group {
-        signal_group("KILL", child.id());
-    }
-    drop(child.kill());
-    drop(child.wait());
+    group::kill(Pid::from_child(child), || Ok(true)).map_err(|err| unended(&err))
 }
 
-fn signal_group(signal: &str, pid: u32) {
-    drop(
-        Command::new("kill")
-            .args([&format!("-{signal}"), "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    );
+fn unended(err: &anyhow::Error) -> anyhow::Error {
+    running::Unsettled(format!("what a command started could not be ended: {err:#}")).into()
+}
+
+fn end(child: &mut Child, until: &Until<'_>) -> Result<()> {
+    let group = Pid::from_child(child);
+    if until.group && until.grace {
+        group::ask_to_stop(group);
+        drop(crate::lockfile::wait_within(group::STOP_GRACE, || {
+            let ended = child.try_wait()?;
+            Ok::<_, anyhow::Error>(ended.filter(|_| group::is_gone(group).unwrap_or(false)))
+        }));
+    }
+    let reaped = || {
+        drop(child.kill());
+        Ok(child.try_wait()?.is_some())
+    };
+    if until.group {
+        group::kill(group, reaped)
+    } else {
+        group::reap(group, reaped)
+    }
+    .map_err(|err| unended(&err))
 }
 
 pub fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {

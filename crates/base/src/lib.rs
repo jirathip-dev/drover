@@ -12,3 +12,4 @@ pub mod needs;
 pub mod process;
 pub mod schedule;
 pub mod scratch;
+pub mod status_json;

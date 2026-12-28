@@ -1,14 +1,12 @@
-use super::{acted, demo_service, demo_service_with, entry, finish, sample_entry, DummyWorktree};
+use super::{acted, demo_service, demo_service_with, entry, finish, DummyWorktree};
 use crate::config::RepoConfig;
 use crate::db::Store;
 use crate::drive::{impl_retry_backoff_secs, IMPL_FAST_EXIT_SECS};
-use crate::flow::{decide, FlowAction, IssueFacts};
 use crate::host::RepoHost;
-use crate::model::{CheckState, IssueStage, LaneInfo, QueueEntry};
+use crate::model::{IssueStage, LaneInfo, QueueEntry};
 use crate::service::{is_rate_limit_waiting, DroverService};
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 fn update_entry(svc: &DroverService, issue: u64, f: impl FnOnce(&mut QueueEntry)) -> Result<()> {
@@ -38,34 +36,6 @@ fn assert_retry_after_window(
         "{label}: expected impl_retry_after in {lo}..={hi}, got {actual}"
     );
     Ok(())
-}
-
-#[test]
-fn decide_waits_during_impl_retry_backoff_and_spawns_once_elapsed() {
-    let mut e = sample_entry(1, IssueStage::Impl);
-    e.workflow.impl_retry_after = Some(1000);
-    let make = |now: i64| IssueFacts {
-        entry: e.clone(),
-        pr: None,
-        checks: CheckState::None,
-        lane_live: false,
-        open_ask: false,
-        integration: "staging".into(),
-        max_rounds: 3,
-        pre_impl: None,
-        verify: false,
-        behind: false,
-        overlap: None,
-        review_first: false,
-        now,
-    };
-    assert_eq!(
-        decide(&make(970), true, &HashSet::new()),
-        FlowAction::Wait {
-            reason: "impl retry backoff (30s remaining)".into()
-        }
-    );
-    assert_eq!(decide(&make(1000), true, &HashSet::new()), FlowAction::SpawnImpl);
 }
 
 #[test]

@@ -652,7 +652,7 @@ pub struct RepoConfig {
     /// Seconds one `resolve_cmd` run may take before it counts as failed (default: 300).
     #[serde(default = "default_resolve_timeout_secs")]
     pub resolve_timeout_secs: u64,
-    /// Where this repo's PR check runs, first choice first: `local`, `runners` (`docs/configuration.md`). Empty is `["local"]`.
+    /// Where this repo's PR check runs, first choice first: `local`, `runners` or a `[check_runner.<name>]`. Empty is `["local"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_runners: Vec<RunnerName>,
     /// Max concurrent in-flight issues (default: 4).

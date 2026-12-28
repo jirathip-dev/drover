@@ -1,5 +1,6 @@
 use super::{host_fault, Guards, Verdict};
 use crate::drive::checks::repeat::{event, Rounds};
+use crate::worktree::Bounds;
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ impl Guards<'_> {
             cwd: &check.cwd,
             command: &check.command,
             limit: check.runner.limit(),
+            ready: &|left| self.worktrees.confirm_base(cfg, &check.cwd, &Bounds::within(left)),
             run: &run,
             note: &|again| {
                 let data = event(check.event(), again, cfg);

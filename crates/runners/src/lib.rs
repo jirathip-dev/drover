@@ -3,5 +3,6 @@ use drover_checks::worktree;
 use drover_ratchet::ratchet;
 use drover_store::db;
 
+mod adapter;
 pub mod check_runner;
 pub mod remote;

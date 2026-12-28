@@ -20,3 +20,8 @@ pub mod waiting;
 pub mod workflow;
 
 pub use features::{amend, bundle, rethink, spike};
+
+#[cfg(test)]
+mod tests {
+    mod workflow;
+}

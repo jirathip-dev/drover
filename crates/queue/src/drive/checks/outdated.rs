@@ -133,7 +133,7 @@ impl Check {
     ) -> Result<bool> {
         let stop = || newer.changed().is_some();
         let bounds = Bounds {
-            limit: Some(limit),
+            limit: Some(limit.into()),
             stop: Some(&stop),
             hold: None,
         };

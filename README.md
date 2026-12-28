@@ -78,7 +78,7 @@ Or build from source with a stable Rust toolchain:
 cargo install --locked --path crates/cli
 ```
 
-drover needs a running [shed](https://github.com/jirathip-dev/shed) for its lanes. Config lives in
+drover needs a running [shed](https://github.com/jirathip-dev/shed) 0.5.0 or later for its lanes. Config lives in
 `~/.config/drover/drover.toml`, state in `~/.local/state/drover/drover.db`.
 
 ## A short tour

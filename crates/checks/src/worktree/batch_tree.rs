@@ -1,6 +1,7 @@
 use super::manager::GitWorktreeManager;
 use crate::config::RepoConfig;
 use crate::git::git_with_auth;
+use crate::process::Limit;
 use crate::worktree::{
     broken_checkout, checked_out_head, ensure_bare, merge_into_head, remote_head, run_check_command_code, Bounds,
 };
@@ -29,7 +30,7 @@ pub trait BatchTree {
         cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
-        limit: Option<std::time::Duration>,
+        limit: Option<Limit>,
     ) -> Result<CheckRun>;
     fn push(&self, repo: &str, cfg: &RepoConfig, commit: &str, branch: &str) -> Result<()>;
     fn landed(&self, repo: &str, cfg: &RepoConfig, base: &str, commit: &str) -> Result<bool>;
@@ -88,7 +89,7 @@ impl BatchTree for GitWorktreeManager {
         cmd: &str,
         env: &BTreeMap<String, String>,
         lease: Option<&std::fs::File>,
-        limit: Option<std::time::Duration>,
+        limit: Option<Limit>,
     ) -> Result<CheckRun> {
         run_check_command_code(cwd, cmd, env, lease, &Bounds::within(limit)).map(|(code, tail)| CheckRun { code, tail })
     }

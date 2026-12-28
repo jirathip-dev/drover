@@ -3,7 +3,7 @@ use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::drive::fix_check::Report;
 use crate::drive::remote::{self, gate_passed, gates_to_repeat, one_gate, Plan, Repeat};
-use crate::process::{is_timeout, Clock};
+use crate::process::{is_timeout, Clock, Limit};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
@@ -13,13 +13,15 @@ use std::time::Duration;
 const LIST_LIMIT: Duration = Duration::from_secs(60);
 const SHELL: [char; 11] = [';', '&', '|', '<', '>', '(', ')', '`', '$', '#', '\n'];
 
-type RunOnce<'a> = dyn Fn(&str, Option<Duration>) -> Result<(bool, String)> + 'a;
+type Ready<'a> = dyn Fn(Option<Limit>) -> Result<()> + 'a;
+type RunOnce<'a> = dyn Fn(&str, Option<Limit>) -> Result<(bool, String)> + 'a;
 
 pub(in crate::drive) struct Rounds<'a> {
     pub cfg: &'a RepoConfig,
     pub cwd: &'a Path,
     pub command: &'a str,
     pub limit: Option<Duration>,
+    pub ready: &'a Ready<'a>,
     pub run: &'a RunOnce<'a>,
     pub note: &'a dyn Fn(&Repeat<'_>) -> Result<()>,
 }
@@ -120,17 +122,23 @@ impl Rounds<'_> {
         })
     }
 
+    fn ready(&self, clock: Option<&Clock>) -> Result<Option<Limit>> {
+        let left = || clock.map(Clock::left).transpose();
+        (self.ready)(left()?)?;
+        left()
+    }
+
     fn plan<'p>(&self, clock: Option<&Clock>, known: &'p OnceCell<Plan>) -> Result<Result<&'p Plan>> {
         if let Some(plan) = known.get() {
             return Ok(Ok(plan));
         }
-        let left = clock.map(Clock::left).transpose()?;
-        let plan = self.list(left.map_or(LIST_LIMIT, |left| left.min(LIST_LIMIT)))?;
+        let left = self.ready(clock)?;
+        let plan = self.list(left.map_or(LIST_LIMIT.into(), |left| left.at_most(LIST_LIMIT)))?;
         clock.map(Clock::left).transpose()?;
         Ok(plan.map(|plan| known.get_or_init(|| plan)))
     }
 
-    fn list(&self, limit: Duration) -> Result<Result<Plan>> {
+    fn list(&self, limit: Limit) -> Result<Result<Plan>> {
         let Some(list) = list_command(self.command) else {
             return Ok(Err(anyhow!("the check command is not one plain Gatekeeper call")));
         };
@@ -163,7 +171,7 @@ impl Rounds<'_> {
         })
     }
 
-    fn alone(&self, gate: &str, plan: &Plan, left: Option<Duration>) -> Result<(Result<bool>, String)> {
+    fn alone(&self, gate: &str, plan: &Plan, left: Option<Limit>) -> Result<(Result<bool>, String)> {
         let report = Report::before(self.cwd);
         let (ok, tail) = (self.run)(&one_gate(self.command, gate), left)?;
         let seen = || {
@@ -174,10 +182,9 @@ impl Rounds<'_> {
     }
 
     fn once(&self, only: Option<&[String]>, clock: Option<&Clock>, known: &OnceCell<Plan>) -> Result<Round> {
-        let left = || clock.map(Clock::left).transpose();
         let Some(gates) = only else {
             let report = Report::before(self.cwd);
-            let (ok, tail) = (self.run)(self.command, left()?)?;
+            let (ok, tail) = (self.run)(self.command, self.ready(clock)?)?;
             let narrow = !ok && report.came_back() && list_command(self.command).is_some();
             return Ok(Round {
                 ok,
@@ -203,7 +210,7 @@ impl Rounds<'_> {
                 red.push(format!("{gate} did not run: a gate it runs after failed"));
                 continue;
             }
-            let (seen, tail) = self.alone(gate, plan, left()?)?;
+            let (seen, tail) = self.alone(gate, plan, self.ready(clock)?)?;
             match seen {
                 Ok(true) => {
                     passed.push(tail);

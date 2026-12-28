@@ -360,6 +360,7 @@ mod tests {
             claimed_until: None,
             batch: None,
             checks_alone: None,
+            check: None,
             bundle: None,
         }
     }

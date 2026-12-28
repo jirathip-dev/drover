@@ -25,7 +25,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub fn is_question(self) -> bool {
+    pub(crate) fn is_question(self) -> bool {
         matches!(self, Self::Base | Self::Rounds)
     }
 
@@ -84,7 +84,7 @@ pub fn step(stage: IssueStage) -> Step {
     }
 }
 
-pub const MOVES: &[(Step, &str, Step)] = &[
+pub(crate) const MOVES: &[(Step, &str, Step)] = &[
     (Step::Queued, "a slot is free, blockers done", Step::Write),
     (Step::Queued, "asks for a plan first", Step::Plan),
     (Step::Queued, "queued as a spike", Step::Spike),

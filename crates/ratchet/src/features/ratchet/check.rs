@@ -476,28 +476,28 @@ pub fn involvement(store: StoreAccess<'_>, pr: &Pr<'_>, lab: Option<&mut (dyn La
     })
 }
 
-pub fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Outcome {
+pub fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Result<Outcome> {
     let mut out = Outcome::default();
     if let Err(e) = lab.compare_with(base) {
         out.errors.push(format!("the batch base: {e:#}"));
-        return out;
+        return Ok(out);
     }
     let wanted = wanted(lab, None, None, &mut out.errors);
-    for (job, metric) in &wanted.metrics {
-        match lab.ab(metric) {
+    for (j, m) in &wanted.metrics {
+        match lab.ab(m) {
             Ok((before, after)) => out.rows.push(RowAt {
-                row: super::measure::row(job, metric, &before, &after),
+                row: super::measure::row(j, m, &before, &after),
                 head_sha: head.to_string(),
                 base_sha: base.to_string(),
                 host: lab.host(),
             }),
-            Err(e) => out.errors.push(format!("{job} {}: {e:#}", metric.name)),
+            Err(e) => out.errors.push(format!("{j} {}: {:#}", m.name, unless_stopped(e)?)),
         }
     }
     let rows: Vec<_> = out.rows.iter().map(|r| r.row.clone()).collect();
     out.refusals = judge(&rows, None, &Ok(false));
     out.ran = true;
-    out
+    Ok(out)
 }
 
 pub fn run_with_access(

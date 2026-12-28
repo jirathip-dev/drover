@@ -35,7 +35,11 @@ impl Rig {
         std::fs::create_dir_all(&dir)?;
         let host = FakeHost::new();
         let pr = host.create_pr("PR", "Fixes #7", "drover/issue-7", "staging")?;
-        Ok(Self { dir, host, pr })
+        let rig = Self { dir, host, pr };
+        git(&rig, &["init", "-q", "-b", "drover/issue-7"])?;
+        git(&rig, &["commit", "-q", "--allow-empty", "-m", "base"])?;
+        git(&rig, &["update-ref", "refs/remotes/origin/staging", "HEAD"])?;
+        Ok(rig)
     }
 
     fn check(&self, command: &str) -> Check {

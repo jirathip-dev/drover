@@ -2,7 +2,11 @@ use crate::check_runner::Runner;
 use crate::config::{RepoConfig, PRIVATE_NAMES_ENV};
 use crate::model::RemotePass;
 use crate::needs::{self, Need};
-use crate::process::{self, Clock};
+use crate::process::{
+    self,
+    running::{Running, RECORD},
+    Clock,
+};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
 use crate::ratchet::measure::NetworkAb;
@@ -13,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -32,6 +36,7 @@ const RECEIPT: &str = "target/gatekeeper/drover-run.json";
 const STATUS: &str = "target/gatekeeper/drover-runner.status";
 const BODY_ENV: &str = "DROVER_PR_BODY";
 const HYGIENE: &str = "core/hygiene";
+const NO_OUTCOME: &str = "the runner left no outcome";
 
 const SCRIPT: &str = r#"set -u
 head=$1 base=$2 run=$3 check=$4 out=target/gatekeeper
@@ -67,10 +72,11 @@ exit "$code"
 
 pub enum Finished {
     Red(String, Vec<String>, Option<RemotePass>),
-    Passed(RemotePass, String),
+    Passed(RemotePass, String, Clock),
 }
 
 pub struct Request<'a> {
+    pub repo: &'a str,
     pub cwd: &'a Path,
     pub head: &'a str,
     pub body: &'a str,
@@ -138,11 +144,13 @@ impl Plan {
         Self::parse(Self::pinned(cwd)?, &read_json(&cwd.join(PLAN), "Gatekeeper plan")?)
     }
 
-    fn read(cwd: &Path, limit: Duration, stop: &dyn Fn() -> bool) -> Result<Self> {
+    fn read(remote: &Remote<'_>) -> Result<Self> {
+        let cwd = remote.request.cwd;
         let version = Self::pinned(cwd)?;
-        let mut list = Command::new(cwd.join(needs::path(Need::GatekeeperRun)));
-        list.args(["list", "--json"]).current_dir(cwd);
-        let out = process::run_until(&mut list, limit, Stdio::null(), stop)?;
+        let out = remote.recorded(|list| {
+            list.arg(cwd.join(needs::path(Need::GatekeeperRun)));
+            list.args(["list", "--json"]).current_dir(cwd);
+        })?;
         ensure!(out.status.success(), "`gatekeeper list` failed");
         Self::parse(version, &serde_json::from_slice(&out.stdout)?)
     }
@@ -260,11 +268,11 @@ fn ran_on(status: &str) -> Result<(String, i64)> {
             .split_whitespace()
             .find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
     };
-    let outcome = fact("outcome").context("`runners` left no outcome")?;
+    let outcome = fact("outcome").context(NO_OUTCOME)?;
     let said = if why.trim().is_empty() { outcome } else { why.trim() };
     ensure!(outcome == "ran", "{said}");
-    let machine = fact("machine").context("`runners` named no machine")?;
-    ensure!(machine != "local", "`runners` used this host");
+    let machine = fact("machine").context("the runner named no machine")?;
+    ensure!(machine != "local", "the runner used this host");
     Ok((machine.into(), fact("exit").context("no exit code")?.parse()?))
 }
 
@@ -299,13 +307,14 @@ impl Remote<'_> {
         Ok(())
     }
 
-    pub fn run(&self) -> Result<Finished> {
+    pub fn run(mut self) -> Result<Finished> {
         self.sendable()?;
-        let plan = Plan::read(self.request.cwd, self.clock.left()?, self.stop)?;
+        let plan = Plan::read(&self)?;
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE).is_some_and(|planned| planned.runs) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
             let env = self.cfg.lane_env();
+            self.worktrees.confirm_base(self.cfg, cwd, &self.bounds()?)?;
             let (ok, tail) = self
                 .worktrees
                 .run_checks_limited(cwd, &gate, &env, None, &self.bounds()?)?;
@@ -315,9 +324,11 @@ impl Remote<'_> {
             }
             here.push(HYGIENE.to_string());
         }
+        self.worktrees
+            .confirm_base(self.cfg, self.request.cwd, &self.bounds()?)?;
         let dir = self.outgoing()?;
         let at = dir.canonicalize()?;
-        let (mut judged, mut machine, mut tail) = self.once(&plan, &[], &at, &self.clock)?;
+        let (mut judged, mut machine, mut tail) = self.once(&plan, &[], &at)?;
         for _ in 0..self.cfg.ci_flaky_retries {
             if judged.failed.is_empty() {
                 break;
@@ -328,7 +339,8 @@ impl Remote<'_> {
                 gates: &gates,
                 tail: &tail,
             })?;
-            let (next, on, said) = self.once(&plan, &gates, &at, &Clock::start(self.limit))?;
+            self.clock = Clock::start(self.limit);
+            let (next, on, said) = self.once(&plan, &gates, &at)?;
             tail = said;
             if gates.is_empty() {
                 (judged, machine) = (next, on);
@@ -352,13 +364,25 @@ impl Remote<'_> {
             left: if red { Vec::new() } else { left.collect() },
         };
         Ok(if red {
-            Finished::Red(tail, judged.failed, Some(pass))
+            Finished::Red(tail, judged.failed, Some(scrubbed(pass, self.cfg)))
         } else {
-            Finished::Passed(pass, tail)
+            Finished::Passed(scrubbed(pass, self.cfg), tail, self.clock)
         })
     }
 
-    fn once(&self, plan: &Plan, gates: &[String], dir: &Path, clock: &Clock) -> Result<(Judged, String, String)> {
+    fn recorded(&self, call: impl FnOnce(&mut Command)) -> Result<Output> {
+        let (stdin, script) = crate::heavy::commands::leased_shell(&format!("{RECORD}exec \"$@\""), self.slot)?;
+        let running = Running::begin(self.request.cwd)?;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script, "drover-check"]);
+        call(&mut cmd);
+        cmd.envs(running.envs());
+        let out = process::run_until(&mut cmd, self.clock.left()?, stdin, self.stop)?;
+        running.started(&out)?;
+        Ok(out)
+    }
+
+    fn once(&self, plan: &Plan, gates: &[String], dir: &Path) -> Result<(Judged, String, String)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let c = &self.request;
         let [report, receipt, status] = [REPORT, RECEIPT, STATUS].map(|f| dir.join(f));
@@ -372,24 +396,27 @@ impl Remote<'_> {
             crate::db::Store::now_ts(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        let (stdin, script) = crate::heavy::commands::leased_shell("exec \"$@\"", self.slot)?;
-        let tag = self.runner.settings.tag.unwrap_or_default().as_str();
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", &script, "drover-check"])
-            .arg(self.runner.settings.bin())
-            .args(["run", "--tag", tag, "--shared", "--status"])
-            .arg(&status)
-            .arg("--dir")
-            .arg(dir)
-            .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
-            .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
-            .arg(needs::gatekeeper_check_cmd())
-            .args(gates)
-            .env(BODY_ENV, c.body)
-            .env_remove(PRIVATE_NAMES_ENV)
-            .current_dir(dir);
-        let out = process::run_until(&mut cmd, clock.left()?, stdin, self.stop)?;
-        let said = std::fs::read_to_string(&status).context("`runners` left no outcome")?;
+        let out = self.recorded(|cmd| {
+            cmd.arg(self.runner.settings.bin()).arg("run");
+            if self.runner.name.is_named() {
+                cmd.envs(&self.cfg.env).args(["--repo", c.repo]);
+            } else {
+                let tag = self.runner.settings.tag.unwrap_or_default().as_str();
+                cmd.args(["--tag", tag, "--shared"]);
+            }
+            cmd.arg("--status")
+                .arg(&status)
+                .arg("--dir")
+                .arg(dir)
+                .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
+                .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
+                .arg(needs::gatekeeper_check_cmd())
+                .args(gates)
+                .env(BODY_ENV, c.body)
+                .env_remove(PRIVATE_NAMES_ENV)
+                .current_dir(dir);
+        })?;
+        let said = std::fs::read_to_string(&status).context(NO_OUTCOME)?;
         let (machine, exit) = ran_on(&said)?;
         let proof = read_json(&receipt, "receipt")?;
         ensure!(
@@ -406,6 +433,14 @@ impl Remote<'_> {
         let tail = crate::worktree::output_tail(&out);
         let tail = tail.replace(&*dir.to_string_lossy(), &c.cwd.to_string_lossy());
         Ok((judged, machine, tail))
+    }
+}
+
+/// The pass with the private names of `cfg` taken out of its machine id, which the adapter chose.
+pub fn scrubbed(pass: RemotePass, cfg: &RepoConfig) -> RemotePass {
+    RemotePass {
+        machine: cfg.scrub(&pass.machine),
+        ..pass
     }
 }
 

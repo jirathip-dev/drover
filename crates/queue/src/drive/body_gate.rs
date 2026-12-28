@@ -138,6 +138,8 @@ impl Gate {
         if let Some(why) = unfilled(body) {
             return Ok(Verdict::Failed(why));
         }
+        let bounds = crate::worktree::Bounds::within(Some(GATE_LIMIT));
+        let bounds = bounds.after(|bounds| worktrees.confirm_base(cfg, cwd, bounds))?;
         pr_body::write(cwd, pr_body::EARLY_BODY, body)?;
         let report = cwd.join(remote::REPORT);
         remote::remove(&report)?;
@@ -148,7 +150,6 @@ impl Gate {
             cfg.integration.replace('\'', ""),
             pr_body::EARLY_BODY
         );
-        let bounds = crate::worktree::Bounds::within(Some(GATE_LIMIT));
         let (ok, tail) = worktrees.run_checks_limited(cwd, &command, &cfg.lane_env(), None, &bounds)?;
         let tail: String = cfg.scrub(tail.trim()).chars().take(OUTPUT_CHARS).collect();
         let report = remote::read_json(&report, "Gatekeeper report").map_err(|e| anyhow!("{e:#}: {tail}"))?;
@@ -226,11 +227,9 @@ pub(super) struct Early<'a> {
 
 impl Early<'_> {
     fn note(&self, entry: &QueueEntry, kind: &str, data: &serde_json::Value) -> Result<()> {
-        let (repo, issue) = (self.ctx.repo_name, entry.issue);
-        self.ctx
-            .store
-            .with(|s| s.append_event(repo, Some(issue), kind, self.actor, data))
-            .map(|_| ())
+        let (store, repo, issue) = (self.ctx.store, self.ctx.repo_name, Some(entry.issue));
+        store.with(|s| s.append_event(repo, issue, kind, self.actor, data))?;
+        Ok(())
     }
 
     fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {

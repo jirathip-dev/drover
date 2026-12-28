@@ -5,7 +5,7 @@ use drover_laws::heavy::{SlotAction, SlotDecision};
 pub(crate) const HIGH_ROUND_FIX_THRESHOLD: u32 = 2;
 
 #[must_use]
-pub fn action_needs_slot(action: &FlowAction) -> bool {
+pub(crate) fn action_needs_slot(action: &FlowAction) -> bool {
     matches!(action, FlowAction::SpawnImpl | FlowAction::SpawnFix { .. })
 }
 

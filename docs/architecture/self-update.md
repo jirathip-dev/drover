@@ -17,7 +17,7 @@ check and never got one, because a new check always started first. Checks took 2
 |---|---|---|
 | Delay of an update | The longest check still running: about 25 minutes, 108 at worst | None |
 | Cost to the queue | No new check starts during the wait, on any runner | None |
-| Crash of `drover serve` | Checks start over, as today | Checks survive |
+| Crash of `drover serve` | The next start ends the checks that were left, and they start over | Checks survive |
 | What it needs | One reason to hold checks, and a helper for the restart | A process per check that also does the flaky retries, the ratchet measuring and the remote report, plus files for its input, result and lock |
 | New risks | A long check delays the update, so the wait has a limit | The old build writes a result that the new build must read. Lost or orphaned check processes need their own recovery. On Linux each check needs its own systemd unit |
 

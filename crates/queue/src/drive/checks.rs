@@ -1,123 +1,34 @@
 pub(super) mod repeat;
 
 use super::batch::BatchCheck;
-use super::remote::{where_ran, Finished, ReadingLab, Remote, Repeat, Request};
+use super::remote::{scrubbed, where_ran, Finished, Remote, Repeat, Request};
 use super::{
     file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
     WorktreeManager,
 };
-use crate::check_runner::{Runner, FELL_BACK, REST_HERE};
+use crate::check_runner::{Need, Offers, Runner, FELL_BACK, REST_HERE};
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
-use crate::drive::slot::Slot;
 use crate::model::notes::record_findings;
-use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, RunningCheck};
-use crate::process::{go_on, is_timeout, Clock, Stopped, TimedOut};
+use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
+use crate::process::{go_on, is_timeout, unless_stopped, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
-use crate::worktree::Bounds;
+use crate::worktree::{BaseMissing, Bounds};
 use anyhow::{ensure, Result};
 use repeat::Rounds;
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
+mod inline;
 mod lab;
 mod outdated;
+mod reservation;
+pub use inline::STARTED;
 pub(crate) use outdated::LOOK_EVERY;
 pub use outdated::{HeadWatch, Settled, STALE};
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Reservation {
-    pub repo: String,
-    pub issue: u64,
-    pr: u64,
-    branch: String,
-    head: String,
-    heavy: bool,
-    overflow: bool,
-    #[serde(default)]
-    pub runner: RunnerName,
-    #[serde(default)]
-    batch: bool,
-}
-
-impl Reservation {
-    pub(crate) fn new(check: &Check, cfg: &RepoConfig) -> Self {
-        Self {
-            repo: check.entry.repo.clone(),
-            issue: check.entry.issue,
-            pr: check.pr,
-            branch: check.branch.clone(),
-            head: check.head.clone(),
-            heavy: cfg.heavy && cfg.command_pool.is_none() && check.runner.is_local(),
-            overflow: check.overflow,
-            runner: check.runner.name,
-            batch: false,
-        }
-    }
-
-    pub(crate) fn batch(check: &BatchCheck, cfg: &RepoConfig) -> Self {
-        Self {
-            repo: check.repo.clone(),
-            issue: check.lead,
-            pr: 0,
-            branch: String::new(),
-            head: check.head.clone(),
-            heavy: cfg.heavy && cfg.command_pool.is_none(),
-            overflow: check.overflow,
-            runner: check.runner.name,
-            batch: true,
-        }
-    }
-
-    pub(super) fn holds(&self, repo: &str, issue: u64) -> bool {
-        !self.batch && self.repo == repo && self.issue == issue
-    }
-
-    pub(super) fn runs_batch(&self, repo: &str, batch: &crate::records::batch::Batch) -> bool {
-        self.batch && self.repo == repo && batch.members.iter().any(|m| m.commit == self.head)
-    }
-
-    pub(crate) fn shown(&self) -> RunningCheck {
-        RunningCheck {
-            repo: self.repo.clone(),
-            issue: self.issue,
-            pr: (!self.batch).then_some(self.pr),
-            head_sha: self.head.clone(),
-            runner: self.runner,
-        }
-    }
-
-    pub fn checkout(&self, work_dir: &Path) -> PathBuf {
-        let repo = work_dir.join(&self.repo);
-        if self.batch {
-            repo.join(super::batch::DIR)
-        } else {
-            repo.join(format!("issue-{}", self.issue))
-        }
-    }
-
-    pub(super) fn owns(&self, entry: &QueueEntry, pr: Option<&crate::model::HostPr>) -> bool {
-        !self.batch
-            && self.repo == entry.repo
-            && (entry.issue == self.issue
-                || entry.pr_number == Some(self.pr)
-                || pr.is_some_and(|p| p.head_branch == self.branch || p.head_sha == self.head))
-    }
-
-    pub fn account(&self, slots: &mut crate::heavy::HeavySlots) {
-        if self.heavy && !self.overflow {
-            slots.take(crate::heavy::HeavyHolder {
-                repo: self.repo.clone(),
-                issue: Some(self.issue),
-                lane: format!("check-{}-{}", self.repo, self.issue),
-                role: "check".into(),
-            });
-        }
-    }
-}
+pub use reservation::Reservation;
 
 pub(super) const RUNNING: &str = "checks running";
 const SKIP_SECS: i64 = 900;
@@ -126,6 +37,10 @@ pub const ERROR_WAIT: &str = "checks error, retrying after other ready checks";
 
 pub(super) fn is_errored(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Checking && entry.waiting.as_deref().is_some_and(|w| w.starts_with(ERROR_WAIT))
+}
+
+pub(super) fn plain_gate(cfg: &RepoConfig, command: &str) -> bool {
+    super::pr_body::gate_command(cfg, command) == crate::needs::gatekeeper_check_cmd()
 }
 
 fn local_branch(branch: &str) -> &str {
@@ -173,14 +88,47 @@ pub(super) fn wait(
     tracker: &super::HeavyTickTracker,
 ) -> Result<()> {
     let bypassed = tracker.bypassed_by_check(entry);
+    save_wait(store, entry, expected, (reason, None), bypassed)
+}
+
+pub(super) fn wait_for_slot(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected: &ExpectedPrState,
+    (offers, need): (&Offers, &Need<'_>),
+    tracker: &super::HeavyTickTracker,
+) -> Result<()> {
+    let bypassed = tracker.bypassed_by_check(entry);
+    let reason = offers.wait_reason(entry, need, Store::now_ts());
+    save_wait(store, entry, expected, (&reason, offers.slot_need(need)), bypassed)
+}
+
+pub(super) fn wait_for_disk(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected: &ExpectedPrState,
+    reason: &str,
+) -> Result<()> {
+    save_wait(store, entry, expected, (reason, None), false)
+}
+
+fn save_wait(
+    store: StoreAccess<'_>,
+    entry: &mut QueueEntry,
+    expected: &ExpectedPrState,
+    (reason, slot): (&str, Option<SlotNeed>),
+    bypassed: bool,
+) -> Result<()> {
     if bypassed {
         entry.workflow.heavy_bypasses = entry.workflow.heavy_bypasses.saturating_add(1);
     }
     let errored = is_errored(entry);
-    if bypassed || (!errored && (entry.waiting.as_deref() != Some(reason) || !expected.matches(entry))) {
+    let moved = entry.workflow.slot_wait != slot || entry.workflow.runner_skips.iter().any(|s| s.unsaved);
+    if bypassed || moved || (!errored && (entry.waiting.as_deref() != Some(reason) || !expected.matches(entry))) {
         if !errored {
             entry.waiting = Some(reason.into());
         }
+        entry.workflow.slot_wait = slot;
         entry.updated_at = Store::now_ts();
         store.with(|s| s.queue_save_drive_expected(entry, expected))?;
     }
@@ -258,6 +206,10 @@ impl ErrorMarker {
     pub fn record_error(&self, store: StoreAccess<'_>, error: &str) -> Result<bool> {
         let reason = format!("{ERROR_WAIT}: {error}");
         store.with(|s| s.queue_replace_check_wait(&self.repo, self.issue, &self.expected, RUNNING, &reason))
+    }
+
+    pub(super) fn note(&self, cfg: &RepoConfig, store: StoreAccess<'_>, error: &anyhow::Error) {
+        drop(self.record_error(store, &cfg.scrub(&format!("{error:#}"))));
     }
 }
 
@@ -380,30 +332,6 @@ impl Check {
         pass.filter(|_| finishes(&self.entry, &self.head, &cfg.integration, &self.body))
     }
 
-    pub(super) fn run_inline(
-        &self,
-        slots: Option<&Arc<Slot>>,
-        cfg: &RepoConfig,
-        store: StoreAccess<'_>,
-        worktrees: &dyn WorktreeManager,
-        actor: &str,
-    ) -> Result<Ran> {
-        let slots = slots.filter(|_| !self.runner.is_local());
-        let held = slots
-            .map(|s| s.claim(Reservation::new(self, cfg), self.runner.settings.slots()))
-            .transpose()?;
-        let stop = || slots.is_some_and(|s| s.stopping());
-        let watch = held.as_ref().map_or(
-            Watch {
-                slot: None,
-                stop: &stop,
-                outdated: None,
-            },
-            |held| held.watch(&stop, None),
-        );
-        self.run(cfg, store, worktrees, actor, Duration::ZERO, &watch)
-    }
-
     pub fn run(
         &self,
         cfg: &RepoConfig,
@@ -416,7 +344,16 @@ impl Check {
         let ran = self.run_on_runner(cfg, store, worktrees, actor, wait, watch);
         match (ran, watch.changed()) {
             (Err(_) | Ok(Ran::Held(_)), Some(now)) => Ok(Ran::Held(Held::Outdated(Box::new(now.clone())))),
+            (Err(err), None) => self.unfinished(err),
             (ran, _) => ran,
+        }
+    }
+
+    fn unfinished(&self, err: anyhow::Error) -> Result<Ran> {
+        match self.runner.limit() {
+            _ if err.is::<Stopped>() => Ok(Ran::Held(Held::Stopped)),
+            Some(limit) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
+            _ => Err(err),
         }
     }
 
@@ -430,20 +367,19 @@ impl Check {
         watch: &Watch<'_>,
     ) -> Result<Ran> {
         if self.runner.is_local() {
-            let ran = self.run_here(cfg, store, worktrees, actor, wait, watch.outdated);
-            return match (ran, self.runner.limit()) {
-                (Err(err), Some(limit)) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
-                (ran, _) => ran,
-            };
+            return self.run_here(cfg, store, worktrees, actor, wait, watch.outdated);
         }
         let limit = self.runner.limit().unwrap_or(Duration::MAX);
         let stop = || (watch.stop)() || watch.changed().is_some();
+        let clock = Clock::start(limit);
+        self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop))?;
         let note = |again: &Repeat<'_>| {
             go_on(Some(&stop))?;
             self.note_repeat(again, cfg, store, actor)
         };
         let remote = Remote {
             request: Request {
+                repo: &self.entry.repo,
                 cwd: &self.cwd,
                 head: &self.head,
                 body: &self.body,
@@ -454,18 +390,20 @@ impl Check {
             worktrees,
             slot: watch.slot,
             stop: &stop,
-            clock: Clock::start(limit),
+            clock,
             limit,
             note: &note,
         };
         match remote.run() {
             Ok(Finished::Red(tail, failed, ran)) => Ok(Self::done(cfg, false, &tail, failed, None, ran)),
-            Ok(Finished::Passed(pass, tail)) => self.after_remote(cfg, store, worktrees, actor, pass, &tail),
-            Err(err) if err.downcast_ref::<Stopped>().is_some() => Ok(Ran::Held(Held::Stopped)),
-            Err(err) if is_timeout(&err) => Ok(Ran::Held(Held::NotRun(TimedOut(limit).to_string()))),
+            Ok(Finished::Passed(pass, tail, clock)) => {
+                let confirm = || self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop));
+                self.after_remote(cfg, store, worktrees, actor, pass, &tail, &confirm)
+            }
+            Err(err) if is_timeout(&err) || err.is::<BaseMissing>() => Err(err),
             Err(err) => {
-                let why: String = cfg.scrub(&format!("{err:#}")).chars().take(300).collect();
-                Ok(Ran::Held(Held::NotRun(why)))
+                let why = cfg.scrub(&format!("{:#}", unless_stopped(err)?));
+                Ok(Ran::Held(Held::NotRun(why.chars().take(300).collect())))
             }
         }
     }
@@ -478,10 +416,9 @@ impl Check {
         ratchet: Option<Outcome>,
         remote: Option<RemotePass>,
     ) -> Ran {
-        let mut tail = tail.to_string();
-        if let Some(pass) = &remote {
-            tail = format!("{tail}\n{}", where_ran(pass));
-        }
+        let remote = remote.map(|pass| scrubbed(pass, cfg));
+        let ran = remote.as_ref().map(|pass| format!("\n{}", where_ran(pass)));
+        let tail = format!("{tail}{}", ran.unwrap_or_default());
         Ran::Done(Box::new(ResultAtHead {
             ok,
             tail: cfg.scrub(&tail),
@@ -489,32 +426,6 @@ impl Check {
             ratchet,
             remote,
         }))
-    }
-
-    fn after_remote(
-        &self,
-        cfg: &RepoConfig,
-        store: StoreAccess<'_>,
-        worktrees: &dyn WorktreeManager,
-        actor: &str,
-        pass: RemotePass,
-        tail: &str,
-    ) -> Result<Ran> {
-        if !pass.left.is_empty() {
-            return Ok(Ran::Held(Held::Here(pass)));
-        }
-        let bugs = store.with(|s| crate::ratchet::store::fixed_bug_issues(s, &self.entry.repo))?;
-        let mut lab = worktrees.ratchet_lab(cfg, &self.cwd, bugs).map(|lab| ReadingLab {
-            lab,
-            must_measure: false,
-        });
-        let reading = lab.as_mut().map(ReadingLab::as_lab);
-        let outcome = crate::ratchet::check::run_with_access(store, &self.part(), reading, actor)?;
-        if lab.is_some_and(|l| l.must_measure) {
-            return Ok(Ran::Held(Held::Here(pass)));
-        }
-        let (ok, tail) = with_ratchet(&outcome, tail.into());
-        Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
     }
 
     fn run_here(
@@ -539,14 +450,14 @@ impl Check {
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let remote = self.finishing(cfg);
         let stop = outdated.map(HeadWatch::stop);
+        let bounds = |limit| Bounds {
+            limit,
+            stop: stop.as_deref(),
+            hold: None,
+        };
         let run = |command: &str, limit| {
             go_on(stop.as_deref())?;
-            let bounds = Bounds {
-                limit,
-                stop: stop.as_deref(),
-                hold: None,
-            };
-            worktrees.run_checks_limited(&self.cwd, command, &env, lease, &bounds)
+            worktrees.run_checks_limited(&self.cwd, command, &env, lease, &bounds(limit))
         };
         let limit = self.runner.limit();
         let rounds = Rounds {
@@ -554,6 +465,7 @@ impl Check {
             cwd: &self.cwd,
             command: &self.command,
             limit,
+            ready: &|limit| worktrees.confirm_base(cfg, &self.cwd, &bounds(limit)),
             run: &run,
             note: &|again| {
                 go_on(stop.as_deref())?;
@@ -564,8 +476,7 @@ impl Check {
         let ended = rounds.go(only, limit.map(Clock::start), cfg.ci_flaky_retries)?;
         let (mut ok, mut tail, clock) = (ended.ok, ended.tail, ended.clock);
         let ratchet = if ok {
-            let end = clock.as_ref().and_then(Clock::end);
-            let mut lab = self.lab(cfg, store, worktrees, lease, end, stop.clone())?;
+            let mut lab = self.lab(cfg, store, worktrees, lease, clock.as_ref(), stop.clone())?;
             let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
             go_on(stop.as_deref())?;
             clock.as_ref().map(Clock::left).transpose()?;
@@ -579,7 +490,7 @@ impl Check {
 
     pub(crate) fn hold(&self, held: Held, entry: &mut QueueEntry) -> (&'static str, serde_json::Value) {
         let runner = self.runner.name;
-        let (waiting, kind, data) = match held {
+        let (waiting, kind, mut data) = match held {
             Held::Stopped => (
                 "checks stopped with drover, starting over".into(),
                 "checks-stopped",
@@ -588,14 +499,8 @@ impl Check {
             Held::Outdated(now) => ("the PR changed during its check".into(), STALE, self.stale(&now)),
             Held::NotRun(why) => {
                 let now = Store::now_ts();
-                let skips = &mut entry.workflow.runner_skips;
-                skips.retain(|s| s.head == self.head && s.until > now && s.runner != runner);
-                skips.push(RunnerSkip {
-                    runner,
-                    head: self.head.clone(),
-                    until: now.saturating_add(SKIP_SECS),
-                    why: why.clone(),
-                });
+                let skip = RunnerSkip::new(runner, &self.head, now.saturating_add(SKIP_SECS), why.clone());
+                skip.note(&mut entry.workflow.runner_skips, now);
                 (
                     format!("{FELL_BACK}{}` could not finish: {why}", runner.as_str()),
                     "checks-fallback",
@@ -610,7 +515,6 @@ impl Check {
         };
         entry.waiting = Some(self.retry_wait(waiting));
         entry.updated_at = Store::now_ts();
-        let mut data = data;
         if let Some(map) = data.as_object_mut() {
             map.insert("pr".into(), json!(self.pr));
             map.insert("head_sha".into(), json!(self.head));
@@ -762,6 +666,7 @@ impl Check {
         e.head_sha = Some(self.head.clone());
         e.stage = IssueStage::Checking;
         e.waiting = Some(RUNNING.into());
+        e.workflow.slot_wait = None;
         e.updated_at = Store::now_ts();
         ensure!(
             store.with(|s| s.queue_save_drive_expected(e, expected))?,

@@ -1,5 +1,5 @@
 use crate::ask_images::{self, DESIGN_IMAGES_DIR};
-use crate::check_runner::{Need, Offers, Pick};
+use crate::check_runner::{Need, Offers, Pick, WORKER_WAIT};
 use crate::cloud::{self, CloudPrompt, Miss};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, PendingDriveAsk, SpawnClaim, Store, StoreAccess};
@@ -3299,6 +3299,7 @@ pub fn drive_repo_with_context(
                 }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
+                machines::drop_ended_choices(store, entry, &turn.offers, &head_sha)?;
                 if turn.background && !turn.retry_pass && checks::is_errored(entry) {
                     turn.retry_checks.push_back(entry.issue);
                     continue;
@@ -3310,19 +3311,18 @@ pub fn drive_repo_with_context(
                 let finishing = matched_pr
                     .as_ref()
                     .is_some_and(|pr| checks::finishes(entry, &head_sha, &cfg.integration, &pr.body));
-                if cfg.check_cmd.is_some() && turn.offers.all_busy(finishing) {
-                    let reason = turn.offers.wait_reason(finishing);
-                    checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                let need = RepoConventions::configured_check_cmd(cfg.check_cmd.as_deref()).map(|command| Need {
+                    head: &head_sha,
+                    plain_gate: checks::plain_gate(cfg, command),
+                    finishing,
+                    heavy_full: false,
+                });
+                if let Some(need) = need.filter(|n| turn.offers.all_busy(entry, n, Store::now_ts())) {
+                    checks::wait_for_slot(store, entry, &expected_pr, (&turn.offers, &need), &heavy_tracker)?;
                     continue;
                 }
                 if turn.batching && batch_ctx.holds_worker()? {
-                    checks::wait(
-                        store,
-                        entry,
-                        &expected_pr,
-                        crate::check_runner::WORKER_WAIT,
-                        &heavy_tracker,
-                    )?;
+                    checks::wait(store, entry, &expected_pr, WORKER_WAIT, &heavy_tracker)?;
                     continue;
                 }
                 let batch_limit = cfg
@@ -3403,7 +3403,7 @@ pub fn drive_repo_with_context(
                     continue;
                 };
                 let base_check_cmd = pr_body::gate_command(cfg, base_check_cmd);
-                let plain_gate = base_check_cmd == crate::needs::gatekeeper_check_cmd();
+                let plain_gate = checks::plain_gate(cfg, &base_check_cmd);
                 let finishing = finishing && plain_gate;
                 if !plain_gate {
                     entry.workflow.remote_pass = None;
@@ -3414,11 +3414,10 @@ pub fn drive_repo_with_context(
                     finishing,
                     heavy_full: heavy.as_deref().is_some_and(|slots| !slots.can_run_check()),
                 };
-                let runner = match turn.offers.pick(entry, &need, Store::now_ts()) {
+                let runner = match turn.offers.pick(entry, &need, (cfg, &cwd), Store::now_ts()) {
                     Pick::Run(runner) => runner,
                     Pick::Busy => {
-                        let reason = turn.offers.wait_reason(finishing);
-                        checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
+                        checks::wait_for_slot(store, entry, &expected_pr, (&turn.offers, &need), &heavy_tracker)?;
                         continue;
                     }
                     Pick::HeavyFull => {
@@ -3434,11 +3433,7 @@ pub fn drive_repo_with_context(
                 let mut slots = heavy.as_deref_mut().filter(|_| runner.is_local());
                 if slots.is_some() {
                     if let Some(reason) = disk_wait() {
-                        if !checks::is_errored(entry) && entry.waiting.as_ref() != Some(&reason) {
-                            entry.waiting = Some(reason);
-                            entry.updated_at = Store::now_ts();
-                            store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
-                        }
+                        checks::wait_for_disk(store, entry, &expected_pr, &reason)?;
                         continue;
                     }
                 }
@@ -3508,17 +3503,24 @@ pub fn drive_repo_with_context(
                     retry: checks::is_errored(entry) || entry.workflow.failed_own_check(pr),
                     runner,
                 };
+                check.reserve(store, &expected_pr)?;
                 if turn.background {
-                    check.reserve(store, &expected_pr)?;
                     turn.request = Some(checks::Work::Pr(Box::new(check)));
                     report.actions.push(format!(
                         "{repo_name}#{}: queued checks for PR #{pr_number}",
                         entry.issue
                     ));
                 } else {
-                    match check.run_inline(turn.slots.as_ref(), cfg, store, worktrees, actor)? {
+                    entry.clone_from(&check.entry);
+                    let expected_pr = ExpectedPrState::from_entry(entry);
+                    let marker = check.marker();
+                    let failed = |err: &anyhow::Error| marker.note(cfg, store, err);
+                    let ran = check.run_inline(turn.slots.as_ref(), cfg, store, worktrees, actor);
+                    match ran.inspect_err(failed)? {
                         checks::Ran::Done(result) => {
-                            check.publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)?;
+                            check
+                                .publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)
+                                .inspect_err(failed)?;
                         }
                         checks::Ran::NoCapacity => {
                             entry.waiting = Some(check.capacity_wait());
@@ -4127,6 +4129,7 @@ pub mod claim;
 mod fix_check;
 mod landing;
 mod lane_push;
+pub mod machines;
 mod merge_turn;
 mod pr_body;
 use drover_runners::remote;
@@ -4145,5 +4148,7 @@ pub(crate) fn auto_adopt_candidates<'a>(
     auto_adopt_candidates_trusted(entry, cfg, prs, entries, &[])
 }
 
+#[cfg(test)]
+mod base_tests;
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,7 @@ use crate::check_runner::Offers;
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
 use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
-use crate::drive::{drive_repo_with_context, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
+use crate::drive::{drive_repo_with_context, machines, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
 use crate::host::{build_host, civil_date, RepoHost};
@@ -12,8 +12,8 @@ use crate::liveness::{rotation_order, LaneAccounts};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::{
     AccountInfo, AccountSummary, AgentKeyInfo, AskRecord, BundleLink, DashboardStats, EventRecord, ExternalPrInfo,
-    FleetIssue, HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus,
-    SelfUpdateStatus, SharedSlice, StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
+    FleetIssue, HostIssue, HostPr, IssueStage, LandHold, LaneInfo, QueueEntry, RecentDoneItem, RepoStatus, SharedSlice,
+    StatusSnapshot, DEFAULT_DONE_HOURS, FLEET_SCOPE,
 };
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::records::apns::Warning;
@@ -22,6 +22,7 @@ use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
+use drover_base::status_json::StatusJson;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -117,6 +118,7 @@ struct StatusProjection {
     recent_events: SharedSlice<EventRecord>,
     recent_done: SharedSlice<RecentDoneItem>,
     active_accounts: BTreeMap<String, String>,
+    open_prs: Arc<machines::OpenPrs>,
 }
 
 enum ProjectionDelta {
@@ -151,18 +153,6 @@ impl ProjectionDelta {
             Self::AppendEvent(_) | Self::QueueRemoved { .. } | Self::AskCreated { .. } => None,
         }
     }
-}
-
-struct CachedStatusJson {
-    proj_gen: u64,
-    done_hours: u64,
-    now: i64,
-    heavy: HeavySlots,
-    active_lanes: Vec<LaneInfo>,
-    accounts: Vec<AccountSummary>,
-    self_update: Option<SelfUpdateStatus>,
-    bytes: Arc<[u8]>,
-    tail_offset: Option<usize>,
 }
 
 fn build_fleet_issue(
@@ -327,7 +317,7 @@ pub struct DroverService {
     status_projection: Mutex<Option<Arc<StatusProjection>>>,
     projection_gen: AtomicU64,
     projection_rebuilds: AtomicU64,
-    status_json_cache: Mutex<Option<CachedStatusJson>>,
+    status_json_cache: Mutex<Option<(u64, u64, StatusJson)>>,
     cached_vapid_key: RwLock<Option<String>>,
     push_transport: Arc<dyn PushTransport>,
     push_inline: bool,
@@ -338,7 +328,7 @@ pub struct DroverService {
     heavy_bypass_told: AtomicBool,
     ci: Arc<crate::drive::slot::Slot>,
     update: Mutex<update::Phase>,
-    runner_error: Mutex<Option<String>>,
+    runners: pause::RunnerSettings,
     kick_hook: RwLock<Option<KickHook>>,
     ratchet_run_lock: Mutex<()>,
     ratchet_lock: Option<PathBuf>,
@@ -475,7 +465,7 @@ impl DroverService {
             heavy_bypass_told: AtomicBool::new(false),
             ci: Arc::new(ci),
             update: Mutex::default(),
-            runner_error: Mutex::default(),
+            runners: pause::RunnerSettings::default(),
             kick_hook: RwLock::new(None),
             ratchet_run_lock: Mutex::new(()),
             ratchet_lock,
@@ -621,52 +611,19 @@ impl DroverService {
     }
 
     pub fn status_json_with_done_hours(&self, done_hours: u64) -> Result<Arc<[u8]>> {
-        let (proj_gen, snap) = self.status_with_projection(done_hours)?;
+        let (proj_gen, mut snap) = self.status_with_projection(done_hours)?;
         let Some(proj_gen) = proj_gen else {
             return Ok(Arc::from(serde_json::to_vec(&snap)?));
         };
-        {
-            let mut guard = self.status_json_cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(cached) = guard.as_mut() {
-                if cached.proj_gen == proj_gen
-                    && cached.done_hours == done_hours
-                    && cached.heavy == snap.heavy
-                    && cached.active_lanes == snap.active_lanes
-                    && cached.accounts == snap.accounts
-                    && cached.self_update == snap.self_update
-                {
-                    if cached.now == snap.now {
-                        return Ok(Arc::clone(&cached.bytes));
-                    }
-                    if let Some(tail) = cached.tail_offset.and_then(|off| cached.bytes.get(off..)) {
-                        let prefix = format!("{{\"now\":{}", snap.now);
-                        let mut out = Vec::with_capacity(prefix.len().saturating_add(tail.len()));
-                        out.extend_from_slice(prefix.as_bytes());
-                        out.extend_from_slice(tail);
-                        let bytes: Arc<[u8]> = Arc::from(out);
-                        cached.now = snap.now;
-                        cached.tail_offset = Some(prefix.len());
-                        cached.bytes = Arc::clone(&bytes);
-                        return Ok(bytes);
-                    }
-                }
+        let cache = || self.status_json_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, _, cached)) = cache().as_mut().filter(|c| (c.0, c.1) == (proj_gen, done_hours)) {
+            if let Some(bytes) = cached.reuse(&mut snap) {
+                return Ok(bytes);
             }
         }
-        let encoded = serde_json::to_vec(&snap)?;
-        let tail_offset = json_tail_offset(&encoded, snap.now);
-        let bytes: Arc<[u8]> = Arc::from(encoded);
-        let entry = CachedStatusJson {
-            proj_gen,
-            done_hours,
-            now: snap.now,
-            heavy: snap.heavy,
-            active_lanes: snap.active_lanes,
-            accounts: snap.accounts,
-            self_update: snap.self_update,
-            bytes: Arc::clone(&bytes),
-            tail_offset,
-        };
-        *self.status_json_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(entry);
+        let encoded = StatusJson::new(snap)?;
+        let bytes = encoded.bytes();
+        *cache() = Some((proj_gen, done_hours, encoded));
         Ok(bytes)
     }
 
@@ -971,7 +928,7 @@ impl DroverService {
         let (cfg_all, configured_providers, config_gen) = self.read_cfg_with_gen()?;
         let listed_accounts = self.list_accounts_with_providers(&configured_providers);
         let open_prs_fetch = self.fetch_active_open_prs(&cfg_all, config_gen);
-        let (cached_gen, mut snapshot) = self.with_read_store(|store| {
+        let (cached_gen, mut snapshot, open_prs) = self.with_read_store(|store| {
             let store_version = store.state_version()?;
             let now = Store::now_ts();
             if let OpenPrsFetch::CachedHit { gen } = &open_prs_fetch {
@@ -983,7 +940,7 @@ impl DroverService {
                 };
                 if let Some(proj) = self.cached_status_projection(expected, now) {
                     let snap = snapshot_from_projection(store, &cfg_all, &proj, active_lanes, listed_accounts, now)?;
-                    return Ok((Some(proj.gen), snap));
+                    return Ok((Some(proj.gen), snap, Arc::clone(&proj.open_prs)));
                 }
             }
             let is_separate_reader =
@@ -1002,7 +959,8 @@ impl DroverService {
                 done_hours,
             };
             let proj_gen = self.next_projection_gen();
-            let proj = build_status_projection(store, &cfg_all, &open_prs_by_repo, key, proj_gen, now)?;
+            let open_prs = Arc::new(open_prs_by_repo);
+            let proj = build_status_projection(store, &cfg_all, &open_prs, key, proj_gen, now)?;
             self.projection_rebuilds.fetch_add(1, Ordering::Relaxed);
             let snap = snapshot_from_projection(store, &cfg_all, &proj, active_lanes, listed_accounts, now)?;
             let post_store_version = store.state_version()?;
@@ -1011,14 +969,12 @@ impl DroverService {
             } else {
                 None
             };
-            Ok((cached_gen, snap))
+            Ok((cached_gen, snap, open_prs))
         })?;
         snapshot.heavy.refresh_commands(&cfg_all)?;
-        snapshot.heavy_in_flight = snapshot.heavy.active;
-        for active in self.ci.current().unwrap_or_default() {
-            active.account(&mut snapshot.heavy);
-            snapshot.heavy_in_flight = snapshot.heavy.active;
-        }
+        let checks = self.ci.readable();
+        let running = self.with_read_store(|s| machines::Running::load(s, checks, open_prs))?;
+        machines::show(&mut snapshot, &cfg_all, &running, self.checks_held().as_deref());
         snapshot.self_update = self.self_update_status();
         Ok((cached_gen, snapshot))
     }
@@ -2152,7 +2108,7 @@ impl DroverService {
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
         let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
-        let mut active = self.ci.accounted(&mut budget.heavy)?;
+        let mut active = (self.ci).accounted(&mut budget.heavy, daemon.map(|_| &*cfg_all.work_dir))?;
         let mut turns = build_drive_turns(&cfg_all, repo, kicked, &schedule, &budget);
         let mut reports = Vec::with_capacity(turns.len());
         let mut checks = VecDeque::new();
@@ -2171,7 +2127,7 @@ impl DroverService {
             }
             turn.background = daemon.is_some();
             let running: Vec<_> = active.iter().map(|c| c.runner).collect();
-            turn.offers = Offers::new(&cfg_all, name, cfg, &running).held(self.checks_held());
+            turn.offers = Offers::new(&cfg_all, name, cfg, &running).held(self.ci.hold(self.checks_held(), name, cfg));
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
             turn.cloud = cfg_all.cloud.allows(name);
@@ -4109,16 +4065,6 @@ fn enrich_lanes_with_queue(store: &Store, lanes: &mut [LaneInfo], queue: &[Queue
     Ok(())
 }
 
-pub(crate) fn json_tail_offset(bytes: &[u8], now: i64) -> Option<usize> {
-    let prefix = format!("{{\"now\":{now}");
-    let prefix_bytes = prefix.as_bytes();
-    if bytes.starts_with(prefix_bytes) && bytes.get(prefix_bytes.len()) == Some(&b',') {
-        Some(prefix_bytes.len())
-    } else {
-        None
-    }
-}
-
 fn prepend_recent_events(
     existing: &SharedSlice<EventRecord>,
     added: &[EventRecord],
@@ -4411,13 +4357,14 @@ fn apply_delta_to_projection(
         recent_events: slices.recent_events,
         recent_done: proj.recent_done.clone(),
         active_accounts: proj.active_accounts.clone(),
+        open_prs: Arc::clone(&proj.open_prs),
     })
 }
 
 fn build_status_projection(
     store: &Store,
     cfg_all: &Config,
-    open_prs_by_repo: &HashMap<String, Arc<[HostPr]>>,
+    open_prs: &Arc<machines::OpenPrs>,
     key: StatusProjectionKey,
     proj_gen: u64,
     now: i64,
@@ -4427,7 +4374,7 @@ fn build_status_projection(
     let recent_done = store.recent_done_at(None, key.done_hours, now)?;
     let mut all_queue = store.queue_list(None, false)?;
     store.show_bundles(None, &mut all_queue)?;
-    let repos = build_repo_statuses(cfg_all, &mut all_queue, open_prs_by_repo, &all_asks);
+    let repos = build_repo_statuses(cfg_all, &mut all_queue, open_prs, &all_asks);
     let active_accounts = store.all_active_accounts()?;
     let window_secs = i64::try_from(key.done_hours).unwrap_or(i64::MAX).saturating_mul(3600);
     let recent_done_valid_until = recent_done
@@ -4447,6 +4394,7 @@ fn build_status_projection(
         recent_events: SharedSlice::from(recent_events),
         recent_done: SharedSlice::from(recent_done),
         active_accounts,
+        open_prs: Arc::clone(open_prs),
     })
 }
 
@@ -4472,6 +4420,7 @@ fn snapshot_from_projection(
         repos: proj.repos.clone(),
         queue_items: proj.queue_items.clone(),
         active_lanes,
+        check_slots: Vec::new(),
         open_asks: proj.open_asks.clone(),
         recent_events: proj.recent_events.clone(),
         recent_done: proj.recent_done.clone(),

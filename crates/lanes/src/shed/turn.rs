@@ -144,7 +144,7 @@ mod tests {
     use anyhow::Result;
     use serde_json::{json, Value};
     use shed_client::fake::Server;
-    use shed_client::proto::{EventKind, Phase};
+    use shed_client::proto::{EventKind, Method, Phase};
 
     fn turn_error(flow: &str, ended: Option<u64>, reported: &Value) -> Result<(String, Option<String>)> {
         let lane = lane_from_shed(flow, ended, reported)?;
@@ -181,7 +181,7 @@ mod tests {
         })
         .collect();
         server.answer(
-            shed_client::proto::Method::Read,
+            Method::Read,
             json!({"text": "", "events": events, "cursor": {"seq": 12, "screen": 0}}),
         );
         assert_eq!(
@@ -194,6 +194,30 @@ mod tests {
         );
         let asked = server.seen().into_iter().next_back().map(|(_, params)| params);
         assert_eq!(asked.and_then(|p| p.get("events").cloned()), Some(json!(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn bug_435_a_steered_message_or_a_question_does_not_hide_what_the_agent_wrote() -> Result<()> {
+        let server = Server::start()?;
+        server.answer(
+            Method::Read,
+            json!({"text": "", "cursor": {"seq": 10, "screen": 0}, "events": [
+                {"seq": 1, "event": "turn", "prompt": "answer it"},
+                {"seq": 2, "event": "text", "text": "Looking."},
+                {"seq": 3, "event": "tool_call", "id": "a", "title": "run", "status": "completed"},
+                {"seq": 4, "event": "steer", "prompt": "check the docs too", "id": "m1", "outcome": "joined"},
+                {"seq": 5, "event": "steer", "prompt": "and this", "outcome": "failed", "reason": "the turn ended"},
+                {"seq": 6, "event": "question", "id": "q1", "message": "Which one?", "fields": []},
+                {"seq": 7, "event": "question_closed", "id": "q1", "outcome": "accept", "fields": ["pick"]},
+                {"seq": 8, "event": "text", "text": "## Spike findings\n### Answer\nYes."},
+                {"seq": 9, "event": "reply", "text": "Looking.## Spike findings\n### Answer\nYes.", "stop_reason": "end_turn"},
+            ]}),
+        );
+        assert_eq!(
+            ShedRunner::beside(&server).lane_messages("drv-demo-1-spike")?,
+            ["Looking.", "## Spike findings\n### Answer\nYes."]
+        );
         Ok(())
     }
 

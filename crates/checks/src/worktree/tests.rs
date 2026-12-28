@@ -1,13 +1,15 @@
 use super::{run_check_command, run_shell_command, Bounds};
 use crate::scratch::ScratchDir;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use drover_lanes::test_support::script;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+mod bare;
 mod checkout;
+mod leases;
 mod merge;
 mod resolve;
 
@@ -134,5 +136,64 @@ fn check_scratch_stays_free_for_the_check() -> Result<()> {
     let (ok, out) = run_check_command(&owner, cmd, &env)?;
     assert!(ok, "{out}");
     assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["cache", "cache"]);
+    Ok(())
+}
+
+#[test]
+fn every_check_leads_the_process_group_that_its_record_names() -> Result<()> {
+    use super::manager::{GitWorktreeManager, WorktreeManager};
+    let owner = ScratchDir::new("own-group")?;
+    fs::create_dir(owner.join(".git"))?;
+    let trees = GitWorktreeManager {
+        work_dir: owner.to_path_buf(),
+    };
+    let cmd = "echo $$; ps -o pgid= -p $$; awk '{ print $1 }' .git/drover-checks/*/record | head -n 1";
+    let env = Env::new();
+    let minute = Bounds::within(Some(std::time::Duration::from_secs(60)));
+    let watched = Bounds {
+        stop: Some(&|| false),
+        ..Bounds::default()
+    };
+    let tree = trees.batch_tree().context("no batch tree")?;
+    for (how, out) in [
+        ("manual", trees.run_checks(&owner, cmd, &env)?.1),
+        (
+            "local",
+            (trees.run_checks_limited(&owner, cmd, &env, None, &Bounds::default())?).1,
+        ),
+        ("limited", trees.run_checks_limited(&owner, cmd, &env, None, &minute)?.1),
+        (
+            "watched",
+            trees.run_checks_limited(&owner, cmd, &env, None, &watched)?.1,
+        ),
+        ("batch", tree.check(&owner, cmd, &env, None, None)?.tail),
+    ] {
+        let seen: Vec<_> = out.split_whitespace().collect();
+        let [shell, group, recorded] = seen[..] else {
+            anyhow::bail!("{how}: {out}")
+        };
+        assert_eq!((group, recorded), (shell, shell), "{how}");
+        assert_eq!(fs::read_dir(owner.join(".git/drover-checks"))?.count(), 0, "{how}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_check_without_a_limit_leaves_no_worker_behind_that_holds_its_lease() -> Result<()> {
+    let dir = ScratchDir::new("unlimited-worker")?;
+    fs::create_dir(dir.join(".git"))?;
+    let path = dir.join("lease");
+    let lease = crate::lockfile::open(&path)?;
+    lease.lock()?;
+    let work = "touch ready; i=0; while [ $i -lt 200 ]; do i=$((i+1)); sleep 0.1; done";
+    let cmd = format!("({work}) >/dev/null 2>&1 & while ! [ -e ready ]; do sleep 0.05; done; echo passed");
+    let bounds = Bounds::default();
+    let (ok, out) = super::run_check_command_leased(&dir, &cmd, &Env::new(), Some(&lease), &bounds)?;
+    drop(lease);
+    assert!(ok && out.contains("passed"), "{out}");
+    crate::lockfile::open(&path)?
+        .try_lock()
+        .context("the worker still holds the lease")?;
+    assert_eq!(fs::read_dir(dir.join(".git/drover-checks"))?.count(), 0);
     Ok(())
 }

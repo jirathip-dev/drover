@@ -1,6 +1,7 @@
 mod claim;
 pub mod events;
 mod lane;
+mod machines;
 mod merge;
 pub mod notes;
 mod remote_check;
@@ -214,6 +215,7 @@ impl IssueStage {
 }
 
 pub use lane::LaneInfo;
+pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
 pub use merge::{MergeRetry, MergeTurn};
 pub use remote_check::{RemotePass, RunnerSkip};
 
@@ -304,6 +306,9 @@ pub struct QueueEntry {
     /// Why this reviewed PR takes its own check while its repo batches. Filled in status only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_alone: Option<ChecksAlone>,
+    /// The check that runs for this PR or its batch. Filled in status only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckRun>,
     /// The issues this bundle holds. Filled in status and queue listings only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<BundleLink>,
@@ -430,9 +435,14 @@ pub struct WorkflowState {
     pub body_gate: Option<BodyGate>,
     /// Check runners that could not finish this head's check, each left out until its time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "check_skips", alias = "runner_skips")]
     pub runner_skips: Vec<RunnerSkip>,
+    /// What the check of this PR needs from a runner, while it waits because the slots it may use were full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_wait: Option<SlotNeed>,
     /// A remote check that passed at this head and still needs the gates only this host can run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "check_pass", alias = "remote_pass")]
     pub remote_pass: Option<RemotePass>,
     /// Pre-impl stages (`design`, `architect`) already run for this issue.
     #[serde(default)]
@@ -583,11 +593,6 @@ impl WorkflowState {
                 ..t
             }
         });
-    }
-
-    pub fn forget_runners(&mut self) {
-        self.runner_skips.clear();
-        self.remote_pass = None;
     }
 
     pub fn merge_landed(&mut self) {
@@ -969,7 +974,7 @@ impl<T> AsRef<[T]> for SharedSlice<T> {
 
 impl<T: PartialEq> PartialEq for SharedSlice<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.as_ref() == other.0.as_ref()
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_ref() == other.0.as_ref()
     }
 }
 
@@ -1031,6 +1036,9 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub queue_items: SharedSlice<QueueEntry>,
     pub active_lanes: Vec<LaneInfo>,
+    /// The check slots of each machine, this host first.
+    #[serde(default)]
+    pub check_slots: Vec<CheckSlots>,
     pub open_asks: SharedSlice<AskRecord>,
     pub recent_events: SharedSlice<EventRecord>,
     /// Issues merged within the requested window (`done_hours`, default 24h), newest first.
@@ -1068,16 +1076,6 @@ pub struct SelfUpdateStatus {
     /// The checks that still run in the server, while `waiting` or `installing`.
     pub checks: Vec<RunningCheck>,
     pub detail: Option<String>,
-}
-
-/// One check that runs in the server. A batch names its first issue and has no `pr`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunningCheck {
-    pub repo: String,
-    pub issue: u64,
-    pub pr: Option<u64>,
-    pub head_sha: String,
-    pub runner: crate::config::runners::RunnerName,
 }
 
 #[derive(Deserialize)]

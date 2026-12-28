@@ -55,8 +55,10 @@ again, and a change of the PR ends that wait. Under the lock it reads the PR fro
 checks its branch, commit and body and the queue state.
 A changed input produces `checks-stale` and a fresh pass. A command
 failure still goes through the normal fix and review process. On `checks-error`, inspect the event for
-an infrastructure error. The reservation is released and the next periodic pass can retry. Graceful
-shutdown drains the current worker and stops a running
+an infrastructure error. One cause is a missing `origin/<integration>` in Drover's clone: a check fetches it once before
+it runs, before it sends the commit to another machine and before its ratchet part, within the runner's time limit. When
+that does not bring it back in time, it gives `checks-error` instead of a failed check or a skipped runner. The
+reservation is released and the next periodic pass can retry. Graceful shutdown drains the current worker and stops a running
 [`resolve_cmd`](configuration.md#conflicts-in-generated-files). After a hard stop, check for surviving build processes
 before restarting.
 

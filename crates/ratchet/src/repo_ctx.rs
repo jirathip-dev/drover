@@ -58,10 +58,15 @@ impl RepoConventions {
         out
     }
 
+    /// The `check_cmd` setting, when it is not blank.
+    pub fn configured_check_cmd(configured: Option<&str>) -> Option<&str> {
+        configured.filter(|s| !s.trim().is_empty())
+    }
+
     /// Resolve the check command for a worktree: explicit config wins, otherwise `./.gatekeeper/run check` or `gatekeeper check`.
     #[must_use]
     pub fn resolve_check_cmd(&self, configured: Option<&str>, worktree: &Path) -> Option<String> {
-        if let Some(c) = configured.filter(|s| !s.trim().is_empty()) {
+        if let Some(c) = Self::configured_check_cmd(configured) {
             return Some(c.to_string());
         }
         if worktree.join(needs::path(Need::GatekeeperRun)).exists() {

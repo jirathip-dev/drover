@@ -69,7 +69,7 @@ pub fn git_until(
     cfg: &RepoConfig,
     args: &[&str],
     cwd: &Path,
-    limit: Duration,
+    limit: impl Into<crate::process::Limit>,
     stop: &dyn Fn() -> bool,
 ) -> Result<String> {
     let run = |cmd: &mut Command| crate::process::run_until(cmd, limit, Stdio::null(), stop);

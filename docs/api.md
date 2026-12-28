@@ -101,6 +101,35 @@ something to say about an update. Otherwise the field is left out.
 
 `drover status` reads the database and not the server, so it does not show this field.
 
+## Where lanes and checks run
+
+`GET /api/v1/status` and the MCP tool `drover_status` name the machine of each running lane and check, and count the
+check slots of each machine:
+
+```json
+{
+  "active_lanes": [{ "runs_on": { "place": "host", "name": "Host" } }],
+  "queue_items": [{ "check": { "runs_on": { "place": "cloud", "name": "Nimbus" }, "since": 1798074063 } }],
+  "check_slots": [
+    { "runs_on": { "place": "host", "name": "Host" }, "active": 2, "max": 3, "waiting": 4 },
+    { "runs_on": { "place": "cloud", "name": "Nimbus" }, "active": 1, "max": 3, "waiting": 0 }
+  ]
+}
+```
+
+- `place` is `host` (the machine Drover runs on) or `cloud` (any other). `name` is text to show, from `label` in the
+  [check runner](configuration.md#check-runners) or [cloud lane](configuration.md#cloud-lanes) settings. Do not branch on it.
+- `runs_on` of a lane is there only while the lane is live.
+- `check` is there only while a check of this pull request at this commit runs. Each pull request of a batch has the
+  check of its batch, until it gets a new commit or another pull request takes its place. A new commit that the host
+  reports counts at once, before the next drive, while the old check keeps its slot until it ends. `since` is when it
+  started, and is left out for a check that an older Drover started.
+- `check_slots` has this host first, then each check runner that is on. `max` is `0` for a runner that was turned off
+  while its last check still runs. `active` includes the checks of a manual drive. A pull request counts as `waiting`
+  only while all slots it may use are full, also while it shows the error of its last check. It counts once, at the first
+  runner it may use: one that could not finish this commit, or cannot run the repo's check command, is left out. A batch
+  counts once. A draft, or a pull request that only lets a batch go first, does not count.
+
 ## Where a lane runs
 
 A lane on a throwaway cloud VM has `"cloud": true` in `GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool

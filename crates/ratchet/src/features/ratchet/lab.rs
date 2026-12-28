@@ -1,6 +1,7 @@
 use super::check::Lab;
 use super::measure::{self, NetworkAb, Runner};
 use super::recipe::{self, Metric, Network, Resolved, Tree};
+use crate::process::running::{Running, RECORD};
 use crate::process::{is_timeout, Stop};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
@@ -47,9 +48,11 @@ impl ShellRunner {
                 return ran.map_err(|e| past_budget(e, cmd, budget));
             }
         }
-        let (stdin, script) = crate::heavy::commands::leased_shell(cmd, self.lease.as_ref())?;
+        let (stdin, script) = crate::heavy::commands::leased_shell(&format!("{RECORD}{cmd}"), self.lease.as_ref())?;
+        let running = Running::begin(cwd)?;
         let mut command = Command::new("sh");
-        command.args(["-c", &script]).current_dir(cwd).envs(env.iter().copied());
+        command.args(["-c", &script]).current_dir(cwd);
+        command.envs(env.iter().copied()).envs(running.record());
         if let Some(ref bugs) = self.fixed_bugs {
             command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
         }
@@ -61,6 +64,7 @@ impl ShellRunner {
                 e.context(format!("running measure `{cmd}` in {}", cwd.display()))
             }
         })?;
+        running.started(&out)?;
         if !out.status.success() {
             bail!("measure `{cmd}` failed ({})", out.status);
         }

@@ -1,7 +1,7 @@
-use super::{green_pr, sample_entry};
 use crate::db::is_round_grant_answer;
 use crate::flow::{decide, FlowAction, IssueFacts, PreImplStage};
 use crate::model::{is_park_answer, CheckState, IssueStage, SpikeDecision, SpikeState, StageVerdict, UpdateConflict};
+use crate::test_support::{green_pr, sample_entry};
 use crate::workflow::{rewrite, step, Step, MOVES, STAGES};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashSet};

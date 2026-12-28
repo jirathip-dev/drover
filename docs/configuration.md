@@ -120,20 +120,48 @@ it. This setting never moves agent lanes; see [cloud lanes](#cloud-lanes). Remot
 [check_runner.local]                # optional; this host, always on
 max_running = 1                     # checks at once, 1 to 16; default 1
 timeout_secs = 7200                 # one run of a check; a repeat gets its own; default: no limit
+label = "Host"                      # the machine's name in apps and status; default "Host", others: the runner's name
 
 [check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
 enabled = true                      # default false
 repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
 max_running = 3                     # default 1
-timeout_secs = 3600                 # one run; default 3600; includes the wait for a new VM
+timeout_secs = 3600                 # one run; default 3600; a wait for a machine can add as much again
 tag = "linux"                       # or "macos"
-# bin = "~/.local/bin/runners"      # default: `runners` on PATH
+label = "Nimbus"                    # default: the runner's name, here "runners"
+# bin = "~/.local/bin/runners"      # default: `runners` on PATH; else a full path or from `~/`
+
+[check_runner.nimbus]               # a runner of your own: any name of a-z, 0-9 and -, up to 24 characters
+enabled = true                      # default false
+repos = ["my-repo"]                 # as above, and so are max_running, timeout_secs and label
+max_running = 5
+bin = "~/bin/nimbus-check"          # needed: your adapter, as a full path or from `~/`
 
 [repo.my-repo]
-check_runners = ["runners", "local"]   # first choice first; default ["local"]
+check_runners = ["nimbus", "local"]    # first choice first; default ["local"]
 ```
 
-**Move a repo** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
+**A runner of your own** is a small program, the adapter, that runs one command on a machine elsewhere and brings the
+report back. Drover knows nothing about the provider. The [contract](architecture/check-runners.md#the-adapter-contract)
+has two calls. Drover first asks `fits` if the commit belongs there, before the check takes one of the runner's slots.
+The adapter can keep it on this host, for example because most of its results are already saved here. The check then takes
+a local slot, or waits for one, and goes to no other runner in the list. `skipped` in the `checks-started` event says
+why. The choice counts for that commit, for up to a day, while the list has both that runner and `local` and the runner
+is on. A list without `local` skips this question. If you remove `local` while such a check waits, the runner gets it.
+
+Each runner has its own slots. A check on another machine takes no local slot, no [heavy build slot](#heavy-build-slots)
+and, with `heavy_commands`, no command slot. When it falls back to this host, it waits for all of those first, so an
+outage never starts more local checks than `[check_runner.local] max_running` allows.
+
+**Stopping and waiting.** A check that passes its time limit is asked to stop (`SIGTERM` to it and everything it
+started) and is killed 30 seconds later. The same happens to a check that a crashed or killed Drover left running,
+before a new one starts in that folder. If something of a check is still there after the kill, its result does not count.
+While Drover can not make sure that none is left, the checks of that repo wait with the reason, and each drive looks
+again. This needs `ps` on the `PATH` of Drover. A command or adapter that waits for a machine can create the file named in
+`DROVER_CHECK_WAITING` and remove it when the work begins. The time limit stands still meanwhile, for at most
+`timeout_secs` in one run, so a long wait does not use up the time for the check. All commands of a run share that.
+
+**Move a repo, or move it back,** by editing its `check_runners` list and saving the file. The next drive reads it, with no restart and no
 commit to the repo. A check that is already running stays where it is, and its result counts. To move the repo back,
 use `["local"]` or remove the line. A `check-runners` event confirms the change. If the file has a mistake, Drover keeps
 the settings it had and records `check-runners-invalid` once. Until the mistake is fixed, pausing or resuming a repo is
@@ -176,7 +204,8 @@ pass also counts for one PR body only. If the body changes before the local part
 **What is sent.** The PR's commits, the integration branch with its history, and the PR body. No other branch is sent.
 
 **What stays here.** `core/hygiene` runs on this host before anything is sent, and a failure ends the check there. The
-private names and the `[repo.<name>.env]` variables are never sent. A private name in the PR body, or in any commit on
+private names are never sent, and an adapter does not get them. It does get the `[repo.<name>.env]` variables, as its own
+settings on this host, and must not send them. A private name in the PR body, or in any commit on
 the PR branch, keeps the check here, even if a later commit removed it. Squash those commits to use the remote runner.
 The integration branch's own history is not scanned. Gates that need macOS, and
 ratchet measuring, run on the local worker after the remote gates pass, even if `local` is not in the list. The
@@ -184,13 +213,12 @@ ratchet measuring, run on the local worker after the remote gates pass, even if 
 
 A manual `drover drive` waits for the check it starts, remote or not. If you interrupt it, a remote run keeps its slot
 until it ends, and only then can the check start again. The daemon does not wait. Stopping the daemon ends its
-remote checks, and the next start begins them again. `github` and `azure` are reserved names that the config refuses for
-now. The reasons behind this design are in [the decision record](architecture/check-runners.md).
+remote checks, and the next start begins them again. The reasons behind this design are in [the decision record](architecture/check-runners.md).
 
 ## Cloud lanes
 
 An impl lane can run its agent on a throwaway cloud VM instead of this host. [Shed](https://github.com/jirathip-dev/shed)
-(0.4.0 or later) makes the VM, signs the agent in without putting a login on it, copies the commits back into the issue's
+(0.5.0 or later) makes the VM, signs the agent in without putting a login on it, copies the commits back into the issue's
 worktree and deletes the VM. Drover only decides which lanes may go. It ships off, and turning it on is the owner's
 decision.
 
@@ -199,6 +227,7 @@ decision.
 enabled = true                # default false
 repos = ["my-repo"]           # repos whose code may go to a cloud VM; every other repo's lanes stay here
 vm_ttl_mins = 120             # default 120; keep it equal to ttl_mins in Shed's own [cloud]
+label = "Nimbus"              # the machine's name in apps and status, 1 to 40 characters; default "Cloud"
 ```
 
 Restart Drover after a change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of
@@ -262,11 +291,11 @@ removes the lane:
 - **Only uncommitted work was lost** after the agent ended its turn: the PR opens as usual, and the drive reports the
   loss.
 
-Shed 0.4.0 can repeat an old "not copied" note after a later copy worked, and Drover cannot tell the two apart. So it
+Shed 0.5 can repeat an old "not copied" note after a later copy worked, and Drover cannot tell the two apart. So it
 waits at most `vm_ttl_mins` and 5 minutes from the lane's end, when the VM must be gone, and then asks you. To be asked on
 the next drive instead, run `shed rm <lane>`.
 
-Antigravity agents do not work on a VM yet (a limit in Shed 0.4.0). Why it is built this way is in
+Antigravity agents do not work on a VM yet (a limit in Shed 0.5). Why it is built this way is in
 [the decision record](architecture/cloud-lanes.md).
 
 ## Light checks in fix lanes
@@ -363,7 +392,7 @@ With `serialize_overlaps = true` (the default), each eligible PR can run its own
 another PR's review. A branch behind integration still updates first when `update_before_review` is enabled.
 A failed check can go straight to repair.
 
-Before a green PR starts review, Drover tries a local `git merge-tree --write-tree --quiet` for each earlier
+Before a green PR starts review, Drover tries a local `git merge-tree --write-tree` for each earlier
 eligible PR sharing a changed file, in queue order. A clean result lets it check the next peer. The first
 conflict or inconclusive probe holds review. The probe uses the two exact heads in the bare cache and makes
 no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.
@@ -650,8 +679,9 @@ Gatekeeper, npm, pnpm, Yarn, Bun, Vitest and tsc. Version and help probes can ru
 A nested tool in a live command tree uses the same reservation. A scheduled heavy job or a PR
 check, including its retries and ratchet work, holds one reservation. That command keeps the reservation
 on file descriptor 8 with stdin reset to `/dev/null`, so it stays held until the build exits even if
-Drover stops first. Any descendant that keeps an inherited lease descriptor also keeps the slot. This includes
-a background child left by a command that exited normally. The slot is freed when the last copy closes. A
+Drover stops first. Any descendant that keeps an inherited lease descriptor also keeps the slot. A check, a job or a
+measure ends the background children in its process group when it exits, but not one that moved to its own process group.
+The slot is freed when the last copy closes. A
 long-lived tool daemon first started by a heavy command (for example an sccache, Gradle or Bazel server, a watch
 mode or a build service) can hold the slot after the real build exits, until that daemon stops. Start such daemons
 outside heavy commands, or stop them, when status shows a finished command still active. `lsof` on the

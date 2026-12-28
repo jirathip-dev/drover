@@ -251,6 +251,15 @@ brand-new ask was inserted.
 
 - `WorktreeManager::run_checks_limited` — The same within `Bounds`: a time limit, and a `stop` that ends the command with `TERM` when it turns true. The error is then `Stopped`. The default ignores the bounds.
 
+- `WorktreeManager::confirm_base` — Makes sure `origin/<integration>` resolves in `cwd` before a command or the ratchet part
+  compares with it, with one fetch if it does not. The lookups and the fetch together end at the limit of `Bounds`, or
+  after 2 minutes, and when `stop` turns true. An error is a host error, never a failed check. Default: nothing to confirm.
+
+- `BaseMissing` — The error of `confirm_base` when the ref is not there and the fetch did not bring it back, or the time ran
+  out first, be it the limit of `Bounds` or the 2 minutes. A check ends with it as `checks-error` and skips no runner.
+
+- `Bounds::after` — Runs `first` within the bounds and returns them with the time it left. It is a timeout when none is left.
+
 - `WorktreeManager::prepare_job` — The worktree scheduled job `job` runs in: its own `job-<job>` directory at `origin/<integration>`.
 
 - `WorktreeManager::branch_facts` — `BranchFacts` for each open PR head, keyed by head SHA. Default: none known.
@@ -305,17 +314,56 @@ Default: none, so the part applies its rules to no measured rows.
 
 ## [`crates/base/src/process.rs`](../crates/base/src/process.rs)
 
-- A command that is stopped, or runs out of time while it can be stopped, gets `TERM` for its whole process group. The
-  group has 10 seconds to end before `KILL`, even when its first process ends at once: a shell dies on `TERM` while the
-  script it started still cleans up.
+- A check, a ratchet measure or another command that can be stopped gets `TERM` for its whole process group at a stop
+  and at its time limit. A measure gets it also when nothing can stop it, as in a batch. The group has 30 seconds to end
+  before `KILL`, even when its first process ends at once: a shell dies on `TERM` while the script it started still
+  cleans up.
+- `KILL` goes to the whole group before Drover waits for its first process, and that wait ends after 5 seconds.
+- A process group that is still there after `KILL` is the error `Unsettled`, after a normal exit too. So is a command
+  whose own process does not end. It takes the place of the result, `TimedOut` or `Stopped`, so such a run never passes
+  or fails a check.
 - A process that left the group can hold the output open after the command ended. The stop and the time limit end that
   wait too. Drover does not end such a process, but it closes its own end of both output pipes, so nothing more is read
   or kept in memory, and the next write of that process fails.
+- A `Limit` is the time a command may run and the waiting that may be added to it. While the file in `DROVER_CHECK_WAITING`
+  exists, the time stands still, until the waiting is used up. A plain `Duration` allows as much waiting as time.
+- All commands under one `Clock` share its time and its waiting. Give each of them `Clock::left()`: a wait in one command
+  leaves less waiting for the next, so together they end after at most twice the limit.
+- `run_last_lines` is for a program whose output only explains its exit code. Its stdout is discarded and its stderr is
+  read to the end, but no more than the last `keep` bytes stay in memory. A line whose start was dropped is dropped whole.
 - `call_until` runs `work` on a thread of its own and stops waiting for it at a stop or at the time limit. A thread cannot
   be ended from outside: work given up on goes on until it ends by itself, and its result is dropped. Such work must
   only read and hold no lock.
-- `go_on` is the error `Stopped` once `stop` is true. `unless_stopped` passes that error on as `Err` and hands back any
-  other one, for a caller that collects errors.
+- `go_on` is the error `Stopped` once `stop` is true. `unless_stopped` passes that error and `Unsettled` on as `Err` and
+  hands back any other one, for a caller that collects errors.
+
+## [`crates/base/src/process/running.rs`](../crates/base/src/process/running.rs)
+
+- Every check, `resolve_cmd`, ratchet measure and remote plan (`gatekeeper list`) in a Git checkout has a folder in
+  `drover-checks/` of the checkout's Git folder while it runs. `Running` removes it at the end, so a folder that stays belongs to a run whose Drover died.
+- `Running::begin` names the folder after the Drover that owns the run and when that Drover began, before anything
+  starts. The `RECORD` lines at the start of the script add the process group and when it began. They run before the login
+  profile, so a profile that hangs is found too. The script must lead
+  its own process group. If the record can not be written, the shell ends before the check, and `Running::started` is an
+  error.
+- If a Drover died before the record was there, the next one renames the folder. The shell then can not write its record,
+  so its check never starts. A folder that ends in `.over` has no owner any more.
+- `end_leftovers` looks through the folders of all checkouts. It does not ask the slots or leases, because the locks of a
+  dead Drover are free while its check still runs and holds the lease.
+- A check is left behind only when `ps` succeeds, every line it gives is whole, with a complete start time, and the
+  Drover that started the check is not among them. If `ps` fails or gives only a part, a folder or
+  record can not be read, a cut record belongs to something that still runs, or the group is still there after `KILL`,
+  nothing is forgotten: the folder stays, `begin` fails with `Unsettled`, and `end_leftovers` names the repo in
+  `unsettled`. Drover then holds the checks of that repo and looks again at the next drive. No PR fails for it.
+- `end_leftovers` and `begin` rename the folder to `.over` before they end a group. If that fails, the next look still
+  knows the group, also when its first process is gone by then.
+- `settle_checkout` does the same look for one checkout and starts nothing. Call it before a reset of a checkout in which
+  a command could not be ended.
+- `Running` keeps the folder, as `.over`, when the group of its own run is still there at the end. `drover serve` looks at
+  every drive, not only at its first, so it finds such a group without a free slot or lease.
+- The group can outlive its first process. It then still belongs to the check while something holds the `alive` pipe open,
+  which everything the check starts inherits as descriptor 7. A process that closes it is not found once the first
+  process is gone, unless the folder is `.over`. A process number that another process has now is left alone.
 
 ## [`crates/queue/src/drive/batch.rs`](../crates/queue/src/drive/batch.rs)
 
@@ -1150,6 +1198,9 @@ resolved, and is empty when the merge was clean.
 - `Prepared::stop` turns true when Drover shuts down. The running `resolve_cmd` is then stopped, the checkout is
   restored and the PR waits with `update stopped with drover, starting over`. No new update starts, and a run that fails
   during a shutdown never counts as refused.
+- If something of `resolve_cmd` could not be ended, the error is `Unsettled`, during a shutdown too. The merge, its
+  `index.lock` and `drover-resolve` then stay as they are. A later pass first makes sure that nothing of it runs, and
+  only then resets the checkout.
 
 - Preparation re-lists lanes right before moving, repairing or creating a checkout. An unavailable Shed is
   not evidence of idleness, and a caller without a lane runner may prepare a healthy checkout but never

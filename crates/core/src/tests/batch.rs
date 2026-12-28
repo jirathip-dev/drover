@@ -256,12 +256,12 @@ fn solo_story(batch_max: Option<usize>) -> Result<Vec<String>> {
 
 #[test]
 fn unset_and_one_keep_the_events_of_today() -> Result<()> {
-    let unset = solo_story(None)?;
+    let mut unset = solo_story(None)?;
     assert_eq!(unset, solo_story(Some(1))?);
     assert!(unset.iter().all(|k| !k.starts_with("batch")), "{unset:?}");
-    let mut kinds = unset;
-    kinds.retain(|k| k != "queued" && k != "review-verdict");
-    assert_eq!(kinds, ["checks-pass", "checks-pass", "merged", "merged"]);
+    unset.retain(|k| k != "queued" && k != "review-verdict");
+    let solo = ["checks-started", "checks-pass"];
+    assert_eq!(unset, [&solo[..], &solo, &["merged", "merged"]].concat());
     Ok(())
 }
 

@@ -31,6 +31,7 @@ fn entry(stage: IssueStage) -> QueueEntry {
         claimed_until: None,
         batch: None,
         checks_alone: None,
+        check: None,
         bundle: None,
     }
 }
@@ -2067,31 +2068,7 @@ fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
     for head in heads {
         assert!(match_pr_for_issue(12, "staging", &[from(head)]).is_none(), "{head}");
     }
-    let entry = crate::model::QueueEntry {
-        repo: "demo".into(),
-        issue: 12,
-        position: 1,
-        stage: crate::model::IssueStage::Queued,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
-        title: None,
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        claimed_by: None,
-        claimed_until: None,
-        updated_at: 0,
-        workflow: crate::model::WorkflowState::default(),
-        batch: None,
-        checks_alone: None,
-        bundle: None,
-    };
+    let entry = entry(IssueStage::Queued);
     let cfg = crate::config::RepoConfig::default();
     let adopted = |head: &str| super::auto_adopt_candidates(&entry, &cfg, &[from(head)], &[]).len();
     assert_eq!(

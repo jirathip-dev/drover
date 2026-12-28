@@ -26,6 +26,9 @@ use std::time::Duration;
 
 mod chained;
 mod handoff;
+mod planning;
+mod private;
+mod waiting;
 
 const GATEKEEPER: &str = r#"#!/bin/sh
 ctl=CTL sharded='' rows='' more='' sep='' first='' late=''
@@ -74,6 +77,7 @@ for word in "$@"; do
   last=$word
 done
 echo "${MACHINE:-here} ${only:-all}" >>"$ctl/log"
+[ ! -f "$ctl/waits" ] || { : >"$DROVER_CHECK_WAITING"; sleep "$(cat "$ctl/waits")"; rm "$DROVER_CHECK_WAITING"; }
 for gate in core/hygiene core/pin rust/test swift/test; do
   [ -z "$only" ] || [ "$only" = "$gate" ] || continue
   plan=$ctl/$(basename "$(dirname "$gate")")-$(basename "$gate") says=pass
@@ -198,7 +202,7 @@ impl Rig {
         format!("GATEKEEPER_HEAD='{}' {}", self.head, needs::gatekeeper_check_cmd())
     }
 
-    fn check(&self, name: RunnerName, command: String) -> Result<CheckState> {
+    pub(in crate::drive) fn check(&self, name: RunnerName, command: String) -> Result<CheckState> {
         self.verdict(name, command)?.map_err(anyhow::Error::msg)
     }
 
@@ -478,6 +482,7 @@ fn planning_a_repeat_ends_with_the_time_limit_of_that_repeat() -> Result<()> {
         cwd: &rig.cwd,
         command: &rig.command(),
         limit: Some(Duration::from_secs(1)),
+        ready: &|_| Ok(()),
         run: &|command, left| {
             runs.set(runs.get() + u32::from(!command.contains(" list ")));
             rig.trees
@@ -505,8 +510,9 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
         cwd: &rig.cwd,
         command: "make check",
         limit: Some(limit),
+        ready: &|_| Ok(()),
         run: &|_, left| {
-            seen.borrow_mut().extend(left);
+            seen.borrow_mut().extend(left.map(|left| left.run));
             Ok((seen.borrow().len() > 1, String::new()))
         },
         note: &|_| Ok(()),
@@ -515,7 +521,7 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
     let seen = seen.borrow();
     assert!(ended.ok && seen.len() == 2, "{seen:?}");
     assert!(seen[0] <= almost_over && seen[1] > almost_over, "{seen:?}");
-    assert!(ended.clock.context("a clock")?.left()? > almost_over);
+    assert!(ended.clock.context("a clock")?.left()?.run > almost_over);
     Ok(())
 }
 
@@ -527,12 +533,13 @@ fn slow_first_run(secs: u64) -> Result<bool> {
     let (_open, never) = mpsc::channel::<()>();
     let wait_until_over = |_: &Repeat<'_>| {
         while let Ok(left) = first.left() {
-            assert!(never.recv_timeout(left).is_err());
+            assert!(never.recv_timeout(left.run).is_err());
         }
         Ok(())
     };
     let remote = Remote {
         request: Request {
+            repo: "demo",
             cwd: &rig.cwd,
             head: &rig.head,
             body: "Fixes #1",
@@ -548,12 +555,14 @@ fn slow_first_run(secs: u64) -> Result<bool> {
         note: &wait_until_over,
     };
     match remote.run() {
-        Ok(Finished::Passed(pass, _)) => {
+        Ok(Finished::Passed(pass, ..)) => {
             assert_eq!(pass.passed, ["core/pin", "rust/test", "swift/test"]);
             Ok(true)
         }
         Ok(Finished::Red(tail, ..)) => bail!("still red: {tail}"),
-        Err(err) if is_timeout(&err) && !rig.log()?.contains(&"boat rust/test".to_string()) => Ok(false),
+        Err(err) if is_timeout(&err) && !rig.log().is_ok_and(|log| log.iter().any(|l| l == "boat rust/test")) => {
+            Ok(false)
+        }
         Err(err) => Err(err),
     }
 }

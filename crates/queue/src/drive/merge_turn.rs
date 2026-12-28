@@ -1,3 +1,4 @@
+use super::slot::LEFTOVER_WAIT;
 use super::{body_gate, checks, is_open_ready_same_repo_pr, LaneCtx, PrSnapshot, LAND_HOLD_WAIT, SERIAL_WAIT};
 use crate::check_runner::{FELL_BACK, REST_HERE, RUNNER_WAIT, WORKER_WAIT};
 use crate::config::RepoConfig;
@@ -9,7 +10,7 @@ use anyhow::Result;
 use std::collections::{HashSet, VecDeque};
 
 const IN_LINE: &str = "ready, merges after PR #";
-const MOVING: [&str; 13] = [
+const MOVING: [&str; 14] = [
     IN_LINE,
     "lane working (",
     checks::RUNNING,
@@ -18,6 +19,7 @@ const MOVING: [&str; 13] = [
     FELL_BACK,
     REST_HERE,
     "waiting for Drover to update to ",
+    LEFTOVER_WAIT,
     HEAVY_WAIT,
     commands::WAIT,
     SERIAL_WAIT,

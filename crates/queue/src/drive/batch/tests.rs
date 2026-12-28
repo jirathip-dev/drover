@@ -1,4 +1,5 @@
 mod waits;
+use super::form::tests::reviewed_at;
 use super::merging::{overdue, MERGE_LIMIT_SECS};
 use super::MAX_ERRORS;
 use crate::config::RepoConfig;
@@ -6,10 +7,11 @@ use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage};
+use crate::process::Limit;
 use crate::records::batch::{Batch, Phase};
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
-use crate::test_support::{drive_demo, sample_entry};
+use crate::test_support::drive_demo;
 use crate::worktree::batch_tree::{BatchTree, CheckRun};
 use crate::worktree::manager::WorktreeManager;
 use anyhow::{anyhow, Result};
@@ -19,7 +21,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 const BUSY: &str =
     "Anvil is still working on PR #9 (HTTP 409): PR demo #9 is busy: timed out after 5000ms waiting for PR lock";
@@ -76,7 +77,7 @@ impl BatchTree for Tree {
         _: &str,
         _: &BTreeMap<String, String>,
         _: Option<&File>,
-        _: Option<Duration>,
+        _: Option<Limit>,
     ) -> Result<CheckRun> {
         self.checks.fetch_add(1, SeqCst);
         Ok(CheckRun {
@@ -159,26 +160,7 @@ impl Rig {
     }
 
     fn reviewed(&self, issue: u64) -> Result<()> {
-        self.host.create_issue(&format!("Change {issue}"), "", &[])?;
-        let mut entry = sample_entry(issue, IssueStage::Review);
-        let branch = format!("drover/issue-{issue}");
-        let head = format!("{issue:040x}");
-        let number = issue * 10;
-        let mut pr = crate::test_support::green_pr(&head);
-        pr.number = number;
-        pr.issue = Some(issue);
-        pr.body = format!("Fixes #{issue}");
-        pr.head_branch.clone_from(&branch);
-        self.host.with_state(|s| s.prs.insert(number, pr))?;
-        entry.pr_number = Some(number);
-        entry.head_sha = Some(head.clone());
-        entry.last_verdict = Some("PASS".into());
-        entry.workflow.pr_head_branch = Some(branch);
-        self.store.queue_upsert(&entry)?;
-        let data = serde_json::json!({"verdict": "PASS", "head_sha": head});
-        self.store
-            .append_event("demo", Some(issue), "review-verdict", "test", &data)?;
-        Ok(())
+        reviewed_at(&self.host, &self.store, issue, &format!("{issue:040x}"))
     }
 
     fn drive(&self) -> Result<Vec<String>> {

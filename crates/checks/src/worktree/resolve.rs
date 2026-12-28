@@ -6,7 +6,7 @@ use crate::config::RepoConfig;
 use crate::git::git_with_stdin;
 use crate::heavy::commands::Permit;
 use crate::lockfile::lock_within;
-use crate::process::{is_timeout, TimedOut};
+use crate::process::{is_timeout, running::settle_checkout, TimedOut};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -112,12 +112,7 @@ impl<'a> Merging<'a> {
         remove_if_present(&running(self.update.cwd)?)
     }
 
-    pub(super) fn resolve(&self, cmd: &str, files: &[String], slot: &Slot) -> Result<Vec<String>, String> {
-        self.rebuild(cmd, files, slot)
-            .map_err(|err| self.cfg.scrub(&format!("{err:#}")))
-    }
-
-    fn rebuild(&self, cmd: &str, files: &[String], slot: &Slot) -> Result<Vec<String>> {
+    pub(super) fn rebuild(&self, cmd: &str, files: &[String], slot: &Slot) -> Result<Vec<String>> {
         let permit = match slot {
             Slot::Held(permit) => Some(permit),
             _ => None,
@@ -159,7 +154,7 @@ impl<'a> Merging<'a> {
         }
         let limit = Duration::from_secs(self.cfg.resolve_timeout_secs);
         let bounds = Bounds {
-            limit: Some(limit),
+            limit: Some(limit.into()),
             stop: Some(self.update.stop),
             hold: Some(&self.mark),
         };
@@ -291,6 +286,7 @@ pub fn recover(cfg: &RepoConfig, cwd: &Path, branch: &str, started: &str) -> Res
         stop: &|| false,
     };
     let mark = hold(&running(cwd)?)?;
+    settle_checkout(cwd)?;
     let left = Merging { cfg, update, mark };
     if left.stopped()? {
         left.undo()
