@@ -69,9 +69,12 @@ impl BatchCtx<'_> {
         {
             return Ok(None);
         }
+        let Ok(checks) = pr_body::status(self.cfg(), self.host, self.worktrees, &entry, &pr, !pool.lanes_known) else {
+            return Ok(None);
+        };
         let facts = IssueFacts {
             pr: Some(pr.clone()),
-            checks: pr_body::status(self.cfg(), self.host, self.worktrees, &entry, &pr, !pool.lanes_known),
+            checks,
             lane_live: is_lane_live_for_entry(&entry, pool.lanes_known, pool.lanes),
             open_ask,
             integration: self.cfg().integration.clone(),

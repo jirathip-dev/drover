@@ -637,7 +637,10 @@ These turns and the recent drive order live in memory and reset on restart. List
 
 Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A
 lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not, and neither does a
-[cloud lane](#cloud-lanes), which builds on its VM. With overflow checks
+[cloud lane](#cloud-lanes), which builds on its VM. A lane that Drover closes gives its slot back in the same drive.
+If Shed cannot close it, the lane stays tracked, keeps its slot and is closed at a later drive. The same holds for a new
+lane whose first prompt failed (`lane-unclosed` event), also when its issue has left the queue meanwhile.
+While Shed cannot list the lanes, no slot and no `serial` lock counts as free. With overflow checks
 enabled, the fleet starts ready lanes before running synchronous heavy checks. Repos then take turns running one
 check at a time. A check uses a free slot without keeping it. When slots are full, the fleet shares up to
 `max_heavy_checks` overflow passes per tick. With overflow disabled, each heavy repo keeps its checks ahead of
@@ -800,7 +803,11 @@ before an owner ask (`lane-stalled` events). New output a timeout or more after 
 recovery: the lane's next silence is nudged again, and its respawn count starts over. A lane that reports
 `rate-limited` makes drover switch to the next account in `accounts` that shed shows with headroom (signed in, no
 running limit, every usage window under 100%) and respawn it there (`account-rotated`). New lanes of that
-provider then start on the picked account, ahead of `[repo].account` and `default_account`. `/api/v1/status`
+provider then start on the picked account, ahead of `[repo].account` and `default_account`. A fix lane that is
+respawned at the same PR head for either reason goes on with its fix round, so it uses up no round of `max_rounds`.
+Its end is logged as `lane-ended` with `reason: "stalled"` or `"rate-limited"`, and the next lane goes on with the local
+edits or the unfinished merge it left. If Shed cannot close a lane, Drover keeps the reason and tries again at each drive.
+`/api/v1/status`
 lists each provider's active account, rotation order and quota under `accounts`. Scheduled job lanes (`issue == 0`)
 are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
 `stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.

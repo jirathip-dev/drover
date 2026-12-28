@@ -67,6 +67,7 @@ impl Rig {
             store: StoreAccess::Direct(&self.store),
             accounts: LaneAccounts::default(),
             slots: None,
+            unclosed: crate::drive::unused::Survivors::default(),
             cloud: false,
             trusted_authors: &[],
         };

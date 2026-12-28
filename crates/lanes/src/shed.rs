@@ -6,7 +6,7 @@ pub(crate) mod turn;
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
 use background::{background_child, background_held, Processes};
-pub use cloud_close::Closed;
+pub use cloud_close::{Closed, StillOpen};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
     CloudPlace, CloudRun, CloudWorkspace, ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams,
@@ -635,7 +635,6 @@ impl LaneRunner for ShedRunner {
             mcp_servers: spec.mcp_servers.clone(),
             ..lane_params(spec)
         };
-
         let client = self.client();
         let started = self.run_lane(&client, &params, &spec.name);
         if started.as_ref().err().is_none_or(may_have_started) {
@@ -647,7 +646,8 @@ impl LaneRunner for ShedRunner {
         previous.remove();
         client
             .prompt(&spec.name, &spec.prompt)
-            .with_context(|| format!("sending prompt to shed lane `{}`", spec.name))?;
+            .with_context(|| format!("sending prompt to shed lane `{}`", spec.name))
+            .map_err(|err| cloud_close::after_failed_start(err, self.close_and_clean(&spec.name)))?;
         Ok(Self::map_terminal(term))
     }
 

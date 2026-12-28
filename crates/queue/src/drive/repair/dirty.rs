@@ -1,9 +1,10 @@
 use super::{idle, unowned, FlowAction, HostPr, IssueStage, Path, QueueEntry};
-use crate::db::ExpectedPrState;
+use crate::db::{ExpectedPrState, FixAttempt};
 use crate::drive::{lane_push, prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
 use crate::flow::{fix_or_escalate, IssueFacts};
 use crate::git::git_with_auth;
-use crate::model::{name_files, PARK_OPTION, RETRY_MERGE_OPTION};
+use crate::model::rounds::{PUBLISH, RECOVER};
+use crate::model::{name_files, EventRecord, PARK_OPTION, RETRY_MERGE_OPTION};
 use crate::worktree::{
     broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_branch,
     unpushed_commit_times, unpushed_commits,
@@ -12,17 +13,20 @@ use anyhow::{anyhow, ensure, Result};
 use std::path::PathBuf;
 
 pub(in crate::drive) const WAIT: &str = "update blocked by local edits";
-pub(in crate::drive) const RECOVER: &str = "Resume the interrupted fix in place.";
-pub(in crate::drive) const PUBLISH: &str = "Publish the unpushed commits in place.";
 const PUBLISH_ATTEMPTS: usize = 3;
 const UNPUBLISHED: &str = "local commits are not on the published head";
 
+fn began_with(attempt: &FixAttempt) -> Option<&EventRecord> {
+    let before = attempt.events.get(2);
+    before.filter(|e| matches!(e.kind.as_str(), "update-conflict" | "conflict-resumed"))
+}
+
 fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
-    let events = ctx.store.with(|s| {
+    let attempt = ctx.store.with(|s| {
         ensure!(!s.has_open_ask(&entry.repo, entry.issue)?, "owner answer pending");
         s.conflict_attempt(entry)
     })?;
-    let [end, start, ..] = events.as_slice() else {
+    let [end, start, ..] = attempt.events.as_slice() else {
         anyhow::bail!("missing fix history")
     };
     let round = start.data.get("round").and_then(serde_json::Value::as_u64);
@@ -41,9 +45,7 @@ fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
     );
     let recorded = start.data.get("head_sha").and_then(serde_json::Value::as_str);
     let prior = entry.workflow.notes.get(crate::model::notes::LAST_FAILURE_HEAD_NOTE);
-    let conflict = events
-        .get(2)
-        .filter(|e| matches!(e.kind.as_str(), "update-conflict" | "conflict-resumed"));
+    let conflict = began_with(&attempt);
     ensure!(
         recorded.map_or_else(
             || entry.failed_heads.contains(&pr.head_sha)
@@ -135,13 +137,16 @@ fn absent(cwd: &Path) -> bool {
 }
 
 fn unrecorded_merge(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<()> {
-    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
-    let recovery = events.iter().find(|e| e.kind == "spawn-fix").is_some_and(|e| {
-        e.data
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|reason| reason.starts_with(RECOVER))
-    });
+    let attempt = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    if attempt.events.first().is_some_and(|e| e.kind == "conflict-resumed") {
+        return Ok(());
+    }
+    let in_place = |reason: &str| reason.starts_with(RECOVER);
+    let last = attempt.events.iter().find(|e| e.kind == "spawn-fix");
+    let recovery = last
+        .and_then(|e| e.data.get("reason").and_then(serde_json::Value::as_str))
+        .is_some_and(in_place)
+        && (attempt.reason.as_deref().is_none_or(in_place) || began_with(&attempt).is_none());
     ensure!(
         !recovery,
         "the in-place recovery lane left a merge (MERGE_HEAD) that Drover cannot verify; finish or abort it by hand, keeping the edits"
@@ -314,7 +319,7 @@ pub(in crate::drive) fn route(
 }
 
 fn resumed_merge_ended(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<bool> {
-    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    let events = ctx.store.with(|s| s.conflict_attempt(entry))?.events;
     let [end, start, conflict] = events.as_slice() else {
         return Ok(false);
     };

@@ -1,6 +1,8 @@
-use crate::model::LaneInfo;
+use crate::model::{AccountInfo, LaneInfo};
 use crate::shed::lane_tmp::LaneTmp;
-use crate::shed::{ShedRunner, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL};
+use crate::shed::{
+    Closed, FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec, StillOpen, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL,
+};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use shed_client::fake::{Server, World};
@@ -23,6 +25,62 @@ pub const KEPT: &str = "cloud: the cloud lane's commits are kept at refs/shed-cl
 
 pub const NOT_COPIED: &str =
     "cloud: vm-1 stays up until its TTL, its commits could not be copied: reading VM branch failed: network";
+
+pub fn lane_spec(name: &str, role: &str, agent: &str) -> SpawnSpec {
+    SpawnSpec {
+        name: name.into(),
+        repo: "demo".into(),
+        issue: 1,
+        role: role.into(),
+        cwd: "/tmp".into(),
+        agent: agent.into(),
+        model: None,
+        effort: None,
+        account: None,
+        prompt: "go".into(),
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+/// How `spawn_lane` fails when a first prompt fails with `why` and Shed can't close the lane because of `open`.
+pub fn refused_prompt(why: &'static str, open: &str) -> Result<()> {
+    Err(anyhow!(why).context(StillOpen(open.into())))
+}
+
+/// A fake Shed that runs a hook after each start of a lane. An error of the hook fails the start.
+pub struct AfterStart<'a> {
+    inner: FakeLaneRunner,
+    hook: &'a (dyn Fn() -> Result<()> + Sync),
+}
+
+impl<'a> AfterStart<'a> {
+    pub fn new(inner: FakeLaneRunner, hook: &'a (dyn Fn() -> Result<()> + Sync)) -> Self {
+        Self { inner, hook }
+    }
+}
+
+impl LaneRunner for AfterStart<'_> {
+    fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
+        self.inner.list_lanes(repo)
+    }
+    fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
+        let lane = self.inner.spawn_lane(spec)?;
+        (self.hook)().map(|()| lane)
+    }
+    fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
+        self.inner.read_lane(name, lines)
+    }
+    fn close_lane(&self, name: &str) -> Result<Closed> {
+        self.inner.close_lane(name)
+    }
+    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+        self.inner.send_lane(name, text)
+    }
+    fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
+        self.inner.accounts(provider)
+    }
+}
 
 pub fn drover_labels() -> BTreeMap<String, String> {
     BTreeMap::from([

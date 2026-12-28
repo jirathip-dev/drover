@@ -476,6 +476,34 @@ Default: none, so the part applies its rules to no measured rows.
   leaves out. A failed review or second review adds one to `free` at once, and a fix round Drover starts at the same head
   moves it to `round`, so one failed review is never two rounds. A review or second review that ends without a verdict
   adds one to `free` under a claim, and to `round` otherwise. A round the owner grants moves back to `free`.
+- `ReviewRounds::fix` is the fix round a lane was last started for. When Drover stops that lane for a stall or to change
+  its account, `interrupted` makes the next lane at the same head go on with the same round and reason, also in the last
+  round. The respawn limit still ends repeated stalls. A new head, another stage or a claim ends this. A new holder of
+  the claim clears `fix`, also when the claim ends again before Drover starts the next lane, and a drive pass that loaded
+  the entry earlier can't bring it back: a lane start from that pass is refused, and the lane is closed if it already
+  runs. Pending host CI leaves such an entry in `Fix`.
+- `FixRound::reason` is why the round began. Whether the next lane goes on with uncommitted edits, publishes local commits
+  or starts from a clean checkout follows from the checkout each time, and is never kept.
+- A fix lane Drover stops gets a `lane-ended` event in the transaction that saves the entry without its lane. The
+  recovery of local edits and of an unfinished merge needs that event after the lane's `spawn-fix`, which every fix lane
+  has, also one that rebases after a failed merge. `Store::conflict_attempt` counts the lanes Drover stopped and
+  started again in one round as one lane, so the conflict that began the round is still found.
+- `WorkflowState::stopping` says why Drover closes the tracked lane. It is saved before Shed is asked, and stays until the
+  lane is gone. What follows, such as a respawn, a new account or an ask, comes from it and not from how the lane
+  ended, also when Shed killed the lane but could not remove it, or no longer lists it.
+- A lane that started but got no work, because its first prompt failed or its issue changed meanwhile, is closed at once.
+  If Shed cannot close it, `Store::queue_track_unused` keeps it as the lane of its issue, with a `lane-unclosed` event.
+  Later drives close it, and then the issue goes back to the stage it had. If the issue left the queue or has another
+  lane, the lane is kept in the `unused_lanes` table instead, also when the issue is dequeued later. An issue that is
+  queued again tracks its lane again, so no new lane starts beside it.
+- Such a lane holds its build slot, the `serial` locks and a place in `max_in_flight` from the moment it could not be
+  closed, also when the drive then ends with an error. The drive that closes it frees the build slot at once.
+- A `drive-error` event holds the error without the `private_names` of its repo.
+- The captures of an unused verify lane are cleared again once the lane is gone, because it can write more until then.
+- A lane is only closed for a stall or an account change after `WorkflowState::stopping` was saved. If that save is
+  refused, for example after a forced claim, the lane goes on and the next drive decides again.
+- `Closing::close` returns `None` while a lane may still run: Shed failed to close it. The entry keeps the lane. A lane Shed
+  no longer knows counts as closed.
 - `Store::queue_end_lane` saves how a review or second review ended. In one transaction it takes over the claim the issue
   has at that moment, so a claim or an unclaim after the drive read the queue loses no round. If the issue was
   parked since, or its lane or PR head changed, nothing is saved or posted on the issue and the drive report says so.

@@ -2107,7 +2107,7 @@ impl DroverService {
         }
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
-        let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
+        let mut budget = DriveBudget::from_listing(&cfg_all, listed_lanes.as_deref());
         let mut active = (self.ci).accounted(&mut budget.heavy, daemon.map(|_| &*cfg_all.work_dir))?;
         let mut turns = build_drive_turns(&cfg_all, repo, kicked, &schedule, &budget);
         let mut reports = Vec::with_capacity(turns.len());
@@ -2147,7 +2147,7 @@ impl DroverService {
                     reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
                 }
                 Ok(_) => {}
-                Err(err) => self.record_drive_error(name, actor, &err),
+                Err(err) => self.record_drive_error(name, cfg, actor, &err),
             }
         }
         self.finish_drive_selected(drive_guard.is_some(), disk_wait().as_deref());
@@ -2206,8 +2206,8 @@ impl DroverService {
         Ok(())
     }
 
-    fn record_drive_error(&self, name: &str, actor: &str, error: &anyhow::Error) {
-        let detail = serde_json::json!({ "error": format!("{error:#}") });
+    fn record_drive_error(&self, name: &str, cfg: &RepoConfig, actor: &str, error: &anyhow::Error) {
+        let detail = serde_json::json!({ "error": cfg.scrub(&format!("{error:#}")) });
         drop(self.append_event(name, None, "drive-error", actor, &detail));
         self.apns_warn(Warning::DriveError, name, true);
     }

@@ -1,6 +1,6 @@
 use crate::db::Store;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
-use crate::model::rounds::ReviewRounds;
+use crate::model::rounds::{FixRound, ReviewRounds};
 use crate::model::{MergeTurn, QueueEntry, WorkflowState};
 use anyhow::Result;
 
@@ -10,6 +10,7 @@ pub struct ExpectedPrState {
     pub pr_head_branch: Option<String>,
     pub head_sha: Option<String>,
     merge_turn: Option<MergeTurn>,
+    fix: Option<FixRound>,
 }
 
 impl ExpectedPrState {
@@ -19,6 +20,7 @@ impl ExpectedPrState {
             pr_head_branch: entry.workflow.pr_head_branch.clone(),
             head_sha: entry.head_sha.clone(),
             merge_turn: entry.workflow.merge_turn,
+            fix: entry.workflow.review_rounds.fix.clone(),
         }
     }
 
@@ -28,10 +30,17 @@ impl ExpectedPrState {
             && self.head_sha == fresh.head_sha
     }
 
+    pub(super) fn allows_spawn(&self, fresh: &QueueEntry) -> bool {
+        self.matches(fresh) && self.fix == fresh.workflow.review_rounds.fix
+    }
+
     pub(super) fn workflow_to_save(&self, fresh: &WorkflowState, entry: &WorkflowState) -> WorkflowState {
         let mut saved = entry.clone();
         if fresh.merge_turn.is_none() && saved.merge_turn == self.merge_turn {
             saved.merge_turn = None;
+        }
+        if fresh.review_rounds.fix.is_none() && saved.review_rounds.fix == self.fix {
+            saved.review_rounds.fix = None;
         }
         saved
     }
@@ -163,6 +172,25 @@ mod tests {
         entry.workflow.merge_turn = taken;
         assert!(store.queue_save_drive_expected(&entry, &expected)?);
         assert_eq!(queued(&store)?.workflow.merge_turn, taken);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_148_a_save_from_before_a_claim_does_not_bring_the_interrupted_fix_back() -> Result<()> {
+        let store = Store::open_memory()?;
+        let mut loaded = queue_entry("demo", 1, 1, IssueStage::Fix);
+        loaded.start_round(1, "aaa", "checks failed");
+        store.queue_upsert(&loaded)?;
+        store.queue_claim_with_event("demo", 1, None, None, "alice", None, true, None, "t")?;
+        store.queue_unclaim_with_event("demo", 1, None, true, false, "t")?;
+        loaded.interrupt_fix();
+        assert!(store.queue_save_drive(&loaded)?);
+        assert_eq!(queued(&store)?.interrupted_fix("aaa"), None);
+
+        let expected = ExpectedPrState::from_entry(&queued(&store)?);
+        loaded.start_round(2, "aaa", "review failed");
+        assert!(store.queue_save_drive_expected(&loaded, &expected)?);
+        assert_eq!(queued(&store)?.workflow.review_rounds, loaded.workflow.review_rounds);
         Ok(())
     }
 

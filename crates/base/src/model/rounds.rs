@@ -1,5 +1,22 @@
-use super::{QueueEntry, WorkflowState};
+use super::{IssueStage, QueueEntry, WorkflowState};
 use serde::{Deserialize, Serialize};
+
+/// Starts the reason of a fix lane that goes on with uncommitted edits in the checkout.
+pub const RECOVER: &str = "Resume the interrupted fix in place.";
+/// Starts the reason of a fix lane that pushes commits the last lane left in the checkout.
+pub const PUBLISH: &str = "Publish the unpushed commits in place.";
+const FINISH: &str = "Finish the interrupted fix. Resolve the prior findings and conflicts that are still open.";
+
+/// The fix round Drover last started a lane for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixRound {
+    pub head: String,
+    /// Why the round began, never `RECOVER` or `PUBLISH`: those follow from the checkout each time a lane starts.
+    pub reason: String,
+    /// Drover stopped the lane for a stall or an account at its limit, so the round is not over.
+    #[serde(default)]
+    pub interrupted: bool,
+}
 
 /// The rounds of a PR that `max_rounds` does not count.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +27,9 @@ pub struct ReviewRounds {
     /// The head of the last failed review, until Drover starts a fix round or a review passes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unanswered: Option<String>,
+    /// Lets the next lane go on with the round of a fix lane that Drover stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<FixRound>,
 }
 
 impl QueueEntry {
@@ -39,13 +59,46 @@ impl QueueEntry {
     }
 
     /// Start fix round `round` at `head`. It takes the place of a failed review at the same head.
-    pub fn start_round(&mut self, round: u32, head: &str) {
+    pub fn start_round(&mut self, round: u32, head: &str, reason: &str) {
         let rounds = &mut self.workflow.review_rounds;
         if rounds.unanswered.take().is_some_and(|h| h.eq_ignore_ascii_case(head)) {
             rounds.free = rounds.free.saturating_sub(1);
         }
+        let before = rounds.fix.take();
+        let same = |fix: &FixRound| self.round == round && fix.head.eq_ignore_ascii_case(head);
+        let reason = if reason.starts_with(RECOVER) || reason.starts_with(PUBLISH) {
+            before.filter(same).map_or_else(|| FINISH.into(), |fix| fix.reason)
+        } else {
+            reason.into()
+        };
+        rounds.fix = Some(FixRound {
+            head: head.into(),
+            reason,
+            interrupted: false,
+        });
         self.round = round;
         self.workflow.start_fix_round();
+    }
+
+    /// Drover stops the lane of this entry itself. A fix round it was in goes on with the next lane.
+    pub fn interrupt_fix(&mut self) {
+        if self.stage == IssueStage::Fix && !self.has_claim() {
+            if let Some(fix) = self.workflow.review_rounds.fix.as_mut() {
+                fix.interrupted = true;
+            }
+        }
+    }
+
+    /// Somebody else took over the issue, so no later lane goes on with the fix round from before.
+    pub fn forget_fix(&mut self) {
+        self.workflow.review_rounds.fix = None;
+    }
+
+    /// Why the interrupted fix round at `head` was started. `None` once the head moved or another stage began.
+    pub fn interrupted_fix(&self, head: &str) -> Option<&str> {
+        let fix = self.workflow.review_rounds.fix.as_ref()?;
+        let goes_on = self.stage == IssueStage::Fix && fix.interrupted && fix.head.eq_ignore_ascii_case(head);
+        goes_on.then_some(fix.reason.as_str())
     }
 
     /// Give one round back to `max_rounds`. The PR keeps the rounds it had.
@@ -73,8 +126,9 @@ impl WorkflowState {
 
 #[cfg(test)]
 mod tests {
+    use super::{FINISH, PUBLISH, RECOVER};
     use crate::model::tests::queued_entry;
-    use crate::model::QueueEntry;
+    use crate::model::{IssueStage, QueueEntry};
 
     fn failed_at(entry: &mut QueueEntry, head: &str) {
         entry.head_sha = Some(head.into());
@@ -87,12 +141,12 @@ mod tests {
         assert_eq!(entry.review_round(), 1);
         failed_at(&mut entry, "aaa");
         assert_eq!((entry.round, entry.review_round()), (0, 2));
-        entry.start_round(1, "AAA");
+        entry.start_round(1, "AAA", "checks failed");
         assert_eq!((entry.round, entry.review_round()), (1, 2));
 
         failed_at(&mut entry, "bbb");
         assert_eq!((entry.round, entry.review_round()), (1, 3));
-        entry.start_round(2, "ccc");
+        entry.start_round(2, "ccc", "checks failed");
         assert_eq!(
             (entry.round, entry.review_round()),
             (2, 4),
@@ -101,7 +155,7 @@ mod tests {
 
         failed_at(&mut entry, "ddd");
         entry.review_passed();
-        entry.start_round(3, "ddd");
+        entry.start_round(3, "ddd", "checks failed");
         assert_eq!(
             (entry.round, entry.review_round()),
             (3, 6),
@@ -120,11 +174,61 @@ mod tests {
         failed_at(&mut entry, "aaa");
         entry.grant_round();
         assert_eq!((entry.round, entry.review_round()), (2, 5));
-        entry.start_round(3, "aaa");
+        entry.start_round(3, "aaa", "checks failed");
         assert_eq!((entry.round, entry.review_round()), (3, 5));
 
         entry.reset_rounds();
         assert_eq!((entry.round, entry.review_round()), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_fix_lane_that_drover_stopped_leaves_its_round_open() -> serde_json::Result<()> {
+        let mut entry = queued_entry(&[])?;
+        entry.stage = IssueStage::Fix;
+        entry.interrupt_fix();
+        assert_eq!(entry.interrupted_fix("aaa"), None, "a round from before this record");
+
+        entry.start_round(2, "aaa", "review failed");
+        assert_eq!(entry.interrupted_fix("aaa"), None, "the lane ended by itself");
+        entry.interrupt_fix();
+        assert_eq!(entry.interrupted_fix("AAA"), Some("review failed"));
+        assert_eq!(entry.interrupted_fix("bbb"), None, "the lane pushed first");
+        let saved: QueueEntry = serde_json::from_value(serde_json::to_value(&entry)?)?;
+        assert_eq!(saved, entry);
+
+        entry.stage = IssueStage::Review;
+        assert_eq!(entry.interrupted_fix("aaa"), None);
+        entry.stage = IssueStage::Fix;
+        entry.start_round(2, "aaa", "review failed");
+        assert_eq!((entry.round, entry.interrupted_fix("aaa")), (2, None));
+
+        entry.claimed_by = Some("alice".into());
+        entry.interrupt_fix();
+        assert_eq!(entry.interrupted_fix("aaa"), None, "the claim takes over");
+        Ok(())
+    }
+
+    #[test]
+    fn a_round_keeps_the_reason_it_began_with_when_a_lane_only_goes_on_in_the_checkout() -> serde_json::Result<()> {
+        let recover = format!("{RECOVER} Inspect git status.");
+        let publish = format!("{PUBLISH} Review the log.");
+        let mut entry = queued_entry(&[])?;
+        entry.stage = IssueStage::Fix;
+        entry.start_round(1, "aaa", "checks failed");
+        for reason in [&recover, &publish, &recover] {
+            entry.start_round(1, "AAA", reason);
+            entry.interrupt_fix();
+            assert_eq!(entry.interrupted_fix("aaa"), Some("checks failed"), "{reason}");
+        }
+        for (round, head) in [(2, "aaa"), (2, "bbb")] {
+            entry.start_round(1, "aaa", "checks failed");
+            entry.start_round(round, head, &recover);
+            entry.interrupt_fix();
+            assert_eq!(entry.interrupted_fix(head), Some(FINISH), "{round} {head}");
+        }
+        entry.forget_fix();
+        assert_eq!(entry.interrupted_fix("bbb"), None);
         Ok(())
     }
 

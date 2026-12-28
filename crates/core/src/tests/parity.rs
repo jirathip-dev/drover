@@ -1,6 +1,8 @@
-use super::{acted, demo_service_with, finish};
-use crate::config::{scrub_names, ProviderKind, RepoConfig, PRIVATE_NAMES_ENV};
+use super::{acted, demo_service_with, finish, service_on};
+use crate::config::{scrub_names, Config, ProviderKind, RepoConfig, PRIVATE_NAMES_ENV};
+use crate::db::Store;
 use crate::drive::{anvil_pr_howto, WorktreeManager};
+use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::IssueStage;
 use crate::service::DroverService;
@@ -8,6 +10,7 @@ use crate::shed::{
     follow_lane_events, kick_reason, lane_mcp_servers, FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec,
 };
 use anyhow::{anyhow, Result};
+use drover_lanes::test_support::{lane_spec, refused_prompt, AfterStart};
 use serde_json::{json, Value};
 use shed_client::fake::Server;
 use shed_client::proto::{EventKind, Method, RunParams};
@@ -110,18 +113,8 @@ fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, o
     entry.lane = Some("drv-demo-1-review".into());
     svc.with_store_ro(|s| s.queue_upsert(&entry))??;
     lanes.spawn_lane(&SpawnSpec {
-        name: "drv-demo-1-review".into(),
-        repo: "demo".into(),
         issue,
-        role: "review".into(),
-        cwd: PathBuf::from("/tmp"),
-        agent: "claude".into(),
-        model: None,
-        effort: None,
-        account: None,
-        prompt: String::new(),
-        env: BTreeMap::new(),
-        mcp_servers: Vec::new(),
+        ..lane_spec("drv-demo-1-review", "review", "claude")
     })?;
     finish(lanes, "drv-demo-1-review", out)
 }
@@ -190,6 +183,30 @@ fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
 }
 
 #[test]
+fn issue_148_a_failed_start_and_its_failed_cleanup_are_stored_without_private_names() -> Result<()> {
+    let dir = crate::scratch::ScratchDir::new("unclosed")?;
+    let check_env = Mutex::default();
+    let host = FakeHost::new();
+    host.create_issue("Widget", "body", &[])?;
+    let mut cfg = Config::default();
+    cfg.repo.insert("demo".into(), private_repo());
+    let refused = &|| refused_prompt("no agent for Initech", "Acme Corp is busy");
+    let lanes = Arc::new(AfterStart::new(FakeLaneRunner::new(), refused));
+    let worktrees = Arc::new(RecordingWorktree { dir, check_env });
+    let svc = service_on(cfg, Store::open_memory()?, lanes, worktrees, &host);
+    svc.queue_add("demo", 1, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let events = svc.recent_events(Some("demo"), 100)?;
+    for (kind, told) in [("lane-unclosed", "*** is busy"), ("drive-error", "no agent for ***")] {
+        let stored = events.iter().find(|e| e.kind == kind);
+        let stored = stored.map_or_else(String::new, |e| e.data.to_string());
+        let clean = !stored.contains("Acme") && !stored.contains("Initech");
+        assert!(clean && stored.contains(told), "{kind}: {stored}");
+    }
+    Ok(())
+}
+
+#[test]
 fn lane_mcp_servers_copy_only_named_servers_in_acp_shape() -> Result<()> {
     let dir = crate::scratch::ScratchDir::new("mcp")?;
     let all = json!({"mcpServers": {
@@ -218,18 +235,9 @@ fn shed_runner_passes_scoped_mcp_and_strict_config() -> Result<()> {
     let servers = vec![json!({"name": "docs", "command": "npx", "args": [], "env": []})];
     for (agent, strict) in [("claude", true), ("codex", false)] {
         runner.spawn_lane(&SpawnSpec {
-            name: format!("drv-demo-1-{agent}"),
-            repo: "demo".into(),
-            issue: 1,
-            role: "impl".into(),
-            cwd: PathBuf::from("/tmp"),
-            agent: agent.into(),
-            model: None,
-            effort: None,
-            account: None,
-            prompt: "go".into(),
             env: BTreeMap::from([(PRIVATE_NAMES_ENV.to_string(), "Acme".to_string())]),
             mcp_servers: servers.clone(),
+            ..lane_spec(&format!("drv-demo-1-{agent}"), "impl", agent)
         })?;
         let run = server
             .seen()
@@ -281,18 +289,11 @@ slug = "plain"
     let server = Server::start()?;
     let runner = ShedRunner::beside(&server);
     runner.spawn_lane(&SpawnSpec {
-        name: "drv-demo-85-impl".into(),
-        repo: "demo".into(),
         issue: 85,
-        role: "impl".into(),
-        cwd: PathBuf::from("/tmp"),
-        agent: "antigravity".into(),
         model: Some("gemini-4-neon".into()),
         effort: Some("high".into()),
         account: Some("work".into()),
-        prompt: "go".into(),
-        env: BTreeMap::new(),
-        mcp_servers: Vec::new(),
+        ..lane_spec("drv-demo-85-impl", "impl", "antigravity")
     })?;
     let run = server
         .seen()

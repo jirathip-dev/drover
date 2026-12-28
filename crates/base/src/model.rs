@@ -8,6 +8,7 @@ mod remote_check;
 pub mod report;
 pub mod rounds;
 pub mod stage;
+pub mod stop;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -218,21 +219,12 @@ pub use lane::LaneInfo;
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
 pub use merge::{MergeRetry, MergeTurn};
 pub use remote_check::{RemotePass, RunnerSkip};
+pub use stop::{CloudUnclosed, LaneStop, StopReason};
 
 pub use drover_hosts::model::{
     is_forbidden_head_branch, CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr,
     HostComment, HostIssue, HostPr, ImportSummary, PendingMerge, ProviderKind,
 };
-
-/// A cloud lane that Drover tried to close and still tracks.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudUnclosed {
-    /// Why the last try failed.
-    pub note: String,
-    /// Drover ended the lane in the middle of its work, so its commits are not a finished result.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stopped: bool,
-}
 
 pub const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;
 
@@ -510,6 +502,9 @@ pub struct WorkflowState {
     /// Set while Shed has not confirmed that a cloud lane's commits came back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_unclosed: Option<CloudUnclosed>,
+    /// Set from the decision to close the lane until it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<LaneStop>,
     /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
@@ -631,6 +626,7 @@ impl WorkflowState {
         self.cloud_tried |= cloud;
         self.cloud_late &= !cloud;
         self.cloud_unclosed = None;
+        self.stopping = None;
     }
 
     pub fn clear_impl_retry(&mut self) {

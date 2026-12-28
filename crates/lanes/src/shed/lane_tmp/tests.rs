@@ -1,5 +1,5 @@
 use super::*;
-use crate::shed::{LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{LaneRunner, ShedRunner, SpawnSpec, StillOpen};
 use anyhow::anyhow;
 use shed_client::fake::Server;
 use shed_client::proto::flow::Life;
@@ -124,6 +124,46 @@ fn a_refused_spawn_or_close_leaves_the_live_lane_its_tmpdir() -> Result<()> {
     server.fail(Method::Rm, RpcError::new(ErrorCode::Internal, "busy"));
     assert!(runner.close_lane(LANE).is_err());
     assert!(tmp.is_dir());
+    Ok(())
+}
+
+#[test]
+fn issue_148_a_lane_that_never_got_its_prompt_is_closed_and_the_name_is_free_again() -> Result<()> {
+    let server = Server::start()?;
+    let runner = ShedRunner::beside(&server);
+    server.fail(Method::Send, RpcError::new(ErrorCode::Internal, "agent did not start"));
+    let failed = runner.spawn_lane(&spec(LANE)).map_err(|err| format!("{err:#}"));
+    assert!(failed.is_err_and(|err| err.contains("sending prompt to shed lane") && err.contains("agent did not start")));
+    assert_eq!(runner.list_lanes(None)?.len(), 0);
+    assert_eq!(lane_dirs(&server)?, 0);
+
+    server.handle(Method::Send, |_, _| Ok(serde_json::json!({})));
+    assert!(spawn(&server, &runner, LANE)?.is_dir());
+    assert_eq!(runner.list_lanes(None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn issue_148_a_failed_start_says_so_when_its_lane_could_not_be_closed_either() -> Result<()> {
+    for refused in [Method::Kill, Method::Rm] {
+        let server = Server::start()?;
+        let runner = ShedRunner::beside(&server);
+        server.fail(Method::Send, RpcError::new(ErrorCode::Internal, "agent did not start"));
+        server.fail(refused, RpcError::new(ErrorCode::Internal, "busy"));
+        let err = runner
+            .spawn_lane(&spec(LANE))
+            .err()
+            .ok_or_else(|| anyhow!("it started"))?;
+        let open = err.downcast_ref::<StillOpen>().ok_or_else(|| anyhow!("not told"))?;
+        assert!(open.0.contains("busy"), "{open}");
+        let told = format!("{err:#}");
+        assert!(
+            told.contains("could not be closed either") && told.contains("agent did not start"),
+            "{told}"
+        );
+        assert_eq!(runner.list_lanes(None)?.len(), 1);
+        assert_eq!(lane_dirs(&server)?, 1);
+    }
     Ok(())
 }
 

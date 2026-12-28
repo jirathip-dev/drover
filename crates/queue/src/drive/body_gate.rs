@@ -543,6 +543,7 @@ impl Early<'_> {
             |e| {
                 e.head_sha = Some(pr.head_sha.clone());
                 e.waiting = Some(FIX_REASON.into());
+                e.workflow.review_rounds.fix = None;
                 let state = e.workflow.body_gate_for(pr.number);
                 state.requests = state.requests.saturating_add(1);
             },

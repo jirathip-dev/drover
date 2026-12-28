@@ -178,7 +178,6 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
     use super::LaneCtx;
     use crate::config::{HostToolConfig, RepoConfig};
     use crate::db::Store;
-    use crate::liveness::LaneAccounts;
     use crate::shed::FakeLaneRunner;
 
     let root = std::env::temp_dir().join(format!("drv-conv-test-{}", std::process::id()));
@@ -203,16 +202,9 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         hint: "Use sh for smoke checks".into(),
     }];
     let ctx = LaneCtx {
-        repo_name: "demo",
-        cfg: &cfg,
-        lanes: &lanes,
         host_tools: &tools,
         policy_file: Some(&policy),
-        store: crate::db::StoreAccess::Direct(&store),
-        accounts: LaneAccounts::default(),
-        slots: None,
-        cloud: false,
-        trusted_authors: &[],
+        ..lane_ctx(&cfg, &lanes, &store)
     };
     let text = ctx.conventions("impl", &root);
     drop(std::fs::remove_dir_all(&root));
@@ -916,6 +908,7 @@ fn lane_ctx<'a>(
         store: crate::db::StoreAccess::Direct(store),
         accounts: crate::liveness::LaneAccounts::default(),
         slots: None,
+        unclosed: super::unused::Survivors::default(),
         cloud: false,
         trusted_authors: &[],
     }
@@ -2109,7 +2102,7 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
     };
     let wt = StubWt(std::collections::HashMap::new());
     assert_eq!(
-        super::pr_body::status(&local_cfg, &host, &wt, &e, &pr, false),
+        super::pr_body::status(&local_cfg, &host, &wt, &e, &pr, false)?,
         crate::model::CheckState::None
     );
 
@@ -2125,7 +2118,7 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
     let gh_host = FakeHost::new();
     let gh_pr = gh_host.create_pr("Fix #2", "Fixes #2", "drover/issue-2", "staging")?;
     assert_eq!(
-        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
+        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false)?,
         crate::model::CheckState::Pending
     );
     gh_host.with_state(|s| {
@@ -2135,7 +2128,7 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
         )
     })?;
     assert_eq!(
-        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
+        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false)?,
         crate::model::CheckState::Pass
     );
     Ok(())
@@ -2171,7 +2164,7 @@ fn bug_202_only_drover_checks_can_pass_a_repo_without_a_configured_check_cmd() -
             let mut runs = vec![run("foreign/ci", foreign)];
             runs.extend((own != Unchecked).then(|| run("drover/checks", own)));
             host.with_state(|s| s.check_runs.insert(pr.head_sha.clone(), runs))?;
-            let got = super::pr_body::status(&cfg, &host, &wt, &entry(IssueStage::Checking), &pr, false);
+            let got = super::pr_body::status(&cfg, &host, &wt, &entry(IssueStage::Checking), &pr, false)?;
             assert_eq!(got, want, "own {own:?}, foreign {foreign:?}");
         }
     }

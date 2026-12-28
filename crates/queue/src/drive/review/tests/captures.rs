@@ -187,7 +187,7 @@ fn bug_454_a_verify_lane_of_an_issue_in_another_stage_files_findings_only_when_i
 }
 
 #[test]
-fn bug_454_a_stalled_verify_lane_files_findings_only_when_its_end_is_saved() -> Result<()> {
+fn bug_454_a_stalled_verify_lane_files_findings_only_when_its_stop_is_saved() -> Result<()> {
     for max_rounds in [0, 3] {
         let changes = late_changes().into_iter().filter(|(name, _)| name.contains("parked"));
         for change in changes.map(|(_, change)| Some(change)).chain([None]) {
@@ -202,17 +202,19 @@ fn bug_454_a_stalled_verify_lane_files_findings_only_when_its_end_is_saved() -> 
                 at.bench.drive()?;
                 at.bench.store.lane_watch_backdate(LANE, 100_000)?;
             }
-            let actions = match change {
-                Some(change) => at.bench.drive_while(change)?,
-                None => at.bench.drive()?,
-            };
-            let case = format!("max_rounds={max_rounds} is_saved={}: {actions:?}", change.is_none());
-            assert_eq!(
-                at.bench.store.events_of_kinds("demo", &["lane-stalled"])?.len(),
-                2,
-                "{case}"
-            );
-            at.assert_state(usize::from(change.is_none()), &case)?;
+            let stalls = || Ok::<_, anyhow::Error>(at.bench.store.events_of_kinds("demo", &["lane-stalled"])?.len());
+            if let Some(change) = change {
+                let actions = at.bench.drive_while(change)?;
+                assert_eq!((stalls()?, at.filed()?), (1, 0), "{actions:?}");
+                assert!(
+                    at.bench.lanes.with_state(|s| s.lanes.contains_key(LANE))?,
+                    "{actions:?}"
+                );
+            }
+            let actions = at.bench.drive()?;
+            let case = format!("max_rounds={max_rounds} parked={}: {actions:?}", change.is_some());
+            assert_eq!(stalls()?, 2, "{case}");
+            at.assert_state(1, &case)?;
             at.remove()?;
         }
     }

@@ -211,25 +211,19 @@ fn conflict_repair_stalls_reach_the_limit_across_later_drive_ticks() -> Result<(
         refused: None,
     })?;
     assert!(acted(&tick()?, "update-conflict"));
-    for attempt in 1..=2 {
-        let start = tick()?;
-        assert!(acted(&start, "spawned fix"), "{start:?}");
+    assert!(acted(&tick()?, "spawned fix round 1"));
+    for attempt in 1..=3 {
         tick()?;
         svc.with_store_ro(|s| s.lane_watch_backdate(FIX, 1300))??;
         let nudge = tick()?;
         assert!(acted(&nudge, "nudged"), "{nudge:?}");
         svc.with_store_ro(|s| s.lane_watch_backdate(FIX, 1300))??;
         let stopped = tick()?;
-        assert!(
-            acted(&stopped, &format!("closed for respawn {attempt}/2")),
-            "{stopped:?}"
-        );
-        assert!(acted(&stopped, "update-conflict"), "{stopped:?}");
-        assert!(!acted(&stopped, "spawned fix"), "{stopped:?}");
+        let same_round = "spawned fix round 1 (merging origin/staging conflicts in src/lib.rs)";
+        for (what, last) in [(same_round, false), ("stalled after 2 respawn(s), escalated ask", true)] {
+            assert_eq!(acted(&stopped, what), last == (attempt == 3), "{stopped:?}");
+        }
     }
-    let limited = tick()?;
-    assert!(acted(&limited, "escalated ask"), "{limited:?}");
-    assert!(!acted(&limited, "spawned fix"));
     Ok(())
 }
 

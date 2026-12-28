@@ -11,7 +11,7 @@ use crate::flow::{
     decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
     stage_feedback_key, unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
 };
-use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
+use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::host::RepoHost;
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
@@ -32,6 +32,7 @@ use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
 use captures::should_harvest_verify_hars;
 use landing::pre_merge_aborted;
+use lookup::{count_in_flight, planned_matched_pr, record_new_in_flight};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -208,6 +209,7 @@ pub(crate) struct LaneCtx<'a> {
     pub(crate) store: StoreAccess<'a>,
     accounts: LaneAccounts<'a>,
     slots: Option<std::sync::Arc<crate::drive::slot::Slot>>,
+    unclosed: unused::Survivors,
     cloud: bool,
     trusted_authors: &'a [String],
 }
@@ -405,26 +407,28 @@ impl LaneCtx<'_> {
         else {
             return Ok(None);
         };
-        let cwd_for_cleanup = (req.role == "verify").then(|| req.cwd.clone());
         let stages = (req.target_stage, req.expected_stage);
+        let claimed = unused::Claimed {
+            issue: entry.issue,
+            stages,
+            claim,
+            role: req.role,
+            counted: req.expected_stage.is_in_flight() || entry.pr_number.is_some(),
+            captures: (req.role == "verify").then(|| req.cwd.clone()),
+            actor: req.actor,
+        };
         let started = self.spawn(entry, req.role, req.cwd, req.prompt, req.cloud_prompt, req.reviewer);
         let (lane_name, cloud, stayed) = match started {
             Ok(Start::Lane(started)) => (started.lane, started.cloud, started.stayed),
             Ok(Start::Held { lane, reason, miss }) => {
                 if miss == Miss::NoFreeVm {
-                    self.release(entry.issue, stages, &claim)?;
+                    self.release(entry.issue, stages, &claimed.claim)?;
                 } else {
                     self.hold_fallback(entry, stages, &lane, &reason, req.actor)?;
                 }
                 return Ok(None);
             }
-            Err(err) => {
-                let released = self.release(entry.issue, stages, &claim);
-                if self.lost_name_to_late_lane(entry, req.role) {
-                    return released.map(|()| None);
-                }
-                return Err(err);
-            }
+            Err(err) => return self.failed_start(entry, &claimed, err),
         };
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
@@ -437,10 +441,7 @@ impl LaneCtx<'_> {
             s.queue_commit_spawn(entry, &req.expected_pr, ev_ref, req.actor)
         });
         if !matches!(commit_res, Ok(true)) {
-            drop(self.lanes.close_lane(&lane_name));
-            if let Some(cwd) = cwd_for_cleanup {
-                crate::har::clear_har_files(&cwd);
-            }
+            self.drop_lane(&claimed, &lane_name, cloud)?;
         }
         if !commit_res? {
             return Ok(None);
@@ -1226,12 +1227,6 @@ fn follow_through_pending(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
-fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr: bool) {
-    if !loaded_stage.is_in_flight() && !had_pr {
-        *in_flight += 1;
-    }
-}
-
 pub fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
     if cfg.batch_mirrors || cfg.provider != ProviderKind::Anvil {
         return Vec::new();
@@ -1829,13 +1824,6 @@ fn harvest_kind(stage: IssueStage, has_spike: bool) -> HarvestKind {
     }
 }
 
-fn count_in_flight(entries: &[QueueEntry]) -> usize {
-    entries
-        .iter()
-        .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
-        .count()
-}
-
 fn tracked_pr_to_hydrate(entry: &QueueEntry, asked: &HashSet<u64>) -> Option<u64> {
     if !entry.stage.is_terminal()
         && entry.stage != IssueStage::Parked
@@ -1932,17 +1920,6 @@ fn record_heavy_fast_check(tracker: &mut HeavyTickTracker, fast_path_pr: bool, e
     }
 }
 
-fn hold_slot(heavy: Option<&mut HeavySlots>, repo: &str, lane: &str, role: &str, issue: u64) {
-    if let Some(slots) = heavy {
-        slots.take(HeavyHolder {
-            repo: repo.to_string(),
-            issue: Some(issue),
-            lane: lane.to_string(),
-            role: role.to_string(),
-        });
-    }
-}
-
 #[derive(Default)]
 struct HeavyTickTracker {
     fast_checks: Vec<(i64, u64)>,
@@ -1999,33 +1976,6 @@ struct HeavyPlanCtx<'a> {
     now: i64,
 }
 
-fn planned_matched_pr(
-    entry: &QueueEntry,
-    cfg: &RepoConfig,
-    prs: &[HostPr],
-    snapshot_entries: &[QueueEntry],
-    extra_trusted: &[String],
-) -> Option<HostPr> {
-    if entry.workflow.spike.is_some() {
-        return None;
-    }
-    if let Some(n) = entry.pr_number {
-        return prs.iter().find(|p| p.number == n).cloned();
-    }
-    if is_first_impl_candidate(entry) {
-        let expected_branch = default_impl_branch(entry);
-        let candidates = auto_adopt_candidates_trusted(entry, cfg, prs, snapshot_entries, extra_trusted);
-        if candidates.len() == 1 && candidates.first().is_some_and(|c| c.head_branch == expected_branch) {
-            return candidates.first().copied().cloned();
-        }
-        if candidates.is_empty() {
-            return match_default_branch_pr(entry, cfg, prs, snapshot_entries, &expected_branch, extra_trusted);
-        }
-        return None;
-    }
-    match_eligible_pr_for_entry(entry, cfg, prs, snapshot_entries, extra_trusted)
-}
-
 fn normalize_planned_entry(entry: &QueueEntry, matched_pr: Option<&HostPr>, lane_live: bool) -> QueueEntry {
     let mut planned = entry.clone();
     if let Some(pr) = matched_pr.filter(|p| p.state.eq_ignore_ascii_case("open")) {
@@ -2052,16 +2002,8 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
     } else {
         None
     };
-    let checks = match &matched_pr {
-        Some(pr) if is_open_ready_same_repo_pr(pr) => pr_body::status(
-            plan.cfg,
-            plan.host,
-            plan.worktrees,
-            &planned_entry,
-            pr,
-            !plan.lanes_known,
-        ),
-        _ => CheckState::None,
+    let Ok(checks) = plan.checks(&planned_entry, matched_pr.as_ref()) else {
+        return DispatchClass::NonHeavy;
     };
     let dep_override = is_dependency_of_occupied(entry.issue, plan.snapshot_entries);
     let can_start_new = !plan.cfg.paused && (plan.in_flight < plan.effective_cap || dep_override);
@@ -2240,6 +2182,7 @@ pub struct DriveTurn {
     retry_pass: bool,
     pub serial_busy: bool,
     pub spawned: bool,
+    unclosed: unused::Survivors,
     pub waiting: crate::schedule::Waiting,
     deferred_checks: VecDeque<u64>,
     retry_checks: VecDeque<u64>,
@@ -2307,6 +2250,7 @@ struct PendingDrive {
     lanes_known: bool,
     done_issues: HashSet<u64>,
     asked: HashSet<u64>,
+    found: HashSet<u64>,
     snapshot_entries: Vec<QueueEntry>,
     pr_facts: HashMap<u64, (String, BranchFacts)>,
     pr_files: HashMap<u64, Vec<String>>,
@@ -2330,12 +2274,13 @@ pub fn drive_repo_with_context(
     policy_file: Option<&Path>,
     accounts: LaneAccounts<'_>,
     turn: &mut DriveTurn,
-    mut heavy: Option<&mut HeavySlots>,
+    heavy: Option<&mut HeavySlots>,
     disk_wait: &mut dyn FnMut() -> Option<String>,
     opened_asks: &mut Vec<AskRecord>,
     open_prs_out: Option<&mut Option<Vec<HostPr>>>,
     fleet: Fleet<'_>,
 ) -> Result<Option<DriveReport>> {
+    let unused::Counting { turn, heavy } = &mut unused::Counting { turn, heavy };
     let trusted_authors = store.with(|s| s.list_trusted_authors(repo_name)).unwrap_or_default();
     let ctx = LaneCtx {
         repo_name,
@@ -2346,6 +2291,7 @@ pub fn drive_repo_with_context(
         store,
         accounts,
         slots: turn.slots.clone(),
+        unclosed: turn.unclosed.clone(),
         cloud: turn.cloud,
         trusted_authors: &trusted_authors,
     };
@@ -2390,12 +2336,13 @@ pub fn drive_repo_with_context(
             turn.batching = batch_ctx.advance(&turn.checking, &mut report)? || cfg.batch_limit().is_some();
             crate::bundle::settle(repo_name, store, host, actor, &mut report)?;
         }
+        let kept = store.with(|s| s.unused_lanes(repo_name))?;
         let mut entries = store.with(|s| {
             let mut listed = s.queue_list_drive_candidates(repo_name, crate::rethink::FOLLOW_THROUGH_PENDING)?;
             s.show_bundles(Some(repo_name), &mut listed)?;
             Ok(listed)
         })?;
-        if !cfg.paused && entries.is_empty() {
+        if !cfg.paused && entries.is_empty() && kept.is_empty() {
             let initial_prs = host.list_open_prs()?;
             store.with(Store::lane_watch_prune)?;
             record_open_prs_snapshot(open_prs_out, initial_prs);
@@ -2427,6 +2374,8 @@ pub fn drive_repo_with_context(
         }
         ctx.closing(actor)
             .sweep_late(&entries, &mut lane_by_name, &mut report)?;
+        let listed = lanes_known.then_some(&lane_by_name);
+        let unclosed = ctx.close_kept(&kept, listed, heavy.as_deref_mut(), &mut report)?;
         if cfg.paused {
             paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
             if entries.is_empty() {
@@ -2440,6 +2389,16 @@ pub fn drive_repo_with_context(
             }
         }
 
+        let watch = Watch {
+            repo_name,
+            cfg,
+            store,
+            host,
+            lanes,
+            accounts,
+            actor,
+            now: Store::now_ts(),
+        };
         let harvest_entries = entries.clone();
         let mut asked_lanes = Vec::new();
         let mut unclosed_lanes = Vec::new();
@@ -2448,6 +2407,13 @@ pub fn drive_repo_with_context(
             let Some(lane_name) = entry.lane.clone() else {
                 continue;
             };
+            if entry.stopping().is_some() {
+                let listed = lane_by_name.get(&lane_name);
+                if lanes_known && watch.finish_stop(entry, listed, &mut report, opened_asks)? {
+                    unclosed_lanes.push(lane_name);
+                }
+                continue;
+            }
             let Some(lane) = lane_by_name.get(&lane_name) else {
                 if lanes_known && closing.settle_missing(entry, &lane_name, &mut report, opened_asks)? {
                     continue;
@@ -2646,17 +2612,8 @@ pub fn drive_repo_with_context(
             }
         }
 
-        let watch = Watch {
-            repo_name,
-            cfg,
-            store,
-            host,
-            lanes,
-            accounts,
-            actor,
-            now: Store::now_ts(),
-        };
         watch_lanes(&watch, &mut entries, &lane_by_name, &mut report, opened_asks)?;
+        crate::dispatch::release_closed(heavy.as_deref_mut(), &harvest_entries, &entries);
         spike_ctx.enforce_timeboxes(&mut entries, &lane_by_name, watch.now, &mut report)?;
         let open_asks = store.with(|s| s.list_asks(Some(repo_name), true))?;
 
@@ -2677,7 +2634,8 @@ pub fn drive_repo_with_context(
         report.effective_cap = effective_cap;
         report.recovery_active = recovery_active;
 
-        let in_flight = count_in_flight(&entries);
+        let found = pr_snapshot.found(&entries, pre_impl_enabled);
+        let in_flight = count_in_flight(&entries) + unclosed + found.len();
 
         let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
         for entry in &entries {
@@ -2723,6 +2681,7 @@ pub fn drive_repo_with_context(
             lanes_known,
             done_issues,
             asked,
+            found,
             snapshot_entries,
             pr_facts,
             pr_files,
@@ -2739,6 +2698,7 @@ pub fn drive_repo_with_context(
         lanes_known,
         done_issues,
         mut asked,
+        mut found,
         mut snapshot_entries,
         mut pr_facts,
         mut pr_files,
@@ -2759,6 +2719,7 @@ pub fn drive_repo_with_context(
     let before = heavy.as_deref().map(HeavySlots::grants);
     let mut yield_after_check = false;
     while !remaining.is_empty() || turn.has_queued_checks() {
+        turn.count_unclosed(heavy.as_deref_mut(), &mut in_flight);
         if remaining.is_empty()
             || turn.request.is_some()
             || heavy
@@ -2775,6 +2736,7 @@ pub fn drive_repo_with_context(
                 lanes_known,
                 done_issues,
                 asked,
+                found,
                 snapshot_entries,
                 pr_facts,
                 pr_files,
@@ -2824,13 +2786,17 @@ pub fn drive_repo_with_context(
         let loaded_heavy_bypasses = entry.workflow.heavy_bypasses;
         let mut expected_pr = ExpectedPrState::from_entry(entry);
         let mut had_pr = entry.pr_number.is_some();
+        if had_pr || loaded_stage.is_in_flight() {
+            found.remove(&issue);
+        }
 
         let is_spike = entry.workflow.spike.is_some();
         let hold_wait = entry.stage == IssueStage::Parked || open_ask;
         let lane_live = is_lane_live_for_entry(entry, lanes_known, &lane_by_name);
 
         let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
-        let can_start_new = !cfg.paused && (in_flight < effective_cap || dep_override);
+        let others = in_flight.saturating_sub(usize::from(found.contains(&issue)));
+        let can_start_new = !cfg.paused && (others < effective_cap || dep_override);
 
         let first_impl_candidate = is_first_impl_candidate(entry);
 
@@ -2843,16 +2809,7 @@ pub fn drive_repo_with_context(
                 match pr_snapshot.lookup_tracked_pr(n) {
                     Ok(pr) => Some(pr),
                     Err(err) => {
-                        let reason = format!("PR #{n} lookup failed, waiting for the next tick");
-                        if entry.waiting.as_deref() != Some(reason.as_str()) {
-                            entry.waiting = Some(reason);
-                            entry.updated_at = Store::now_ts();
-                            store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
-                        }
-                        report.actions.push(format!(
-                            "{repo_name}#{}: PR #{n} lookup failed, waiting for the next tick: {err}",
-                            entry.issue
-                        ));
+                        lookup::failed(store, entry, &expected_pr, (n, "lookup"), &err, &mut report)?;
                         continue;
                     }
                 }
@@ -2926,10 +2883,17 @@ pub fn drive_repo_with_context(
             }
         }
 
+        in_flight = in_flight.saturating_sub(usize::from(found.remove(&issue)));
         let mut pr_just_opened = false;
         if let Some(pr) = &matched_pr {
             let (opened, pr_changed) = sync_matched_pr_metadata(entry, pr, lane_live);
             pr_just_opened = opened;
+            if opened {
+                if record_new_in_flight(&mut in_flight, loaded_stage, had_pr) {
+                    found.insert(issue);
+                }
+                had_pr = true;
+            }
             if pr_changed {
                 sync_snapshot_entry(&mut snapshot_entries, entry);
             }
@@ -2948,7 +2912,14 @@ pub fn drive_repo_with_context(
 
         let checks = match &matched_pr {
             Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
-                pr_body::status(cfg, host, worktrees, entry, pr, lane_live || !lanes_known)
+                match pr_body::status(cfg, host, worktrees, entry, pr, lane_live || !lanes_known) {
+                    Ok(checks) => checks,
+                    Err(err) => {
+                        let what = (pr.number, "checks lookup");
+                        lookup::failed(store, entry, &expected_pr, what, &err, &mut report)?;
+                        continue;
+                    }
+                }
             }
             _ => CheckState::None,
         };
@@ -3033,8 +3004,7 @@ pub fn drive_repo_with_context(
                 if cfg.uses_host_ci()
                     && checks == CheckState::Pending
                     && !lane_live
-                    && matches!(loaded_stage, IssueStage::Queued | IssueStage::Impl | IssueStage::Fix)
-                    && matched_pr.as_ref().is_some_and(is_open_ready_same_repo_pr)
+                    && lookup::hands_over_to_ci(entry, matched_pr.as_ref())
                 {
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = matched_pr.as_ref().map(|p| p.head_sha.clone());
@@ -3758,7 +3728,7 @@ pub fn drive_repo_with_context(
                     &done_issues,
                     |e| {
                         record_failed_head(e, &head_sha);
-                        e.start_round(next_round, &head_sha);
+                        e.start_round(next_round, &head_sha, &reason);
                         e.head_sha = Some(head_sha.clone());
                         e.last_verdict = None;
                         e.workflow.verify = None;
@@ -3951,58 +3921,16 @@ pub fn drive_repo_with_context(
                         }
                         continue;
                     }
-                    let branch = pr_branch(matched_pr.as_ref(), entry);
-                    let spec = CheckoutSpec {
-                        pr_number,
-                        head_sha: &sha_str,
-                        action_label: "fix",
-                        require_clean: false,
-                    };
-                    let Some(cwd) = prepare_verified_checkout(
-                        &ctx,
+                    let rebase = rebase::Rebase {
                         worktrees,
-                        entry,
-                        &expected_pr,
-                        &branch,
-                        &spec,
-                        actor,
-                        &mut report,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let prompt = format!(
-                        "Rebase PR #{pr_number} for {repo_name}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {msg}\n{}{}\n{}",
-                        entry.issue,
-                        cfg.integration,
-                        lane_push::leak_section(entry, cfg),
-                        ctx.conventions("fix", &cwd),
-                        fix_check::handoff(cfg, entry, pr_number, &branch, &cwd),
-                    );
-                    let req = SpawnRequest {
-                        expected_stage: loaded_stage,
-                        target_stage: IssueStage::Fix,
-                        expected_pr: expected_pr.clone(),
-                        role: "fix",
-                        cwd,
-                        prompt,
-                        cloud_prompt: None,
-                        reviewer: false,
+                        pr,
+                        error: &msg,
+                        stage: loaded_stage,
+                        expected_pr: &expected_pr,
+                        done_issues: &done_issues,
                         actor,
                     };
-                    if let Some(lane_name) = ctx.claim_and_spawn(
-                        entry,
-                        req,
-                        &done_issues,
-                        |e| {
-                            e.round += 1;
-                            e.workflow.start_fix_round();
-                            e.waiting = Some("merge conflict — rebasing".into());
-                            e.last_verdict = None;
-                            e.workflow.heavy_bypasses = 0;
-                        },
-                        |_| None,
-                    )? {
+                    if let Some(lane_name) = rebase.spawn(&ctx, entry, &mut report)? {
                         hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
                         turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
                         report.actions.push(format!(
@@ -4050,6 +3978,7 @@ pub fn drive_repo_with_context(
     }
 
     record_open_prs_snapshot(open_prs_out, pr_snapshot.prs);
+    turn.count_unclosed(heavy.as_deref_mut(), &mut in_flight);
     report.in_flight = in_flight;
     Ok(Some(report))
 }
@@ -4128,16 +4057,20 @@ pub mod claim;
 mod fix_check;
 mod landing;
 mod lane_push;
+mod lookup;
 pub mod machines;
 mod merge_turn;
 mod old_copies;
 mod pr_body;
+mod rebase;
 use drover_runners::remote;
 pub mod repair;
 mod retry_ask;
 mod review;
 pub mod slot;
 pub mod stuck_merge;
+mod unused;
+use unused::hold_slot;
 #[cfg(test)]
 pub(crate) fn auto_adopt_candidates<'a>(
     entry: &QueueEntry,

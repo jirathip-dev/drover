@@ -1,10 +1,11 @@
 pub(super) mod dirty;
 
 use super::{LaneRunner, RepoConfig, Store, StoreAccess};
+use crate::db::FixAttempt;
 use crate::flow::FlowAction;
 use crate::git::git_with_auth;
 use crate::model::notes::record_findings;
-use crate::model::{EventRecord, HostPr, IssueStage, QueueEntry, UpdateConflict};
+use crate::model::{HostPr, IssueStage, QueueEntry, UpdateConflict};
 use crate::worktree::{broken_checkout, merge_parent, pending_operation, resolve};
 use anyhow::{anyhow, ensure, Result};
 use std::collections::BTreeSet;
@@ -169,8 +170,8 @@ const INSTRUCTIONS: &str = "An interrupted integration merge is still in progres
     clearly belongs to this change. Leave an edit that does not belong uncommitted and name the file in your \
     final message: Drover asks the owner about it. If one is unclear, stop and name the file.";
 
-fn original_conflict(entry: &QueueEntry, events: &[EventRecord], integration: &str) -> Result<UpdateConflict> {
-    let [ended, started, conflict] = events else {
+fn original_conflict(entry: &QueueEntry, attempt: &FixAttempt, integration: &str) -> Result<UpdateConflict> {
+    let [ended, started, conflict] = attempt.events.as_slice() else {
         anyhow::bail!("missing interrupted repair history");
     };
     let pr = entry.pr_number.ok_or_else(|| anyhow!("missing PR"))?;
@@ -216,7 +217,7 @@ fn original_conflict(entry: &QueueEntry, events: &[EventRecord], integration: &s
     };
     let reason = format!("merging origin/{integration} conflicts in {}", recorded.scope());
     ensure!(
-        !recorded.files.is_empty() && started.data.get("reason").and_then(serde_json::Value::as_str) == Some(&reason),
+        !recorded.files.is_empty() && attempt.reason.as_ref() == Some(&reason),
         "the last fix was not for this integration conflict"
     );
     Ok(recorded)
@@ -303,7 +304,7 @@ pub fn resume(
     actor: &str,
 ) -> Result<UpdateConflict> {
     ensure!(entry.workflow.update_conflict.is_none(), "a conflict is already queued");
-    let events = store.with(|s| {
+    let attempt = store.with(|s| {
         ensure!(
             !s.has_open_ask(&entry.repo, entry.issue)?,
             "waiting for an owner answer"
@@ -311,7 +312,7 @@ pub fn resume(
         s.conflict_attempt(entry)
     })?;
     idle(entry, lanes, cwd, &RESUMABLE)?;
-    let mut conflict = original_conflict(entry, &events, &cfg.integration).map_err(|err| unresumable(&err))?;
+    let mut conflict = original_conflict(entry, &attempt, &cfg.integration).map_err(|err| unresumable(&err))?;
     let branch = entry
         .workflow
         .pr_head_branch
@@ -360,6 +361,7 @@ pub(super) fn verify_dispatch(
     let recovery = if entry.workflow.update_conflict.is_some() {
         store
             .with(|s| s.conflict_attempt(entry))?
+            .events
             .into_iter()
             .next()
             .filter(|event| event.kind == "conflict-resumed")
@@ -418,3 +420,6 @@ pub(super) fn relist(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

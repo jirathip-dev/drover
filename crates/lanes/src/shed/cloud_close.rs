@@ -1,7 +1,7 @@
 use super::on_cloud;
 use super::turn::{last_reply, ENDED};
 use crate::db::Store;
-use anyhow::{bail, Result};
+use anyhow::{bail, Error, Result};
 use shed_client::proto::{ErrorCode, EventKind, ReadParams, TerminalInfo};
 use shed_client::{Calls, Shed};
 use std::time::Duration;
@@ -33,6 +33,23 @@ pub struct Closed {
     pub unfinished: bool,
     /// Shed no longer had the lane, so nothing is known about its commits.
     pub gone: bool,
+}
+
+/// A lane that failed to start is still in Shed: closing it failed too, for this reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StillOpen(pub String);
+
+impl std::fmt::Display for StillOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the lane could not be closed either ({})", self.0)
+    }
+}
+
+pub(super) fn after_failed_start(err: Error, closed: Result<Closed>) -> Error {
+    match closed {
+        Ok(_) => err,
+        Err(why) => err.context(StillOpen(format!("{why:#}"))),
+    }
 }
 
 #[derive(Debug)]

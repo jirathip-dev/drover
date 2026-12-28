@@ -53,7 +53,14 @@ pub struct DriveBudget {
 }
 
 impl DriveBudget {
-    pub fn from_lanes(cfg: &Config, lanes: &[LaneInfo]) -> Self {
+    /// The slots and serial locks the listed lanes hold. `None`, when Shed could not list them, leaves nothing free.
+    pub fn from_listing(cfg: &Config, listed: Option<&[LaneInfo]>) -> Self {
+        let Some(lanes) = listed else {
+            return Self {
+                heavy: HeavySlots::unknown_lanes(cfg),
+                held_serial: cfg.repo.values().flat_map(|repo| repo.serial.iter().cloned()).collect(),
+            };
+        };
         let held_serial = lanes
             .iter()
             .filter(|lane| lane.is_live())

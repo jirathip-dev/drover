@@ -28,16 +28,15 @@ pub(super) fn status(
     entry: &crate::model::QueueEntry,
     pr: &crate::model::HostPr,
     busy: bool,
-) -> crate::model::CheckState {
+) -> anyhow::Result<crate::model::CheckState> {
     use crate::model::CheckState;
+    let runs = host.pr_check_runs(pr)?;
     let checks = if cfg.uses_host_ci() {
-        let runs = host.pr_check_runs(pr).unwrap_or_default();
         match crate::host::evaluate_check_runs(&runs, &cfg.remote.required_checks) {
             CheckState::None => CheckState::Pending,
             other => other,
         }
     } else {
-        let runs = host.pr_check_runs(pr).unwrap_or_default();
         let own = crate::host::evaluate_drover_check_runs(&runs);
         match crate::host::evaluate_check_runs(&runs, &[]) {
             _ if cfg.check_cmd.is_some() => own,
@@ -58,7 +57,7 @@ pub(super) fn status(
         || entry.head_sha.as_deref() != Some(pr.head_sha.as_str())
         || pr.issue.is_some_and(|i| i != entry.issue)
     {
-        return checks;
+        return Ok(checks);
     }
     let changed = match entry.workflow.failed_input.as_ref().filter(|f| f.matches(pr)) {
         Some(failure) => {
@@ -76,11 +75,7 @@ pub(super) fn status(
         }
         None => legacy_recheck(entry, pr),
     };
-    if changed {
-        CheckState::None
-    } else {
-        checks
-    }
+    Ok(if changed { CheckState::None } else { checks })
 }
 
 fn legacy_recheck(entry: &crate::model::QueueEntry, pr: &crate::model::HostPr) -> bool {

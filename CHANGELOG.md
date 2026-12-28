@@ -148,6 +148,29 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Errors of Shed and of the code host no longer count as "nothing there" (#148):
+  - While Shed cannot list the lanes, no heavy build slot and no `serial` lock counts as free.
+  - When the host cannot say how a PR's checks stand, the PR waits for the next drive. Before, Drover ran the checks
+    again, or passed them in a repo without a check command.
+  - A lane whose first prompt fails is closed. Before, it kept its name in Shed and blocked its repo. If Shed cannot
+    close it either, it stays tracked and a later drive closes it (`lane-unclosed` event), also when its issue was
+    dequeued meanwhile. Until then it holds its build slot, its `serial` locks and a place in `max_in_flight`, and the
+    captures of a verify lane are cleared once more after it is gone. The drive that closes it can use the slot again.
+  - A `drive-error` event no longer holds the `private_names` of its repo.
+  - Merged and closed issues no longer count toward the lowered limit of `auto_recovery`.
+  - A lane that Drover closes gives its heavy build slot back in the same drive, and a fix lane that is respawned after
+    a stall or on another account goes on with its fix round and uses up no other. It also goes on with local edits or an
+    unfinished merge, and keeps its round while host CI is pending and no slot is free.
+  - A lane that Shed could not close stays tracked and keeps its slot, and Drover tries again at each drive. It keeps why
+    it closes the lane, so a lane that Shed killed but could not remove is not taken for one that finished.
+  - A fix lane that is stopped more than once in a round still finds the merge conflict that began it, and goes on when
+    its checkout has become clean. A claim ends such a round for good, also while Drover starts the next lane.
+  - A lane that rebases after a failed merge can go on with its local edits too.
+  - A PR that Drover finds during a drive counts once toward `max_in_flight` before any new issue starts, also when its check
+    is put off until after the new builds.
+  - A lane is not closed for a stall or an account change if the issue was claimed or changed at that moment. The next
+    drive decides again.
+  - A failed PR or checks lookup no longer turns a check that has to run again into a fix round.
 - `drover promote` gives the `reason` when a run failed only because GitHub had no machine for a job. Such a run still
   does not count. See [tested snapshots](docs/commands.md#tested-snapshots) (#487).
 - `drover mirror-watch` always asks github.com, also when `GH_HOST` names another server. Before, it could read the runs

@@ -116,3 +116,13 @@ fn accumulated_credit_does_not_override_recovery_or_overlap() -> Result<()> {
         .is_some_and(|w| w.starts_with(&format!("held behind #{first} "))));
     Ok(())
 }
+
+#[test]
+fn issue_148_no_heavy_lane_starts_while_shed_cannot_list_the_lanes() -> Result<()> {
+    let fleet = Fleet::new(2)?;
+    fleet.lanes.with_state(|s| s.fail_list = true)?;
+    fleet.drive()?;
+    let started: Vec<String> = fleet.lanes.with_state(|s| s.lanes.keys().cloned().collect())?;
+    assert_eq!(started, ["drv-web-1-impl"]);
+    Ok(())
+}

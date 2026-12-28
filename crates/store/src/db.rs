@@ -2,13 +2,17 @@ mod apns;
 mod ask_images;
 mod batch;
 mod bundle;
+mod conflict;
 mod drive_wait;
 mod needs_you;
 pub mod outbound;
 mod pets;
+mod unused;
 
 pub use bundle::{NewBundle, TakeOut};
+pub use conflict::FixAttempt;
 pub use drive_wait::ExpectedPrState;
+pub use unused::{KeptLane, UnusedLane};
 
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::stage::{stage_feedback_key, PreImplStage};
@@ -319,6 +323,7 @@ impl Store {
         conn.execute_batch(bundle::SCHEMA)?;
         conn.execute_batch(needs_you::SCHEMA)?;
         conn.execute_batch(pets::SCHEMA)?;
+        conn.execute_batch(unused::SCHEMA)?;
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {
@@ -410,17 +415,6 @@ impl Store {
             actor: actor.to_string(),
             data: data.clone(),
         })
-    }
-
-    pub fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, ts, repo, issue, kind, actor, data FROM events
-             WHERE repo = ?1 AND issue = ?2
-             AND kind IN ('lane-ended', 'spawn-fix', 'update-conflict', 'conflict-resumed', 'pure-update', 'queued', 'dequeued')
-             ORDER BY seq DESC LIMIT 3",
-        )?;
-        let rows = stmt.query_map(params![entry.repo, i64::try_from(entry.issue)?], parse_event_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn update_failure_recorded(&self, repo: &str, issue: u64, data: &Value) -> Result<bool> {
@@ -1749,7 +1743,7 @@ impl Store {
             if fresh.stage != expected_stage
                 || fresh.lane.is_some()
                 || fresh.is_claimed_at(Self::now_ts())
-                || !expected_pr.matches(&fresh)
+                || !expected_pr.allows_spawn(&fresh)
             {
                 return Ok(None);
             }
@@ -1847,7 +1841,7 @@ impl Store {
             let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
                 return Ok(false);
             };
-            if fresh.stage != entry.stage || !expected_pr.matches(&fresh) {
+            if fresh.stage != entry.stage || !expected_pr.allows_spawn(&fresh) {
                 return Ok(false);
             }
             let saved = s.queue_save_drive_in_tx(&fresh, entry, expected_pr, false)?;
@@ -2142,19 +2136,18 @@ impl Store {
     }
 
     pub fn queue_remove_with_event(&self, repo: &str, issue: u64, actor: &str) -> Result<(bool, Option<EventRecord>)> {
-        let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        let n = self
-            .conn
-            .prepare_cached("DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2")?
-            .execute(params![repo, issue_i64])?;
-        let ev = if n > 0 {
-            self.bundle_blockers(repo, issue, &[])?;
-            self.prune_spike_images()?;
-            Some(self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?)
-        } else {
-            None
-        };
-        Ok((n > 0, ev))
+        self.in_immediate_tx(|s| {
+            s.keep_stopping(repo, issue)?;
+            let delete = "DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2";
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            if s.conn.execute(delete, params![repo, issue_i64])? == 0 {
+                return Ok((false, None));
+            }
+            s.bundle_blockers(repo, issue, &[])?;
+            s.prune_spike_images()?;
+            let ev = s.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?;
+            Ok((true, Some(ev)))
+        })
     }
 
     pub fn queue_reorder(&self, repo: &str, ordered_issues: &[u64], actor: &str) -> Result<()> {
@@ -2391,6 +2384,9 @@ impl Store {
             && !matches!(existing.stage, IssueStage::Parked | IssueStage::WaitingAsk)
         {
             existing.stage = IssueStage::Queued;
+        }
+        if !same_actor {
+            existing.forget_fix();
         }
         existing.claimed_by = Some(by.to_string());
         existing.claimed_until = Some(claimed_until);

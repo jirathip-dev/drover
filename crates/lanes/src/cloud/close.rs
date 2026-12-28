@@ -4,7 +4,7 @@ use crate::model::report::DriveReport;
 use crate::model::{AskRecord, CloudUnclosed, LaneInfo, QueueEntry, PARK_OPTION, RETRY_IMPL_OPTION};
 use crate::records::cloud::{mark_unclosed, remember_left, LEFT_NOTE};
 use crate::shed::cloud_close::AtLimit;
-use crate::shed::{close_paused_lane, default_lane_name, Closed, LaneRunner};
+use crate::shed::{close_paused_lane, default_lane_name, LaneRunner};
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashMap;
@@ -81,7 +81,12 @@ impl Closing<'_> {
                 return Ok(None);
             }
             Err(err) if self.cfg.paused => return Err(err),
-            Err(_) => Closed::default(),
+            Err(err) => {
+                let note = self.cfg.scrub(&format!("{err:#}"));
+                let what = format!("lane {} could not be closed yet, trying again: {note}", lane.name);
+                self.say(entry, report, &what);
+                return Ok(None);
+            }
         };
         let before = entry.workflow.cloud_unclosed.take();
         let note = closed.note.map(|n| self.cfg.scrub(&n));

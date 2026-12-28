@@ -116,6 +116,10 @@ pub enum FlowAction {
     DropSpike,
 }
 
+fn is_occupied(e: &QueueEntry) -> bool {
+    e.stage.is_in_flight() || (e.pr_number.is_some() && !e.stage.is_terminal())
+}
+
 /// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues have failed at 2+ distinct heads, freeze new starts at the currently occupied count so existing work drains instead of piling on.
 #[must_use]
 pub fn effective_in_flight_cap(
@@ -124,10 +128,7 @@ pub fn effective_in_flight_cap(
     paused: bool,
     entries: &[QueueEntry],
 ) -> (usize, bool) {
-    let occupied: Vec<&QueueEntry> = entries
-        .iter()
-        .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-        .collect();
+    let occupied: Vec<&QueueEntry> = entries.iter().filter(|e| is_occupied(e)).collect();
     let repeated_failures = occupied.iter().filter(|e| is_repeated_failure(e)).count();
     let res = recovery_cap(configured_cap, auto_recovery, paused, occupied.len(), repeated_failures);
     (res.cap, res.active)
@@ -153,9 +154,7 @@ pub fn is_repeated_failure(e: &QueueEntry) -> bool {
 /// Returns true if `issue` is a direct blocker of any currently occupied issue (#3392 deadlock escape).
 #[must_use]
 pub fn is_dependency_of_occupied(issue: u64, entries: &[QueueEntry]) -> bool {
-    entries
-        .iter()
-        .any(|e| (e.stage.is_in_flight() || e.pr_number.is_some()) && e.blocked_by.contains(&issue))
+    entries.iter().any(|e| is_occupied(e) && e.blocked_by.contains(&issue))
 }
 
 /// Pure deterministic transition decision for one issue — no I/O, Kani-verified merge gate.
@@ -268,6 +267,9 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             &format!("has merge conflicts with `{}`", facts.integration),
         );
     }
+    if let Some(reason) = e.interrupted_fix(&pr.head_sha) {
+        return spawn_fix(pr, e.round, reason.into());
+    }
     if let Some(action) = before_review_lane(facts, pr) {
         return action;
     }
@@ -346,21 +348,11 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             } else {
                 "review"
             };
-            match round_outcome(e.round, facts.max_rounds) {
-                RoundOutcome::Escalate => FlowAction::EscalateAsk {
-                    question: format!(
-                        "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
-                        e.repo, e.issue, pr.number, e.round
-                    ),
-                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
-                },
-                RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-                    pr_number: pr.number,
-                    head_sha: pr.head_sha.clone(),
-                    next_round,
-                    reason: format!("{stage_name} failed"),
-                },
-            }
+            let question = format!(
+                "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
+                e.repo, e.issue, pr.number, e.round
+            );
+            fix_or_ask(facts, pr, format!("{stage_name} failed"), question)
         }
         Err(Refused::CiNotGreen) => FlowAction::RunChecks {
             pr_number: pr.number,
@@ -381,18 +373,29 @@ fn checks_failed(facts: &IssueFacts, pr: &HostPr, reason: String) -> FlowAction 
     fix_or_ask(facts, pr, reason, question)
 }
 
+fn spawn_fix(pr: &HostPr, next_round: u32, reason: String) -> FlowAction {
+    FlowAction::SpawnFix {
+        pr_number: pr.number,
+        head_sha: pr.head_sha.clone(),
+        next_round,
+        reason,
+    }
+}
+
+fn next_fix(e: &QueueEntry, pr: &HostPr, max_rounds: u32) -> RoundOutcome {
+    if e.interrupted_fix(&pr.head_sha).is_some() {
+        return RoundOutcome::Fix { next_round: e.round };
+    }
+    round_outcome(e.round, max_rounds)
+}
+
 fn fix_or_ask(facts: &IssueFacts, pr: &HostPr, reason: String, question: String) -> FlowAction {
-    match round_outcome(facts.entry.round, facts.max_rounds) {
+    match next_fix(&facts.entry, pr, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {
             question,
             options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
         },
-        RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-            pr_number: pr.number,
-            head_sha: pr.head_sha.clone(),
-            next_round,
-            reason,
-        },
+        RoundOutcome::Fix { next_round } => spawn_fix(pr, next_round, reason),
     }
 }
 
@@ -423,7 +426,7 @@ fn drop_taken_out(facts: &IssueFacts, pr: &HostPr, gone: &TakenOut) -> FlowActio
 
 pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
     let e = &facts.entry;
-    match round_outcome(e.round, facts.max_rounds) {
+    match next_fix(e, pr, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {
             question: format!(
                 "{}#{} (PR #{}) {problem} after {} rounds",
@@ -431,12 +434,7 @@ pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, p
             ),
             options: vec![REBASE_ROUND_OPTION.into(), PARK_OPTION.into()],
         },
-        RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-            pr_number: pr.number,
-            head_sha: pr.head_sha.clone(),
-            next_round,
-            reason,
-        },
+        RoundOutcome::Fix { next_round } => spawn_fix(pr, next_round, reason),
     }
 }
 

@@ -72,6 +72,7 @@ pub struct FakeState {
     pub fail_commit_status: bool,
     pub fail_merge: Option<String>,
     pub pr_checks_calls: usize,
+    pub fail_pr_checks: bool,
     pub list_prs_limit: Option<usize>,
     pub fail_create_pr: bool,
     pub fail_comment_lists: bool,
@@ -452,14 +453,17 @@ impl RepoHost for FakeHost {
     fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<CheckRunInfo>> {
         self.with_state(|s| {
             s.pr_checks_calls += 1;
+            if s.fail_pr_checks {
+                return Err(anyhow!("host unavailable reading the checks of PR #{}", pr.number));
+            }
             if let Some(runs) = s.check_runs.get(&pr.head_sha) {
-                return runs.clone();
+                return Ok(runs.clone());
             }
             if let Some(runs) = &pr.checks {
-                return runs.clone();
+                return Ok(runs.clone());
             }
-            drover_runs(s.checks.get(&pr.head_sha).copied())
-        })
+            Ok(drover_runs(s.checks.get(&pr.head_sha).copied()))
+        })?
     }
 
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, _description: &str) -> Result<()> {

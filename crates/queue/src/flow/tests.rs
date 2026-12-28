@@ -156,6 +156,61 @@ fn an_in_flight_issue_without_a_pr_yet_counts_as_occupied() {
     assert_eq!(effective_in_flight_cap(4, true, false, &entries), (2, true));
 }
 
+#[test]
+fn issue_148_merged_and_closed_issues_with_a_pr_do_not_count_as_occupied() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let mut entries = vec![
+        failing(1, IssueStage::Fix, &[&a, &b]),
+        failing(2, IssueStage::Fix, &[&a, &b]),
+    ];
+    for (issue, stage) in [
+        (3, IssueStage::Merged),
+        (4, IssueStage::Closed),
+        (5, IssueStage::Merged),
+    ] {
+        let mut ended = failing(issue, stage, &[]);
+        ended.blocked_by = vec![9];
+        entries.push(ended);
+    }
+    assert_eq!(effective_in_flight_cap(4, true, false, &entries), (2, true));
+    assert!(!is_dependency_of_occupied(9, &entries));
+
+    let mut waiting = failing(6, IssueStage::Queued, &[]);
+    waiting.blocked_by = vec![9];
+    entries.push(waiting);
+    assert_eq!(effective_in_flight_cap(4, true, false, &entries), (3, true));
+    assert!(is_dependency_of_occupied(9, &entries));
+}
+
+#[test]
+fn issue_148_a_fix_lane_that_drover_stopped_goes_on_in_its_last_round() {
+    let stopped = |checks: CheckState, change: fn(&mut IssueFacts)| {
+        let mut entry = sample_entry(7, IssueStage::Fix);
+        entry.pr_number = Some(70);
+        entry.start_round(3, HEAD, "review failed");
+        entry.interrupt_fix();
+        let mut facts = facts(entry, Some(green_pr(HEAD)), checks);
+        change(&mut facts);
+        decide(&facts, true, &HashSet::new())
+    };
+    let goes_on = |action: &FlowAction, why: &str| {
+        matches!(action, FlowAction::SpawnFix { pr_number: 70, head_sha, next_round: 3, reason }
+            if head_sha == HEAD && reason == why)
+    };
+    for checks in [CheckState::Pass, CheckState::Fail, CheckState::None] {
+        let action = stopped(checks, |_| {});
+        assert!(goes_on(&action, "review failed"), "{action:?}");
+    }
+    let conflict = stopped(CheckState::Pass, |f| {
+        f.pr.iter_mut().for_each(|pr| pr.mergeable = false);
+    });
+    assert!(goes_on(&conflict, "merge conflict with staging"), "{conflict:?}");
+    let pushed = stopped(CheckState::Fail, |f| {
+        f.pr.iter_mut().for_each(|pr| pr.head_sha = "8".repeat(40));
+    });
+    assert!(is_escalate(&pushed), "{pushed:?}");
+}
+
 const HEAD: &str = "7777777777777777777777777777777777777777";
 
 fn review_first(verdict: Option<&str>, change: impl FnOnce(&mut QueueEntry)) -> FlowAction {
