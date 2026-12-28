@@ -707,9 +707,8 @@ fn recheck_through_pauses(errored: bool) -> Result<()> {
 fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result<()> {
     let (svc, host, worktrees, lanes) = failed_anvil("capacity-retry")?;
     let svc = Arc::new(svc);
-    let names = ["demo".to_string()].into();
     let daemon = || -> Result<()> {
-        svc.drive_daemon(Some(&names), "test")?;
+        svc.drive_daemon(Some(&["demo".to_string()].into()), "test")?;
         svc.wait_check_worker();
         Ok(())
     };
@@ -723,7 +722,8 @@ fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result
     let mut cfg = (*svc.read_cfg()?).clone();
     cfg.state_db = worktrees.dir.join("state.db");
     cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing repo"))?.heavy = true;
-    cfg.heavy_commands = !matches!(pause, Pause::Lanes);
+    (cfg.heavy_commands, cfg.heavy_shells) = (!matches!(pause, Pause::Lanes), vec![worktrees.dir.join("sh")]);
+    drover_lanes::test_support::script(&worktrees.dir.join("sh"), "exec /bin/sh -c \"$2\"")?;
     let config = worktrees.dir.join("limits.toml");
     let mut limit = |n| {
         cfg.max_heavy_in_flight = Some(n);
@@ -745,7 +745,7 @@ fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result
     assert_eq!(seen(&worktrees)?.len(), 2, "background={background}, pause={pause:?}");
     assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Pass);
     assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);
-    let events = svc.recent_events(Some("demo"), 100)?;
-    assert_eq!(events.iter().filter(|e| e.kind == "spawn-fix").count(), 1);
+    let spawned = svc.with_read_store(|s| s.events_of_kinds("demo", &["spawn-fix"]))?;
+    assert_eq!(spawned.len(), 1);
     Ok(())
 }
