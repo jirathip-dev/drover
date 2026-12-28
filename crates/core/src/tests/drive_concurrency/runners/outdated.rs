@@ -26,7 +26,7 @@ fn looking(every: Duration, tag: &str, runner: RunnerName, gate: &str, measure: 
         cfg.repo.values_mut().for_each(|repo| repo.check_runners = vec![runner]);
     })?;
     r.cfg.state_db = r.dir.join("state.db");
-    let svc = r.another()?.look_every(every);
+    let svc = r.another()?.with_slot(|slot| slot.look_every = every);
     r.svc = Arc::new(svc.with_drive_lock_for_test(r.dir.join("drive.lock")));
     let path = r.ctl.join(gate);
     if !path.exists() {

@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
+const COMMAND_WAIT: Duration = Duration::from_secs(15);
+
 pub type Place = (RunnerName, usize);
 
 pub struct Slot {
@@ -20,6 +22,7 @@ pub struct Slot {
     pub shutting_down: AtomicBool,
     pub idle: Condvar,
     pub look_every: Duration,
+    pub command_wait: Duration,
 }
 
 impl Slot {
@@ -31,6 +34,7 @@ impl Slot {
             shutting_down: AtomicBool::new(false),
             idle: Condvar::new(),
             look_every: LOOK_EVERY,
+            command_wait: COMMAND_WAIT,
         }
     }
 

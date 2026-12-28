@@ -107,7 +107,7 @@ fn a_check_that_belongs_here_takes_a_local_slot_and_is_asked_about_once() -> Res
 #[test]
 fn a_cloud_check_holds_no_command_slot_and_its_fallback_waits_for_one() -> Result<()> {
     use_own_runner()?;
-    let r = Rig::new("named-commands", "pass", |cfg| {
+    let mut r = Rig::new("named-commands", "pass", |cfg| {
         let shell = cfg.work_dir.with_file_name("shell");
         drop(script(&shell, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n"));
         cfg.state_db = cfg.work_dir.with_file_name("commands.db");
@@ -117,6 +117,8 @@ fn a_cloud_check_holds_no_command_slot_and_its_fallback_waits_for_one() -> Resul
         drop(cfg.save(&file));
         crate::heavy::commands::configure(cfg, Some(&file));
     })?;
+    let brief = Duration::from_millis(50);
+    r.svc = Arc::new(r.another()?.with_slot(|slot| slot.command_wait = brief));
     let cfg = r.svc.config_snapshot()?;
     let pool = cfg.repo("demo")?.command_pool.clone();
     let taken = pool.map(|p| p.check(99, Duration::ZERO)).transpose()?.flatten();

@@ -131,7 +131,7 @@ impl DroverService {
 
     fn complete_batch_check(&self, check: &BatchCheck, cfg: &RepoConfig, actor: &str) -> Result<bool> {
         let store = self.store_access();
-        let verdict = match check.run(cfg, store, self.worktrees.as_ref(), actor, Duration::from_secs(15)) {
+        let verdict = match check.run(cfg, store, self.worktrees.as_ref(), actor, self.ci.command_wait) {
             Ok(Some(verdict)) => verdict,
             Ok(None) => {
                 check.defer_capacity(store)?;
@@ -159,7 +159,7 @@ impl DroverService {
         let host = self.host(&check.entry.repo)?;
         let newer = HeadWatch::start(host, &check, self.ci.look_every)?;
         let watch = held.watch(&stop, Some(&newer));
-        let wait = Duration::from_secs(15);
+        let wait = self.ci.command_wait;
         let result = match check.run(cfg, store, self.worktrees.as_ref(), actor, wait, &watch)? {
             Ran::Done(result) => *result,
             Ran::NoCapacity => {
@@ -222,9 +222,9 @@ impl DroverService {
 
 #[cfg(test)]
 impl DroverService {
-    pub(crate) fn look_every(mut self, every: Duration) -> Self {
-        if let Some(slots) = Arc::get_mut(&mut self.ci) {
-            slots.look_every = every;
+    pub(crate) fn with_slot(mut self, set: impl FnOnce(&mut crate::drive::slot::Slot)) -> Self {
+        if let Some(slot) = Arc::get_mut(&mut self.ci) {
+            set(slot);
         }
         self
     }
