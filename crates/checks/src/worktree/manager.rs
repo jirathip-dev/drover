@@ -4,11 +4,14 @@ use super::{
     update_prepared, Bounds, BranchFacts, Change, Checkout, UpdateOutcome,
 };
 use crate::config::RepoConfig;
+use crate::disk::lane_paths;
+use crate::disk::old_copies::{self, OldCopies};
 use crate::model::LaneInfo;
 use crate::shed::LaneRunner;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
@@ -114,6 +117,10 @@ pub trait WorktreeManager: Send + Sync {
         None
     }
 
+    fn clear_old_copies(&self, _repo_name: &str, _issue: u64, _lanes: &dyn LaneRunner) -> Option<OldCopies> {
+        None
+    }
+
     fn delete_branch(&self, _repo_name: &str, _cfg: &RepoConfig, _branch: &str) -> Result<()> {
         Ok(())
     }
@@ -188,6 +195,12 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn issue_worktree(&self, repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
         Some(self.work_dir.join(repo_name).join(format!("issue-{issue}")))
+    }
+
+    fn clear_old_copies(&self, repo_name: &str, issue: u64, lanes: &dyn LaneRunner) -> Option<OldCopies> {
+        let wt = self.work_dir.join(repo_name).join(format!("issue-{issue}"));
+        let live = || Some(lane_paths(&self.work_dir, lanes.list_lanes(None).ok()?.iter()));
+        old_copies::clear(&self.work_dir, &wt, live, SystemTime::now())
     }
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -394,6 +407,10 @@ mod tests {
         assert_eq!(MinimalWorktree.remote_head("demo", &cfg, "b")?, None);
         assert_eq!(MinimalWorktree.checked_out_branch(&cfg, Path::new("/tmp"))?, None);
         assert_eq!(MinimalWorktree.changed_lines("demo", &cfg, "abc")?, None);
+        assert_eq!(
+            MinimalWorktree.clear_old_copies("demo", 1, &FakeLaneRunner::new()),
+            None
+        );
         assert!(!MinimalWorktree.heads_merge_cleanly("demo", "abc", "def"));
         assert!(!MinimalWorktree.conflicts_with_integration("demo", &cfg, "abc")?);
         let lane = MinimalWorktree.prepare_for_lane("demo", &cfg, 1, "b", &FakeLaneRunner::new())?;

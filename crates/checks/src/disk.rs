@@ -14,6 +14,7 @@ mod activity;
 pub mod evict;
 mod locks;
 pub mod merged;
+pub mod old_copies;
 mod outputs;
 pub mod recheck;
 pub mod report;

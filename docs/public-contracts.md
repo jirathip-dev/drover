@@ -210,6 +210,56 @@ brand-new ask was inserted.
   is not Drover's, counts as idle only when every error is a refused permission and nothing that can be read is in the
   folder. Any other error is unknown.
 
+## [`crates/checks/src/disk/old_copies.rs`](../crates/checks/src/disk/old_copies.rs)
+
+- Cargo writes a unit's fingerprint when it builds the unit and never touches it when the unit is fresh. The fingerprints of
+  `cargo check` and `cargo clippy` differ only in the results of their dependencies. So neither age nor a newer copy proves
+  that a copy is unused. Only what makes Cargo compile it again does: its version left `Cargo.lock`, or a source is newer
+  than the unit's `dep-<name>` file, the same comparison Cargo makes. Where Cargo compares checksums, times prove nothing.
+- The `dep-<name>` file also lists the files whose times Cargo compares. For a registry or Git package it leaves out the
+  package's own sources, also when they are vendored inside the checkout, while rustc's list names them all. So a source
+  counts only when both lists have it. Cargo stores a path relative to the package or to the build folder, or an absolute
+  one; a source matches when its full path ends with the stored one.
+- Only the current form of the `dep-<name>` file without checksums is read (first bytes `01 00 00 00 ff 01`). In any other
+  form, cut short, or as a link or a pipe, it proves nothing and times do not count for that unit.
+- Cargo skips the times of everything in its home (`registry/src` and `git/checkouts`), also when a path package includes
+  a file from there. Only sources inside the checkout count here.
+- The file beside a unit's `.json` holds the unit's own result as little-endian hex. The last number of each entry in
+  `deps` is the result of the unit it was built with. A unit goes when every unit with such a result goes. A result that no
+  unit has proves nothing.
+- The package version is the folder name after `registry/src/<index>/` of the crate root, which rustc lists first in its
+  dep-info. The folder must carry the name of the unit's own package: any crate can include a file from the registry.
+  Path packages have none, so only a changed source counts for them. Nothing proves a Git package unused by itself.
+  rustc writes workspace sources relative to the workspace root. In a checkout with several lockfiles, a source must
+  have changed under each root where one of the sources exists.
+- Every `Cargo.lock` in the checkout is read, also in `target/` and in nested repositories, because a workspace there can
+  share the checkout's `target/`. At least one must be outside `target/`. A unit is foreign when no lockfile names its
+  package and its sources were not downloaded. A foreign unit and all it was built with stay: the lockfile that decides
+  about them is unknown.
+- With `--target`, build scripts and proc macros are in `target/debug` and their users in `target/<triple>/debug`, so the
+  units of all profiles under `target/` are judged together.
+- A fingerprint in an unknown form, without a complete result, or without exactly one `.json` file keeps the whole folder:
+  its result is unknown, and another unit may have been built with it. Cargo empties the result before it compiles and
+  fills it after. A unit folder without any file in it is skipped: Cargo makes the folders of all units first and writes
+  `invoked.timestamp` before it starts rustc, so nothing was ever built there. Interrupted builds leave such folders.
+- A `Cargo.lock` that names no package, or lists a dependency it has no package for, is incomplete and keeps the whole
+  folder. Otherwise every version it misses would look replaced.
+- A source list must be whole before it proves anything. rustc writes one rule per output, each with all sources, then
+  one empty rule per source. The rules must agree with the empty ones, and one output must be the list itself. Anything
+  else keeps the whole folder. A unit without a list is judged only by what it was built with.
+- The hash alone does not make a file part of a copy. The kind of unit in the fingerprint's name decides which folders,
+  file names and endings it can have; object files must have one of the two name forms of rustc. Every directory of a copy
+  is read to the bottom before it goes. One other entry, or one other file with the hash, keeps the copy.
+- The unit that ran a build script (`run-build-script-*`) stays when its `out` directory holds anything. The script chose
+  those names, so they prove nothing even when they look like the compiler's. No source list is read from there either.
+- A profile belongs to another workspace when a `Cargo.lock` is in any directory from the profile up to and including
+  `target/`. The versions in the checkout's own lockfiles say nothing about its copies.
+- Lockfiles, fingerprints and source lists are read only when they are regular files. A pipe would block the drive
+  forever, and a link can lead to one, so either keeps the whole folder.
+- The processes are read before Cargo's locks are taken, because Drover's own open lock files are inside the folder. The
+  copies are determined again under the locks.
+- The fingerprint moves first. If anything after it cannot be moved, Cargo builds the unit again instead of trusting it.
+
 ## [`crates/checks/src/disk/outputs.rs`](../crates/checks/src/disk/outputs.rs)
 
 - The reserve fallback runs only after `incremental` is exhausted. It accepts only individually identifiable

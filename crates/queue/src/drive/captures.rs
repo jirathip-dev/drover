@@ -1,6 +1,6 @@
-use super::{scrub_verify_hars, should_harvest_verify_hars, DriveReport};
+use super::{scrub_verify_hars, DriveReport};
 use crate::db::StoreAccess;
-use crate::model::QueueEntry;
+use crate::model::{IssueStage, LaneInfo, QueueEntry};
 use crate::shed::LaneRunner;
 use anyhow::Result;
 use std::path::Path;
@@ -31,5 +31,15 @@ pub fn scrub_ended(repo_name: &str, store: StoreAccess<'_>, lanes: &dyn LaneRunn
         if entry.is_some_and(|e| should_harvest_verify_hars(e.stage, lane, &lane.name)) {
             drop(scrub_verify_hars(repo_name, Path::new(&lane.cwd), &mut report));
         }
+    }
+}
+
+pub(super) fn should_harvest_verify_hars(stage: IssueStage, lane: &LaneInfo, lane_name: &str) -> bool {
+    match stage {
+        IssueStage::Review | IssueStage::Verify => {
+            stage == IssueStage::Verify || lane.role.as_deref() == Some("verify")
+        }
+        IssueStage::Design | IssueStage::Architect | IssueStage::Impl | IssueStage::Fix => false,
+        _ => lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify"),
     }
 }

@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Before a lane or a local check starts, Drover removes old copies of programs and libraries from its build folder. Only
+  what Cargo cannot use again goes, and a folder in use is left alone. The freed space is recorded as a `disk-reclaimed`
+  event.
+  See [old copies in a lane's build folder](docs/configuration.md#old-copies-in-a-lanes-build-folder) (#462).
 - `[check_runner.<name>]` adds a check runner of your own. `bin` is an adapter program that runs one check on a machine
   elsewhere. The runner has its own switch, repos, slots and time limit, and its adapter says before a check starts if it
   belongs there. A runner that cannot finish a check falls back to this host without a fix round. Edits apply without a

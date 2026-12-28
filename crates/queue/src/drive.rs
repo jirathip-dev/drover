@@ -30,6 +30,7 @@ pub use crate::worktree::manager::GitWorktreeManager;
 pub use crate::worktree::manager::WorktreeManager;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
+use captures::should_harvest_verify_hars;
 use landing::pre_merge_aborted;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1828,16 +1829,6 @@ fn harvest_kind(stage: IssueStage, has_spike: bool) -> HarvestKind {
     }
 }
 
-fn should_harvest_verify_hars(stage: IssueStage, lane: &LaneInfo, lane_name: &str) -> bool {
-    match stage {
-        IssueStage::Review | IssueStage::Verify => {
-            stage == IssueStage::Verify || lane.role.as_deref() == Some("verify")
-        }
-        IssueStage::Design | IssueStage::Architect | IssueStage::Impl | IssueStage::Fix => false,
-        _ => lane.role.as_deref() == Some("verify") || lane_name.ends_with("-verify"),
-    }
-}
-
 fn count_in_flight(entries: &[QueueEntry]) -> usize {
     entries
         .iter()
@@ -3029,6 +3020,7 @@ pub fn drive_repo_with_context(
         };
         turn.waiting.heavy |= gated_by_heavy_build;
         let action = turn.serial_gate(action);
+        ctx.clear_before_lane(worktrees, entry.issue, &action, actor);
         let action = if heavy.is_some() && action_needs_slot(&action) {
             disk_wait().map_or(action, |reason| FlowAction::Wait {
                 reason: crate::disk::hold_lane(&reason),
@@ -3430,6 +3422,9 @@ pub fn drive_repo_with_context(
                         continue;
                     }
                 };
+                if runner.is_local() {
+                    ctx.clear_old_copies(worktrees, entry.issue, actor);
+                }
                 let mut slots = heavy.as_deref_mut().filter(|_| runner.is_local());
                 if slots.is_some() {
                     if let Some(reason) = disk_wait() {
@@ -3468,6 +3463,9 @@ pub fn drive_repo_with_context(
                         if let FlowAction::Wait { reason } = turn.serial_gate(gated) {
                             checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
                             continue;
+                        }
+                        if !runner.is_local() {
+                            ctx.clear_old_copies(worktrees, entry.issue, actor);
                         }
                         let spawned =
                             early.spawn_fix(entry, &expected_pr, pr, &cwd, &output, &done_issues, &mut report)?;
@@ -3910,6 +3908,7 @@ pub fn drive_repo_with_context(
                     if merging.failed(entry, &expected_pr, &err, &mut report)? {
                         continue;
                     }
+                    ctx.clear_old_copies(worktrees, entry.issue, actor);
                     if entry.workflow.pending_merge.take().is_some() {
                         store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                     }
@@ -4131,6 +4130,7 @@ mod landing;
 mod lane_push;
 pub mod machines;
 mod merge_turn;
+mod old_copies;
 mod pr_body;
 use drover_runners::remote;
 pub mod repair;

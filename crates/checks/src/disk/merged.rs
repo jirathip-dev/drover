@@ -31,7 +31,7 @@ impl Cleared {
     }
 }
 
-fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     find_profiles(target, DEPTH, false, &mut found)?;
     found.sort();

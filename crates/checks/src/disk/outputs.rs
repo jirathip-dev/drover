@@ -19,7 +19,7 @@ fn ordinary(path: &Path, volume: &Metadata, now: SystemTime) -> Option<Metadata>
     (meta.is_file() && links(&meta) == 1 && disposable(&meta, volume, now)).then_some(meta)
 }
 
-fn unit_hash(hash: &str) -> bool {
+pub(super) fn unit_hash(hash: &str) -> bool {
     hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
