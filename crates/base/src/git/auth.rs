@@ -15,7 +15,7 @@ const USES_HOST: [&str; 8] = [
 
 /// Git with `args`. A Forgejo repo's token goes along in the environment, only for the server of its clone URL.
 pub fn git_command(cfg: &RepoConfig, args: &[&str]) -> Result<Command> {
-    let mut cmd = Command::new("git");
+    let mut cmd = super::real_git();
     cmd.args(args);
     if cfg.provider != ProviderKind::Forgejo || !args.iter().any(|arg| USES_HOST.contains(arg)) {
         return Ok(cmd);
@@ -165,6 +165,8 @@ mod tests {
                 .get_envs()
                 .any(|(_, v)| v.is_some_and(|v| v.to_string_lossy().contains(TOKEN)));
             assert_eq!(has_token, wanted, "{args:?}");
+            let real = ("GIT_NO_REPLACE_OBJECTS".as_ref(), Some("1".as_ref()));
+            assert!(cmd.get_envs().any(|set| set == real), "{args:?}");
         }
         Ok(())
     }

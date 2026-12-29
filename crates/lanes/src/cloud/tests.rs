@@ -5,7 +5,7 @@ use crate::git::out;
 use crate::model::{IssueStage, LaneInfo};
 use crate::scratch::ScratchDir;
 use crate::shed::{FakeLaneRunner, ShedRunner};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use drover_store::test_support::queue_entry;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -94,6 +94,17 @@ fn private_names_stay_here(cfg: &RepoConfig) -> Result<()> {
             "a later commit does not hide it: {message}"
         );
     }
+
+    let replaced = checkout()?;
+    commit(&replaced, "Acme Corp", "new.md", "text\n", "widget")?;
+    let other = ["commit-tree", "HEAD~1^{tree}", "-p", "HEAD~1", "-m", "clean"];
+    let named = ["-c", "user.name=alice", "-c", "user.email=alice@example.com"];
+    let other = out(&replaced, &[&named[..], &other[..]].concat())?;
+    out(&replaced, &["replace", "HEAD", &other])?;
+    let why = may_leave(cfg, &replaced, "Fix")
+        .err()
+        .context("a replacement hid the author")?;
+    assert!(why.to_string().contains("holds a private name"), "{why:#}");
 
     out(&clean, &["update-ref", "-d", "refs/remotes/origin/staging"])?;
     assert!(

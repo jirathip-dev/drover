@@ -1,5 +1,5 @@
 use crate::config::RepoConfig;
-use crate::git::git_with_auth;
+use crate::git::{git_with_auth, real_git};
 use crate::host::RepoHost;
 use crate::model::{is_forbidden_head_branch, HostPr};
 use crate::worktree::FETCH_BRANCHES;
@@ -34,7 +34,7 @@ pub fn ensure_clean_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = real_git()
         .env("LC_ALL", "C")
         .current_dir(cwd)
         .args(args)
@@ -424,6 +424,33 @@ mod tests {
         assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
         assert_eq!(git_stdout(&work, &["ls-remote", "origin", "drover/issue-5"])?, "");
         assert_eq!(host.list_prs(false)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_replacement_of_a_commit_changes_nothing_about_a_push() -> Result<()> {
+        let (root, work) = setup_pair()?;
+        let cfg = RepoConfig::default();
+        let host = FakeHost::new();
+        let push = || scan_and_push_branch(&work, &cfg, &host, 5, None, "drover/issue-5", PrStep::Keep);
+        let base = git_stdout(&work, &["rev-parse", "HEAD"])?;
+        let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
+        commit(&work, "key.txt", &secret)?;
+        let clean = git_stdout(&work, &["commit-tree", "HEAD~1^{tree}", "-p", "HEAD~1", "-m", "clean"])?;
+        git_stdout(&work, &["replace", "HEAD", &clean])?;
+        assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
+        assert_eq!(git_stdout(&work, &["ls-remote", "origin", "drover/issue-5"])?, "");
+
+        git_stdout(&work, &["reset", "-q", "--hard", &base])?;
+        commit(&work, "clean.txt", "public\n")?;
+        let head = git_stdout(&work, &["rev-parse", "HEAD"])?;
+        let around = git_stdout(&work, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "around"])?;
+        git_stdout(&work, &["replace", &base, &around])?;
+        let PushOutcome::Pushed { head_sha, .. } = push()? else {
+            bail!("the replacement made the branch look merged");
+        };
+        assert_eq!(head_sha, head);
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 

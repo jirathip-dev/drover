@@ -8,6 +8,14 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+/// Git that reads each commit as a push sends it, not a local replacement (`git replace`) of it.
+#[must_use]
+pub fn real_git() -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_NO_REPLACE_OBJECTS", "1");
+    git
+}
+
 pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     finished(dir, args, Command::output)
 }
@@ -21,7 +29,7 @@ fn finished<E>(dir: &Path, args: &[&str], run: impl FnOnce(&mut Command) -> Resu
 where
     Result<Output, E>: Context<Output, E>,
 {
-    let out = run(Command::new("git").arg("-C").arg(dir).args(args))
+    let out = run(real_git().arg("-C").arg(dir).args(args))
         .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
     if !out.status.success() {
         bail!(
@@ -175,4 +183,24 @@ pub fn github_slug(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{owner}/{repo}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::ScratchDir;
+
+    #[test]
+    fn a_plain_git_call_reads_the_commit_itself_and_not_its_local_replacement() -> Result<()> {
+        let dir = ScratchDir::new("real-commit")?;
+        out(&dir, &["init", "-q", "-b", "staging"])?;
+        out(&dir, &["config", "user.name", "alice"])?;
+        out(&dir, &["config", "user.email", "alice@example.com"])?;
+        out(&dir, &["commit", "-q", "--allow-empty", "-m", "original"])?;
+        let tree = out(&dir, &["rev-parse", "HEAD^{tree}"])?;
+        let other = out(&dir, &["commit-tree", &tree, "-m", "stand-in"])?;
+        out(&dir, &["replace", "HEAD", &other])?;
+        assert_eq!(out(&dir, &["log", "-1", "--format=%s"])?, "original");
+        Ok(())
+    }
 }

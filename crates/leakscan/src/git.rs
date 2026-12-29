@@ -6,8 +6,14 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+fn real_git() -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_NO_REPLACE_OBJECTS", "1");
+    git
+}
+
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = real_git()
         .env("LC_ALL", "C")
         .current_dir(repo_dir)
         .args(args)
@@ -155,7 +161,7 @@ fn parse_hunk(header: &str) -> Option<(usize, usize, usize)> {
 }
 
 fn scan_patches(repo_dir: &Path, revs: &[&str], names: &Names) -> Result<ScanReport> {
-    let mut child = Command::new("git")
+    let mut child = real_git()
         .env("LC_ALL", "C")
         .current_dir(repo_dir)
         .args(["-c", "core.quotePath=false", "-c", "log.showRoot=true"])
@@ -319,6 +325,29 @@ mod tests {
         assert_eq!(found, [("sensitive-file", None), ("github-classic-token", Some(2))]);
         assert_eq!(kinds(&dir, &["HEAD~1..HEAD"])?.len(), 0);
         assert!(scan_commits(&dir, &["no-such-ref"], &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_replacement_of_a_commit_hides_nothing_of_the_commit_that_is_pushed() -> Result<()> {
+        let dir = temp_repo()?;
+        commit(&dir, "key.txt", &secret())?;
+        run_git(&dir, &["commit", "--allow-empty", "-m", &secret()])?;
+        let clean = run_git(&dir, &["commit-tree", "HEAD~2^{tree}", "-p", "HEAD~2", "-m", "clean"])?;
+        for at in ["HEAD~1", "HEAD"] {
+            let leaks = run_git(&dir, &["rev-parse", at])?;
+            run_git(&dir, &["replace", leaks.trim(), clean.trim()])?;
+        }
+        let mut followed = Command::new("git");
+        followed.env_remove("GIT_NO_REPLACE_OBJECTS").current_dir(&*dir);
+        let shown = followed
+            .args(["-c", "core.useReplaceRefs=true", "log", "-p"])
+            .output()?;
+        assert!(shown.status.success() && !String::from_utf8_lossy(&shown.stdout).contains(&secret()));
+        let report = scan_commits(&dir, &["HEAD~2..HEAD"], &[])?;
+        let found: Vec<_> = report.findings.iter().map(|f| f.location.as_str()).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&"commit-message"), "{found:?}");
         Ok(())
     }
 
