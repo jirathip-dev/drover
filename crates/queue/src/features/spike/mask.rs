@@ -2,6 +2,7 @@ use super::filing::{named_repo, Fleet};
 use super::list_item;
 use crate::config::{scrub_names, RepoConfig};
 use crate::tracker_text::is_public;
+use anyhow::Result;
 use std::cmp::Reverse;
 
 const MASKED: &str = "***";
@@ -22,18 +23,20 @@ impl Name {
 pub(super) struct Mask(Vec<Name>);
 
 impl Mask {
-    pub(super) fn new((repo, cfg): (&str, &RepoConfig), fleet: Fleet<'_>, said: &str) -> Self {
-        let mut names: Vec<Name> = cfg.private_names.iter().cloned().map(Name::Anywhere).collect();
+    pub(super) fn new((repo, cfg): (&str, &RepoConfig), fleet: Fleet<'_>, said: &str) -> Result<Self> {
+        let mut names: Vec<Name> = cfg.names_to_scrub()?.into_iter().map(Name::Anywhere).collect();
         if is_public(cfg) {
             let own = format!("{repo} {}", cfg.slug);
             let others = fleet.repos.into_iter().flatten();
             let private = others.filter(|(other, there)| other.as_str() != repo && !is_public(there));
-            let hidden = private.flat_map(|(other, there)| names_of(other, there, said));
-            names.extend(hidden.filter(|name| !has_word(&own, name.text())));
+            for (other, there) in private {
+                let hidden = names_of(other, there, said)?.into_iter();
+                names.extend(hidden.filter(|name| !has_word(&own, name.text())));
+            }
         }
         names.retain(|name| !name.text().is_empty());
         names.sort_by_key(|name| Reverse(name.text().len()));
-        Self(names)
+        Ok(Self(names))
     }
 
     pub(super) fn apply(&self, text: &str) -> String {
@@ -44,8 +47,8 @@ impl Mask {
     }
 }
 
-fn names_of(repo: &str, cfg: &RepoConfig, said: &str) -> Vec<Name> {
-    let private = cfg.private_names.iter().cloned().map(Name::Anywhere);
+fn names_of(repo: &str, cfg: &RepoConfig, said: &str) -> Result<Vec<Name>> {
+    let private = cfg.names_to_scrub()?.into_iter().map(Name::Anywhere);
     let mut names: Vec<Name> = private.chain([Name::WholeWord(cfg.slug.clone())]).collect();
     let is_it = |name: &str| name.eq_ignore_ascii_case(repo) || name.eq_ignore_ascii_case(&cfg.slug);
     let proposed = said.lines().filter_map(list_item).filter_map(named_repo);
@@ -53,7 +56,7 @@ fn names_of(repo: &str, cfg: &RepoConfig, said: &str) -> Vec<Name> {
         let short = cfg.slug.rsplit('/').next().unwrap_or_default();
         names.extend([repo, short].map(|name| Name::WholeWord(name.to_string())));
     }
-    names
+    Ok(names)
 }
 
 fn has_word(text: &str, word: &str) -> bool {
@@ -83,8 +86,9 @@ fn without_word(text: &str, word: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::ProviderKind::{self, Anvil, Github};
+    use anyhow::Context as _;
 
-    fn masked(home: ProviderKind, said: &str) -> String {
+    fn masked(home: ProviderKind, said: &str) -> Result<String> {
         let repos = [
             ("web", home, "acme/web", vec!["Globex"]),
             ("app", Anvil, "initech/app-core", vec!["Initech", "App Labs"]),
@@ -105,19 +109,20 @@ mod tests {
             repos: Some(&repos),
             ..Fleet::default()
         };
-        let mask = |cfg| Mask::new(("web", cfg), fleet, said).apply(said);
-        repos.get("web").map_or_default(mask)
+        let web = repos.get("web").context("no web repo")?;
+        Ok(Mask::new(("web", web), fleet, said)?.apply(said))
     }
 
     #[test]
-    fn bug_197_a_public_repo_hides_a_private_repo_and_its_plain_name_only_with_a_proposal() {
+    fn bug_197_a_public_repo_hides_a_private_repo_and_its_plain_name_only_with_a_proposal() -> Result<()> {
         let said = "The app of App Labs is happy, see INITECH/app-core and app_core.\n- App: Fix it :: In app-core.";
         let shown = "The *** of *** is happy, see *** and ***_core.\n- ***: Fix it :: In ***.";
-        assert_eq!(masked(Github, said), shown);
-        assert_eq!(masked(Anvil, said), said);
+        assert_eq!(masked(Github, said)?, shown);
+        assert_eq!(masked(Anvil, said)?, said);
         let said =
             "The app is by Initech (initech/app-core) for Globex.\n- lib: Fix :: Hooli asks.\n- acme: Go :: Now.";
         let shown = "The app is by *** (***) for ***.\n- lib: Fix :: Hooli asks.\n- acme: Go :: Now.";
-        assert_eq!(masked(Github, said), shown);
+        assert_eq!(masked(Github, said)?, shown);
+        Ok(())
     }
 }

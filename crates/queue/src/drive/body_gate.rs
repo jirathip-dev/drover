@@ -150,7 +150,7 @@ impl Gate {
             cfg.integration.replace('\'', ""),
             pr_body::EARLY_BODY
         );
-        let (ok, tail) = worktrees.run_checks_limited(cwd, &command, &cfg.lane_env(), None, &bounds)?;
+        let (ok, tail) = worktrees.run_checks_limited(cwd, &command, &cfg.lane_env()?, None, &bounds)?;
         let tail: String = cfg.scrub(tail.trim()).chars().take(OUTPUT_CHARS).collect();
         let report = remote::read_json(&report, "Gatekeeper report").map_err(|e| anyhow!("{e:#}: {tail}"))?;
         let outcome = remote::rows(&report)?

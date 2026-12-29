@@ -64,7 +64,7 @@ fn install(pool: &Pool, exe: &Path) -> Result<PathBuf> {
 
 impl RepoConfig {
     pub fn agent_env(&self, role: &str, issue: Option<u64>) -> Result<Env> {
-        let mut values = self.lane_env();
+        let mut values = self.lane_env()?;
         let Some(pool) = &self.command_pool else {
             return Ok(values);
         };

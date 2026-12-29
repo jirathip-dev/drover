@@ -453,14 +453,14 @@ fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&s
 pub fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, &Bounds::default())?;
+    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env()?, lease, &Bounds::default())?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
 pub fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, &Bounds::default())?;
+    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env()?, lease, &Bounds::default())?;
     Ok((code == Some(0), stdout, cfg.scrub(&tail)))
 }
 

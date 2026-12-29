@@ -28,6 +28,7 @@ review_agent = "codex"              # optional agent override for review/verify 
 review_model = "gpt-5.4"            # optional model override (falls back to `model`)
 review_effort = "high"              # optional reasoning effort (falls back to `effort`)
 private_names = ["Client Co"]       # $DROVER_PRIVATE_NAMES for checks and lanes; masked in logs and issues, refused in pushes (commit authors too)
+private_names_files = ["~/.config/drover/secrets/private-names.txt"]  # more of them, from a file on this host
 mcp = ["docs"]                      # the only MCP servers lanes get, from the worktree's .mcp.json
 hook_secret = "…"                   # optional Anvil webhook signing secret
 
@@ -90,6 +91,43 @@ Drover's own clone follows the config for every provider: when `clone_url` or `a
 sets it as the `origin` of the clone it already has before the next fetch. You do not need to clone again. A redirect in
 that fetch stops the repo with the error above.
 
+### Private names from a file
+
+`private_names` stand in `drover.toml`. If that file is kept in a Git repo, put a longer list in a file of its own:
+
+```toml
+[repo.my-repo]
+private_names_files = ["~/.config/drover/secrets/private-names.txt"]
+```
+
+- A path starts with `/` or `~/`. A new or other path in `drover.toml` counts after Drover starts again; an edit of the file
+  itself counts at once.
+- The file has one name per line. Empty lines and lines that start with `#` or `?` are skipped. Use `?` for a name that
+  is also an ordinary word.
+- The names add to `private_names` and work in the same places: `$DROVER_PRIVATE_NAMES`, the scan of commits, PR texts
+  and prompts before they leave this host, and the scrubbing of stored logs and events.
+- Drover reads the file each time it needs the names. An edit counts for every lane, check and push that starts after it. A
+  lane or check that already runs, and the repeat of a failed check, goes on with the names it started with. Drover's own
+  events and logs still mask a name that was taken out, until Drover starts again. It never copies a name into `drover.toml`.
+- As with `private_names`, a push is refused when a new line only contains a name inside a longer word. The scan of
+  PR texts, of commit authors, of prompts and new lines for a cloud machine, and of the commits of a check on another
+  machine does the same. The other scans look for the whole word.
+- Upper and lower case do not matter, also for letters such as `É`.
+
+**A file that cannot be used never means "no names".** This is so when a file is missing, is open to other users of the
+machine (run `chmod 600`), belongs to another user, is not a plain file or not UTF-8, holds no name, or has a name of fewer
+than 3 characters or with a control character. The drive of that repo then stops with an error: it starts no lane or
+check, pushes no branch, merges nothing and sends nothing to a mirror or a cloud machine. What already runs goes on. No
+try is used up, and work goes on by itself once the file is right. If the file breaks in the seconds while a drive is
+under way, that drive can still finish a merge it had begun, or count one failed try. Until the file is right:
+
+- each drive records a `drive-error` event that names the file, and the line if one is wrong, but never a name
+- `drover doctor` shows a failure in the row `private_names_files <repo>`
+- text that Drover would have scrubbed is replaced by the reason, because a name could be in it
+
+**Remove `DROVER_PRIVATE_NAMES=…` from the start of `check_cmd`** when you use a file. Such a prefix replaces the whole
+list for that check, so the names from the file would be missing there.
+
 ## Outbound mirrors and checks
 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
@@ -113,6 +151,7 @@ shows them. Older events are shown with a reason too, and the stored rows do not
 |---|---|
 | `leak-refused` | The leak scan refused the push |
 | `login-refused` | The mirror refused the login |
+| `names-unknown` | A [file with private names](#private-names-from-a-file) cannot be used, and `detail` says why. Nothing was sent |
 | `no-answer` | The push got no clear answer, and the commit was not seen on the mirror |
 | `not-reachable` | Anvil or the mirror could not be reached |
 | `source-unreadable` | The branch to push could not be read |

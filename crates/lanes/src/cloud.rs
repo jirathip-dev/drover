@@ -73,19 +73,20 @@ pub(crate) fn upstream(cfg: &RepoConfig) -> String {
 }
 
 pub(crate) fn may_leave(cfg: &RepoConfig, cwd: &Path, prompt: &str) -> Result<()> {
-    let said = scan_labeled_texts([("prompt", prompt)], &cfg.private_names);
+    let names = cfg.all_private_names()?;
+    let said = scan_labeled_texts([("prompt", prompt)], &names);
     ensure!(said.is_clean(), "the leak scan found {}", said.summary());
-    ensure!(!cfg.holds_private_name(prompt), "the prompt holds a private name");
+    ensure!(!cfg.holds_private_name(prompt)?, "the prompt holds a private name");
 
     let base = upstream(cfg);
     let revs = ["HEAD", "--not", base.as_str()];
-    let sent = scan_commits(cwd, &revs, &cfg.private_names).context("scanning the unmerged commits")?;
+    let sent = scan_commits(cwd, &revs, &names).context("scanning the unmerged commits")?;
     ensure!(sent.is_clean(), "the leak scan found {}", sent.summary());
     let show = ["log", "-c", "-p", "--text", "--no-ext-diff", "--no-textconv"];
     let args = [&show[..], &["--format=%an%n%ae%n%cn%n%ce%n%B"], &revs[..], &["--"]].concat();
     let sent = crate::git::raw(cwd, &args).context("reading the unmerged commits")?;
     ensure!(
-        !cfg.holds_private_name(&sent),
+        !cfg.holds_private_name(&sent)?,
         "an unmerged commit on this branch holds a private name"
     );
     Ok(())

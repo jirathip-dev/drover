@@ -302,7 +302,10 @@ impl Remote<'_> {
         ensure!(seen.head.is_none_or(|h| h == c.head), "the worktree left the PR head");
         ensure!(seen.dirty != Some(true), "the worktree has uncommitted changes");
         let sent = format!("{}\n{}", self.cfg.integration, c.body);
-        ensure!(self.cfg.scrub(&sent) == sent, "the PR body holds a private name");
+        ensure!(
+            self.cfg.scrub_outgoing(&sent)? == sent,
+            "the PR body holds a private name"
+        );
         Ok(())
     }
 
@@ -312,7 +315,7 @@ impl Remote<'_> {
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE).is_some_and(|planned| planned.runs) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
-            let env = self.cfg.lane_env();
+            let env = self.cfg.lane_env()?;
             self.worktrees.confirm_base(self.cfg, cwd, &self.bounds()?)?;
             let (ok, tail) = self
                 .worktrees

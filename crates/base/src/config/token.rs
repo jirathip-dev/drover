@@ -1,8 +1,8 @@
 use super::{expand_tilde, filled_text, RepoConfig};
 use anyhow::{ensure, Context, Result};
-use std::fs::{File, Metadata};
+use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const OTHER_USERS: u32 = 0o077;
@@ -16,24 +16,34 @@ impl RepoConfig {
 
 fn read_token(file: &Path) -> Result<String> {
     let path = expand_tilde(file);
-    let reading = || format!("reading token_file {}", path.display());
-    let mut open = File::open(&path).with_context(reading)?;
-    let meta = open.metadata().with_context(reading)?;
-    ensure_private(&path, &meta, rustix::process::geteuid().as_raw())?;
-    let mut raw = String::new();
-    open.read_to_string(&mut raw).with_context(reading)?;
-    filled_text("token_file", &path, &raw)
+    filled_text("token_file", &path, &read_own_file("token_file", &path)?)
 }
 
-fn ensure_private(path: &Path, meta: &Metadata, user: u32) -> Result<()> {
+pub(super) fn read_own_file(key: &str, file: &Path) -> Result<String> {
+    let reading = || format!("reading {key} {}", file.display());
+    let no_wait = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+    let mut open = OpenOptions::new()
+        .read(true)
+        .custom_flags(no_wait)
+        .open(expand_tilde(file))
+        .with_context(reading)?;
+    let meta = open.metadata().with_context(reading)?;
+    ensure!(meta.is_file(), "{}: this is not a file", reading());
+    ensure_private(key, file, &meta, rustix::process::geteuid().as_raw())?;
+    let mut raw = String::new();
+    open.read_to_string(&mut raw).with_context(reading)?;
+    Ok(raw)
+}
+
+fn ensure_private(key: &str, path: &Path, meta: &Metadata, user: u32) -> Result<()> {
     let (file, mode) = (path.display(), meta.mode() & 0o777);
     ensure!(
         meta.uid() == user,
-        "token_file {file} belongs to another user of this machine, so Drover does not use it: `chown` it to the user Drover runs as, and `chmod 600` it"
+        "{key} {file} belongs to another user of this machine, so Drover does not use it: `chown` it to the user Drover runs as, and `chmod 600` it"
     );
     ensure!(
         mode & OTHER_USERS == 0,
-        "token_file {file} is open to other users of this machine (mode {mode:03o}), so Drover does not use it: run `chmod 600 {file}`"
+        "{key} {file} is open to other users of this machine (mode {mode:03o}), so Drover does not use it: run `chmod 600 {file}`"
     );
     Ok(())
 }
@@ -77,8 +87,8 @@ mod tests {
         }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
         let meta = std::fs::metadata(&file)?;
-        ensure_private(&file, &meta, meta.uid())?;
-        let foreign = ensure_private(&file, &meta, meta.uid() + 1)
+        ensure_private("token_file", &file, &meta, meta.uid())?;
+        let foreign = ensure_private("token_file", &file, &meta, meta.uid() + 1)
             .err()
             .context("not refused")?;
         assert!(foreign.to_string().contains("belongs to another user"), "{foreign}");

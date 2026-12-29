@@ -1,5 +1,5 @@
 use crate::identity::scan_identities;
-use crate::patterns::{is_sensitive_filename, scan_text};
+use crate::patterns::{is_sensitive_filename, scan_text, Names};
 use crate::{LeakFinding, ScanReport};
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader};
@@ -21,7 +21,7 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 struct PatchScan<'a> {
-    private_names: &'a [String],
+    names: &'a Names,
     report: ScanReport,
     commit: String,
     file: String,
@@ -43,8 +43,8 @@ fn header_path(line: &str) -> Option<&str> {
     Some(path)
 }
 
-fn masked_path(path: &str, private_names: &[String]) -> String {
-    let is_safe = |text: &str| scan_text("", text, private_names).is_empty();
+fn masked_path(path: &str, names: &Names) -> String {
+    let is_safe = |text: &str| scan_text("", text, names).is_empty();
     if is_safe(path) {
         return path.to_string();
     }
@@ -60,9 +60,9 @@ fn masked_path(path: &str, private_names: &[String]) -> String {
 }
 
 impl<'a> PatchScan<'a> {
-    fn new(private_names: &'a [String]) -> Self {
+    fn new(names: &'a Names) -> Self {
         Self {
-            private_names,
+            names,
             report: ScanReport::default(),
             commit: String::new(),
             file: String::new(),
@@ -86,7 +86,7 @@ impl<'a> PatchScan<'a> {
         if is_sensitive_filename(&path) {
             kinds.push("sensitive-file".into());
         }
-        let hits = scan_text(&location, &path, self.private_names);
+        let hits = scan_text(&location, &path, self.names);
         kinds.extend(hits.into_iter().map(|hit| format!("{} in the file name", hit.kind)));
         self.report.findings.extend(kinds.into_iter().map(|kind| LeakFinding {
             kind,
@@ -108,9 +108,9 @@ impl<'a> PatchScan<'a> {
         }
         let text = line.get(self.parents..).unwrap_or_default();
         let location = self.location();
-        let mut hits = scan_text(&location, text, self.private_names);
+        let mut hits = scan_text(&location, text, self.names);
         if text.contains('\0') {
-            for hit in scan_text(&location, &text.replace('\0', ""), self.private_names) {
+            for hit in scan_text(&location, &text.replace('\0', ""), self.names) {
                 if !hits.contains(&hit) {
                     hits.push(hit);
                 }
@@ -131,7 +131,7 @@ impl<'a> PatchScan<'a> {
         } else if line.starts_with("diff --") {
             self.check_path();
             let path = header_path(line).with_context(|| format!("unreadable patch header in {}", self.commit))?;
-            self.file = masked_path(path, self.private_names);
+            self.file = masked_path(path, self.names);
             self.unchecked_path = Some(path.to_string());
         } else if line.starts_with("deleted file mode") {
             self.unchecked_path = None;
@@ -154,7 +154,7 @@ fn parse_hunk(header: &str) -> Option<(usize, usize, usize)> {
     Some((parents, first.parse().ok()?, count.parse().ok()?))
 }
 
-fn scan_patches(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
+fn scan_patches(repo_dir: &Path, revs: &[&str], names: &Names) -> Result<ScanReport> {
     let mut child = Command::new("git")
         .env("LC_ALL", "C")
         .current_dir(repo_dir)
@@ -182,7 +182,7 @@ fn scan_patches(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .context("running git log for the leak scan")?;
-    let mut scan = PatchScan::new(private_names);
+    let mut scan = PatchScan::new(names);
     let mut reader = BufReader::new(child.stdout.take().context("git log has no output pipe")?);
     let mut raw = Vec::new();
     while reader.read_until(b'\n', &mut raw)? > 0 {
@@ -219,11 +219,12 @@ pub fn scan_commits(repo_dir: &Path, revs: &[&str], private_names: &[String]) ->
     args.extend(revs);
     args.push("--");
     let messages = run_git(repo_dir, &args)?;
+    let names = Names::new(private_names);
     let mut report = ScanReport {
-        findings: scan_text("commit-message", &messages, private_names),
+        findings: scan_text("commit-message", &messages, &names),
     };
     report.extend(scan_authors(repo_dir, revs, private_names)?);
-    report.extend(scan_patches(repo_dir, revs, private_names)?);
+    report.extend(scan_patches(repo_dir, revs, &names)?);
     Ok(report)
 }
 

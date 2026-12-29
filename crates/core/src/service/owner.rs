@@ -366,10 +366,15 @@ impl DroverService {
         let (store, actor) = (self.store_access(), r.operator());
         settle_issue(host, store, actor, entry, (r.pr, part), &mut report)?;
         follow_through_merge(&r.repo, store, host, entry, r.pr, actor, &mut report)?;
-        for (remote, branch, leak_check) in mirror_targets(cfg) {
-            if host.trigger_mirror(remote, branch, leak_check).is_err() {
-                report.actions.push("staging mirror pending, verify mirror-sync".into());
+        match mirror_targets(cfg) {
+            Ok(targets) => {
+                for (remote, branch, leak_check) in targets {
+                    if host.trigger_mirror(remote, branch, leak_check).is_err() {
+                        report.actions.push("staging mirror pending, verify mirror-sync".into());
+                    }
+                }
             }
+            Err(why) => report.actions.push(format!("staging mirror pending: {why:#}")),
         }
         Ok(report.actions)
     }

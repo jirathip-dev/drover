@@ -35,6 +35,13 @@ fn a_secret_that_cannot_be_cut_out_holds_the_text_on_every_tracker() {
 }
 
 #[test]
+fn a_text_is_held_when_the_names_file_is_missing() {
+    let mut cfg = repo(ProviderKind::Github);
+    cfg.private_names_files.push("/nowhere/names.txt".into());
+    assert_eq!(clean(&cfg, "Hooli asks for it."), Err(Held::Names));
+}
+
+#[test]
 fn a_finding_about_security_stays_off_a_public_tracker_only() {
     let (public, private) = (repo(ProviderKind::Github), repo(ProviderKind::Anvil));
     for text in [

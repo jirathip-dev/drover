@@ -1,4 +1,5 @@
 use super::Remote;
+use crate::git_push::scan_new_commits;
 use crate::process;
 use crate::scratch::ScratchDir;
 use anyhow::{ensure, Context, Result};
@@ -54,8 +55,14 @@ impl Remote<'_> {
         let listed = File::open(&path).context("the list of commits to send")?;
         let sent = self.git(dir, &["cat-file", "--batch"], listed.into())?;
         ensure!(
-            !self.cfg.holds_private_name(&sent),
+            !self.cfg.holds_private_name(&sent)?,
             "a commit on this PR branch holds a private name, so nothing was sent"
+        );
+        let report = scan_new_commits(dir, self.cfg, &[head, "--not", base])?;
+        ensure!(
+            report.is_clean(),
+            "the leak scan found {}, so nothing was sent",
+            report.summary()
         );
         Ok(())
     }

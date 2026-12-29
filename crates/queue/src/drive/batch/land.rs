@@ -3,7 +3,7 @@ use super::{save_member, show, BatchCtx, LANDED_TITLE};
 use crate::db::Store;
 use crate::drive::closing::left_open_text;
 use crate::drive::{
-    attach_issue_labels, follow_through_merge, land_hold_wait_reason, mark_part, mirror_targets, only_part, DriveReport,
+    attach_issue_labels, follow_through_merge, land_hold_wait_reason, landing, mark_part, only_part, DriveReport,
 };
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
@@ -148,6 +148,7 @@ impl BatchCtx<'_> {
         for m in &mut batch.members {
             self.read_member(m)?;
         }
+        self.cfg().all_private_names()?;
         let (title, body) = batch.pr_text()?;
         let clean = crate::git_push::ensure_clean_pr_text(self.cfg(), Some(&title), Some(&body));
         Ok(match clean {
@@ -289,11 +290,7 @@ impl BatchCtx<'_> {
                 ),
             );
         }
-        if let Ok(anvil) = crate::host::anvil_host(self.cfg()) {
-            for (remote, branch, leak_check) in mirror_targets(&cfg) {
-                drop(anvil.trigger_mirror(remote, branch, leak_check));
-            }
-        }
+        landing::push_mirrors(self.repo(), &cfg, report);
         self.settle(batch, report)
     }
 

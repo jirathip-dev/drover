@@ -434,7 +434,7 @@ impl Check {
         wait: Duration,
         outdated: Option<&HeadWatch>,
     ) -> Result<Ran> {
-        let mut env = cfg.lane_env();
+        let mut env = cfg.lane_env()?;
         let permit = if let Some(pool) = &cfg.command_pool {
             let Some(permit) = pool.check(self.entry.issue, wait)? else {
                 return Ok(Ran::NoCapacity);

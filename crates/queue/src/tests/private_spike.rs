@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod names_file;
+
 const TOKEN: &str = concat!("ghp_", "1234567890abcdef1234");
 const HOME: &str = "globex-portal";
 const LANE: &str = "spike-lane";
@@ -118,6 +120,12 @@ impl Bench {
     }
 
     fn says(&self, note: &str) -> Result<String> {
+        self.lane_ends_with(note)?;
+        self.drive()?;
+        self.ask()
+    }
+
+    fn lane_ends_with(&self, note: &str) -> Result<()> {
         self.lanes.with_state(|s| {
             let lane = LaneInfo {
                 name: LANE.into(),
@@ -129,9 +137,7 @@ impl Bench {
             };
             s.lanes.insert(LANE.into(), lane);
             s.messages.insert(LANE.into(), vec![note.into()]);
-        })?;
-        self.drive()?;
-        self.ask()
+        })
     }
 
     fn ask(&self) -> Result<String> {

@@ -106,7 +106,7 @@ fn issue_439_a_slow_recovery_of_the_base_is_no_failed_plan_for_the_gates_left_he
         let rig = left_by_a_remote_run()?;
         let left = rig.remote_pass.borrow().as_ref().context("a pass")?.left.clone();
         assert_eq!(left, ["rust/test"]);
-        let (runs, env) = (Cell::new(0), rig.cfg.lane_env());
+        let (runs, env) = (Cell::new(0), rig.cfg.lane_env()?);
         let rounds = Rounds {
             cfg: &rig.cfg,
             cwd: &rig.cwd,

@@ -1,4 +1,4 @@
-use crate::patterns::matches_private_name;
+use crate::patterns::Names;
 use crate::{LeakFinding, ScanReport};
 use std::collections::BTreeSet;
 
@@ -15,11 +15,8 @@ pub fn scan_identities<'a>(
     people: impl IntoIterator<Item = &'a str>,
     private_names: &[String],
 ) -> ScanReport {
-    let is_private = |who: &&str| {
-        let lower = who.to_ascii_lowercase();
-        private_names.iter().any(|name| matches_private_name(&lower, name))
-    };
-    let hits: Vec<&str> = people.into_iter().filter(is_private).collect();
+    let names = Names::new(private_names);
+    let hits: Vec<&str> = people.into_iter().filter(|who| names.are_in(who)).collect();
     let different = hits.iter().collect::<BTreeSet<_>>().len();
     let findings = (different > 0).then(|| LeakFinding {
         kind: PRIVATE_IDENTITY.into(),

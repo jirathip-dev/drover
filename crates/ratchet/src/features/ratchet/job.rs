@@ -228,7 +228,7 @@ pub(crate) fn run_with(
         }
         Resolved::Recipe { metrics, .. } => metrics,
     };
-    let max_secs = rcfg.ratchet_measure_max_minutes.saturating_mul(60);
+    let max_secs = rcfg.ratchet.ratchet_measure_max_minutes.saturating_mul(60);
     let measured = collect_measurements(runner, &cwd, &metrics, max_secs)?;
     let sha = head_sha(&cwd);
     let rows = svc.with_store(|s| store::record_run(s, repo, job, &sha, &host_name(), &measured, actor))?;
@@ -377,7 +377,7 @@ pub fn measure_for_repo(
     job: &str,
     metric: Option<&str>,
 ) -> Result<Vec<MeasureLine>> {
-    let max_minutes = svc.config_snapshot()?.repo(repo)?.ratchet_measure_max_minutes;
+    let max_minutes = svc.config_snapshot()?.repo(repo)?.ratchet.ratchet_measure_max_minutes;
     let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
     measure_with_runner(&ShellRunner::with_fixed_bugs(fixed_bugs), dir, job, metric, max_minutes)
 }

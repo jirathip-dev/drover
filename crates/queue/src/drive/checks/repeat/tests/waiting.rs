@@ -36,7 +36,7 @@ fn gates_that_run_one_by_one_share_the_waiting_of_their_run() -> Result<()> {
             ready: &|_| Ok(()),
             run: &|command, left| {
                 let bounds = Bounds::within(left);
-                (rig.trees).run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env(), None, &bounds)
+                (rig.trees).run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env()?, None, &bounds)
             },
             note: &|_| bail!("a repeat"),
         };

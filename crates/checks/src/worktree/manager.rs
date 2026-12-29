@@ -266,8 +266,8 @@ impl WorktreeManager for GitWorktreeManager {
             crate::ratchet::lab::GitLab::new(
                 cwd,
                 &cfg.integration,
-                cfg.ratchet_measure_max_minutes,
-                cfg.ratchet_check_max_minutes,
+                cfg.ratchet.ratchet_measure_max_minutes,
+                cfg.ratchet.ratchet_check_max_minutes,
             )
             .with_fixed_bugs(fixed_bugs),
         ))

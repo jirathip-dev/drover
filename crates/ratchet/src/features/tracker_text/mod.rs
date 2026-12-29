@@ -50,6 +50,7 @@ const SECURITY_STARTS: [&str; 16] = [
 pub enum Held {
     Secret,
     Security,
+    Names,
 }
 
 impl Held {
@@ -57,6 +58,7 @@ impl Held {
         match self {
             Self::Secret => "it holds something that looks like a secret",
             Self::Security => "it is about security and the tracker is public",
+            Self::Names => "the file with the private names cannot be used",
         }
     }
 }
@@ -103,7 +105,7 @@ pub fn clean(cfg: &RepoConfig, text: &str) -> std::result::Result<Cleaned, Held>
         return Err(Held::Secret);
     }
     Ok(Cleaned {
-        text: cfg.scrub(&safe.text),
+        text: cfg.scrub_outgoing(&safe.text).map_err(|_| Held::Names)?,
         ..safe
     })
 }

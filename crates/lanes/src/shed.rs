@@ -842,14 +842,12 @@ impl FakeLaneRunner {
 
 impl LaneRunner for FakeLaneRunner {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
-        if let Some(hook) = self
+        let hook = self
             .on_next_list
             .lock()
             .map_err(|_| anyhow!("fake lane hook lock poisoned"))?
-            .take()
-        {
-            hook()?;
-        }
+            .take();
+        hook.map_or(Ok(()), |hook| hook())?;
         if self.with_state(|s| s.fail_list)? {
             return Err(anyhow!("fake lane listing failed"));
         }

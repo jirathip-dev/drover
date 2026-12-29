@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub use git::scan_commits;
 pub use identity::scan_identities;
-use patterns::scan_text;
+use patterns::{scan_text, Names};
 
 /// One detected secret or private-name hit; never contains the raw secret value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,9 +67,9 @@ pub fn scan_labeled_texts<'a>(
     items: impl IntoIterator<Item = (&'a str, &'a str)>,
     private_names: &[String],
 ) -> ScanReport {
-    let mut report = ScanReport::default();
+    let (mut report, names) = (ScanReport::default(), Names::new(private_names));
     for (location, text) in items {
-        report.findings.extend(scan_text(location, text, private_names));
+        report.findings.extend(scan_text(location, text, &names));
     }
     report
 }
@@ -83,6 +83,38 @@ mod tests {
         let safe = "prefixes ghp_ and github_pat_ and AKIA1234 and -----BEGIN CERTIFICATE-----";
         let report = scan_labeled_texts([("doc.md", safe)], &["AcmeCorp".into()]);
         assert!(report.is_clean(), "unexpected hits: {:?}", report.findings);
+    }
+
+    #[test]
+    fn a_private_name_is_found_anywhere_in_a_line() {
+        let names = ["AcmeCorp", " Umbrella ", "\u{c9}toile", "ab", ""].map(String::from);
+        for (text, hit) in [
+            ("acmecorp", true),
+            ("xACMECORPx", true),
+            ("an aacmecorp", true),
+            ("for umbrella", true),
+            ("chez \u{c9}TOILE", true),
+            ("acmecor", false),
+            ("ab umbrell", false),
+        ] {
+            assert_eq!(!scan_labeled_texts([("doc", text)], &names).is_clean(), hit, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_private_name_is_found_in_any_case_also_outside_ascii() {
+        for (name, text, hit) in [
+            ("Étoile", "chez étoile", true),
+            ("étoile", "xÉTOILEx", true),
+            ("Жук", "для ЖУКА", true),
+            ("Σίσυφος", "ΣΊΣΥΦΟΣ", true),
+            ("Straße", "STRASSE 5", true),
+            ("STRASSE", "straße", false),
+            ("Étoile", "etoile", false),
+        ] {
+            let found = !scan_labeled_texts([("doc", text)], &[name.into()]).is_clean();
+            assert_eq!(found, hit, "{name} in {text}");
+        }
     }
 
     #[test]

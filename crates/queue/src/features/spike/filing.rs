@@ -1,5 +1,8 @@
 use super::mask::Mask;
-use super::{fallback_findings, promote_plan, proposed_issues, tail_chars, Planned, Proposed, SpikeCtx, SECRET_PART};
+use super::{
+    fallback_findings, promote_plan, proposed_issues, read_findings, tail_chars, LaneFindings, Planned, Proposed,
+    SpikeCtx, SECRET_PART,
+};
 use crate::config::RepoConfig;
 use crate::drive::DriveReport;
 use crate::host::RepoHost;
@@ -106,7 +109,7 @@ impl Home<'_> {
             private_names: names.map(ToString::to_string).to_vec(),
             ..RepoConfig::default()
         };
-        home.holds_private_name(text) || self.head.is_some_and(|head| names_commit(text, head))
+        home.holds_private_name(text).unwrap_or(true) || self.head.is_some_and(|head| names_commit(text, head))
     }
 
     fn holds(&self, proposed: &Proposed) -> bool {
@@ -125,6 +128,7 @@ impl Home<'_> {
     pub(super) fn checked(&self, whole: &str, note: &str) -> std::result::Result<Cleaned, Held> {
         let unmasked = RepoConfig {
             private_names: Vec::new(),
+            private_names_files: Vec::new(),
             ..self.cfg.clone()
         };
         let redacted = clean_finding(&unmasked, whole)?.redacted;
@@ -231,10 +235,9 @@ fn for_other_repo(
     (repo, cfg): (&str, &RepoConfig),
     fleet: Fleet<'_>,
 ) -> std::result::Result<(String, String), &'static str> {
-    let mut private_names = [home.cfg.private_names.as_slice(), &cfg.private_names].concat();
-    private_names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
     let both = RepoConfig {
-        private_names,
+        private_names: [home.cfg.private_names.as_slice(), &cfg.private_names].concat(),
+        private_names_files: [home.cfg.private_names_files.as_slice(), &cfg.private_names_files].concat(),
         ..cfg.clone()
     };
     let safe = clean_finding(&both, &whole_text(proposed, title)).map_err(Held::why)?;
@@ -251,8 +254,12 @@ fn for_other_repo(
         )
     });
     let body = promoted_body(proposed, seed.as_ref(), &cfg.integration);
-    let there = Mask::new((repo, cfg), fleet, home.said);
-    Ok((there.apply(&both.scrub(title)), there.apply(&both.scrub(&body))))
+    let there = Mask::new((repo, cfg), fleet, home.said).map_err(|_| Held::Names.why())?;
+    let clean = |text: &str| match both.scrub_outgoing(text) {
+        Ok(safe) => Ok(there.apply(&safe)),
+        Err(_) => Err(Held::Names.why()),
+    };
+    Ok((clean(title)?, clean(&body)?))
 }
 
 #[must_use]
@@ -359,16 +366,34 @@ fn spike_title(entry: &QueueEntry) -> String {
 }
 
 impl SpikeCtx<'_, '_> {
-    pub(super) fn home<'a>(&'a self, issue: u64, branch: &'a str, head: Option<&'a str>, said: &'a str) -> Home<'a> {
-        Home {
-            mask: Mask::new((self.lane.repo_name, self.lane.cfg), self.fleet, said),
+    pub(super) fn home<'a>(
+        &'a self,
+        issue: u64,
+        branch: &'a str,
+        head: Option<&'a str>,
+        said: &'a str,
+    ) -> Result<Home<'a>> {
+        Ok(Home {
+            mask: Mask::new((self.lane.repo_name, self.lane.cfg), self.fleet, said)?,
             repo: self.lane.repo_name,
             cfg: self.lane.cfg,
             issue,
             branch,
             head,
             said,
+        })
+    }
+
+    pub(crate) fn names_are_known(&self, entry: &QueueEntry) -> Result<()> {
+        if entry.workflow.spike.is_some() {
+            Mask::new((self.lane.repo_name, self.lane.cfg), self.fleet, "")?;
         }
+        self.lane.cfg.all_private_names().map(drop)
+    }
+
+    pub(super) fn findings_of(&self, entry: &QueueEntry, lane: &str) -> Result<Option<LaneFindings>> {
+        self.names_are_known(entry)?;
+        Ok(read_findings(self.lane.lanes, lane).ok())
     }
 
     pub(super) fn targets(&self, entry: &QueueEntry, home: Home<'_>, note: &str) -> Vec<SpikeTarget> {
@@ -464,7 +489,7 @@ impl SpikeCtx<'_, '_> {
         let repo = self.lane.repo_name;
         let said = self.said(&spike)?;
         let plan = promote_plan(&said, &spike_title(entry));
-        let home = self.home(entry.issue, &spike.branch, spike.head.as_deref(), &said);
+        let home = self.home(entry.issue, &spike.branch, spike.head.as_deref(), &said)?;
         let done = spike.filed.len().saturating_add(spike.filed_elsewhere.len());
         let targets = self.targets_now(&spike, &plan, &home, done);
         let is_approved = if spike.targets.is_empty() {

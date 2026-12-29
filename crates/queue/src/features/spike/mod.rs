@@ -844,7 +844,7 @@ impl SpikeCtx<'_, '_> {
         let problem = self.push_prototype(entry.issue, &branch);
         let head = self.worktrees.remote_head(repo, cfg, &branch).ok().flatten();
         let output = found.as_ref().map_or_default(|f| f.tail.clone());
-        let home = self.home(entry.issue, &branch, head.as_deref(), &output);
+        let home = self.home(entry.issue, &branch, head.as_deref(), &output)?;
         let Written {
             note,
             whole,
@@ -913,7 +913,7 @@ impl SpikeCtx<'_, '_> {
             }
             let elapsed = u64::try_from(now.saturating_sub(started)).unwrap_or(0);
             if elapsed >= spike.timebox_secs.saturating_add(cfg.spike_grace_secs) {
-                let found = read_findings(lanes, &lane_name).ok();
+                let found = self.findings_of(entry, &lane_name)?;
                 drop(lanes.close_lane(&lane_name));
                 self.lane.store.with(|s| s.lane_watch_forget(&lane_name))?;
                 self.event(
@@ -972,7 +972,7 @@ impl SpikeCtx<'_, '_> {
             return Ok(());
         }
         let said = self.said(&spike)?;
-        let home = self.home(entry.issue, branch, None, &said);
+        let home = self.home(entry.issue, branch, None, &said)?;
         let comment = home.own_words(&format!("**Spike dropped.** Deleted `{branch}`."));
         drop(self.host.comment_issue(entry.issue, &comment));
         self.close(entry, "spike dropped", report)?;

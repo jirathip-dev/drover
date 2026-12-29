@@ -1,4 +1,4 @@
-crates/base/src/config.rs 1455
+crates/base/src/config.rs 1375
 crates/base/src/model.rs 1324
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
@@ -29,16 +29,16 @@ crates/core/src/tests/update.rs 1976
 crates/har/src/scrub.rs 1952
 crates/hosts/src/azure.rs 1591
 crates/hosts/src/github.rs 1456
-crates/lanes/src/shed.rs 1742
+crates/lanes/src/shed.rs 1740
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 889
-crates/queue/src/drive.rs 3943
+crates/queue/src/drive.rs 3933
 crates/queue/src/drive/batch.rs 837
 crates/queue/src/drive/checks.rs 653
 crates/queue/src/drive/pr_body.rs 761
-crates/queue/src/drive/tests.rs 2064
+crates/queue/src/drive/tests.rs 1981
 crates/queue/src/features/rethink/mod.rs 1056
-crates/queue/src/features/spike/mod.rs 1422
+crates/queue/src/features/spike/mod.rs 1415
 crates/queue/src/flow.rs 650
 crates/ratchet/src/features/hotspots/mod.rs 778
 crates/ratchet/src/features/ratchet/bugs.rs 631

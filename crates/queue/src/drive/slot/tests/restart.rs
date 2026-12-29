@@ -72,7 +72,7 @@ fn run_until_killed(dir: &Path, name: &str) -> Result<()> {
         GitWorktreeManager {
             work_dir: cfg.work_dir.clone(),
         },
-        cfg.repo("demo")?.lane_env(),
+        cfg.repo("demo")?.lane_env()?,
     );
     if batch {
         let tree = trees.batch_tree().context("no batch tree")?;
@@ -185,7 +185,7 @@ fn a_check_whose_worker_can_not_be_ended_is_no_pass_and_the_next_drive_looks_for
         work_dir: cfg.work_dir.clone(),
     };
     let permit = pool(&cfg)?.check(7, Duration::ZERO)?.context(WAIT)?;
-    let (env, bounds) = (cfg.repo("demo")?.lane_env(), Bounds::default());
+    let (env, bounds) = (cfg.repo("demo")?.lane_env()?, Bounds::default());
     let ran = trees.run_checks_limited(&cwd, UNENDED, &env, Some(permit.lease()), &bounds);
     drop(permit);
     let err = ran.err().context("a check with a worker left counted")?;
@@ -231,7 +231,7 @@ fn a_look_back_that_fails_holds_the_checks_of_that_repo_until_it_works() -> Resu
     let trees = GitWorktreeManager {
         work_dir: cfg.work_dir.clone(),
     };
-    let check = || trees.run_checks(&cwd, "touch second", &cfg.repo("demo")?.lane_env());
+    let check = || trees.run_checks(&cwd, "touch second", &cfg.repo("demo")?.lane_env()?);
     for _ in 0..2 {
         slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
         let why = slots.unsettled("demo").context("its checks may start")?;

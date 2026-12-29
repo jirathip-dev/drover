@@ -486,7 +486,7 @@ fn planning_a_repeat_ends_with_the_time_limit_of_that_repeat() -> Result<()> {
         run: &|command, left| {
             runs.set(runs.get() + u32::from(!command.contains(" list ")));
             rig.trees
-                .run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env(), None, &Bounds::within(left))
+                .run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env()?, None, &Bounds::within(left))
         },
         note: &|_| {
             notes.set(notes.get() + 1);

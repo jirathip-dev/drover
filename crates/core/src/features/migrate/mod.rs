@@ -385,7 +385,7 @@ impl Move<'_> {
     fn run(self) -> Result<MoveReport> {
         let (bundle, gaps) = export_history(self.source_host, &self.source.slug)?;
         let refs = moved_refs(self.bare)?;
-        let private_names = &self.source.private_names;
+        let private_names = &self.source.all_private_names()?;
         let mut leak_report = scan::history_bundle(&bundle, private_names);
         leak_report.extend(scan::refs(self.bare, &refs, private_names).context("the leak scan did not finish")?);
         let collisions = detect_number_collisions(&bundle, self.target_host)?;

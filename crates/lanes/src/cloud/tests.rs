@@ -45,16 +45,36 @@ fn checkout() -> Result<ScratchDir> {
 
 #[test]
 fn a_private_name_in_the_prompt_or_an_unmerged_commit_keeps_the_lane_here() -> Result<()> {
+    let names = ScratchDir::new("cloud-names")?;
+    let file = names.join("names.txt");
+    std::fs::write(&file, "Acme Corp\n")?;
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    for (listed, files) in [(vec!["Acme Corp".into()], vec![]), (vec![], vec![file.clone()])] {
+        let cfg = RepoConfig {
+            integration: "staging".into(),
+            private_names: listed,
+            private_names_files: files,
+            ..RepoConfig::default()
+        };
+        private_names_stay_here(&cfg)?;
+    }
     let cfg = RepoConfig {
         integration: "staging".into(),
-        private_names: vec!["Acme Corp".into()],
+        private_names_files: vec![file.with_extension("gone")],
         ..RepoConfig::default()
     };
+    let said = may_leave(&cfg, &checkout()?, "Fix the widget").err();
+    let said = said.map_or_default(|e| format!("{e:#}"));
+    assert!(said.contains("names.gone"), "nothing leaves without the names: {said}");
+    Ok(())
+}
+
+fn private_names_stay_here(cfg: &RepoConfig) -> Result<()> {
     let clean = checkout()?;
-    may_leave(&cfg, &clean, "Fix the widget")?;
+    may_leave(cfg, &clean, "Fix the widget")?;
     commit(&clean, "alice", "new.md", "text\n", "widget")?;
-    may_leave(&cfg, &clean, "Fix the widget")?;
-    assert!(may_leave(&cfg, &clean, "Fix it for acme corp").is_err());
+    may_leave(cfg, &clean, "Fix the widget")?;
+    assert!(may_leave(cfg, &clean, "Fix it for acme corp").is_err());
 
     for (author, file, text, message) in [
         ("alice", "new.md", "for Acme Corp\n", "widget"),
@@ -64,20 +84,17 @@ fn a_private_name_in_the_prompt_or_an_unmerged_commit_keeps_the_lane_here() -> R
     ] {
         let dir = checkout()?;
         commit(&dir, author, file, text, message)?;
-        assert!(
-            may_leave(&cfg, &dir, "Fix").is_err(),
-            "{author} {file} {text} {message}"
-        );
+        assert!(may_leave(cfg, &dir, "Fix").is_err(), "{author} {file} {text} {message}");
         commit(&dir, "alice", "new.md", "other\n", "later")?;
         assert!(
-            may_leave(&cfg, &dir, "Fix").is_err(),
+            may_leave(cfg, &dir, "Fix").is_err(),
             "a later commit does not hide it: {message}"
         );
     }
 
     out(&clean, &["update-ref", "-d", "refs/remotes/origin/staging"])?;
     assert!(
-        may_leave(&cfg, &clean, "Fix").is_err(),
+        may_leave(cfg, &clean, "Fix").is_err(),
         "without the integration branch nothing is known to be clean"
     );
     Ok(())

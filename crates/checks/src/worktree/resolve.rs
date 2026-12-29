@@ -148,7 +148,7 @@ impl<'a> Merging<'a> {
     }
 
     fn run(&self, cmd: &str, permit: Option<&Permit>) -> Result<()> {
-        let mut env = self.cfg.lane_env();
+        let mut env = self.cfg.lane_env()?;
         if let Some(permit) = permit {
             permit.mark(&mut env);
         }

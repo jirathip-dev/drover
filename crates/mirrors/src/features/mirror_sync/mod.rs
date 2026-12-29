@@ -27,7 +27,7 @@ pub struct MirrorSyncResult {
     pub remote_url: String,
     pub branch: String,
     pub ok: bool,
-    /// The pushed commit, or a fixed text that says why nothing was confirmed.
+    /// The pushed commit, or why nothing was confirmed: a fixed text, or what is wrong with a file of private names.
     pub detail: String,
 }
 
@@ -218,6 +218,11 @@ impl<S: ServiceApi> Line<'_, S> {
 
     fn push(&self, head: &str) -> Result<Outcome> {
         let push = self.push_of(head);
+        if let Err(why) = self.cfg.all_private_names() {
+            let detail = format!("{why:#}");
+            self.failed(PushReason::NamesUnknown, &push.names_unknown(&detail))?;
+            return Ok(Outcome { ok: false, detail });
+        }
         let begin = |s: &Store| s.begin_mirror_push(&push, self.actor, Store::now_ts());
         let Some(started) = self.svc.with_store(begin)? else {
             return Ok(Outcome::waiting());

@@ -441,45 +441,6 @@ fn the_full_check_returns_after_two_failed_fix_rounds_in_a_row() {
 }
 
 #[test]
-fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
-    use crate::config::{MirrorConfig, ProviderKind, RepoConfig};
-    let mirror = |url: &str, branch: &str, leak_check: bool| -> MirrorConfig {
-        serde_json::from_value(serde_json::json!({"remote_url": url, "branch": branch, "leak_check": leak_check}))
-            .unwrap()
-    };
-    let mirrors = vec![
-        mirror("git@gh:org/repo-stg", "staging", true),
-        mirror("git@gh:org/repo-all", "*", false),
-        mirror("git@gh:org/repo-main", "main", true),
-    ];
-    let anvil = RepoConfig {
-        provider: ProviderKind::Anvil,
-        integration: "staging".into(),
-        mirror: mirrors.clone(),
-        ..RepoConfig::default()
-    };
-    assert_eq!(
-        super::mirror_targets(&anvil),
-        vec![
-            ("git@gh:org/repo-stg", "staging", true),
-            ("git@gh:org/repo-all", "staging", false),
-        ]
-    );
-    let batched = RepoConfig {
-        batch_mirrors: true,
-        ..anvil
-    };
-    assert_eq!(super::mirror_targets(&batched), Vec::new());
-    let github = RepoConfig {
-        provider: ProviderKind::Github,
-        integration: "staging".into(),
-        mirror: mirrors,
-        ..RepoConfig::default()
-    };
-    assert_eq!(super::mirror_targets(&github), Vec::new());
-}
-
-#[test]
 fn is_pr_tracked_by_other_and_sync_snapshot_entry() {
     let mut pr = unowned_pr("unrelated");
     pr.number = 42;

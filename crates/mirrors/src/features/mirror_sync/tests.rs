@@ -397,6 +397,33 @@ fn a_commit_is_pushed_again_after_a_failure_even_with_a_fresh_receipt() -> Resul
     Ok(())
 }
 
+#[test]
+fn nothing_is_pushed_while_a_names_file_cannot_be_used() -> Result<()> {
+    let forge = Forge::new()?;
+    let head = forge.commit()?;
+    let file = forge.dir.join("names.txt");
+    let svc = forge.service(REMOTE, |r| r.private_names_files = vec![file.clone()])?;
+    let remote = working();
+    for actor in ["daemon", "cli"] {
+        let results = sync_with(&svc, &remote, None, actor)?;
+        assert!(results.iter().all(|r| !r.ok && r.detail.contains("names.txt")));
+        assert_eq!(results.len(), 1);
+    }
+    assert_eq!(remote.pushed(), Vec::<String>::new());
+    assert_eq!(kinds(&svc)?, [FAILED, FAILED]);
+    let (_, told) = log(&svc)?.pop().ok_or_else(|| anyhow!("no event"))?;
+    assert_eq!(told.get("reason"), Some(&json!("names-unknown")));
+    assert!(told.to_string().contains("names.txt"), "{told}");
+
+    std::fs::write(&file, "Hooli\n")?;
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    assert_eq!(pass(&svc, &remote)?, [true]);
+    assert_eq!(remote.pushed(), [head]);
+    std::fs::remove_file(&file)?;
+    assert_eq!(pass(&svc, &remote)?, NOTHING, "there is nothing to push");
+    Ok(())
+}
+
 fn push_of(sha: &str) -> MirrorPush<'_> {
     MirrorPush {
         repo: "demo",

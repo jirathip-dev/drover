@@ -251,7 +251,7 @@ fn landing(events: &[EventRecord], issue: u64) -> Option<&EventRecord> {
 
 fn check_outgoing(rcfg: &RepoConfig, comment: &str) -> Result<()> {
     ensure!(
-        rcfg.scrub(comment) == comment,
+        rcfg.scrub_outgoing(comment)? == comment,
         "refused to comment on GitHub: the comment contains a private name"
     );
     if let Some(kind) = drover_har::scrub::contains_secret_leak(comment) {

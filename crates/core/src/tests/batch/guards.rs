@@ -419,6 +419,27 @@ fn an_issue_taken_out_of_a_batched_bundle_never_lands_with_the_batch() -> Result
 }
 
 #[test]
+fn a_batch_waits_and_is_not_undone_while_the_names_file_cannot_be_used() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    let file = rig.dir.join("names.txt");
+    std::fs::write(&file, "Hooli\n")?;
+    let mode = |mode| std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    mode(0o600)?;
+    let breaks = format!("[ -f fixed ] || chmod 644 '{}'", file.display());
+    let repo = rig.repo_mut()?;
+    repo.private_names_files = vec![file.clone()];
+    repo.check_cmd = Some(breaks);
+    rig.restart()?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive_times(3)?;
+    assert_eq!(rig.count("batch-dissolved")?, 0);
+    assert!(rig.merged_prs()?.is_empty() && !rig.no_batch_left()?);
+    mode(0o600)?;
+    rig.drive_times(3)?;
+    rig.assert_landed(&issues)
+}
+
+#[test]
 fn a_member_that_does_part_of_its_issue_lands_and_leaves_it_open() -> Result<()> {
     let rig = Rig::new(Some(4), GATE)?;
     let (whole, part) = (rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?);

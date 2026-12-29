@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
 - When space runs low while a pull request is checked on another machine, Drover removes the debug build output of its
   checkout, largest first, until there is enough. The checkout must be clean and published, with no lane or process in it.
   See [build output while a check runs elsewhere](docs/configuration.md#build-output-while-a-check-runs-elsewhere) (#463).
+- `private_names_files` under `[repo.<name>]` reads private names from files on the host, so that they need not stand in
+  `drover.toml`. Drover does nothing in a repo while one of its files cannot be used. See
+  [private names from a file](docs/configuration.md#private-names-from-a-file) (#538).
 - Before a lane or a local check starts, Drover removes old copies of programs and libraries from its build folder. Only
   what Cargo cannot use again goes, and a folder in use is left alone. The freed space is recorded as a `disk-reclaimed`
   event.

@@ -134,7 +134,7 @@ pub(super) fn check_snapshot_at(
         .args(["check", "--all", "--no-cache", "--base", base, "--pr-body"])
         .arg(&body)
         .current_dir(&root)
-        .envs(cfg.lane_env())
+        .envs(cfg.lane_env()?)
         .env("GATEKEEPER_HEAD", head)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

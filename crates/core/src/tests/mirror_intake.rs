@@ -471,3 +471,17 @@ fn a_comment_with_a_private_name_is_refused() -> Result<()> {
     assert_eq!(gh.set(|s| s.comments.len())?, 0);
     Ok(())
 }
+
+#[test]
+fn no_comment_is_sent_while_a_names_file_cannot_be_read() -> Result<()> {
+    let gh = Gh::with_issues([12])?;
+    let mut rcfg = repo(true);
+    rcfg.private_names_files = vec!["/nowhere/names.txt".into()];
+    gh.set(|s| s.on_mirror = true)?;
+    let svc = merged_copy(rcfg, &gh, &json!({ "pr": 77 }))?;
+    let reports = pass(&svc, &gh)?;
+    assert_eq!(statuses(&reports), ["error"]);
+    assert!(reports.iter().all(|r| r.detail.contains("/nowhere/names.txt")));
+    assert_eq!(gh.set(|s| s.comments.len())?, 0);
+    Ok(())
+}

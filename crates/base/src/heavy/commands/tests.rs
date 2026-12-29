@@ -167,7 +167,7 @@ fn all_lanes_receive_guarded_paths_and_preserve_existing_environment() -> Result
         assert_eq!(env["DROVER_PREVIOUS_BASH_ENV"], "/example/config.bash");
     }
     let light = cfg.repo("light")?;
-    assert_eq!(light.lane_env(), light.agent_env("fix", Some(42))?);
+    assert_eq!(light.lane_env()?, light.agent_env("fix", Some(42))?);
     Ok(())
 }
 

@@ -52,8 +52,8 @@ run with the owner's shell, credentials and git identity. Know what it does and 
   machine can read or change is refused. Git gets a Forgejo token through its environment and only for the server of
   that repo, never on its command line. Without a token file, a GitHub or Azure repo uses only a login that belongs to
   its server ([host logins](docs/configuration.md#host-logins)). A webhook's address and secret can be read from files
-  too, with `url_file` and `secret_file`. Words in a repo's `private_names` are passed to its checks as
-  `$DROVER_PRIVATE_NAMES` and scrubbed from stored lane logs.
+  too, with `url_file` and `secret_file`. Words in a repo's `private_names` and in the files of its
+  `private_names_files` are passed to its checks as `$DROVER_PRIVATE_NAMES` and scrubbed from stored lane logs.
 - `drover mirror-sync` runs a leak check before pushing a branch to a public remote. It is a safety net, not a
   secret scanner: keep secrets out of the repo.
 - Backups (`drover backup stream`) are encrypted with SSE-C; keep the key outside the backed-up files.

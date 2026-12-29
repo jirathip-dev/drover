@@ -2,7 +2,9 @@ pub mod backup;
 mod bundle;
 pub mod cloud;
 pub mod labels;
+mod names;
 pub mod outbound;
+pub mod ratchet;
 mod remote;
 pub mod rounds;
 pub mod runners;
@@ -11,6 +13,7 @@ mod token;
 pub use crate::config::backup::BackupConfig;
 pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
+pub use crate::config::names::{scrub_names, PRIVATE_NAMES_ENV};
 pub use crate::config::remote::RemoteHostConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
@@ -708,12 +711,6 @@ pub struct RepoConfig {
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
     #[serde(default = "default_max_job_lanes")]
     pub max_job_lanes: usize,
-    /// The most one ratchet measure run may take, in minutes (a metric's `budget_secs` is capped by it).
-    #[serde(default = "default_ratchet_measure_max_minutes")]
-    pub ratchet_measure_max_minutes: u64,
-    /// The most all of one PR check's ratchet measure runs may take together, in minutes; past it the part fails.
-    #[serde(default = "default_ratchet_check_max_minutes")]
-    pub ratchet_check_max_minutes: u64,
     /// Default ACP agent for impl/fix lanes (e.g. `claude`, `codex`, or `antigravity-acp`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -735,6 +732,9 @@ pub struct RepoConfig {
     /// Names that must never appear in this repo's public output (client and employer names). Given to check runs and lanes as `$DROVER_PRIVATE_NAMES` (one per line), scrubbed from stored check and lane logs, never shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_names: Vec<String>,
+    /// Files on this host with more of these names, one per line. Read each time the names are needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_names_files: Vec<PathBuf>,
     /// Extra variables for this repo's check runs and lanes (`[repo.<name>.env]`). Never shown.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -756,6 +756,9 @@ pub struct RepoConfig {
     /// Review and fix round settings (flattened into `[repo.<name>]`).
     #[serde(flatten, default)]
     pub rounds: rounds::RoundsConfig,
+    /// How long the ratchet part of a check may measure (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub ratchet: ratchet::RatchetLimits,
 }
 
 impl Default for RepoConfig {
@@ -802,8 +805,6 @@ impl Default for RepoConfig {
             ci_flaky_retries: default_flaky_retries(),
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
-            ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
-            ratchet_check_max_minutes: default_ratchet_check_max_minutes(),
             agent: default_agent(),
             model: None,
             effort: None,
@@ -812,6 +813,7 @@ impl Default for RepoConfig {
             review_model: None,
             review_effort: None,
             private_names: Vec::new(),
+            private_names_files: Vec::new(),
             env: BTreeMap::new(),
             mcp: Vec::new(),
             hook_secret: None,
@@ -819,6 +821,7 @@ impl Default for RepoConfig {
             remote: RemoteHostConfig::default(),
             bundle: BundleConfig::default(),
             rounds: rounds::RoundsConfig::default(),
+            ratchet: ratchet::RatchetLimits::default(),
         }
     }
 }
@@ -918,48 +921,6 @@ impl RepoConfig {
             }
         }
     }
-
-    #[must_use]
-    pub fn private_names_env(&self) -> String {
-        self.private_names
-            .iter()
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[must_use]
-    pub fn lane_env(&self) -> BTreeMap<String, String> {
-        let mut env = self.env.clone();
-        let names = self.private_names_env();
-        if !names.is_empty() {
-            env.insert(PRIVATE_NAMES_ENV.to_string(), names);
-        }
-        env
-    }
-
-    #[must_use]
-    pub fn scrub(&self, text: &str) -> String {
-        scrub_names(text, &self.private_names)
-    }
-
-    #[must_use]
-    pub fn holds_private_name(&self, text: &str) -> bool {
-        let text = text.to_lowercase();
-        let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
-        self.private_names
-            .iter()
-            .map(|n| n.trim().to_lowercase())
-            .filter(|n| !n.is_empty())
-            .any(|name| {
-                text.match_indices(&name).any(|(at, hit)| {
-                    let (before, rest) = text.split_at(at);
-                    let after = rest.strip_prefix(hit).unwrap_or_default();
-                    edge(before.chars().next_back()) && edge(after.chars().next())
-                })
-            })
-    }
 }
 
 impl Default for Config {
@@ -1055,6 +1016,7 @@ impl Config {
         self.push.apns.validate()?;
         crate::config::runners::validate(self)?;
         crate::config::cloud::validate(self)?;
+        names::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {
@@ -1129,12 +1091,6 @@ impl Config {
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
-    }
-
-    pub fn scrub_all(&self, text: &str) -> String {
-        let mut names: Vec<String> = self.repo.values().flat_map(|r| r.private_names.clone()).collect();
-        names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
-        scrub_names(text, &names)
     }
 
     pub fn stuck_lane_limit(&self, repo: &str) -> Option<i64> {
@@ -1236,34 +1192,6 @@ fn validate_repo_jobs<'a>(
     Ok(())
 }
 
-pub const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
-
-#[must_use]
-pub fn scrub_names(text: &str, names: &[String]) -> String {
-    let mut out = text.to_string();
-    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        out = replace_ascii_ci(&out, name, "***");
-    }
-    out
-}
-
-fn replace_ascii_ci(hay: &str, needle: &str, with: &str) -> String {
-    let (lower_hay, lower_needle) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0;
-    for (idx, m) in lower_hay.match_indices(&lower_needle) {
-        if let Some(kept) = hay.get(last..idx) {
-            out.push_str(kept);
-        }
-        out.push_str(with);
-        last = idx + m.len();
-    }
-    if let Some(rest) = hay.get(last..) {
-        out.push_str(rest);
-    }
-    out
-}
-
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
@@ -1310,14 +1238,6 @@ fn default_main() -> String {
 
 fn default_cap() -> usize {
     4
-}
-
-fn default_ratchet_measure_max_minutes() -> u64 {
-    30
-}
-
-fn default_ratchet_check_max_minutes() -> u64 {
-    60
 }
 
 fn default_max_job_lanes() -> usize {

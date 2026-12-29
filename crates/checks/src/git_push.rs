@@ -21,14 +21,14 @@ pub enum PrStep<'a> {
     Publish(&'a mut dyn FnMut()),
 }
 
-pub(crate) fn scan_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> ScanReport {
+pub(crate) fn scan_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> Result<ScanReport> {
     let parts = [("PR title", title), ("PR body", body)];
     let given = parts.into_iter().filter_map(|(at, text)| text.map(|text| (at, text)));
-    scan_labeled_texts(given, &cfg.private_names)
+    Ok(scan_labeled_texts(given, &cfg.all_private_names()?))
 }
 
 pub fn ensure_clean_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> Result<()> {
-    let report = scan_pr_text(cfg, title, body);
+    let report = scan_pr_text(cfg, title, body)?;
     ensure!(report.is_clean(), "the leak scan found {}", report.summary());
     Ok(())
 }
@@ -62,6 +62,11 @@ fn commits_past(cwd: &Path, base: &str, head: &str) -> Result<u64> {
         .with_context(|| format!("reading the commit count past {base}"))
 }
 
+/// The scan of a push, for the commits that `revs` names: a private name counts anywhere in a new line.
+pub fn scan_new_commits(cwd: &Path, cfg: &RepoConfig, revs: &[&str]) -> Result<ScanReport> {
+    scan_commits(cwd, revs, &cfg.all_private_names()?)
+}
+
 fn scan_past_integration(cwd: &Path, cfg: &RepoConfig, branch: &str, tip: &str) -> Result<ScanReport> {
     let integration = format!("refs/remotes/origin/{}", cfg.integration);
     let own = format!("--exclude=origin/{branch}");
@@ -70,7 +75,7 @@ fn scan_past_integration(cwd: &Path, cfg: &RepoConfig, branch: &str, tip: &str) 
     } else {
         vec![tip, "--not", &own, "--remotes=origin"]
     };
-    scan_commits(cwd, &revs, &cfg.private_names)
+    scan_new_commits(cwd, cfg, &revs)
 }
 
 pub fn scan_branch(cwd: &Path, cfg: &RepoConfig, branch: &str) -> Result<ScanReport> {
@@ -151,7 +156,7 @@ pub fn scan_and_push_branch(
     let body = build_pr_body(cwd, issue_number);
     let mut report = ScanReport::default();
     if wants_pr {
-        report.extend(scan_pr_text(cfg, Some(&title), Some(&body)));
+        report.extend(scan_pr_text(cfg, Some(&title), Some(&body))?);
     }
     report.extend(scan_past_integration(cwd, cfg, branch, &head_sha)?);
     if !report.is_clean() {
@@ -315,6 +320,44 @@ mod tests {
         let pushed = scan_and_push_branch(&work, &cfg, &host, 5, Some("Clean fix"), "drover/issue-5", PrStep::Open)?;
         assert!(matches!(pushed, PushOutcome::Pushed { pr: Some(_), .. }));
         assert_eq!(host.list_open_prs()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_pushed_without_the_names_of_a_file() -> Result<()> {
+        let (root, work) = setup_pair()?;
+        let file = root.join("names.txt");
+        let cfg = RepoConfig {
+            provider: ProviderKind::Github,
+            slug: "o/r".into(),
+            private_names_files: vec![file.clone()],
+            ..RepoConfig::default()
+        };
+        let host = FakeHost::new();
+        let mode = |mode| fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(mode));
+        let push = |title| scan_and_push_branch(&work, &cfg, &host, 5, Some(title), "drover/issue-5", PrStep::Open);
+        commit(&work, "work.txt", "for Globex\n")?;
+        let refused = |said: Option<anyhow::Error>, wanted: &str| {
+            let said = said.map_or_default(|e| format!("{e:#}"));
+            assert!(said.contains(wanted) && !said.contains("SecretClient"), "{said}");
+        };
+        refused(push("Fix").err(), "No such file");
+        fs::write(&file, "SecretClient\n")?;
+        mode(0o644)?;
+        refused(push("Fix").err(), "chmod 600");
+        refused(scan_branch(&work, &cfg, "drover/issue-5").err(), "chmod 600");
+        refused(ensure_clean_pr_text(&cfg, Some("Fix"), None).err(), "chmod 600");
+        assert_eq!(
+            git_stdout(&work, &["ls-remote", "origin", "refs/heads/drover/issue-5"])?,
+            ""
+        );
+
+        mode(0o600)?;
+        assert!(matches!(push("For SecretClient")?, PushOutcome::LeakBlocked { .. }));
+        assert_eq!(host.list_open_prs()?.len(), 0);
+        assert!(matches!(push("Fix")?, PushOutcome::Pushed { pr: Some(_), .. }));
+        commit(&work, "later.txt", "for secretclient\n")?;
+        assert!(matches!(push("Fix")?, PushOutcome::LeakBlocked { .. }));
         Ok(())
     }
 

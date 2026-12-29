@@ -37,7 +37,8 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
 5. **Only the PR and its base are sent, after a scan.** `runners` pushes `HEAD` and every `origin/*` branch it finds,
    with their history. So Drover hands it a temporary checkout that knows only the PR head and the integration branch.
    Hygiene reads the final files, not the commits before them. Drover therefore also scans everything the PR's commits
-   add: file contents, file names, messages and authors. A name anywhere in them keeps the check here. The integration
+   add: file contents, file names, messages and authors. A name anywhere in them, also inside a longer word, or anything
+   else the scan of a push refuses, keeps the check here. The integration
    branch's own history is sent unscanned.
 6. **Gates the machine cannot run finish here.** A Linux machine reports macOS gates as `cannot-run-here`. Drover keeps
    the remote pass on the queue entry and runs only those gates, and any ratchet measuring, on the local worker. That

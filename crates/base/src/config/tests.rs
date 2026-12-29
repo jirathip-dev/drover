@@ -94,3 +94,15 @@ fn config_rejects_unknown_mirror_watch() -> Result<()> {
     assert!(Config::load(&path).is_err(), "empty nightly_workflow must be rejected");
     Ok(())
 }
+
+#[test]
+fn the_ratchet_limits_keep_their_keys_in_the_table_of_the_repo() -> Result<()> {
+    let limits = |lines: &str| -> Result<(u64, u64)> {
+        let cfg: Config = toml::from_str(&format!("[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n{lines}"))?;
+        let ratchet = &cfg.repo("demo")?.ratchet;
+        Ok((ratchet.ratchet_measure_max_minutes, ratchet.ratchet_check_max_minutes))
+    };
+    assert_eq!(limits("")?, (30, 60));
+    assert_eq!(limits("ratchet_check_max_minutes = 5")?, (30, 5));
+    Ok(())
+}

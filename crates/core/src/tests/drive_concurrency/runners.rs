@@ -510,27 +510,27 @@ fn only_the_pr_and_its_base_are_sent_and_every_commit_is_scanned_first() -> Resu
     sh_git(&repo, &["commit", "-qm", "other work"])?;
     sh_git(&repo, &["update-ref", "refs/remotes/origin/other", "other"])?;
     sh_git(&repo, &["checkout", "-q", "staging"])?;
-    let (_, head) = r.pr_after("evidence", &[("notes", "a tranquillmoor view")])?;
+    let (_, head) = r.pr_after("evidence", &[("notes", "a tranquil moor view")])?;
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Pass));
     assert_eq!(r.event("checks-pass")?.data["runner"], by());
     let sent = r.sent()?;
-    assert!(
-        sent.contains("tranquillmoor view") && !sent.contains("for quillmoor"),
-        "{sent}"
-    );
+    let clean = sent.contains("tranquil moor view") && !sent.contains("for quillmoor");
+    assert!(clean, "{sent}");
     let refs = sh_git(&r.ctl.join("store.git"), &["for-each-ref", "--format=%(refname)"])?;
     assert_eq!(refs.lines().count(), 2, "{refs}");
 
-    for (tag, file, text) in [("blob", "notes", "for\nQuillmoor."), ("file", "Quillmoor.md", "x")] {
+    let whole = "a commit on this PR branch holds a private name";
+    for (tag, file, text, why) in [
+        ("blob", "notes", "for\nQuillmoor.", whole),
+        ("file", "Quillmoor.md", "x", whole),
+        ("word", "notes", "a tranquillmoor view", "the leak scan found"),
+    ] {
         let r = Rig::new(&format!("runner-past-{tag}"), "pass", |_| {})?;
         let (issue, head) = r.pr_after("evidence", &[(file, text)])?;
         r.tick()?;
         let waiting = r.waiting(issue)?;
-        assert!(
-            waiting.contains("a commit on this PR branch holds a private name"),
-            "{waiting}"
-        );
+        assert!(waiting.contains(why), "{waiting}");
         assert_eq!((r.count("runners")?, r.sent()?), (0, String::new()));
         r.tick()?;
         assert_eq!((r.count("runners")?, r.state(&head)?), (0, Some(CheckState::Pass)));

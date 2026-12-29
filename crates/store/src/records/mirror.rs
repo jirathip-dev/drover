@@ -15,6 +15,7 @@ pub const MAY_RUN_SECS: i64 = 600;
 pub enum PushReason {
     LeakRefused,
     LoginRefused,
+    NamesUnknown,
     NoAnswer,
     NotReachable,
     SourceUnreadable,
@@ -80,6 +81,7 @@ impl std::fmt::Display for PushReason {
         f.write_str(match self {
             Self::LeakRefused => "the leak scan refused the push",
             Self::LoginRefused => "the mirror refused the login",
+            Self::NamesUnknown => "a file with private names cannot be used",
             Self::NoAnswer => "the push got no clear answer",
             Self::NotReachable => "Anvil or the mirror could not be reached",
             Self::SourceUnreadable => "the branch to push could not be read",
@@ -148,6 +150,12 @@ impl MirrorPush<'_> {
     #[must_use]
     pub fn source_failed(&self) -> Value {
         self.event(json!({ "reason": PushReason::SourceUnreadable }))
+    }
+
+    /// Nothing was sent, because a file with private names cannot be used. `why` names the file.
+    #[must_use]
+    pub fn names_unknown(&self, why: &str) -> Value {
+        self.event(json!({ "reason": PushReason::NamesUnknown, "detail": why }))
     }
 }
 

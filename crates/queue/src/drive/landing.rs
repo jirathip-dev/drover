@@ -1,9 +1,9 @@
 use super::{
-    attach_issue_labels, clear_findings, follow_through_merge, mark_part, mirror_targets, only_part, settle_issue,
-    DriveReport, LaneCtx,
+    attach_issue_labels, clear_findings, follow_through_merge, mark_part, only_part, settle_issue, DriveReport, LaneCtx,
 };
+use crate::config::{ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, Store};
-use crate::host::RepoHost;
+use crate::host::{anvil_host, RepoHost};
 use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
 use crate::records::outbound::SameTree;
 use crate::records::part::PrText;
@@ -11,6 +11,39 @@ use crate::same_tree;
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashSet;
+
+/// Where the push right after a merge goes. Fails when it goes somewhere and a file with private names cannot be used.
+pub fn mirror_targets(cfg: &RepoConfig) -> Result<Vec<(&str, &str, bool)>> {
+    if cfg.batch_mirrors || cfg.provider != ProviderKind::Anvil {
+        return Ok(Vec::new());
+    }
+    let to = cfg
+        .mirror
+        .iter()
+        .filter(|m| m.branch == cfg.integration || m.branch == "*");
+    let targets: Vec<_> = to
+        .map(|m| (m.remote_url.as_str(), cfg.integration.as_str(), m.leak_check))
+        .collect();
+    if !targets.is_empty() {
+        cfg.all_private_names()?;
+    }
+    Ok(targets)
+}
+
+pub(super) fn push_mirrors(repo: &str, cfg: &RepoConfig, report: &mut DriveReport) {
+    let Ok(anvil) = anvil_host(cfg) else { return };
+    match mirror_targets(cfg) {
+        Ok(targets) => {
+            for (remote, branch, leak_check) in targets {
+                drop(anvil.trigger_mirror(remote, branch, leak_check));
+            }
+        }
+        Err(why) => {
+            let held = format!("{repo}: {} was not sent to its mirrors: {why:#}", cfg.integration);
+            report.actions.push(held);
+        }
+    }
+}
 
 pub(super) fn pre_merge_aborted(
     fresh: &QueueEntry,
@@ -173,11 +206,7 @@ impl LaneCtx<'_> {
         let Some(moved) = result else { return Ok(()) };
         if managed {
             drop(host.comment_issue(issue, &format!("Merged PR #{number} (`{sha}`) into `{integration}`.")));
-            if let Ok(ah) = crate::host::anvil_host(self.cfg) {
-                for (remote, branch, leak_check) in mirror_targets(self.cfg) {
-                    drop(ah.trigger_mirror(remote, branch, leak_check));
-                }
-            }
+            push_mirrors(repo, self.cfg, report);
             let landed = format!("{repo}#{issue}: merged PR #{number} ({sha}) into {integration}");
             report.landed(issue, landed);
             if !moved.is_empty() {
@@ -192,3 +221,6 @@ impl LaneCtx<'_> {
         follow_through_merge(repo, self.store, host, entry, number, actor, report)
     }
 }
+
+#[cfg(test)]
+mod tests;

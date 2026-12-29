@@ -32,6 +32,7 @@ use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
 pub(crate) use closing::close_issue_best_effort;
 pub use closing::{mark_part, only_part, settle_issue};
+pub use landing::mirror_targets;
 use landing::pre_merge_aborted;
 use lookup::{count_in_flight, planned_matched_pr, record_new_in_flight};
 use serde_json::json;
@@ -1188,17 +1189,6 @@ fn follow_through_pending(entry: &QueueEntry) -> bool {
     entry.stage == IssueStage::Merged && entry.waiting.as_deref() == Some(crate::rethink::FOLLOW_THROUGH_PENDING)
 }
 
-pub fn mirror_targets(cfg: &RepoConfig) -> Vec<(&str, &str, bool)> {
-    if cfg.batch_mirrors || cfg.provider != ProviderKind::Anvil {
-        return Vec::new();
-    }
-    cfg.mirror
-        .iter()
-        .filter(|m| m.branch == cfg.integration || m.branch == "*")
-        .map(|m| (m.remote_url.as_str(), cfg.integration.as_str(), m.leak_check))
-        .collect()
-}
-
 fn needs_branch_facts(cfg: &RepoConfig) -> bool {
     cfg.update_before_review
         || cfg.serialize_overlaps
@@ -2241,6 +2231,7 @@ pub fn drive_repo_with_context(
     fleet: Fleet<'_>,
 ) -> Result<Option<DriveReport>> {
     let unused::Counting { turn, heavy } = &mut unused::Counting { turn, heavy };
+    cfg.all_private_names()?;
     let trusted_authors = store.with(|s| s.list_trusted_authors(repo_name)).unwrap_or_default();
     let ctx = LaneCtx {
         repo_name,
@@ -2255,7 +2246,6 @@ pub fn drive_repo_with_context(
         cloud: turn.cloud,
         trusted_authors: &trusted_authors,
     };
-    let verify_enabled = cfg.role_enabled("verify");
     let pre_impl_enabled = PreImplStage::ALL
         .iter()
         .any(|s| cfg.roles.iter().any(|r| r.eq_ignore_ascii_case(s.as_str())));
@@ -2404,6 +2394,7 @@ pub fn drive_repo_with_context(
                 asked_lanes.push(lane_name);
                 continue;
             }
+            spike_ctx.names_are_known(entry)?;
             let (mut found, mut review_error) = (None, None);
             let read = if entry.workflow.spike.is_some() {
                 crate::spike::read_findings(lanes, &lane_name).map(|f| found.insert(f).tail.clone())
@@ -2414,10 +2405,9 @@ pub fn drive_repo_with_context(
             } else {
                 lanes.read_lane(&lane_name, harvest_tail_lines(lane.cloud))
             };
-            let text = read.as_deref().ok();
             let cloud_body = lane
                 .cloud
-                .then(|| cloud::read_pr_body(lanes, &lane_name, cfg, text))
+                .then(|| cloud::read_pr_body(lanes, &lane_name, cfg, read.as_deref().ok()))
                 .flatten();
             let images = if matches!(entry.stage, IssueStage::Design | IssueStage::Architect) {
                 ask_images::list(Path::new(&lane.cwd), DESIGN_IMAGES_DIR)
@@ -2584,7 +2574,7 @@ pub fn drive_repo_with_context(
                 pr_facts: &pr_facts,
                 pr_files: &pr_files,
                 trusted_authors: &trusted_authors,
-                verify_enabled,
+                verify_enabled: cfg.role_enabled("verify"),
                 in_flight,
                 effective_cap,
                 now: Store::now_ts(),
@@ -2857,7 +2847,7 @@ pub fn drive_repo_with_context(
             integration: cfg.integration.clone(),
             max_rounds: cfg.max_rounds,
             pre_impl,
-            verify: verify_enabled,
+            verify: cfg.role_enabled("verify"),
             behind: cfg.update_before_review && pr_facts.get(&entry.issue).is_some_and(|(_, f)| f.behind),
             overlap: None,
             review_first: cfg.batch_limit().is_some(),
@@ -3229,7 +3219,7 @@ pub fn drive_repo_with_context(
                         lanes_known,
                         lanes: &lane_by_name,
                         done: &done_issues,
-                        verify: verify_enabled,
+                        verify: cfg.role_enabled("verify"),
                     };
                     turn.batch_tried = batch_ctx.try_form(issue, &remaining, &pool, &mut pr_snapshot, &mut report);
                     if turn.batch_tried {

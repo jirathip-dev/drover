@@ -215,7 +215,7 @@ impl BatchCheck {
         let tree = worktrees
             .batch_tree()
             .ok_or_else(|| anyhow!("no scratch worktree support"))?;
-        let mut env = cfg.lane_env();
+        let mut env = cfg.lane_env()?;
         let permit = match &cfg.command_pool {
             Some(pool) => match pool.check(self.lead, wait)? {
                 Some(permit) => {

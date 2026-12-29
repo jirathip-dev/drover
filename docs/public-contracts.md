@@ -924,8 +924,9 @@ projections such as `StatusSnapshot` to be served without deep-cloning every ele
   lacked the commit, `unknown` when it could not be read. The next pass looks for that commit before it pushes. Without
   such an event someone may still wait, so for those ten minutes the mirror is not read and nothing ends the wait but the
   answer.
-- `reason` in a `mirror-failed` event is `leak-refused`, `login-refused`, `no-answer`, `not-reachable`,
-  `source-unreadable` or `other`. It is chosen once, when the answer arrives. Whether there was an answer comes from the
+- `reason` in a `mirror-failed` event is `leak-refused`, `login-refused`, `names-unknown`, `no-answer`, `not-reachable`,
+  `source-unreadable` or `other`. With `names-unknown` nothing was sent, and `detail` names the file of private names that
+  cannot be used, never a name. It is chosen once, when the answer arrives. Whether there was an answer comes from the
   type of the result, never from its text. No text from Git, SSH or Anvil is stored, returned or shown.
 - Events from before this rule hold such text in `error`. Readers get a `reason` made from it, never the text, and only
   there does `timed out` mean that no answer came. The stored rows do not change.

@@ -368,7 +368,7 @@ fn candidates(cfg: &Config, inventory: &Inventory, kind: &str, env: Env<'_>) -> 
             continue;
         }
         let Ok(entries) = fs::read_dir(dir) else { continue };
-        let repo_env = config.lane_env();
+        let repo_env = &config.env;
         for entry in entries.flatten() {
             let wt = entry.path();
             let Ok(name) = entry.file_name().into_string() else {
