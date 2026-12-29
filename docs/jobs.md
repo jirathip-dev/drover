@@ -178,6 +178,9 @@ When the rethink issue's PR merges (drover's merge, or a merge drover notices), 
 - ticks each listed digest line fixed on every open `follow-ups: <repo>` issue: `- [x] <line> (fixed in #P)`.
   A listed line that no open digest still has is reported in the drive output.
 
+If the PR [does only part of the rethink issue](workflow.md#around-the-main-path), only the blocked issues its body names
+after a closing word such as `Fixes` close. The others are unblocked, and no digest line is ticked.
+
 Issues with a live lane or an open PR were never blocked, so they are never closed by this.
 
 If a step fails (the PR can't be fetched, or a child can't be looked up or closed), the children it didn't finish

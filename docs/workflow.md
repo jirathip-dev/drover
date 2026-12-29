@@ -113,6 +113,17 @@ one, the command that moves it. The limits and switches behind each step are in 
   review again. After a second error at the same commit it asks the owner. This does not use up a fix round.
   A fail from such a turn still counts, and the findings then start with a note that some may be missing. The second
   review (`verify`) works the same way.
+- **A PR that does only part of its issue** leaves the issue open. The rule: the PR body has `Refs #N` or `Part of #N`
+  for its own issue, and no closing word right before that number, such as `Fixes #N` or `Closes #N`. A body with
+  neither closes the issue, and so does a body with both. Drover reads the body when the PR merges. A closing word does
+  not count in code, in a quote, in struck out text, or right after a word like "not", "partly" or "instead of", so
+  "does not close #N" is fine. It covers the number right after it and a list joined by commas or `and`, not the next
+  line or list item. A number that names another repo, such as `org/other#N` or a link to it, never counts.
+  The issue then leaves the queue as merged, with a comment that names the PR and says that the rest is still to do.
+  Drover does not queue it again by itself. File the rest as a new issue, or run `drover queue rm <repo> <N>` and then
+  `drover queue add <repo> <N>`. An issue that waits on it may start, as after any merge. The `merged` event has
+  `part: true`. The lane that writes the code is told this rule. A bundle issue always closes, because the issues its PR
+  does not finish [go back to the queue](operations.md#bundles) on their own.
 - **Spikes** answer a question instead of shipping code. They have a time limit and never get a PR, a check, a review
   or a merge. A spike ends with a findings note, and the owner promotes it into new issues or drops it.
   See [spikes](operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h).

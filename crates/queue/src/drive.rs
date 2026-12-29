@@ -31,6 +31,8 @@ pub use crate::worktree::manager::WorktreeManager;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
 use captures::should_harvest_verify_hars;
+pub(crate) use closing::close_issue_best_effort;
+pub use closing::{mark_part, only_part, settle_issue};
 use landing::pre_merge_aborted;
 use lookup::{count_in_flight, planned_matched_pr, record_new_in_flight};
 use serde_json::json;
@@ -665,31 +667,6 @@ pub(crate) fn owner_notes_section(entry: &QueueEntry) -> String {
         .map(|n| n.trim())
         .filter(|n| !n.is_empty())
         .map_or_default(|n| format!("\n## Owner amendments (these override the issue text)\n{n}\n"))
-}
-
-pub fn close_issue_best_effort(
-    host: &dyn RepoHost,
-    store: StoreAccess<'_>,
-    actor: &str,
-    entry: &QueueEntry,
-    report: &mut DriveReport,
-) -> Result<()> {
-    if let Err(e) = host.close_issue(entry.issue) {
-        store.with(|s| {
-            s.append_event(
-                &entry.repo,
-                Some(entry.issue),
-                "close-issue-failed",
-                actor,
-                &json!({"error": e.to_string()}),
-            )
-        })?;
-        report.actions.push(format!(
-            "{}#{}: closing the issue on the host failed: {e}",
-            entry.repo, entry.issue
-        ));
-    }
-    Ok(())
 }
 
 fn attach_issue_labels(host: &dyn RepoHost, issue: u64, data: &mut serde_json::Value) {
@@ -3161,11 +3138,12 @@ pub fn drive_repo_with_context(
                     .or_else(|| entry.title.clone())
                     .unwrap_or_else(|| format!("Issue #{}", entry.issue));
                 let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
+                let bundle_note = crate::bundle::builder_note(&ctx, entry)?;
+                let part_howto = closing::part_howto(entry.issue, &bundle_note);
                 let notes = format!(
-                    "{}{}{}{}",
+                    "{}{}{bundle_note}{}",
                     stage_notes_section(entry),
                     cloud::close::left_section(entry),
-                    crate::bundle::builder_note(&ctx, entry)?,
                     lane_push::leak_section(entry, cfg)
                 );
                 let pr_howto = impl_pr_howto(cfg, &cwd, &branch, &title, entry.issue);
@@ -3173,7 +3151,7 @@ pub fn drive_repo_with_context(
                 let finish_turn = finish_turn(cfg);
                 let ask = |conventions: &str, how: &str| {
                     format!(
-                        "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conventions}{notes}\n{how}",
+                        "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conventions}{notes}\n{how}{part_howto}",
                         entry.issue, cfg.integration
                     )
                 };
@@ -4046,6 +4024,7 @@ pub mod body_gate;
 pub mod captures;
 pub mod checks;
 pub mod claim;
+mod closing;
 mod fix_check;
 pub(crate) mod holds;
 mod landing;

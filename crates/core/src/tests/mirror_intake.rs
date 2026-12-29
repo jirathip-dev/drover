@@ -444,6 +444,16 @@ fn a_fix_that_landed_in_a_bundle_links_the_commit_of_the_bundle() -> Result<()> 
 }
 
 #[test]
+fn a_pr_that_does_part_of_the_copy_is_no_fix_yet() -> Result<()> {
+    let gh = Gh::with_issues([12])?;
+    gh.set(|s| s.on_mirror = true)?;
+    let svc = merged_copy(repo(true), &gh, &json!({ "pr": 77, "part": true }))?;
+    assert_eq!(statuses(&pass(&svc, &gh)?), ["pending"]);
+    assert_eq!(gh.set(|s| s.comments.len())?, 0);
+    Ok(())
+}
+
+#[test]
 fn a_comment_with_a_private_name_is_refused() -> Result<()> {
     let gh = Gh::with_issues([12])?;
     let mut rcfg = repo(true);

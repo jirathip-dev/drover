@@ -1,3 +1,4 @@
+mod bodies;
 mod waits;
 use super::form::tests::reviewed_at;
 use super::merging::{overdue, MERGE_LIMIT_SECS};
@@ -109,6 +110,13 @@ struct Rig {
 
 impl Rig {
     fn asked(answer: impl FnOnce(&FakeHost) -> Result<()>) -> Result<Self> {
+        Self::asked_after(|_| Ok(()), answer)
+    }
+
+    fn asked_after(
+        setup: impl FnOnce(&mut Self) -> Result<()>,
+        answer: impl FnOnce(&FakeHost) -> Result<()>,
+    ) -> Result<Self> {
         let dir = ScratchDir::new("batch-merge")?;
         let host = FakeHost::new();
         let mut rig = Self {
@@ -133,6 +141,7 @@ impl Rig {
         for issue in [1, 2] {
             rig.reviewed(issue)?;
         }
+        setup(&mut rig)?;
         rig.drive()?;
         assert_eq!(rig.members()?, [1, 2]);
         assert_eq!(rig.tree.checks.load(SeqCst), 1);

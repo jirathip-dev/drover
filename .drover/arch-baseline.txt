@@ -11,7 +11,7 @@ crates/core/src/ops.rs 2158
 crates/core/src/ratchet/bench.rs 876
 crates/core/src/service.rs 4779
 crates/core/src/tests/batch.rs 1047
-crates/core/src/tests/bundle.rs 1490
+crates/core/src/tests/bundle.rs 1456
 crates/core/src/tests/claims.rs 645
 crates/core/src/tests/drive_concurrency.rs 1553
 crates/core/src/tests/drive_concurrency/runners.rs 1050
@@ -35,12 +35,12 @@ crates/hosts/src/github.rs 1456
 crates/lanes/src/shed.rs 1742
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 985
-crates/queue/src/drive.rs 4080
+crates/queue/src/drive.rs 4059
 crates/queue/src/drive/batch.rs 837
 crates/queue/src/drive/checks.rs 677
 crates/queue/src/drive/pr_body.rs 761
 crates/queue/src/drive/tests.rs 2199
-crates/queue/src/features/rethink/mod.rs 1121
+crates/queue/src/features/rethink/mod.rs 1056
 crates/queue/src/features/spike/mod.rs 1583
 crates/queue/src/flow.rs 650
 crates/ratchet/src/features/hotspots/mod.rs 778

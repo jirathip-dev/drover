@@ -161,6 +161,10 @@ All notable changes to this project are documented here. The format follows
 - Drover's own conflict tests follow the `.gitattributes` of a repo, as the real merge does. Before, a file set to
   `merge=union` still counted as a conflict there. This needs Git 2.41 or newer; an older Git tests as before. This repo
   now sets it for `CHANGELOG.md`, so two PRs that each add an entry no longer cost a fix round (#486).
+- A PR that says it does only part of its issue no longer closes it. With `Refs #N` or `Part of #N` in the body, and no
+  `Fixes #N` or `Closes #N`, the issue stays open with a comment that the rest is still to do, and is not queued again by
+  itself. This also holds for batches, owner merges and rethinks. See
+  [the workflow](docs/workflow.md#around-the-main-path) (#444).
 - Drover ends what a command left running more reliably. One `KILL` could miss a process that was just being started, and
   the run then counted as `Unsettled`. Drover now sends it again until it sees nothing of the group at work, and only
   before it collects the first process, as the number of the group can go to somebody else after that (#530).

@@ -1,11 +1,13 @@
 use super::{check_alone, one_line, record_left_out, save_member, show, BatchCtx};
 use crate::drive::{
-    body_gate, checks, is_lane_live_for_entry, lane_push, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot,
+    body_gate, checks, is_lane_live_for_entry, lane_push, only_part, pr_body, DriveReport, IssueFacts, LaneInfo,
+    PrSnapshot,
 };
 use crate::flow::{decide, FlowAction};
 use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, IssueStage, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
 use crate::records::batch::{numbers, short, Batch, Member, Phase};
+use crate::records::part::PrText;
 use crate::worktree::Bounds;
 use anyhow::Result;
 use serde_json::json;
@@ -180,6 +182,7 @@ impl BatchCtx<'_> {
                 guarded: false,
                 commented: false,
                 close_failed: false,
+                part: only_part(self.lane.store, self.repo(), issue, PrText::of(&c.pr))?,
                 done: false,
             };
             match self.involvement(&c)? {

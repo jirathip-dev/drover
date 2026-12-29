@@ -103,6 +103,7 @@ fn issue_439_a_missing_base_leaves_no_guarded_member_out() -> Result<()> {
         guarded: true,
         commented: false,
         close_failed: false,
+        part: false,
         done: false,
     });
     let run = |check: &BatchCheck| {

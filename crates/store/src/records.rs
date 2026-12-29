@@ -5,5 +5,6 @@ pub mod bundle;
 pub mod cloud;
 pub mod needs_you;
 pub mod outbound;
+pub mod part;
 pub mod pr_match;
 pub mod push;

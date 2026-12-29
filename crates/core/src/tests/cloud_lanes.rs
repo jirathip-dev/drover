@@ -119,6 +119,7 @@ fn drover_pushes_and_opens_the_pr(provider: ProviderKind) -> Result<()> {
     assert!(spec.env.is_empty(), "private names stay here: {:?}", spec.env);
     assert_eq!(spec.account.as_deref(), Some("work"));
     assert!(spec.prompt.contains("throwaway cloud machine") && !spec.prompt.contains("push -u"));
+    assert!(spec.prompt.contains("write `Refs #"));
     let spawned = rig.events("spawn-impl")?;
     assert!(spawned.iter().all(|e| e.data.get("cloud").is_some()), "{spawned:?}");
 

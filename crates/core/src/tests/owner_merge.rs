@@ -209,6 +209,23 @@ fn pinned_merge_is_audited_once_even_if_reply_is_lost() -> Result<()> {
 }
 
 #[test]
+fn an_owner_merge_of_part_of_the_issue_comments_and_leaves_it_open() -> Result<()> {
+    let mut steps = good();
+    if let Some(body) = steps.iter_mut().flatten().find_map(|s| s.get_mut("body")) {
+        *body = json!("Part of #12");
+    }
+    steps.push(Some(checkout(true, &request().head)));
+    steps.push(Some(json!({})));
+    let (svc, seen) = exercise(steps, true, true)?;
+    assert!(seen.iter().all(|(p, _)| !p.starts_with("PATCH ")), "{seen:?}");
+    let told = seen.iter().find(|(p, _)| p.contains("/issues/12/comments"));
+    assert!(told.is_some_and(|(_, c)| c.to_string().contains("only part of this issue")));
+    let merged = svc.with_store(|s| s.events_of_kinds("demo", &["merged"]))?;
+    assert!(merged.iter().all(|e| e.data.get("part") == Some(&json!(true))) && merged.len() == 1);
+    Ok(())
+}
+
+#[test]
 fn fail_closed_on_wrong_head_incomplete_checks_and_uncertain_merge() -> Result<()> {
     for runs in [
         json!([]),

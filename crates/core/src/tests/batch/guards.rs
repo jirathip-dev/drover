@@ -417,3 +417,30 @@ fn an_issue_taken_out_of_a_batched_bundle_never_lands_with_the_batch() -> Result
     assert_eq!(left.iter().map(|m| m.issue).collect::<Vec<_>>(), [one]);
     Ok(())
 }
+
+#[test]
+fn a_member_that_does_part_of_its_issue_lands_and_leaves_it_open() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let (whole, part) = (rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?);
+    let pr = rig.member_pr(part)?.number;
+    rig.host.fake.edit_pr(pr, None, Some(&format!("Refs #{part}")))?;
+    rig.drive_times(3)?;
+    rig.assert_landed(&[whole])?;
+    assert_eq!(rig.entry(part)?.stage, IssueStage::Merged);
+    assert_eq!(rig.host.fake.get_issue(part)?.state, "open");
+    let (told, body) = rig.host.fake.with_state(|s| {
+        let told = |n: u64| {
+            s.comments
+                .iter()
+                .filter(|(i, c)| *i == n && c.contains("still to do"))
+                .count()
+        };
+        let batch = s.prs.values().find(|p| p.title.starts_with("batch: "));
+        ((told(whole), told(part)), batch.map(|p| p.body.clone()))
+    })?;
+    assert_eq!(told, (0, 1));
+    let closing = body.map(|b| crate::records::pr_match::closing_issues(&b));
+    assert_eq!(closing, Some(vec![whole]), "the host may close what the batch PR names");
+    assert!(rig.no_batch_left()?);
+    Ok(())
+}

@@ -433,6 +433,11 @@ impl<S: ServiceApi> Pass<'_, S> {
             let Some(event) = landing(&merged, copy) else {
                 continue;
             };
+            if event.data.get("part").and_then(Value::as_bool) == Some(true) {
+                let detail = "the merged PR does only part of the issue".to_string();
+                self.report(slug, REPORT, &target(number), "pending", detail);
+                continue;
+            }
             let done = match self.fix_on_mirror(rcfg, m, slug, event) {
                 Ok(Some((sha, branch))) => self.comment(rcfg, slug, mirror, (number, retry), &sha, &branch),
                 Ok(None) => {

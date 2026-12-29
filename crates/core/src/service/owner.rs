@@ -1,12 +1,13 @@
 use super::{DriveReport, DroverService, IssueStage, ProjectionDelta, QueueEntry, RepoConfig, Store};
 use crate::config::ProviderKind;
-use crate::drive::{close_issue_best_effort, findings_section, follow_through_merge, mirror_targets};
+use crate::drive::{findings_section, follow_through_merge, mark_part, mirror_targets, only_part, settle_issue};
 use crate::git::valid_oid;
 use crate::host::anvil::AnvilHost;
 use crate::host::owner::OwnerPr;
 use crate::host::RepoHost;
 use crate::model::{EventRecord, HostIssue};
 use crate::records::outbound::SameTree;
+use crate::records::part::PrText;
 use crate::same_tree;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -298,10 +299,13 @@ impl DroverService {
                 follow_up: Vec::new(),
             });
         }
+        let (body, home) = (&ready.pr.body, &cfg.web_base());
+        let part = only_part(self.store_access(), &r.repo, r.issue, PrText { body, home })?;
+        mark_part(&mut data, part);
         let (mut entry, merge_sha, reconciled) = self.confirm_owner_merge(cfg, &host, r, &ready, &data)?;
         self.invalidate_open_prs_cache(&r.repo);
         drop(drive_guard);
-        let follow_up = self.owner_follow_up(cfg, &host, r, &mut entry)?;
+        let follow_up = self.owner_follow_up(cfg, &host, r, &mut entry, part)?;
         Ok(OwnerReceipt {
             status: if reconciled {
                 "merged, verified by readback"
@@ -356,18 +360,12 @@ impl DroverService {
         host: &AnvilHost,
         r: &OwnerMerge,
         entry: &mut QueueEntry,
+        part: bool,
     ) -> Result<Vec<String>> {
         let mut report = DriveReport::default();
-        close_issue_best_effort(host, self.store_access(), r.operator(), entry, &mut report)?;
-        follow_through_merge(
-            &r.repo,
-            self.store_access(),
-            host,
-            entry,
-            r.pr,
-            r.operator(),
-            &mut report,
-        )?;
+        let (store, actor) = (self.store_access(), r.operator());
+        settle_issue(host, store, actor, entry, (r.pr, part), &mut report)?;
+        follow_through_merge(&r.repo, store, host, entry, r.pr, actor, &mut report)?;
         for (remote, branch, leak_check) in mirror_targets(cfg) {
             if host.trigger_mirror(remote, branch, leak_check).is_err() {
                 report.actions.push("staging mirror pending, verify mirror-sync".into());

@@ -301,6 +301,8 @@ issues. They are then built on one branch, with one check and one review for the
   Without it they close at once. Either way, an issue the PR body names, by number or link, without a closing word such
   as `Fixes`, or lists under `Not fixed`, is not done: after the merge it goes back to the queue, reopened if it closed
   with its bundle. A closing word covers a list joined by commas or `and`, up to the end of the sentence.
+  If the body says `Refs` or `Part of` for the bundle issue itself and has no closing word for it, only the issues named
+  after a closing word are done, by the [same rule](workflow.md#around-the-main-path) as for a single PR.
 - **Refused**, with nothing changed: a closed issue, one the other triage verbs would not touch, one that has been
   started or is in another bundle, and one that needs its own run. That last group is any issue with an `architect` or
   `design` stage, a rethink or ratchet issue, and one whose title or label has a `bundle_never` word. No bundle is filed

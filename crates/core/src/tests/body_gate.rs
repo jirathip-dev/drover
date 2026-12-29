@@ -237,6 +237,7 @@ fn the_impl_prompt_states_the_body_rules_only_where_the_gate_exists() -> Result<
             assert_eq!(Rig::new("prompt-off", provider, Some(config))?.prompt()?, plain);
         }
         assert!(!plain.contains("For humans") && plain.contains("Fixes #1"), "{plain}");
+        assert!(plain.contains("write `Refs #1`"), "{plain}");
     }
     Ok(())
 }

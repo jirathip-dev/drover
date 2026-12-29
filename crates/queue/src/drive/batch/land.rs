@@ -1,11 +1,15 @@
 use super::merging::{self, Seen};
 use super::{save_member, show, BatchCtx, LANDED_TITLE};
 use crate::db::Store;
-use crate::drive::{attach_issue_labels, follow_through_merge, land_hold_wait_reason, mirror_targets, DriveReport};
+use crate::drive::closing::left_open_text;
+use crate::drive::{
+    attach_issue_labels, follow_through_merge, land_hold_wait_reason, mark_part, mirror_targets, only_part, DriveReport,
+};
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
 use crate::model::{HostPr, IssueStage};
 use crate::records::batch::{Batch, Member, Phase};
+use crate::records::part::PrText;
 use crate::same_tree;
 use anyhow::{anyhow, ensure, Result};
 use drover_laws::merge::{MayMerge, Refused};
@@ -132,12 +136,30 @@ impl BatchCtx<'_> {
         Ok(open.into_iter().find(|p| p.head_branch == branch))
     }
 
-    fn batch_pr(&self, batch: &Batch, branch: &str) -> Result<HostPr> {
-        let pr = if let Some(pr) = self.open_pr(branch)? {
-            pr
-        } else {
-            let (title, body) = batch.pr_text()?;
-            self.host.create_pr(&title, &body, branch, &self.cfg().integration)?
+    fn read_member(&self, m: &mut Member) -> Result<()> {
+        let now = self.host.get_pr(m.pr)?;
+        m.part = only_part(self.lane.store, self.repo(), m.issue, PrText::of(&now))?;
+        m.body = now.body;
+        Ok(())
+    }
+
+    fn text_now(&self, batch: &mut Batch) -> Result<std::result::Result<(String, String), String>> {
+        self.host.invalidate_cache();
+        for m in &mut batch.members {
+            self.read_member(m)?;
+        }
+        let (title, body) = batch.pr_text()?;
+        let clean = crate::git_push::ensure_clean_pr_text(self.cfg(), Some(&title), Some(&body));
+        Ok(match clean {
+            Ok(()) => Ok((title, body)),
+            Err(leak) => Err(format!("its PR text is unsafe: {leak:#}")),
+        })
+    }
+
+    fn batch_pr(&self, batch: &Batch, branch: &str, (title, body): (&str, &str)) -> Result<HostPr> {
+        let pr = match self.open_pr(branch)? {
+            Some(pr) => pr,
+            None => self.host.create_pr(title, body, branch, &self.cfg().integration)?,
         };
         ensure_checked(batch, &pr, pr.number)?;
         Ok(pr)
@@ -149,14 +171,14 @@ impl BatchCtx<'_> {
             Gate::Hold(why) => return self.note(batch, &why),
             Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
         }
-        let (title, body) = batch.pr_text()?;
-        if let Err(leak) = crate::git_push::ensure_clean_pr_text(self.cfg(), Some(&title), Some(&body)) {
-            return self.dissolve(batch, &format!("its PR text is unsafe: {leak:#}"), true, report);
-        }
+        let (title, body) = match self.text_now(batch)? {
+            Ok(text) => text,
+            Err(why) => return self.dissolve(batch, &why, true, report),
+        };
         let head = batch.head(batch.members.len())?.to_string();
         let branch = batch.branch()?;
         self.tree()?.push(self.repo(), self.cfg(), &head, &branch)?;
-        let pr = self.batch_pr(batch, &branch)?;
+        let pr = self.batch_pr(batch, &branch, (&title, &body))?;
         batch.pr = Some(pr.number);
         batch.phase = Phase::Landing;
         self.tx(|s| {
@@ -175,6 +197,7 @@ impl BatchCtx<'_> {
             Gate::Stale(why) if batch.merge_sent.is_some() => return self.only_look(batch, number, &why),
             Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
         };
+        let text = self.text_now(batch)?;
         let pr = match self.batch_pr_now(batch, number)? {
             Seen::Landed => return self.landed(batch, number, report),
             Seen::Gone(why) => return self.dissolve(batch, &why, true, report),
@@ -185,6 +208,12 @@ impl BatchCtx<'_> {
                 return self.only_look(batch, number, &changed.to_string());
             }
             checked => checked?,
+        }
+        match text {
+            Ok((_, body)) if same_text(&pr.body, &body) => {}
+            Ok((_, body)) => self.host.edit_pr(number, None, Some(&body))?,
+            Err(why) if batch.merge_sent.is_some() => return self.only_look(batch, number, &why),
+            Err(why) => return self.dissolve(batch, &why, true, report),
         }
         let target = batch.target(number)?;
         let sent = batch.merge_sent.unwrap_or_else(Store::now_ts);
@@ -210,9 +239,19 @@ impl BatchCtx<'_> {
         let cfg = self.cfg_of(batch);
         let integration = &cfg.integration;
         let mut merged = Vec::new();
+        for m in &mut batch.members {
+            if let Err(err) = self.read_member(m) {
+                let why = self.cfg().scrub(&format!("{err:#}"));
+                let (repo, issue, pr) = (self.repo(), m.issue, m.pr);
+                report.actions.push(format!(
+                    "{repo}#{issue}: can't read PR #{pr} after the merge, using what it said before: {why}"
+                ));
+            }
+        }
         for m in &batch.members {
             let mut data = json!({"pr": m.pr, "head_sha": m.head, "title": m.title, "integration": integration,
                 "batch": batch.id, "batch_pr": number});
+            mark_part(&mut data, m.part);
             attach_issue_labels(self.host, m.issue, &mut data);
             merged.push((m, data));
         }
@@ -316,13 +355,19 @@ impl BatchCtx<'_> {
             } else {
                 format!(" Commits up to `{}` were pushed later and did not land.", pr.head_sha)
             };
+            let rest = if m.part {
+                format!("\n\n{}", left_open_text(m.issue, m.pr))
+            } else {
+                String::new()
+            };
             let text = format!(
-                "Merged PR #{} (`{}`) into `{integration}` with batch PR #{number}.{late}",
+                "Merged PR #{} (`{}`) into `{integration}` with batch PR #{number}.{late}{rest}",
                 m.pr, m.head
             );
             m.commented = self.host.comment_issue(m.issue, &text).is_ok();
         }
-        if let Err(err) = self.host.close_issue(m.issue) {
+        let closed = if m.part { Ok(()) } else { self.host.close_issue(m.issue) };
+        if let Err(err) = closed {
             if !std::mem::replace(&mut m.close_failed, true) {
                 let data = json!({"error": err.to_string()});
                 self.tx(|s| self.event(s, Some(m.issue), "close-issue-failed", &data))?;
@@ -383,6 +428,10 @@ pub(super) fn ensure_checked(batch: &Batch, pr: &HostPr, number: u64) -> Result<
         "batch PR #{number} is not at the checked head, branch and base"
     );
     Ok(())
+}
+
+fn same_text(on_host: &str, ours: &str) -> bool {
+    on_host.trim().lines().eq(ours.trim().lines())
 }
 
 fn finish_entry(store: &Store, repo: &str, m: &Member) -> Result<bool> {

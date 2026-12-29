@@ -1,11 +1,12 @@
 use super::{
-    attach_issue_labels, clear_findings, close_issue_best_effort, follow_through_merge, mirror_targets, DriveReport,
-    LaneCtx,
+    attach_issue_labels, clear_findings, follow_through_merge, mark_part, mirror_targets, only_part, settle_issue,
+    DriveReport, LaneCtx,
 };
 use crate::db::{ExpectedPrState, Store};
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
 use crate::records::outbound::SameTree;
+use crate::records::part::PrText;
 use crate::same_tree;
 use anyhow::Result;
 use serde_json::json;
@@ -104,6 +105,28 @@ impl LaneCtx<'_> {
         })
     }
 
+    fn merged_data(
+        &self,
+        host: &dyn RepoHost,
+        entry: &QueueEntry,
+        pr: &HostPr,
+        managed: bool,
+        part: bool,
+    ) -> serde_json::Value {
+        let mut data = json!({"pr": pr.number, "head_sha": pr.head_sha, "title": entry.title});
+        if let Some(fields) = data.as_object_mut() {
+            if managed {
+                fields.insert("integration".to_string(), json!(self.cfg.integration));
+            }
+            if managed && pr.state.eq_ignore_ascii_case("merged") {
+                fields.insert("reconciled".to_string(), json!(true));
+            }
+        }
+        mark_part(&mut data, part);
+        attach_issue_labels(host, entry.issue, &mut data);
+        data
+    }
+
     pub(super) fn complete_merge(
         &self,
         host: &dyn RepoHost,
@@ -124,14 +147,9 @@ impl LaneCtx<'_> {
         }
         let intent = entry.workflow.pending_merge.take();
         let managed = intent.as_ref().is_some_and(|m| m.matches(pr, integration));
-        let mut data = json!({"pr": number, "head_sha": sha, "title": entry.title});
-        if let Some(fields) = data.as_object_mut().filter(|_| managed) {
-            fields.insert("integration".to_string(), json!(integration));
-            if observed {
-                fields.insert("reconciled".to_string(), json!(true));
-            }
-        }
-        attach_issue_labels(host, issue, &mut data);
+        let now = host.get_pr(number).unwrap_or_else(|_| pr.clone());
+        let part = only_part(self.store, repo, issue, PrText::of(&now))?;
+        let data = self.merged_data(host, entry, pr, managed, part);
         let same = intent
             .as_ref()
             .filter(|_| managed)
@@ -170,7 +188,7 @@ impl LaneCtx<'_> {
         } else {
             report.actions.push(format!("{repo}#{issue}: marked merged"));
         }
-        close_issue_best_effort(host, self.store, actor, entry, report)?;
+        settle_issue(host, self.store, actor, entry, (number, part), report)?;
         follow_through_merge(repo, self.store, host, entry, number, actor, report)
     }
 }

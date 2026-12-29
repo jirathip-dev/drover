@@ -36,6 +36,8 @@ pub struct Member {
     #[serde(default)]
     pub close_failed: bool,
     #[serde(default)]
+    pub part: bool,
+    #[serde(default)]
     pub done: bool,
 }
 
@@ -172,7 +174,7 @@ impl Batch {
             .iter()
             .map(|m| format!("- #{} in PR #{} at `{}`: {}\n", m.issue, m.pr, m.head, m.title))
             .collect();
-        let closes: String = members.iter().map(|m| format!("Closes #{}\n", m.issue)).collect();
+        let closes: String = members.iter().map(|m| issue_line(m)).collect();
         let room = BODY_CHARS.checked_div(count).unwrap_or(BODY_CHARS);
         let notes: String = members.iter().map(|m| member_notes(m, room)).collect();
         Ok(format!(
@@ -184,6 +186,10 @@ impl Batch {
             self.base
         ))
     }
+}
+
+fn issue_line(member: &Member) -> String {
+    format!("{} #{}\n", if member.part { "Refs" } else { "Closes" }, member.issue)
 }
 
 fn member_notes(member: &Member, room: usize) -> String {
@@ -230,6 +236,7 @@ mod tests {
             guarded: false,
             commented: false,
             close_failed: false,
+            part: false,
             done: false,
         }
     }
@@ -302,6 +309,13 @@ mod tests {
         assert_eq!(body.matches("## For humans").count(), 1);
         assert!(
             body.contains("## Mockup check\nmatches") && !body.contains("own words"),
+            "{body}"
+        );
+        let second = b.members.get_mut(1).ok_or_else(|| anyhow!("no second"))?;
+        (second.body, second.part) = ("Refs #2".into(), true);
+        let body = b.body(2)?;
+        assert!(
+            body.contains("Closes #1\nRefs #2\n") && !body.contains("Closes #2"),
             "{body}"
         );
         assert_eq!(member_notes(&member(4), 5), "\n## From PR #40\n\nFixes\n");

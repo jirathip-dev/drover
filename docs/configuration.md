@@ -137,8 +137,9 @@ three things through the `gh` CLI:
    the ask, drover asks again.
 3. **Comment.** When the copy's PR, or the PR of the bundle that holds the copy, has merged and GitHub shows that
    commit on a mirrored branch, drover posts one comment on the GitHub issue with a link to the commit. It never
-   closes the issue. A comment that contains one of the repo's `private_names` or looks like a secret is refused, and
-   the pass reports the error.
+   closes the issue. A PR that [does only part of the copy](workflow.md#around-the-main-path) gets no comment. A
+   comment that contains one of the repo's `private_names` or looks like a secret is refused, and the pass reports the
+   error.
 
 A GitHub error is reported and changes nothing, so the next pass tries again. The events hold issue numbers, never
 the outside text. Agents see these asks without the text over MCP and in a lane's CLI, and can't answer them there.
@@ -571,8 +572,10 @@ again right before each check starts.
 **Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
 is posted on that commit only, never on a member's head. If the integration branch or a member changed since the
 stack was built, the batch is dissolved, and the PRs are stacked and checked again. Afterwards Drover marks each
-member merged, closes its issue and closes its PR. On a host that cannot close a PR (Anvil today) the PR is
-renamed `MERGED via #<batch PR>: …` instead.
+member merged, closes its issue and closes its PR. The issue stays open if the member's PR
+[does only part of it](workflow.md#around-the-main-path). Drover reads the members' PR bodies again right before each
+merge request and updates the batch PR, so an edit made during the check counts. On a host that cannot close
+a PR (Anvil today) the PR is renamed `MERGED via #<batch PR>: …` instead.
 
 **Failing.** A failed batch is split in halves until one PR is found. Only that PR gets a fix round, with the log.
 The PRs below it land on their own passing check, and the ones above it join the next batch. A full disk, a

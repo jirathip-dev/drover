@@ -1003,6 +1003,13 @@ Strictly match an OPEN same-repo PR to an issue:
 3. Exact branch marker (`issue-<N>`, `drover/<N>`, `fix/<N>`, `feat/<N>`).
 4. Exact `#<N>` token in title (word-bounded. Never arbitrary PR body mentions).
 
+## [`crates/store/src/records/part.rs`](../crates/store/src/records/part.rs)
+
+- `PrText` — A PR body and the web page of its repo, `home`. A number written with a repo name or a link counts only if it
+  names that repo. With an empty `home` only a bare `#N` counts.
+- `PrText::does_part_of` — The one rule for a PR that finishes only part of its issue, see
+  [the workflow](workflow.md#around-the-main-path). A closing word for the issue always wins over `Refs` and `Part of`.
+
 ## [`crates/base/src/scratch.rs`](../crates/base/src/scratch.rs)
 
 - Scratch paths stay short on macOS: test servers append their own paths, and Darwin limits a Unix socket
