@@ -506,12 +506,10 @@ pub fn count_mutant_survivors(root: &Path) -> Result<MutantReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drover_base::scratch::ScratchDir;
 
-    fn temp_dir(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-ratchet-bugs-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn temp_dir(name: &str) -> Result<ScratchDir> {
+        Ok(ScratchDir::new(&format!("ratchet-bugs-{name}"))?)
     }
 
     #[test]
@@ -570,7 +568,6 @@ fn bug_99999_not_a_fixed_bug() {}
         assert_eq!(parse_fixed_bugs_list(&format_fixed_bugs_list(&fixed)), fixed);
         assert!(parse_fixed_bugs_list(&format_fixed_bugs_list(&empty)).is_empty());
 
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -593,7 +590,6 @@ test("bug_99999_bogus", () => {});
         assert_eq!(rep.count, 2, "{rep:?}");
         let summary: Vec<(u64, BugKind)> = rep.covered.iter().map(|b| (b.bug, b.kind)).collect();
         assert_eq!(summary, [(15, BugKind::Regression), (22, BugKind::Property)]);
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -613,7 +609,6 @@ test("bug_99999_bogus", () => {});
         let rep = count_mutant_survivors(&dir)?;
         assert_eq!(rep.survivors, 2);
         assert!(rep.configured);
-        drop(std::fs::remove_dir_all(&dir));
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = count_mutant_survivors(&repo_root)?;

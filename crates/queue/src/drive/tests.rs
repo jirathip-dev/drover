@@ -180,8 +180,7 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
     use crate::db::Store;
     use crate::shed::FakeLaneRunner;
 
-    let root = std::env::temp_dir().join(format!("drv-conv-test-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("conv-test")?;
     let rules_path = root.join(crate::needs::path(crate::needs::Need::RulesMd));
     if let Some(parent) = rules_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -207,7 +206,6 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         ..lane_ctx(&cfg, &lanes, &store)
     };
     let text = ctx.conventions("impl", &root);
-    drop(std::fs::remove_dir_all(&root));
     assert!(text.contains("# Test Rules"), "{text}");
     assert!(text.contains("Use sh for smoke checks"), "{text}");
     assert!(text.contains("# Fleet Policy Marker"), "{text}");
@@ -1726,8 +1724,7 @@ fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result
     use crate::shed::FakeLaneRunner;
     use std::collections::HashSet;
 
-    let tmp = std::env::temp_dir().join(format!("drover-claim-har-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("claim-har")?;
     let (cfg, store, lanes) = (minimal_drive_cfg(), Store::open_memory()?, FakeLaneRunner::new());
     let lctx = lane_ctx(&cfg, &lanes, &store);
     for (issue, role, target, expect_exists) in [
@@ -1764,7 +1761,6 @@ fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result
         assert_eq!(spawned, None);
         assert_eq!(har_file.exists(), expect_exists);
     }
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -1872,10 +1868,11 @@ fn harvest_impl_or_fix_clears_retry_only_for_impl_with_open_pr() -> anyhow::Resu
 fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Result<()> {
     use crate::db::{Store, StoreAccess};
 
-    let tmp = std::env::temp_dir().join(format!("drover-missing-har-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("missing-har")?;
     let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
-    let wt = super::GitWorktreeManager { work_dir: tmp.clone() };
+    let wt = super::GitWorktreeManager {
+        work_dir: tmp.to_path_buf(),
+    };
     let cases = [
         (1, IssueStage::Verify, "demo-1-other", false, false),
         (2, IssueStage::Review, "demo-2-verify", false, false),
@@ -1923,7 +1920,6 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
             .any(|ev| ev.issue == Some(issue) && ev.kind == "lane-ended");
         assert_eq!(has_ended, want_lane_ended);
     }
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -1932,8 +1928,8 @@ fn harvest_verify_hars_uses_speed_app_recipe() -> anyhow::Result<()> {
     use crate::db::{Store, StoreAccess};
     use crate::host::RepoHost;
 
-    let tmp = std::env::temp_dir().join(format!("drover-har-recipe-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let root = crate::scratch::ScratchDir::new("har-recipe")?;
+    let tmp = root.join("issue-1");
     let ratchet_dir = tmp.join(crate::needs::path(crate::needs::Need::RatchetDir));
     std::fs::create_dir_all(&ratchet_dir)?;
     std::fs::write(
@@ -1960,7 +1956,6 @@ fn harvest_verify_hars_uses_speed_app_recipe() -> anyhow::Result<()> {
         &mut Vec::new(),
     );
     assert_eq!(host.list_issues(true)?.len(), 1);
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 

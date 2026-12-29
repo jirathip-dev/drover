@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[test]
 fn git_repair_recreates_a_missing_or_dangling_pointer_without_overwriting_dirty_work() -> Result<()> {
     use crate::worktree::ensure_issue_worktree;
-    let (tmp, seed, work, cfg) = init_git_fixture("repair")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("repair")?;
     let base = push_change(&seed, "staging", "", "a.txt", "base")?;
     let branch = "issue-1";
     let head = push_change(&seed, branch, &base, "a.txt", "pushed")?;
@@ -57,14 +57,13 @@ fn git_repair_recreates_a_missing_or_dangling_pointer_without_overwriting_dirty_
         std::fs::read_to_string(work.join("demo/recovered-1-1/checkout/a.txt"))?,
         "more edits"
     );
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
 #[test]
 fn git_repair_refuses_another_worktrees_index_or_an_unrelated_repo() -> Result<()> {
     use crate::worktree::ensure_issue_worktree;
-    let (tmp, seed, work, cfg) = init_git_fixture("foreign")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("foreign")?;
     push_change(&seed, "staging", "", "a.txt", "base")?;
     let first = ensure_issue_worktree(&work, "demo", &cfg, 1, "issue-1")?.worktree;
     let second = work.join("demo/issue-2");
@@ -84,14 +83,13 @@ fn git_repair_refuses_another_worktrees_index_or_an_unrelated_repo() -> Result<(
     assert!(prepare().is_err());
     assert!(second.join(".git").is_dir());
     assert!(!work.join("demo/recovered-2-1").exists());
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
 #[test]
 fn git_repair_requires_a_lane_check_even_for_direct_manager_calls() -> Result<()> {
     use crate::worktree::manager::GitWorktreeManager;
-    let (tmp, seed, work, cfg) = init_git_fixture("repair-manager")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("repair-manager")?;
     let head = push_change(&seed, "staging", "", "a.txt", "base")?;
     let manager = GitWorktreeManager { work_dir: work };
     let wt = manager.prepare("demo", &cfg, 1, "issue-1")?;
@@ -101,7 +99,6 @@ fn git_repair_requires_a_lane_check_even_for_direct_manager_calls() -> Result<()
     assert!(manager.update("demo", &cfg, 1, "issue-1", &head).is_err());
     assert!(!wt.join(".git").exists());
     assert_eq!(std::fs::read_to_string(wt.join("a.txt"))?, "still in use");
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -111,7 +108,7 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
     use crate::shed::FakeLaneRunner;
     use crate::worktree::manager::GitWorktreeManager;
 
-    let (tmp, seed, work, cfg) = init_git_fixture("bug-154")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("bug-154")?;
     let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
     let head = push_change(&seed, "drover/issue-154", &base, "a.txt", "pushed\n")?;
     let wm = GitWorktreeManager { work_dir: work.clone() };
@@ -158,7 +155,6 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
         "unsaved-local"
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -166,7 +162,7 @@ fn bug_154_damaged_worktree_recovery_requires_idleness_and_preserves_work() -> R
 fn checkout_preparation_fast_forwards_an_ancestor_tip_but_keeps_unpushed_commits() -> Result<()> {
     use crate::worktree::manager::GitWorktreeManager;
     use crate::worktree::unpushed_commits;
-    let (tmp, seed, work, cfg) = init_git_fixture("unpushed-tip")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("unpushed-tip")?;
     let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
     let first = push_change(&seed, "drover/issue-9", &base, "b.txt", "one\n")?;
     let wm = GitWorktreeManager { work_dir: work.clone() };
@@ -185,14 +181,12 @@ fn checkout_preparation_fast_forwards_an_ancestor_tip_but_keeps_unpushed_commits
     let wt = wm.prepare("demo", &cfg, 9, "drover/issue-9")?;
     assert!(unpushed_commits(&cfg, &wt, "drover/issue-9")?);
     assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, local);
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn pending_operation_reports_each_marker_in_a_linked_worktree() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-update-op-markers-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("update-op-markers")?;
     let (main, wt) = (tmp.join("main"), tmp.join("wt"));
     std::fs::create_dir_all(&main)?;
     git(&main, &["init", "-q", "-b", "staging"])?;
@@ -211,7 +205,6 @@ fn pending_operation_reports_each_marker_in_a_linked_worktree() -> Result<()> {
         clear_marker(&token, directory, &head)?;
         assert_eq!(crate::worktree::pending_operation(&cfg, &wt)?, None, "{marker}");
     }
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -219,7 +212,7 @@ fn pending_operation_reports_each_marker_in_a_linked_worktree() -> Result<()> {
 fn preparation_never_moves_a_clean_checkout_under_a_live_editor() -> Result<()> {
     use crate::shed::FakeLaneRunner;
     use crate::worktree::manager::GitWorktreeManager;
-    let (tmp, seed, work, cfg) = init_git_fixture("move-editor")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("move-editor")?;
     let base = push_change(&seed, "staging", "", "a.txt", "base\n")?;
     let first = push_change(&seed, "drover/issue-9", &base, "b.txt", "one\n")?;
     let wm = GitWorktreeManager { work_dir: work };
@@ -236,7 +229,6 @@ fn preparation_never_moves_a_clean_checkout_under_a_live_editor() -> Result<()> 
     lanes.with_state(|s| s.lanes.remove("editor"))?;
     let (wt, _) = wm.prepare_for_lane("demo", &cfg, 9, "drover/issue-9", &lanes)?;
     assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, second);
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -244,7 +236,7 @@ fn preparation_never_moves_a_clean_checkout_under_a_live_editor() -> Result<()> 
 fn rebuilding_a_removed_checkout_refuses_an_unpublished_branch_tip_but_repairs_keep_a_backup() -> Result<()> {
     use crate::shed::FakeLaneRunner;
     use crate::worktree::manager::GitWorktreeManager;
-    let (tmp, seed, work, cfg) = init_git_fixture("removed-tip")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("removed-tip")?;
     let start = push_change(&seed, "staging", "", "a.txt", "base\n")?;
     push_change(&seed, "drover/issue-9", &start, "b.txt", "one\n")?;
     let wm = GitWorktreeManager { work_dir: work.clone() };
@@ -269,7 +261,6 @@ fn rebuilding_a_removed_checkout_refuses_an_unpublished_branch_tip_but_repairs_k
     assert!(err.to_string().contains("commits no remote has"), "{err}");
     assert_eq!(tip()?, local);
     assert!(!wt.exists());
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -277,7 +268,7 @@ fn rebuilding_a_removed_checkout_refuses_an_unpublished_branch_tip_but_repairs_k
 fn work_arriving_during_the_lane_lookup_is_rechecked_before_any_checkout_moves() -> Result<()> {
     use crate::worktree::{prepare_issue, Change};
     let branch = "drover/issue-9";
-    let (tmp, seed, work, cfg) = init_git_fixture("lookup-race")?;
+    let (_tmp, seed, work, cfg) = init_git_fixture("lookup-race")?;
     let start = push_change(&seed, "staging", "", "a.txt", "base\n")?;
     let first = push_change(&seed, branch, &start, "b.txt", "one\n")?;
     let bare = work.join("demo/repo.git");
@@ -331,6 +322,5 @@ fn work_arriving_during_the_lane_lookup_is_rechecked_before_any_checkout_moves()
     assert!(err.to_string().contains("commits no remote has"), "{err}");
     assert_eq!(git(&bare, &["rev-parse", &format!("refs/heads/{branch}")])?, local);
     assert!(!wt.exists());
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }

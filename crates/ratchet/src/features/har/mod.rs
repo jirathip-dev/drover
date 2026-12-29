@@ -263,8 +263,7 @@ mod tests {
     fn clear_har_files_and_resolve_never_follow_symlinks_outside_worktree() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
 
-        let root = std::env::temp_dir().join(format!("drv-har-symlink-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = drover_base::scratch::ScratchDir::new("har-symlink")?;
         let wt = root.join("wt");
         let outside = root.join("outside");
         let outside_sub = outside.join("sub");
@@ -307,7 +306,6 @@ mod tests {
             "symlink entry should not be followed"
         );
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

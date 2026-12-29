@@ -66,7 +66,8 @@ fn config_validate_rejects_cross_repo_job_lane_collisions() -> Result<()> {
 
 #[test]
 fn config_rejects_unknown_mirror_watch() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-mw-cfg-{}.toml", std::process::id()));
+    let dir = crate::scratch::ScratchDir::new("mw-cfg")?;
+    let path = dir.join("mw-cfg.toml");
     std::fs::write(
         &path,
         "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"push\", \"nightly\"]\nnightly_workflow = \"cloud.yml\"\npublish_releases = true\n",
@@ -91,6 +92,5 @@ fn config_rejects_unknown_mirror_watch() -> Result<()> {
         "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nnightly_workflow = \" \"\n",
     )?;
     assert!(Config::load(&path).is_err(), "empty nightly_workflow must be rejected");
-    drop(std::fs::remove_file(&path));
     Ok(())
 }

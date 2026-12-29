@@ -38,14 +38,8 @@ fn repo(local_nightly: bool, watch: &str) -> RepoConfig {
 
 struct Mirrored {
     svc: DroverService,
-    root: PathBuf,
+    _root: crate::scratch::ScratchDir,
     bare: PathBuf,
-}
-
-impl Drop for Mirrored {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.root));
-    }
 }
 
 impl Mirrored {
@@ -56,7 +50,7 @@ impl Mirrored {
             clone_url: Some(bare.to_string_lossy().into_owned()),
             ..repo(false, "nightly")
         })?;
-        Ok(Self { svc, root, bare })
+        Ok(Self { svc, _root: root, bare })
     }
 
     fn observe(&self, branch: &'static str, attempt: u64, conclusion: &str, done: &str) -> Result<()> {

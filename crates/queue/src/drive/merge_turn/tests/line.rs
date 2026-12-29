@@ -106,8 +106,7 @@ fn park(store: &Store) -> Result<()> {
 
 #[test]
 fn bug_381_giving_up_a_turn_keeps_a_change_made_at_the_same_time() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drv-turn-race-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = crate::scratch::ScratchDir::new("turn-race")?;
     let path = dir.join("drover.db");
     let (store, other) = (Store::open(&path)?, Store::open(&path)?);
     let mut entry = sample_entry(1, IssueStage::Checking);
@@ -133,7 +132,6 @@ fn bug_381_giving_up_a_turn_keeps_a_change_made_at_the_same_time() -> Result<()>
     let both = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("gone"))?;
     assert_eq!((both.stage, both.workflow.merge_turn), (IssueStage::Parked, None));
     drop(store);
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 

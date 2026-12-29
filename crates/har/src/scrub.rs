@@ -2607,6 +2607,9 @@ fn is_jwt(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_dir::TestDir;
+
+    mod test_dir;
 
     const TEST_TOKEN: &str = concat!("ghp_", "1234567890abcdef1234");
 
@@ -2764,22 +2767,17 @@ mod tests {
 
     #[test]
     fn scrub_file_deletes_raw_file_even_on_invalid_json() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drv-har-rawdel-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("rawdel")?;
         let bad = dir.join("broken.har");
         std::fs::write(&bad, format!("{{not valid json {TEST_TOKEN}"))?;
         assert!(scrub_file(&bad, true).is_err());
         assert!(!bad.exists(), "raw invalid HAR must be deleted");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[test]
     fn scrub_dir_deletes_and_scrubs_subsequent_files_after_bad_file() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drv-har-dir-err-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("dir-err")?;
         let bad = dir.join("a_broken.har");
         let good = dir.join("b_valid.har");
         std::fs::write(&bad, "{not valid json")?;
@@ -2797,33 +2795,25 @@ mod tests {
         assert!(!bad.exists());
         let on_disk = std::fs::read_to_string(&good)?;
         assert!(!on_disk.contains("supersecret99") && on_disk.contains("<redacted>"));
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[test]
     fn scrub_dir_rejects_missing_and_non_directory_paths() -> Result<()> {
-        let missing = std::env::temp_dir().join(format!("drv-har-missing-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&missing));
-        assert!(scrub_dir(&missing, true).is_err(), "missing dir must fail");
+        let dir = TestDir::new("notdir")?;
+        assert!(scrub_dir(&dir.join("missing"), true).is_err(), "missing dir must fail");
 
-        let dir = std::env::temp_dir().join(format!("drv-har-notdir-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
         let file = dir.join("single.har");
         std::fs::write(&file, sample_secret_har())?;
         let err = scrub_dir(&file, true);
         assert!(err.is_err(), "file path must fail");
         assert!(file.exists(), "invalid dir check must not delete the file");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[test]
     fn scrubs_page_titles_and_percent_encoded_secret_params() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drv-har-title-pct-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("title-pct")?;
         let raw = r#"{
             "log": {
                 "pages": [
@@ -2872,7 +2862,6 @@ mod tests {
             "{:?}",
             first.secret_url_params_for(0)
         );
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -2992,9 +2981,7 @@ mod tests {
 
     #[test]
     fn scrubs_base64_and_unknown_encoded_bodies_before_retention() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drv-har-b64-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("b64")?;
         let path = dir.join("home.har");
         std::fs::write(&path, ENCODED_BODIES_HAR)?;
         let hars = scrub_dir(&dir, true)?;
@@ -3014,7 +3001,6 @@ mod tests {
         assert!(on_disk.contains("alice"), "non-secret field should remain:\n{on_disk}");
         assert!(on_disk.contains("<redacted>"), "{on_disk}");
         assert_eq!(contains_secret_leak(&on_disk), None);
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -3072,9 +3058,7 @@ mod tests {
 
     #[test]
     fn malformed_har_errors_never_leak_raw_field_values_and_reject_missing_entries() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drv-har-err-leak-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("err-leak")?;
 
         let cases = [
             r#"{"log":{"entries":[{"request":{"cookies":"session=CanarySensitive42","method":"POST","url":"https://app.example/"},"response":{"status":200}}]}}"#,
@@ -3095,7 +3079,6 @@ mod tests {
             );
             assert!(rendered.contains("parsing HAR for `case-"), "{rendered}");
         }
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -3641,15 +3624,12 @@ mod tests {
 
     #[test]
     fn scrubs_underscore_headers_password_variants_and_structured_cookie_paths() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-har-r18-scrub-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("r18-scrub")?;
         let path = dir.join("reset.har");
         std::fs::write(&path, UNDERSCORE_AND_PASSWORD_VARIANTS_HAR)?;
 
         let scrubbed = scrub_file(&path, true)?;
         let saved = std::fs::read_to_string(&path)?;
-        drop(std::fs::remove_dir_all(&dir));
 
         for secret in [
             "exampleOnly123",
@@ -3825,15 +3805,12 @@ mod tests {
     #[test]
     fn scrubs_json_object_key_urls_and_two_element_credential_tuples_in_retained_har() -> Result<()> {
         let raw = JSON_KEYS_AND_TUPLES_HAR.replace("$TEST_TOKEN", TEST_TOKEN);
-        let dir = std::env::temp_dir().join(format!("drover-har-json-key-tuple-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("json-key-tuple")?;
         let path = dir.join("batch.har");
         std::fs::write(&path, &raw)?;
 
         let _scrubbed = scrub_file(&path, true)?;
         let saved = std::fs::read_to_string(&path)?;
-        drop(std::fs::remove_dir_all(&dir));
 
         for secret in [
             "keyUrlTok111",

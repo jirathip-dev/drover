@@ -171,6 +171,7 @@ fn a_run_that_outlives_a_killed_drover_is_waited_for_before_the_update_starts_ag
         return update_branch(&cfg, &wt, BRANCH, &head).map(drop);
     }
     let mut clash = Clash::new("killed", &["gen.txt"])?;
+    clash.cfg.env.insert("TMPDIR".into(), clash.tmp.display().to_string());
     let [started, go] = ["started", "go"].map(|name| clash.tmp.join(name));
     clash.cfg.resolve_cmd = Some(format!(
         "{LOCK}; touch '{}'; while [ -d '{}' ] && [ ! -e '{}' ]; do sleep 0.05; done; echo late | tee gen.txt > plain.txt",
@@ -250,7 +251,9 @@ fn only_a_merge_drover_left_is_cleared_and_a_fix_lanes_merge_is_resumed() -> Res
         (Some(sha('b')), "conflict-resumed", "half resolved"),
         (Some(String::new()), "update-conflict", "ours"),
     ] {
-        let Interrupted { tmp, wt, head, svc, .. } = interrupt_fix_in("resolve-owner", &["file"], |cfg| {
+        let Interrupted {
+            _tmp, wt, head, svc, ..
+        } = interrupt_fix_in("resolve-owner", &["file"], |cfg| {
             cfg.resolve_cmd = Some("exit 3".into());
         })?;
         let running = wt.join(git(&wt, &["rev-parse", "--git-path", "drover-resolve"])?);
@@ -262,7 +265,6 @@ fn only_a_merge_drover_left_is_cleared_and_a_fix_lanes_merge_is_resumed() -> Res
         assert_eq!(std::fs::read_to_string(wt.join("file"))?, text);
         assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);
         assert!(!running.exists());
-        std::fs::remove_dir_all(tmp)?;
     }
     Ok(())
 }

@@ -107,7 +107,8 @@ impl Drop for LockGuard {
 #[cfg(all(test, unix))]
 #[test]
 fn dropping_guard_unlocks_with_an_inherited_descriptor_still_open() -> io::Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-inherited-lock-{}.lock", std::process::id()));
+    let dir = crate::scratch::ScratchDir::new("inherited-lock")?;
+    let path = dir.join("inherited-lock.lock");
     let file = File::options().read(true).write(true).create_new(true).open(&path)?;
     let other = File::options().write(true).open(&path)?;
     std::fs::remove_file(&path)?;
@@ -131,7 +132,8 @@ fn dropping_guard_unlocks_with_an_inherited_descriptor_still_open() -> io::Resul
 #[cfg(test)]
 #[test]
 fn a_wait_for_a_held_lock_ends_with_its_stop_and_a_free_lock_is_taken() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-lock-until-{}.lock", std::process::id()));
+    let dir = crate::scratch::ScratchDir::new("lock-until")?;
+    let path = dir.join("lock-until.lock");
     let held = acquire(&path, Mode::Exclusive)?;
     let asked = std::cell::Cell::new(0);
     let stop = || {

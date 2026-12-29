@@ -3,6 +3,7 @@ use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
 use crate::model::IssueStage;
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::Result;
@@ -19,11 +20,8 @@ impl WorktreeManager for DirWorktree {
     crate::checks_pass!();
 }
 
-fn tmpdir(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("drv-approval-{}-{name}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+fn tmpdir(name: &str) -> Result<ScratchDir> {
+    Ok(ScratchDir::new(&format!("approval-{name}"))?)
 }
 
 fn roles(items: &[&str]) -> Vec<String> {
@@ -99,7 +97,6 @@ fn architect_runs_before_design_when_listed_first_and_waits_for_approval_with_mo
     let reports = answer_stage(&svc, n, "architect", "Approve and continue")?;
     assert!(acted(&reports, "spawned design lane"), "{reports:?}");
     assert!(last_prompt(&lanes, "design")?.contains("Plan: a board module."));
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -134,7 +131,6 @@ fn feedback_reruns_the_stage_with_it_and_approval_then_starts_impl() -> Result<(
     assert!(impl_prompt.contains("Design: list on phones."), "{impl_prompt}");
     assert!(!impl_prompt.contains("Owner feedback"), "{impl_prompt}");
     assert!(!entry(&svc, n)?.workflow.notes.contains_key("design-feedback"));
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 

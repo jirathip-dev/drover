@@ -17,18 +17,12 @@ use std::time::Duration;
 const BASE: &str = "refs/remotes/origin/staging";
 
 struct Rig {
-    tmp: PathBuf,
+    tmp: ScratchDir,
     seed: PathBuf,
     work: PathBuf,
     cfg: RepoConfig,
     lane: PathBuf,
     other: PathBuf,
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.tmp));
-    }
 }
 
 impl Rig {

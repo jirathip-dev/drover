@@ -1,6 +1,6 @@
 use super::evict::{Candidate, Eviction, Trash, Verdict};
 use super::usage::has_recent_mtime;
-use super::{real_dir, Inventory};
+use super::{elsewhere, real_dir, Inventory, Live};
 use crate::config::Config;
 use crate::db::StoreAccess;
 use crate::process::path_eq_or_inside;
@@ -12,10 +12,10 @@ use std::time::SystemTime;
 const ACTIVE_GRACE_SECS: u64 = 3600;
 
 /// Check one candidate again, right before it goes, and move it into `trash` when nothing uses it.
-pub fn evict(
+pub fn evict<L: Into<Live>>(
     cfg: &Config,
     store: StoreAccess<'_>,
-    lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
+    lanes: impl FnOnce() -> Option<L>,
     candidate: &Candidate,
     trash: &mut Trash,
 ) -> Result<Verdict> {
@@ -35,6 +35,10 @@ pub fn evict(
         return Ok(Verdict::held("live lanes or checks could not be listed"));
     };
     let inventory = Inventory::load(cfg, store, paths)?;
+    if *kind == Eviction::Elsewhere {
+        let unfit = elsewhere::unfit(candidate, &inventory);
+        return Ok(unfit.unwrap_or_else(|| elsewhere::discard(candidate, trash)));
+    }
     if inventory.in_use(path, name) {
         return Ok(Verdict::InUse);
     }
@@ -57,6 +61,7 @@ pub fn evict(
         Eviction::Budget | Eviction::Job | Eviction::Orphan(_) => inventory.hold(base, path),
         Eviction::Merged(_) => inventory.merged_hold(base, path),
         Eviction::Output(_) => inventory.output_hold(base, path),
+        Eviction::Elsewhere => return unknown(),
     };
     let merged = inventory.is_merged(path);
     let hold = hold.or_else(|| merged.then(|| super::merged::busy(path))?.map(Into::into));

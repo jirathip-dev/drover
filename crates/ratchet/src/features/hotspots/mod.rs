@@ -674,10 +674,8 @@ mod tests {
         Ok(())
     }
 
-    fn setup_hotspots_repo(tag: &str) -> Result<(std::path::PathBuf, RepoConfig)> {
-        let root = std::env::temp_dir().join(format!("drover-hotspots-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root)?;
+    fn setup_hotspots_repo(tag: &str) -> Result<(drover_base::scratch::ScratchDir, RepoConfig)> {
+        let root = drover_base::scratch::ScratchDir::new(&format!("hotspots-{tag}"))?;
         git(&root, &["init", "-q", "-b", "staging"])?;
         for n in 1..=5 {
             commit_files(
@@ -734,7 +732,6 @@ mod tests {
         ] {
             assert!(!filed.body.contains(excluded), "{excluded} leaked into {}", filed.body);
         }
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -776,7 +773,6 @@ mod tests {
         };
         assert_ne!(next_num, issue_num);
         assert_eq!(next_title, "hotspots: demo week of 2026-12-21");
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

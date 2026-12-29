@@ -178,10 +178,8 @@ fn rejects_unscanned_or_wrong_branch_mirrors(dir: &Path, cli: &dyn Fn(&[&str]) -
 
 #[test]
 fn a_failed_tip_keeps_the_older_release_and_requests_are_pinned_once() -> Result<()> {
-    let dir_buf = std::env::temp_dir().join(format!("drover-promote-test-{}", std::process::id()));
-    drop(fs::remove_dir_all(&dir_buf));
-    fs::create_dir_all(&dir_buf)?;
-    let dir = dir_buf.as_path();
+    let folder = drover_core::scratch::ScratchDir::new("cli-promote")?;
+    let dir = &*folder;
     let (older, tip) = seed(dir)?;
     setup(dir)?;
     let path_env = format!("{}:{}", dir.display(), std::env::var("PATH")?);
@@ -231,6 +229,5 @@ fn a_failed_tip_keeps_the_older_release_and_requests_are_pinned_once() -> Result
     request()?;
     assert_eq!(sent()?.lines().count(), 2);
     assert_eq!(fs::read(receipt)?, before);
-    fs::remove_dir_all(dir)?;
     Ok(())
 }

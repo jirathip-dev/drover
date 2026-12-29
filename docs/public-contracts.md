@@ -177,7 +177,17 @@ brand-new ask was inserted.
 - Low space uses the same `reclaim`, with `wanted` ending it once the reserve is met. The sweep that runs under the drive
   lock skips every merged folder, also one that `reclaim` left alone.
 - `reclaim` holds no lock itself. The caller's `evict` takes the drive lock, calls `recheck::evict` and releases the lock
-  before it returns, so the files are deleted without it. `None` means the drive was busy, which ends the pass.
+  before it returns, so the files are deleted without it. `None` means the drive was busy, which ends the pass. The wait
+  for the lock can be long, so the caller asks under the lock whether the space is still wanted.
+
+## [`crates/checks/src/disk/elsewhere.rs`](../crates/checks/src/disk/elsewhere.rs)
+
+- An entry of `target/debug` stays when a Cargo lock, a `.fingerprint` directory or a Git repository is anywhere below it.
+  A linked worktree, a bare repository and files named like Git's objects or packs count too. Git ignores `target`, so the state of the checkout says nothing about
+  them. When `target` or `target/debug` is a repository itself, nothing goes. The search has no
+  depth limit and skips nothing, unlike `merged::profiles`. If any part cannot be read, nothing is moved.
+- `removed` names `target/debug` only when nothing but Cargo's locks is left. Otherwise it names the moved entries, and
+  `kept` those that hold a profile or could not be moved.
 
 ## [`crates/checks/src/disk/locks.rs`](../crates/checks/src/disk/locks.rs)
 

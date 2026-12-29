@@ -1,14 +1,14 @@
 use super::{DroverService, HousekeepPass, Turn};
 use crate::config::Config;
-use crate::disk::evict::{Candidate, Trash};
-use crate::disk::merged::{self, Cleared};
+use crate::disk::evict::{Candidate, Eviction, Trash};
+use crate::disk::merged::{self, Cleared, Room};
 use crate::disk::{is_low, usage::disk_usage, Pressure};
 use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
 
 impl DroverService {
-    /// Clear the build output of merged issues whose folders nothing uses, with one `disk-reclaimed` event per folder. Files are deleted after the drive lock is released.
+    /// Clear the build output of merged issues whose folders nothing uses, and the debug output of checkouts whose check runs on another machine while disk space is low, with one `disk-reclaimed` event per folder. Files are deleted after the drive lock is released.
     pub fn reclaim_merged_output(&self, actor: &str) -> Result<Vec<Cleared>> {
         self.reclaim_merged_with(actor, &mut |_| {})
     }
@@ -22,7 +22,9 @@ impl DroverService {
             scheduled: true,
             ..HousekeepPass::default()
         };
-        self.clear_merged(&*self.read_cfg()?, actor, &mut pass, &mut || true, released)
+        let cfg = self.read_cfg()?;
+        let wanted = |room| room == Room::Merged || is_low(&cfg, disk_usage(&cfg.work_dir));
+        self.clear_merged(&cfg, actor, &mut pass, &wanted, released)
     }
 
     pub(crate) fn make_room(
@@ -37,13 +39,13 @@ impl DroverService {
         let Some(_running) = self.maintenance.start() else {
             return Ok(Vec::new());
         };
-        let mut low = || is_low(&cfg, disk_usage(&cfg.work_dir));
-        self.clear_merged(&cfg, actor, &mut HousekeepPass::default(), &mut low, released)
+        let low = |_| is_low(&cfg, disk_usage(&cfg.work_dir));
+        self.clear_merged(&cfg, actor, &mut HousekeepPass::default(), &low, released)
     }
 
     pub(super) fn relieve_disk(&self, cfg: &Config, actor: &str, pass: &mut HousekeepPass<'_>) -> Result<Pressure> {
-        let mut low = || is_low(cfg, disk_usage(&cfg.work_dir));
-        let cleared = self.clear_merged(cfg, actor, pass, &mut low, &mut |_| {})?;
+        let low = |_| is_low(cfg, disk_usage(&cfg.work_dir));
+        let cleared = self.clear_merged(cfg, actor, pass, &low, &mut |_| {})?;
         let mut pressure = if let Turn::Held(_guard) = self.housekeep_guard(pass)? {
             self.maintain_disk(cfg, actor)
         } else {
@@ -60,12 +62,18 @@ impl DroverService {
         cfg: &Config,
         actor: &str,
         pass: &mut HousekeepPass<'_>,
-        wanted: &mut dyn FnMut() -> bool,
+        wanted: &dyn Fn(Room) -> bool,
         released: &mut dyn FnMut(&Path),
     ) -> Result<Vec<Cleared>> {
+        let still = |candidate: &Candidate| {
+            wanted(match candidate.kind {
+                Eviction::Elsewhere => Room::Spare,
+                _ => Room::Merged,
+            })
+        };
         let evict = |candidate: &Candidate, trash: &mut Trash| {
             let verdict = self
-                .evict_under_drive_lock(pass, std::slice::from_ref(candidate), trash)
+                .evict_under_drive_lock(pass, std::slice::from_ref(candidate), &still, trash)
                 .pop();
             released(&candidate.path);
             pass.failure.take().map_or(Ok(verdict), Err)
@@ -74,5 +82,19 @@ impl DroverService {
         merged::reclaim(cfg, self.store_access(), lanes, wanted, evict, |done| {
             self.append_event(&done.repo, Some(done.issue), "disk-reclaimed", actor, &done.event())
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_merged_for_test(
+        &self,
+        acquire: impl Fn(&std::fs::File, Duration) -> std::io::Result<bool>,
+        wanted: &dyn Fn(Room) -> bool,
+    ) -> Result<Vec<Cleared>> {
+        let mut pass = HousekeepPass {
+            acquire: Box::new(acquire),
+            ..HousekeepPass::default()
+        };
+        let cfg = self.read_cfg()?;
+        self.clear_merged(&cfg, "test", &mut pass, wanted, &mut |_| {})
     }
 }

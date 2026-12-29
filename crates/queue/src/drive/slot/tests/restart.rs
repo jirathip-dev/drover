@@ -25,6 +25,7 @@ const UNENDED: &str = "perl -e 'if (!fork) { sleep 60; exit } setpgrp; open(F, \
 fn config(dir: &Path) -> Result<Config> {
     let demo = RepoConfig {
         heavy: true,
+        env: [("TMPDIR".to_string(), dir.display().to_string())].into(),
         ..RepoConfig::default()
     };
     let cfg = Config {

@@ -881,8 +881,7 @@ mod hygiene_tests {
 
     #[test]
     fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drover-hygiene-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("hygiene-test")?;
         let bare = root.join("repo.git");
         let wt = root.join("issue-1");
         std::fs::create_dir_all(&bare)?;
@@ -916,7 +915,6 @@ mod hygiene_tests {
             "host only",
             "a committed link is not followed"
         );
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }
@@ -946,8 +944,7 @@ mod check_path_tests {
 
     #[test]
     fn a_check_runs_the_callers_path_first() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-check-path-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
+        let dir = crate::scratch::ScratchDir::new("check-path")?;
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin)?;
         std::fs::write(bin.join("python3"), "#!/bin/sh\necho brew-python\n")?;
@@ -961,7 +958,6 @@ mod check_path_tests {
         assert_eq!(tail.trim(), "brew-python");
         let (ok, tail) = run_check_command(&dir, "exit 3", &env)?;
         assert!(!ok, "{tail}");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 }
@@ -1012,8 +1008,7 @@ mod job_worktree_tests {
 
     #[test]
     fn each_job_gets_its_own_worktree_at_the_integration_head() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drover-job-wt-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("job-wt-test")?;
         let src = root.join("src");
         std::fs::create_dir_all(&src)?;
         git(&src, &["init", "-q", "-b", "staging"])?;
@@ -1038,7 +1033,6 @@ mod job_worktree_tests {
         let next = commit(&src, "two")?;
         let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
         assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -1080,8 +1074,7 @@ mod job_worktree_tests {
 
     #[test]
     fn changed_lines_count_the_branch_alone_without_lockfiles() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drover-changed-lines-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("changed-lines-test")?;
         let src = root.join("src");
         std::fs::create_dir_all(src.join("app"))?;
         git(&src, &["init", "-q", "-b", "staging"])?;
@@ -1105,7 +1098,6 @@ mod job_worktree_tests {
 
         assert_eq!(changed_lines(&root.join("work"), "demo", &cfg, &head)?, 4);
         assert!(changed_lines(&root.join("work"), "demo", &cfg, "--output=x").is_err());
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

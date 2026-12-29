@@ -1,5 +1,7 @@
 use crate::model::{IssueStage, QueueEntry, WorkflowState};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use drover_base::lockfile::{self, Mode};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 #[must_use]
@@ -47,29 +49,64 @@ pub fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+const GIT_CONFIG: &str = concat!(
+    "[core]\n\tfsync = none\n",
+    "[user]\n\tuseConfigOnly = true\n",
+    "[gc]\n\tauto = 0\n\tautoDetach = false\n",
+    "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
+    "[receive]\n\tautogc = false\n",
+);
+
 pub fn test_git_config() -> &'static Path {
     static CFG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let path = std::env::temp_dir().join(format!("drover-test-gitconfig-{}", std::process::id()));
-        let body = concat!(
-            "[core]\n\tfsync = none\n",
-            "[user]\n\tuseConfigOnly = true\n",
-            "[gc]\n\tauto = 0\n\tautoDetach = false\n",
-            "[maintenance]\n\tauto = false\n\tautoDetach = false\n",
-            "[receive]\n\tautogc = false\n",
-        );
-        if std::fs::write(&path, body).is_ok() {
-            path
-        } else {
-            PathBuf::from("/dev/null")
-        }
+        let written = shared_fixture("gitconfig", GIT_CONFIG, |dir| {
+            Ok(std::fs::write(dir.join("config"), GIT_CONFIG)?)
+        });
+        written.map_or_else(|_| PathBuf::from("/dev/null"), |dir| dir.join("config"))
     })
     .as_path()
+}
+
+/// The folder for the shared fixtures of the test program `exe`: beside the Cargo profile it was built in, never inside it, so that the profile can be cleared.
+pub fn fixture_folder(exe: &Path) -> Result<PathBuf> {
+    let profile = exe.ancestors().find(|dir| dir.join(".cargo-lock").is_file());
+    let target = profile.and_then(Path::parent);
+    let target = target.with_context(|| format!("{} is in no Cargo profile", exe.display()))?;
+    Ok(target.join("tmp").join("drover-tests"))
+}
+
+/// The folder that `build` filled once for every test process, kept in Cargo's target folder. A change to `recipe`, the text it is made from, makes a new one. Tests copy it and never write to it.
+pub fn shared_fixture(name: &str, recipe: &str, build: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+    shared_in(&fixture_folder(&std::env::current_exe()?)?, name, recipe, build)
+}
+
+fn shared_in(root: &Path, name: &str, recipe: &str, build: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+    let key: String = Sha256::digest(recipe)
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = root.join(format!("{name}-{key}"));
+    let ready = dir.join("ready");
+    if ready.is_file() {
+        return Ok(dir);
+    }
+    let _building = lockfile::acquire(&dir.with_extension("lock"), Mode::Exclusive)?;
+    if !ready.is_file() {
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        build(&dir)?;
+        std::fs::write(&ready, "")?;
+    }
+    Ok(dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
 
     #[test]
     fn test_git_config_disables_detached_maintenance_autogc_and_guessed_identity() -> Result<()> {
@@ -88,6 +125,69 @@ mod tests {
             "receive.autogc=false",
         ] {
             assert!(text.contains(expected), "missing {expected} in:\n{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn many_processes_share_one_fixture_and_a_half_built_one_is_built_again() -> Result<()> {
+        let tmp = drover_base::scratch::ScratchDir::new("shared-fixture")?;
+        let built = AtomicUsize::new(0);
+        let make = |recipe: &str| {
+            shared_in(&tmp, "repo", recipe, |dir| {
+                built.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(std::fs::read_dir(dir)?.count(), 0, "nothing of a half-built one stays");
+                Ok(std::fs::write(dir.join("file"), "whole")?)
+            })
+        };
+        let start = Barrier::new(8);
+        let dirs: Vec<PathBuf> = std::thread::scope(|threads| {
+            let one = || {
+                start.wait();
+                let dir = make("v1")?;
+                assert_eq!(std::fs::read_to_string(dir.join("file"))?, "whole");
+                Ok(dir)
+            };
+            let running: Vec<_> = (0..8).map(|_| threads.spawn(one)).collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect::<Result<_>>()
+        })?;
+        let first = dirs.first().context("no fixture")?;
+        assert!(dirs.iter().all(|dir| dir == first));
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+
+        std::fs::remove_file(first.join("ready"))?;
+        assert_eq!(&make("v1")?, first);
+        assert_ne!(&make("v2")?, first, "a new recipe makes a new fixture");
+        assert_eq!(built.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn the_git_config_is_kept_with_the_build_and_not_in_the_temp_folder() -> Result<()> {
+        let config = test_git_config();
+        assert!(config.is_file(), "{}", config.display());
+        let folder = fixture_folder(&std::env::current_exe()?)?;
+        assert!(config.starts_with(folder), "{}", config.display());
+        Ok(())
+    }
+
+    #[test]
+    fn fixtures_stay_out_of_the_cargo_profile_without_a_cache_tag() -> Result<()> {
+        let tmp = drover_base::scratch::ScratchDir::new("fixture-folder")?;
+        for target in ["target", "target/aarch64-apple-darwin"].map(|dir| tmp.join(dir)) {
+            let debug = target.join("debug");
+            let programs = ["deps/store-1", "build/drover-store/1a/out/store-1"].map(|exe| debug.join(exe));
+            std::fs::create_dir_all(&debug)?;
+            assert!(fixture_folder(&debug.join("deps/store-1")).is_err(), "no profile yet");
+            std::fs::write(debug.join(".cargo-lock"), "")?;
+            for exe in programs {
+                assert_eq!(
+                    fixture_folder(&exe)?,
+                    target.join("tmp/drover-tests"),
+                    "{}",
+                    exe.display()
+                );
+            }
         }
         Ok(())
     }

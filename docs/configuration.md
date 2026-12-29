@@ -1183,6 +1183,27 @@ after the lock is released, so drives go on. Cargo's locks stay held until the f
 one `disk-reclaimed` event on its issue, with the freed size in `bytes`. `removed` names each emptied profile, or the
 single directories when only a part of a profile could be moved. `kept` names what could not be moved and is still there.
 
+### Build output while a check runs elsewhere
+
+A pull request that is checked on [another machine](#check-runners) does not need the debug build in its own checkout
+meanwhile. When free space is below `min_free_disk_gb`, Drover removes what is in `target/debug` of such a checkout. It
+takes these folders largest first and stops when there is enough space. The next local build in that checkout starts from
+nothing. All of this must be true:
+
+- The check of this one pull request runs on another machine. A check on this host counts as use, and so does a batch.
+- No lane or job works in the checkout or its `issue-N-ratchet-base`, and no process of this user has its working
+  directory, program or an open file in the checkout.
+- The checkout is clean and its commits are on origin.
+- `target/debug` is a real directory that Git ignores, every Cargo lock can be taken, and nothing in it changed within
+  five minutes.
+
+Drover looks at all of it, and at the free space, again under the drive lock, right before the move: the check may have
+ended or moved to this host, and there may be enough space by then. What cannot be read counts as use. Cargo's lock files and everything else in `target/` stay. So does each entry
+of `target/debug` with another Cargo profile or lock, or a Git repository in it, at any depth, such as the output of a
+build script that runs Cargo or clones something. Any other file in `target/debug` goes with it, as with `cargo clean`: a
+note or a capture that must stay belongs in another folder of `target/`. Each folder gets one `disk-reclaimed` event on its issue. When something
+stayed, `removed` names the entries that went and `kept` the others.
+
 ### Old copies in a lane's build folder
 
 Cargo keeps every copy of a program or library it built before, for example with an older dependency or other features.
@@ -1242,7 +1263,8 @@ applying the separate worktree budget.
 
 Under pressure, housekeeping and a drive you ask for first clear [merged issues](#build-output-of-merged-issues) by the
 rules above, one folder at a time until the reserve is met, before they take the drive lock for the rest. The daemon's own
-drives leave that to the pass that runs every minute, and a drive of an unknown repo clears nothing. Then Drover tries the oldest idle Cargo `target/debug/incremental`
+drives leave that to the pass that runs every minute, and a drive of an unknown repo clears nothing. The
+debug output of checkouts [checked on another machine](#build-output-while-a-check-runs-elsewhere) goes next in the same way. Then Drover tries the oldest idle Cargo `target/debug/incremental`
 directories, including the supported Apple debug targets. This step never touches the folder of a merged issue, so a
 folder that the rules above protect stays whole. Only registered issue and ratchet checkouts with clean, published work qualify.
 The cache must be Git-ignored, untracked, free of links and recognizable as compiler output. Drover takes Cargo's

@@ -4,6 +4,7 @@ use crate::drive::lookup::tests::{acted, at_its_limit, silent_after_a_nudge, tel
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::liveness::RETRY_LANE_OPTION;
+use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
 use crate::test_support::drive_demo;
 use crate::worktree::manager::GitWorktreeManager;
@@ -21,7 +22,7 @@ enum Stop {
 }
 
 struct Rig {
-    tmp: PathBuf,
+    tmp: ScratchDir,
     wt: PathBuf,
     head: String,
     tip: String,
@@ -134,10 +135,6 @@ impl Rig {
         assert_eq!(end.data.get("lane").and_then(|s| s.as_str()), Some(FIX));
         Ok(())
     }
-
-    fn done(self) -> Result<()> {
-        Ok(std::fs::remove_dir_all(self.tmp)?)
-    }
 }
 
 #[test]
@@ -151,7 +148,6 @@ fn issue_148_a_stopped_fix_with_local_edits_goes_on_in_place_once_nobody_else_is
         rig.lanes.with_state(|s| s.lanes.remove("editor"))?;
         rig.goes_on_in_round_one(RESUMED)?;
         assert_eq!(rig.checkout()?, before, "{how:?}");
-        rig.done()?;
     }
     Ok(())
 }
@@ -165,7 +161,6 @@ fn issue_148_a_stopped_fix_with_an_unfinished_merge_goes_on_with_that_merge() ->
         rig.goes_on_in_round_one("(merging origin/staging conflicts in file)")?;
         assert_eq!(rig.checkout()?, before, "{how:?}");
         assert_eq!(git(&rig.wt, &["rev-parse", "MERGE_HEAD"])?, rig.tip, "{how:?}");
-        rig.done()?;
     }
     Ok(())
 }
@@ -185,7 +180,7 @@ fn issue_148_a_stopped_fix_is_not_resumed_after_the_pr_head_moved() -> Result<()
         assert!(!acted(&actions, "spawned fix"), "{actions:?}");
     }
     assert_eq!(rig.checkout()?, before);
-    rig.done()
+    Ok(())
 }
 
 #[test]
@@ -200,7 +195,7 @@ fn issue_148_local_edits_go_on_when_the_owner_retries_a_fix_that_kept_stalling()
     rig.store.answer_ask(&ask.id, RETRY_LANE_OPTION, "owner")?;
     rig.tick(&format!("spawned fix round 2 {RESUMED}"))?;
     assert_eq!(rig.checkout()?, before);
-    rig.done()
+    Ok(())
 }
 
 fn stopped_before_and_during_the_merge(edited: bool, before_it: Stop, started: &str) -> Result<()> {
@@ -217,7 +212,7 @@ fn stopped_before_and_during_the_merge(edited: bool, before_it: Stop, started: &
     rig.tick("spawned fix round 1 (merging origin/staging conflicts in file")?;
     assert_eq!(rig.checkout()?, before);
     assert_eq!(rig.store.list_asks(Some("demo"), true)?.len(), 0);
-    rig.done()
+    Ok(())
 }
 
 #[test]
@@ -240,7 +235,7 @@ fn issue_148_a_resumed_fix_goes_on_in_its_round_after_its_checkout_became_clean(
     rig.stop_tells(Stop::Rotation, expected)?;
     let entry = rig.store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("no entry"))?;
     assert_eq!((entry.round, entry.lane.as_deref()), (1, Some(FIX)));
-    rig.done()
+    Ok(())
 }
 
 #[test]
@@ -260,7 +255,6 @@ fn issue_148_a_stopped_rebase_lane_goes_on_with_its_local_edits() -> Result<()> 
         let before = rig.checkout()?;
         rig.stop_tells(how, &format!("spawned fix round 1 {RESUMED}"))?;
         assert_eq!(rig.checkout()?, before, "{how:?}");
-        rig.done()?;
     }
     Ok(())
 }

@@ -7,6 +7,7 @@ use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{IssueStage, LaneInfo};
+use crate::scratch::ScratchDir;
 use crate::shed::{FakeLaneRunner, FakeLaneState, LaneRunner};
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
@@ -33,11 +34,8 @@ struct Reviewed {
     actions: Vec<String>,
 }
 
-fn folder(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("drv-review-{name}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+fn folder(name: &str) -> Result<ScratchDir> {
+    Ok(ScratchDir::new(&format!("review-{name}"))?)
 }
 
 struct Bench {
@@ -176,7 +174,6 @@ fn bug_434_every_finding_of_a_long_review_reaches_the_fix_lane_and_the_issue() -
     assert!(got.tail.contains("[drover: cut here, "), "{}", got.tail);
     assert_eq!(got.comment_error, None);
     assert!(!got.actions.iter().any(|a| a.contains("posting")), "{:?}", got.actions);
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -189,7 +186,6 @@ fn findings_before_a_prose_summary_reach_the_fix_lane_the_issue_and_the_event() 
     assert!(got.prompt.contains(&whole), "{}", got.prompt);
     assert!(got.comments.iter().any(|c| c.contains(&whole)), "{:?}", got.comments);
     assert_eq!(got.tail, whole);
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -200,7 +196,6 @@ fn a_pass_does_not_outlive_a_later_fail() -> Result<()> {
     let got = after_review(&cwd, &["VERDICT: PASS", later])?;
     assert!(got.prompt.contains(later), "{}", got.prompt);
     assert_eq!(got.tail, later);
-    std::fs::remove_dir_all(&cwd)?;
 
     for (later, verdict) in [
         ("**Verdict:** ❌ FAIL", Some("FAIL")),
@@ -234,7 +229,6 @@ fn a_review_that_fits_is_in_the_prompt_whole_and_writes_no_file() -> Result<()> 
     assert!(!got.prompt.contains("cut here") && !cwd.join(FINDINGS_FILE).exists());
     assert_eq!(got.comments.len(), 1);
     assert_eq!(got.tail, review);
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -250,7 +244,6 @@ fn the_prompt_holds_everything_when_the_file_cannot_be_written() -> Result<()> {
         "{:?}",
         got.actions
     );
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -265,7 +258,6 @@ fn a_part_of_the_findings_the_host_refuses_is_reported() -> Result<()> {
     let told = |a: &String| a.contains("posting all of them on the issue failed") && a.contains(&error);
     assert!(got.actions.iter().any(told), "{:?}", got.actions);
     assert!(std::fs::read_to_string(cwd.join(FINDINGS_FILE))?.contains(&review));
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 

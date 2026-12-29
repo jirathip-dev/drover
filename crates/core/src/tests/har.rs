@@ -782,8 +782,7 @@ fn second_verify_round_clears_old_hars_so_closed_findings_are_not_refiled() -> R
 
 #[test]
 fn housekeep_prunes_completed_and_orphaned_har_dirs() -> Result<()> {
-    let work_dir = std::env::temp_dir().join(format!("drv-har-hk-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&work_dir));
+    let work_dir = crate::scratch::ScratchDir::new("har-hk")?;
     let repo_dir = work_dir.join("demo");
     super::housekeep::managed_worktree(&work_dir, "demo", "issue-10")?;
     std::fs::create_dir_all(repo_dir.join("issue-10-har"))?;
@@ -795,7 +794,7 @@ fn housekeep_prunes_completed_and_orphaned_har_dirs() -> Result<()> {
     let store = Store::open_memory()?;
     store.queue_add("demo", 12, None, None, "test")?;
     let cfg = Config {
-        work_dir: work_dir.clone(),
+        work_dir: work_dir.to_path_buf(),
         ..Config::default()
     };
     let hk = crate::ops::housekeep(&cfg, &store, &[], "test")?;
@@ -812,7 +811,6 @@ fn housekeep_prunes_completed_and_orphaned_har_dirs() -> Result<()> {
         repo_dir.join("issue-12-har").exists(),
         "active issue HAR dir must be kept"
     );
-    drop(std::fs::remove_dir_all(&work_dir));
     Ok(())
 }
 
@@ -1214,9 +1212,7 @@ const R13_REDACTION_HAR: &str = r#"{
 
 #[test]
 fn truncated_json_and_encoded_query_fragment_never_leak_to_disk_or_public_issues() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drv-har-r13-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("har-r13")?;
     let har_path = dir.join("export.har");
     std::fs::write(&har_path, R13_REDACTION_HAR)?;
 
@@ -1265,7 +1261,6 @@ fn truncated_json_and_encoded_query_fragment_never_leak_to_disk_or_public_issues
         );
     }
     assert!(public_issue.body.contains("page=1"), "{}", public_issue.body);
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -1348,9 +1343,7 @@ const R15_XML_HTML_SESSION_HAR: &str = r#"{
 
 #[test]
 fn xml_html_bodies_and_session_headers_never_survive_scrubbing_or_findings() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drv-har-r15-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("har-r15")?;
     let har_path = dir.join("home.har");
     std::fs::write(&har_path, R15_XML_HTML_SESSION_HAR)?;
 
@@ -1384,7 +1377,6 @@ fn xml_html_bodies_and_session_headers_never_survive_scrubbing_or_findings() -> 
     for canary in ["sessionCanary", "xmlCanary", "htmlCanary"] {
         assert!(!body.contains(canary), "public issue leaked `{canary}`:\n{body}");
     }
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -1792,15 +1784,12 @@ fn assert_reset_variants_private_filing_and_leaks(
 
 #[test]
 fn password_variants_underscore_api_key_and_cookie_paths_never_leak_in_saved_har_report_or_filing() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-har-r18-e2e-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("har-r18-e2e")?;
     let har_path = dir.join("reset.har");
     std::fs::write(&har_path, RESET_VARIANTS_HAR)?;
 
     let scrubbed = har::scrub_dir(&dir, true)?;
     let saved = std::fs::read_to_string(&har_path)?;
-    drop(std::fs::remove_dir_all(&dir));
 
     let report = har::analyze(&scrubbed, &har::AnalysisConfig::default());
     let report_json = serde_json::to_string(&report)?;
@@ -1873,15 +1862,12 @@ fn assert_nested_pair_public_leak_refusals() -> Result<()> {
 
 #[test]
 fn nested_param_and_json_pair_credentials_never_survive_scrubbing_or_public_filing() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-har-r20-nested-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("har-r20-nested")?;
     let path = dir.join("home.har");
     std::fs::write(&path, NESTED_SID_AND_PAIR_HAR)?;
 
     let captures = har::scrub_dir(&dir, true)?;
     let saved = std::fs::read_to_string(&path)?;
-    drop(std::fs::remove_dir_all(&dir));
 
     let report = har::analyze(&captures, &har::AnalysisConfig::default());
     let report_json = serde_json::to_string(&report)?;
@@ -1996,8 +1982,7 @@ fn manual_kill_lane_removes_raw_verify_and_explore_hars() -> Result<()> {
 
 #[test]
 fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs() -> Result<()> {
-    let work_dir = std::env::temp_dir().join(format!("drv-har-hk-collision-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&work_dir));
+    let work_dir = crate::scratch::ScratchDir::new("har-hk-collision")?;
     let repo_dir = work_dir.join("demo");
 
     let job_audit_har = repo_dir.join("job-audit-har");
@@ -2024,7 +2009,7 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
 
     let store = Store::open_memory()?;
     let cfg = Config {
-        work_dir: work_dir.clone(),
+        work_dir: work_dir.to_path_buf(),
         ..Config::default()
     };
     let hk = crate::ops::housekeep(&cfg, &store, &[], "test")?;
@@ -2054,7 +2039,6 @@ fn housekeep_preserves_job_har_worktree_and_only_prunes_verified_issue_har_dirs(
         "removing job-audit must never delete sibling job-audit-har worktree"
     );
 
-    drop(std::fs::remove_dir_all(&work_dir));
     Ok(())
 }
 

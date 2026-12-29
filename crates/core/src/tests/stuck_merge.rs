@@ -96,7 +96,7 @@ impl Rig {
 
 struct GitRig {
     rig: Rig,
-    tmp: PathBuf,
+    tmp: crate::scratch::ScratchDir,
     origin: PathBuf,
 }
 
@@ -121,7 +121,7 @@ fn git_rig(tag: &str, conflict: bool) -> Result<GitRig> {
 
 #[test]
 fn bug_314_a_refused_merge_that_really_conflicts_gets_a_fix_lane() -> Result<()> {
-    let GitRig { rig, tmp, .. } = git_rig("merge-conflict", true)?;
+    let GitRig { rig, tmp: _tmp, .. } = git_rig("merge-conflict", true)?;
     rig.host.with_state(|s| s.stale_merge = Some(REFUSED.into()))?;
     assert!(acted(&rig.tick()?, REFUSED));
     let reports = rig.tick()?;
@@ -135,13 +135,12 @@ fn bug_314_a_refused_merge_that_really_conflicts_gets_a_fix_lane() -> Result<()>
     let reports = rig.tick()?;
     assert!(acted(&reports, "spawned fix round 1"), "{reports:?}");
     assert_eq!((rig.merge_calls()?, rig.asks()?.len()), (1, 0));
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
 #[test]
 fn bug_314_a_refused_merge_without_a_conflict_updates_the_pr_and_reviews_it_again() -> Result<()> {
-    let GitRig { rig, tmp, origin } = git_rig("merge-refresh", false)?;
+    let GitRig { rig, tmp: _tmp, origin } = git_rig("merge-refresh", false)?;
     rig.host.with_state(|s| s.stale_merge = Some(REFUSED.into()))?;
     rig.tick()?;
     let reports = rig.tick()?;
@@ -153,7 +152,6 @@ fn bug_314_a_refused_merge_without_a_conflict_updates_the_pr_and_reviews_it_agai
     let retry = rig.retry()?;
     assert_eq!((retry.head, retry.tries, retry.refresh), (pushed, 1, false));
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -188,13 +186,12 @@ fn bug_314_a_pushed_fix_starts_the_tries_again_even_after_an_ordinary_update() -
     let reports = rig.tick()?;
     assert_eq!(rig.entry()?.stage, IssueStage::Merged, "{reports:?}");
     assert_eq!((rig.merge_calls()?, rig.asks()?.len()), (4, 0));
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
 #[test]
 fn bug_314_an_unconfirmed_merge_that_really_conflicts_is_not_sent_again() -> Result<()> {
-    let GitRig { rig, tmp, .. } = git_rig("merge-lost-conflict", true)?;
+    let GitRig { rig, tmp: _tmp, .. } = git_rig("merge-lost-conflict", true)?;
     rig.host.with_state(|s| s.defer_merge = Some(UNCONFIRMED.into()))?;
     rig.tick()?;
     rig.tick()?;
@@ -205,7 +202,6 @@ fn bug_314_an_unconfirmed_merge_that_really_conflicts_is_not_sent_again() -> Res
     assert!(acted(&rig.tick()?, "update-conflict"));
     assert!(acted(&rig.tick()?, "spawned fix round 1"));
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -453,7 +449,6 @@ fn bug_202_a_foreign_green_status_never_replaces_the_gate_the_repo_brings() -> R
     let reports = rig.tick()?;
     assert!(acted(&reports, "checks failed"), "{reports:?}");
     assert_eq!((rig.count("checks-fail")?, rig.merge_calls()?), (1, 0));
-    std::fs::remove_dir_all(&git.tmp)?;
     Ok(())
 }
 
@@ -477,7 +472,6 @@ fn bug_202_a_law_change_without_a_recorded_digest_asks_the_owner_before_the_merg
     rig.svc.answer_ask(&ask.id, "approve", "owner")?;
     rig.tick()?;
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(&git.tmp)?;
     Ok(())
 }
 
@@ -506,6 +500,5 @@ fn bug_202_a_merge_waits_while_the_law_list_at_its_head_cannot_be_read() -> Resu
     at(&good)?;
     rig.tick()?;
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(&git.tmp)?;
     Ok(())
 }

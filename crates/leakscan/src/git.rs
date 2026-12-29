@@ -221,13 +221,37 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    fn temp_repo() -> Result<std::path::PathBuf> {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("drover-leakscan-test-{}-{id}", std::process::id()));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
         }
-        fs::create_dir_all(&dir)?;
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    impl TestDir {
+        fn first_free(mut paths: impl Iterator<Item = std::path::PathBuf>) -> Result<Self> {
+            let made = paths.find_map(|path| match fs::create_dir(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                made => Some(made.map(|()| Self(path))),
+            });
+            Ok(made.context("no free name")??)
+        }
+    }
+
+    fn temp_repo() -> Result<TestDir> {
+        let dir = TestDir::first_free(std::iter::repeat_with(|| {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!("drover-leakscan-test-{}-{id}", std::process::id()))
+        }))?;
         run_git(&dir, &["init", "-b", "staging"])?;
         run_git(&dir, &["config", "user.name", "Test"])?;
         run_git(&dir, &["config", "user.email", "test@example.com"])?;
@@ -249,6 +273,22 @@ mod tests {
         Ok(report.findings.into_iter().map(|f| f.kind).collect())
     }
 
+    #[test]
+    fn a_folder_that_was_already_there_is_passed_over_and_kept() -> Result<()> {
+        let repo = temp_repo()?;
+        let paths = || ["README.md", "taken", "free"].map(|name| repo.join(name)).into_iter();
+        fs::create_dir(repo.join("taken"))?;
+        fs::write(repo.join("taken/file"), "keep")?;
+        let made = TestDir::first_free(paths())?;
+        assert_eq!(*made, repo.join("free"));
+        assert!(TestDir::first_free(paths()).is_err(), "no name is free");
+        assert!(TestDir::first_free([repo.join("no/parent")].into_iter()).is_err());
+        drop(made);
+        assert!(!repo.join("free").exists());
+        assert_eq!(fs::read_to_string(repo.join("taken/file"))?, "keep");
+        Ok(())
+    }
+
     fn secret() -> String {
         format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234")
     }
@@ -264,7 +304,6 @@ mod tests {
         assert_eq!(found, [("sensitive-file", None), ("github-classic-token", Some(2))]);
         assert_eq!(kinds(&dir, &["HEAD~1..HEAD"])?.len(), 0);
         assert!(scan_commits(&dir, &["no-such-ref"], &[]).is_err());
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -296,7 +335,6 @@ mod tests {
             "removing a leaked name is allowed: {}",
             removal.summary()
         );
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -313,7 +351,6 @@ mod tests {
         let report = scan_commits(&dir, &["HEAD~3..HEAD"], &[])?;
         let lines: Vec<_> = report.findings.iter().map(|f| f.line).collect();
         assert_eq!(lines, [Some(2), Some(1), Some(2)], "{}", report.summary());
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -333,7 +370,6 @@ mod tests {
         commit(&dir, "side.txt", &format!("side\n{}\n", secret()))?;
         let merge = ["HEAD", "--not", "HEAD^1", "HEAD^2"];
         assert_eq!(kinds(&dir, &merge)?, ["github-classic-token"]);
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

@@ -228,8 +228,7 @@ mod tests {
 
     #[test]
     fn verify_checks_the_named_line() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-release-verify-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new("release-verify")?;
         let f = dir.join("asset");
         std::fs::write(&f, b"hello")?;
         let good = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".to_string();
@@ -238,17 +237,16 @@ mod tests {
         assert!(verify(&sums, "other", &f).is_err());
         sums.insert("asset".into(), "0".repeat(64));
         assert!(verify(&sums, "asset", &f).unwrap_err().to_string().contains("checksum"));
-        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
     fn local_dir_is_read_before_github_and_a_missing_tag_is_not_published() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-release-origin-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("release-origin")?;
         std::fs::create_dir_all(dir.join("build-abc1234"))?;
         std::fs::write(dir.join("build-abc1234").join(SUMS), "x")?;
         let o = Origin {
-            dir: Some(dir.clone()),
+            dir: Some(dir.to_path_buf()),
             github: None,
             timeout: Duration::from_secs(5),
         };
@@ -257,7 +255,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest)?, "x");
         let err = o.fetch("build-def5678", SUMS, &dest).unwrap_err();
         assert!(err.downcast_ref::<NotPublished>().is_some());
-        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

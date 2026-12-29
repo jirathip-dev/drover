@@ -10,15 +10,6 @@ use crate::worktree::manager::GitWorktreeManager;
 use anyhow::{Context, Result};
 use drover_checks::test_support::{git, init_git_fixture, push_change};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-
-struct Fixture(PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
-    }
-}
 
 pub(in crate::drive::batch) fn reviewed_at(host: &FakeHost, store: &Store, issue: u64, head: &str) -> Result<()> {
     host.create_issue(&format!("Change {issue}"), "", &[])?;
@@ -43,7 +34,6 @@ pub(in crate::drive::batch) fn reviewed_at(host: &FakeHost, store: &Store, issue
 
 fn admits_after_a_lost_base(comes_back: bool) -> Result<()> {
     let (tmp, seed, work_dir, cfg) = init_git_fixture("batch-form")?;
-    let _fixture = Fixture(tmp.clone());
     let cfg = RepoConfig {
         check_cmd: Some("true".into()),
         batch_max: Some(2),

@@ -43,6 +43,10 @@ mappings, quoted keys, tags or anchors.
 
 - Only when invited (see above). Open the PR against `staging`; `main` is reached by promotion.
 - New behaviour comes with a test that fails without it.
+- A test leaves nothing behind, also when it fails: put its files in a `drover_base::scratch::ScratchDir`, and make a
+  template that many tests copy with `drover_store::test_support::shared_fixture`, which keeps it in
+  `target/tmp`. `ci/test-leftovers.sh "$(command -v cargo-nextest)"` runs every test and names what is left in the temp
+  folder.
 - No `unsafe`, `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `dbg!`, `as` conversions or unchecked
   indexing in production code; clippy enforces it. Code is formatted with `rustfmt.toml` (`max_width = 120`).
 - Keep the layers in `.drover/arch.toml`: `laws` uses nothing of ours, the leaf `har` uses `laws`, `core` uses both,

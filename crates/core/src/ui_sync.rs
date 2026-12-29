@@ -117,10 +117,8 @@ mod tests {
         );
     }
 
-    fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("drover-ui-sync-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root).unwrap();
+    fn setup(name: &str) -> (crate::scratch::ScratchDir, PathBuf, PathBuf) {
+        let root = crate::scratch::ScratchDir::new(&format!("ui-sync-{name}")).unwrap();
         let (bare, writer, served) = (root.join("ui.git"), root.join("writer"), root.join("served"));
         sh(
             &root,
@@ -169,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_merge_on_the_integration_branch_is_pulled_once() -> Result<()> {
-        let (root, writer, served) = setup("pull");
+        let (_root, writer, served) = setup("pull");
         let (c, store) = (cfg(&served), Store::open_memory()?);
         assert_eq!(after_drive(&c, "drover-ui", &store, "t")?, None, "nothing new yet");
         std::fs::write(writer.join("dist/index.html"), "v2")?;
@@ -185,13 +183,12 @@ mod tests {
             None,
             "another repo syncs nothing"
         );
-        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 
     #[test]
     fn a_checkout_on_another_branch_fails_once_and_is_not_moved() -> Result<()> {
-        let (root, _writer, served) = setup("branch");
+        let (_root, _writer, served) = setup("branch");
         sh(&served, &["checkout", "--quiet", "-b", "local"]);
         let (c, store) = (cfg(&served), Store::open_memory()?);
         let line = after_drive(&c, "drover-ui", &store, "t")?.unwrap_or_default();
@@ -202,7 +199,6 @@ mod tests {
             "the same failure is logged once"
         );
         assert_eq!(store.events_of_kinds("drover-ui", &[FAILED])?.len(), 1);
-        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

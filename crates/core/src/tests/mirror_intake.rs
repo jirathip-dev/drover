@@ -183,8 +183,7 @@ fn intake_config_refuses_a_useless_or_looping_mirror() {
 
 #[test]
 fn one_issue_gives_one_ask_across_passes_and_a_restart() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-intake-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = crate::scratch::ScratchDir::new("intake")?;
     let open = |db: &Path| -> Result<DroverService> {
         let rcfg = RepoConfig {
             provider: ProviderKind::Forgejo,
@@ -224,7 +223,6 @@ fn one_issue_gives_one_ask_across_passes_and_a_restart() -> Result<()> {
     ] {
         assert!(ask.question.contains(part), "{part} missing in {}", ask.question);
     }
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 

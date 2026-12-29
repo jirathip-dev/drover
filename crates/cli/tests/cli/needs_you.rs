@@ -50,10 +50,8 @@ fn mcp_answer(dir: &Path) -> Result<Value> {
 
 #[test]
 fn the_cli_and_the_stdio_mcp_server_give_the_service_answer() -> Result<()> {
-    let dir = std::env::temp_dir()
-        .canonicalize()?
-        .join(format!("drover-needs-cli-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
+    let root = drover_core::scratch::ScratchDir::new("cli-needs")?;
+    let dir = root.canonicalize()?;
     let want = seeded(&dir)?;
     let count = |key: &str| want.get(key).and_then(Value::as_array).map(Vec::len);
     assert_eq!((count("items"), count("unreadable")), (Some(2), Some(1)), "{want}");
@@ -68,16 +66,13 @@ fn the_cli_and_the_stdio_mcp_server_give_the_service_answer() -> Result<()> {
         assert!(text.contains(part), "no `{part}` in {text}");
     }
     assert!(!text.contains("nothing needs you"), "{text}");
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
 #[test]
 fn a_key_is_read_only_only_when_asked() -> Result<()> {
-    let dir = std::env::temp_dir()
-        .canonicalize()?
-        .join(format!("drover-key-cli-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
+    let root = drover_core::scratch::ScratchDir::new("cli-key")?;
+    let dir = root.canonicalize()?;
     seeded(&dir)?;
     for args in [
         &["key", "create", "agent"][..],
@@ -98,6 +93,5 @@ fn a_key_is_read_only_only_when_asked() -> Result<()> {
         text.contains("access=full") && text.contains("access=read-only"),
         "{text}"
     );
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

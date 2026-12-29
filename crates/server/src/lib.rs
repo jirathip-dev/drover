@@ -438,8 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn ask_images_are_listed_and_served_by_name_only() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-ask-images-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
+        let dir = drover_core::scratch::ScratchDir::new("ask-images")?;
         std::fs::create_dir_all(dir.join("docs/design"))?;
         let png = dir.join("docs/design/home.png");
         std::fs::write(&png, b"\x89PNG home")?;
@@ -492,14 +491,12 @@ mod tests {
             let first = asks.and_then(|a| a.get(0)).and_then(|a| a.get("images"));
             assert_eq!(first, Some(&serde_json::json!(images)), "{uri}");
         }
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[tokio::test]
     async fn ui_serves_root_pwa_manifest_and_icons_from_ui_dir() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-pwa-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = drover_core::scratch::ScratchDir::new("pwa-test")?;
         let files = [
             ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
             ("icon-180.png", "image/png"),
@@ -510,7 +507,7 @@ mod tests {
         for (name, _) in files {
             std::fs::write(dir.join(name), format!("bytes:{name}"))?;
         }
-        let (app, _) = build_router_with_ui(test_service()?, Some(dir.clone()));
+        let (app, _) = build_router_with_ui(test_service()?, Some(dir.to_path_buf()));
         for (name, ctype) in files {
             let resp = app
                 .clone()
@@ -522,7 +519,6 @@ mod tests {
             let bytes = axum::body::to_bytes(resp.into_body(), 1024).await?;
             assert_eq!(bytes.as_ref(), format!("bytes:{name}").as_bytes());
         }
-        std::fs::remove_dir_all(&dir)?;
 
         let (bare, _) = build_router(test_service()?);
         let resp = bare
@@ -962,9 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-slow-drive-reads-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = drover_core::scratch::ScratchDir::new("slow-drive-reads")?;
         let db = dir.join("state.db");
         let (svc, _host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
 
@@ -996,7 +990,6 @@ mod tests {
         let reports = drive.join().map_err(|_| anyhow::anyhow!("drive panicked"))??;
         let mut actions = reports.iter().flat_map(|r| &r.actions);
         assert!(actions.any(|a| a.contains("checks passed")), "{reports:?}");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -1083,9 +1076,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_and_push_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-slow-drive-writes-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = drover_core::scratch::ScratchDir::new("slow-drive-writes")?;
         let db = dir.join("state.db");
         let (svc, host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
 
@@ -1142,7 +1133,6 @@ mod tests {
         assert!(queue.iter().any(|e| e.issue == second.number), "{queue:?}");
         assert_eq!(svc.push_subscriptions()?.len(), 1);
 
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 

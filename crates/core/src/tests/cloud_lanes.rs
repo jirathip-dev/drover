@@ -13,7 +13,7 @@ use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner, SpawnSpec};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 mod close;
@@ -23,16 +23,10 @@ mod slots;
 const LANE: &str = "drv-demo-1-impl";
 
 struct Rig {
-    tmp: PathBuf,
+    tmp: crate::scratch::ScratchDir,
     svc: DroverService,
     host: FakeHost,
     lanes: Arc<FakeLaneRunner>,
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.tmp));
-    }
 }
 
 impl Rig {

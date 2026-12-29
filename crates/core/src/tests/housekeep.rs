@@ -28,8 +28,7 @@ fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
 
 #[test]
 fn housekeep_prunes_orphaned_claude_worktrees_and_counts_them_in_budget() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-claude-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-claude")?;
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
@@ -69,14 +68,12 @@ fn housekeep_prunes_orphaned_claude_worktrees_and_counts_them_in_budget() -> Res
         "live worktree still registered: {wt_list}"
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn housekeep_holds_dirty_unpushed_and_unreadable_claude_worktrees() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-claude-hold-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-claude-hold")?;
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
@@ -122,14 +119,12 @@ fn housekeep_holds_dirty_unpushed_and_unreadable_claude_worktrees() -> Result<()
     assert!(serde_json::to_value(&rep)?.get("held").is_some());
     assert!(serde_json::to_value(HousekeepReport::default())?.get("held").is_none());
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn housekeep_runs_standalone_git_worktree_prune_when_no_dirs_are_removed() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-prune-only-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-prune-only")?;
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
@@ -162,14 +157,12 @@ fn housekeep_runs_standalone_git_worktree_prune_when_no_dirs_are_removed() -> Re
         "dangling metadata must be pruned by standalone git worktree prune: {after_list}"
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-shed-outage-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-shed-outage")?;
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     let completed_issue = managed_worktree(&work, "demo", "issue-99")?;
@@ -223,14 +216,12 @@ fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
     assert!(!completed_issue.exists());
     assert!(!in_use.exists());
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-claude-parent-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-claude-parent")?;
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     let issue_wt = work.join("demo/issue-10");
@@ -283,7 +274,6 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
         "stale subagent worktree pruned even while parent lane is live"
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -326,8 +316,7 @@ fn service_with_live_lane(work: PathBuf, lane_cwd: &Path) -> Result<DroverServic
 
 #[test]
 fn service_housekeep_prunes_stale_claude_worktree_while_parent_lane_is_live() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-svc-parent-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-svc-parent")?;
     let work = tmp.join("work");
     let bare = work.join("demo/repo.git");
     let issue_wt = work.join("demo/issue-10");
@@ -353,7 +342,6 @@ fn service_housekeep_prunes_stale_claude_worktree_while_parent_lane_is_live() ->
     );
     assert!(issue_wt.exists(), "live lane checkout kept");
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -383,8 +371,7 @@ fn write_deep_file_with_mtimes(
 
 #[test]
 fn housekeep_prunes_stale_derived_data_and_keeps_recent_dirs() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-dd-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-dd")?;
     let work = tmp.join("work");
     let dd = tmp.join("DerivedData");
     std::fs::create_dir_all(&work)?;
@@ -447,14 +434,12 @@ fn housekeep_prunes_stale_derived_data_and_keeps_recent_dirs() -> Result<()> {
     assert!(hidden_old.exists(), "dotfile dir must be kept");
     assert!(stale_file.exists(), "plain files must be kept");
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn derived_data_pruning_checks_deeply_nested_file_mtimes() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-dd-deep-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-dd-deep")?;
     let dd = tmp.join("DerivedData");
     std::fs::create_dir_all(&dd)?;
 
@@ -481,14 +466,12 @@ fn derived_data_pruning_checks_deeply_nested_file_mtimes() -> Result<()> {
         "DerivedData dir with a deeply nested recent file must be kept"
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
 #[test]
 fn derived_data_pruning_respects_disable_and_one_hour_floor() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-hk-dd-floor-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("hk-dd-floor")?;
     let dd = tmp.join("DerivedData");
     std::fs::create_dir_all(&dd)?;
 
@@ -518,7 +501,6 @@ fn derived_data_pruning_respects_disable_and_one_hour_floor() -> Result<()> {
     );
     assert!(!over_hour.exists());
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 

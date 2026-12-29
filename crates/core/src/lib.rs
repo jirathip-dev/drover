@@ -7,8 +7,8 @@ pub mod service;
 mod serving;
 pub mod timer;
 pub(crate) mod ui_sync;
-pub use drover_base::{backup, config, heavy, model};
-use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule, scratch};
+pub use drover_base::{backup, config, heavy, model, scratch};
+use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, schedule};
 pub use drover_checks::{ci_guard, git_push, worktree};
 use drover_checks::{disk, same_tree};
 pub use drover_lanes::{cloud, shed};
@@ -45,7 +45,7 @@ pub use {
 
 #[cfg(test)]
 mod tests {
-    pub(crate) use drover_store::test_support::{test_git, test_git_config};
+    pub(crate) use drover_store::test_support::{shared_fixture, test_git, test_git_config};
     mod apns;
     mod batch;
     mod body_gate;
@@ -453,8 +453,7 @@ mod tests {
 
     #[test]
     fn drive_now_waits_for_the_drive_lock() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-drive-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new("drive-lock")?;
         let svc = Arc::new(DroverService::open(Config {
             state_db: dir.join("drover.db"),
             ..Config::default()
@@ -483,14 +482,12 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         let ran = worker.join().map_err(|_| anyhow::anyhow!("drive thread panicked"))??;
         assert_eq!(ran, 0, "no repos configured");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[test]
     fn drive_now_gives_up_on_a_held_drive_lock_after_its_bounded_wait() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-drive-lock-bounded-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new("drive-lock-bounded")?;
         let svc = DroverService::open(Config {
             state_db: dir.join("drover.db"),
             drive_lock_wait_ms: 30,
@@ -513,7 +510,6 @@ mod tests {
 
         holder.unlock()?;
         assert_eq!(svc.drive_now(None, "daemon")?.len(), 0);
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -557,7 +553,7 @@ mod tests {
 
     #[test]
     fn gatekeeper_wrapper_resolves_to_run_check() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-gk-test-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("gk-test")?;
         let gk = dir.join(".gatekeeper");
         std::fs::create_dir_all(&gk)?;
         std::fs::write(gk.join("run"), "#!/bin/sh\n")?;
@@ -566,14 +562,12 @@ mod tests {
             conv.resolve_check_cmd(None, &dir).as_deref(),
             Some("./.gatekeeper/run check")
         );
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
     #[test]
     fn housekeep_prunes_completed_worktrees() -> Result<()> {
-        let tmp = std::env::temp_dir().join(format!("drover-hk-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&tmp));
+        let tmp = crate::scratch::ScratchDir::new("hk-test")?;
         let active_wt = tmp.join("demo/issue-10");
         let done_wt = housekeep::managed_worktree(&tmp, "demo", "issue-99")?;
         std::fs::create_dir_all(&active_wt)?;
@@ -582,7 +576,7 @@ mod tests {
         store.queue_add("demo", 10, Some("Active"), None, "test")?;
 
         let cfg = Config {
-            work_dir: tmp.clone(),
+            work_dir: tmp.to_path_buf(),
             derived_data_max_age_hours: 0,
             ..Config::default()
         };
@@ -590,7 +584,6 @@ mod tests {
         assert_eq!(rep.removed_worktrees, vec!["demo/issue-99".to_string()]);
         assert!(active_wt.exists());
         assert!(!done_wt.exists());
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -1616,8 +1609,8 @@ mod tests {
 
     #[test]
     fn escalation_push_is_not_repeated_after_a_restart() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-push-esc-test-{}.db", std::process::id()));
-        drop(std::fs::remove_file(&path));
+        let dir = crate::scratch::ScratchDir::new("push-esc-test")?;
+        let path = dir.join("push-esc-test.db");
         let report = crate::drive::DriveReport {
             repo: "demo".into(),
             recovery_active: true,
@@ -1641,7 +1634,6 @@ mod tests {
         svc.push_escalation_alerts("demo", &report, Some(&[]));
         assert_eq!(pushed_titles(&fake)?, Vec::<String>::new());
         drop(svc);
-        drop(std::fs::remove_file(&path));
         Ok(())
     }
 
@@ -1778,7 +1770,7 @@ mod tests {
             let has = |a: &str| args.iter().any(|x| x == a);
             let id = self.ci_run_id.load(std::sync::atomic::Ordering::SeqCst);
             Ok(if has("--workflow") && has("main") && has("schedule") {
-                let (_, sha) = bare_template()?;
+                let sha = git(&tagged_template()?.join("demo.git"), &["rev-parse", "main"])?;
                 format!(
                     r#"[{{"databaseId":70,"workflowName":"nightly","event":"schedule","status":"completed","conclusion":"failure","headSha":"{sha}","url":"https://gh/run/70"}}]"#
                 )
@@ -1964,51 +1956,29 @@ mod tests {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    fn bare_template() -> Result<&'static (PathBuf, String)> {
-        static TEMPLATE: std::sync::OnceLock<std::result::Result<(PathBuf, String), String>> =
-            std::sync::OnceLock::new();
-        TEMPLATE
-            .get_or_init(|| {
-                let build = || -> Result<(PathBuf, String)> {
-                    let tpl = std::env::temp_dir().join(format!("drover-mw-tpl-{}", std::process::id()));
-                    drop(std::fs::remove_dir_all(&tpl));
-                    let work = tpl.join("work");
-                    std::fs::create_dir_all(&work)?;
-                    git(&work, &["init", "-q", "-b", "main"])?;
-                    git(&work, &["commit", "-q", "--allow-empty", "-m", "one"])?;
-                    git(&work, &["tag", "-a", "v1.0", "-m", "First release"])?;
-                    let sha = git(&work, &["rev-parse", "HEAD"])?;
-                    git(&work, &["checkout", "-q", "-b", "side"])?;
-                    git(&work, &["commit", "-q", "--allow-empty", "-m", "unmirrored"])?;
-                    git(&work, &["tag", "side-only"])?;
-                    let bare = tpl.join("demo.git");
-                    git(
-                        &tpl,
-                        &[
-                            "clone",
-                            "-q",
-                            "--bare",
-                            &work.to_string_lossy(),
-                            &bare.to_string_lossy(),
-                        ],
-                    )?;
-                    Ok((tpl, sha))
-                };
-                build().map_err(|e| format!("{e:#}"))
-            })
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))
+    fn build_tagged_repo(tpl: &Path) -> Result<()> {
+        let work = tpl.join("work");
+        std::fs::create_dir_all(&work)?;
+        git(&work, &["init", "-q", "-b", "main"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "one"])?;
+        git(&work, &["tag", "-a", "v1.0", "-m", "First release"])?;
+        git(&work, &["checkout", "-q", "-b", "side"])?;
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "unmirrored"])?;
+        git(&work, &["tag", "side-only"])?;
+        git(tpl, &["clone", "-q", "--bare", "work", "demo.git"])?;
+        Ok(())
     }
 
-    fn tagged_bare_repo() -> Result<(PathBuf, PathBuf, String)> {
-        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let (tpl_root, sha) = bare_template()?;
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let tmp = std::env::temp_dir().join(format!("drover-mw-test-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&tmp));
-        copy_dir_all(tpl_root, &tmp)?;
+    fn tagged_template() -> Result<PathBuf> {
+        shared_fixture("tagged-repo", include_str!("lib.rs"), build_tagged_repo)
+    }
+
+    fn tagged_bare_repo() -> Result<(crate::scratch::ScratchDir, PathBuf, String)> {
+        let tmp = crate::scratch::ScratchDir::new("mw-test")?;
+        copy_dir_all(&tagged_template()?, &tmp)?;
         let bare = tmp.join("demo.git");
-        Ok((tmp, bare, sha.clone()))
+        let sha = git(&bare, &["rev-parse", "main"])?;
+        Ok((tmp, bare, sha))
     }
 
     fn push_new_tag(tmp: &Path, bare: &Path, tag: &str, notes: &str) -> Result<String> {
@@ -2127,7 +2097,6 @@ mod tests {
             "{fourth:?}"
         );
         assert_eq!(fake_host.list_issues(true)?.len(), 2);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2170,7 +2139,6 @@ mod tests {
         );
         watch_mirrors(&svc, &gh, Some("demo"), "test")?;
         assert_eq!(release_creates(&gh)?.len(), 4);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2196,13 +2164,12 @@ mod tests {
             "baseline and v3.0 still known: {later:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 1);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
     #[test]
     fn mirror_watch_one_failed_filing_does_not_hide_other_workflows() -> Result<()> {
-        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (_tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
         let gh = FakeGh::new();
         gh.extra_red.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2229,7 +2196,6 @@ mod tests {
             again.iter().any(|r| r.target == "ci@staging" && r.status == "filed"),
             "{again:?}"
         );
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2304,7 +2270,6 @@ mod tests {
         assert_eq!(release_creates(&gh)?.len(), 1);
         assert_long_timeout_for_asset_transfers(&gh)?;
         assert_skipped_record(&svc, "v5.0")?;
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2338,7 +2303,6 @@ mod tests {
             "someone else's release is never touched: {calls:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 2);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2377,7 +2341,6 @@ mod tests {
             "the maintainer's draft is never touched: {calls:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 1);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2399,7 +2362,6 @@ mod tests {
         assert!(create.contains(&format!("target_commitish={sha}")), "{create}");
         assert!(create.contains("body=Nine\n\nBody text -F"), "{create}");
         assert!(!create.contains("PGP SIGNATURE"), "{create}");
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2416,7 +2378,6 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 0);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2438,7 +2399,6 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(release_creates(&gh)?.len(), 0);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
@@ -2466,13 +2426,12 @@ mod tests {
         let calls = gh_calls(&gh)?;
         let uploads = calls.iter().filter(|c| c.starts_with("release upload")).count();
         assert_eq!(uploads, 1, "{calls:?}");
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
     #[test]
     fn mirror_watch_skips_a_default_nightly_watch_without_its_workflow() -> Result<()> {
-        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (_tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
         let gh = FakeGh::new();
         gh.no_nightly_workflow.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2486,13 +2445,12 @@ mod tests {
         );
         let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
         assert_eq!(titles, vec!["nightly: demo `ci` failed on staging".to_string()]);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
     #[test]
     fn mirror_watch_reads_only_the_branches_the_mirror_pushes() -> Result<()> {
-        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (_tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),
             mirror: vec![crate::config::MirrorConfig {
@@ -2514,13 +2472,12 @@ mod tests {
         assert!(r.iter().all(|r| !r.target.ends_with("@staging")), "{r:?}");
         let titles: Vec<String> = fake_host.list_issues(true)?.into_iter().map(|i| i.title).collect();
         assert_eq!(titles, vec!["nightly: demo `nightly.yml` failed on main".to_string()]);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
     #[test]
     fn mirror_watch_auto_queues_nightly_bugs_at_front_of_queue() -> Result<()> {
-        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (_tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_mirror_service(&bare)?;
         let backlog_a = fake_host.create_issue("backlog A", "", &[])?;
         let backlog_b = fake_host.create_issue("backlog B", "", &[])?;
@@ -2569,13 +2526,12 @@ mod tests {
             .filter(|e| e.kind == "queued")
             .count();
         assert_eq!(queued_events_after, queued_events.len());
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
     #[test]
     fn mirror_watch_does_not_auto_queue_when_repo_is_paused() -> Result<()> {
-        let (tmp, bare, _) = tagged_bare_repo()?;
+        let (_tmp, bare, _) = tagged_bare_repo()?;
         let (svc, fake_host, _) = demo_service(RepoConfig {
             clone_url: Some(bare.to_string_lossy().into_owned()),
             paused: true,
@@ -2596,20 +2552,19 @@ mod tests {
             .filter(|e| e.kind == "queued")
             .count();
         assert_eq!(queued_events, 0);
-        drop(std::fs::remove_dir_all(&tmp));
         Ok(())
     }
 
     #[test]
     fn mirror_watch_pass_lock_excludes_a_second_pass() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-mw-lock-{}.lock", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("mw-lock")?;
+        let path = dir.join("mw-lock.lock");
         let held = crate::mirror_watch::pass_lock(&path)?;
         let other = std::fs::File::options().write(true).open(&path)?;
         assert!(other.try_lock().is_err(), "a second pass must wait");
         drop(held);
         assert!(other.try_lock().is_ok(), "free once the first pass ends");
         drop(other);
-        drop(std::fs::remove_file(&path));
         Ok(())
     }
 }

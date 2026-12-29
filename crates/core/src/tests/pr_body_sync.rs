@@ -22,16 +22,29 @@ struct Seen {
 }
 
 struct BodyWorktree {
-    dir: crate::scratch::ScratchDir,
+    dir: PathBuf,
     host: FakeHost,
     seen: Mutex<Vec<Seen>>,
     pass: AtomicBool,
     error: AtomicBool,
 }
 
+struct Trees {
+    body: Arc<BodyWorktree>,
+    _dir: crate::scratch::ScratchDir,
+}
+
+impl std::ops::Deref for Trees {
+    type Target = BodyWorktree;
+
+    fn deref(&self) -> &BodyWorktree {
+        &self.body
+    }
+}
+
 impl WorktreeManager for BodyWorktree {
     fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
+        Ok(self.dir.clone())
     }
 
     fn run_checks(&self, cwd: &Path, check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
@@ -49,42 +62,38 @@ impl WorktreeManager for BodyWorktree {
     }
 
     fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
-        Some(self.dir.to_path_buf())
+        Some(self.dir.clone())
     }
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
+        Ok(self.dir.clone())
     }
 }
 
-fn setup(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<FakeLaneRunner>)> {
+fn setup(name: &str) -> Result<(DroverService, FakeHost, Trees, Arc<FakeLaneRunner>)> {
     let dir = crate::scratch::ScratchDir::new(name)?;
     std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
     std::fs::create_dir_all(dir.join(".drover"))?;
     let host = FakeHost::new();
     let worktrees = Arc::new(BodyWorktree {
-        dir,
+        dir: dir.to_path_buf(),
         host: host.clone(),
         seen: Mutex::new(Vec::new()),
         pass: AtomicBool::new(true),
         error: AtomicBool::new(false),
     });
     let lanes = Arc::new(FakeLaneRunner::new());
-    let mut repo = BTreeMap::new();
-    repo.insert(
-        "demo".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
-            check_cmd: Some("./.gatekeeper/run check".into()),
-            ci_flaky_retries: 0,
-            ..RepoConfig::default()
-        },
-    );
+    let demo = RepoConfig {
+        provider: ProviderKind::Forgejo,
+        slug: "example/demo".into(),
+        check_cmd: Some("./.gatekeeper/run check".into()),
+        ci_flaky_retries: 0,
+        ..RepoConfig::default()
+    };
     let host_clone = host.clone();
     let svc = DroverService::with_components(
         Config {
-            repo,
+            repo: [("demo".to_string(), demo)].into(),
             ..Config::default()
         },
         Store::open_memory()?,
@@ -97,7 +106,15 @@ fn setup(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     host.create_pr("Widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
-    Ok((svc, host, worktrees, lanes))
+    Ok((
+        svc,
+        host,
+        Trees {
+            body: worktrees,
+            _dir: dir,
+        },
+        lanes,
+    ))
 }
 
 fn seen(w: &BodyWorktree) -> Result<Vec<Seen>> {
@@ -198,25 +215,21 @@ fn an_unstored_edit_event_is_a_warning() -> Result<()> {
     let reader = store.reader()?.ok_or_else(|| anyhow!("no reader for a file store"))?;
     let host = FakeHost::new();
     host.create_pr("Widget", "Fixes #1", "drover/issue-1", "staging")?;
-    let mut repo = BTreeMap::new();
-    repo.insert(
-        "demo".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
-            ..RepoConfig::default()
-        },
-    );
+    let demo = RepoConfig {
+        provider: ProviderKind::Forgejo,
+        slug: "example/demo".into(),
+        ..RepoConfig::default()
+    };
     let host_clone = host.clone();
     let svc = DroverService::with_components(
         Config {
-            repo,
+            repo: [("demo".to_string(), demo)].into(),
             ..Config::default()
         },
         reader,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(BodyWorktree {
-            dir,
+            dir: dir.to_path_buf(),
             host: host.clone(),
             seen: Mutex::new(Vec::new()),
             pass: AtomicBool::new(true),
@@ -273,12 +286,8 @@ fn a_failed_read_back_after_an_edit_is_a_warning() -> Result<()> {
     })?;
     let (pr, warnings) = svc.edit_pr("demo", 2, None, Some("## For humans\nnew"), "cli")?;
     assert!(pr.is_none());
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("was edited, but reading it back failed")),
-        "{warnings:?}"
-    );
+    let told = |w: &String| w.contains("was edited, but reading it back failed");
+    assert!(warnings.iter().any(told), "{warnings:?}");
     assert_eq!(host.with_state(|s| s.pr_edits.len())?, 1);
     let edits = svc
         .recent_events(Some("demo"), 100)?
@@ -289,7 +298,7 @@ fn a_failed_read_back_after_an_edit_is_a_warning() -> Result<()> {
     Ok(())
 }
 
-fn failed_anvil(name: &str) -> Result<(DroverService, FakeHost, Arc<BodyWorktree>, Arc<FakeLaneRunner>)> {
+fn failed_anvil(name: &str) -> Result<(DroverService, FakeHost, Trees, Arc<FakeLaneRunner>)> {
     let (svc, host, worktrees, lanes) = setup(name)?;
     let mut cfg = (*svc.read_cfg()?).clone();
     let repo = cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing repo"))?;
@@ -615,49 +624,43 @@ fn a_refused_body_written_again_is_pushed_once_the_host_accepts_edits() -> Resul
     Ok(())
 }
 
+fn daemon(svc: &Arc<DroverService>) -> Result<()> {
+    svc.drive_daemon(Some(&["demo".to_string()].into()), "test")?;
+    svc.wait_check_worker();
+    Ok(())
+}
+
 #[test]
 fn an_errored_recheck_after_a_fix_runs_again() -> Result<()> {
     let (svc, host, worktrees, lanes) = failed_anvil("worker-error")?;
     let svc = Arc::new(svc.with_drive_lock_for_test(worktrees.dir.join("drive.lock")));
     let mut cfg = (*svc.read_cfg()?).clone();
-    cfg.work_dir = worktrees.dir.to_path_buf();
+    cfg.work_dir = worktrees.dir.clone();
     cfg.repo.get_mut("demo").ok_or_else(|| anyhow!("missing repo"))?.heavy = true;
     cfg.min_free_disk_gb = Some(0);
     svc.replace_config(cfg.clone())?;
-    let names: std::collections::BTreeSet<String> = ["demo".to_string()].into();
     svc.drive_now(Some("demo"), "test")?;
     finish(&lanes, "drv-demo-1-fix", "done")?;
     worktrees.error.store(true, Ordering::Relaxed);
-    svc.drive_daemon(Some(&names), "test")?;
-    svc.wait_check_worker();
+    daemon(&svc)?;
     assert_eq!(seen(&worktrees)?.len(), 1, "the worker errored before the gate ran");
     cfg.min_free_disk_gb = Some(u64::MAX);
     svc.replace_config(cfg.clone())?;
-    svc.drive_daemon(Some(&names), "test")?;
-    svc.wait_check_worker();
+    daemon(&svc)?;
     assert_eq!(seen(&worktrees)?.len(), 1, "low disk defers the retry");
     cfg.min_free_disk_gb = Some(0);
     svc.replace_config(cfg)?;
     host.with_state(|s| s.fail_commit_status = true)?;
-    svc.drive_daemon(Some(&names), "test")?;
-    svc.wait_check_worker();
-    assert_eq!(
-        seen(&worktrees)?.len(),
-        2,
-        "the retry ran, but its status was not published"
-    );
+    daemon(&svc)?;
+    assert_eq!(seen(&worktrees)?.len(), 2, "it ran, but its status was not published");
     host.with_state(|s| s.fail_commit_status = false)?;
     worktrees.pass.store(true, Ordering::Relaxed);
-    svc.drive_daemon(Some(&names), "test")?;
-    svc.wait_check_worker();
+    daemon(&svc)?;
     assert_eq!(seen(&worktrees)?.len(), 3);
     assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Pass);
     assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0, "no owner ask");
-    let fixes = svc
-        .recent_events(Some("demo"), 100)?
-        .iter()
-        .filter(|e| e.kind == "spawn-fix")
-        .count();
+    let events = svc.recent_events(Some("demo"), 100)?;
+    let fixes = events.iter().filter(|e| e.kind == "spawn-fix").count();
     assert_eq!(fixes, 1, "no second fix round");
     Ok(())
 }
@@ -707,16 +710,11 @@ fn recheck_through_pauses(errored: bool) -> Result<()> {
 fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result<()> {
     let (svc, host, worktrees, lanes) = failed_anvil("capacity-retry")?;
     let svc = Arc::new(svc);
-    let daemon = || -> Result<()> {
-        svc.drive_daemon(Some(&["demo".to_string()].into()), "test")?;
-        svc.wait_check_worker();
-        Ok(())
-    };
     svc.drive_now(Some("demo"), "test")?;
     finish(&lanes, "drv-demo-1-fix", "done")?;
     if errored {
         worktrees.error.store(true, Ordering::Relaxed);
-        daemon()?;
+        daemon(&svc)?;
     }
     assert_eq!(seen(&worktrees)?.len(), 1);
     let mut cfg = (*svc.read_cfg()?).clone();
@@ -733,7 +731,7 @@ fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result
     svc.replace_config(Config::load(&config)?)?;
     limit(0)?;
     if background {
-        daemon()?;
+        daemon(&svc)?;
     } else {
         svc.drive_now(Some("demo"), "test")?;
     }
@@ -741,7 +739,7 @@ fn retry_through_pause(errored: bool, background: bool, pause: &Pause) -> Result
     limit(1)?;
     svc.replace_config(Config::load(&config)?)?;
     worktrees.pass.store(true, Ordering::Relaxed);
-    daemon()?;
+    daemon(&svc)?;
     assert_eq!(seen(&worktrees)?.len(), 2, "background={background}, pause={pause:?}");
     assert_eq!(host.pr_checks(&host.get_pr(2)?)?, crate::model::CheckState::Pass);
     assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);

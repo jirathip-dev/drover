@@ -464,13 +464,10 @@ pub fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use drover_base::scratch::ScratchDir;
 
-    fn temp_dir(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-ratchet-inv-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn temp_dir(name: &str) -> Result<ScratchDir> {
+        Ok(ScratchDir::new(&format!("ratchet-inv-{name}"))?)
     }
 
     #[test]
@@ -538,7 +535,6 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
             rep.kani_proofs.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             ["proof_one", "proof_two"]
         );
-        drop(std::fs::remove_dir_all(&dir));
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = scan_invariants(&repo_root, Some(Lang::Rust))?;

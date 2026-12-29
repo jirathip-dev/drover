@@ -12,6 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+mod elsewhere;
 mod others;
 
 const LIB: u64 = 4096;
@@ -59,7 +60,7 @@ impl Fixture {
             &self.cfg,
             db,
             || lanes.map(<[PathBuf]>::to_vec),
-            || true,
+            |_| true,
             evict,
             |done| {
                 self.store
@@ -219,7 +220,7 @@ fn an_unreadable_lane_list_or_a_busy_drive_keeps_the_output_for_a_later_pass() -
         Ok(None)
     };
     let db = StoreAccess::Direct(&f.store);
-    assert_eq!(reclaim(&f.cfg, db, || Some(vec![]), || true, busy, |_| Ok(()))?, []);
+    assert_eq!(reclaim(&f.cfg, db, || Some(vec![]), |_| true, busy, |_| Ok(()))?, []);
     assert_eq!(turns, 1, "a busy drive ends the pass");
     assert!(is_built(&wt.join(DEBUG)) && is_built(&base.join(DEBUG)));
     assert_eq!(f.issues(Some(&[]))?, [1, 1], "the checkout and its measurement base");
@@ -237,7 +238,7 @@ fn a_folder_that_a_lane_enters_after_the_scan_is_kept() -> Result<()> {
         assert_eq!(verdict, Verdict::InUse);
         Ok(Some(verdict))
     };
-    assert_eq!(reclaim(&f.cfg, db, || Some(vec![]), || true, evict, |_| Ok(()))?, []);
+    assert_eq!(reclaim(&f.cfg, db, || Some(vec![]), |_| true, evict, |_| Ok(()))?, []);
     assert!(is_built(&wt.join(DEBUG)));
     Ok(())
 }
@@ -269,7 +270,7 @@ fn a_library_or_binary_written_after_the_scan_is_kept() -> Result<()> {
             verdicts.push(verdict.clone());
             Ok(Some(verdict))
         };
-        assert_eq!(reclaim(&f.cfg, db, || Some(vec![]), || true, evict, |_| Ok(()))?, []);
+        assert_eq!(reclaim(&f.cfg, db, || Some(vec![]), |_| true, evict, |_| Ok(()))?, []);
         assert_eq!(verdicts, [Verdict::held(UNVERIFIED)], "{file}");
         assert_eq!(fs::read_to_string(wt.join(file))?, "rebuilt");
         assert!(is_built(&wt.join(DEBUG)), "{file}");
@@ -311,7 +312,7 @@ fn a_profile_that_appears_or_becomes_unreadable_after_the_scan_keeps_the_whole_f
             verdicts.push(verdict.clone());
             Ok(Some(verdict))
         };
-        let done = reclaim(&f.cfg, db, || Some(vec![]), || true, evict, |_| Ok(()));
+        let done = reclaim(&f.cfg, db, || Some(vec![]), |_| true, evict, |_| Ok(()));
         fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
         assert_eq!(done?, [], "{case}");
         assert_eq!(verdicts, [Verdict::held(UNVERIFIED)], "{case}");
@@ -416,7 +417,7 @@ fn clearing_stops_as_soon_as_it_is_no_longer_wanted() -> Result<()> {
         recheck::evict(&f.cfg, db, || Some(vec![]), candidate, trash).map(Some)
     };
     let mut answers = [true, false].into_iter();
-    let wanted = || answers.next().unwrap_or(false);
+    let wanted = |_| answers.next().unwrap_or(false);
     let done = reclaim(&f.cfg, db, || Some(vec![]), wanted, evict, |_| Ok(()))?;
     assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [1]);
     assert!(!first.join("target/debug/deps").exists() && is_built(&second.join(DEBUG)));

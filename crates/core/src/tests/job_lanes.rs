@@ -185,8 +185,7 @@ fn a_drive_tick_closes_finished_job_lanes() -> Result<()> {
 
 #[test]
 fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-job-hk-test-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("job-hk-test")?;
     let live_wt = tmp.join("demo/job-audit");
     super::housekeep::managed_worktree(&tmp, "demo", "issue-0")?;
     std::fs::create_dir_all(&live_wt)?;
@@ -204,7 +203,7 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     );
     let cfg = Config {
         repo: repos,
-        work_dir: tmp.clone(),
+        work_dir: tmp.to_path_buf(),
         derived_data_max_age_hours: 0,
         ..Config::default()
     };
@@ -239,7 +238,6 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     assert!(live_wt.exists(), "a live job lane's worktree is kept");
     let live: Vec<String> = lanes.list_lanes(Some("demo"))?.into_iter().map(|l| l.name).collect();
     assert_eq!(live, vec!["drv-demo-job-audit".to_string()]);
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 

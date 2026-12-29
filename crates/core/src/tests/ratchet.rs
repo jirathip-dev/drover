@@ -367,8 +367,7 @@ fn sh(dir: &Path, cmd: &str) -> Result<()> {
 #[test]
 fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     use crate::ratchet::lab::{GitLab, ShellRunner};
-    let root = std::env::temp_dir().join(format!("drv-ratchet-git-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("ratchet-git")?;
     let head = root.join("issue-5");
     std::fs::create_dir_all(head.join(".drover/ratchet"))?;
     let recipe = "[[metric]]\nname = \"n\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"cat n.txt\"\n";
@@ -394,7 +393,6 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     assert!(root.join("issue-5-ratchet-base/n.txt").exists());
     let slow = ShellRunner::default().exec_within(&head, "sleep 5; echo 1", std::time::Duration::from_millis(50), &[]);
     assert!(slow.is_err_and(|e| e.to_string().contains("past its budget")));
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -402,12 +400,10 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
 fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
     use crate::ratchet::measure::Runner;
-    let dir = std::env::temp_dir().join(format!("drv-ratchet-redirect-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("ratchet-redirect")?;
     let out = ShellRunner::default().run(&dir, "sleep 30 >/dev/null 2>&1 & echo $!", 60)?;
     let pid = out.trim().to_string();
     let stopped = super::process::stops_soon(&pid)?;
-    drop(std::fs::remove_dir_all(&dir));
     assert!(stopped, "background child {pid} outlived its measure");
     Ok(())
 }
@@ -416,27 +412,22 @@ fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
 fn a_measure_leaving_a_child_running_still_returns() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
     use crate::ratchet::measure::Runner;
-    let dir = std::env::temp_dir().join(format!("drv-ratchet-child-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("ratchet-child")?;
     let out = ShellRunner::default().run(&dir, "(sleep 30; echo late) & echo 7", 60)?;
     assert_eq!(out.trim(), "7");
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
 #[test]
 fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
     use crate::ratchet::lab::GitLab;
-    let dir = std::env::temp_dir().join(format!("drv-ratchet-noorigin-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("ratchet-noorigin")?;
     sh(
         &dir,
         "git init -q -b x && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m a",
     )?;
     let err = GitLab::new(&dir, "staging", 1, 1).base_sha();
     assert!(err.is_err_and(|e| e.to_string().contains("`origin/staging` is missing")));
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -718,8 +709,7 @@ fn bug_tests_counts_only_merged_bug_or_repro_issues_from_drover_log() -> Result<
     let expected: std::collections::BTreeSet<u64> = [bug1.number, cx.issue].into_iter().collect();
     assert_eq!(fixed, expected);
 
-    let root = std::env::temp_dir().join(format!("drv-ratchet-fixed-bugs-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("ratchet-fixed-bugs")?;
     let head = root.join("issue-10");
     init_bug_tests_git_repo(&head, bug1.number, feat.number, open_bug.number)?;
 
@@ -748,12 +738,10 @@ fn bug_tests_counts_only_merged_bug_or_repro_issues_from_drover_log() -> Result<
 
     let lines = crate::ratchet::job::measure_for_repo(&svc, "demo", &head, "bug-tests", Some("bugs-covered-rust"))?;
     assert_eq!(lines.first().map(|l| l.median), Some(2.0));
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
 fn init_git_repo(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
-    drop(std::fs::remove_dir_all(dir));
     std::fs::create_dir_all(dir)?;
     for (rel, content) in files {
         let path = dir.join(rel);
@@ -867,7 +855,7 @@ const SHRINK_LANG_CASES: &[ShrinkLangCase] = &[
 #[test]
 fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() -> Result<()> {
     for case in SHRINK_LANG_CASES {
-        let dir = std::env::temp_dir().join(format!("drv-shrink-{}-{}", case.label, std::process::id()));
+        let dir = crate::scratch::ScratchDir::new(case.label)?;
         init_git_repo(&dir, case.files)?;
         let lines = crate::ratchet::job::measure(&dir, "shrink", None, 1)?;
         assert_eq!(lines.len(), 1, "{}: {lines:?}", case.label);
@@ -883,7 +871,6 @@ fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() ->
             got.median
         );
         assert!(got.band_pct.abs() < f64::EPSILON, "{}: band 0", case.label);
-        drop(std::fs::remove_dir_all(&dir));
     }
     Ok(())
 }
@@ -1002,8 +989,8 @@ fn builtin_shrink_honors_enabled_false() -> Result<()> {
     Ok(())
 }
 
-fn setup_shrink_branch(name: &str) -> Result<(PathBuf, PathBuf)> {
-    let root = std::env::temp_dir().join(format!("drv-shrink-{name}-{}", std::process::id()));
+fn setup_shrink_branch(name: &str) -> Result<(crate::scratch::ScratchDir, PathBuf)> {
+    let root = crate::scratch::ScratchDir::new(&format!("shrink-{name}"))?;
     let head = root.join("issue-7");
     init_git_repo(
         &head,
@@ -1026,7 +1013,7 @@ fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
     use crate::ratchet::check::{self, Pr};
     use crate::ratchet::lab::GitLab;
 
-    let (root, head) = setup_shrink_branch("feat")?;
+    let (_root, head) = setup_shrink_branch("feat")?;
     let store = crate::db::Store::open_memory()?;
     let mut lab = GitLab::new(&head, "staging", 1, 5);
     let feature_pr = Pr {
@@ -1056,7 +1043,6 @@ fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
     let next = store::record_run(&store, "demo", "shrink", "feat1", &host, &sample(4.0), "test")?;
     assert_eq!(next.first().map(|(_, s, _)| s), Some(&store::Step::Slip));
 
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -1065,7 +1051,7 @@ fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
     use crate::ratchet::check::{self, Pr};
     use crate::ratchet::lab::GitLab;
 
-    let (root, head) = setup_shrink_branch("own")?;
+    let (_root, head) = setup_shrink_branch("own")?;
     let store = crate::db::Store::open_memory()?;
     let mut lab = GitLab::new(&head, "staging", 1, 5);
     store::record_job_issue(&store, "demo", "shrink", 7, Some("refactor"), "test")?;
@@ -1104,7 +1090,6 @@ fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
         Some(1.0)
     );
 
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -1367,6 +1352,9 @@ fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result
         !events(&svc, "job-speed-app")?.is_empty(),
         "background ratchet worker must record job-speed-app event"
     );
+    while Arc::strong_count(&svc) > 1 {
+        std::thread::yield_now();
+    }
     Ok(())
 }
 
@@ -1377,9 +1365,7 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
     use crate::ratchet::recipe;
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("drv's space path-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("drv's space path")?;
     let bin = dir.join("drover");
     std::fs::write(&bin, "#!/bin/sh\necho 42\n")?;
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
@@ -1404,16 +1390,13 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
         let out = ShellRunner::default().run(&dir, &cmd, 10)?;
         assert_eq!(out.trim(), "42", "measure={measure_toml} cmd={cmd}");
     }
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
 #[test]
 fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<()> {
     for job in ["speed-app", "speed-build", "shrink", "bug-tests", "invariants"] {
-        let dir = std::env::temp_dir().join(format!("drv-builtin-cmd-{job}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("builtin-cmd-{job}"))?;
         let cfg_path = dir.join("drover.toml");
         std::fs::write(
             &cfg_path,
@@ -1422,7 +1405,6 @@ fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<
             ),
         )?;
         let err = crate::config::Config::load(&cfg_path);
-        drop(std::fs::remove_dir_all(&dir));
         assert!(
             err.is_err_and(|e| e.to_string().contains(job) && e.to_string().contains("cmd")),
             "expected Config::load to refuse `cmd` on built-in ratchet job `{job}`"
@@ -1470,10 +1452,9 @@ impl WorktreeManager for CountingRatchetWorktree {
 }
 
 struct SharedRatchetFixture {
-    state_dir: PathBuf,
+    _state_dir: crate::scratch::ScratchDir,
     host: crate::host::fake::FakeHost,
     daemon_wt: Arc<GatedRatchetWorktree>,
-    cli_wt: Arc<CountingRatchetWorktree>,
     cli_calls: Arc<std::sync::atomic::AtomicUsize>,
     svc_daemon: Arc<DroverService>,
     svc_cli: Arc<DroverService>,
@@ -1515,9 +1496,7 @@ impl SharedRatchetFixture {
         use std::sync::atomic::AtomicUsize;
         use std::sync::{Condvar, Mutex};
 
-        let state_dir = std::env::temp_dir().join(format!("drv-ratchet-lock-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&state_dir));
-        std::fs::create_dir_all(&state_dir)?;
+        let state_dir = crate::scratch::ScratchDir::new(&format!("ratchet-lock-{name}"))?;
         let db_path = state_dir.join("drover.db");
         let cfg = shared_ratchet_config(db_path.clone());
         let host = crate::host::fake::FakeHost::new();
@@ -1547,24 +1526,15 @@ impl SharedRatchetFixture {
             )))
         };
         let svc_daemon = open_svc(daemon_wt.clone())?;
-        let svc_cli = open_svc(cli_wt.clone())?;
+        let svc_cli = open_svc(cli_wt)?;
         Ok(Self {
-            state_dir,
+            _state_dir: state_dir,
             host,
             daemon_wt,
-            cli_wt,
             cli_calls,
             svc_daemon,
             svc_cli,
         })
-    }
-}
-
-impl Drop for SharedRatchetFixture {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.daemon_wt.inner.root));
-        drop(std::fs::remove_dir_all(&self.cli_wt.inner.root));
-        drop(std::fs::remove_dir_all(&self.state_dir));
     }
 }
 
@@ -1686,7 +1656,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
         1,
         "duplicate requests while active must not run a second pass"
     );
-    drop(std::fs::remove_dir_all(&wt_dup.inner.root));
 
     let wt = Arc::new(GatedRatchetWorktree {
         inner: RatchetWorktree::new("worker-dedupe", &[])?,
@@ -1719,7 +1688,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
     assert_eq!(events(&svc, "job-speed-app")?.len(), 2);
-    drop(std::fs::remove_dir_all(&wt.inner.root));
     Ok(())
 }
 
@@ -1796,7 +1764,6 @@ fn ratchet_worker_recovers_after_panic_and_clears_running_and_poisoned_lock() ->
     assert!(again.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
-    drop(std::fs::remove_dir_all(&wt.inner.root));
     Ok(())
 }
 
@@ -1820,7 +1787,6 @@ fn ratchet_worker_records_error_event_when_background_run_fails() -> Result<()> 
         err_evs.iter().any(|v| v["status"] == "error"),
         "background ratchet lock failure must record a job-ratchet error event: {err_evs:?}"
     );
-    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }
 
@@ -1916,7 +1882,6 @@ fn ratchet_worker_spawn_failure_does_not_strand_pending_or_report_queued() -> Re
     assert!(ok_reports.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(events(&svc, "job-speed-app")?.len(), 1);
-    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }
 
@@ -1951,6 +1916,5 @@ fn run_due_jobs_nonblocking_preserves_non_ratchet_reports_when_listing_ratchet_f
             .any(|r| r.job == "ratchet" && r.status == "error" && r.detail.contains("simulated store error")),
         "expected ratchet error report: {reports:?}"
     );
-    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }

@@ -2509,13 +2509,13 @@ impl DroverService {
         Ok(())
     }
 
-    fn protected_paths(&self, cfg: &Config) -> Option<Vec<PathBuf>> {
+    fn protected_paths(&self, cfg: &Config) -> Option<crate::disk::Live> {
         let lanes = self.lanes.list_lanes(None).ok()?;
-        let mut paths = crate::disk::lane_paths(&cfg.work_dir, lanes.iter());
-        paths.extend(self.checking_paths()?);
+        let mut live = self.checking_paths()?;
+        live.here.extend(crate::disk::lane_paths(&cfg.work_dir, lanes.iter()));
         let jobs = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
-        paths.extend(jobs.protected_worktree_paths(&cfg.work_dir));
-        Some(paths)
+        live.here.extend(jobs.protected_worktree_paths(&cfg.work_dir));
+        Some(live)
     }
 
     fn maintain_disk(&self, cfg: &Config, actor: &str) -> crate::disk::Pressure {
@@ -2537,14 +2537,14 @@ impl DroverService {
             &self.read_cfg()?.work_dir,
             listed.iter().filter(|l| !harvested_set.contains(l.name.as_str())),
         );
-        cwds.extend(checking);
+        cwds.extend(checking.all());
         Ok((gen_at_list, Some(cwds), harvested))
     }
 
-    fn checking_paths(&self) -> Option<Vec<PathBuf>> {
+    fn checking_paths(&self) -> Option<crate::disk::Live> {
         let claim = self.ci.current().ok()?;
         let work_dir = &self.read_cfg().ok()?.work_dir;
-        Some(claim.iter().map(|c| c.checkout(work_dir)).collect())
+        Some(crate::drive::checks::Reservation::live(&claim, work_dir))
     }
 
     fn housekeep_with_budget_and_hook(
@@ -2628,7 +2628,7 @@ impl DroverService {
             for candidate in turn {
                 before_claim(&candidate.path);
             }
-            return self.evict_under_drive_lock(pass, turn, trash);
+            return self.evict_under_drive_lock(pass, turn, &|_| true, trash);
         }
         let mut evict_job = |c: &Candidate| {
             before_claim(&c.path);
@@ -2646,6 +2646,7 @@ impl DroverService {
         &self,
         pass: &mut HousekeepPass<'_>,
         batch: &[Candidate],
+        wanted: &dyn Fn(&Candidate) -> bool,
         trash: &mut Trash,
     ) -> Vec<Verdict> {
         let guard = match self.housekeep_guard(pass) {
@@ -2666,13 +2667,11 @@ impl DroverService {
                 break;
             }
             let verdict = self.read_cfg().and_then(|cfg| {
-                crate::disk::recheck::evict(
-                    &cfg,
-                    self.store_access(),
-                    || self.protected_paths(&cfg),
-                    candidate,
-                    trash,
-                )
+                if !wanted(candidate) {
+                    return Ok(Verdict::Held("there is enough free space again".into()));
+                }
+                let lanes = || self.protected_paths(&cfg);
+                crate::disk::recheck::evict(&cfg, self.store_access(), lanes, candidate, trash)
             });
             done.push(verdict.unwrap_or_else(|_| Verdict::Held("its activity could not be read".into())));
         }

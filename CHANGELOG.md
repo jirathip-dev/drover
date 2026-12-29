@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The format follows
 - Before Drover closes a cloud lane whose last turn did not end by itself, it looks at the lane. A `cloud-lane-seen` event
   keeps what it saw: the end of the last turn, the exit code, Shed's states, and the kinds of the last steps. It holds no
   text of the agent and no command (#509).
+- When space runs low while a pull request is checked on another machine, Drover removes the debug build output of its
+  checkout, largest first, until there is enough. The checkout must be clean and published, with no lane or process in it.
+  See [build output while a check runs elsewhere](docs/configuration.md#build-output-while-a-check-runs-elsewhere) (#463).
 - Before a lane or a local check starts, Drover removes old copies of programs and libraries from its build folder. Only
   what Cargo cannot use again goes, and a folder in use is left alone. The freed space is recorded as a `disk-reclaimed`
   event.

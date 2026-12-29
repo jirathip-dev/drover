@@ -6,6 +6,7 @@ use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::{adopt_pr_option, IssueStage, StageVerdict, UpdateConflict, START_FRESH_PR_OPTION};
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner};
 use anyhow::{anyhow, Result};
@@ -665,38 +666,29 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn init_bare_staging_origin(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-    static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
-    let (tpl_origin, tpl_seed) = TPL
-        .get_or_init(|| {
-            let build = || -> Result<(PathBuf, PathBuf)> {
-                let tpl = std::env::temp_dir().join(format!("drover-ext-pr-tpl-{}", std::process::id()));
-                drop(std::fs::remove_dir_all(&tpl));
-                let origin = tpl.join("origin.git");
-                let seed = tpl.join("seed");
-                std::fs::create_dir_all(&origin)?;
-                std::fs::create_dir_all(&seed)?;
-                run_git(&origin, &["init", "--bare", "-q"])?;
-                run_git(&seed, &["init", "-q", "-b", "staging"])?;
-                run_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-                std::fs::write(seed.join("README.md"), "base\n")?;
-                run_git(&seed, &["add", "README.md"])?;
-                run_git(&seed, &["commit", "-q", "-m", "base"])?;
-                run_git(&seed, &["push", "-q", "origin", "staging"])?;
-                Ok((origin, seed))
-            };
-            build().map_err(|e| format!("{e:#}"))
-        })
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))?;
+fn build_staging_origin(tpl: &Path) -> Result<()> {
+    let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
+    std::fs::create_dir_all(&origin)?;
+    std::fs::create_dir_all(&seed)?;
+    run_git(&origin, &["init", "--bare", "-q"])?;
+    run_git(&seed, &["init", "-q", "-b", "staging"])?;
+    run_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+    std::fs::write(seed.join("README.md"), "base\n")?;
+    run_git(&seed, &["add", "README.md"])?;
+    run_git(&seed, &["commit", "-q", "-m", "base"])?;
+    run_git(&seed, &["push", "-q", "origin", "staging"])?;
+    Ok(())
+}
 
-    let tmp = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+fn init_bare_staging_origin(prefix: &str) -> Result<(ScratchDir, PathBuf, PathBuf, PathBuf)> {
+    let shared = super::shared_fixture("staging-origin", include_str!("external_prs.rs"), build_staging_origin)?;
+    let tpl_origin = shared.join("origin.git");
+    let tmp = ScratchDir::new(prefix)?;
     let origin = tmp.join("origin.git");
     let seed = tmp.join("seed");
     let work = tmp.join("work");
-    super::copy_dir_all(tpl_origin, &origin)?;
-    super::copy_dir_all(tpl_seed, &seed)?;
+    super::copy_dir_all(&tpl_origin, &origin)?;
+    super::copy_dir_all(&shared.join("seed"), &seed)?;
     std::fs::create_dir_all(&work)?;
     let cfg_path = seed.join(".git/config");
     let cfg_text = std::fs::read_to_string(&cfg_path)?;
@@ -709,7 +701,7 @@ fn init_bare_staging_origin(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf, 
 
 #[test]
 fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Result<()> {
-    let (tmp, origin, seed, work) = init_bare_staging_origin("drover-adopt-wt")?;
+    let (_tmp, origin, seed, work) = init_bare_staging_origin("drover-adopt-wt")?;
 
     run_git(&seed, &["checkout", "-q", "-b", "ext/agent-42"])?;
     std::fs::write(seed.join("outside.txt"), "from outside agent\n")?;
@@ -750,7 +742,6 @@ fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Re
     let paths2 = crate::worktree::ensure_issue_worktree(&work, "demo", &cfg, 42, "ext/agent-42")?;
     assert_eq!(run_git(&paths2.worktree, &["rev-parse", "HEAD"])?, followup_sha);
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -871,7 +862,7 @@ fn fork_pr_is_rejected_by_adoption_auto_adopt_and_decide() -> Result<()> {
 
 #[test]
 fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<()> {
-    let (tmp, origin, _seed, work) = init_bare_staging_origin("drover-head-mismatch")?;
+    let (_tmp, origin, _seed, work) = init_bare_staging_origin("drover-head-mismatch")?;
 
     let mut cfg = Config::default();
     cfg.repo.insert(
@@ -917,7 +908,6 @@ fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<(
         entry.waiting
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -1228,7 +1218,7 @@ fn concurrent_adoption_during_impl_prep_aborts_stale_spawn_and_saves() -> Result
 }
 
 struct RealGitHarness {
-    tmp: PathBuf,
+    _tmp: ScratchDir,
     seed: PathBuf,
     work: PathBuf,
     rcfg: RepoConfig,
@@ -1268,7 +1258,7 @@ fn real_git_harness(
         &host,
     );
     Ok(RealGitHarness {
-        tmp,
+        _tmp: tmp,
         seed,
         work,
         rcfg,
@@ -1365,7 +1355,6 @@ fn review_verify_checks_and_fix_refuse_wrong_or_dirty_checkout() -> Result<()> {
     assert_waiting_contains(&h.svc, issue.number, &["refused checks:", "uncommitted changes"])?;
 
     verify_and_fix_checkout_refusal(&h, issue.number, &wt)?;
-    drop(std::fs::remove_dir_all(&h.tmp));
     Ok(())
 }
 
@@ -1511,7 +1500,6 @@ fn auto_adopt_body_only_pr_enforces_update_before_review_and_serialize_overlaps(
     assert_waiting_contains(&h.svc, i2, &["#1", "shared.txt"])?;
     assert!(!h.lanes.list_lanes(Some("demo"))?.iter().any(|l| l.issue == Some(i2)));
 
-    drop(std::fs::remove_dir_all(&h.tmp));
     Ok(())
 }
 

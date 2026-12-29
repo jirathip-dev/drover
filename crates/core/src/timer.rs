@@ -187,11 +187,8 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("drover-timer-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&d));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp(name: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::new(&format!("timer-{name}")).unwrap()
     }
 
     fn launchd(home: &Path) -> (Env, Arc<Mutex<Vec<String>>>) {
@@ -286,7 +283,6 @@ pub(crate) mod tests {
             "launchd ends what the stream leaves behind"
         );
         assert!(backup.contains("SuccessfulExit"));
-        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 
@@ -296,7 +292,6 @@ pub(crate) mod tests {
         let c = cfg(&home, false);
         assert_eq!(jobs(&c, &Config::default_path(), Path::new("/x/drover"))?.len(), 1);
         assert!(jobs(&c, &Config::default_path(), Path::new("drover")).is_err());
-        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 
@@ -317,7 +312,6 @@ pub(crate) mod tests {
         assert!(again.iter().all(|r| r.ok() && r.note == "unchanged"), "{again:?}");
         assert_eq!(loads(&calls), 2, "a second install loads nothing");
         assert!(status_in(&env, &c, &cp, exe)?.iter().all(JobRow::ok));
-        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 
@@ -336,7 +330,6 @@ pub(crate) mod tests {
         let forced = install_in(&env, &c, &cp, exe, true)?;
         assert!(forced[0].ok(), "{forced:?}");
         assert!(std::fs::read_to_string(&plist)?.contains("dev.drover.serve"));
-        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 }

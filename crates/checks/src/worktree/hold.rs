@@ -82,8 +82,7 @@ mod tests {
 
     #[test]
     fn worktree_hold_fails_closed_when_unpushed_work_cant_be_checked() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drv-clean-hold-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("clean-hold")?;
         let wt = root.join("wt");
         std::fs::create_dir_all(&wt)?;
         git(&wt, &["init", "-b", "main"])?;
@@ -106,14 +105,12 @@ mod tests {
             hold.as_deref().is_some_and(|w| w.contains("could not check")),
             "unreadable HEAD: {hold:?}"
         );
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn worktree_hold_releases_a_squash_merged_head_once_its_branch_is_pruned() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drv-clean-squash-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("clean-squash")?;
         let origin = root.join("origin.git");
         let wt = root.join("wt");
         std::fs::create_dir_all(&origin)?;
@@ -136,14 +133,12 @@ mod tests {
             worktree_hold(&wt, Some("0123abc")).is_some(),
             "another head is still held"
         );
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn worktree_hold_keeps_edits_hidden_by_index_flags() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drv-clean-hidden-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("clean-hidden")?;
         let origin = root.join("origin.git");
         let wt = root.join("wt");
         std::fs::create_dir_all(&origin)?;
@@ -173,7 +168,6 @@ mod tests {
             git(&wt, &["checkout", "--", file])?;
             assert_eq!(worktree_hold(&wt, None), None, "{flag} cleared");
         }
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

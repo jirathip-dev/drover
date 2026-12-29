@@ -1,15 +1,12 @@
 use crate::lockfile;
 use crate::process::run_group;
+use crate::scratch::ScratchDir;
 use anyhow::Result;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-fn scratch(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("drv-process-{name}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+fn scratch(name: &str) -> Result<ScratchDir> {
+    Ok(ScratchDir::new(&format!("process-{name}"))?)
 }
 
 fn is_running(pid: &str) -> Result<bool> {
@@ -39,7 +36,6 @@ fn run_group_kills_background_children_when_the_child_exits() -> Result<()> {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
     let pid = std::fs::read_to_string(&pidfile)?.trim().to_string();
     assert!(stops_soon(&pid)?, "background child {pid} outlived the group");
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -55,7 +51,6 @@ fn git_wrappers_trim_and_report_failures() -> Result<()> {
     let err = crate::git::out(&dir, &["rev-parse", "--verify", "no-such-ref"]).err();
     assert!(err.is_some_and(|e| e.to_string().starts_with("git rev-parse --verify no-such-ref failed")));
     assert!(!crate::git::ok(&dir, &["rev-parse", "--verify", "no-such-ref"]));
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -72,7 +67,6 @@ fn setup_json_rejects_invalid_utf8_output() -> Result<()> {
             .is_err_and(|e| e.to_string().ends_with("setup --json` stdout is not UTF-8")),
         "expected a UTF-8 error: {res:?}"
     );
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -86,6 +80,5 @@ fn ratchet_measure_rejects_invalid_utf8_output() -> Result<()> {
             .is_err_and(|e| e.to_string().ends_with("its output is not UTF-8")),
         "expected a UTF-8 error: {res:?}"
     );
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }

@@ -165,8 +165,8 @@ fn drive_never_takes_over_an_ask_opened_by_hand() -> Result<()> {
 
 #[test]
 fn drive_owned_column_is_added_to_an_old_asks_table() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-asks-migrate-{}.db", std::process::id()));
-    drop(std::fs::remove_file(&path));
+    let dir = drover_base::scratch::ScratchDir::new("asks-migrate")?;
+    let path = dir.join("asks-migrate.db");
     {
         let conn = rusqlite::Connection::open(&path)?;
         conn.execute_batch(
@@ -181,14 +181,12 @@ fn drive_owned_column_is_added_to_an_old_asks_table() -> Result<()> {
     let drive = store.open_or_reuse_ask("demo", Some(2), "escalate", "New card", &[], "drover")?;
     assert_ne!(drive.id, "q1");
     drop(store);
-    drop(std::fs::remove_file(&path));
     Ok(())
 }
 
 #[test]
 fn a_corrupt_queue_json_column_is_an_error_not_a_reset() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-corrupt-row-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = drover_base::scratch::ScratchDir::new("corrupt-row")?;
     let db = dir.join("drover.db");
     let store = Store::open(&db)?;
     let mut entry = sample_entry(9, IssueStage::Design);
@@ -212,7 +210,6 @@ fn a_corrupt_queue_json_column_is_an_error_not_a_reset() -> Result<()> {
     }
     let back = store.queue_get("demo", 9)?.ok_or_else(|| anyhow!("row gone"))?;
     assert_eq!(back.workflow.done, vec!["design".to_string()]);
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -257,8 +254,8 @@ fn followup_line_that_leaves_the_digest_and_returns_counts_as_new() -> Result<()
 
 #[test]
 fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-migrate-test-{}.db", std::process::id()));
-    drop(std::fs::remove_file(&path));
+    let dir = drover_base::scratch::ScratchDir::new("migrate-test")?;
+    let path = dir.join("migrate-test.db");
     {
         let conn = rusqlite::Connection::open(&path)?;
         conn.execute_batch(
@@ -283,14 +280,13 @@ fn workflow_column_is_added_to_existing_queue_db() -> Result<()> {
         Some(strings(&["design"]))
     );
     drop(store);
-    drop(std::fs::remove_file(&path));
     Ok(())
 }
 
 #[test]
 fn v1_sqlite_db_migrates_to_add_claim_columns() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-claim-migrate-test-{}.db", std::process::id()));
-    drop(std::fs::remove_file(&path));
+    let dir = drover_base::scratch::ScratchDir::new("claim-migrate-test")?;
+    let path = dir.join("claim-migrate-test.db");
     {
         let conn = rusqlite::Connection::open(&path)?;
         conn.execute_batch(
@@ -322,7 +318,6 @@ fn v1_sqlite_db_migrates_to_add_claim_columns() -> Result<()> {
     assert_eq!(claimed.claimed_by.as_deref(), Some("t3-code"));
     assert!(claimed.claimed_until.is_some());
     drop(store);
-    drop(std::fs::remove_file(&path));
     Ok(())
 }
 
@@ -566,7 +561,8 @@ fn linux_delivery(sha: &str) -> Delivery {
 
 #[test]
 fn reserved_runs_survive_restart_and_duplicate_workers_cannot_enter() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("drover-outbound-{}-{}.db", std::process::id(), Store::now_ts()));
+    let dir = drover_base::scratch::ScratchDir::new("outbound")?;
+    let path = dir.join("outbound.db");
     let d = linux_delivery(SHA);
     {
         let db = Store::open(&path)?;
@@ -584,7 +580,6 @@ fn reserved_runs_survive_restart_and_duplicate_workers_cannot_enter() -> Result<
         reopened.finish_linux(&d, 12, false, "url")?;
         assert!(!reopened.reserve_delivery(&d, 86401, 2)?);
     }
-    std::fs::remove_file(path)?;
     Ok(())
 }
 

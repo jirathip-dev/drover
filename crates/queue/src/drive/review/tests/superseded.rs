@@ -112,7 +112,6 @@ fn bug_454_a_review_of_a_head_the_host_no_longer_has_is_dropped() -> Result<()> 
             }
         }
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -142,7 +141,6 @@ fn bug_454_a_review_waits_for_the_next_tick_while_the_host_cannot_show_the_pr() 
         assert_eq!(bench.queued()?.review_round(), 2, "{case}");
         assert_eq!(bench.comments()?.len(), 1, "{case}");
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -183,13 +181,14 @@ fn bug_454_a_review_of_a_replaced_pr_is_dropped() -> Result<()> {
             }
         }
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
 #[test]
 fn bug_454_a_dropped_verify_scrubs_its_captures_and_files_nothing_from_them() -> Result<()> {
-    let cwd = folder("dropped-har")?;
+    let root = folder("dropped-har")?;
+    let cwd = root.join("issue-1");
+    std::fs::create_dir(&cwd)?;
     let captures = crate::har::resolve_verify_har_dir(&cwd);
     std::fs::create_dir_all(&captures)?;
     let capture = captures.join("home.har");
@@ -212,7 +211,6 @@ fn bug_454_a_dropped_verify_scrubs_its_captures_and_files_nothing_from_them() ->
         let kept = std::fs::read_to_string(&capture)?;
         assert!(!kept.contains("leaked"), "is_dropped={is_dropped}: {kept}");
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -241,6 +239,5 @@ fn bug_454_a_review_that_waits_for_the_host_is_not_a_stalled_lane() -> Result<()
         let kind = format!("{stage}-verdict");
         assert_eq!(bench.event(&kind, "verdict")?.as_deref(), Some("FAIL"), "{stage}");
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }

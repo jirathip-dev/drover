@@ -2,6 +2,7 @@ use super::Check;
 use crate::config::runners::RunnerName;
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
+use crate::disk::Live;
 use crate::drive::batch::BatchCheck;
 use crate::model::{BatchState, CheckRun, QueueEntry, RunningCheck};
 use crate::records::batch::Batch;
@@ -118,6 +119,14 @@ impl Reservation {
         }
     }
 
+    /// The checkouts of the running checks. Nothing builds in the one of a single pull request that is checked on another machine.
+    pub fn live(running: &[Self], work_dir: &Path) -> Live {
+        let (elsewhere, here): (Vec<_>, Vec<_>) =
+            running.iter().partition(|c| !c.batch && c.runner != RunnerName::Local);
+        let [here, elsewhere] = [here, elsewhere].map(|c| c.iter().map(|c| c.checkout(work_dir)).collect());
+        Live { here, elsewhere }
+    }
+
     pub(in crate::drive) fn owns(&self, entry: &QueueEntry, pr: Option<&crate::model::HostPr>) -> bool {
         !self.batch
             && self.repo == entry.repo
@@ -135,5 +144,32 @@ impl Reservation {
                 role: "check".into(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reservation;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_check_uses_its_checkout_here_unless_it_is_of_one_pull_request_on_another_machine() -> anyhow::Result<()> {
+        let mut running = Vec::<Reservation>::new();
+        for (issue, runner, batch) in [
+            (1, "runners", false),
+            (2, "local", false),
+            (3, "runners", true),
+            (4, "local", true),
+        ] {
+            running.push(serde_json::from_value(serde_json::json!({
+                "repo": format!("r{issue}"), "issue": issue, "pr": issue, "branch": "b", "head": "abc",
+                "heavy": false, "overflow": false, "runner": runner, "batch": batch,
+            }))?);
+        }
+        let live = Reservation::live(&running, Path::new("/w"));
+        assert_eq!(live.elsewhere, [PathBuf::from("/w/r1/issue-1")]);
+        let batch = |repo: &str| Path::new("/w").join(repo).join(crate::drive::batch::DIR);
+        assert_eq!(live.here, [PathBuf::from("/w/r2/issue-2"), batch("r3"), batch("r4")]);
+        Ok(())
     }
 }

@@ -159,14 +159,12 @@ fn sh_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn build_origin_template() -> Result<PathBuf> {
-    let tpl_root = std::env::temp_dir().join(format!("drover-clean-tpl-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tpl_root));
+fn build_origin_template(tpl_root: &Path) -> Result<()> {
     let origin = tpl_root.join("origin.git");
     let seed = tpl_root.join("seed");
     std::fs::create_dir_all(&seed)?;
     sh_git(
-        &tpl_root,
+        tpl_root,
         &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
         &[],
     )?;
@@ -200,19 +198,14 @@ fn build_origin_template() -> Result<PathBuf> {
     sh_git(&seed, &["reset", "-q", "--hard", "HEAD~1"], &[])?;
     sh_git(&seed, &["commit", "-q", "--allow-empty", "-m", "unmerged work"], &[])?;
     sh_git(&seed, &["push", "-q", "origin", "HEAD:refs/heads/drover/issue-8"], &[])?;
-    Ok(origin)
+    Ok(())
 }
 
 fn fixture(root: &Path) -> Result<(PathBuf, PathBuf)> {
-    static ORIGIN_TPL: std::sync::OnceLock<std::result::Result<PathBuf, String>> = std::sync::OnceLock::new();
-    let tpl_origin = ORIGIN_TPL
-        .get_or_init(|| build_origin_template().map_err(|e| format!("{e:#}")))
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))?;
-
+    let shared = crate::tests::shared_fixture("clean-origin", include_str!("tests.rs"), build_origin_template)?;
     let origin = root.join("origin.git");
     let work = root.join("work");
-    crate::tests::copy_dir_all(tpl_origin, &origin)?;
+    crate::tests::copy_dir_all(&shared.join("origin.git"), &origin)?;
 
     let bare = work.join("demo").join("repo.git");
     std::fs::create_dir_all(work.join("demo"))?;
@@ -347,9 +340,7 @@ fn assert_dry_run(dry: &super::CleanReport, work: &Path) {
 
 #[test]
 fn clean_dry_runs_then_prunes_lanes_worktrees_and_remote_branches() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("drv-clean-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
-    std::fs::create_dir_all(&root)?;
+    let root = crate::scratch::ScratchDir::new("clean")?;
     let (origin, work) = fixture(&root)?;
     let (svc, lanes) = clean_service(&origin, &work)?;
 
@@ -390,7 +381,6 @@ fn clean_dry_runs_then_prunes_lanes_worktrees_and_remote_branches() -> Result<()
         svc.clean(None, true, WIP_STALE_DAYS, "test").is_err(),
         "no lane listing, no clean"
     );
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -405,9 +395,7 @@ fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
 
 #[test]
 fn clean_prunes_orphaned_claude_worktrees_on_apply_only() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("drv-clean-claude-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
-    std::fs::create_dir_all(&root)?;
+    let root = crate::scratch::ScratchDir::new("clean-claude")?;
     let (origin, work) = fixture(&root)?;
     let bare = work.join("demo/repo.git");
     let orphan = add_claude_worktree(&bare, "agent-orphan")?;
@@ -437,7 +425,6 @@ fn clean_prunes_orphaned_claude_worktrees_on_apply_only() -> Result<()> {
     let wt_list = sh_git(&bare, &["worktree", "list", "--porcelain"], &[])?;
     assert!(!wt_list.contains("agent-orphan") && wt_list.contains("agent-live"));
 
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -470,9 +457,7 @@ fn clean_keeps_checkouts_with_a_nested_cargo_lock_or_fresh_output() -> Result<()
 
 #[test]
 fn clean_holds_dirty_and_unpushed_claude_worktrees() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("drv-clean-claude-hold-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
-    std::fs::create_dir_all(&root)?;
+    let root = crate::scratch::ScratchDir::new("clean-claude-hold")?;
     let (origin, work) = fixture(&root)?;
     let bare = work.join("demo/repo.git");
 
@@ -509,6 +494,5 @@ fn clean_holds_dirty_and_unpushed_claude_worktrees() -> Result<()> {
     assert!(dirty_wt.exists(), "dirty subagent worktree must be kept");
     assert!(unpushed_wt.exists(), "unpushed subagent worktree must be kept");
 
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }

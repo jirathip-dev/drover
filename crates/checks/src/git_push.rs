@@ -229,25 +229,11 @@ mod tests {
     use super::*;
     use crate::host::fake::FakeHost;
     use crate::model::ProviderKind;
+    use crate::scratch::ScratchDir;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    struct Cleanup(std::path::PathBuf);
-
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
-        }
-    }
-
-    fn setup_pair() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("drover-push-test-{}-{id}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
+    fn setup_pair() -> Result<(ScratchDir, std::path::PathBuf)> {
+        let root = ScratchDir::new("push-test")?;
         let bare = root.join("origin.git");
         let work = root.join("work");
         fs::create_dir_all(&bare)?;
@@ -276,7 +262,7 @@ mod tests {
 
     #[test]
     fn scan_and_push_blocks_leaks_and_pushes_clean_commits() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig {
             provider: ProviderKind::Github,
             slug: "o/r".into(),
@@ -301,7 +287,6 @@ mod tests {
         let pushed = scan_and_push_branch(&work, &cfg, &host, 5, Some("Clean fix"), "drover/issue-5", PrStep::Open)?;
         assert!(matches!(pushed, PushOutcome::Pushed { pr: Some(_), .. }));
         assert_eq!(host.list_open_prs()?.len(), 1);
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
@@ -315,7 +300,6 @@ mod tests {
     #[test]
     fn the_scanned_commit_is_pushed_with_the_forgejo_token() -> Result<()> {
         let (root, work) = setup_pair()?;
-        let _cleanup = Cleanup(root.clone());
         commit(&work, "work.txt", "done\n")?;
         let head = git_stdout(&work, &["rev-parse", "HEAD"])?;
         let (hooks, seen) = (root.join("hooks"), root.join("seen"));
@@ -351,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_secret_in_an_earlier_commit_or_the_pr_body_is_never_published() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig::default();
         let host = FakeHost::new();
         let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
@@ -369,13 +353,12 @@ mod tests {
         assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
         assert_eq!(git_stdout(&work, &["ls-remote", "origin", "drover/issue-5"])?, "");
         assert_eq!(host.list_prs(false)?.len(), 0);
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
     #[test]
     fn a_leak_the_lane_pushed_itself_is_reported() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig::default();
         let host = FakeHost::new();
         let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
@@ -392,7 +375,6 @@ mod tests {
         git_stdout(&work, &["commit", "-m", "clean"])?;
         assert!(matches!(push()?, PushOutcome::Pushed { .. }));
         assert!(matches!(push()?, PushOutcome::NothingToPush));
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
@@ -433,13 +415,12 @@ mod tests {
         let refused = push().err().context("a person's commit was replaced")?;
         assert!(refused.to_string().contains("this checkout never had"), "{refused:#}");
         assert_eq!(on_host()?, theirs);
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
     #[test]
     fn a_pr_the_host_failed_to_create_is_opened_once_by_a_later_call() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig::default();
         let host = FakeHost::new();
         let push = || scan_and_push_branch(&work, &cfg, &host, 5, Some("Fix"), "drover/issue-5", PrStep::Open);
@@ -464,7 +445,6 @@ mod tests {
             matches!(push()?, PushOutcome::NothingToPush),
             "a closed PR stays closed"
         );
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

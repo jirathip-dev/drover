@@ -113,8 +113,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 
 #[test]
 fn worktrees_are_flagged_dirty_or_unowned() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drv-doctor-wt-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = crate::scratch::ScratchDir::new("doctor-wt")?;
     for n in [1, 2] {
         let wt = dir.join(format!("issue-{n}"));
         std::fs::create_dir_all(&wt)?;
@@ -138,7 +137,6 @@ fn worktrees_are_flagged_dirty_or_unowned() -> Result<()> {
         "no live issue: #1 #2; dirty, so clean keeps them: #2"
     );
     assert_eq!(worktree_check("demo", &dir.join("nope"), &merged).status, Status::Ok);
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 

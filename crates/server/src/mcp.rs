@@ -851,11 +851,14 @@ mod tests {
         Ok(())
     }
 
-    fn stdio_ratchet_service() -> Result<(PathBuf, Arc<GatedStdioWorktree>, Arc<DroverService>)> {
-        let root = std::env::temp_dir().join(format!("drv-mcp-stdio-ratchet-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+    fn stdio_ratchet_service() -> Result<(
+        drover_core::scratch::ScratchDir,
+        Arc<GatedStdioWorktree>,
+        Arc<DroverService>,
+    )> {
+        let root = drover_core::scratch::ScratchDir::new("mcp-stdio-ratchet")?;
         write_stdio_speed_app_recipe(&root)?;
-        let wt = Arc::new(GatedStdioWorktree::new(root.clone(), true));
+        let wt = Arc::new(GatedStdioWorktree::new(root.to_path_buf(), true));
         let host = FakeHost::new();
         let svc = Arc::new(DroverService::with_components(
             speed_app_only_config(),
@@ -891,7 +894,7 @@ mod tests {
 
     #[test]
     fn serve_stdio_waits_for_background_ratchet_worker_before_exit() -> Result<()> {
-        let (root, wt, svc) = stdio_ratchet_service()?;
+        let (_root, wt, svc) = stdio_ratchet_service()?;
         let req_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drover_jobs_run","arguments":{"repo":"demo","force":true}}}"#;
         let out = SharedBuf {
             buf: Arc::new(Mutex::new(Vec::new())),
@@ -929,15 +932,12 @@ mod tests {
             evs.iter().any(|e| e.kind == "job-speed-app"),
             "background ratchet job must finish before stdio exit: {evs:?}"
         );
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn serve_stdio_drain_times_out_when_another_process_holds_ratchet_lock() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drv-mcp-stdio-lock-timeout-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root)?;
+        let root = drover_core::scratch::ScratchDir::new("mcp-stdio-lock-timeout")?;
         let db_path = root.join("drover.db");
         let daemon_root = root.join("daemon-wt");
         let stdio_root = root.join("stdio-wt");
@@ -997,7 +997,6 @@ mod tests {
             .join()
             .map_err(|_| anyhow::anyhow!("daemon thread panicked"))??;
         assert!(svc_stdio.wait_for_ratchet_worker(Duration::from_secs(10)));
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

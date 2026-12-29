@@ -10,7 +10,7 @@ const TOKEN: &str = "ghp_SYNTHETIC_ONLY";
 const NO_VERDICT: &str = "Looked at it, ran out of time.";
 
 struct Captured {
-    root: PathBuf,
+    root: crate::scratch::ScratchDir,
     capture: PathBuf,
     bench: Bench,
 }

@@ -180,7 +180,7 @@ fn a_killed_runner_leaves_its_running_build_holding_the_slot() -> Result<()> {
         "[repo.app]\n",
         &format!(
             "work_dir=\"{dir}/work\"\n[repo.app]\nclone_url=\"{dir}/repo\"\nintegration=\"staging\"\n\
-             local_nightly=true\n\
+             local_nightly=true\nenv={{TMPDIR=\"{dir}\"}}\n\
              nightly_cmd=\"exec 0</dev/null; echo $$ > {fifo}; exec /bin/sleep 60 </dev/null\"\n",
             dir = f.0.display(),
             fifo = fifo.display(),

@@ -7,6 +7,7 @@ use crate::host::RepoHost;
 use crate::model::notes::OWNER_NOTES_KEY;
 use crate::model::IssueStage;
 use crate::push::{self, PushSubscription, PushTransport};
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::Result;
@@ -121,7 +122,7 @@ impl PushTransport for CountingPush {
 }
 
 struct GatedHarness {
-    dir: PathBuf,
+    dir: ScratchDir,
     db: PathBuf,
     svc: Arc<DroverService>,
     host: FakeHost,
@@ -689,19 +690,8 @@ fn daemon_check_does_not_advance_past_a_new_owner_ask() -> Result<()> {
     Ok(())
 }
 
-impl Drop for GatedHarness {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
-    }
-}
-
-fn temp_dir(tag: &str) -> Result<PathBuf> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("drover-issue95-{tag}-{}-{n}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+fn temp_dir(tag: &str) -> Result<ScratchDir> {
+    Ok(ScratchDir::new(&format!("issue95-{tag}"))?)
 }
 
 fn test_repo_cfg() -> RepoConfig {
@@ -945,7 +935,6 @@ fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
 
     release_tx.send(())?;
     holder.join().map_err(|_| anyhow::anyhow!("holder panicked"))??;
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -1069,7 +1058,7 @@ impl crate::shed::LaneRunner for GatedLanes {
 }
 
 struct DesignApprovalHarness {
-    dir: PathBuf,
+    _dir: ScratchDir,
     host: FakeHost,
     inner_lanes: Arc<FakeLaneRunner>,
     gated_lanes: Arc<GatedLanes>,
@@ -1105,7 +1094,7 @@ fn design_approval_harness(name: &str) -> Result<DesignApprovalHarness> {
         &host,
     ));
     Ok(DesignApprovalHarness {
-        dir,
+        _dir: dir,
         host,
         inner_lanes,
         gated_lanes,
@@ -1188,7 +1177,6 @@ fn stage_approval_answer_during_harvest_close_and_wait_is_never_dropped() -> Res
         .with_store_ro(|s| s.queue_get("demo", issue.number))??
         .ok_or_else(|| anyhow::anyhow!("missing issue"))?;
     assert_eq!(rerun.stage, IssueStage::Design);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1333,7 +1321,6 @@ fn rethink_on_merged_preserves_concurrent_child_edits_and_removals() -> Result<(
     assert!(outcome.failures.is_empty(), "{outcome:?}");
 
     assert_rethink_children_preserved(&store, children)?;
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -1417,7 +1404,7 @@ impl SpawnGate {
 }
 
 struct SpawnRaceHarness {
-    dir: PathBuf,
+    _dir: ScratchDir,
     svc: Arc<DroverService>,
     issues: Vec<u64>,
     entered_rx: Option<mpsc::Receiver<()>>,
@@ -1455,7 +1442,7 @@ impl SpawnRaceHarness {
             svc.queue_add("demo", num, "test")?;
         }
         Ok(Self {
-            dir,
+            _dir: dir,
             svc,
             issues,
             entered_rx: parts.entered_rx,
@@ -1508,7 +1495,6 @@ fn park_during_worktree_prepare_aborts_spawn_and_respects_max_in_flight() -> Res
     assert_eq!(e1.lane, None);
     assert_eq!(h.entry(i2)?.stage, IssueStage::Impl);
     assert_eq!(h.live_lanes()?, vec!["drv-demo-2-impl"]);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1531,7 +1517,6 @@ fn park_during_spawn_lane_is_rejected_and_max_in_flight_holds() -> Result<()> {
     assert_eq!(e1.lane.as_deref(), Some("drv-demo-1-impl"));
     assert_eq!(h.entry(i2)?.stage, IssueStage::Queued);
     assert_eq!(h.live_lanes()?, vec!["drv-demo-1-impl"]);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1551,7 +1536,6 @@ fn dequeue_during_spawn_lane_closes_orphan_lane_and_does_not_resurrect() -> Resu
         .recent_events(Some("demo"), 50)?
         .iter()
         .any(|e| e.kind == "spawn-impl" && e.issue == Some(i1)));
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1565,6 +1549,5 @@ fn spawn_failure_releases_claim_back_to_queued() -> Result<()> {
     assert_eq!(after.stage, IssueStage::Queued);
     assert_eq!(after.lane, None);
     assert!(h.svc.queue_set_parked("demo", i1, true, "owner")?);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }

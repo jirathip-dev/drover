@@ -620,11 +620,8 @@ pub fn wall_ms(cwd: &Path, spec: &WallSpec) -> Result<f64> {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-bench-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn temp_dir(name: &str) -> Result<crate::scratch::ScratchDir> {
+        Ok(crate::scratch::ScratchDir::new(&format!("bench-{name}"))?)
     }
 
     #[test]
@@ -707,7 +704,6 @@ mod tests {
         let fp2 = pm_install_fingerprint(&dir, PackageManager::Pnpm);
         assert_ne!(fp1, fp2);
 
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -725,7 +721,6 @@ mod tests {
             bail!("expected post-install stamp to skip second npm install")
         })?;
         assert!(!ran_second);
-        drop(std::fs::remove_dir_all(&npm_dir));
 
         let pnp_dir = temp_dir("pm-yarn-pnp")?;
         std::fs::write(pnp_dir.join("package.json"), r#"{"name":"pnp"}"#)?;
@@ -740,7 +735,6 @@ mod tests {
         })?;
         assert!(!pnp_second);
         drop(std::fs::remove_file(pm_stamp_path(&pnp_dir)));
-        drop(std::fs::remove_dir_all(&pnp_dir));
         Ok(())
     }
 
@@ -815,7 +809,6 @@ mod tests {
         );
         std::fs::write(dir.join("Cargo.lock"), "version = 4\n")?;
         assert_eq!(record(&dir)?.len(), 2, "lockfile change must re-warm deps");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -878,7 +871,6 @@ mod tests {
         assert!(stamped_ms.is_finite() && stamped_ms >= 0.0, "stamped_ms={stamped_ms}");
 
         assert!(wall_ms(&dir, &WallSpec::default()).is_err());
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 }

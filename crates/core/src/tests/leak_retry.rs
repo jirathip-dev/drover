@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-type Rig = (PathBuf, DroverService, FakeHost, Arc<FakeLaneRunner>);
+type Rig = (crate::scratch::ScratchDir, DroverService, FakeHost, Arc<FakeLaneRunner>);
 
 fn rig(tag: &str) -> Result<Rig> {
     let (tmp, seed, work, cfg) = init_git_fixture(tag)?;
@@ -99,7 +99,6 @@ fn bug_337_a_leak_the_lane_pushed_itself_goes_to_the_owner_and_a_fix_lane_not_to
     let pushed = git(&tmp.join("origin.git"), &["rev-parse", "drover/issue-1"])?;
     assert_eq!(pushed, git(&fix.cwd, &["rev-parse", "HEAD"])?);
     assert!(entry(&svc, issue)?.workflow.notes.is_empty());
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -128,7 +127,6 @@ fn bug_337_a_spike_prototype_is_scanned_and_pushed_by_drover() -> Result<()> {
         let notes = host.list_issue_comments(issue)?;
         assert_eq!(notes.iter().any(|c| c.body.contains("The leak scan found")), !clean);
         assert!(!notes.iter().any(|c| c.body.contains("SecretClient")));
-        std::fs::remove_dir_all(tmp)?;
     }
     Ok(())
 }
@@ -174,7 +172,6 @@ fn bug_337_a_retry_after_a_leak_block_is_told_what_leaked_and_to_rewrite_the_com
     assert!(entry(&svc, issue)?.workflow.notes.is_empty());
     let pushed = git(&tmp.join("origin.git"), &["rev-parse", "drover/issue-1"])?;
     assert_eq!(pushed, git(&retry.cwd, &["rev-parse", "HEAD"])?);
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -250,7 +247,6 @@ fn bug_337_the_last_fix_round_is_judged_at_the_head_drover_pushed() -> Result<()
         assert_eq!(svc.list_asks(Some("demo"), true)?.len(), 0);
         let head = git(&fix.cwd, &["rev-parse", "HEAD"])?;
         assert_eq!(entry(&svc, 1)?.head_sha, Some(head));
-        std::fs::remove_dir_all(tmp)?;
     }
     Ok(())
 }
@@ -258,7 +254,7 @@ fn bug_337_the_last_fix_round_is_judged_at_the_head_drover_pushed() -> Result<()
 #[test]
 fn bug_337_a_fix_lanes_pr_body_is_published_on_a_host_ci_repo() -> Result<()> {
     for (tag, commits) in [("fix-body", true), ("fix-body-only", false)] {
-        let ((tmp, svc, host, lanes), fix) = failed_github_pr(tag)?;
+        let ((_tmp, svc, host, lanes), fix) = failed_github_pr(tag)?;
         assert_eq!(host.get_pr(2)?.body, "Fixes #1\n\nfirst");
         if commits {
             lane_work(&fix.cwd, "second")?;
@@ -272,7 +268,6 @@ fn bug_337_a_fix_lanes_pr_body_is_published_on_a_host_ci_repo() -> Result<()> {
         assert_eq!(host.get_pr(2)?.body, "Fixes #1\n\nsecond");
         assert_eq!(host.with_state(|s| s.pr_edits.len())?, 1);
         assert!(!lane_body(&fix.cwd).exists(), "a published file is spent");
-        std::fs::remove_dir_all(tmp)?;
     }
     Ok(())
 }
