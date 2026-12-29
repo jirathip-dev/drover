@@ -2,6 +2,7 @@ pub mod bugs;
 pub mod check;
 pub mod evidence;
 pub mod file;
+pub mod fixed_bugs;
 pub mod invariants;
 pub mod job;
 pub mod lab;

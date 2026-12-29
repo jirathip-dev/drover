@@ -384,6 +384,28 @@ fn git_worktree_manager_reads_the_real_checkout_and_compares_heads_with_integrat
     assert_eq!(wm.law_list_change("demo", &cfg, &head)?, None);
     let added = wm.law_list_change("demo", &cfg, &law)?.map(|change| change.added);
     assert_eq!(added, Some(strings(&["L1"])));
+    let private = crate::config::RepoConfig {
+        private_names: strings(&["L1"]),
+        ..cfg.clone()
+    };
+    let shown = wm.law_list_change("demo", &private, &law)?.map(|change| change.diff);
+    assert_eq!(
+        shown,
+        Some(private.scrub("+ L1")),
+        "the owner's question holds no private name"
+    );
+    let secret = crate::config::RepoConfig {
+        env: [("LINK".to_string(), "about-L1".to_string())].into(),
+        ..cfg.clone()
+    };
+    let link = format!("{gates}/link.toml");
+    let named = push_change(&seed, "law-link", &base, &link, "about = \"see about-L1\"\n[law]\n")?;
+    let shown = wm.law_list_change("demo", &secret, &named)?.map(|change| change.diff);
+    assert_eq!(
+        shown.as_deref(),
+        Some("+ see ***"),
+        "and no value of the repo's environment"
+    );
 
     assert!(wm.batch_tree().is_some());
     let limit = crate::worktree::Bounds::within(Some(std::time::Duration::from_secs(60)));

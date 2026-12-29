@@ -3,6 +3,7 @@ use crate::db::Store;
 use crate::drive::WorktreeManager;
 use crate::host::fake::FakeHost;
 use crate::model::{IssueStage, QueueEntry, WorkflowState};
+use crate::process::{last_words, Ends};
 use crate::ratchet::recipe::package_has_script;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
@@ -19,6 +20,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_STATUS_ITERS: u32 = 50;
 /// Default idle drive pass benchmark iterations.
 pub const DEFAULT_IDLE_PASSES: u32 = 10;
+const SAID: Ends = Ends {
+    lines: 20,
+    chars: 1_500,
+};
 
 struct BenchWorktree;
 
@@ -171,19 +176,6 @@ pub(crate) fn parse_time_l_max_rss_bytes(stderr: &str) -> Option<f64> {
     None
 }
 
-fn stderr_tail(bytes: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(bytes);
-    stderr
-        .lines()
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(crate) fn measure_child_peak_rss_mib(exe: &Path, args: &[&str]) -> Result<f64> {
     let out = Command::new("/usr/bin/time")
         .arg("-l")
@@ -199,7 +191,7 @@ pub(crate) fn measure_child_peak_rss_mib(exe: &Path, args: &[&str]) -> Result<f6
             "peak RSS child `{}` failed ({}): {}",
             exe.display(),
             out.status,
-            stderr_tail(&out.stderr)
+            last_words(&out, SAID, str::to_owned)
         );
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -488,12 +480,16 @@ fn run_checked(cwd: &Path, program: &str, args: &[&str], label: &str) -> Result<
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .with_context(|| format!("starting {label}"))?;
     if !out.status.success() {
-        bail!("{label} failed ({}): {}", out.status, stderr_tail(&out.stderr));
+        bail!(
+            "{label} failed ({}): {}",
+            out.status,
+            last_words(&out, SAID, str::to_owned)
+        );
     }
     Ok(())
 }
@@ -828,11 +824,13 @@ mod tests {
         let err = wall_ms(
             &dir,
             &WallSpec {
-                cmd: vec!["false".into()],
+                cmd: ["sh", "-c", "echo 'test a ... FAILED'; echo 1 failed >&2; exit 1"]
+                    .map(String::from)
+                    .into(),
                 ..WallSpec::default()
             },
         );
-        assert!(err.is_err());
+        assert!(err.is_err_and(|e| e.to_string().ends_with("(exit status: 1): 1 failed\ntest a ... FAILED")));
 
         std::fs::write(
             dir.join("package.json"),

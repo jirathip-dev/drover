@@ -13,7 +13,7 @@ use crate::git::{git_with_auth, git_with_stdin};
 use crate::jobs::job_worktree_dir;
 use crate::model::is_forbidden_head_branch;
 use crate::process::running::{Running, Unsettled, RECORD};
-use crate::process::Stopped;
+use crate::process::{login_shell, Stopped, LOGIN};
 use anyhow::{ensure, Context, Result};
 pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub use bounds::Bounds;
@@ -464,12 +464,6 @@ pub fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Resul
     Ok((code == Some(0), stdout, cfg.scrub(&tail)))
 }
 
-const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
-
-fn check_script(check_cmd: &str) -> String {
-    format!("if [ -n \"${CHECK_PATH_ENV}\" ]; then PATH=\"${CHECK_PATH_ENV}:$PATH\"; export PATH; fi\n{check_cmd}")
-}
-
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines. The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
 pub fn run_check_command(cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
     run_check_command_leased(cwd, check_cmd, env, None, &Bounds::default())
@@ -508,19 +502,14 @@ fn run_shell_command(
     lease: Option<&std::fs::File>,
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String, String)> {
-    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
-    let (stdin, mut script) = crate::heavy::commands::leased_shell(&format!("{RECORD}exec sh -lc \"$1\""), lease)?;
+    let (stdin, mut script) = crate::heavy::commands::leased_shell(&format!("{RECORD}{LOGIN}"), lease)?;
     let held = bounds.hold.map(std::fs::File::try_clone).transpose()?;
     if held.is_some() {
         script = format!("exec {HOLD_FD}<&2 2>&1\n{script}");
     }
     let running = Running::begin(cwd)?;
-    let mut sh = Command::new("sh");
-    sh.args(["-c", &script, "sh", &check_script(cmd)])
-        .envs(env)
-        .envs(path.map(|p| (CHECK_PATH_ENV, p)))
-        .envs(running.envs())
-        .current_dir(cwd);
+    let mut sh = login_shell(&script, cmd, env);
+    sh.envs(running.envs()).current_dir(cwd);
     let limit = bounds.limit.unwrap_or(Duration::MAX.into());
     let out = crate::process::run_holding(&mut sh, limit, stdin, held, bounds.stop.unwrap_or(&|| false))
         .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
@@ -638,7 +627,7 @@ pub(crate) fn law_list_change(
     );
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let tip = format!("refs/remotes/origin/{}", cfg.integration);
-    crate::ratchet::lab::law_change_between(&bare, &tip, head)
+    crate::ratchet::lab::law_change_between(&bare, &tip, head, cfg)
 }
 
 fn numstat_lines(line: &str) -> usize {

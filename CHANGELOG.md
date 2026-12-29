@@ -186,6 +186,22 @@ All notable changes to this project are documented here. The format follows
 - On Anvil, a check with a state Drover does not know, such as `cancelled`, `timed_out` or `skipped`, or with no state,
   now counts as failed and starts a fix round. Before, the PR waited for it without end. `queued` and `in_progress` count
   as running. The states that Drover and Anvil write themselves mean what they did (#204).
+- A failed ratchet measurement says why: the end of its command's stderr and stdout follows the exit status, at most 45
+  lines and 3,500 characters each. `drover bench wall` shows the output of the failed build or test the same way. Private
+  names and the values under `[repo.<name>.env]` are masked before anything is cut off (#150).
+- Ratchet measurements run in the shell of the repo's check: a login shell with the check's `PATH` and the variables of
+  `[repo.<name>.env]`. Before, a repo could pass its check and fail its measurement for want of a tool (#150).
+- The PR of a ratchet job needs a better value of that job. A better value of another job no longer hides a flat PR from
+  `RATCHET_FLAT` (#150).
+- A ratchet job that skips again for the same reason after a run shows its skip line again (#150).
+- A new commit on a PR whose law-list question is still open waits for that question, and does not go on as if nobody was
+  asked (#150).
+- A failed ratchet measurement of a PR check says which side failed, `base` or `head`, with the short commit. If it
+  fails only at the base and works with the PR, the PR passes and the output of its check ends with a note. See
+  [the ratchet check part](docs/ratchet.md#the-ratchet-check-part) (#210).
+- Tests linked to bugs that were fixed before the repo came to Drover count in `bug-tests`. On its next pass over a repo,
+  Drover saves once which issues with the label `bug` or `repro` are closed on the host. The list never changes after
+  that, and an outage of the host does not lower the count. See [recipes](docs/ratchet.md#recipes) (#273).
 - A mirror that keeps failing now asks the owner once, with the branch, the host, the time of the first failure and the
   reason. The ask opens after three failed pushes over at least an hour, or at once when the leak scan refuses a push,
   and closes by itself after a successful push. For a refused push it names the commit and the `anvil mirror` command

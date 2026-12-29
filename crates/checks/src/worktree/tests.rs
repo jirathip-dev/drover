@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 mod bare;
 mod checkout;
 mod leases;
+mod measure;
 mod merge;
 mod resolve;
 

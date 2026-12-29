@@ -24,6 +24,7 @@ pub use features::{amend, bundle, rethink, spike};
 #[cfg(test)]
 mod tests {
     mod decisions;
+    mod old_bugs;
     mod private_spike;
     mod workflow;
 }

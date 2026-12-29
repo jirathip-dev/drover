@@ -1,4 +1,5 @@
 use super::{drover_exe, GitLab, ShellRunner};
+use crate::config::RepoConfig;
 use crate::ratchet::bugs::{count_mutant_survivors, rust_mutants_baseline, scan_bugs};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::{gates_dir, scan_invariants};
@@ -76,6 +77,14 @@ fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Re
     assert_eq!(change.added, ["L2: new law"]);
     assert!(change.removed.is_empty(), "{:?}", change.removed);
     assert!(change.diff.contains("+ L2: new law"), "{}", change.diff);
+    let cfg = RepoConfig {
+        private_names: vec!["new law".into()],
+        ..RepoConfig::default()
+    };
+    let masked = lab.for_repo(&cfg).law_list_change()?.context("no law list change")?;
+    assert_eq!(masked.head_digest, change.head_digest);
+    assert_eq!(masked.diff, cfg.scrub("+ L2: new law"));
+    assert!(!masked.diff.contains("new law"));
     assert_eq!(scan_bugs(&head, Some(Lang::Rust), None)?.count, 2);
     assert_eq!(count_mutant_survivors(&head)?.survivors, 1);
     let inv = scan_invariants(&head, Some(Lang::Rust))?;

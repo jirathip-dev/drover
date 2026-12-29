@@ -245,8 +245,8 @@ pub(super) fn finishes(entry: &QueueEntry, head: &str, base: &str, body: &str) -
 }
 
 fn with_ratchet(outcome: &Outcome, tail: String) -> (bool, String) {
-    if outcome.ran && !outcome.ok() {
-        (false, format!("{tail}\n{}", outcome.report()))
+    if outcome.ran && outcome.has_news() {
+        (outcome.ok(), format!("{tail}\n{}", outcome.report()))
     } else {
         (true, tail)
     }

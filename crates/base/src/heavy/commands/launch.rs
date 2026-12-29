@@ -92,6 +92,11 @@ impl RepoConfig {
     }
 }
 
+/// Whether this process runs in a lane whose `PATH` starts with the heavy command wrappers. A command it starts must keep that `PATH`.
+pub fn wraps_tools() -> bool {
+    env::var_os(BIN).is_some()
+}
+
 impl Permit {
     pub fn lease(&self) -> &std::fs::File {
         &self.lease

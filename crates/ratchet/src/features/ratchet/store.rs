@@ -1,3 +1,4 @@
+use super::fixed_bugs::IMPORTED;
 use super::link::{self, Idea, Ideas};
 use super::recipe::Better;
 use super::share::Share;
@@ -8,7 +9,6 @@ use crate::model::EventRecord;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 
 pub const SEEDED: &str = "ratchet-seeded";
 pub const MOVED: &str = "ratchet-moved";
@@ -17,6 +17,8 @@ pub const RUN: &str = "ratchet-run";
 pub const ROW: &str = "ratchet-row";
 pub(crate) const FILED: &str = "ratchet-filed";
 pub(crate) const SLICE: &str = "ratchet-slice";
+
+pub use super::fixed_bugs::fixed_bug_issues;
 
 pub(crate) const LAW_CHANGE: &str = "law-list-change";
 pub(crate) const LAW_DECISION: &str = "law-list-decision";
@@ -197,12 +199,7 @@ pub(crate) fn last_job_issue(store: &Store, repo: &str, job: &str) -> Result<Opt
 }
 
 pub(crate) fn record_skip(store: &Store, repo: &str, job: &str, why: &str, actor: &str) -> Result<bool> {
-    let last = store
-        .events_of_kinds(repo, &[JOB_SKIPPED])?
-        .into_iter()
-        .rev()
-        .find(|e| s(&e.data, "job") == job);
-    if last.is_some_and(|e| s(&e.data, "why") == why) {
+    if skip_reason(store, repo, job)?.as_deref() == Some(why) {
         return Ok(false);
     }
     store.append_event(repo, None, JOB_SKIPPED, actor, &json!({"job": job, "why": why}))?;
@@ -247,12 +244,14 @@ pub(crate) fn rows_at(
     base_sha: Option<&str>,
 ) -> Result<Vec<RowAt>> {
     let mut out: Vec<RowAt> = Vec::new();
-    for e in store
-        .events_of_kinds(repo, &[ROW])?
-        .into_iter()
-        .filter(|e| e.issue == Some(issue))
-    {
-        if s(&e.data, "head_sha") != head_sha || base_sha.is_some_and(|b| s(&e.data, "base_sha") != b) {
+    for e in store.events_of_kinds(repo, &[ROW, IMPORTED])? {
+        if e.kind == IMPORTED {
+            out.retain(|r| r.row.job != "bug-tests");
+        }
+        if e.issue != Some(issue)
+            || s(&e.data, "head_sha") != head_sha
+            || base_sha.is_some_and(|b| s(&e.data, "base_sha") != b)
+        {
             continue;
         }
         let Ok(row) = serde_json::from_value::<Row>(e.data.clone()) else {
@@ -415,45 +414,6 @@ pub fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &str) -> 
                 && super::invariants::extract_ask_digest(&a.question).as_deref() == Some(digest)
         })
         .map(|a| a.id))
-}
-
-fn event_marks_bug(e: &EventRecord) -> bool {
-    let has_bug_label = e.data.get("labels").and_then(Value::as_array).is_some_and(|arr| {
-        arr.iter().filter_map(Value::as_str).any(|label| {
-            crate::config::labels::BUG_LABELS
-                .iter()
-                .any(|b| label.eq_ignore_ascii_case(b))
-        })
-    });
-    let is_repro = e.data.get("repro").and_then(Value::as_bool) == Some(true)
-        || e.data
-            .get("playbook")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.eq_ignore_ascii_case("repro"));
-    let is_counterexample = e.kind == FILED && s(&e.data, "kind") == "counterexample";
-    has_bug_label || is_repro || is_counterexample
-}
-
-pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
-    let mut merged = BTreeSet::new();
-    let mut bugs = BTreeSet::new();
-    for e in events {
-        let Some(issue) = e.issue else { continue };
-        if e.kind == "merged" || e.kind == crate::model::events::BUNDLE_CLOSED_EVENT {
-            merged.insert(issue);
-        }
-        if event_marks_bug(e) {
-            bugs.insert(issue);
-        }
-    }
-    merged.intersection(&bugs).copied().collect()
-}
-
-pub fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
-    Ok(fixed_bug_issues_in(&store.events_of_kinds(
-        repo,
-        &["merged", crate::model::events::BUNDLE_CLOSED_EVENT, "queued", FILED],
-    )?))
 }
 
 fn ideas_in(events: &[EventRecord]) -> Ideas {
@@ -745,14 +705,17 @@ mod tests {
     #[test]
     fn job_skipped_logs_once_per_changed_reason() -> Result<()> {
         let store = Store::open_memory()?;
-        assert!(record_skip(&store, "demo", "speed-app", "no recipe for rust", "t")?);
-        assert!(!record_skip(&store, "demo", "speed-app", "no recipe for rust", "t")?);
-        assert!(record_skip(&store, "demo", "shrink", "no recipe for rust", "t")?);
-        assert!(record_skip(&store, "demo", "speed-app", "no recipe for rust, ts", "t")?);
-        assert_eq!(
-            skip_reason(&store, "demo", "speed-app")?.as_deref(),
-            Some("no recipe for rust, ts")
-        );
+        let skip = |job, why| record_skip(&store, "demo", job, why, "t");
+        assert!(skip("speed-app", "no recipe for rust")?);
+        assert!(!skip("speed-app", "no recipe for rust")?);
+        assert!(skip("shrink", "no recipe for rust")?);
+        assert!(skip("speed-app", "no recipe for rust, ts")?);
+        let reason = || skip_reason(&store, "demo", "speed-app");
+        assert_eq!(reason()?.as_deref(), Some("no recipe for rust, ts"));
+        record_job_issue(&store, "demo", "speed-app", 5, None, "t")?;
+        assert_eq!(reason()?, None);
+        assert!(skip("speed-app", "no recipe for rust, ts")?);
+        assert_eq!(reason()?.as_deref(), Some("no recipe for rust, ts"));
         Ok(())
     }
 }

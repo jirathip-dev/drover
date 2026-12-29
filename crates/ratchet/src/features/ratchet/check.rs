@@ -8,14 +8,17 @@ use super::verdict::{judge, Refusal};
 use crate::db::Store;
 use crate::db::StoreAccess;
 use crate::model::{notes::short_digest, AloneCode, ChecksAlone};
-use crate::process::unless_stopped;
 use anyhow::Result;
 use std::cell::Cell;
+
+mod not_compared;
+pub use not_compared::NotCompared;
 
 /// A PR's base and head trees: what the part measures with. Tests use a fake.
 pub trait Lab {
     fn base_sha(&mut self) -> Result<String>;
     fn host(&self) -> String;
+    fn mask(&self, text: &str) -> String;
     fn resolve(&mut self, job: &str) -> Result<Resolved>;
     fn changed_files(&mut self) -> Result<Vec<String>>;
     fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)>;
@@ -45,9 +48,10 @@ pub struct Outcome {
     pub refusals: Vec<Refusal>,
     /// Measurements that failed: they fail the part too.
     pub errors: Vec<String>,
+    pub not_compared: Vec<NotCompared>,
     /// `[law]` gate list change at this head, when any `[law]` gate was added or reworded.
     pub law_change: Option<LawListChange>,
-    /// True when `law_change` has neither an approval/rejection nor an already-open owner ask for its digest.
+    /// True when the owner has not approved or rejected `law_change` yet, even if the ask for its digest is already open.
     pub needs_law_ask: bool,
 }
 
@@ -81,6 +85,7 @@ impl Outcome {
                 row.job, row.metric, row.base, row.head, row.unit, row.band_pct, row.runs
             )
         }));
+        lines.extend(self.notes());
         lines.join("\n")
     }
 }
@@ -206,10 +211,10 @@ fn measure_rows(
                 store.with(|s| store::record_row(s, pr.repo, pr.issue, &at, actor))?;
                 out.rows.push(at);
             }
-            Err(e) => out.errors.push(format!("{j} {}: {:#}", m.name, unless_stopped(e)?)),
+            Err(e) => out.missed(j, &m.name, e)?,
         }
     }
-    Ok(())
+    out.record_notes(store, pr, &|text| lab.mask(text), actor)
 }
 
 fn no_baseline(job: &str, playbook: Option<&str>, out: &Outcome, head_sha: &str) -> Option<Refusal> {
@@ -235,19 +240,13 @@ fn assess_law_change(store: StoreAccess<'_>, pr: &Pr<'_>, lab: &mut dyn Lab, out
             return Ok(());
         }
     };
-    let (approval, open_ask) = store.with(|s| {
-        Ok((
-            store::law_approval(s, pr.repo, pr.issue, &change.head_digest)?,
-            store::has_open_law_ask(s, pr.repo, pr.issue, &change.head_digest)?,
-        ))
-    })?;
-    match approval {
+    match store.with(|s| store::law_approval(s, pr.repo, pr.issue, &change.head_digest))? {
         LawApproval::Approved => {}
         LawApproval::Rejected(note) => out.refusals.push(Refusal::OwnerApprove(format!(
             "owner rejected the `[law]` gate list change (digest {}): {note}",
             short_digest(&change.head_digest)
         ))),
-        LawApproval::None => out.needs_law_ask = open_ask.is_none(),
+        LawApproval::None => out.needs_law_ask = true,
     }
     out.law_change = Some(change);
     Ok(())
@@ -337,7 +336,7 @@ pub fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Resu
                 base_sha: base.to_string(),
                 host: lab.host(),
             }),
-            Err(e) => out.errors.push(format!("{j} {}: {:#}", m.name, unless_stopped(e)?)),
+            Err(e) => out.missed(j, &m.name, e)?,
         }
     }
     let rows: Vec<_> = out.rows.iter().map(|r| r.row.clone()).collect();
@@ -399,6 +398,7 @@ pub fn run_with_access(
         out.refusals
             .extend(no_baseline(j, playbook.as_deref(), &out, pr.head_sha));
     }
+    out.ask_no_proof(job.as_ref().map(|(j, _)| j.as_str()));
     Ok(out)
 }
 

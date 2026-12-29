@@ -1,6 +1,7 @@
-use super::GitLab;
+use super::{head_sha, GitLab, ShellRunner};
 use crate::process::{go_on, is_timeout};
 use crate::ratchet::check::Lab;
+use crate::ratchet::measure::{Limits, Side};
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -31,6 +32,26 @@ impl GitLab {
         Ok(dir)
     }
 
+    pub(super) fn both_sides<T>(
+        &mut self,
+        measured: impl FnOnce(&ShellRunner, Side<'_>, Side<'_>, Limits<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let dir = self.base_checkout()?;
+        let (base, head) = (self.base_sha()?, head_sha(&self.head));
+        let deadline = self.deadline;
+        let limits = Limits {
+            max_secs: self.max_secs,
+            left_secs: &move || deadline.saturating_duration_since(Instant::now()).as_secs(),
+        };
+        let side = |at, dir, sha| Side { at, dir, sha };
+        measured(
+            &self.runner,
+            side("base", &dir, &base),
+            side("head", &self.head, &head),
+            limits,
+        )
+    }
+
     fn git_in_time(&self, dir: &Path, args: &[&str]) -> Result<()> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         let stop = self.runner.stop.as_deref().unwrap_or(&|| false);
@@ -38,7 +59,7 @@ impl GitLab {
             if is_timeout(&e) {
                 anyhow!("checking out the PR's base: the ratchet part ran out of time (`ratchet_check_max_minutes`)")
             } else {
-                e
+                e.context("checking out the PR's base")
             }
         })
     }

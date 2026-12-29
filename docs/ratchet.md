@@ -50,6 +50,11 @@ Each run:
 when that is less than its budget, and past it the part fails naming the key. A measure's leftover children are
 killed when it exits.
 
+A measure command runs like the repo's check: in a login shell (`sh -lc`), with the check's `PATH` first and the
+variables of `[repo.<name>.env]`. When it fails, the error has its exit status and the end of its stderr and stdout, at
+most 45 lines and 3,500 characters of each. Private names and the values of those variables show as `***`. A value of
+fewer than four characters, such as `1`, is masked only where it stands as `NAME=value`.
+
 ## Recipes
 
 `.drover/ratchet/<job>.toml` in the repo is used whole. Without it, drover's built-ins for each detected language
@@ -74,6 +79,13 @@ paths = []
 budget_secs = 300
 ```
 
+Built-in `bug-tests` recipes count the tests and simulation seeds that are linked to a fixed bug, `bug_<n>_…` or
+`bug-<n>.toml`. Bug `n` is fixed when Drover merged it as a `bug` or `repro` issue, or when the host listed it as closed
+with one of these labels on Drover's first pass over the repo. That pass also comes for a repo that was set up before
+this list existed. The list is saved once as a `bugs-imported` event and never read again, so nobody can add a number to
+it later by closing or labelling an issue. When the host does not answer, nothing is lost: Drover records
+`bugs-import-failed` and asks again after an hour.
+
 A bad recipe fails at load, naming the file and metric: `runs < 5` with `noise_pct > 0`, `guard = "pr"` without
 `paths`, a duplicate name, or a `{` placeholder other than `{drover}` (drover substitutes `{drover}` safely for its
 shell quote context, whether written unquoted, single-quoted, or double-quoted).
@@ -86,6 +98,15 @@ PR's merge base beside the head (`<worktree>-ratchet-base`), reads each recipe *
 the recipe it is judged by), and runs each metric `runs` times interleaved, base then head. Each metric's medians
 and band (`max(noise_pct, base IQR / median)`) are a `ratchet-row` event; a rerun at the same trees reuses it.
 
+A measurement that fails makes the check red. The error names the side that failed and its short commit, such as
+`bugs at base (1a2b3c4): …`.
+
+If it fails at the base, Drover still does all its runs at the head. If they work, the change is not at fault: the PR
+passes, the output of the check ends with `ratchet note, not a failure: …`, and a `ratchet-not-compared` event names the
+metric. For a batch, the `notes` of its `batch-checks-pass` event say the same. There is no row, so nothing is credited
+and no held value moves. A PR of that metric's job then gets no `NO_BASELINE`, and `RATCHET_FLAT` only for a wrong
+`Idea:` link. If the head fails too, the check is red.
+
 In a [batch](configuration.md#batches-of-reviewed-pull-requests), `guard = "pr"` metrics are measured for each PR at its
 own head and again on the combined commit. A PR of a ratchet job, or one that names an idea, never joins a batch.
 
@@ -94,7 +115,7 @@ A refusal makes the check red, so it comes back as an ordinary fix round with th
 | Refusal | When |
 |---|---|
 | `RATCHET_WORSE` | a metric is past its band in the wrong direction (any PR the part runs on) |
-| `RATCHET_FLAT` | a ratchet job's PR moved no metric past its band and names no idea, or names one that isn't a filed idea of this repo |
+| `RATCHET_FLAT` | a ratchet job's PR moved no metric of that job past its band and names no idea, or names one that isn't a filed idea of this repo |
 | `RATCHET_AIM` | a ratchet job's PR has no valid `Whole goal:` line (below) |
 | `RATCHET_LANE` | `drover ratchet file` called from a non-ratchet or closed issue, or with a kind that job may not file (`removal` is `shrink`-only; `counterexample` is `bug-tests`/`invariants`-only) |
 | `NO_BASELINE` | a `playbook = "perf"` job's PR has no ratchet row at its head |
@@ -110,7 +131,7 @@ keeps the original list of contributing merges available to the weekly run. An `
 
 When any PR adds or rewords a `[law]` gate's `about` line in `.gatekeeper/gates/*.toml`, drover computes the sha256
 digest of the sorted `about` lines and opens one `law-list` owner ask (`[approve]` / `[reject]`) showing the diff.
-Approval is keyed by digest: further commits keeping the same law list do not open another card, rewording opens a
+Approval is keyed by digest: further commits keeping the same law list wait for the same card, rewording opens a
 new card, and rejection marks the head failed so the lane comes back for a fix round. Deleting a `[law]` gate is
 refused directly by `RATCHET_WORSE` on the `laws` metric.
 

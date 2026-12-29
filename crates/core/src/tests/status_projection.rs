@@ -488,6 +488,7 @@ fn noop_open_prs_cache_refresh_preserves_projection() -> Result<()> {
     store.queue_upsert(&make_entry("alpha", 1, IssueStage::Merged))?;
 
     let svc = projection_service_on(make_config(&["alpha"]), store, &host);
+    svc.drive_now(Some("alpha"), "bot")?;
 
     let s1 = svc.status()?;
     assert_eq!(svc.status_projection_rebuilds(), 1);

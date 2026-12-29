@@ -54,6 +54,7 @@ pub struct FakeState {
     pub fail_create_issue: BTreeSet<String>,
     pub fail_issue_title: Option<String>,
     pub fail_list_prs: bool,
+    pub fail_list_issues: bool,
     pub fail_edit_issue: BTreeSet<u64>,
     pub fail_update_pr: BTreeSet<u64>,
     pub busy_update_pr: u32,
@@ -129,12 +130,15 @@ impl RepoHost for FakeHost {
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         self.with_state(|s| {
-            s.issues
+            if s.fail_list_issues {
+                return Err(anyhow!("host unavailable listing issues"));
+            }
+            Ok(s.issues
                 .values()
                 .filter(|i| !open_only || i.state == "open")
                 .cloned()
-                .collect()
-        })
+                .collect())
+        })?
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {

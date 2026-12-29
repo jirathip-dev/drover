@@ -66,6 +66,13 @@ pub struct LawListChange {
     pub diff: String,
 }
 
+impl LawListChange {
+    pub(crate) fn shown(mut self, mask: impl FnOnce(&str) -> String) -> Self {
+        self.diff = mask(&self.diff);
+        self
+    }
+}
+
 pub(crate) fn parse_law_gate(name: &str, path: &str, text: &str) -> Option<LawGate> {
     let val: toml::Value = toml::from_str(text).ok()?;
     let law_tbl = val.get("law")?.as_table()?;
@@ -306,6 +313,9 @@ pub fn handle_check_law_change(
         let question = law_ask_question(part.repo, part.issue, change);
         let options = vec![LAW_APPROVE_OPTION.to_string(), LAW_REJECT_OPTION.to_string()];
         let ask = store.with(|s| {
+            if store::law_approval(s, part.repo, part.issue, &change.head_digest)? != LawApproval::None {
+                return Ok((None, None));
+            }
             if let Some(existing) = store::has_open_law_ask(s, part.repo, part.issue, &change.head_digest)? {
                 return Ok((None, Some(existing)));
             }
@@ -461,6 +471,8 @@ pub fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str)
     }
 }
 
+#[cfg(test)]
+mod ask_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

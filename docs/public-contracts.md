@@ -445,6 +445,10 @@ Default: none, so the part applies its rules to no measured rows.
   leaves less waiting for the next, so together they end after at most twice the limit.
 - `run_last_lines` is for a program whose output only explains its exit code. Its stdout is discarded and its stderr is
   read to the end, but no more than the last `keep` bytes stay in memory. A line whose start was dropped is dropped whole.
+- `run_group_stdout_until` returns all of stdout and, of stderr, only the whole lines in its last `keep` bytes.
+- `last_words` is the end of a failed command's stderr and stdout for an error text. Its `mask` gets each stream whole,
+  so a cut never leaves half of a value that the mask would have found.
+- `login_shell` is the shell of a repo's check and of a ratchet measure. Its `outer` script must end with `LOGIN`.
 - `call_until` runs `work` on a thread of its own and stops waiting for it at a stop or at the time limit. A thread cannot
   be ended from outside: work given up on goes on until it ends by itself, and its result is dropped. Such work must
   only read and hold no lock.
@@ -979,13 +983,22 @@ On macOS, `inner_exe` (the current `drover` binary) is required so `bench idle-p
 **`scan_bugs`**
 
 Scan `root` for linked bug tests (`bug_<n>_*`) and simulation seeds (`bug-<n>.toml`).
-When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs` (merged `--repro`
-or `bug`-labelled issues from drover's event log) are counted.
+When `fixed_bugs` is `Some`, only tests/seeds whose bug number is in `fixed_bugs` (`fixed_bugs::fixed_bug_issues`) are
+counted.
+
+## [`crates/ratchet/src/features/ratchet/fixed_bugs.rs`](../crates/ratchet/src/features/ratchet/fixed_bugs.rs)
+
+- `fixed_bug_issues` — the issues Drover merged that were queued `--repro`, filed as a counterexample or labelled `bug` or
+  `repro`, together with the first `bugs-imported` event of the repo. Later `bugs-imported` events do not count.
+- `import_closed` — saves that event: the numbers of the closed issues with one of these labels on the host. Every pass
+  over a repo that is not paused calls it, and it asks the host only while there is no such event. A host error becomes a
+  `bugs-import-failed` event, never an error of the pass, and the next try is an hour later.
 
 ## [`crates/ratchet/src/features/ratchet/check.rs`](../crates/ratchet/src/features/ratchet/check.rs)
 
 - A `Stopped` measurement ends the part with that error. No later metric or built-in scanner starts. Any
-  other failed measurement is listed in `Outcome::errors`, and the part goes on.
+  other failed measurement is listed in `Outcome::errors`, and the part goes on. That line names the side and its short
+  commit, `base (1a2b3c4)` or `head (5d6e7f8)`.
 - The built-in scanners `{drover} ratchet bugs` and `{drover} ratchet invariants` run inside Drover through `call_until`,
   so a stop and the metric's budget also end the wait for a scan that is already reading.
 - A stop also ends the Git commands that check out the base, with the hooks and filters they run. These commands count
@@ -1005,6 +1018,12 @@ or `bug`-labelled issues from drover's event log) are counted.
   it never passes a batch on the wrong base.
 
 - `Lab::law_list_change` — Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
+
+## [`crates/ratchet/src/features/ratchet/lab/shell.rs`](../crates/ratchet/src/features/ratchet/lab/shell.rs)
+
+- `ShellRunner::for_repo` gives a measure the environment of the repo's check. Without it a measure gets Drover's own.
+- No error of a `ShellRunner` holds a private name or a value of that environment: the command, its output and a last line
+  that is no number go through `Runner::mask` first. Values are masked line by line, the longest first.
 
 ## [`crates/ratchet/src/features/ratchet/recipe.rs`](../crates/ratchet/src/features/ratchet/recipe.rs)
 

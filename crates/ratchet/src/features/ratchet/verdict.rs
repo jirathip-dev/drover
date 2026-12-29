@@ -143,7 +143,8 @@ pub(crate) fn judge(rows: &[Row], job: Option<&str>, link: &Result<bool, BadLink
         .cloned()
         .map(Refusal::Worse)
         .collect();
-    let any_better = rows.iter().any(|r| verdict(r) == Verdict::Better);
+    let of_job = |r: &&Row| job.is_some_and(|job| r.job == job);
+    let any_better = rows.iter().filter(of_job).any(|r| verdict(r) == Verdict::Better);
     let outcome = drover_laws::ratchet::judge_summary(drover_laws::ratchet::JudgeInput {
         has_worse: !worse_rows.is_empty(),
         any_better,
@@ -158,7 +159,7 @@ pub(crate) fn judge(rows: &[Row], job: Option<&str>, link: &Result<bool, BadLink
         if let Some(job) = job {
             out.push(Refusal::Flat {
                 job: job.to_string(),
-                rows: rows.iter().filter(|r| r.job == job).cloned().collect(),
+                rows: rows.iter().filter(of_job).cloned().collect(),
                 link: link.clone().err(),
             });
         }
@@ -243,6 +244,12 @@ mod tests {
             judge(&[row(100.0, 50.0, 3.0, Better::Lower)], Some("speed-app"), &Ok(false)),
             vec![]
         );
+        let other_job = Row {
+            job: "invariants".into(),
+            ..row(3.0, 4.0, 0.0, Better::Higher)
+        };
+        let refused = judge(&[flat, other_job], Some("speed-app"), &Ok(false));
+        assert_eq!(refused.first().map(Refusal::code), Some("RATCHET_FLAT"), "{refused:?}");
         let worse = judge(&[row(100.0, 150.0, 3.0, Better::Lower)], Some("speed-app"), &Ok(true));
         assert_eq!(worse.iter().map(Refusal::code).collect::<Vec<_>>(), ["RATCHET_WORSE"]);
     }

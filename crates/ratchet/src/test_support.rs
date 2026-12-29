@@ -1,8 +1,9 @@
 use crate::config::{Config, RepoConfig};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
+use crate::ratchet::measure::BaseOnly;
 use crate::ratchet::recipe::{parse, Metric, Resolved};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
 pub struct FakeLab {
@@ -10,7 +11,7 @@ pub struct FakeLab {
     pub values: BTreeMap<String, (f64, f64)>,
     pub changed: Vec<String>,
     pub measured: Vec<String>,
-    /// Doors that fail: `"base"`, `"changed"`, and `"stopped"` for a stop during any measurement.
+    /// Doors that fail: `"base"`, `"changed"`, `"before"` for a measure that fails at the base only, `"both"`, and `"stopped"` for a stop during any measurement.
     pub broken: Vec<&'static str>,
     pub law_change: Option<LawListChange>,
 }
@@ -37,6 +38,9 @@ impl Lab for FakeLab {
     fn host(&self) -> String {
         "mini".into()
     }
+    fn mask(&self, text: &str) -> String {
+        text.replace("before", "***")
+    }
     fn resolve(&mut self, job: &str) -> Result<Resolved> {
         Ok(match self.recipes.get(job) {
             Some(text) => {
@@ -55,6 +59,8 @@ impl Lab for FakeLab {
     }
     fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)> {
         self.measure(metric.name.clone())?;
+        self.door("both")?;
+        self.door("before").context(BaseOnly)?;
         let (b, h) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
         Ok((vec![b], vec![h]))
     }

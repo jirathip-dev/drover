@@ -3,6 +3,7 @@ use super::token::read_own_file;
 use super::{expand_tilde, Config, RepoConfig};
 use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -55,14 +56,9 @@ fn read_names(file: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn longest_first(mut names: Vec<String>) -> Vec<String> {
-    names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
-    names
-}
-
 fn scrub_or_withhold(text: &str, names: Result<Vec<String>>) -> String {
     match names {
-        Ok(names) => scrub_names(text, &longest_first(names)),
+        Ok(names) => scrub_names(text, &names),
         Err(why) => format!("[text withheld: {why:#}]"),
     }
 }
@@ -103,12 +99,18 @@ impl RepoConfig {
     /// `text` without private names, for an event or a log, also without those that Drover read from a file before and that are no longer in it: a running lane or check still has them. When a names file cannot be used, the reason takes the place of the text.
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
-        scrub_or_withhold(text, self.names_to_scrub())
+        self.scrub_with(text, &[])
+    }
+
+    /// Like `scrub`, also without `more`.
+    #[must_use]
+    pub fn scrub_with(&self, text: &str, more: &[String]) -> String {
+        scrub_or_withhold(text, self.names_to_scrub().map(|names| [&names, more].concat()))
     }
 
     /// `text` without private names, for something that leaves this host. Fails when a names file cannot be used.
     pub fn scrub_outgoing(&self, text: &str) -> Result<String> {
-        Ok(scrub_names(text, &longest_first(self.names_to_scrub()?)))
+        Ok(scrub_names(text, &self.names_to_scrub()?))
     }
 
     pub fn holds_private_name(&self, text: &str) -> Result<bool> {
@@ -141,18 +143,65 @@ fn env_text(names: &[String]) -> String {
     names.collect::<Vec<_>>().join("\n")
 }
 
+/// `text` without `names`, in any case. All of them are looked up in the original text, so that names that overlap leave nothing of each other.
 #[must_use]
 pub fn scrub_names(text: &str, names: &[String]) -> String {
-    let mut out = text.to_string();
-    let folded = names.iter().any(|n| !n.is_ascii()).then(|| fold(text));
+    let lower = text.to_ascii_lowercase();
+    let plain = text.is_ascii() && names.iter().all(|n| n.is_ascii());
+    let folded = (!plain).then(|| Folded::of(text));
+    let mut hits: Vec<Range<usize>> = Vec::new();
     for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        if name.is_ascii() {
-            out = replace_ascii_ci(&out, name, MASK);
-        } else if folded.as_ref().is_some_and(|text| text.contains(&fold(name))) {
-            out = replace_folded(&out, name, MASK);
+        match &folded {
+            Some(folded) => hits.extend(folded.all_of(name)),
+            None => hits.extend(all_of(&lower, &name.to_ascii_lowercase())),
         }
     }
+    hits.sort_by_key(|hit| hit.start);
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    for hit in hits {
+        if hit.start >= end {
+            out.push_str(text.get(end..hit.start).unwrap_or_default());
+            out.push_str(MASK);
+        }
+        end = end.max(hit.end);
+    }
+    out.push_str(text.get(end..).unwrap_or_default());
     out
+}
+
+fn all_of<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    let first = needle.chars().next().map_or(1, char::len_utf8);
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = from + hay.get(from..)?.find(needle)?;
+        from = at + first;
+        Some(at..at + needle.len())
+    })
+}
+
+struct Folded {
+    text: String,
+    chars: Vec<(usize, Range<usize>)>,
+}
+
+impl Folded {
+    fn of(original: &str) -> Self {
+        let mut text = String::with_capacity(original.len());
+        let mut chars = Vec::new();
+        for (at, c) in original.char_indices() {
+            text.extend(fold_char(c));
+            chars.push((text.len(), at..at + c.len_utf8()));
+        }
+        Self { text, chars }
+    }
+
+    fn all_of(&self, name: &str) -> Vec<Range<usize>> {
+        let place = |at: usize| self.chars.get(self.chars.partition_point(|(end, _)| *end <= at));
+        all_of(&self.text, &fold(name))
+            .filter_map(|hit| Some(place(hit.start)?.1.start..place(hit.end - 1)?.1.end))
+            .collect()
+    }
 }
 
 fn fold_char(c: char) -> impl Iterator<Item = char> {
@@ -163,42 +212,6 @@ fn fold_char(c: char) -> impl Iterator<Item = char> {
 
 fn fold(text: &str) -> String {
     text.chars().flat_map(fold_char).collect()
-}
-
-fn replace_folded(hay: &str, needle: &str, with: &str) -> String {
-    let (folded, needle) = (fold(hay), fold(needle));
-    let mut hits = folded.match_indices(&needle).peekable();
-    let mut out = String::with_capacity(hay.len());
-    let (mut at, mut masked_to) = (0, 0);
-    for c in hay.chars() {
-        let end = at + fold_char(c).map(char::len_utf8).sum::<usize>();
-        while let Some((start, hit)) = hits.next_if(|(start, _)| *start < end) {
-            out.push_str(with);
-            masked_to = start + hit.len();
-        }
-        if at >= masked_to {
-            out.push(c);
-        }
-        at = end;
-    }
-    out
-}
-
-fn replace_ascii_ci(hay: &str, needle: &str, with: &str) -> String {
-    let (lower_hay, lower_needle) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0;
-    for (idx, m) in lower_hay.match_indices(&lower_needle) {
-        if let Some(kept) = hay.get(last..idx) {
-            out.push_str(kept);
-        }
-        out.push_str(with);
-        last = idx + m.len();
-    }
-    if let Some(rest) = hay.get(last..) {
-        out.push_str(rest);
-    }
-    out
 }
 
 #[cfg(test)]

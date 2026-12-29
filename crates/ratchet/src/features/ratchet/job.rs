@@ -146,7 +146,10 @@ pub fn run(
         rcfg,
         job,
         jcfg,
-        &ShellRunner::with_fixed_bugs(fixed_bugs).leased(lease),
+        &ShellRunner::default()
+            .for_repo(rcfg)
+            .with_fixed_bugs(fixed_bugs)
+            .leased(lease),
         actor,
     )
 }
@@ -377,9 +380,13 @@ pub fn measure_for_repo(
     job: &str,
     metric: Option<&str>,
 ) -> Result<Vec<MeasureLine>> {
-    let max_minutes = svc.config_snapshot()?.repo(repo)?.ratchet.ratchet_measure_max_minutes;
+    let mut rcfg = svc.config_snapshot()?.repo(repo)?.clone();
+    if crate::heavy::commands::wraps_tools() {
+        rcfg.env.remove("PATH");
+    }
     let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
-    measure_with_runner(&ShellRunner::with_fixed_bugs(fixed_bugs), dir, job, metric, max_minutes)
+    let runner = ShellRunner::default().for_repo(&rcfg).with_fixed_bugs(fixed_bugs);
+    measure_with_runner(&runner, dir, job, metric, rcfg.ratchet.ratchet_measure_max_minutes)
 }
 
 #[cfg(test)]

@@ -174,6 +174,22 @@ fn a_failed_measurement_sends_prs_alone_as_an_error() -> Result<()> {
 }
 
 #[test]
+fn bug_210_a_batch_keeps_the_note_that_only_the_base_can_not_be_measured() -> Result<()> {
+    let rig = guarded_rig("if test -e a.rs || test -e b.rs; then echo 1; else exit 3; fi")?;
+    let issues = [rig.reviewed("a.rs", "\n")?, rig.reviewed("b.rs", "\n")?];
+    rig.daemon_times(2)?;
+    rig.assert_landed(&issues)?;
+    let events = rig.events()?;
+    let passed = events.iter().find(|e| e.kind == "batch-checks-pass");
+    let notes = passed.map_or_default(|e| e.data["notes"].to_string());
+    assert!(
+        notes.contains("ratchet note, not a failure: bug-tests pairs"),
+        "{notes}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_failed_combined_measurement_blames_nobody() -> Result<()> {
     let rig = guarded_rig("if test -e a.rs && test -e b.rs; then exit 3; else echo 1; fi")?;
     let issues = [rig.reviewed("a.rs", "\n")?, rig.reviewed("b.rs", "\n")?];

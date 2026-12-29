@@ -81,3 +81,6 @@ impl Check {
         Ok(Some(lab))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -269,7 +269,8 @@ impl WorktreeManager for GitWorktreeManager {
                 cfg.ratchet.ratchet_measure_max_minutes,
                 cfg.ratchet.ratchet_check_max_minutes,
             )
-            .with_fixed_bugs(fixed_bugs),
+            .with_fixed_bugs(fixed_bugs)
+            .for_repo(cfg),
         ))
     }
 

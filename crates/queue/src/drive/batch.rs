@@ -18,7 +18,7 @@ use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, HostPr, IssueStage, QueueEntry};
 use crate::process::{is_timeout, Clock, TimedOut};
-use crate::ratchet::check::{run_guards, run_with_access, Lab, Pr};
+use crate::ratchet::check::{run_with_access, Lab, Pr};
 use crate::repo_ctx::RepoConventions;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
@@ -143,7 +143,7 @@ pub struct BatchCheck {
 }
 
 pub enum Verdict {
-    Green,
+    Green(Vec<String>),
     Red(String, Vec<String>),
     HostError(String),
     LeftOut(Vec<(Member, ChecksAlone)>),
@@ -152,7 +152,7 @@ pub enum Verdict {
 impl Verdict {
     fn word(&self) -> &'static str {
         match self {
-            Self::Green => "passed",
+            Self::Green(_) => "passed",
             Self::Red(..) => "failed",
             Self::HostError(_) => "hit a host error",
             Self::LeftOut(_) => "left PRs out",
@@ -273,7 +273,10 @@ impl BatchCheck {
                         self.leave_out(s, &batch, &out, actor)?;
                         return Ok(true);
                     }
-                    Verdict::Green => {
+                    Verdict::Green(notes) => {
+                        if let Some(fields) = data.as_object_mut().filter(|_| !notes.is_empty()) {
+                            fields.insert("notes".into(), json!(notes));
+                        }
                         batch.good = self.count;
                         batch.measured = true;
                         settled_check(&mut batch, s)?;
@@ -396,21 +399,6 @@ impl Guards<'_> {
         self.tree.switch(self.cfg, &check.cwd, &check.head)?;
         check.write_body()?;
         Ok(left_out)
-    }
-
-    fn combined(&self) -> Result<Verdict> {
-        let Some(mut lab) = self.lab()? else {
-            return Ok(Verdict::Green);
-        };
-        let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head)?;
-        self.in_time()?;
-        if !outcome.refusals.is_empty() {
-            return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Vec::new()));
-        }
-        Ok(outcome.checks_alone().map_or(Verdict::Green, |why| {
-            let why = self.scrubbed(&why);
-            Verdict::LeftOut(self.check.members.iter().map(|m| (m.clone(), why.clone())).collect())
-        }))
     }
 }
 

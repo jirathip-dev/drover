@@ -3,8 +3,18 @@ use super::verdict::Row;
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
 
+mod sides;
+pub use sides::BaseOnly;
+pub(crate) use sides::{interleaved, Side};
+
+const SHOWN_CHARS: usize = 300;
+
 pub trait Runner {
     fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String>;
+
+    fn mask(&self, text: &str) -> String {
+        text.to_owned()
+    }
 }
 
 pub(crate) fn parse_value(stdout: &str) -> Result<f64> {
@@ -18,6 +28,13 @@ pub(crate) fn parse_value(stdout: &str) -> Result<f64> {
         Ok(v) if v.is_finite() => Ok(v),
         _ => bail!("measure's last stdout line `{line}` is not one number"),
     }
+}
+
+fn shown_value(runner: &dyn Runner, stdout: &str) -> Result<f64> {
+    parse_value(stdout).map_err(|e| {
+        let why = runner.mask(&e.to_string());
+        anyhow!("{}", why.chars().take(SHOWN_CHARS).collect::<String>())
+    })
 }
 
 fn sorted(values: &[f64]) -> Vec<f64> {
@@ -136,7 +153,9 @@ pub fn command(m: &Metric, drover: &str) -> String {
 pub(crate) fn sample(runner: &dyn Runner, cwd: &Path, m: &Metric, drover: &str, max_secs: u64) -> Result<Vec<f64>> {
     let cmd = command(m, drover);
     (0..m.runs)
-        .map(|_| parse_value(&runner.run(cwd, &cmd, budget(m, max_secs))?).map_err(|e| anyhow!("{}: {e}", m.name)))
+        .map(|_| {
+            shown_value(runner, &runner.run(cwd, &cmd, budget(m, max_secs))?).map_err(|e| anyhow!("{}: {e}", m.name))
+        })
         .collect()
 }
 
@@ -146,35 +165,6 @@ pub(crate) struct Limits<'a> {
     pub max_secs: u64,
     /// Seconds left for all the runs (`ratchet_check_max_minutes` from the part's start). Tests use a fake.
     pub left_secs: &'a dyn Fn() -> u64,
-}
-
-pub(crate) fn interleaved(
-    runner: &dyn Runner,
-    base: &Path,
-    head: &Path,
-    m: &Metric,
-    drover: &str,
-    limits: Limits<'_>,
-) -> Result<(Vec<f64>, Vec<f64>)> {
-    let cmd = command(m, drover);
-    let secs = budget(m, limits.max_secs);
-    let one = |dir: &Path, at: &str| -> Result<f64> {
-        let left = (limits.left_secs)();
-        if left == 0 {
-            bail!(
-                "{} at {at}: the ratchet part ran out of time (`ratchet_check_max_minutes` caps all its runs)",
-                m.name
-            );
-        }
-        parse_value(&runner.run(dir, &cmd, secs.min(left))?).map_err(|e| anyhow!("{} at {at}: {e}", m.name))
-    };
-    let mut b = Vec::new();
-    let mut h = Vec::new();
-    for _ in 0..m.runs {
-        b.push(one(base, "base")?);
-        h.push(one(head, "head")?);
-    }
-    Ok((b, h))
 }
 
 pub(crate) fn row(job: &str, m: &Metric, base: &[f64], head: &[f64]) -> Row {
@@ -194,25 +184,8 @@ pub(crate) fn row(job: &str, m: &Metric, base: &[f64], head: &[f64]) -> Row {
 mod tests {
     use super::*;
     use crate::ratchet::recipe::{Better, Guard};
-    use std::cell::RefCell;
-    use std::path::PathBuf;
 
-    struct Script {
-        calls: RefCell<Vec<(PathBuf, String)>>,
-        budgets: RefCell<Vec<u64>>,
-    }
-
-    impl Runner for Script {
-        fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String> {
-            let n = self.calls.borrow().len();
-            self.calls.borrow_mut().push((cwd.to_path_buf(), cmd.to_string()));
-            self.budgets.borrow_mut().push(budget_secs);
-            let v = if cwd.ends_with("base") { 10 + n } else { 20 + n };
-            Ok(format!("building…\n{v}\n"))
-        }
-    }
-
-    fn metric(runs: u32) -> Metric {
+    pub(super) fn metric(runs: u32) -> Metric {
         Metric {
             name: "status-ms".into(),
             unit: "ms".into(),
@@ -227,46 +200,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn runs_interleave_base_and_head_and_substitute_drover() -> Result<()> {
-        let script = Script {
-            calls: RefCell::new(vec![]),
-            budgets: RefCell::new(vec![]),
-        };
-        let (b, h) = interleaved(
-            &script,
-            Path::new("/x/base"),
-            Path::new("/x/head"),
-            &metric(3),
-            "/bin/drover",
-            limits(30, &|| 3600),
-        )?;
-        let calls = script.calls.borrow();
-        let dirs: Vec<_> = calls.iter().map(|(d, _)| d.display().to_string()).collect();
-        assert_eq!(dirs, ["/x/base", "/x/head", "/x/base", "/x/head", "/x/base", "/x/head"]);
-        assert!(calls.iter().all(|(_, c)| c == "/bin/drover bench status"));
-        assert_eq!((b, h), (vec![10.0, 12.0, 14.0], vec![21.0, 23.0, 25.0]));
-        Ok(())
-    }
-
-    fn limits(max_secs: u64, left_secs: &dyn Fn() -> u64) -> Limits<'_> {
+    pub(super) fn limits(max_secs: u64, left_secs: &dyn Fn() -> u64) -> Limits<'_> {
         Limits { max_secs, left_secs }
-    }
-
-    #[test]
-    fn the_total_deadline_caps_each_run_and_stops_the_rest() {
-        let script = Script {
-            calls: RefCell::new(vec![]),
-            budgets: RefCell::new(vec![]),
-        };
-        let (base, head) = (Path::new("/x/base"), Path::new("/x/head"));
-        let clock = std::cell::Cell::new(20);
-        let left = || clock.replace(0);
-        let spent = interleaved(&script, base, head, &metric(3), "d", limits(60, &left));
-        assert!(spent.is_err_and(|e| e
-            .to_string()
-            .contains("status-ms at head: the ratchet part ran out of time")));
-        assert_eq!(*script.budgets.borrow(), [20]);
     }
 
     #[test]
@@ -319,5 +254,17 @@ mod tests {
             command(&m, "/tmp/my dir/drover"),
             "echo \"bin=/tmp/my dir/drover\" && sh -c \"exec \\\"/tmp/my dir/drover\\\" bench\""
         );
+    }
+
+    pub(super) fn sides() -> (Side<'static>, Side<'static>) {
+        let side = |at, dir, sha| Side {
+            at,
+            dir: Path::new(dir),
+            sha,
+        };
+        (
+            side("base", "/x/base", "aaaaaaaaaaaa"),
+            side("head", "/x/head", "bbbbbbbbbbbb"),
+        )
     }
 }

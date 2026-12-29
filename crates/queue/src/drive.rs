@@ -2285,6 +2285,7 @@ pub fn drive_repo_with_context(
         if !cfg.paused {
             turn.batching = batch_ctx.advance(&turn.checking, &mut report)? || cfg.batch_limit().is_some();
             crate::bundle::settle(repo_name, store, host, actor, &mut report)?;
+            crate::ratchet::fixed_bugs::import_closed(store, host, repo_name, cfg, actor)?;
         }
         let kept = store.with(|s| s.unused_lanes(repo_name))?;
         let mut entries = store.with(|s| {
@@ -2293,9 +2294,8 @@ pub fn drive_repo_with_context(
             Ok(listed)
         })?;
         if !cfg.paused && entries.is_empty() && kept.is_empty() {
-            let initial_prs = host.list_open_prs()?;
+            record_open_prs_snapshot(open_prs_out, host.list_open_prs()?);
             store.with(Store::lane_watch_prune)?;
-            record_open_prs_snapshot(open_prs_out, initial_prs);
             report.effective_cap = cfg.max_in_flight;
             return Ok(Some(report));
         }

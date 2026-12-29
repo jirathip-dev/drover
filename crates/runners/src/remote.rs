@@ -479,6 +479,9 @@ impl Lab for ReadingLab {
     fn host(&self) -> String {
         self.lab.host()
     }
+    fn mask(&self, text: &str) -> String {
+        self.lab.mask(text)
+    }
     fn resolve(&mut self, job: &str) -> Result<Resolved> {
         self.lab.resolve(job)
     }

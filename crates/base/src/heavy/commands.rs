@@ -12,7 +12,7 @@ mod shells;
 #[cfg(test)]
 mod tests;
 
-pub use launch::{run, run_shim};
+pub use launch::{run, run_shim, wraps_tools};
 
 pub const WAIT: &str = "waiting for heavy command capacity";
 const PRIORITY_BURST: u8 = 2;

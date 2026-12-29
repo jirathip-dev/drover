@@ -1,5 +1,6 @@
 use super::{host_fault, Guards, Verdict};
 use crate::drive::checks::repeat::{event, Rounds};
+use crate::ratchet::check::run_guards;
 use crate::worktree::Bounds;
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
@@ -43,5 +44,22 @@ impl Guards<'_> {
         let ended = ended?;
         self.clock = ended.clock;
         Ok((!ended.ok).then(|| Verdict::Red(cfg.scrub(&ended.tail), ended.failed)))
+    }
+
+    pub(super) fn combined(&self) -> Result<Verdict> {
+        let Some(mut lab) = self.lab()? else {
+            return Ok(Verdict::Green(Vec::new()));
+        };
+        let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head)?;
+        self.in_time()?;
+        if !outcome.refusals.is_empty() {
+            return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Vec::new()));
+        }
+        let Some(why) = outcome.checks_alone() else {
+            return Ok(Verdict::Green(outcome.notes().map(|note| lab.mask(&note)).collect()));
+        };
+        let why = self.scrubbed(&why);
+        let members = self.check.members.iter().map(|m| (m.clone(), why.clone()));
+        Ok(Verdict::LeftOut(members.collect()))
     }
 }

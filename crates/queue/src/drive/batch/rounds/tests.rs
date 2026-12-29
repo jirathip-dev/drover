@@ -33,7 +33,7 @@ fn issue_440_a_batch_repeats_only_its_failed_gates_and_names_them() -> Result<()
         let check = batch(&rig);
         let store = StoreAccess::Direct(&rig.store);
         match check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)? {
-            Some(Verdict::Green) => assert!(green),
+            Some(Verdict::Green(_)) => assert!(green),
             Some(Verdict::Red(_, failed)) => assert_eq!((green, failed), (false, vec!["rust/test".to_string()])),
             _ => anyhow::bail!("no verdict"),
         }
@@ -61,7 +61,7 @@ fn issue_440_a_host_fault_while_a_batch_plans_its_repeat_starts_no_repeat() -> R
         let verdict = batch(&rig).run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)?;
         let host = matches!(verdict, Some(Verdict::HostError(_)));
         assert_eq!(
-            (host, matches!(verdict, Some(Verdict::Green))),
+            (host, matches!(verdict, Some(Verdict::Green(_)))),
             (fault, !fault),
             "{how}"
         );
@@ -79,7 +79,7 @@ fn issue_439_a_batch_check_brings_a_missing_base_back_or_blames_no_member() -> R
         let store = StoreAccess::Direct(&rig.store);
         batch(&rig).run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)
     };
-    assert!(matches!(run()?, Some(Verdict::Green)));
+    assert!(matches!(run()?, Some(Verdict::Green(_))));
     std::fs::remove_dir_all(origin)?;
     drover_checks::test_support::git(&rig.cwd, &["update-ref", "-d", "refs/remotes/origin/staging"])?;
     let err = run().err();
@@ -110,7 +110,7 @@ fn issue_439_a_missing_base_leaves_no_guarded_member_out() -> Result<()> {
         let store = StoreAccess::Direct(&rig.store);
         check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)
     };
-    assert!(matches!(run(&check)?, Some(Verdict::Green)));
+    assert!(matches!(run(&check)?, Some(Verdict::Green(_))));
     let lose = || drover_checks::test_support::git(&rig.cwd, &["update-ref", "-d", "refs/remotes/origin/staging"]);
     let upload = |cmd| drover_checks::test_support::git(&rig.cwd, &["config", "remote.origin.uploadpack", cmd]);
     lose()?;

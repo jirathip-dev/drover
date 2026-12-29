@@ -10,11 +10,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod group;
+mod login;
 mod pipe;
 pub mod running;
+mod words;
 
+pub use login::{login_shell, LOGIN};
 use pipe::Pipe;
 use rustix::process::Pid;
+pub use words::{last_words, Ends};
 
 const POLL: Duration = Duration::from_millis(50);
 const WHOLE_SECOND: Duration = Duration::from_secs(1);
@@ -170,6 +174,7 @@ enum Stderr {
     Discard,
     Hold(File),
     Only(usize),
+    Tail(usize),
 }
 
 pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
@@ -181,23 +186,25 @@ pub fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> {
 }
 
 pub fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
-    group_stdout(cmd, timeout, stdin, false, None)
+    group_stdout(cmd, timeout, stdin, Stderr::Discard, false, None)
 }
 
-/// Like `run_group_stdout`, for a command that gets time to clean up when `timeout` or `stop` ends it.
+/// Like `run_group_stdout`, for a command that gets time to clean up when `timeout` or `stop` ends it. It also keeps the whole lines in the last `keep` bytes of stderr.
 pub fn run_group_stdout_until(
     cmd: &mut Command,
     timeout: Duration,
     stdin: Stdio,
+    keep: usize,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Output> {
-    group_stdout(cmd, timeout, stdin, true, stop)
+    group_stdout(cmd, timeout, stdin, Stderr::Tail(keep), true, stop)
 }
 
 fn group_stdout(
     cmd: &mut Command,
     timeout: Duration,
     stdin: Stdio,
+    err: Stderr,
     grace: bool,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Output> {
@@ -208,7 +215,7 @@ fn group_stdout(
         grace,
         stop,
     };
-    spawn_and_wait(cmd, &until, Stderr::Discard)
+    spawn_and_wait(cmd, &until, err)
 }
 
 pub fn run_until(cmd: &mut Command, limit: impl Into<Limit>, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
@@ -283,6 +290,7 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
         Stderr::Discard => (Stdio::piped(), Stdio::null(), None),
         Stderr::Hold(file) => (Stdio::piped(), file.into(), None),
         Stderr::Only(keep) => (Stdio::null(), Stdio::piped(), Some(keep)),
+        Stderr::Tail(keep) => (Stdio::piped(), Stdio::piped(), Some(keep)),
     };
     cmd.stdout(out_to).stderr(err_to);
     if until.group {

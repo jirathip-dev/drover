@@ -183,3 +183,19 @@ fn a_names_file_needs_an_absolute_path() {
         assert!(fits || said.contains("repo.demo.private_names_files"), "{said}");
     }
 }
+
+#[test]
+fn bug_150_names_that_overlap_leave_nothing_of_each_other() {
+    let names = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+    for (list, text, shown) in [
+        (&["acme-corp", "corp-eu"][..], "at Acme-Corp-EU.", "at ***."),
+        (&["corp-eu", "acme-corp"], "acme-corp-eu", "***"),
+        (&["abab"], "xababab", "x***"),
+        (&["Étoile Rouge", "rouge-1"], "ÉTOILE ROUGE-1 é", "*** é"),
+        (&["straße", "asse"], "in STRASSE, Straße", "in ***, ***"),
+        (&["WEISS"], "for Weiß", "for ***"),
+        (&["one", "two"], "onetwo", "******"),
+    ] {
+        assert_eq!(scrub_names(text, &names(list)), shown, "{list:?}");
+    }
+}
