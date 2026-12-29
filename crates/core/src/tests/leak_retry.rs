@@ -183,6 +183,7 @@ fn failed_github_pr(tag: &str) -> Result<(Rig, SpawnSpec)> {
     let mut cfg = (*svc.read_cfg()?).clone();
     let repo = cfg.repo.get_mut("demo").context("no repo")?;
     repo.provider = ProviderKind::Github;
+    repo.remote.required_checks = vec!["drover/checks".into()];
     repo.max_rounds = 1;
     svc.replace_config(cfg)?;
     host.with_state(|s| s.origin = Some(tmp.join("origin.git")))?;

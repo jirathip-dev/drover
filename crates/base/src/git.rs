@@ -1,4 +1,8 @@
-use crate::config::{ProviderKind, RepoConfig};
+mod auth;
+
+pub use auth::{git_command, is_redirect, refusal};
+
+use crate::config::RepoConfig;
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -50,17 +54,6 @@ pub fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Res
     git_with_stdin(cfg, args, cwd, Stdio::null())
 }
 
-pub fn git_command(cfg: &RepoConfig) -> Result<Command> {
-    let mut cmd = Command::new("git");
-    if cfg.provider == ProviderKind::Forgejo {
-        if let Some(tok) = cfg.load_token()? {
-            cmd.arg("-c")
-                .arg(format!("http.extraHeader=Authorization: token {tok}"));
-        }
-    }
-    Ok(cmd)
-}
-
 pub fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
     authed(cfg, args, cwd, |cmd| Ok(cmd.stdin(stdin).output()?))
 }
@@ -82,8 +75,7 @@ fn authed(
     cwd: Option<&Path>,
     run: impl FnOnce(&mut Command) -> Result<Output>,
 ) -> Result<String> {
-    let mut cmd = git_command(cfg)?;
-    cmd.args(args);
+    let mut cmd = git_command(cfg, args)?;
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -93,7 +85,7 @@ fn authed(
             "git {} failed ({}): {}",
             args.join(" "),
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            refusal(&out.stderr)
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())

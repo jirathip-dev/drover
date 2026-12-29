@@ -1,4 +1,5 @@
 mod backup;
+mod repos;
 
 use crate::config::{Config, ProviderKind};
 use crate::model::QueueEntry;
@@ -403,6 +404,7 @@ pub(crate) fn run_with_setup(
     let mut checks = shed_checks(cfg);
     checks.extend(anvil_checks(cfg));
     checks.extend(gatekeeper_checks(cfg));
+    checks.extend(repos::checks(cfg));
     checks.extend(backup::checks(cfg));
     checks.extend(heavy_command_check(cfg));
     checks.extend(

@@ -5,6 +5,7 @@ use crate::flow::{fix_or_escalate, FlowAction, IssueFacts};
 use crate::git_push::{bare_pr_body, scan_and_push_branch, scan_branch, PrStep, PushOutcome};
 use crate::host::RepoHost;
 use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry};
+use crate::trust::strangers_pr;
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
@@ -189,6 +190,14 @@ impl LanePush<'_> {
             return Ok(false);
         }
         let (branch, existing) = self.target(entry, prs, report);
+        if let Some(pr) = strangers_pr(self.ctx.cfg, entry, &branch, &prs.prs, self.ctx.trusted_authors) {
+            let what = format!(
+                "nothing pushed: PR #{} by an untrusted author uses `{}`",
+                pr.number, pr.head_branch
+            );
+            self.say(entry, report, &what);
+            return Ok(false);
+        }
         let has_pr = existing.is_some();
         let (scan, published) = match self.push(entry, cwd, &branch, existing, prs, report) {
             Some(PushOutcome::LeakBlocked { report, published }) => (report, published),

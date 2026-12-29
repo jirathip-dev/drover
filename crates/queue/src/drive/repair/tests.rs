@@ -50,6 +50,7 @@ impl Rig {
             tip,
             cfg: RepoConfig {
                 provider: ProviderKind::Forgejo,
+                slug: "owner/demo".into(),
                 check_cmd: Some("true".into()),
                 max_rounds,
                 ..cfg

@@ -1,4 +1,4 @@
-use crate::config::RepoConfig;
+use crate::config::{ProviderKind, RepoConfig};
 use crate::process::{is_timeout, Clock, Stopped};
 use crate::scratch::ScratchDir;
 use crate::test_support::{git, init_git_fixture, push_change};
@@ -7,6 +7,8 @@ use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
 use crate::worktree::{ensure_bare, ensure_issue_worktree, BaseMissing, Bounds, FETCH_BRANCHES};
 use anyhow::{ensure, Context, Result};
 use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -346,5 +348,60 @@ fn issue_439_a_missing_base_comes_back_or_is_an_error_that_names_it() -> Result<
     std::fs::rename(rig.tmp.join("away"), &origin)?;
     rig.cfg.integration = "gone".into();
     assert!(rig.confirm().is_err(), "the host has no such branch");
+    Ok(())
+}
+
+#[test]
+fn issue_141_an_existing_clone_follows_the_configured_address() -> Result<()> {
+    let mut rig = Rig::new("bare-moved")?;
+    let (old, new) = (rig.tmp.join("origin.git"), rig.tmp.join("final.git"));
+    git(
+        &rig.tmp,
+        &["clone", "-q", "--bare", &old.to_string_lossy(), &new.to_string_lossy()],
+    )?;
+    git(&rig.seed, &["remote", "set-url", "origin", &new.to_string_lossy()])?;
+    let head = push_change(&rig.seed, "staging", "", "a.txt", "at the final address")?;
+    rig.cfg.clone_url = Some(new.to_string_lossy().into_owned());
+    for _ in 0..2 {
+        ensure_bare(&rig.work, "demo", &rig.cfg)?;
+        assert_eq!(rig.settings("remote.origin.url"), new.to_string_lossy());
+    }
+    assert_eq!(
+        git(&rig.lane, &["rev-parse", BASE])?,
+        head,
+        "a lane reads the final address"
+    );
+    git(&rig.lane, &["push", "-q", "origin", "HEAD:refs/heads/drover/issue-1"])?;
+    assert!(git(&new, &["rev-parse", "--verify", "refs/heads/drover/issue-1"]).is_ok());
+    assert!(git(&old, &["rev-parse", "--verify", "refs/heads/drover/issue-1"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn issue_141_a_redirect_of_an_existing_clone_is_an_error_that_says_what_to_set() -> Result<()> {
+    let mut rig = Rig::new("bare-redirect")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            drop(stream.read(&mut [0; 4096]));
+            let answer = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n";
+            drop(stream.write_all(format!("{answer}Connection: close\r\n\r\n").as_bytes()));
+        }
+    });
+    let token = rig.tmp.join("token");
+    std::fs::write(&token, "test-token")?;
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+    rig.cfg = RepoConfig {
+        provider: ProviderKind::Forgejo,
+        slug: "o/r".into(),
+        clone_url: Some(format!("{base}/o/r.git")),
+        token_file: Some(token),
+        ..rig.cfg.clone()
+    };
+    let err = ensure_bare(&rig.work, "demo", &rig.cfg).err().context("no error")?;
+    let said = format!("{err:#}");
+    assert!(said.contains("set the final address as `clone_url`"), "{said}");
+    assert!(!said.contains("test-token"), "{said}");
     Ok(())
 }

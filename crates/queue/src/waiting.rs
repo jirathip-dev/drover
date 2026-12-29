@@ -1,3 +1,4 @@
+use crate::drive::holds::is_hold;
 use crate::drive::LAND_HOLD_WAIT;
 use crate::flow::{is_repeated_failure, unresolved_blockers};
 use crate::model::{AskRecord, BundleLink, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
@@ -112,7 +113,7 @@ pub fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitRow> {
         title: entry.title.clone(),
         stage: entry.stage,
         kind,
-        who: kind.who().to_string(),
+        who: if is_hold(&why) { "owner" } else { kind.who() }.to_string(),
         why,
         next,
         age_secs: facts.now.saturating_sub(entry.updated_at).max(0),
@@ -209,22 +210,26 @@ fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     })
 }
 
+fn lane_at_work(entry: &QueueEntry, lane: &LaneInfo) -> Verdict {
+    let stage = entry.stage.as_str();
+    if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+        (
+            WaitKind::ReviewInProgress,
+            format!("{stage} lane `{}` is judging the PR", lane.name),
+            None,
+        )
+    } else {
+        (
+            WaitKind::LaneWorking,
+            format!("{stage} lane `{}` is {}", lane.name, lane.state),
+            None,
+        )
+    }
+}
+
 fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     if let Some(lane) = live_lane(entry, facts.lanes) {
-        let stage = entry.stage.as_str();
-        return Some(if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
-            (
-                WaitKind::ReviewInProgress,
-                format!("{stage} lane `{}` is judging the PR", lane.name),
-                None,
-            )
-        } else {
-            (
-                WaitKind::LaneWorking,
-                format!("{stage} lane `{}` is {}", lane.name, lane.state),
-                None,
-            )
-        });
+        return Some(lane_at_work(entry, lane));
     }
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
     let lower = waiting.to_ascii_lowercase();
@@ -240,6 +245,9 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
             format!("{why}: the PR is ready, only its merge waits"),
             Some(format!("drover land resume{scope_arg}")),
         ));
+    }
+    if is_hold(waiting) {
+        return Some((WaitKind::Other, waiting.to_string(), None));
     }
     if waiting.contains(crate::records::batch::MEMBER_WAIT) {
         let kind = if waiting.contains(crate::drive::batch::RETRYING) || waiting.contains(crate::drive::batch::MERGING)

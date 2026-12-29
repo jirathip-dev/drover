@@ -1,8 +1,11 @@
+mod gh;
+mod identity;
+
 use crate::cache::{monotonic_now, shared_cache, HostCache};
 use crate::http::{
     cached_read, guarded_read, is_rate_limited, rate_limit_wait, trim_err, HttpPool, HttpRequest, HttpResponse,
 };
-use crate::login::{ensure_same_origin, filled, process_env, token_host};
+use crate::login::{ensure_same_origin, filled, process_env, token_host, OwnLogin};
 use crate::model::{
     evaluate_check_runs, unconfirmed_merge, CheckRunInfo, CheckState, HostComment, HostConfig, HostIssue, HostPr,
     MergeDeferred, MergeRefused, PendingMerge,
@@ -10,12 +13,11 @@ use crate::model::{
 use crate::{parse_rfc3339, pr_edit_payload, RepoHost};
 use anyhow::{anyhow, bail, Context, Result};
 use drover_laws::merge::MayMerge;
+use gh::{gh_host, gh_login};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 const OPEN_PRS_GRAPHQL: &str = r"
 query($owner: String!, $name: String!, $cursor: String) {
@@ -74,50 +76,6 @@ const MAX_LISTED_FILES: usize = 3000;
 const COMMENT_MAX_BYTES: usize = 65_000;
 
 const GITHUB_API_HOST: &str = "api.github.com";
-const GH_TOKEN_VARS: [&str; 4] = [
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-];
-const GH_ASK_AGAIN: Duration = Duration::from_mins(1);
-
-type GhLogins = BTreeMap<String, (Instant, Option<String>)>;
-
-static GH_LOGINS: Mutex<GhLogins> = Mutex::new(BTreeMap::new());
-
-fn gh_token_command(host: &str) -> Command {
-    let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token"]).arg(format!("--hostname={host}"));
-    for key in GH_TOKEN_VARS {
-        cmd.env_remove(key);
-    }
-    cmd
-}
-
-fn gh_login(host: &str) -> Option<String> {
-    let mut logins = GH_LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((asked, token)) = logins.get(host) {
-        if token.is_some() || asked.elapsed() < GH_ASK_AGAIN {
-            return token.clone();
-        }
-    }
-    let out = gh_token_command(host).output().ok().filter(|out| out.status.success());
-    let token = filled(out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()));
-    logins.insert(host.to_string(), (Instant::now(), token.clone()));
-    token
-}
-
-fn gh_host(api_host: &str) -> Option<&str> {
-    if api_host == GITHUB_API_HOST {
-        return Some("github.com");
-    }
-    if api_host == "github.com" || api_host.ends_with(".github.com") {
-        return None;
-    }
-    let tenant = api_host.strip_prefix("api.").filter(|h| h.ends_with(".ghe.com"));
-    Some(tenant.unwrap_or(api_host))
-}
 
 fn resolve_github_token(
     api_base: &str,
@@ -152,6 +110,7 @@ pub struct GithubHost {
     cache: Arc<HostCache>,
     poll_ttl: Duration,
     timeout: Duration,
+    own: OwnLogin,
 }
 
 impl GithubHost {
@@ -186,6 +145,7 @@ impl GithubHost {
             cache: shared_cache(&cfg.cache_key()),
             poll_ttl: Duration::from_secs(cfg.poll_ttl_secs.max(1)),
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
+            own: OwnLogin::default(),
         })
     }
 
@@ -211,7 +171,8 @@ impl GithubHost {
     fn rest_get_cached(&self, path: &str, accept: &str) -> Result<String> {
         let url = self.url(path)?;
         let req = self.apply_headers(HttpRequest::get(url), accept);
-        HttpPool::shared()?.cached_get(&self.cache, &format!("GET:{accept}:{path}"), req, self.poll_ttl)
+        let key = self.cache_key(&format!("GET:{accept}:{path}"));
+        HttpPool::shared()?.cached_get(&self.cache, &key, req, self.poll_ttl)
     }
 
     fn send(&self, method: &str, path: &str, body: Option<&Value>, accept: &str) -> Result<HttpResponse> {
@@ -336,6 +297,7 @@ impl GithubHost {
     }
 
     fn map_rest_pr(&self, p: RestPr) -> HostPr {
+        let own_login = self.is_own(&p.head.ref_name, p.user.as_ref().map(|u| u.login.as_str()));
         let expected_slug = slug_from_pr_url(&p.html_url);
         let expected = expected_slug.as_deref().unwrap_or(&self.slug);
         let url = if p.html_url.is_empty() {
@@ -368,6 +330,7 @@ impl GithubHost {
             mergeable,
             draft: p.draft,
             url,
+            own_login,
             author: p.user.map(|u| u.login).filter(|s| !s.is_empty()),
             created_at: parse_rfc3339(&p.created_at).unwrap_or(0),
             updated_at: parse_rfc3339(&p.updated_at).unwrap_or(0),
@@ -378,6 +341,7 @@ impl GithubHost {
     }
 
     fn map_gql_pr(&self, p: GqlPr) -> HostPr {
+        let own_login = self.is_own(&p.head_ref_name, p.author.as_ref().map(|a| a.login.as_str()));
         let expected_slug = slug_from_pr_url(&p.url);
         let expected = expected_slug.as_deref().unwrap_or(&self.slug);
         let url = if p.url.is_empty() {
@@ -418,6 +382,7 @@ impl GithubHost {
             mergeable,
             draft: p.is_draft,
             url,
+            own_login,
             author: p.author.map(|a| a.login).filter(|s| !s.is_empty()),
             created_at: parse_rfc3339(&p.created_at).unwrap_or(0),
             updated_at: parse_rfc3339(&p.updated_at).unwrap_or(0),
@@ -449,8 +414,7 @@ impl GithubHost {
     }
 
     fn fetch_open_prs_graphql(&self) -> Result<Vec<HostPr>> {
-        let cache_key = format!("GQL:open_prs:{}", self.slug);
-        let body = cached_read(&self.cache, &cache_key, self.poll_ttl, || {
+        let body = cached_read(&self.cache, &self.cache_key("GQL:open_prs"), self.poll_ttl, || {
             Ok(serde_json::to_string(&self.read_open_prs_graphql()?)?)
         })?;
         serde_json::from_str(&body).context("decoding the cached GitHub PR list")
@@ -643,7 +607,10 @@ impl RepoHost for GithubHost {
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
         let payload = json!({ "title": title, "body": body, "head": head, "base": base });
         let item: RestPr = self.rest_json("POST", &format!("/repos/{}/pulls", self.slug), Some(&payload))?;
-        Ok(self.map_rest_pr(item))
+        Ok(HostPr {
+            own_login: true,
+            ..self.map_rest_pr(item)
+        })
     }
 
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
@@ -696,7 +663,7 @@ impl RepoHost for GithubHost {
 
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
         let runs = self.pr_check_runs(pr)?;
-        Ok(evaluate_check_runs(&runs, &[]))
+        Ok(evaluate_check_runs(&runs))
     }
 
     fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<CheckRunInfo>> {
@@ -1107,6 +1074,7 @@ struct GqlPr {
 
 #[cfg(test)]
 mod tests {
+    use super::gh::{gh_token_command, GH_TOKEN_VARS};
     use super::*;
     use crate::cache::HostCache;
     use crate::model::ProviderKind;
@@ -1264,6 +1232,7 @@ mod tests {
                 "number": 42, "title": "Fast PR", "body": "Fixes #1", "state": "OPEN",
                 "headRefName": "drover/issue-1", "headRefOid": "aaaa", "baseRefName": "staging",
                 "mergeable": "MERGEABLE", "isCrossRepository": false, "url": "https://github.com/o/r/pull/42",
+                "author": { "login": "example-bot" },
                 "headRepository": { "name": "r" }, "headRepositoryOwner": { "login": "o" },
                 "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "contexts": contexts } } }] }
             }]
@@ -1290,7 +1259,7 @@ mod tests {
     #[test]
     fn graphql_fetches_open_prs_and_checks_in_one_call_and_keeps_the_cache() -> Result<()> {
         let (base, seen) = serve(|request| {
-            let issue = json!({ "number": 1, "title": "t", "body": null, "state": "open" });
+            let issue = json!({ "number": 1, "title": "t", "body": null, "state": "open", "login": "example-bot" });
             (
                 200,
                 if request.contains("/graphql") {
@@ -1304,7 +1273,7 @@ mod tests {
         host.get_issue(1)?;
         let prs = host.list_open_prs()?;
         let pr = prs.first().ok_or_else(|| anyhow!("missing PR"))?;
-        assert!(pr.same_repo);
+        assert!(pr.same_repo && pr.own_login);
         assert_eq!(host.pr_checks(pr)?, CheckState::Pass);
         assert_eq!(host.list_open_prs()?.len(), 1);
         host.get_issue(1)?;

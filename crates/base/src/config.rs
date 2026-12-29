@@ -3,12 +3,15 @@ mod bundle;
 pub mod cloud;
 pub mod labels;
 pub mod outbound;
+mod remote;
 pub mod rounds;
 pub mod runners;
+mod token;
 
 pub use crate::config::backup::BackupConfig;
 pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
+pub use crate::config::remote::RemoteHostConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -187,6 +190,10 @@ impl WebhookConfig {
 fn read_private_file(key: &str, file: &Path) -> Result<String> {
     let path = expand_tilde(file);
     let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {key} {}", path.display()))?;
+    filled_text(key, &path, &raw)
+}
+
+fn filled_text(key: &str, path: &Path, raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("{key} {} is empty", path.display()));
@@ -589,41 +596,6 @@ impl PushConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteHostConfig {
-    /// Explicit host check names that must pass before merging on host-CI repos (GitHub/Azure).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_checks: Vec<String>,
-    /// Extra repo-relative CI/policy paths that require owner approval before merging on host-CI repos.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub protected_ci_paths: Vec<String>,
-    /// Authors whose PRs Drover may adopt on remote hosts (in addition to repo slug owner and agent).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_authors: Vec<String>,
-    /// Have Drover leak-scan, push, and open PRs after impl/fix lanes finish (default: true on GitHub/Azure, false on Anvil/Forgejo).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drover_push: Option<bool>,
-    /// Seconds to cache remote host GET/GraphQL reads before revalidating with `ETag` (default: 15).
-    #[serde(default = "default_poll_ttl_secs")]
-    pub poll_ttl_secs: u64,
-    /// Per-request HTTP timeout in seconds when talking to this repo's host (default: 15).
-    #[serde(default = "default_host_timeout_secs")]
-    pub host_timeout_secs: u64,
-}
-
-impl Default for RemoteHostConfig {
-    fn default() -> Self {
-        Self {
-            required_checks: Vec::new(),
-            protected_ci_paths: Vec::new(),
-            trusted_authors: Vec::new(),
-            drover_push: None,
-            poll_ttl_secs: default_poll_ttl_secs(),
-            host_timeout_secs: default_host_timeout_secs(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub provider: ProviderKind,
     /// Repo name on Anvil, or `owner/repo` on GitHub / Forgejo.
@@ -851,14 +823,6 @@ impl Default for RepoConfig {
     }
 }
 
-fn default_poll_ttl_secs() -> u64 {
-    15
-}
-
-fn default_host_timeout_secs() -> u64 {
-    15
-}
-
 impl RepoConfig {
     pub fn role_enabled(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
@@ -995,13 +959,6 @@ impl RepoConfig {
                     edge(before.chars().next_back()) && edge(after.chars().next())
                 })
             })
-    }
-
-    pub(crate) fn load_token(&self) -> Result<Option<String>> {
-        self.token_file
-            .as_deref()
-            .map(|file| read_private_file("token_file", file))
-            .transpose()
     }
 }
 
@@ -1493,3 +1450,6 @@ impl ScheduledJobConfig {
 fn default_flaky_retries() -> u32 {
     1
 }
+
+#[cfg(test)]
+mod tests;

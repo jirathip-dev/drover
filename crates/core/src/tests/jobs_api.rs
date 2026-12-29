@@ -2106,61 +2106,6 @@ fn independent_services_wait_for_cross_process_inflight_eviction() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn config_validate_rejects_cross_repo_job_lane_collisions() -> Result<()> {
-    let make_repo = |name: &str, jobs: &[(&str, ScheduledJobConfig)]| {
-        let mut r = RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: format!("example/{name}"),
-            ..RepoConfig::default()
-        };
-        for (jname, spec) in jobs {
-            r.job.insert((*jname).to_string(), spec.clone());
-        }
-        r
-    };
-
-    let mut cfg = Config::default();
-    cfg.repo
-        .insert("a".into(), make_repo("a", &[("b-job-c", cmd_job("true"))]));
-    cfg.repo
-        .insert("a-job-b".into(), make_repo("a-job-b", &[("c", cmd_job("true"))]));
-    let err = cfg
-        .validate()
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected cross-repo custom job lane collision to fail validation"))?;
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("drv-a-job-b-job-c") && msg.contains("b-job-c") && msg.contains("a-job-b"),
-        "{msg}"
-    );
-
-    let mut builtin_cfg = Config::default();
-    builtin_cfg
-        .repo
-        .insert("a".into(), make_repo("a", &[("b-job-nightly", cmd_job("true"))]));
-    builtin_cfg.repo.insert("a-job-b".into(), make_repo("a-job-b", &[]));
-    let err = builtin_cfg
-        .validate()
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected custom/built-in cross-repo lane collision to fail validation"))?;
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("drv-a-job-b-job-nightly") && msg.contains("nightly"),
-        "{msg}"
-    );
-
-    let mut ok_cfg = Config::default();
-    ok_cfg
-        .repo
-        .insert("alpha".into(), make_repo("alpha", &[("lint", cmd_job("true"))]));
-    ok_cfg
-        .repo
-        .insert("beta".into(), make_repo("beta", &[("lint", cmd_job("true"))]));
-    ok_cfg.validate()?;
-    Ok(())
-}
-
 fn cross_repo_colliding_lane_config(work_dir: std::path::PathBuf) -> Config {
     let mut cfg = Config {
         work_dir,

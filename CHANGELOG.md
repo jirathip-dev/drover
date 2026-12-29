@@ -148,6 +148,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A Forgejo token no longer shows up in the process list, and Git sends it only to the server of its repo. Before, it was
+  part of every Git command line, and Git sent it to any server it talked to, such as that of a submodule or a redirect.
+  Git no longer follows a redirect for such a repo: if your `clone_url` or `api_url` redirects, for example from
+  `http://` to `https://` or from the old name of a repo, set the final address. The error says so, and Drover then moves
+  the clone it already has to that address. This needs Git 2.31 or newer. See
+  [host logins](docs/configuration.md#host-logins) (#141).
+- On Anvil, a check with a state Drover does not know, such as `cancelled`, `timed_out` or `skipped`, or with no state,
+  now counts as failed and starts a fix round. Before, the PR waited for it without end. `queued` and `in_progress` count
+  as running. The states that Drover and Anvil write themselves mean what they did (#204).
 - Errors of Shed and of the code host no longer count as "nothing there" (#148):
   - While Shed cannot list the lanes, no heavy build slot and no `serial` lock counts as free.
   - When the host cannot say how a PR's checks stand, the PR waits for the next drive. Before, Drover ran the checks
@@ -357,6 +366,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **`github` and `azure` repos need `required_checks` to merge.** Without it, one green check of any kind released a
+  merge, even when the tests had not been reported yet. Drover now holds such a PR. What to do: list the CI checks that
+  must pass as `required_checks` under `[repo.<name>]`. The PR's waiting reason names the setting and the checks at that
+  head, a `pr-held` event records it, and `drover doctor` lists the repos without it. A required check that the host
+  skipped no longer counts as passed; `allow_skipped_checks = true` allows it again. An older Drover ignores that key. See
+  [required checks](docs/configuration.md#required-checks-on-github-and-azure) (#358).
+- **A branch named `drover/issue-<N>` no longer lets a stranger's PR in.** On GitHub, Azure and Forgejo, Drover took over
+  any PR on that branch, whoever opened it. Now the author must be trusted, or be the login Drover's own token belongs
+  to. Forgejo no longer trusts every author when `trusted_authors` is empty; only Anvil does. Otherwise no lane starts on
+  the issue, and its waiting reason names the PR, the author and what to do. PRs that
+  are already in the queue stay. If your lanes open PRs with another login than Drover's, add that login with
+  `drover trust add <repo> <author>`. See [stranger quarantine](docs/architecture/multi-host.md) (#359).
+- **A `token_file` that other users of the machine can read is refused.** Drover now stops such a repo with an error that
+  names the file and the fix, and works on in the other repos. What to do before you update: run `chmod 600` on every
+  `token_file`, and make sure it belongs to the user Drover runs as. `drover doctor` has a `token_file` row for each repo
+  that sets one. See [host logins](docs/configuration.md#host-logins) (#200).
 - Shed 0.5.0 is now the oldest supported version, so update Shed before Drover. A message sent into a running turn with
   `shed send --steer`, or a question of the agent, no longer makes Drover fail to read the lane's transcript, and a
   prompt that Shed refuses no longer leaves the lane marked `working`. The bundled SQLite is now 3.55.0 (#435).

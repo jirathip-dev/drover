@@ -32,13 +32,11 @@ pub(super) fn status(
     use crate::model::CheckState;
     let runs = host.pr_check_runs(pr)?;
     let checks = if cfg.uses_host_ci() {
-        match crate::host::evaluate_check_runs(&runs, &cfg.remote.required_checks) {
-            CheckState::None => CheckState::Pending,
-            other => other,
-        }
+        let ci = &cfg.remote;
+        crate::host::evaluate_required_checks(&runs, &ci.required_checks, ci.allow_skipped_checks)
     } else {
         let own = crate::host::evaluate_drover_check_runs(&runs);
-        match crate::host::evaluate_check_runs(&runs, &[]) {
+        match crate::host::evaluate_check_runs(&runs) {
             _ if cfg.check_cmd.is_some() => own,
             CheckState::Fail => CheckState::Fail,
             all if own == CheckState::Pass => all,
@@ -224,11 +222,6 @@ fn candidates(cwd: &Path) -> Vec<LaneBody> {
     lane.into_iter().chain(gate).collect()
 }
 
-#[cfg(test)]
-fn untried(cwd: &Path) -> Option<LaneBody> {
-    candidates(cwd).into_iter().next()
-}
-
 pub(super) fn fingerprint(cwd: &Path, found: &LaneBody) -> String {
     let body = digest(&found.body);
     match modified(cwd, found.source).and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()) {
@@ -335,12 +328,6 @@ impl Sync {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
-    let cfg = crate::config::RepoConfig::default();
-    sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), false, warnings)
-}
-
 fn sync_found(
     cfg: &crate::config::RepoConfig,
     host: &dyn RepoHost,
@@ -437,8 +424,8 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::{
-        read_trimmed, record, sync, untried, write, LaneBody, Sync, EARLY_BODY, FAILED_BODY, GATE_BODY, GATE_SEEN,
-        LIVE_GATE_BODY,
+        candidates, read_trimmed, record, sync_found, write, LaneBody, Sync, EARLY_BODY, FAILED_BODY, GATE_BODY,
+        GATE_SEEN, LIVE_GATE_BODY,
     };
     use crate::db::{Store, StoreAccess};
     use crate::drive::DriveReport;
@@ -454,6 +441,15 @@ mod tests {
         std::fs::create_dir_all(dir.join(".drover"))?;
         std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
         Ok(dir)
+    }
+
+    fn untried(cwd: &Path) -> Option<LaneBody> {
+        candidates(cwd).into_iter().next()
+    }
+
+    fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
+        let cfg = crate::config::RepoConfig::default();
+        sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), false, warnings)
     }
 
     fn lane_body(cwd: &Path, live: &str) -> Option<LaneBody> {

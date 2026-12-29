@@ -234,6 +234,14 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
 
+    struct Cleanup(std::path::PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
     fn setup_pair() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("drover-push-test-{}-{id}", std::process::id()));
@@ -307,13 +315,15 @@ mod tests {
     #[test]
     fn the_scanned_commit_is_pushed_with_the_forgejo_token() -> Result<()> {
         let (root, work) = setup_pair()?;
+        let _cleanup = Cleanup(root.clone());
         commit(&work, "work.txt", "done\n")?;
         let head = git_stdout(&work, &["rev-parse", "HEAD"])?;
         let (hooks, seen) = (root.join("hooks"), root.join("seen"));
         fs::create_dir_all(&hooks)?;
         let hook = hooks.join("pre-push");
+        let key = "http.https://git.example.com.extraHeader";
         let script = format!(
-            "#!/bin/sh\n{{ echo \"$GIT_CONFIG_PARAMETERS\"; cat; }} > '{}'\n",
+            "#!/bin/sh\n{{ git config --get '{key}'; cat; }} > '{}'\n",
             seen.display()
         );
         fs::write(&hook, script)?;
@@ -321,20 +331,21 @@ mod tests {
         git_stdout(&work, &["config", "core.hooksPath", &hooks.to_string_lossy()])?;
         let token_file = root.join("token");
         fs::write(&token_file, "test-token\n")?;
+        fs::set_permissions(&token_file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         let cfg = RepoConfig {
             provider: ProviderKind::Forgejo,
+            api_url: Some("https://git.example.com".into()),
             token_file: Some(token_file),
             ..RepoConfig::default()
         };
         scan_and_push_branch(&work, &cfg, &FakeHost::new(), 5, None, "drover/issue-5", PrStep::Open)?;
         let push = fs::read_to_string(&seen)?;
-        for part in [
-            format!("{head} {head} refs/heads/drover/issue-5"),
-            "Authorization: token test-token".into(),
-        ] {
-            assert!(push.contains(&part), "{part} was not used:\n{push}");
-        }
-        fs::remove_dir_all(&root)?;
+        let mut lines = push.lines();
+        assert_eq!(lines.next(), Some("Authorization: token test-token"));
+        let pushed = lines.next().unwrap_or_default();
+        let wanted = format!("{head} {head} refs/heads/drover/issue-5 ");
+        assert!(pushed.starts_with(&wanted), "{pushed}");
+        assert_eq!(lines.next(), None);
         Ok(())
     }
 

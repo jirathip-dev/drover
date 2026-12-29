@@ -12,6 +12,7 @@ fn on_host_ci() -> Result<Rig> {
     let mut rig = Rig::new(Tree::default())?;
     rig.cfg.check_cmd = None;
     rig.cfg.provider = ProviderKind::Github;
+    rig.cfg.remote.required_checks = vec!["drover/checks".into()];
     Ok(rig)
 }
 

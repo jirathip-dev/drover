@@ -13,7 +13,8 @@ slug = "my-repo"                    # "owner/repo" for GitHub, "org/project/repo
 api_url = "http://127.0.0.1:7781"
 integration = "staging"             # the only branch drover merges into
 check_cmd = "./.gatekeeper/run check"
-required_checks = []                # optional required host CI check names (GitHub/Azure)
+required_checks = []                # GitHub/Azure: the CI checks that must pass; without it no PR merges
+allow_skipped_checks = false        # GitHub/Azure: a skipped required check counts as passed
 protected_ci_paths = []             # extra CI/policy paths requiring owner approval on host-CI repos
 trusted_authors = []                # authors whose PRs Drover may adopt on remote hosts (besides repo owner & agent)
 drover_push = true                  # default true on GitHub/Azure: agents commit locally, Drover leak-scans & pushes
@@ -42,9 +43,30 @@ processes do not overwrite each other. See [stdio and a running server](mcp.md#s
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with
 `strictMcpConfig`.
 
+### Required checks on GitHub and Azure
+
+On a `github` or `azure` repo the host runs the checks, and Drover merges only when it knows which ones count:
+
+```toml
+[repo.my-repo]
+required_checks = ["test", "lint"]
+```
+
+- Use the names the host shows. On Azure DevOps a status with a genre is `<genre>/<name>`.
+- Without `required_checks` Drover reviews and merges no PR of the repo. A green licence or preview check, or a fast first job, does
+  not prove that the tests ran. `drover status` and `drover waiting` then give the reason with the names of the checks at
+  that head, a `pr-held` event records it, and `drover doctor` lists the repo. A failed check still starts a fix round.
+- A check that is missing or still runs keeps the PR waiting.
+- A required check that the host skipped (`skipped` or `neutral` on GitHub, `notApplicable` on Azure) does not count as
+  passed, unless another run with the same name passed. Set `allow_skipped_checks = true` if your CI skips a required
+  job on purpose, for example for changes to the docs only.
+
 ### Host logins
 
-`token_file` is the path of a file that holds the repo's API token, readable only by you. Without it, a `github` or
+`token_file` is the path of a file that holds the repo's API token. It must belong to the user Drover runs as and be
+closed to everyone else (`chmod 600 <file>`; `400` works too). Drover does not use a token file that another user could
+read or change: the repo stops with an error that names the file, other repos go on, and `drover doctor` shows a failed
+`token_file <repo>` row. This also applies to a secret that is mounted readable for a group. Without `token_file`, a `github` or
 `azure` repo uses a login of this machine, but only one that belongs to the server in `api_url`:
 
 | Server | Login without `token_file` |
@@ -57,6 +79,16 @@ Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude 
 If no login fits another server, Drover reports an error that names `token_file` and sends nothing. The same holds for
 `drover move`, which takes `--token-file`. For these two providers `api_url` must start with `https://`, unless it points
 to this machine.
+
+For a `forgejo` repo, Drover also hands the token to Git, for clone, fetch, push and the steps that can load LFS files.
+It is passed in Git's environment, never on the command line, and only for the server in the repo's `clone_url`, or in
+`api_url` when no `clone_url` is set. A submodule or LFS server at another address does not get it. If the server
+redirects to another address, Git stops with an error, because it would send the token on: set the final address in the
+config. This needs Git 2.31 or newer.
+
+Drover's own clone follows the config for every provider: when `clone_url` or `api_url` changes the clone address, Drover
+sets it as the `origin` of the clone it already has before the next fetch. You do not need to clone again. A redirect in
+that fetch stops the repo with the error above.
 
 ## Outbound mirrors and checks
 

@@ -55,12 +55,13 @@ one-time scanned migrations in either direction.
 - **Logins stay with their server.** `crates/hosts/src/login.rs` compares the parsed host of `api_url`, never a string
   prefix. Logins from the environment, `gh`'s github.com account and `az` go only to `api.github.com` and
   `dev.azure.com`. See [host logins](../configuration.md#host-logins).
-- **Host CI & `[law]`.** On `github` and `azure`, host CI is authoritative by default (`check_cmd` is skipped). Empty
-  checks fail closed (`Pending`); configured `required_checks` must all pass; local `.gatekeeper` `[law]` invariants are
-  still evaluated before merge; and any PR modifying CI/policy files (`.github/workflows/**`, `azure-pipelines*.yml` and
-  `.yaml` in any directory, `.gatekeeper/**`, `.drover/**`, plus `protected_ci_paths`) requires owner approval at that
-  exact head SHA (`ci-edit` ask). Both names of a renamed file count, a failed file lookup holds the merge, and a batch
-  never lands such a PR.
+- **Host CI & `[law]`.** On `github` and `azure`, host CI is authoritative by default (`check_cmd` is skipped). Every
+  check in `required_checks` must pass, and without that setting no PR merges, because the checks reported so far do not
+  prove that the real CI ran (see [required checks](../configuration.md#required-checks-on-github-and-azure)). Local
+  `.gatekeeper` `[law]` invariants are still evaluated before merge; and any PR modifying CI/policy files
+  (`.github/workflows/**`, `azure-pipelines*.yml` and `.yaml` in any directory, `.gatekeeper/**`, `.drover/**`, plus
+  `protected_ci_paths`) requires owner approval at that exact head SHA (`ci-edit` ask). Both names of a renamed file
+  count, a failed file lookup holds the merge, and a batch never lands such a PR.
 - **Drover push.** `drover_push` defaults to `true` on `github` and `azure`. Impl, fix and spike agents commit locally
   without pushing. When a lane ends, Drover scans every commit that is not on the integration branch, plus the title and
   body of a new PR, with `drover-leakscan`, pushes only if clean, and opens the PR. Commits a lane pushed itself are
@@ -83,8 +84,26 @@ one-time scanned migrations in either direction.
   continues where a failed run stopped. Only Anvil can import PRs, numbers, dates and authors. GitHub review summaries
   and inline comments are exported as PR comments. The report lists what was not moved, including dates the source does
   not give and reviews Drover cannot read from Forgejo or Azure.
-- **Stranger quarantine.** Untrusted PRs on remote hosts are silently quarantined by default until
+- **Stranger quarantine.** Untrusted PRs on remote hosts are quarantined by default until
   explicitly adopted or the author is added via `trusted_authors` / `drover trust add <repo> <author>`. The names
-  `drover` and `owner` are trusted on Anvil only, because anyone could register them elsewhere.
+  `drover` and `owner` are trusted on Anvil only, because anyone could register them elsewhere. Beside trusted authors,
+  only these PRs pass (#359). That holds for Forgejo too: without any `trusted_authors`, only the repo owner and the
+  configured `agent` are trusted there. Only Anvil trusts every author when no list is set, and a PR without an author:
+  - A PR the queue entry already tracks, because Drover opened it or the owner adopted it.
+  - A PR on the issue's own branch (`drover/issue-<N>`) whose author is the login Drover's own token belongs to. Drover
+    asks the host for that login: `GET /user` on GitHub and Forgejo, `connectionData` on Azure DevOps. The branch name
+    alone proves nothing, since anyone who may push can choose it. The answer, like every cached answer from GitHub and
+    Forgejo, is kept per token, so another token never gets the login of the one before it.
+  - On Anvil, any PR on the issue's own branch, because an author name there is not checked by a login.
+
+  An untrusted PR on the issue's own branch holds the issue: no lane starts, a finished lane pushes nothing to it, and
+  the waiting reason names the PR, its author and the ways out. What counts for a push is the branch it goes to: a
+  stranger's PR on `drover/issue-<N>` does not stop a push to the branch of an adopted PR. If Drover cannot read its own
+  login, for example with a GitHub App token, a PR that a lane opened by itself waits the same way until its author is
+  trusted.
+
+  Only the author of a PR is checked, not who pushed to it. Someone with push rights can still add commits to a PR that
+  Drover opened, and later lanes work on them. Give push rights only to people you trust with that, or protect
+  `drover/*` on the host.
 - **Protected branches.** `main`, `master`, `cfg.integration`, and `promote/*` are rejected as PR head branches. Drover never
   adopts such a PR, drops one it already tracks, and never pushes to or deletes these branches (#203).

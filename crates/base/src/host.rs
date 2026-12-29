@@ -9,8 +9,8 @@ pub use drover_hosts::fetch;
 pub use drover_hosts::forgejo;
 pub use drover_hosts::github;
 pub use drover_hosts::model::{
-    evaluate_check_runs, evaluate_drover_check_runs, CheckRunInfo, CheckState, HistoryBundle, HostComment, HostConfig,
-    HostIssue, HostPr, ImportSummary, MergeDeferred, MergeRefused, PendingMerge,
+    evaluate_check_runs, evaluate_drover_check_runs, evaluate_required_checks, CheckRunInfo, CheckState, HistoryBundle,
+    HostComment, HostConfig, HostIssue, HostPr, ImportSummary, MergeDeferred, MergeRefused, PendingMerge,
 };
 pub use drover_hosts::{
     civil_date, collect_pages, days_from_civil, format_utc_timestamp, invalidate_shared_cache, is_temporary,

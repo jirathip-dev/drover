@@ -14,6 +14,7 @@ fails. Read-only.
 | ``account `<name>` `` | a configured `account` / `default_account` is missing from shed or signed out |
 | `anvil <api>` | an Anvil repo's `api_url` `/api/v1/health` is not `{"ok": true}` |
 | `gatekeeper <repo>` | the repo has `.gatekeeper/config.toml` on its integration branch but no `.gatekeeper/run` wrapper and no `gatekeeper` on PATH, so its gate never runs (a configured `check_cmd` wins; no gatekeeper and no `check_cmd` is a warning) |
+| `required_checks <repo>` | warns when a `github` or `azure` repo has no `required_checks`, because none of its PRs can merge. See [required checks](configuration.md#required-checks-on-github-and-azure) |
 | `backup …` | `[backup]` is set and one of these is true: `litestream` is missing, the config was never installed, the configured databases cannot be streamed together, no Litestream or more than one runs with it, the newest upload of a database is more than `max_lag_secs` older than its newest write, or its sync errors have repeated for that long. When only a Litestream with other or unknown settings runs, the row is a warning, because Drover cannot see its uploads. See [the backup stream](configuration.md#the-backup-stream) |
 | `worktrees <repo>` | warns on issue worktrees no queued or in-flight issue owns, and names the dirty ones `clean` will keep |
 
@@ -21,8 +22,9 @@ fails. Read-only.
 
 One line per queued or in-flight issue: `<repo> #<n> <who>: <why> (<stage>, <age>) → <next command>`. `who` is
 `owner`, `drive`, `ci`, `reviewer` or `lane`. The first that applies wins: repo paused, parked, open owner ask,
-unmerged blocker (naming an unqueued one), a live review or work lane, a land hold, conflict, checks pending, checks
-failing, then for issues not started yet the recovery-cut cap, the full in-flight cap, or "next in the queue".
+unmerged blocker (naming an unqueued one), a live review or work lane, a land hold, a held PR that needs a setting or an
+answer from the owner, conflict, checks pending, checks failing, then for issues not started yet the recovery-cut cap,
+the full in-flight cap, or "next in the queue".
 It refuses to answer when shed can't list lanes, since it then can't tell a live lane from a gone one.
 
 ## Local checks during a daemon drive

@@ -45,10 +45,6 @@ fn is_pr_tracked_by_other(issue: u64, pr: &HostPr, entries: &[QueueEntry]) -> bo
     }) || crate::records::bundle::building(issue, pr, entries).is_some()
 }
 
-fn is_own_impl_branch(entry: &QueueEntry, pr: &HostPr) -> bool {
-    pr.head_branch == default_impl_branch(entry)
-}
-
 fn is_pr_eligible_for_entry_trusted(
     entry: &QueueEntry,
     cfg: &RepoConfig,
@@ -56,20 +52,15 @@ fn is_pr_eligible_for_entry_trusted(
     entries: &[QueueEntry],
     extra_trusted: &[String],
 ) -> bool {
-    let explicitly_tracked = entry.pr_number == Some(pr.number);
+    let is_own_branch = pr.head_branch == default_impl_branch(entry);
     pr.state.eq_ignore_ascii_case("open")
         && pr.same_repo
         && pr.base_branch == cfg.integration
         && !is_forbidden_head_branch(&pr.head_branch, &cfg.integration)
         && !pr.head_branch.starts_with(crate::spike::SPIKE_BRANCH_PREFIX)
         && !batch::is_batch_leftover(pr)
-        && crate::trust::is_pr_author_trusted(
-            cfg,
-            pr,
-            explicitly_tracked || is_own_impl_branch(entry, pr),
-            extra_trusted,
-        )
-        && (is_own_impl_branch(entry, pr) || is_auto_adopt_eligible(pr, cfg))
+        && crate::trust::is_pr_trusted(cfg, entry, pr, extra_trusted)
+        && (is_own_branch || is_auto_adopt_eligible(pr, cfg))
         && !entry.workflow.declined_prs.contains(&pr.number)
         && !is_pr_tracked_by_other(entry.issue, pr, entries)
 }
@@ -2975,6 +2966,7 @@ pub fn drive_repo_with_context(
         let decided = lane_push::fix_leak(&facts, decided);
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
+        let decided = holds::explain(&ctx, host, &pr_snapshot.prs, &facts, decided, actor, &mut report)?;
         merge_turn::give_up(&ctx, entry, &expected_pr, &facts, &decided)?;
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
@@ -4055,6 +4047,7 @@ pub mod captures;
 pub mod checks;
 pub mod claim;
 mod fix_check;
+pub(crate) mod holds;
 mod landing;
 mod lane_push;
 mod lookup;

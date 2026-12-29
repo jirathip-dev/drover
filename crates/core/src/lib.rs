@@ -196,7 +196,7 @@ mod tests {
             "demo".to_string(),
             RepoConfig {
                 provider: ProviderKind::Forgejo,
-                slug: "example/demo".into(),
+                slug: "owner/demo".into(),
                 check_cmd: Some("cargo test".into()),
                 ..repo
             },
@@ -2609,37 +2609,6 @@ mod tests {
         drop(held);
         assert!(other.try_lock().is_ok(), "free once the first pass ends");
         drop(other);
-        drop(std::fs::remove_file(&path));
-        Ok(())
-    }
-
-    #[test]
-    fn config_rejects_unknown_mirror_watch() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("drover-mw-cfg-{}.toml", std::process::id()));
-        std::fs::write(
-            &path,
-            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"push\", \"nightly\"]\nnightly_workflow = \"cloud.yml\"\npublish_releases = true\n",
-        )?;
-        let cfg = Config::load(&path)?;
-        let m = cfg
-            .repo("demo")?
-            .mirror
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("no mirror"))?;
-        assert_eq!(m.nightly_workflow(), "cloud.yml");
-        assert!(m.publish_releases);
-        std::fs::write(
-            &path,
-            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nwatch = [\"release\"]\n",
-        )?;
-        let err = Config::load(&path).err().map_or_else(String::new, |e| e.to_string());
-        assert!(err.contains("unknown watch `release`"), "{err}");
-        std::fs::write(
-            &path,
-            "[repo.demo]\nprovider = \"anvil\"\nslug = \"demo\"\n\n[[repo.demo.mirror]]\nremote_url = \"https://github.com/o/r\"\nnightly_workflow = \" \"\n",
-        )?;
-        assert!(Config::load(&path).is_err(), "empty nightly_workflow must be rejected");
         drop(std::fs::remove_file(&path));
         Ok(())
     }

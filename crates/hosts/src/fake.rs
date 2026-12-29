@@ -349,7 +349,8 @@ impl RepoHost for FakeHost {
                 mergeable: true,
                 draft: false,
                 url: format!("https://fake.local/repo/pulls/{n}"),
-                author: None,
+                author: Some("owner".into()),
+                own_login: true,
                 created_at: now_ts(),
                 updated_at: now_ts(),
                 merged_at: None,
@@ -444,7 +445,7 @@ impl RepoHost for FakeHost {
         self.with_state(|s| {
             s.pr_checks_calls += 1;
             if let Some(runs) = s.check_runs.get(&pr.head_sha) {
-                return evaluate_check_runs(runs, &[]);
+                return evaluate_check_runs(runs);
             }
             s.checks.get(&pr.head_sha).copied().unwrap_or(CheckState::None)
         })

@@ -1,0 +1,87 @@
+use super::{expand_tilde, filled_text, RepoConfig};
+use anyhow::{ensure, Context, Result};
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+const OTHER_USERS: u32 = 0o077;
+
+impl RepoConfig {
+    /// The token in `token_file`. Fails when another user of this machine could read or change that file.
+    pub fn load_token(&self) -> Result<Option<String>> {
+        self.token_file.as_deref().map(read_token).transpose()
+    }
+}
+
+fn read_token(file: &Path) -> Result<String> {
+    let path = expand_tilde(file);
+    let reading = || format!("reading token_file {}", path.display());
+    let mut open = File::open(&path).with_context(reading)?;
+    let meta = open.metadata().with_context(reading)?;
+    ensure_private(&path, &meta, rustix::process::geteuid().as_raw())?;
+    let mut raw = String::new();
+    open.read_to_string(&mut raw).with_context(reading)?;
+    filled_text("token_file", &path, &raw)
+}
+
+fn ensure_private(path: &Path, meta: &Metadata, user: u32) -> Result<()> {
+    let (file, mode) = (path.display(), meta.mode() & 0o777);
+    ensure!(
+        meta.uid() == user,
+        "token_file {file} belongs to another user of this machine, so Drover does not use it: `chown` it to the user Drover runs as, and `chmod 600` it"
+    );
+    ensure!(
+        mode & OTHER_USERS == 0,
+        "token_file {file} is open to other users of this machine (mode {mode:03o}), so Drover does not use it: run `chmod 600 {file}`"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::ScratchDir;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn bug_200_a_token_file_open_to_other_users_is_refused() -> Result<()> {
+        let dir = ScratchDir::new("token-file")?;
+        let file = dir.join("token");
+        std::fs::write(&file, " test-token\n")?;
+        let repo = RepoConfig {
+            token_file: Some(file.clone()),
+            ..RepoConfig::default()
+        };
+        for (mode, is_private) in [
+            (0o600, true),
+            (0o400, true),
+            (0o644, false),
+            (0o640, false),
+            (0o604, false),
+            (0o620, false),
+        ] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))?;
+            match repo.load_token() {
+                Ok(token) => {
+                    assert!(is_private, "{mode:o} was read");
+                    assert_eq!(token.as_deref(), Some("test-token"));
+                }
+                Err(why) => {
+                    let why = format!("{why:#}");
+                    assert!(!is_private, "{mode:o}: {why}");
+                    assert!(why.contains(&format!("chmod 600 {}", file.display())), "{why}");
+                    assert!(!why.contains("test-token"), "{why}");
+                }
+            }
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        let meta = std::fs::metadata(&file)?;
+        ensure_private(&file, &meta, meta.uid())?;
+        let foreign = ensure_private(&file, &meta, meta.uid() + 1)
+            .err()
+            .context("not refused")?;
+        assert!(foreign.to_string().contains("belongs to another user"), "{foreign}");
+        Ok(())
+    }
+}

@@ -214,11 +214,11 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
     Ok(())
 }
 
-struct StubWt(std::collections::HashMap<String, crate::worktree::BranchFacts>);
+pub(super) struct StubWt(pub(super) std::collections::HashMap<String, crate::worktree::BranchFacts>);
 
 impl super::WorktreeManager for StubWt {
     fn prepare(&self, _: &str, _: &crate::config::RepoConfig, _: u64, _: &str) -> anyhow::Result<std::path::PathBuf> {
-        Ok(std::path::PathBuf::from("/tmp"))
+        Ok(std::path::Path::new("/tmp").canonicalize()?)
     }
     fn run_checks(
         &self,

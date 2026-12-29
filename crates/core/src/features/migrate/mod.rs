@@ -1,5 +1,5 @@
 use crate::config::RepoConfig;
-use crate::git::{git_command, git_with_auth};
+use crate::git::{git_command, git_with_auth, refusal};
 use crate::host::{build_host, RepoHost};
 use crate::model::{HistoryBundle, HistoryComment, HistoryIssue, HistoryPr, ImportSummary, ProviderKind};
 use crate::service::DroverService;
@@ -325,15 +325,14 @@ fn scan_refs(bare: &Path, refs: &[MovedRef], private_names: &[String]) -> Result
 
 fn push_refs(bare: &Path, target: &RepoConfig, target_url: &str, refs: &[MovedRef]) -> Result<()> {
     for chunk in refs.chunks(PUSH_CHUNK) {
-        let out = git_command(target)?
+        let out = git_command(target, &["push", target_url])?
             .current_dir(bare)
-            .args(["push", target_url])
             .args(chunk.iter().map(|r| format!("{}:{}", r.sha, r.name)))
             .output()
             .context("pushing branches and tags to the target")?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("pushing branches and tags failed ({}): {}", out.status, stderr.trim());
+            let said = refusal(&out.stderr);
+            bail!("pushing branches and tags failed ({}): {said}", out.status);
         }
     }
     Ok(())

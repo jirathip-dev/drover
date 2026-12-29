@@ -1,7 +1,9 @@
 mod branch;
+mod identity;
 
 use crate::cache::{shared_cache, HostCache};
 use crate::http::{is_rate_limited, HttpPool, HttpRequest, HttpResponse};
+use crate::login::OwnLogin;
 use crate::model::{
     unconfirmed_merge, CheckRunInfo, CheckState, HostComment, HostConfig, HostIssue, HostPr, PendingMerge,
 };
@@ -30,6 +32,7 @@ pub struct ForgejoHost {
     cache: Arc<HostCache>,
     poll_ttl: Duration,
     timeout: Duration,
+    own: OwnLogin,
 }
 
 impl ForgejoHost {
@@ -48,11 +51,16 @@ impl ForgejoHost {
             cache: shared_cache(&cfg.cache_key()),
             poll_ttl: Duration::from_secs(cfg.poll_ttl_secs.max(1)),
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
+            own: OwnLogin::default(),
         })
     }
 
     fn build_request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<HttpRequest> {
-        let url = format!("{}/api/v1/repos/{}{}", self.api_base, self.slug, path);
+        self.request_to(method, &format!("/repos/{}{path}", self.slug), body)
+    }
+
+    fn request_to(&self, method: &str, path: &str, body: Option<&Value>) -> Result<HttpRequest> {
+        let url = format!("{}/api/v1{path}", self.api_base);
         let payload = body.map(serde_json::to_string).transpose()?;
         let mut req = HttpRequest::with_method(method, url, payload)
             .header("Accept", "application/json")
@@ -70,7 +78,7 @@ impl ForgejoHost {
         let req = self.build_request(method, path, body)?;
         let pool = HttpPool::shared()?;
         if method == "GET" {
-            return pool.cached_get(&self.cache, path, req, self.poll_ttl);
+            return pool.cached_get(&self.cache, &self.cache_key(path), req, self.poll_ttl);
         }
         self.accept(method, path, pool.send(req)?)
     }
@@ -137,39 +145,6 @@ impl ForgejoHost {
         }
     }
 
-    fn is_same_repo(&self, head: &FjBranchRef, base: &FjBranchRef) -> bool {
-        let head_id = head.repo_id.or_else(|| head.repo.as_ref().and_then(|r| r.id));
-        let base_id = base.repo_id.or_else(|| base.repo.as_ref().and_then(|r| r.id));
-        let head_name = head
-            .repo
-            .as_ref()
-            .and_then(|r| r.full_name.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let base_name = base
-            .repo
-            .as_ref()
-            .and_then(|r| r.full_name.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        if let (Some(hid), Some(bid)) = (head_id, base_id) {
-            if hid <= 0 || hid != bid {
-                return false;
-            }
-            if let Some(hname) = head_name {
-                let expected = base_name.unwrap_or(&self.slug);
-                return hname.eq_ignore_ascii_case(expected);
-            }
-            return true;
-        }
-        if let Some(hname) = head_name {
-            let expected = base_name.unwrap_or(&self.slug);
-            return hname.eq_ignore_ascii_case(expected);
-        }
-        false
-    }
-
     fn set_issue_state(&self, number: u64, state: &str) -> Result<()> {
         let payload = json!({ "state": state });
         let _: Value = self.request_json("PATCH", &format!("/issues/{number}"), Some(&payload))?;
@@ -177,12 +152,14 @@ impl ForgejoHost {
     }
 
     fn map_pr(&self, r: FjPr) -> HostPr {
+        let own_login = self.is_own(&r);
         let url = if r.html_url.is_empty() {
             format!("{}/pulls/{}", self.web_base, r.number)
         } else {
             r.html_url
         };
         HostPr {
+            own_login,
             number: r.number,
             issue: None,
             title: r.title,
@@ -191,7 +168,7 @@ impl ForgejoHost {
             head_branch: r.head.branch_name(),
             head_sha: r.head.sha.clone(),
             base_branch: r.base.ref_name.clone(),
-            same_repo: self.is_same_repo(&r.head, &r.base),
+            same_repo: r.head.is_in_repo_of(&r.base, &self.slug),
             mergeable: r.mergeable.unwrap_or(true),
             draft: r.draft.unwrap_or(false),
             url,
@@ -341,7 +318,10 @@ impl RepoHost for ForgejoHost {
     fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
         let payload = json!({ "title": title, "body": body, "head": head, "base": base });
         let item: FjPr = self.request_json("POST", "/pulls", Some(&payload))?;
-        Ok(self.map_pr(item))
+        Ok(HostPr {
+            own_login: true,
+            ..self.map_pr(item)
+        })
     }
 
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
