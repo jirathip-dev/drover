@@ -68,6 +68,10 @@ git tag v0.x.y <sha>
 git push git@github.com:jirathip-dev/drover.git v0.x.y
 ```
 
+`.gitattributes` lets Git keep the lines of both sides when two PRs add to `CHANGELOG.md`. After merging a PR that was
+open during a release cut, check that its entry is still under `## [Unreleased]`: the merge could leave it in the
+released section.
+
 `.github/workflows/release.yml` publishes nothing when the commit is not on `main`, the version differs from the tag
 or the changelog has no section for it. The newest `v0.x.y` by version is marked Latest.
 

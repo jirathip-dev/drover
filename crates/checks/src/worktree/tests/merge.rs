@@ -59,6 +59,45 @@ fn a_conflict_is_seen_when_a_later_directory_merges_cleanly() -> Result<()> {
 }
 
 #[test]
+fn issue_486_changelog_entries_of_two_branches_merge_and_other_conflicts_stay() -> Result<()> {
+    use crate::worktree::{ensure_issue_worktree, update_branch};
+    let (tmp, seed, work, cfg) = init_git_fixture("changelog-union")?;
+    let changelog = |entries: &str| format!("# Changelog\n\n## [Unreleased]\n\n### Added\n\n{entries}- Old (#1).\n");
+    let (one, two) = ("- First,\n  on two lines (#2).\n", "- Second (#3).\n");
+    let attributes = include_str!("../../../../../.gitattributes");
+    push_change(&seed, "staging", "", ".gitattributes", attributes)?;
+    push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let base = push_change(&seed, "staging", "", "CHANGELOG.md", &changelog(""))?;
+    let entry = push_change(&seed, "drover/issue-3", &base, "CHANGELOG.md", &changelog(two))?;
+    let clash = push_change(&seed, "drover/issue-4", &entry, "a.txt", "ours\n")?;
+    push_change(&seed, "staging", &base, "a.txt", "theirs\n")?;
+    let landed = push_change(&seed, "staging", "", "CHANGELOG.md", &changelog(one))?;
+    let wm = crate::worktree::manager::GitWorktreeManager { work_dir: work.clone() };
+
+    assert!(!wm.conflicts_with_integration("demo", &cfg, &entry)?);
+    assert!(wm.conflicts_with_integration("demo", &cfg, &clash)?);
+    assert!(wm.heads_merge_cleanly("demo", &landed, &entry));
+    assert!(!wm.heads_merge_cleanly("demo", &landed, &clash));
+
+    let wt = ensure_issue_worktree(&work, "demo", &cfg, 3, "drover/issue-3")?.worktree;
+    let updated = update_branch(&cfg, &wt, "drover/issue-3", &entry)?;
+    assert!(matches!(updated, UpdateOutcome::Updated { .. }), "{updated:?}");
+    let merged = std::fs::read_to_string(wt.join("CHANGELOG.md"))?;
+    assert_eq!(merged, changelog(&format!("{two}{one}")));
+
+    let wt = ensure_issue_worktree(&work, "demo", &cfg, 4, "drover/issue-4")?.worktree;
+    assert_eq!(
+        update_branch(&cfg, &wt, "drover/issue-4", &clash)?,
+        UpdateOutcome::Conflict {
+            files: strings(&["a.txt"]),
+            refused: None,
+        }
+    );
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
 fn git_branch_facts_and_update_merge_against_a_real_repo() -> Result<()> {
     use crate::worktree::{branch_facts, ensure_issue_worktree, update_branch};
     let (tmp, seed, work, cfg) = init_git_fixture("git")?;

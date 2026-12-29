@@ -675,12 +675,11 @@ fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ATTR_SOURCE", ours)
         .args(["merge-tree", "--write-tree", ours, theirs])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .output()
         .ok()
-        .and_then(|status| status.code())
+        .and_then(|out| out.status.code())
 }
 
 pub fn branch_facts(
