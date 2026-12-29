@@ -47,8 +47,7 @@ fn pre_pr_impl_crashes_backoff_escalate_reset_on_retry_and_never_exhaust_fix_rou
         },
         Arc::new(DummyWorktree { checks_ok: false }),
     )?;
-    let issue = host.create_issue("Build feature", "AC: works", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Build feature", "AC: works")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     finish(&lanes, "drv-demo-1-impl", "No space left on device")?;
@@ -111,8 +110,7 @@ fn slow_impl_exit_without_pr_respawns_without_backoff() -> Result<()> {
         max_rounds: 3,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Long run", "AC: works", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Long run", "AC: works")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     update_entry(&svc, issue.number, |e| {
@@ -140,8 +138,7 @@ fn pre_inflated_round_resets_when_open_pr_is_first_observed_even_on_wait_tick() 
         },
         Arc::new(DummyWorktree { checks_ok: false }),
     )?;
-    let issue = host.create_issue("Legacy inflated", "AC: works", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Legacy inflated", "AC: works")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     update_entry(&svc, issue.number, |e| {
@@ -168,8 +165,7 @@ fn vanished_impl_lane_records_attempt_backs_off_and_escalates_at_max_rounds() ->
         max_rounds: 3,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Vanished impl", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Vanished impl", "AC")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     lanes.with_state(|s| s.lanes.clear())?;
@@ -211,8 +207,7 @@ fn shed_listing_failure_keeps_tracked_impl_lane_without_counting_attempt_or_resp
         max_rounds: 3,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Shed outage", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Shed outage", "AC")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     lanes.with_state(|s| s.fail_list = true)?;
@@ -246,8 +241,7 @@ fn vanished_impl_lane_with_open_pr_clears_retry_without_counting_attempt() -> Re
         max_rounds: 3,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Opened PR then vanished", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Opened PR then vanished", "AC")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     host.create_pr("Opened PR then vanished", "Fixes #1", "drover/issue-1", "staging")?;
@@ -266,8 +260,7 @@ fn missing_impl_lane_refreshes_prs_when_pr_appears_between_lookups() -> Result<(
         max_rounds: 3,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Raced PR", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Raced PR", "AC")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     update_entry(&svc, issue.number, |e| {
@@ -314,8 +307,7 @@ fn delayed_harvest_uses_terminal_timestamp_and_still_applies_crash_backoff() -> 
         max_rounds: 5,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Delayed harvest crash", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Delayed harvest crash", "AC")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     let started = Store::now_ts() - (IMPL_FAST_EXIT_SECS + 80);
@@ -383,8 +375,7 @@ fn unknown_exit_time_after_long_delay_applies_conservative_backoff() -> Result<(
         max_rounds: 6,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Unknown exit timestamps", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Unknown exit timestamps", "AC")?;
     let now = Store::now_ts();
 
     assert_unknown_exit_backoff(&svc, &lanes, issue.number, "vanished", 1, 30, |l| {

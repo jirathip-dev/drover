@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use shed_client::fake::Server;
 use shed_client::proto::{EventKind, Method, RunParams};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -26,9 +26,7 @@ struct RecordingWorktree {
 }
 
 impl WorktreeManager for RecordingWorktree {
-    fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
-    }
+    crate::folders!(self, _ => self.dir.to_path_buf());
 
     fn run_checks(&self, _cwd: &Path, _check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         self.check_env
@@ -39,10 +37,6 @@ impl WorktreeManager for RecordingWorktree {
             false,
             "error: test acme_corp_fixture leaked Acme Corp into the log".into(),
         ))
-    }
-
-    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
     }
 }
 
@@ -127,8 +121,7 @@ fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
         check_env: Mutex::new(Vec::new()),
     });
     let (svc, host, lanes) = demo_service_with(private_repo(), worktrees.clone())?;
-    let issue = host.create_issue("Widget", "body", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "body")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     let impl_env = lanes
         .with_state(|s| s.spawned.first().map(|l| l.env.clone()))?
@@ -408,8 +401,7 @@ fn service_kicks_on_answered_ask_and_queued_issue() -> Result<()> {
             g.push((repo.map(ToString::to_string), reason.to_string()));
         }
     }));
-    let issue = host.create_issue("Widget", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "")?;
     let ask = svc.create_ask("demo", Some(issue.number), "owner", "Q?", &["A".into()], "test")?;
     svc.answer_ask(&ask.id, "1", "owner")?;
     let seen = seen.lock().map_err(|_| anyhow!("poisoned"))?.clone();

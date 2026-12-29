@@ -35,19 +35,12 @@ pub(crate) struct FakeRelay {
     pub key_file: PathBuf,
     seen: Arc<Mutex<Vec<Request>>>,
     answers: Answers,
-    dir: PathBuf,
-}
-
-impl Drop for FakeRelay {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
-    }
+    _dir: crate::scratch::ScratchDir,
 }
 
 impl FakeRelay {
     pub(crate) fn start(name: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("drover-apns-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("apns-{name}"))?;
         let key_file = dir.join("identity.pem");
         std::fs::write(&key_file, pem(&identity()?))?;
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))?;
@@ -66,7 +59,7 @@ impl FakeRelay {
             key_file,
             seen,
             answers,
-            dir,
+            _dir: dir,
         })
     }
 

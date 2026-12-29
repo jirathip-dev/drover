@@ -1,4 +1,4 @@
-use super::{set_pr_head, sh_git, temp_dir, test_repo_cfg};
+use super::{set_pr_head, sh_git, test_repo_cfg};
 use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
@@ -167,7 +167,7 @@ paths = [\"**\"]
 }
 
 struct Rig {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     ctl: PathBuf,
     cfg: Config,
     host: FakeHost,
@@ -215,7 +215,7 @@ impl Rig {
     }
 
     fn measuring(tag: &str, mode: &str, measure: Measure, edit: impl FnOnce(&mut Config)) -> Result<Self> {
-        let dir = temp_dir(tag)?.canonicalize()?;
+        let dir = crate::scratch::ScratchDir::in_dir(&std::env::temp_dir().canonicalize()?, tag)?;
         let ctl = dir.join("ctl");
         std::fs::create_dir_all(&ctl)?;
         std::fs::write(ctl.join("mode"), mode)?;
@@ -272,7 +272,7 @@ impl Rig {
         limits: &Arc<Mutex<Vec<Duration>>>,
     ) -> Result<DroverService> {
         let host = host.clone();
-        Ok(DroverService::with_components(
+        Ok(crate::tests::service_on(
             cfg.clone(),
             Store::open(&dir.join("state.db"))?,
             lanes.clone(),
@@ -283,7 +283,7 @@ impl Rig {
                 measure,
                 limits: Arc::clone(limits),
             }),
-            Arc::new(move |_| Ok(Box::new(host.clone()))),
+            &host,
         ))
     }
 
@@ -416,12 +416,6 @@ impl Rig {
         all.into_iter()
             .find(|e| e.kind == kind)
             .with_context(|| format!("no {kind}"))
-    }
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
     }
 }
 

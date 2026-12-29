@@ -221,14 +221,9 @@ struct NoBase {
 }
 
 impl WorktreeManager for NoBase {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
-    }
+    drover_checks::folders!(self, _ => self.dir.to_path_buf());
     fn issue_worktree(&self, _: &str, _: &RepoConfig, _: u64) -> Option<PathBuf> {
         Some(self.dir.to_path_buf())
-    }
-    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
     }
     fn run_checks(&self, _: &Path, command: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
         self.ran.lock().map_err(|_| anyhow!("poisoned"))?.push(command.into());

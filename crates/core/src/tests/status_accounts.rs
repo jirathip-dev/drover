@@ -2,7 +2,6 @@ use super::DummyWorktree;
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
-use crate::host::RepoHost;
 use crate::model::{binding_window, normalize_windows, AccountInfo, AccountSummary, QuotaWindow, UsageWindow};
 use crate::service::DroverService;
 use crate::shed::{provider_of, FakeLaneRunner, ShedRunner};
@@ -30,12 +29,12 @@ fn service_with_shed(agent: &str, socket: &std::path::Path) -> Result<DroverServ
         repo: repos,
         ..Config::default()
     };
-    Ok(DroverService::with_components(
+    Ok(crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         Arc::new(ShedRunner::new(socket)),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     ))
 }
 
@@ -444,8 +443,7 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
             ..RepoConfig::default()
         },
     );
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         Config {
             repo: repos,
             ..Config::default()
@@ -453,7 +451,7 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     lanes.with_state(|s| {
         s.accounts.insert(
@@ -465,8 +463,7 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
         );
     })?;
 
-    let issue = host.create_issue("Rotate AG", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Rotate AG", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     lanes.with_state(|s| {
         if let Some(l) = s.lanes.get_mut("drv-demo-1-impl") {

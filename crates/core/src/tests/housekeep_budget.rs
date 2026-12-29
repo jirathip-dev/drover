@@ -122,12 +122,12 @@ fn checkouts_that_become_active_or_gain_work_mid_pass_are_kept_with_reasons() ->
         return Err(anyhow!("four checkouts"));
     };
     let lanes = Arc::new(FakeLaneRunner::new());
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
     .with_drive_lock_for_test(tmp.join("drive.lock"));
     let report = svc.housekeep_with_budget_for_test(
@@ -176,12 +176,12 @@ fn an_unreadable_lane_inventory_is_its_own_stop_reason() -> Result<()> {
     let (cfg, store, checkouts) = fixture(&tmp, 1)?;
     let lanes = Arc::new(FakeLaneRunner::new());
     lanes.with_state(|s| s.fail_list = true)?;
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes,
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     );
     let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
     assert_eq!(report.stop, Some(StopReason::InventoryUnavailable));
@@ -331,12 +331,12 @@ fn a_merged_folder_is_cleared_off_the_drive_lock_unless_a_lane_or_check_uses_it(
     });
     serde_json::to_writer(&check, &claim)?;
     let lock = tmp.join("drive.lock");
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
     .with_drive_lock_for_test(lock.clone());
 

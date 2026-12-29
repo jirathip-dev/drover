@@ -16,8 +16,7 @@ fn ready_to_merge() -> Result<(
     std::sync::Arc<crate::shed::FakeLaneRunner>,
 )> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Add widget", "Please add a widget", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Add widget", "Please add a widget")?;
     svc.drive_now(Some("demo"), "test")?;
     host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -270,8 +269,7 @@ fn queue_update_workflow_keeps_what_drive_wrote_after_an_earlier_read() -> Resul
 #[test]
 fn waiting_refuses_when_shed_cannot_list_lanes() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Widget", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Widget", "")?;
     svc.drive_now(Some("demo"), "test")?;
     lanes.with_state(|s| s.fail_list = true)?;
     let err = err_text(svc.waiting(Some("demo")));

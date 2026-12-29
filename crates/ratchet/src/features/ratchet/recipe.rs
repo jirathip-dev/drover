@@ -1061,16 +1061,8 @@ max_bytes = 2000000
 
     #[test]
     fn dir_resolve_propagates_read_errors_instead_of_falling_back_to_builtins() -> Result<()> {
-        struct CleanDir(std::path::PathBuf);
-        impl Drop for CleanDir {
-            fn drop(&mut self) {
-                drop(std::fs::remove_dir_all(&self.0));
-            }
-        }
-        let dir = CleanDir(std::env::temp_dir().join(format!("drv-ratchet-recipe-err-{}", std::process::id())));
-        drop(std::fs::remove_dir_all(&dir.0));
-        std::fs::create_dir_all(&dir.0)?;
-        let root = dir.0.as_path();
+        let dir = drover_base::scratch::ScratchDir::new("recipe-err")?;
+        let root: &Path = &dir;
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
 
         let Resolved::Recipe { from, .. } = resolve(&Dir(root), "shrink")? else {
@@ -1101,20 +1093,11 @@ max_bytes = 2000000
         Ok(())
     }
 
-    struct TempGitRepo(std::path::PathBuf);
-
-    impl Drop for TempGitRepo {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
+    struct TempGitRepo(drover_base::scratch::ScratchDir);
 
     impl TempGitRepo {
         fn new(label: &str) -> Result<Self> {
-            let path = std::env::temp_dir().join(format!("drv-ratchet-{label}-{}", std::process::id()));
-            drop(std::fs::remove_dir_all(&path));
-            std::fs::create_dir_all(&path)?;
-            let repo = Self(path);
+            let repo = Self(drover_base::scratch::ScratchDir::new(label)?);
             repo.git(&["init", "-q"])?;
             repo.git(&["config", "user.email", "test@example.com"])?;
             repo.git(&["config", "user.name", "Test"])?;
@@ -1149,7 +1132,7 @@ max_bytes = 2000000
     #[test]
     fn dir_and_git_tree_agree_on_large_package_json_and_oversized_recipe() -> Result<()> {
         let repo = TempGitRepo::new("large-pkg-parity")?;
-        let root = repo.0.as_path();
+        let root = &repo.0;
 
         let padding = "x".repeat(300 * 1024);
         let big_pkg = format!(
@@ -1199,7 +1182,7 @@ max_bytes = 2000000
         use std::os::unix::fs::symlink;
 
         let repo = TempGitRepo::new("symlink-marker-parity")?;
-        let root = repo.0.as_path();
+        let root = &repo.0;
 
         std::fs::create_dir_all(root.join("crates/app"))?;
         std::fs::write(root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\n")?;
@@ -1239,7 +1222,7 @@ max_bytes = 2000000
         use std::os::unix::fs::symlink;
 
         let repo = TempGitRepo::new("symlink-gk-recipe-parity")?;
-        let root = repo.0.as_path();
+        let root = &repo.0;
 
         std::fs::create_dir_all(root.join("shared"))?;
         std::fs::write(root.join("shared/gk.toml"), "packs = [\"core\"]\n")?;

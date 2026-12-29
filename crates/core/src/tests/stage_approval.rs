@@ -6,7 +6,6 @@ use crate::model::IssueStage;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::Result;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,17 +14,9 @@ struct DirWorktree {
 }
 
 impl WorktreeManager for DirWorktree {
-    fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
-    }
+    crate::folders!(self, _ => self.dir.clone());
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
-
-    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
-    }
+    crate::checks_pass!();
 }
 
 fn tmpdir(name: &str) -> Result<PathBuf> {

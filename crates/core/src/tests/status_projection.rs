@@ -73,7 +73,7 @@ fn projection_service(cfg: Config, store: Store) -> DroverService {
 
 fn projection_service_on(cfg: Config, store: Store, host: &FakeHost) -> DroverService {
     let (lanes, trees) = (FakeLaneRunner::new(), DummyWorktree { checks_ok: true });
-    super::service_on(cfg, store, Arc::new(lanes), Arc::new(trees), host)
+    crate::tests::service_on(cfg, store, Arc::new(lanes), Arc::new(trees), host)
 }
 
 #[test]

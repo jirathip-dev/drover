@@ -70,9 +70,7 @@ impl WorktreeManager for NetworkWorktree {
         Some(self.root.join(format!("issue-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _r: &str, _c: &RepoConfig, job: &str) -> Result<PathBuf> {
         self.ensure_subdir(&format!("job-{job}"))
@@ -345,8 +343,7 @@ fn spawn_verify_lane(
     lanes: &FakeLaneRunner,
     issue_cwd: &Path,
 ) -> Result<PathBuf> {
-    let issue = host.create_issue("Add dashboard", "Render dashboard", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(svc, host, "Add dashboard", "Render dashboard")?;
     svc.drive_now(Some("demo"), "test")?;
     std::fs::create_dir_all(issue_cwd.join(".drover"))?;
     std::fs::write(
@@ -430,7 +427,6 @@ fn verify_lane_injects_har_dir_and_harvest_scrubs_verify_and_explore_hars() -> R
 
 fn public_github_service() -> Result<(DroverService, FakeHost)> {
     let fake_host = FakeHost::new();
-    let host_clone = fake_host.clone();
     let mut repos = BTreeMap::new();
     repos.insert(
         "pub".to_string(),
@@ -441,7 +437,7 @@ fn public_github_service() -> Result<(DroverService, FakeHost)> {
             ..RepoConfig::default()
         },
     );
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         Config {
             repo: repos,
             ..Config::default()
@@ -449,7 +445,7 @@ fn public_github_service() -> Result<(DroverService, FakeHost)> {
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(super::DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &fake_host,
     );
     Ok((svc, fake_host))
 }

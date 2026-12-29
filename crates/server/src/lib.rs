@@ -156,20 +156,8 @@ mod tests {
 
     struct NoopWorktree;
     impl WorktreeManager for NoopWorktree {
-        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
-        }
-        fn run_checks(
-            &self,
-            _: &std::path::Path,
-            _: &str,
-            _: &std::collections::BTreeMap<String, String>,
-        ) -> Result<(bool, String)> {
-            Ok((true, "ok".into()))
-        }
-        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
-        }
+        drover_core::folders!(self, _ => PathBuf::from("/tmp/noop"));
+        drover_core::checks_pass!();
     }
 
     fn test_service() -> Result<Arc<DroverService>> {
@@ -908,9 +896,7 @@ mod tests {
     }
 
     impl WorktreeManager for GatedChecks {
-        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
-        }
+        drover_core::folders!(self, _ => PathBuf::from("/tmp/noop"));
         fn run_checks(
             &self,
             _: &std::path::Path,
@@ -924,9 +910,6 @@ mod tests {
                 rx.recv_timeout(Duration::from_secs(60))?;
             }
             Ok((true, "ok".into()))
-        }
-        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
         }
     }
 
@@ -1714,14 +1697,7 @@ mod tests {
         fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
             Ok(std::env::temp_dir())
         }
-        fn run_checks(
-            &self,
-            _: &std::path::Path,
-            _: &str,
-            _: &std::collections::BTreeMap<String, String>,
-        ) -> Result<(bool, String)> {
-            Ok((true, "ok".into()))
-        }
+        drover_core::checks_pass!();
         fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
             let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
             if let Some(tx) = entered {
@@ -1964,17 +1940,7 @@ mod tests {
             Ok(lane)
         }
 
-        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-            self.inner.read_lane(name, lines)
-        }
-
-        fn close_lane(&self, name: &str) -> Result<drover_core::shed::Closed> {
-            self.inner.close_lane(name)
-        }
-
-        fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-            self.inner.send_lane(name, text)
-        }
+        drover_core::lane_calls!(self.inner: read_lane close_lane send_lane);
     }
 
     async fn spawn_advisory_and_assert_no_premature_sse(

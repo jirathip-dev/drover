@@ -195,12 +195,12 @@ fn one_issue_gives_one_ask_across_passes_and_a_restart() -> Result<()> {
             repo: BTreeMap::from([("demo".to_string(), rcfg)]),
             ..Config::default()
         };
-        Ok(DroverService::with_components(
+        Ok(crate::tests::service_on(
             cfg,
             Store::open(db)?,
             Arc::new(FakeLaneRunner::new()),
             Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+            &FakeHost::new(),
         ))
     };
     let db = dir.join("drover.db");

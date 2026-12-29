@@ -1,7 +1,7 @@
-use crate::model::{AccountInfo, LaneInfo};
+pub use crate::model::{AccountInfo, LaneInfo};
 use crate::shed::lane_tmp::LaneTmp;
 use crate::shed::{
-    Closed, FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec, StillOpen, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL,
+    FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec, StillOpen, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL,
 };
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -15,6 +15,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+mod fakes;
 
 pub const LIMIT_TEXT: &str = "You've hit your limit · resets 3pm";
 
@@ -61,24 +63,10 @@ impl<'a> AfterStart<'a> {
 }
 
 impl LaneRunner for AfterStart<'_> {
-    fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
-        self.inner.list_lanes(repo)
-    }
+    crate::lane_calls!(self.inner: list_lanes read_lane close_lane send_lane accounts);
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
         let lane = self.inner.spawn_lane(spec)?;
         (self.hook)().map(|()| lane)
-    }
-    fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-        self.inner.read_lane(name, lines)
-    }
-    fn close_lane(&self, name: &str) -> Result<Closed> {
-        self.inner.close_lane(name)
-    }
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-        self.inner.send_lane(name, text)
-    }
-    fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
-        self.inner.accounts(provider)
     }
 }
 

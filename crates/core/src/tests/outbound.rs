@@ -29,14 +29,14 @@ fn scheduler_and_queue_writes_finish_while_status_post_is_blocked() -> Result<()
         }
     }
 
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         config(repo(route())?),
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(GitWorktreeManager {
             work_dir: "unused".into(),
         }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     ));
     mirror(svc.as_ref(), SHA, true)?;
     gate(svc.as_ref(), SHA, true)?;

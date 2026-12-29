@@ -42,9 +42,7 @@ impl WorktreeManager for RatchetWorktree {
         Ok(self.root.join(format!("issue-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         let dir = self.root.join(format!("job-{job}"));
@@ -216,8 +214,7 @@ fn a_ratchet_job_with_a_recipe_seeds_and_files_one_issue_a_week() -> Result<()> 
 #[test]
 fn filed_ideas_queue_whole_goal_and_10x_ideas_ahead_of_the_rest() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(speed_job(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let job_issue = host.create_issue("speed-app: demo week of 2026-12-14", "", &[])?;
-    svc.queue_add("demo", job_issue.number, "test")?;
+    let job_issue = crate::tests::queued(&svc, &host, "speed-app: demo week of 2026-12-14", "")?;
     svc.with_store(|s| store::record_job_issue(s, "demo", "speed-app", job_issue.number, Some("perf"), "test"))?;
 
     let small = file::file_idea(
@@ -446,8 +443,7 @@ fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
 #[test]
 fn counterexample_files_bug_repro_at_queue_front_and_enforces_lane() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(speed_job(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let existing = host.create_issue("normal work", "", &[])?;
-    svc.queue_add("demo", existing.number, "test")?;
+    let existing = crate::tests::queued(&svc, &host, "normal work", "")?;
     let bug_job = host.create_issue("bug-tests: demo week of 2026-12-14", "", &["ratchet".into()])?;
     let inv_job = host.create_issue("invariants: demo week of 2026-12-14", "", &["ratchet".into()])?;
     let speed = host.create_issue("speed-app: demo week of 2026-12-14", "", &["ratchet".into()])?;
@@ -507,8 +503,7 @@ fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<
         "L4: never drop ratchet rows",
     )?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L4 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "add L4 law", "")?;
     svc.drive_now(Some("demo"), "test")?;
     host.create_pr(
         "add L4",
@@ -544,8 +539,7 @@ fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<
 fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
     let wt = Arc::new(RatchetWorktree::with_law_change("law-rej", "L5: overly broad law")?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L5 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "add L5 law", "")?;
     svc.drive_now(Some("demo"), "test")?;
     let pr = host.create_pr(
         "add L5",
@@ -578,8 +572,7 @@ fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result
         "L6: never skip checks",
     )?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L6 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "add L6 law", "")?;
     svc.drive_now(Some("demo"), "test")?;
     host.create_pr(
         "add L6",
@@ -630,8 +623,7 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
         "L7: approval follows digest across heads",
     )?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L7 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "add L7 law", "")?;
     svc.drive_now(Some("demo"), "test")?;
     let pr = host.create_pr(
         "add L7",
@@ -1119,8 +1111,7 @@ fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
 #[test]
 fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let speed_issue = host.create_issue("speed-app: demo week of 2026-12-14", "", &[])?;
-    svc.queue_add("demo", speed_issue.number, "test")?;
+    let speed_issue = crate::tests::queued(&svc, &host, "speed-app: demo week of 2026-12-14", "")?;
     svc.with_store(|s| store::record_job_issue(s, "demo", "speed-app", speed_issue.number, Some("perf"), "test"))?;
 
     let wrong_job = file::file_removal(&svc, "demo", speed_issue.number, "remove flag", "evidence", "test")
@@ -1138,8 +1129,7 @@ fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
 #[test]
 fn shrink_removal_files_unqueued_proposal_and_acts_on_owner_answer() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let shrink_issue = host.create_issue("shrink: demo week of 2026-12-14", "", &[])?;
-    svc.queue_add("demo", shrink_issue.number, "test")?;
+    let shrink_issue = crate::tests::queued(&svc, &host, "shrink: demo week of 2026-12-14", "")?;
     svc.with_store(|s| store::record_job_issue(s, "demo", "shrink", shrink_issue.number, Some("refactor"), "test"))?;
 
     let first = file::file_removal(
@@ -1548,13 +1538,12 @@ impl SharedRatchetFixture {
             std::fs::write(app_dir.join("speed-app.toml"), SPEED)?;
         }
         let open_svc = |wt: Arc<dyn WorktreeManager>| -> Result<Arc<DroverService>> {
-            let h = host.clone();
-            Ok(Arc::new(DroverService::with_components(
+            Ok(Arc::new(crate::tests::service_on(
                 cfg.clone(),
                 crate::db::Store::open(&db_path)?,
                 Arc::new(crate::shed::FakeLaneRunner::new()),
                 wt,
-                Arc::new(move |_| Ok(Box::new(h.clone()))),
+                &host,
             )))
         };
         let svc_daemon = open_svc(daemon_wt.clone())?;

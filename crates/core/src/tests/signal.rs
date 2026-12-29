@@ -77,8 +77,7 @@ fn issue_flag_without_queue_or_crash_still_routes_to_owner_ask() -> Result<()> {
 #[test]
 fn queue_flag_and_crash_issue_auto_queue_at_front_without_owner_ask() -> Result<()> {
     let (svc, host, _) = demo_service(RepoConfig::default())?;
-    let existing = host.create_issue("Normal backlog item", "Do later", &[])?;
-    svc.queue_add("demo", existing.number, "test")?;
+    let existing = crate::tests::queued(&svc, &host, "Normal backlog item", "Do later")?;
 
     let mut q_req = req("urgent-1", "Queue backlog growing");
     q_req.issue = true;
@@ -162,8 +161,7 @@ fn paused_repo_skips_auto_queue_and_falls_back_to_owner_ask() -> Result<()> {
 #[test]
 fn answering_signal_ask_queues_keeps_or_closes_the_filed_issue() -> Result<()> {
     let (svc, host, _) = demo_service(RepoConfig::default())?;
-    let backlog = host.create_issue("Existing work", "", &[])?;
-    svc.queue_add("demo", backlog.number, "test")?;
+    let backlog = crate::tests::queued(&svc, &host, "Existing work", "")?;
 
     let r1 = svc.signal(&req("triage-q", "Needs immediate fix"), "cli")?;
     let a1 = r1.ask_id.ok_or_else(|| anyhow::anyhow!("missing ask 1"))?;

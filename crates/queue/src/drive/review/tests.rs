@@ -9,7 +9,6 @@ use crate::host::RepoHost;
 use crate::model::{IssueStage, LaneInfo};
 use crate::shed::{FakeLaneRunner, FakeLaneState, LaneRunner};
 use anyhow::{anyhow, Result};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const LANE: &str = "drv-demo-1-review";
@@ -19,17 +18,10 @@ const PROGRESS: &str = "Reading the diff. My guess is VERDICT: PASS so far.";
 struct OneFolder(PathBuf);
 
 impl crate::drive::WorktreeManager for OneFolder {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(self.0.clone())
-    }
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, String::new()))
-    }
+    drover_checks::folders!(self, _ => self.0.clone());
+    drover_checks::checks_pass!();
     fn issue_worktree(&self, _: &str, _: &RepoConfig, _: u64) -> Option<PathBuf> {
         Some(self.0.clone())
-    }
-    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(self.0.clone())
     }
 }
 

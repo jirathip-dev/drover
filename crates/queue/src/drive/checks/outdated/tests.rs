@@ -23,16 +23,14 @@ type Change = fn(&FakeHost, u64) -> Result<()>;
 const LOOK: Duration = Duration::from_millis(20);
 
 struct Rig {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     host: FakeHost,
     pr: HostPr,
 }
 
 impl Rig {
     fn new(tag: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("drover-outdated-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("outdated-{tag}"))?;
         let host = FakeHost::new();
         let pr = host.create_pr("PR", "Fixes #7", "drover/issue-7", "staging")?;
         let rig = Self { dir, host, pr };
@@ -48,7 +46,7 @@ impl Rig {
             pr: self.pr.number,
             head: self.pr.head_sha.clone(),
             branch: self.pr.head_branch.clone(),
-            cwd: self.dir.clone(),
+            cwd: self.dir.to_path_buf(),
             body: self.pr.body.clone(),
             refused: Vec::new(),
             command: command.into(),
@@ -71,7 +69,7 @@ impl Rig {
             outdated: Some(&head),
         };
         let trees = GitWorktreeManager {
-            work_dir: self.dir.clone(),
+            work_dir: self.dir.to_path_buf(),
         };
         std::thread::scope(|scope| {
             let change = scope.spawn(move || {
@@ -88,12 +86,6 @@ impl Rig {
 
     fn has(&self, file: &str) -> bool {
         self.dir.join(file).exists()
-    }
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
     }
 }
 
@@ -184,7 +176,7 @@ fn a_verdict_needs_the_checked_commit_and_branch_without_edits_within_the_limit(
     let mut check = rig.check("");
     check.head = git(&rig, &["rev-parse", "HEAD"])?;
     let trees = GitWorktreeManager {
-        work_dir: rig.dir.clone(),
+        work_dir: rig.dir.to_path_buf(),
     };
     let look = |check: &Check, limit: u64| {
         let newer = HeadWatch::start(Arc::new(rig.host.clone()), check, Duration::from_hours(1))?;
@@ -275,7 +267,7 @@ impl Finished {
         let newer = HeadWatch::start(Arc::clone(&host), &self.check, every)?;
         let trees = Trees {
             git: GitWorktreeManager {
-                work_dir: self.rig.dir.clone(),
+                work_dir: self.rig.dir.to_path_buf(),
             },
             looks: AtomicUsize::new(0),
             after_look,
@@ -304,7 +296,7 @@ fn an_edit_while_the_result_waits_for_the_drive_lock_gets_no_verdict() -> Result
         let done = Finished::new(tag)?;
         let newer = HeadWatch::start(Arc::new(done.rig.host.clone()), &done.check, NEVER)?;
         let trees = GitWorktreeManager {
-            work_dir: done.rig.dir.clone(),
+            work_dir: done.rig.dir.to_path_buf(),
         };
         let held = crate::lockfile::acquire(&done.lock, crate::lockfile::Mode::Exclusive)?;
         let (held, looks) = (Cell::new(Some(held)), Cell::new(0));

@@ -271,8 +271,7 @@ fn only_a_merge_drover_left_is_cleared_and_a_fix_lanes_merge_is_resumed() -> Res
 fn a_refused_rebuild_is_recorded_and_starts_the_fix_lane_with_the_conflict() -> Result<()> {
     let wt = Arc::new(ScriptedWorktree::default());
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
-    let issue = host.create_issue("Add widget", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Add widget", "AC")?;
     let pr = host.create_pr("Add widget", "Fixes #1", BRANCH, "staging")?;
     wt.set_behind(&pr.head_sha, true)?;
     wt.set_outcome(UpdateOutcome::NoCapacity)?;
@@ -316,8 +315,7 @@ fn a_full_host_holds_the_update_of_a_heavy_repo_with_lane_limits() -> Result<()>
             wt.clone(),
             &host,
         );
-        let issue = host.create_issue("Add widget", "AC", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        crate::tests::queued(&svc, &host, "Add widget", "AC")?;
         let pr = host.create_pr("Add widget", "Fixes #1", BRANCH, "staging")?;
         wt.set_behind(&pr.head_sha, true)?;
         wt.set_outcome(UpdateOutcome::UpToDate)?;

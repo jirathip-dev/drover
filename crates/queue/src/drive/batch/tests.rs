@@ -42,15 +42,10 @@ struct Tree {
 }
 
 impl WorktreeManager for Tree {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(std::env::temp_dir())
-    }
+    drover_checks::folders!(self, _ => std::env::temp_dir());
     fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
         self.checks.fetch_add(1, SeqCst);
         Ok((true, String::new()))
-    }
-    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(std::env::temp_dir())
     }
     fn batch_tree(&self) -> Option<&dyn BatchTree> {
         Some(self)

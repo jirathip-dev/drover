@@ -12,7 +12,7 @@ pub mod model;
 pub mod time;
 
 use anyhow::Result;
-use drover_laws::merge::MayMerge;
+pub use drover_laws::merge::MayMerge;
 use model::{
     CheckRunInfo, CheckState, HistoryBundle, HostComment, HostConfig, HostIssue, HostPr, ImportSummary, PendingMerge,
     ProviderKind,

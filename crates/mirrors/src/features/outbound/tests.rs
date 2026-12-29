@@ -823,13 +823,7 @@ mod snapshot {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    struct Sandbox(PathBuf);
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
-        }
-    }
-
+    struct Sandbox(drover_base::scratch::ScratchDir);
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
         let out = Command::new("git")
             .args([
@@ -859,8 +853,7 @@ mod snapshot {
 
     impl Fixture {
         fn new(name: &str) -> Result<Self> {
-            let path = std::env::temp_dir().join(format!("drover-snapshot-{name}-{}", std::process::id()));
-            fs::create_dir(&path)?;
+            let path = drover_base::scratch::ScratchDir::new(&format!("snapshot-{name}"))?;
             let tmp = Sandbox(path);
             let root = tmp.0.join("clone");
             let lanes = tmp.0.join("lanes");

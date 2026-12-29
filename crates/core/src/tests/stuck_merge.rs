@@ -7,8 +7,8 @@ use crate::drive::{DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::model::{AskRecord, HostPr, IssueStage, MergeRetry, QueueEntry, RETRY_STUCK_MERGE_OPTION};
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const UNCONFIRMED: &str = "Anvil merge unconfirmed, refresh PR before retrying";
@@ -250,9 +250,7 @@ impl WorktreeManager for HookedWorktree {
         Ok(PathBuf::from(format!("/tmp/drv-stuck-merge-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(format!("/tmp/drv-stuck-merge-job-{job}")))

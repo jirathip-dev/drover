@@ -1,4 +1,5 @@
-use crate::config::{Config, RepoConfig};
+use crate::config::Config;
+pub use crate::config::RepoConfig;
 use crate::shed::FakeLaneRunner;
 use crate::worktree::resolve::left_at;
 use crate::worktree::{ensure_issue_worktree, is_dirty, merge_parent, update_branch, UpdateOutcome};
@@ -7,6 +8,7 @@ use drover_store::test_support::test_git_config;
 use std::path::{Path, PathBuf};
 
 pub mod disk;
+mod fakes;
 
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     use anyhow::Context;

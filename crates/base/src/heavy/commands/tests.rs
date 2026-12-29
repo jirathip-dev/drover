@@ -1,17 +1,15 @@
-use super::{configure, nonce, Command, Config, Entry, Pool, Queue, WAIT};
+use super::{configure, Command, Config, Entry, Pool, Queue, WAIT};
 use crate::config::RepoConfig;
+use crate::scratch::ScratchDir;
 use anyhow::{Context, Result};
 use std::{fs, path::PathBuf, time::Duration};
 
-struct Fixture(PathBuf);
+struct Fixture(ScratchDir);
 
 impl Fixture {
     fn make() -> Result<Self> {
-        let root = std::env::temp_dir()
-            .canonicalize()?
-            .join(format!("drover-heavy-{}", nonce()?));
-        fs::create_dir(&root)?;
-        Ok(Self(root))
+        let base = std::env::temp_dir().canonicalize()?;
+        Ok(Self(ScratchDir::in_dir(&base, "heavy")?))
     }
 
     fn config(&self, cap: Option<usize>) -> Result<Config> {
@@ -34,12 +32,6 @@ impl Fixture {
         let path = self.0.join("config.toml");
         cfg.save(&path)?;
         Config::load(&path)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
     }
 }
 

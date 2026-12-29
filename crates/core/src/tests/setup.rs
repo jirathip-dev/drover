@@ -61,21 +61,13 @@ impl ToolRunner for FakeToolRunner {
 }
 
 struct DirWorktree {
-    root: PathBuf,
+    root: crate::scratch::ScratchDir,
 }
 
 impl DirWorktree {
     fn new(name: &str) -> Result<Self> {
-        let root = std::env::temp_dir().join(format!("drv-setup-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root)?;
+        let root = crate::scratch::ScratchDir::new(&format!("setup-{name}"))?;
         Ok(Self { root })
-    }
-}
-
-impl Drop for DirWorktree {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.root));
     }
 }
 
@@ -86,9 +78,7 @@ impl WorktreeManager for DirWorktree {
         Ok(dir)
     }
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         let dir = self.root.join(format!("{repo_name}-job-{job}"));

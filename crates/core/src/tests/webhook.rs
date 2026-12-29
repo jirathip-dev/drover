@@ -90,12 +90,11 @@ fn receive(stream: &TcpStream) -> Result<Received> {
     Ok(received)
 }
 
-struct Files(PathBuf);
+struct Files(crate::scratch::ScratchDir);
 
 impl Files {
     fn new(name: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("drover-webhook-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("webhook-{name}"))?;
         Ok(Self(dir))
     }
 
@@ -103,12 +102,6 @@ impl Files {
         let path = self.0.join(name);
         std::fs::write(&path, text)?;
         Ok(path)
-    }
-}
-
-impl Drop for Files {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 

@@ -74,14 +74,14 @@ impl Lab {
     fn restart(&mut self) -> Result<()> {
         self.svc = None;
         let host = self.host.clone();
-        let svc = DroverService::with_components(
+        let svc = crate::tests::service_on(
             self.cfg.clone(),
             Store::open(&self.dir.join("state.db"))?,
             Arc::new(FakeLaneRunner::new()),
             Arc::new(GitWorktreeManager {
                 work_dir: self.cfg.work_dir.clone(),
             }),
-            Arc::new(move |_| Ok(Box::new(host.clone()))),
+            &host,
         );
         self.svc = Some(svc.with_drive_lock_for_test(self.dir.join("drive.lock")));
         Ok(())

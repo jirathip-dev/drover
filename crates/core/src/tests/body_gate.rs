@@ -37,9 +37,7 @@ struct Tree {
 }
 
 impl WorktreeManager for Tree {
-    fn prepare(&self, _repo: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
-    }
+    crate::folders!(self, _ => self.dir.to_path_buf());
 
     fn run_checks(&self, cwd: &Path, cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         let poisoned = |_| anyhow!("poisoned");
@@ -54,10 +52,6 @@ impl WorktreeManager for Tree {
 
     fn issue_worktree(&self, _repo: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
         Some(self.dir.to_path_buf())
-    }
-
-    fn prepare_job(&self, _repo: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
     }
 }
 
@@ -99,16 +93,8 @@ impl Rig {
             repo: BTreeMap::from([("demo".to_string(), repo)]),
             ..Config::default()
         };
-        let shared = host.clone();
-        let svc = DroverService::with_components(
-            cfg,
-            Store::open_memory()?,
-            lanes.clone(),
-            tree.clone(),
-            Arc::new(move |_| Ok(Box::new(shared.clone()))),
-        );
-        let issue = host.create_issue("Widget", "body", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        let svc = crate::tests::service_on(cfg, Store::open_memory()?, lanes.clone(), tree.clone(), &host);
+        crate::tests::queued(&svc, &host, "Widget", "body")?;
         let rig = Self { svc, host, tree, lanes };
         assert!(acted(&rig.drive()?, "spawned impl lane"));
         Ok(rig)

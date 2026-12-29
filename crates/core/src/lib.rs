@@ -36,6 +36,13 @@ pub fn version_line() -> String {
     format!("{} ({BUILD_SHA})", env!("CARGO_PKG_VERSION"))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    drover_base::scratch::ScratchDir,
+    drover_checks::{checks_pass, folders},
+    drover_lanes::lane_calls,
+};
+
 #[cfg(test)]
 mod tests {
     pub(crate) use drover_store::test_support::{test_git, test_git_config};
@@ -105,16 +112,10 @@ mod tests {
     }
 
     impl WorktreeManager for DummyWorktree {
-        fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
-        }
+        crate::folders!(self, place => PathBuf::from(format!("/tmp/drv-test-{place}")));
 
         fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
             Ok((self.checks_ok, if self.checks_ok { "ok".into() } else { "fail".into() }))
-        }
-
-        fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from(format!("/tmp/drv-test-job-{job}")))
         }
     }
 
@@ -183,6 +184,11 @@ mod tests {
             worktrees,
             Arc::new(move |_| Ok(Box::new(host.clone()))),
         )
+    }
+
+    fn queued(svc: &DroverService, host: &FakeHost, title: &str, body: &str) -> Result<crate::model::HostIssue> {
+        let issue = host.create_issue(title, body, &[])?;
+        svc.queue_add("demo", issue.number, "test").map(|_| issue)
     }
 
     fn demo_service_with(
@@ -1486,14 +1492,8 @@ mod tests {
         let mut cfg = svc.config_snapshot()?;
         cfg.push.subject = subject.map(ToString::to_string);
         let fake = Arc::new(crate::push::tests::FakeTransport::default());
-        let svc = DroverService::with_components(
-            cfg,
-            store,
-            lanes,
-            Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(move |_| Ok(Box::new(host.clone()))),
-        )
-        .with_inline_push(fake.clone());
+        let svc = crate::tests::service_on(cfg, store, lanes, Arc::new(DummyWorktree { checks_ok: true }), &host)
+            .with_inline_push(fake.clone());
         svc.push_subscribe(&device("https://push.example/a")?, "test")?;
         Ok((svc, fake, returned))
     }

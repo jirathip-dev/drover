@@ -67,8 +67,7 @@ fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
         max_rounds: 1,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Quiet", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Quiet", "AC: done")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
 
     let quiet = svc.drive_now(Some("demo"), "test")?;
@@ -105,8 +104,7 @@ fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
 #[test]
 fn bug_290_a_lane_waiting_on_its_background_task_is_not_nudged() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Quiet", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Quiet", "AC: done")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     svc.drive_now(Some("demo"), "test")?;
     let set_background = |background| {
@@ -134,8 +132,7 @@ fn a_stall_timeout_of_zero_never_touches_a_lane() -> Result<()> {
         stall_timeout_secs: 0,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Quiet", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Quiet", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     svc.drive_now(Some("demo"), "test")?;
     backdate(&svc, 100_000)?;
@@ -148,8 +145,7 @@ fn a_stall_timeout_of_zero_never_touches_a_lane() -> Result<()> {
 #[test]
 fn new_output_keeps_a_lane_from_counting_as_silent() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Busy", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Busy", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     svc.drive_now(Some("demo"), "test")?;
     backdate(&svc, 1300)?;
@@ -172,8 +168,7 @@ fn a_rate_limited_lane_moves_to_the_next_signed_in_account_shed_lists() -> Resul
             ],
         )
     })?;
-    let issue = host.create_issue("Limited", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Limited", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     rate_limit(&lanes, "alice")?;
 
@@ -226,13 +221,12 @@ fn rotating_service() -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> 
         accounts: vec!["alice".into(), "bob".into(), "work".into()],
         ..Config::default()
     };
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     Ok((svc, host, lanes))
 }
@@ -248,8 +242,7 @@ fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom(
             vec![acct("work", "signed_in"), acct("alice", "signed_in"), bob_full],
         )
     })?;
-    let issue = host.create_issue("Limited", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Limited", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     assert_eq!(
         lanes
@@ -282,8 +275,7 @@ fn rotation_follows_the_configured_order_and_waits_when_no_account_has_headroom(
 #[test]
 fn a_lane_that_answers_its_nudge_is_nudged_again_before_any_respawn() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Answers", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Answers", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     svc.drive_now(Some("demo"), "test")?;
     backdate(&svc, 1300)?;
@@ -307,8 +299,7 @@ fn a_lane_that_answers_its_nudge_is_nudged_again_before_any_respawn() -> Result<
 #[test]
 fn output_that_only_echoes_the_nudge_does_not_save_a_silent_lane() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Echo", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Echo", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     svc.drive_now(Some("demo"), "test")?;
     backdate(&svc, 1300)?;
@@ -327,8 +318,7 @@ fn a_respawned_lane_that_recovers_gets_its_respawn_budget_back() -> Result<()> {
         max_rounds: 1,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Hiccups", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Hiccups", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     svc.drive_now(Some("demo"), "test")?;
     for round in 0..2 {
@@ -530,8 +520,7 @@ fn run_antigravity_rotation(configured_agent: &str) -> Result<()> {
         acct_used("work-syn", "signed_in", Some(83)),
     ])?;
 
-    let issue = host.create_issue("Antigravity quota", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Antigravity quota", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     let last_spawn = || -> Result<crate::shed::SpawnSpec> {
         lanes

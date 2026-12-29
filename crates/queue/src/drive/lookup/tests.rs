@@ -12,8 +12,7 @@ use crate::scratch::ScratchDir;
 use crate::shed::{FakeLaneRunner, LaneRunner};
 use crate::spike::Fleet;
 use anyhow::{anyhow, Result};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const FIX: &str = "drv-demo-1-fix";
 
@@ -26,9 +25,7 @@ impl crate::drive::WorktreeManager for NoCheckout<'_> {
     fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
         (self.0)().map(|()| PathBuf::from("/tmp/drv-no-checkout"))
     }
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, String::new()))
-    }
+    drover_checks::checks_pass!();
     fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         Ok(PathBuf::from("/tmp/drv-no-checkout"))
     }

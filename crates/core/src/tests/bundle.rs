@@ -11,7 +11,7 @@ use crate::triage::bundling::BundleAsk;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const TRIAGE_LANE: &str = "drv-demo-job-triage";
@@ -36,17 +36,9 @@ impl Tree {
 }
 
 impl WorktreeManager for Tree {
-    fn prepare(&self, _repo: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
-    }
+    crate::folders!(self, place => PathBuf::from(format!("/tmp/drv-test-{place}")));
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
-
-    fn prepare_job(&self, _repo: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/tmp/drv-test-job-{job}")))
-    }
+    crate::checks_pass!();
 
     fn remote_head(&self, _repo: &str, _cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
         Ok((self.branch == Some(branch)).then(|| "a".repeat(40)))

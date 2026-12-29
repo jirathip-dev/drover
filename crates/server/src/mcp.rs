@@ -641,7 +641,6 @@ mod tests {
     use drover_core::shed::FakeLaneRunner;
     use drover_core::DroverService;
     use serde_json::{json, Value};
-    use std::collections::BTreeMap;
     use std::io::{self, Cursor, Write};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -781,9 +780,7 @@ mod tests {
         fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<PathBuf> {
             Ok(self.root.join(format!("issue-{issue}")))
         }
-        fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-            Ok((true, "ok".into()))
-        }
+        drover_core::checks_pass!();
         fn prepare_job(&self, _: &str, _: &RepoConfig, job: &str) -> Result<PathBuf> {
             let dir = self.root.join(format!("job-{job}"));
             std::fs::create_dir_all(&dir)?;

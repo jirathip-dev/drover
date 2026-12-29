@@ -54,9 +54,7 @@ impl WorktreeManager for ScriptedWorktree {
         Ok(PathBuf::from(format!("/tmp/drv-update-test-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(format!("/tmp/drv-update-test-job-{job}")))
@@ -108,8 +106,7 @@ impl WorktreeManager for ScriptedWorktree {
 fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
     let wt = Arc::new(ScriptedWorktree::default());
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
-    let issue = host.create_issue("Add widget", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Add widget", "AC")?;
     svc.drive_now(Some("demo"), "test")?;
     let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -167,8 +164,7 @@ fn drive_updates_stale_pr_then_reviews_the_new_head() -> Result<()> {
 fn drive_turns_update_conflict_into_fix_round_naming_files() -> Result<()> {
     let wt = Arc::new(ScriptedWorktree::default());
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
-    let issue = host.create_issue("Add widget", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Add widget", "AC")?;
     svc.drive_now(Some("demo"), "test")?;
     let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -200,8 +196,7 @@ fn conflict_repair_stalls_reach_the_limit_across_later_drive_ticks() -> Result<(
     };
     let (svc, host, lanes) = demo_service_with(cfg, wt.clone())?;
     let tick = || svc.drive_now(Some("demo"), "test");
-    let issue = host.create_issue("Conflicting", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Conflicting", "AC")?;
     tick()?;
     let pr = host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -234,8 +229,7 @@ fn seed_shared_file(
     wt: &ScriptedWorktree,
 ) -> Result<(crate::model::HostPr, crate::model::HostPr)> {
     for title in ["First", "Second"] {
-        let issue = host.create_issue(title, "AC", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        crate::tests::queued(svc, host, title, "AC")?;
     }
     svc.drive_now(Some("demo"), "test")?;
     let first = host.create_pr("First", "Fixes #1", "drover/issue-1", "staging")?;
@@ -403,8 +397,7 @@ fn interrupt_fix_in(tag: &str, files: &[&str], tune: impl FnOnce(&mut RepoConfig
     }
     let wt = work.join("demo/issue-1");
     let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
-    let issue = host.create_issue("Repair", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Repair", "AC")?;
     let pr = host.create_pr("Repair", "Closes #1", "issue-1", "staging")?;
     set_pr_head(&host, pr.number, &head)?;
     let tick = || svc.drive_now(Some("demo"), "test");
@@ -660,8 +653,7 @@ fn git_repair_holds_live_work_then_recovers_and_updates_the_pushed_head_once() -
     std::fs::create_dir_all(&nested)?;
     std::fs::write(nested.join("untracked"), "keep")?;
     let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
-    let issue = host.create_issue("Change", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Change", "AC")?;
     let pr = host.create_pr("Change", "Closes #1", "issue-1", "staging")?;
     set_pr_head(&host, pr.number, &head)?;
     let lane = LaneInfo {
@@ -1019,8 +1011,7 @@ fn bug_290_impl_lane_that_opened_a_pr_gets_its_later_commits_published() -> Resu
     push_change(&seed, "staging", "", "file", "base")?;
     let wt = work.join("demo/issue-1");
     let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
-    let issue = host.create_issue("Build", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Build", "AC")?;
     let tick = || svc.drive_now(Some("demo"), "test");
     assert!(acted(&tick()?, "spawned impl lane"));
     let prompt = last_prompt(&lanes)?;
@@ -1134,8 +1125,7 @@ fn stale_pr_checkout(tag: &str) -> Result<(PathBuf, PathBuf, crate::DroverServic
     let wt = GitWorktreeManager { work_dir: work.clone() }.prepare("demo", &cfg, 1, "issue-1")?;
     assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head);
     let (svc, host, _) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir: work }))?;
-    let issue = host.create_issue("Repair", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Repair", "AC")?;
     let pr = host.create_pr("Repair", "Closes #1", "issue-1", "staging")?;
     set_pr_head(&host, pr.number, &head)?;
     Ok((tmp, wt, svc, head))
@@ -1253,8 +1243,7 @@ fn a_commit_made_between_routing_and_the_update_is_never_reset_away() -> Result<
         Box::new(commit_late),
     );
     let (svc, host, _lanes) = demo_service_with(cfg, Arc::new(manager))?;
-    let issue = host.create_issue("Change", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Change", "AC")?;
     let pr = host.create_pr("Change", "Closes #1", "issue-1", "staging")?;
     set_pr_head(&host, pr.number, &head)?;
     let reports = svc.drive_now(Some("demo"), "test")?;
@@ -1298,8 +1287,7 @@ fn an_editor_or_git_operation_arriving_during_fix_preparation_gets_no_fix() -> R
         });
         let manager = AfterPrepare(crate::drive::GitWorktreeManager { work_dir: work }, editor);
         let (svc, host, _lanes) = demo_service_with(cfg, Arc::new(manager))?;
-        let issue = host.create_issue("Race", "AC", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        crate::tests::queued(&svc, &host, "Race", "AC")?;
         let pr = host.create_pr("Race", "Closes #1", "issue-1", "staging")?;
         set_pr_head(&host, pr.number, &head)?;
         let tick = || svc.drive_now(Some("demo"), "test");
@@ -1931,8 +1919,7 @@ fn a_removed_checkout_with_an_unpublished_branch_waits_without_stopping_other_is
     git(&mirror, &["worktree", "remove", "--force", &wt.display().to_string()])?;
     let (svc, host, _lanes) = demo_service_with(cfg, Arc::new(wm))?;
     for (head, branch) in [(&head1, "issue-1"), (&head2, "issue-2")] {
-        let issue = host.create_issue("Update", "AC", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        let issue = crate::tests::queued(&svc, &host, "Update", "AC")?;
         let pr = host.create_pr("Update", &format!("Closes #{}", issue.number), branch, "staging")?;
         set_pr_head(&host, pr.number, head)?;
     }

@@ -5,14 +5,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-struct Root(PathBuf);
+struct Root(crate::scratch::ScratchDir);
 
 impl Root {
     fn fleet(tag: &str, limit: usize) -> Result<(Self, Fleet)> {
-        let path = std::env::temp_dir()
-            .canonicalize()?
-            .join(format!("drover-slots-{tag}-{}", std::process::id()));
-        fs::create_dir(&path)?;
+        let path = crate::scratch::ScratchDir::in_dir(&std::env::temp_dir().canonicalize()?, &format!("slots-{tag}"))?;
         let root = Self(path);
         let mut cfg = Fleet::new(limit)?.svc.config_snapshot()?;
         cfg.heavy_commands = true;
@@ -29,12 +26,6 @@ impl Root {
         fs::write(&shell, format!("#!/bin/sh\n{before}\nexec /bin/sh -c \"$2\"\n"))?;
         fs::set_permissions(&shell, fs::Permissions::from_mode(0o700))?;
         Ok(shell)
-    }
-}
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
     }
 }
 

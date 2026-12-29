@@ -134,16 +134,9 @@ fn harness(
         },
     );
     let host = FakeHost::new();
-    let host_for_factory = host.clone();
     let lanes = Arc::new(FakeLaneRunner::new());
     let worktrees = Arc::new(RecordingWorktree::new());
-    let svc = DroverService::with_components(
-        cfg,
-        Store::open_memory()?,
-        lanes.clone(),
-        worktrees.clone(),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = crate::tests::service_on(cfg, Store::open_memory()?, lanes.clone(), worktrees.clone(), &host);
     Ok((svc, host, lanes, worktrees))
 }
 
@@ -893,13 +886,12 @@ fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<(
         },
     );
     let host = FakeHost::new();
-    let host_factory = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(crate::drive::GitWorktreeManager { work_dir: work }),
-        Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
+        &host,
     );
     let issue = host.create_issue("Missing remote branch", "", &[])?;
     let pr = host.create_pr("Unpushed branch", "Fixes #1", "ext/missing-branch", "staging")?;
@@ -1121,9 +1113,7 @@ impl WorktreeManager for HookedPrepareWorktree {
         Ok(PathBuf::from(format!("/tmp/test-wt/{repo}/issue-{issue}")))
     }
 
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, repo: &str, _: &RepoConfig, job: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(format!("/tmp/test-wt/{repo}/job-{job}")))
@@ -1206,13 +1196,12 @@ fn concurrent_adoption_during_impl_prep_aborts_stale_spawn_and_saves() -> Result
         }
     }));
     let lanes = Arc::new(FakeLaneRunner::new());
-    let host_factory = host.clone();
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         worktrees,
-        Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
+        &host,
     ));
     if let Ok(mut guard) = svc_slot.lock() {
         *guard = Some(Arc::downgrade(&svc));
@@ -1270,14 +1259,13 @@ fn real_git_harness(
     let mut cfg = Config::default();
     cfg.repo.insert("demo".into(), rcfg.clone());
     let host = FakeHost::new();
-    let host_factory = host.clone();
     let lanes = Arc::new(FakeLaneRunner::new());
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(crate::drive::GitWorktreeManager { work_dir: work.clone() }),
-        Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
+        &host,
     );
     Ok(RealGitHarness {
         tmp,
@@ -1750,13 +1738,12 @@ fn seed_tracked_pr_with_stale_workflow() -> Result<(DroverService, FakeHost, u64
         .notes
         .insert("architect".into(), "keep unrelated architect note".into());
     store.queue_save_drive(&entry)?;
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(RecordingWorktree::new()),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     Ok((svc, host, issue.number, old_pr))
 }

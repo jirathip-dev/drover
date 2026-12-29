@@ -194,12 +194,12 @@ fn housekeep_skips_subagent_worktrees_during_shed_outage() -> Result<()> {
         derived_data_max_age_hours: 0,
         ..Config::default()
     };
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     );
 
     let outage_rep = svc.housekeep("test")?;
@@ -310,7 +310,7 @@ fn service_with_live_lane(work: PathBuf, lane_cwd: &Path) -> Result<DroverServic
     };
     let store = Store::open_memory()?;
     store.queue_add("demo", 10, Some("Active"), None, "test")?;
-    Ok(DroverService::with_components(
+    Ok(crate::tests::service_on(
         Config {
             repo: BTreeMap::from([("demo".to_string(), repo)]),
             work_dir: work,
@@ -320,7 +320,7 @@ fn service_with_live_lane(work: PathBuf, lane_cwd: &Path) -> Result<DroverServic
         store,
         lanes,
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     ))
 }
 
@@ -907,12 +907,12 @@ fn pressure_respects_registered_lanes_and_shared_target_overrides() -> Result<()
 }
 
 pub(super) fn budget_service(cfg: Config, store: Store) -> DroverService {
-    DroverService::with_components(
+    crate::tests::service_on(
         cfg,
         store,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
 }
 
@@ -1499,12 +1499,12 @@ fn a_restart_recovers_an_overdue_busy_pass_then_respects_the_new_cooldown() -> R
     let path = tmp.join("state.db");
     let lanes = Arc::new(FakeLaneRunner::new());
     let restart = || -> Result<_> {
-        Ok(DroverService::with_components(
+        Ok(crate::tests::service_on(
             cfg.clone(),
             Store::open(&path)?,
             lanes.clone(),
             Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+            &FakeHost::new(),
         ))
     };
     Store::open(&path)?.append_event_at(

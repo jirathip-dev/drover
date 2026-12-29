@@ -25,8 +25,7 @@ fn test_service(lanes: Arc<FakeLaneRunner>) -> Result<(DroverService, FakeHost)>
             },
         );
     }
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         Config {
             repo: repos,
             ..Config::default()
@@ -34,7 +33,7 @@ fn test_service(lanes: Arc<FakeLaneRunner>) -> Result<(DroverService, FakeHost)>
         Store::open_memory()?,
         lanes,
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     Ok((svc, host))
 }
@@ -198,8 +197,7 @@ fn status_and_list_lanes_enrich_branch_pr_number_and_fallback_since() -> Result<
 fn stop_and_kill_lane_enforce_drv_prefix_emit_events_and_clear_queue_link() -> Result<()> {
     let lanes = Arc::new(FakeLaneRunner::new());
     let (svc, host) = test_service(lanes.clone())?;
-    let issue = host.create_issue("Telemetry test", "body", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Telemetry test", "body")?;
     svc.drive_now(Some("demo"), "test")?;
 
     let lane_name = format!("drv-demo-{}-impl", issue.number);
@@ -240,8 +238,7 @@ fn stop_and_kill_lane_enforce_drv_prefix_emit_events_and_clear_queue_link() -> R
 fn stop_lane_parks_issue_across_drive_tick_without_burning_round_and_resumes_on_unpark() -> Result<()> {
     let lanes = Arc::new(FakeLaneRunner::new());
     let (svc, host) = test_service(lanes.clone())?;
-    let issue = host.create_issue("Stop stays stopped", "body", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Stop stays stopped", "body")?;
     svc.drive_now(Some("demo"), "test")?;
 
     let lane_name = format!("drv-demo-{}-impl", issue.number);
@@ -346,8 +343,7 @@ fn stop_lane_rolls_back_queue_row_when_shed_stop_fails() -> Result<()> {
 fn kill_lane_clears_link_and_lets_next_drive_tick_respawn_without_burning_round() -> Result<()> {
     let lanes = Arc::new(FakeLaneRunner::new());
     let (svc, host) = test_service(lanes.clone())?;
-    let issue = host.create_issue("Kill respawns", "body", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Kill respawns", "body")?;
     svc.drive_now(Some("demo"), "test")?;
 
     let lane_name = format!("drv-demo-{}-impl", issue.number);

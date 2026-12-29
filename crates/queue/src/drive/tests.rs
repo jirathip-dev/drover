@@ -1534,63 +1534,15 @@ struct FailSecondListHost {
 }
 
 impl crate::host::RepoHost for FailSecondListHost {
-    fn provider_name(&self) -> &'static str {
-        self.inner.provider_name()
-    }
-    fn list_issues(&self, open_only: bool) -> anyhow::Result<Vec<crate::model::HostIssue>> {
-        self.inner.list_issues(open_only)
-    }
-    fn get_issue(&self, number: u64) -> anyhow::Result<crate::model::HostIssue> {
-        self.inner.get_issue(number)
-    }
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> anyhow::Result<crate::model::HostIssue> {
-        self.inner.create_issue(title, body, labels)
-    }
-    fn comment_issue(&self, number: u64, body: &str) -> anyhow::Result<()> {
-        self.inner.comment_issue(number, body)
-    }
-    fn edit_issue_body(&self, number: u64, body: &str) -> anyhow::Result<()> {
-        self.inner.edit_issue_body(number, body)
-    }
-    fn close_issue(&self, number: u64) -> anyhow::Result<()> {
-        self.inner.close_issue(number)
-    }
-    fn add_labels(&self, number: u64, labels: &[String]) -> anyhow::Result<()> {
-        self.inner.add_labels(number, labels)
-    }
+    crate::host::fake::host_calls!(self.inner:
+        provider_name list_issues get_issue create_issue comment_issue edit_issue_body close_issue add_labels
+        get_pr create_pr edit_pr mark_pr_ready pr_diff pr_checks post_commit_status merge_pr
+    );
     fn list_prs(&self, open_only: bool) -> anyhow::Result<Vec<HostPr>> {
         if self.list_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
             anyhow::bail!("host unavailable on refresh");
         }
         self.inner.list_prs(open_only)
-    }
-    fn get_pr(&self, number: u64) -> anyhow::Result<HostPr> {
-        self.inner.get_pr(number)
-    }
-    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> anyhow::Result<HostPr> {
-        self.inner.create_pr(title, body, head, base)
-    }
-    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> anyhow::Result<()> {
-        self.inner.edit_pr(pr_number, title, body)
-    }
-    fn mark_pr_ready(&self, pr_number: u64) -> anyhow::Result<()> {
-        self.inner.mark_pr_ready(pr_number)
-    }
-    fn pr_diff(&self, number: u64) -> anyhow::Result<String> {
-        self.inner.pr_diff(number)
-    }
-    fn pr_checks(&self, pr: &HostPr) -> anyhow::Result<crate::model::CheckState> {
-        self.inner.pr_checks(pr)
-    }
-    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> anyhow::Result<()> {
-        self.inner.post_commit_status(sha, state, context, description)
-    }
-    fn merge_pr(
-        &self,
-        target: &crate::model::PendingMerge,
-        grant: &drover_laws::merge::MayMerge,
-    ) -> anyhow::Result<()> {
-        self.inner.merge_pr(target, grant)
     }
 }
 

@@ -1,18 +1,20 @@
 use anyhow::{anyhow, ensure, Result};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 const LITESTREAM: &str = r#"
 $| = 1;
-sub note { open(my $f, '>>', $_[0]); print $f "$$\n"; close($f); }
+sub note { open(my $f, '>>', "$ENV{HOME}/$_[0]") or exit 1; print $f "$$\n"; close($f); }
 $SIG{TERM} = sub { select(undef, undef, undef, 0.3); note('ended'); exit 0; };
 note('started');
 print qq(level=DEBUG msg="ltx file uploaded" db=state.db\n);
 print qq(level=ERROR msg="sync error" db=state.db error="database is locked"\n);
 print qq(level=INFO msg="litestream started"\n);
-select(undef, undef, undef, 0.1) for 1 .. 300;
+for (1 .. 6000) { last unless -e "$ENV{HOME}/started"; select(undef, undef, undef, 0.1); }
 "#;
+const END_WAIT: Duration = Duration::from_secs(60);
 
 struct Host(PathBuf);
 
@@ -117,17 +119,34 @@ impl Running {
     fn stop(mut self, name: &str) -> Result<(Option<i32>, String, String)> {
         signal(name, self.process.id())?;
         self.log.read_to_string(&mut self.seen)?;
-        let out = self.process.wait_with_output()?;
-        let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        Ok((out.status.code(), self.seen, said))
+        let mut said = String::new();
+        if let Some(mut err) = self.process.stderr.take() {
+            err.read_to_string(&mut said)?;
+        }
+        let code = self.process.wait()?.code();
+        Ok((code, std::mem::take(&mut self.seen), said))
+    }
+
+    fn ends_within(&mut self, wait: Duration) -> Result<ExitStatus> {
+        let mut held = self.process.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended.send(held.read_to_end(&mut Vec::new())));
+        let pid = self.process.id();
+        end.recv_timeout(wait)
+            .map_err(|_| anyhow!("pid {pid} still runs after {wait:?}"))??;
+        Ok(self.process.wait()?)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        drop(self.process.kill());
+        drop(self.process.wait());
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        for pid in self.pids("started").into_iter().filter(|pid| alive(*pid)) {
-            drop(signal("KILL", pid));
-        }
         drop(std::fs::remove_dir_all(&self.0));
     }
 }
@@ -148,6 +167,42 @@ fn alive(pid: u32) -> bool {
         let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')
     })
+}
+
+#[test]
+fn a_failed_test_leaves_no_litestream_behind_wherever_it_started() -> Result<()> {
+    let host = Host::new("cleanup")?;
+    let sub = host.0.join("sub");
+    std::fs::create_dir(&sub)?;
+    std::fs::copy(host.0.join("replicate"), sub.join("replicate"))?;
+    let start = || -> Result<Running> {
+        let mut cmd = host.command(&host.0.join("bin/litestream"));
+        Running::begun(cmd.current_dir(&sub).arg("replicate").spawn()?)
+    };
+    let mut guarded = start()?;
+    let mut unguarded = start()?;
+    let pid = guarded.process.id();
+    assert_eq!(host.pids("started"), [pid, unguarded.process.id()]);
+    assert!(guarded.ends_within(Duration::ZERO).is_err(), "the wait has an end");
+    drop(guarded);
+    assert!(!alive(pid), "its guard ends it");
+    drop(host);
+    unguarded.ends_within(END_WAIT)?;
+    Ok(())
+}
+
+#[test]
+fn the_cleanup_spares_a_process_that_only_has_a_number_from_the_list() -> Result<()> {
+    let host = Host::new("reused")?;
+    let mut stranger = Command::new("sleep").arg("20").spawn()?;
+    std::fs::write(host.0.join("started"), format!("{}\n", stranger.id()))?;
+    let folder = host.0.clone();
+    drop(host);
+    let spared = alive(stranger.id());
+    stranger.kill()?;
+    stranger.wait()?;
+    assert!(spared && !folder.exists(), "only the folder goes");
+    Ok(())
 }
 
 #[test]
@@ -329,7 +384,10 @@ fn is_counted_and_ended(name: &str, works_in: &str, config: &str) -> Result<()> 
     stream.stop("TERM")?;
 
     let next = host.stream()?;
-    assert!(copy.process.wait()?.success(), "it was told to end before the start");
+    assert!(
+        copy.ends_within(END_WAIT)?.success(),
+        "it was told to end before the start"
+    );
     let (_, _, said) = next.stop("TERM")?;
     assert!(said.contains(&format!("pid {}", copy.process.id())), "{said}");
     assert!(
@@ -504,7 +562,10 @@ fn only_a_litestream_that_reads_these_settings_through_a_link_is_ended() -> Resu
     let copies = both(&ours)?;
     let (_, _, said) = host.stream()?.stop("TERM")?;
     for mut copy in copies {
-        assert!(copy.process.wait()?.success(), "it was told to end before the start");
+        assert!(
+            copy.ends_within(END_WAIT)?.success(),
+            "it was told to end before the start"
+        );
         assert!(said.contains(&format!("pid {}", copy.process.id())), "{said}");
     }
     for other in others {

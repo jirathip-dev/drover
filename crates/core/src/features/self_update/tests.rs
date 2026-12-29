@@ -145,15 +145,13 @@ pub(crate) fn line(sha: &str) -> String {
 }
 
 struct Bed {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     exe: PathBuf,
     cfg: Config,
 }
 
 fn bed(name: &str) -> Bed {
-    let dir = std::env::temp_dir().join(format!("drover-self-update-{name}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::scratch::ScratchDir::new(&format!("self-update-{name}")).unwrap();
     let exe = dir.join("drover");
     std::fs::write(&exe, line(OLD)).unwrap();
     Bed {
@@ -179,12 +177,6 @@ impl Bed {
 
     fn leftovers(&self) -> bool {
         sibling(&self.exe, ".new").exists() || sibling(&self.exe, ".update").exists()
-    }
-}
-
-impl Drop for Bed {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
     }
 }
 

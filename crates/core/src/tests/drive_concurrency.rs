@@ -149,14 +149,7 @@ impl GatedHarness {
         let gate = Arc::new(GatedChecks::with_release(release_rx));
         let host = FakeHost::new();
         let lanes = Arc::new(FakeLaneRunner::new());
-        let host_for_svc = host.clone();
-        let mut svc = DroverService::with_components(
-            cfg,
-            Store::open(&db)?,
-            lanes.clone(),
-            gate.clone(),
-            Arc::new(move |_| Ok(Box::new(host_for_svc.clone()))),
-        );
+        let mut svc = crate::tests::service_on(cfg, Store::open(&db)?, lanes.clone(), gate.clone(), &host);
         if let Some(transport) = push {
             svc = svc.with_inline_push(transport);
         }
@@ -300,13 +293,12 @@ fn housekeep_allows_dispatch_after_scan_and_rechecks_ci_ownership() -> Result<()
     let cfg = h.svc.read_cfg()?;
     let checkout = super::housekeep::managed_worktree(&cfg.work_dir, "demo", "issue-1")?;
     let base = super::housekeep::managed_worktree(&cfg.work_dir, "demo", "issue-1-ratchet-base")?;
-    let host = h.host.clone();
-    let peer = DroverService::with_components(
+    let peer = crate::tests::service_on(
         (*cfg).clone(),
         Store::open(&h.db)?,
         h.lanes.clone(),
         h.gate.clone(),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &h.host,
     );
     let (entered, scanned) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
@@ -350,12 +342,12 @@ fn daemon_check_releases_dispatcher_and_protects_the_same_checkout_across_servic
         .iter()
         .any(|q| q.issue == first && q.waiting.as_deref() == Some("checks running")));
     let host = h.host.clone();
-    let peer = DroverService::with_components(
+    let peer = crate::tests::service_on(
         (*h.svc.read_cfg()?).clone(),
         Store::open(&h.db)?,
         h.lanes.clone(),
         h.gate.clone(),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     );
     assert!(peer.clean(None, true, 14, "test").is_err());
     peer.drive_now(None, "cli")?;
@@ -645,12 +637,12 @@ fn daemon_check_shutdown_drains_an_error_and_restart_ignores_unlocked_metadata()
         .iter()
         .any(|e| e.kind == "checks-error"));
     let host = h.host.clone();
-    let restart = DroverService::with_components(
+    let restart = crate::tests::service_on(
         (*h.svc.read_cfg()?).clone(),
         Store::open(&h.db)?,
         h.lanes.clone(),
         h.gate.clone(),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     );
     h.gate.error.store(false, Ordering::SeqCst);
     restart.drive_now(None, "cli")?;
@@ -908,21 +900,21 @@ fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
     let dir = temp_dir("vapid-cache")?;
     let db = dir.join("state.db");
 
-    let seeded = DroverService::with_components(
+    let seeded = crate::tests::service_on(
         Config::default(),
         Store::open(&db)?,
         Arc::new(FakeLaneRunner::new()),
         GatedChecks::inert(),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
     .push_vapid_public_key()?;
 
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         Config::default(),
         Store::open(&db)?,
         Arc::new(FakeLaneRunner::new()),
         GatedChecks::inert(),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     ));
 
     let (held_tx, held_rx) = mpsc::channel();
@@ -976,12 +968,12 @@ fn answer_ask_webhook_dispatch_is_non_blocking() -> Result<()> {
         }],
         ..Config::default()
     };
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         GatedChecks::inert(),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     ));
     let ask = svc.create_ask("demo", Some(1), "owner", "Ship?", &["Yes".into()], "test")?;
 
@@ -1056,9 +1048,7 @@ struct GatedLanes {
 }
 
 impl crate::shed::LaneRunner for GatedLanes {
-    fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
-        self.inner.list_lanes(repo)
-    }
+    drover_lanes::lane_calls!(self.inner: list_lanes read_lane send_lane);
     fn spawn_lane(&self, spec: &crate::shed::SpawnSpec) -> Result<crate::model::LaneInfo> {
         if let Some((issue, gate)) = &self.spawn_gate {
             if spec.issue == *issue {
@@ -1070,17 +1060,11 @@ impl crate::shed::LaneRunner for GatedLanes {
         }
         self.inner.spawn_lane(spec)
     }
-    fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-        self.inner.read_lane(name, lines)
-    }
     fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
         if let Some(gate) = &self.close_gate {
             gate.hit()?;
         }
         self.inner.close_lane(name)
-    }
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-        self.inner.send_lane(name, text)
     }
 }
 
@@ -1113,13 +1097,12 @@ fn design_approval_harness(name: &str) -> Result<DesignApprovalHarness> {
         close_gate: Some(close_gate),
         fail_spawn: false,
     });
-    let host_for_svc = host.clone();
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         cfg,
         Store::open(&dir.join("state.db"))?,
         gated_lanes.clone(),
         GatedChecks::inert(),
-        Arc::new(move |_| Ok(Box::new(host_for_svc.clone()))),
+        &host,
     ));
     Ok(DesignApprovalHarness {
         dir,
@@ -1217,24 +1200,10 @@ struct GatedCloseHost {
 }
 
 impl RepoHost for GatedCloseHost {
-    fn provider_name(&self) -> &'static str {
-        self.inner.provider_name()
-    }
-    fn list_issues(&self, open_only: bool) -> Result<Vec<crate::model::HostIssue>> {
-        self.inner.list_issues(open_only)
-    }
-    fn get_issue(&self, number: u64) -> Result<crate::model::HostIssue> {
-        self.inner.get_issue(number)
-    }
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<crate::model::HostIssue> {
-        self.inner.create_issue(title, body, labels)
-    }
-    fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
-        self.inner.comment_issue(number, body)
-    }
-    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
-        self.inner.edit_issue_body(number, body)
-    }
+    crate::host::fake::host_calls!(self.inner:
+        provider_name list_issues get_issue create_issue comment_issue edit_issue_body add_labels list_prs
+        list_open_prs mark_pr_ready get_pr create_pr edit_pr pr_diff pr_checks post_commit_status merge_pr
+    );
     fn close_issue(&self, number: u64) -> Result<()> {
         if number == self.gate_issue {
             let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
@@ -1247,39 +1216,6 @@ impl RepoHost for GatedCloseHost {
             }
         }
         self.inner.close_issue(number)
-    }
-    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
-        self.inner.add_labels(number, labels)
-    }
-    fn list_prs(&self, open_only: bool) -> Result<Vec<crate::model::HostPr>> {
-        self.inner.list_prs(open_only)
-    }
-    fn list_open_prs(&self) -> Result<Vec<crate::model::HostPr>> {
-        self.inner.list_open_prs()
-    }
-    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
-        self.inner.mark_pr_ready(pr_number)
-    }
-    fn get_pr(&self, number: u64) -> Result<crate::model::HostPr> {
-        self.inner.get_pr(number)
-    }
-    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<crate::model::HostPr> {
-        self.inner.create_pr(title, body, head, base)
-    }
-    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
-        self.inner.edit_pr(pr_number, title, body)
-    }
-    fn pr_diff(&self, number: u64) -> Result<String> {
-        self.inner.pr_diff(number)
-    }
-    fn pr_checks(&self, pr: &crate::model::HostPr) -> Result<crate::model::CheckState> {
-        self.inner.pr_checks(pr)
-    }
-    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
-        self.inner.post_commit_status(sha, state, context, description)
-    }
-    fn merge_pr(&self, target: &crate::model::PendingMerge, grant: &drover_laws::merge::MayMerge) -> Result<()> {
-        self.inner.merge_pr(target, grant)
     }
 }
 
@@ -1414,9 +1350,7 @@ impl WorktreeManager for GatedPrepare {
         Ok(PathBuf::from("/tmp/noop"))
     }
 
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         Ok(PathBuf::from("/tmp/noop"))
@@ -1510,13 +1444,12 @@ impl SpawnRaceHarness {
                 ..test_repo_cfg()
             },
         );
-        let host_for_svc = host.clone();
-        let svc = Arc::new(DroverService::with_components(
+        let svc = Arc::new(crate::tests::service_on(
             cfg,
             Store::open(&dir.join("state.db"))?,
             parts.lanes,
             parts.worktrees,
-            Arc::new(move |_| Ok(Box::new(host_for_svc.clone()))),
+            &host,
         ));
         for &num in &issues {
             svc.queue_add("demo", num, "test")?;

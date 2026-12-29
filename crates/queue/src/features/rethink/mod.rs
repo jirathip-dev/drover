@@ -1043,10 +1043,9 @@ mod lock_tests {
     use crate::db::Store;
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
-    use crate::model::{CheckState, HostIssue, HostPr};
+    use crate::model::{HostIssue, HostPr};
     use crate::shed::FakeLaneRunner;
     use anyhow::Result;
-    use drover_laws::merge::MayMerge;
     use std::sync::Mutex;
 
     struct LockProbe<'a> {
@@ -1066,31 +1065,17 @@ mod lock_tests {
     }
 
     impl RepoHost for LockProbe<'_> {
-        fn provider_name(&self) -> &'static str {
-            self.inner.provider_name()
-        }
+        crate::host::fake::host_calls!(self.inner:
+            provider_name get_issue comment_issue edit_issue_body close_issue add_labels get_pr create_pr
+            edit_pr mark_pr_ready pr_diff pr_checks post_commit_status merge_pr
+        );
         fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
             self.probe("list_issues");
             self.inner.list_issues(open_only)
         }
-        fn get_issue(&self, number: u64) -> Result<HostIssue> {
-            self.inner.get_issue(number)
-        }
         fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
             self.probe("create_issue");
             self.inner.create_issue(title, body, labels)
-        }
-        fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
-            self.inner.comment_issue(number, body)
-        }
-        fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
-            self.inner.edit_issue_body(number, body)
-        }
-        fn close_issue(&self, number: u64) -> Result<()> {
-            self.inner.close_issue(number)
-        }
-        fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
-            self.inner.add_labels(number, labels)
         }
         fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
             self.probe("list_prs");
@@ -1099,30 +1084,6 @@ mod lock_tests {
         fn list_open_prs(&self) -> Result<Vec<HostPr>> {
             self.probe("list_open_prs");
             self.inner.list_open_prs()
-        }
-        fn get_pr(&self, number: u64) -> Result<HostPr> {
-            self.inner.get_pr(number)
-        }
-        fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
-            self.inner.create_pr(title, body, head, base)
-        }
-        fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
-            self.inner.edit_pr(pr_number, title, body)
-        }
-        fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
-            self.inner.mark_pr_ready(pr_number)
-        }
-        fn pr_diff(&self, number: u64) -> Result<String> {
-            self.inner.pr_diff(number)
-        }
-        fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
-            self.inner.pr_checks(pr)
-        }
-        fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
-            self.inner.post_commit_status(sha, state, context, description)
-        }
-        fn merge_pr(&self, target: &crate::model::PendingMerge, grant: &MayMerge) -> Result<()> {
-            self.inner.merge_pr(target, grant)
         }
     }
 

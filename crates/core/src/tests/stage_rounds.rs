@@ -70,8 +70,7 @@ fn verdictless_review_lanes_count_rounds_and_escalate_at_max_rounds() -> Result<
         max_rounds: 2,
         ..RepoConfig::default()
     })?;
-    let issue = host.create_issue("Parse rows", "AC: rows parse", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Parse rows", "AC: rows parse")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
