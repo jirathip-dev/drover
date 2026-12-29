@@ -938,8 +938,17 @@ before an owner ask (`lane-stalled` events). New output a timeout or more after 
 recovery: the lane's next silence is nudged again, and its respawn count starts over. A lane that reports
 `rate-limited` makes drover switch to the next account in `accounts` that shed shows with headroom (signed in, no
 running limit, every usage window under 100%) and respawn it there (`account-rotated`). New lanes of that
-provider then start on the picked account, ahead of `[repo].account` and `default_account`. A fix lane that is
-respawned at the same PR head for either reason goes on with its fix round, so it uses up no round of `max_rounds`.
+provider then start on the picked account, ahead of `[repo].account` and `default_account`.
+
+Drover also asks Shed before it starts a lane, for an issue or a scheduled job. If the account it would use has no
+headroom, it switches to the next one in the same way, and the `account-rotated` event then has `new_lane` instead of
+`lane`. If no account has headroom, no lane starts: `drover waiting` shows
+`no account has room for claude lanes: the first limit ends <time>`, and a job is `deferred` and stays due. The same
+happens if Shed refuses the start with `ACCOUNT_LIMITED`. If Shed cannot list the accounts, or none of them is at a limit
+(for example, the only one is signed out), Drover keeps the account it would use. A cloud lane of a repo without
+`account` is left alone, because Shed picks its account.
+
+A fix lane that is respawned at the same PR head for either reason goes on with its fix round, so it uses up no round of `max_rounds`.
 Its end is logged as `lane-ended` with `reason: "stalled"` or `"rate-limited"`, and the next lane goes on with the local
 edits or the unfinished merge it left. If Shed cannot close a lane, Drover keeps the reason and tries again at each drive.
 `/api/v1/status`

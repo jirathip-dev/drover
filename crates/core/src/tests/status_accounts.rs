@@ -12,6 +12,8 @@ use shed_client::proto::Method;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod starts;
+
 fn service_with_shed(agent: &str, socket: &std::path::Path) -> Result<DroverService> {
     let host = FakeHost::new();
     let mut repos = BTreeMap::new();

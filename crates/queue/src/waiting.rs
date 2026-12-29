@@ -281,7 +281,7 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
 
 fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
-    if crate::disk::is_disk_wait(waiting) {
+    if crate::disk::is_disk_wait(waiting) || crate::liveness::start::is_account_wait(waiting) {
         return (WaitKind::Other, waiting.to_string(), None);
     }
     if entry.stage == IssueStage::Queued && entry.pr_number.is_none() {

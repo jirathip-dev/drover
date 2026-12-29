@@ -54,7 +54,9 @@ keeps Git, the pull request, checks, review and the merge on this host. It is of
 
 8. **A repo's pinned account rotates on a VM as it does here.** A lane that Shed may not move to another account would sit
    at its limit and hold its slots. So Drover closes it and goes on here with the next account. Without a pinned account,
-   Shed changes it on the VM and Drover stays out.
+   Shed changes it on the VM and Drover stays out. Before a start it is the same (drover#485): a pinned account at its
+   limit is rotated or waited for, and without one the VM starts whatever the accounts here say. If that VM does not start
+   and no account here has room, the issue waits for an account instead of a build slot.
 
 9. **A cloud lane takes no heavy build slot of this host (drover#331).** The slots protect this host's CPU and memory, and
    the lane's builds run on the VM. So a cloud lane starts while all slots are full, or when `max_heavy_in_flight = 0`

@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use shed_client::fake::{Server, World};
 use shed_client::proto::flow::{Flow, Life};
 use shed_client::proto::{
-    AcpSession, EventKind, Logged, MatchParams, Matched, Method, ReadParams, ReadResult, Reported, RpcError, RunParams,
+    AcpSession, ErrorCode, EventKind, Logged, MatchParams, Matched, Method, ReadParams, ReadResult, Reported, RpcError,
+    RunParams,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +18,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 mod fakes;
+mod limits;
+pub use limits::ShedWithLimits;
 
 pub const LIMIT_TEXT: &str = "You've hit your limit · resets 3pm";
 
@@ -43,6 +46,11 @@ pub fn lane_spec(name: &str, role: &str, agent: &str) -> SpawnSpec {
         env: BTreeMap::new(),
         mcp_servers: Vec::new(),
     }
+}
+
+/// How `spawn_lane` fails when Shed refuses the account because it is at its limit.
+pub fn account_limit(why: &str) -> anyhow::Error {
+    shed_client::Error::Rpc(RpcError::new(ErrorCode::AccountLimited, why)).into()
 }
 
 /// How `spawn_lane` fails when a first prompt fails with `why` and Shed can't close the lane because of `open`.

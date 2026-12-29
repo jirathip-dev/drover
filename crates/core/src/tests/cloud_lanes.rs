@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 mod close;
 mod late;
+mod room;
 mod slots;
 mod told;
 

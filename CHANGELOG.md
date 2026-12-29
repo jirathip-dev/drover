@@ -160,6 +160,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A new lane, also of a scheduled job, no longer starts on an account that is at its limit. Drover takes the next account
+  with headroom first. If there is none, no lane starts and `drover waiting` shows when the first limit ends, instead of a
+  `drive-error` at every drive. See
+  [account rotation](docs/configuration.md#stalled-lanes-and-account-rotation) (#485).
 - A lane whose turn has ended no longer counts as working when Shed still shows a step of the agent that was never closed. A
   review with a hanging command kept its place, and its verdict waited, for up to `stuck_lane_secs`. Now the verdict counts
   at once, and what an impl or fix lane left running gets the usual hour (#506).

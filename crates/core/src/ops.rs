@@ -7,14 +7,14 @@ pub use crate::disk::report::StopReason;
 use crate::disk::usage::{dir_size_bytes, disk_usage, has_recent_mtime, mtime_secs, DiskUsage};
 use crate::disk::{issue_number, real_dir, Inventory};
 use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, NIGHTLY_JOB_NAME};
-use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled, LaneAccounts};
+use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
 use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 pub use crate::shed::HeldWorktree;
-use crate::shed::{lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
+use crate::shed::{lane_mcp_servers, paused_candidate, LaneRunner};
 use crate::worktree::hold::{prune_git_worktrees, worktree_hold};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
+
+mod agent_job;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRunReport {
@@ -1769,22 +1771,25 @@ fn run_custom_job(
         return wait_or_error_report(ctx, jname, jcfg, record_wait_as_error, wait);
     }
 
+    let lane_name = job_lane_name(ctx.name, jname);
+    if let Some(wait) = agent_job::room_wait(ctx, jcfg, &lane_name) {
+        return wait_or_error_report(ctx, jname, jcfg, record_wait_as_error, wait);
+    }
     let prepared = match prepare_custom_agent_job(ctx, jname, jcfg) {
         Ok(prep) => prep,
         Err(err) => return record_custom_job_report(ctx, jname, jcfg, "error".into(), format!("{err:#}")),
     };
 
-    let lane_name = job_lane_name(ctx.name, jname);
     let (outcome, harvested) = {
         let lane_guard = ctx.svc.lock_job_lanes();
         let (repo_job_lanes, harvested) = live_repo_job_lanes(ctx, &lane_guard);
         let outcome = ctx
             .svc
             .claim_agent_job_slot(ctx.name, jname, repo_job_lanes.as_deref(), ctx.rcfg.max_job_lanes)
-            .map(|()| {
-                let (status, detail) = spawn_prepared_agent_job(ctx, jname, &lane_name, prepared);
+            .and_then(|()| {
+                let spawned = agent_job::spawn(ctx, jname, &lane_name, prepared);
                 ctx.svc.bump_job_lane_gen();
-                record_custom_job_report(ctx, jname, jcfg, status, detail)
+                spawned.map(|(status, detail)| record_custom_job_report(ctx, jname, jcfg, status, detail))
             });
         (outcome, harvested)
     };
@@ -1963,50 +1968,6 @@ fn prepare_custom_agent_job(ctx: &JobRunCtx<'_>, jname: &str, jcfg: &ScheduledJo
         prompt,
         mcp_servers,
     })
-}
-
-fn spawn_prepared_agent_job(
-    ctx: &JobRunCtx<'_>,
-    jname: &str,
-    lane_name: &str,
-    prepared: PreparedAgentJob,
-) -> (String, String) {
-    let accounts = LaneAccounts {
-        default: ctx.cfg_all.default_account.as_deref(),
-        rotation: &ctx.cfg_all.accounts,
-    };
-    let spawn_res = ctx
-        .svc
-        .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &prepared.agent, ctx.rcfg.account.as_deref()))
-        .and_then(|account| {
-            ctx.svc.spawn_job_lane(&SpawnSpec {
-                name: lane_name.to_string(),
-                repo: ctx.name.to_string(),
-                issue: 0,
-                role: jname.to_string(),
-                cwd: prepared.cwd,
-                agent: prepared.agent,
-                model: prepared.model,
-                effort: prepared.effort,
-                account,
-                prompt: prepared.prompt,
-                env: ctx.rcfg.agent_env("job", None)?,
-                mcp_servers: prepared.mcp_servers,
-            })
-        });
-    match spawn_res {
-        Ok(lane) => {
-            let now = Store::now_ts();
-            let fp = fingerprint(&lane.state, "");
-            drop(ctx.svc.with_store(|s| {
-                s.lane_watch_forget(&lane.name)?;
-                let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
-                Ok(())
-            }));
-            ("spawned".into(), lane.name)
-        }
-        Err(e) => ("error".into(), format!("{e:#}")),
-    }
 }
 
 fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, Option<String>, Option<String>) {

@@ -19,7 +19,7 @@ use crate::model::{
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::records::apns::Warning;
 use crate::schedule::{DriveBudget, Schedule};
-use crate::shed::{ensure_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{ensure_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
@@ -2405,10 +2405,6 @@ impl DroverService {
             let ev = s.append_event(repo, issue, kind, actor, data)?;
             Ok(((), Some(ProjectionDelta::AppendEvent(ev))))
         })
-    }
-
-    pub(crate) fn spawn_job_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
-        self.lanes.spawn_lane(spec)
     }
 
     /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs, publish releases and take in issues.

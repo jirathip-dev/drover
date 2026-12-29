@@ -13,6 +13,7 @@ use crate::flow::{
 };
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::host::RepoHost;
+use crate::liveness::start::{Room, Spawned};
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 pub use crate::model::report::DriveReport;
@@ -228,25 +229,7 @@ struct Started {
 enum Start {
     Lane(Started),
     Held { lane: String, reason: String, miss: Miss },
-}
-
-fn mark_cloud(mut data: serde_json::Value, cloud: bool) -> serde_json::Value {
-    if let Some(fields) = data.as_object_mut().filter(|_| cloud) {
-        fields.insert("cloud".into(), json!(true));
-    }
-    data
-}
-
-fn agent_choice(cfg: &RepoConfig, reviewer: bool) -> (String, Option<String>, Option<String>) {
-    if reviewer {
-        (
-            cfg.review_agent.clone().unwrap_or_else(|| cfg.agent.clone()),
-            cfg.review_model.clone().or_else(|| cfg.model.clone()),
-            cfg.review_effort.clone().or_else(|| cfg.effort.clone()),
-        )
-    } else {
-        (cfg.agent.clone(), cfg.model.clone(), cfg.effort.clone())
-    }
+    NoRoom(room::NoRoom),
 }
 
 impl LaneCtx<'_> {
@@ -323,15 +306,16 @@ impl LaneCtx<'_> {
         prompt: String,
         cloud_prompt: Option<CloudPrompt<'_>>,
         reviewer: bool,
+        actor: &str,
     ) -> Result<Start> {
         let cfg = self.cfg;
         let issue = entry.issue;
-        let (agent, model, effort) = agent_choice(cfg, reviewer);
+        let (agent, model, effort) = room::agent_choice(cfg, reviewer);
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
-        let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
+        let start = self.lane_start(issue, actor);
         let env = cfg.agent_env(role, Some(issue))?;
-        let spec = SpawnSpec {
+        let mut spec = SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
             issue,
@@ -340,13 +324,19 @@ impl LaneCtx<'_> {
             agent,
             model,
             effort,
-            account,
+            account: None,
             prompt,
             env,
             mcp_servers,
         };
-        let mut stayed = None;
+        let (mut stayed, mut missed) = (None, None);
         if let Some(there) = cloud_prompt {
+            if cfg.account.is_some() {
+                match start.room(&spec.agent, &name)? {
+                    Room::On(account) => spec.account = account,
+                    Room::Full(waiting) => return Ok(Start::NoRoom(room::NoRoom { waiting, missed })),
+                }
+            }
             let may_fall_back = there.may_fall_back;
             let Some((miss, reason)) = there.start(self.lanes, cfg, &spec) else {
                 return Ok(Start::Lane(Started {
@@ -362,9 +352,12 @@ impl LaneCtx<'_> {
                 let lane = name;
                 return Ok(Start::Held { lane, reason, miss });
             }
+            missed = Some((miss, reason.clone()));
             stayed = Some(reason);
         }
-        self.lanes.spawn_lane(&spec)?;
+        if let Spawned::NoRoom(waiting) = start.spawn(spec)? {
+            return Ok(Start::NoRoom(room::NoRoom { waiting, missed }));
+        }
         Ok(Start::Lane(Started {
             lane: name,
             cloud: false,
@@ -380,6 +373,9 @@ impl LaneCtx<'_> {
         prepare_commit: impl FnOnce(&mut QueueEntry),
         make_event: impl FnOnce(&str) -> Option<(String, serde_json::Value)>,
     ) -> Result<Option<String>> {
+        if self.waits_for_room(entry, &req)? {
+            return Ok(None);
+        }
         let Some(claim) = self.store.with(|s| {
             s.queue_claim_spawn(
                 self.repo_name,
@@ -402,25 +398,29 @@ impl LaneCtx<'_> {
             counted: req.expected_stage.is_in_flight() || entry.pr_number.is_some(),
             actor: req.actor,
         };
-        let started = self.spawn(entry, req.role, req.cwd, req.prompt, req.cloud_prompt, req.reviewer);
-        let (lane_name, cloud, stayed) = match started {
-            Ok(Start::Lane(started)) => (started.lane, started.cloud, started.stayed),
-            Ok(Start::Held { lane, reason, miss }) => {
-                if miss == Miss::NoFreeVm {
-                    self.release(entry.issue, stages, &claimed.claim)?;
-                } else {
-                    self.hold_fallback(entry, stages, &lane, &reason, req.actor)?;
-                }
-                return Ok(None);
-            }
+        let started = self.spawn(
+            entry,
+            req.role,
+            req.cwd,
+            req.prompt,
+            req.cloud_prompt,
+            req.reviewer,
+            req.actor,
+        );
+        let started = match started {
+            Ok(start) => self.started_or_held(entry, &claimed, start)?,
             Err(err) => return self.failed_start(entry, &claimed, err),
         };
+        let Some(Started { lane, cloud, stayed }) = started else {
+            return Ok(None);
+        };
+        let lane_name = lane;
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
         entry.workflow.lane_started(cloud);
         entry.updated_at = Store::now_ts();
         prepare_commit(entry);
-        let ev = make_event(&lane_name).map(|(kind, data)| (kind, mark_cloud(data, cloud)));
+        let ev = make_event(&lane_name).map(|(kind, data)| (kind, room::mark_cloud(data, cloud)));
         let commit_res = self.store.with(|s| {
             let ev_ref = ev.as_ref().map(|(k, v)| (k.as_str(), v));
             s.queue_commit_spawn(entry, &req.expected_pr, ev_ref, req.actor)
@@ -439,19 +439,6 @@ impl LaneCtx<'_> {
         let waiting = claim.prev_waiting.as_deref();
         self.store
             .with(|s| s.queue_release_spawn(self.repo_name, issue, claimed, back_to, waiting))
-    }
-
-    fn hold_fallback(
-        &self,
-        entry: &mut QueueEntry,
-        (claimed, back_to): (IssueStage, IssueStage),
-        lane: &str,
-        reason: &str,
-        actor: &str,
-    ) -> Result<()> {
-        let data = json!({"lane": lane, "reason": reason, "waiting": HEAVY_WAIT});
-        self.store
-            .with(|s| s.queue_hold_cloud_fallback(entry, claimed, back_to, HEAVY_WAIT, &data, actor))
     }
 
     fn wait_for_vm(
@@ -2631,6 +2618,7 @@ pub fn drive_repo_with_context(
     let effective_cap = report.effective_cap;
     let mut in_flight = report.in_flight;
     let before = heavy.as_deref().map(HeavySlots::grants);
+    let mut no_room = room::FullProviders::new();
     let mut yield_after_check = false;
     while !remaining.is_empty() || turn.has_queued_checks() {
         turn.count_unclosed(heavy.as_deref_mut(), &mut in_flight);
@@ -2906,6 +2894,7 @@ pub fn drive_repo_with_context(
         };
         turn.waiting.heavy |= gated_by_heavy_build;
         let action = turn.serial_gate(action);
+        let action = ctx.gate_room(entry, action, to_cloud, actor, &mut no_room)?;
         ctx.clear_before_lane(worktrees, entry.issue, &action, actor);
         let action = if heavy.is_some() && action_needs_slot(&action) {
             disk_wait().map_or(action, |reason| FlowAction::Wait {
@@ -3157,7 +3146,7 @@ pub fn drive_repo_with_context(
                     report
                         .actions
                         .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
-                } else if let Some(miss) = turn.cloud_miss.filter(|_| to_cloud && entry.lane.is_none()) {
+                } else if let Some(miss) = turn.cloud_miss.filter(|_| to_cloud && room::may_wait_for_vm(entry)) {
                     turn.waiting.heavy = true;
                     let told = if miss == Miss::NoFreeVm {
                         update_wait_heavy_bypasses(
@@ -3802,9 +3791,11 @@ pub fn drive_repo_with_context(
                     } else {
                         None
                     };
-                    let already_waiting = entry.waiting.as_deref().is_some_and(|reason| {
-                        matches!(reason, HEAVY_WAIT | SERIAL_WAIT) || crate::disk::is_disk_wait(reason)
-                    });
+                    let wait = match wait {
+                        None => ctx.room_wait(entry.issue, "fix", false, actor, &mut no_room)?,
+                        busy => busy,
+                    };
+                    let already_waiting = entry.waiting.as_deref().is_some_and(room::holds_lane);
                     let msg = format!("{err:#}");
                     if !already_waiting {
                         store.with(|s| {
@@ -3911,6 +3902,7 @@ use drover_runners::remote;
 pub mod repair;
 mod retry_ask;
 mod review;
+mod room;
 pub mod slot;
 mod stage_notes;
 pub mod stuck_merge;

@@ -516,7 +516,7 @@ fn run_antigravity_rotation(configured_agent: &str) -> Result<()> {
     let set_accounts = |rows: Vec<AccountInfo>| lanes.with_state(|s| s.accounts.insert("antigravity-acp".into(), rows));
     set_accounts(vec![
         acct("default", "signed_out"),
-        acct_used("work", "signed_in", Some(100)),
+        acct_used("work", "signed_in", Some(99)),
         acct_used("work-syn", "signed_in", Some(83)),
     ])?;
 

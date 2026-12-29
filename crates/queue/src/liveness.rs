@@ -9,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
+pub mod start;
 mod stop;
 
 pub(crate) const NUDGE_TEXT: &str = "drover: no output from this lane for a while. If you are stuck, say what blocks \
@@ -26,7 +27,12 @@ pub struct LaneAccounts<'a> {
 }
 
 impl LaneAccounts<'_> {
-    pub fn for_spawn(&self, store: StoreAccess<'_>, agent: &str, repo_account: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn for_spawn(
+        &self,
+        store: StoreAccess<'_>,
+        agent: &str,
+        repo_account: Option<&str>,
+    ) -> Result<Option<String>> {
         let provider = provider_of(agent);
         Ok(store
             .with(|s| s.active_account(&provider))?
