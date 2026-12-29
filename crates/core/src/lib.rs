@@ -1449,55 +1449,6 @@ mod tests {
         Ok(())
     }
 
-    struct FlakyLanes {
-        inner: FakeLaneRunner,
-        fail: std::sync::atomic::AtomicBool,
-    }
-
-    impl LaneRunner for FlakyLanes {
-        fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
-            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-                anyhow::bail!("shed unavailable");
-            }
-            self.inner.list_lanes(repo)
-        }
-        fn spawn_lane(&self, spec: &crate::shed::SpawnSpec) -> Result<crate::model::LaneInfo> {
-            self.inner.spawn_lane(spec)
-        }
-        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-            self.inner.read_lane(name, lines)
-        }
-        fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
-            self.inner.close_lane(name)
-        }
-        fn stop_lane(&self, name: &str) -> Result<()> {
-            self.inner.stop_lane(name)
-        }
-        fn kill_lane(&self, name: &str) -> Result<crate::shed::Closed> {
-            self.inner.kill_lane(name)
-        }
-        fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-            self.inner.send_lane(name, text)
-        }
-    }
-
-    #[test]
-    fn a_failed_lane_listing_does_not_re_alert_an_ongoing_rate_limit() -> Result<()> {
-        let lanes = Arc::new(FlakyLanes {
-            inner: FakeLaneRunner::new(),
-            fail: std::sync::atomic::AtomicBool::new(false),
-        });
-        let (svc, fake) = push_service_on(Store::open_memory()?, lanes.clone(), Some("mailto:owner@example.com"))?;
-        add_rate_limited_lane(&lanes.inner)?;
-        svc.drive_now(Some("demo"), "test")?;
-        lanes.fail.store(true, std::sync::atomic::Ordering::SeqCst);
-        svc.drive_now(Some("demo"), "test")?;
-        lanes.fail.store(false, std::sync::atomic::Ordering::SeqCst);
-        svc.drive_now(Some("demo"), "test")?;
-        assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
-        Ok(())
-    }
-
     struct FakeGh {
         calls: std::sync::Mutex<Vec<Vec<String>>>,
         ci_run_id: std::sync::atomic::AtomicU64,

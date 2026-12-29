@@ -1,6 +1,7 @@
 use crate::amend::{self, AmendReport};
 use crate::ask_images::is_plain_file_name;
 use crate::check_runner::Offers;
+use crate::cloud::{shown, tell_live};
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
 use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
@@ -1117,7 +1118,8 @@ impl DroverService {
 
     /// `drover amend`: add (or with `replace`, set) an owner note on a queued or in-flight issue.
     pub fn amend(&self, repo: &str, issue: u64, text: &str, replace: bool, actor: &str) -> Result<AmendReport> {
-        let _ = self.read_cfg()?.repo(repo)?;
+        let all = self.read_cfg()?;
+        let cfg = all.repo(repo)?;
         let text = text.trim();
         if text.is_empty() || text.contains('\n') {
             return Err(anyhow!("amend needs one non-empty line of text"));
@@ -1131,7 +1133,7 @@ impl DroverService {
         let hi = host.get_issue(issue)?;
         host.edit_issue_body(issue, &amend::amend_body(&hi.body, &line, replace))?;
 
-        let (notes, entry_lane) = self
+        let (notes, entry) = self
             .with_store(|s| {
                 s.queue_update_workflow(repo, issue, |fresh, wf| {
                     let notes = amend::amend_notes(
@@ -1141,18 +1143,12 @@ impl DroverService {
                     );
                     wf.notes
                         .insert(crate::model::notes::OWNER_NOTES_KEY.to_string(), notes.clone());
-                    Ok((notes, fresh.lane.clone()))
+                    Ok((notes, fresh.clone()))
                 })
             })?
             .ok_or_else(|| anyhow!("{repo}#{issue} left the queue while amending; the issue body has the note"))?;
-        let live_lane = entry_lane.filter(|name| {
-            self.lanes
-                .list_lanes(Some(repo))
-                .is_ok_and(|ls| ls.iter().any(|l| &l.name == name && l.is_live()))
-        });
-        let sent = live_lane
-            .as_deref()
-            .map(|name| self.lanes.send_lane(name, &amend::lane_message(repo, issue, text)));
+        let message = amend::lane_message(repo, issue, text);
+        let (live_lane, sent) = tell_live(self.lane_runner(), (cfg, all.cloud.allows(repo)), &entry, &message).unzip();
         let lane_error = sent.and_then(Result::err).map(|e| format!("{e:#}"));
         let lane_notified = live_lane.filter(|_| lane_error.is_none());
         self.with_store(|s| {
@@ -1162,7 +1158,7 @@ impl DroverService {
                 "amended",
                 actor,
                 &serde_json::json!({
-                    "text": text,
+                    "text": shown(cfg, text),
                     "replace": replace,
                     "lane": lane_notified,
                     "lane_error": lane_error,
@@ -1172,7 +1168,7 @@ impl DroverService {
         Ok(AmendReport {
             repo: repo.to_string(),
             issue,
-            notes,
+            notes: shown(cfg, &notes),
             lane_notified,
             lane_error,
         })

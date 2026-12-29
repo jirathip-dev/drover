@@ -35,7 +35,7 @@ pub struct SpikeState {
     /// When the spike lane was spawned (unix seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
-    /// When the time-is-up prompt was sent to the lane.
+    /// When Drover told the lane that its time is up, or tried to. The `spike-timebox` event says if that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_at: Option<i64>,
     /// The `## Spike findings` note posted on the issue; set once the spike lane is over.

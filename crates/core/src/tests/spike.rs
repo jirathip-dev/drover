@@ -79,7 +79,7 @@ fn roles_spawned(lanes: &FakeLaneRunner) -> Result<Vec<String>> {
     lanes.with_state(|s| s.spawned.iter().map(|l| l.role.clone()).collect())
 }
 
-fn age_spike(svc: &DroverService, issue: u64, secs: i64) -> Result<()> {
+pub(super) fn age_spike(svc: &DroverService, issue: u64, secs: i64) -> Result<()> {
     svc.with_store(|s| {
         s.queue_update_workflow("demo", issue, |_, wf| {
             let sp = wf.spike.as_mut().ok_or_else(|| anyhow!("not a spike"))?;

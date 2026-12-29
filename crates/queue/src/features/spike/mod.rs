@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 mod filing;
 mod mask;
 
+mod wrapup;
+pub(crate) use wrapup::wrapup_text;
+
 pub use drover_laws::flow_guard::SPIKE_BRANCH_PREFIX;
 pub use filing::Fleet;
 use filing::{drovers_part, findings_action, targets_part, Home, Written, FINDINGS};
@@ -103,14 +106,6 @@ repo, as in `- other-repo: <issue title> :: <one-line spec>`:\n\n\
 }
 
 #[must_use]
-pub(crate) fn wrapup_text(branch: &str, drover_pushes: bool) -> String {
-    let verb = if drover_pushes { "Commit" } else { "Push" };
-    format!(
-        "Time is up for this spike. {verb} what you have to `{branch}` now, then write the `{FINDINGS_HEADING}` note \
-as your final message and stop."
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Note {
     Whole(String),
@@ -927,22 +922,23 @@ impl SpikeCtx<'_, '_> {
                 ));
                 self.finish(entry, found, "the time box and its grace period ran out", report)?;
             } else if elapsed >= spike.timebox_secs && spike.wrapup_at.is_none() {
-                let sent = lanes.send_lane(&lane_name, &wrapup_text(&spike.branch, cfg.drover_pushes()));
+                let text = wrapup_text(&spike.branch, cfg.drover_pushes());
+                let error = crate::cloud::tell(lanes, (cfg, self.lane.cloud), entry, &lane_name, &text).err();
+                let how = wrapup::said(&lane_name, error.as_ref());
                 if let Some(sp) = entry.workflow.spike.as_mut() {
                     sp.wrapup_at = Some(now);
                 }
-                entry.waiting = Some("spike time box is up; wrapping up".into());
+                entry.waiting = Some("spike time box is up".into());
                 self.save(entry)?;
                 self.event(
                     entry.issue,
                     "spike-timebox",
                     &json!({"lane": lane_name, "action": "wrap-up", "elapsed_secs": elapsed,
-                            "error": sent.err().map(|e| format!("{e:#}"))}),
+                            "error": error.map(|e| format!("{e:#}"))}),
                 )?;
-                report.actions.push(format!(
-                    "{repo}#{}: spike time box is up, told lane {lane_name} to wrap up",
-                    entry.issue
-                ));
+                report
+                    .actions
+                    .push(format!("{repo}#{}: spike time box is up, {how}", entry.issue));
             }
         }
         Ok(())

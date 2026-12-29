@@ -1,3 +1,4 @@
+mod attach;
 mod backup;
 mod bundle;
 mod heavy;

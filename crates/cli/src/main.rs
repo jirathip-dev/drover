@@ -2147,7 +2147,7 @@ fn main() -> Result<()> {
         } => emit(json, &svc.amend(&repo, issue, &text, replace, "cli")?, |rep| {
             let lane = match (&rep.lane_notified, &rep.lane_error) {
                 (Some(l), _) => format!("; sent to lane {l}"),
-                (None, Some(e)) => format!("; sending to its lane failed: {e}"),
+                (None, Some(e)) => format!("; NOT sent to its running lane, only saved for the next one: {e}"),
                 (None, None) => String::new(),
             };
             println!("{repo} #{issue}: amended{lane}");

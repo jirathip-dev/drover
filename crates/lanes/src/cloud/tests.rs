@@ -1,9 +1,12 @@
-use super::{howto, may_leave, pr_body, BODY_END, BODY_FILE, BODY_START};
+use super::{howto, may_leave, pr_body, shown, tell, tell_live, Cleared, BODY_END, BODY_FILE, BODY_START};
 use crate::config::cloud::{validate, CloudConfig};
 use crate::config::{Config, RepoConfig};
 use crate::git::out;
+use crate::model::{IssueStage, LaneInfo};
 use crate::scratch::ScratchDir;
+use crate::shed::{FakeLaneRunner, ShedRunner};
 use anyhow::Result;
+use drover_store::test_support::queue_entry;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -98,6 +101,102 @@ fn private_names_stay_here(cfg: &RepoConfig) -> Result<()> {
         "without the integration branch nothing is known to be clean"
     );
     Ok(())
+}
+
+pub(crate) fn cleared(text: &str) -> Cleared<'_> {
+    Cleared(text)
+}
+
+#[test]
+fn a_lane_that_may_run_on_a_cloud_machine_is_told_only_what_may_leave_this_host() -> Result<()> {
+    let cfg = RepoConfig {
+        private_names: vec!["Acme Corp".into()],
+        ..RepoConfig::default()
+    };
+    let token = concat!("ghp_", "1234567890abcdef1234");
+    let refused = [
+        ("Fix it for acme corp", "private"),
+        (token, "message:1"),
+        ("Fix it for ***", "masked"),
+    ];
+    let lanes = FakeLaneRunner::new();
+    let entry = queue_entry("demo", 7, 1, IssueStage::Impl);
+    for (name, repo, issue, cloud) in [
+        ("here", "demo", 7, false),
+        ("away", "demo", 7, true),
+        ("other-repo", "de_mo", 7, false),
+        ("other-issue", "demo", 8, false),
+    ] {
+        let lane = LaneInfo {
+            name: name.into(),
+            repo: Some(repo.into()),
+            issue: Some(issue),
+            cloud,
+            ..LaneInfo::default()
+        };
+        lanes.with_state(|s| s.lanes.insert(name.into(), lane))?;
+    }
+    let sent = |lane: &str, may_use_cloud: bool, text: &str| -> Result<Option<String>> {
+        let before = lanes.with_state(|s| s.sent.len())?;
+        let told = tell(&lanes, (&cfg, may_use_cloud), &entry, lane, text);
+        let refusal = told.err().map(|e| format!("{e:#}"));
+        let arrived = lanes.with_state(|s| s.sent.get(before).cloned())?;
+        let whole = (lane.to_string(), text.to_string());
+        assert_eq!(arrived, refusal.is_none().then_some(whole), "{lane}: {refusal:?}");
+        Ok(refusal)
+    };
+    for (listed, may_use_cloud) in [(true, true), (true, false), (false, true), (false, false)] {
+        lanes.with_state(|s| s.fail_list = !listed)?;
+        for lane in ["here", "away", "other-repo", "other-issue"] {
+            let case = format!("{lane}, listed: {listed}, cloud repo: {may_use_cloud}");
+            assert_eq!(sent(lane, may_use_cloud, "Fix the widget")?, None, "{case}");
+            for (text, kind) in refused {
+                let why = sent(lane, may_use_cloud, text)?;
+                if lane == "here" && listed && !may_use_cloud {
+                    assert_eq!(why, None, "{case}");
+                    continue;
+                }
+                let why = why.unwrap_or_default();
+                assert!(why.contains(kind) && why.starts_with("not sent"), "{case}: {why}");
+                assert!(!why.to_lowercase().contains("acme") && !why.contains(token), "{why}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_never_shown_also_when_a_private_name_is_a_part_of_it() {
+    let cfg = RepoConfig {
+        private_names: vec!["Acme Corp".into(), "ghp".into()],
+        ..RepoConfig::default()
+    };
+    let token = concat!("ghp_", "1234567890abcdef1234");
+    for (text, want) in [
+        ("for Acme Corp\nas before".to_string(), "for ***\nas before"),
+        (format!("for Acme Corp\nuse {token}\nas before"), "***"),
+        (token.to_string(), "***"),
+        ("as before".into(), "as before"),
+    ] {
+        assert_eq!(shown(&cfg, &text), want);
+    }
+}
+
+#[test]
+fn the_error_of_a_shed_that_does_not_answer_names_no_private_name() {
+    let cfg = RepoConfig {
+        private_names: vec!["Acme Corp".into()],
+        ..RepoConfig::default()
+    };
+    let shed = ShedRunner::new("/nowhere/Acme Corp/shed.sock");
+    let mut entry = queue_entry("demo", 7, 1, IssueStage::Impl);
+    entry.lane = Some("drv-demo-7-impl".into());
+    let live = tell_live(&shed, (&cfg, true), &entry, "Use the v2 API").and_then(|(_, sent)| sent.err());
+    let direct = tell(&shed, (&cfg, true), &entry, "drv-demo-7-impl", "Use the v2 API").err();
+    for why in [live, direct] {
+        let why = why.map_or_default(|e| format!("{e:#}"));
+        assert!(why.contains("***") && !why.contains("Acme"), "{why}");
+    }
 }
 
 #[test]

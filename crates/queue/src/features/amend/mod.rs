@@ -7,11 +7,11 @@ pub const AMENDMENTS_HEADING: &str = "## Amendments";
 pub struct AmendReport {
     pub repo: String,
     pub issue: u64,
-    /// The owner notes the issue carries now, one per line.
+    /// The owner notes the issue carries now, one per line, with `***` for a private name or a secret.
     pub notes: String,
     /// The live lane the note was sent to.
     pub lane_notified: Option<String>,
-    /// Why sending to the live lane failed; the note is saved either way.
+    /// Why the live lane did not get the note; the note is saved either way.
     pub lane_error: Option<String>,
 }
 

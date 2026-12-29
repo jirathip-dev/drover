@@ -72,6 +72,13 @@ Only for a queued or in-flight issue. The line is added (or with `--replace`, se
 (an `## Owner amendments` section in every later impl and fix prompt), and sent to the issue's live lane, if it
 has one, as a new prompt. A failed send is reported; the note is saved either way.
 
+If Shed does not list its lanes, that is reported as a failed send too.
+
+In a repo of `[cloud] repos`, no running lane gets a note with a secret, a private name or masked text (`***`), also not a
+lane on this host ([why](architecture/cloud-lanes.md)). `drover amend` then says that the running lane did not get it and
+what kind of finding it was. The note stays with the issue, and later impl and fix prompts have it. The answer and the `amended` event
+show `***` in place of a private name, and only `***` if the text holds a secret.
+
 ## `drover land pause|resume [repo] [--reason …]`, `drover land status`
 
 A hold stops only the final merge: impl, check, review and fix lanes keep working, and a ready PR waits with

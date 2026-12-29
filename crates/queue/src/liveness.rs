@@ -1,3 +1,4 @@
+use crate::cloud::tell;
 use crate::config::RepoConfig;
 use crate::db::{LaneWatch, StoreAccess};
 use crate::drive::DriveReport;
@@ -100,6 +101,7 @@ pub(crate) struct Watch<'a> {
     pub accounts: LaneAccounts<'a>,
     pub actor: &'a str,
     pub now: i64,
+    pub cloud: bool,
 }
 
 impl Watch<'_> {
@@ -148,14 +150,18 @@ impl Watch<'_> {
     }
 
     fn nudge(&self, entry: &QueueEntry, lane: &LaneInfo, silent_secs: i64, report: &mut DriveReport) -> Result<()> {
-        let sent = self.lanes.send_lane(&lane.name, NUDGE_TEXT);
+        let sent = tell(self.lanes, (self.cfg, self.cloud), entry, &lane.name, NUDGE_TEXT);
+        let error = sent.err().map(|e| format!("{e:#}"));
+        let how = error
+            .as_ref()
+            .map_or_else(|| "nudged".into(), |e| format!("the nudge did not arrive: {e}"));
         self.store.with(|s| s.lane_watch_set(&lane.name, self.now, true))?;
         report.actions.push(format!(
-            "{}#{}: lane {} silent {silent_secs}s, nudged",
+            "{}#{}: lane {} silent {silent_secs}s, {how}",
             self.repo_name, entry.issue, lane.name
         ));
         let data = json!({"lane": lane.name, "action": "nudge", "silent_secs": silent_secs,
-                          "error": sent.err().map(|e| format!("{e:#}"))});
+                          "error": error});
         self.log_stall(entry, &data)
     }
 

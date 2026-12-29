@@ -292,6 +292,24 @@ fn both_calls_run_the_owners_program_and_never_one_from_the_commit() -> Result<(
 }
 
 #[test]
+fn a_new_repo_whose_lanes_would_share_their_names_is_not_taken_over() -> Result<()> {
+    let r = Rig::new("same-lane-names", "pass", |_| {})?;
+    let path = r.dir.join("drover.toml");
+    let mut cfg = r.cfg.clone();
+    let demo = cfg.repo.get("demo").context("no repo")?.clone();
+    cfg.repo.insert("a.b".into(), demo.clone());
+    cfg.save(&path)?;
+    let svc = Arc::new(r.another()?.with_config_path(path.clone()));
+    cfg.repo.insert("a-b".into(), demo);
+    cfg.save(&path)?;
+    svc.drive_daemon(None, "tick")?;
+    let error = r.event("check-runners-invalid")?.data["error"].to_string();
+    assert!(error.contains("`a.b`") && error.contains("`a-b`"), "{error}");
+    assert!(!svc.read_cfg()?.repo.contains_key("a-b"));
+    Ok(())
+}
+
+#[test]
 fn a_failed_runner_that_is_busy_too_keeps_its_reason() -> Result<()> {
     use_own_runner()?;
     let r = Rig::new("named-failed-busy", "unavailable", without_local)?;

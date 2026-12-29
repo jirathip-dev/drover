@@ -182,7 +182,7 @@ impl Watch<'_> {
             let next = respawns.saturating_add(1);
             self.respawn(entry, lane, next)?;
             report.actions.push(format!(
-                "{name} silent {silent_secs}s after a nudge, closed for respawn {next}/{}",
+                "{name} still silent after {silent_secs}s more, closed for respawn {next}/{}",
                 self.cfg.max_rounds
             ));
             ("respawn", Some(next))

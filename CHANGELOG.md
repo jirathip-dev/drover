@@ -434,6 +434,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Two repos whose lanes would have the same names are refused.** Drover puts `-` in place of every character of a repo name
+  that is not a letter from a to z or a digit, so `a.b` and `a-b` shared their lanes' names. **A config that was accepted
+  before can now be refused**, when Drover starts, when it reads the file again, and in `drover attach`. What to do: give one
+  of the two another name; the error names both. `drover attach` also no longer writes a config that Drover could not load.
+  See [repo names](docs/configuration.md#repo-names) (#528).
+- **In a repo of `[cloud] repos`, no running lane gets a message with a secret or a private name**, wherever the lane runs.
+  `drover amend` then says that the lane did not get the note; the note stays with the issue, for later impl and fix lanes. See
+  [`drover amend`](docs/operations.md) (#528).
 - **`github` and `azure` repos need `required_checks` to merge.** Without it, one green check of any kind released a
   merge, even when the tests had not been reported yet. Drover now holds such a PR. What to do: list the CI checks that
   must pass as `required_checks` under `[repo.<name>]`. The PR's waiting reason names the setting and the checks at that

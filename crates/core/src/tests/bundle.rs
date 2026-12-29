@@ -80,7 +80,7 @@ fn auto(on: bool) -> RepoConfig {
     }
 }
 
-fn queued(svc: &DroverService, host: &FakeHost, titles: &[&str]) -> Result<Vec<u64>> {
+pub(super) fn queued(svc: &DroverService, host: &FakeHost, titles: &[&str]) -> Result<Vec<u64>> {
     titles
         .iter()
         .map(|t| {
@@ -102,7 +102,7 @@ fn ask<'a>(issues: &'a [u64], keep_open: bool, lane: Option<&'a str>) -> BundleA
     }
 }
 
-fn bundled(svc: &DroverService, issues: &[u64], keep_open: bool) -> Result<u64> {
+pub(super) fn bundled(svc: &DroverService, issues: &[u64], keep_open: bool) -> Result<u64> {
     svc.triage_bundle(&ask(issues, keep_open, None), "test")?;
     let of = svc.queue_list(Some("demo"), false)?;
     of.iter()

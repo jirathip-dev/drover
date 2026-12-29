@@ -8,6 +8,8 @@ use anyhow::{anyhow, Context, Result};
 use background::{background_child, background_held, Processes};
 use cloud_close::on_cloud;
 pub use cloud_close::{Closed, Seen, StillOpen};
+pub use drover_base::jobs::default_lane_name;
+use drover_base::jobs::LANE_NAME_PREFIX;
 pub use lane_tmp::PrunedLaneTmp;
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
@@ -24,7 +26,6 @@ pub use turn::{Transcript, Unfinished, ALL_LINES};
 
 pub const OWNER_LABEL_KEY: &str = "owner";
 pub(crate) const OWNER_LABEL_VAL: &str = "drover";
-const LANE_NAME_PREFIX: &str = "drv-";
 const MANAGED_LANE_ENV: &str = "DROVER_MANAGED_LANE";
 const CLOUD_WAIT: Duration = Duration::from_mins(3);
 const VM_LIMIT: &str = " cloud machine(s) in use, limit is ";
@@ -85,7 +86,7 @@ pub trait LaneRunner: Send + Sync {
         self.close_lane(name)
     }
 
-    fn send_lane(&self, name: &str, text: &str) -> Result<()>;
+    fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()>;
 
     fn prune_lane_tmp(&self) -> Result<PrunedLaneTmp> {
         Ok(PrunedLaneTmp::default())
@@ -739,7 +740,7 @@ impl LaneRunner for ShedRunner {
             .with_context(|| format!("killing shed lane `{name}`"))
     }
 
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+    fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()> {
         self.client()
             .prompt(name, text)
             .with_context(|| format!("sending to shed lane `{name}`"))
@@ -972,7 +973,7 @@ impl LaneRunner for FakeLaneRunner {
         })?
     }
 
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+    fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()> {
         self.with_state(|s| {
             if s.lanes.contains_key(name) {
                 s.sent.push((name.to_string(), text.to_string()));
@@ -1006,15 +1007,6 @@ impl LaneRunner for FakeLaneRunner {
             by_provider
         })
     }
-}
-
-#[must_use]
-pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
-    let clean: String = repo
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    format!("{LANE_NAME_PREFIX}{clean}-{issue}-{role}")
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1649,7 +1641,7 @@ pub(crate) mod tests {
 
         runner.spawn_lane(&spec)?;
         let followup = "Owner note line 1\nOwner note line 2";
-        runner.send_lane(name, followup)?;
+        runner.send_lane(name, &crate::cloud::tests::cleared(followup))?;
 
         let sent_texts: Vec<String> = server
             .seen()

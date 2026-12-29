@@ -1,9 +1,11 @@
+use crate::config::cloud::MASK;
 use crate::config::RepoConfig;
-use crate::model::QueueEntry;
+use crate::model::{LaneInfo, QueueEntry};
 use crate::shed::{is_vm_limit, LaneRunner, SpawnSpec};
-use anyhow::{ensure, Context, Error, Result};
+use anyhow::{anyhow, ensure, Context, Error, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts};
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::path::Path;
 
 pub mod close;
@@ -74,10 +76,7 @@ pub(crate) fn upstream(cfg: &RepoConfig) -> String {
 
 pub(crate) fn may_leave(cfg: &RepoConfig, cwd: &Path, prompt: &str) -> Result<()> {
     let names = cfg.all_private_names()?;
-    let said = scan_labeled_texts([("prompt", prompt)], &names);
-    ensure!(said.is_clean(), "the leak scan found {}", said.summary());
-    ensure!(!cfg.holds_private_name(prompt)?, "the prompt holds a private name");
-
+    may_say(cfg, "prompt", prompt)?;
     let base = upstream(cfg);
     let revs = ["HEAD", "--not", base.as_str()];
     let sent = scan_commits(cwd, &revs, &names).context("scanning the unmerged commits")?;
@@ -90,6 +89,79 @@ pub(crate) fn may_leave(cfg: &RepoConfig, cwd: &Path, prompt: &str) -> Result<()
         "an unmerged commit on this branch holds a private name"
     );
     Ok(())
+}
+
+fn may_say(cfg: &RepoConfig, what: &str, text: &str) -> Result<()> {
+    let said = scan_labeled_texts([(what, text)], &cfg.all_private_names()?);
+    ensure!(said.is_clean(), "the leak scan found {}", said.summary());
+    ensure!(!cfg.holds_private_name(text)?, "the {what} holds a private name");
+    Ok(())
+}
+
+/// A text that may reach a running lane. Only `tell` makes one, so no text gets to a lane unchecked.
+pub struct Cleared<'a>(&'a str);
+
+impl Deref for Cleared<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+
+/// Sends `text` to a running lane of `entry`. In a repo that `may_use_cloud`, every text is scanned first, as a cloud prompt is. Elsewhere only if Shed does not list the lane as one of this issue on this host.
+pub fn tell(
+    lanes: &dyn LaneRunner,
+    (cfg, may_use_cloud): (&RepoConfig, bool),
+    entry: &QueueEntry,
+    lane: &str,
+    text: &str,
+) -> Result<()> {
+    let own = |l: &LaneInfo| l.repo.as_ref() == Some(&entry.repo) && l.issue == Some(entry.issue);
+    let here = |all: Vec<LaneInfo>| all.iter().any(|l| l.name == lane && !l.cloud && own(l));
+    if may_use_cloud || !lanes.list_lanes(None).is_ok_and(here) {
+        may_be_told(cfg, text).context("not sent, because a lane of this issue may run on a cloud machine")?;
+    }
+    lanes
+        .send_lane(lane, &Cleared(text))
+        .map_err(|why| without_names(cfg, &why))
+}
+
+/// Sends `text` to the lane of `entry`, if it has a live one. Gives the lane's name and whether the text was sent.
+pub fn tell_live(
+    lanes: &dyn LaneRunner,
+    (cfg, may_use_cloud): (&RepoConfig, bool),
+    entry: &QueueEntry,
+    text: &str,
+) -> Option<(String, Result<()>)> {
+    let lane = entry.lane.clone()?;
+    let live = |all: Vec<LaneInfo>| all.iter().any(|l| l.name == lane && l.is_live());
+    let sent = match lanes.list_lanes(Some(&entry.repo)).map(live) {
+        Ok(false) => return None,
+        Ok(true) => tell(lanes, (cfg, may_use_cloud), entry, &lane, text),
+        Err(why) => Err(without_names(cfg, &why).context("not sent, because Shed did not list its lanes")),
+    };
+    Some((lane, sent))
+}
+
+/// `text` as an event or an answer may show it: with `***` for a private name, and only `***` if it holds a secret.
+#[must_use]
+pub fn shown(cfg: &RepoConfig, text: &str) -> String {
+    let masked = cfg.scrub(text);
+    let secret = !scan_labeled_texts([("text", text)], &[]).is_clean();
+    if secret || may_say(cfg, "text", &masked).is_err() {
+        return MASK.into();
+    }
+    masked
+}
+
+fn without_names(cfg: &RepoConfig, why: &Error) -> Error {
+    anyhow!(shown(cfg, &format!("{why:#}")))
+}
+
+fn may_be_told(cfg: &RepoConfig, text: &str) -> Result<()> {
+    ensure!(!text.contains(MASK), "the message holds masked text (`{MASK}`)");
+    may_say(cfg, "message", text)
 }
 
 pub fn howto(body_rules: Option<&str>, branch: &str, integration: &str, issue: u64) -> String {
@@ -126,4 +198,4 @@ fn pr_body(out: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

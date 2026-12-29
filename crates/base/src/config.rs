@@ -2,6 +2,7 @@ pub mod backup;
 mod bundle;
 pub mod cloud;
 pub mod labels;
+pub mod lane_names;
 mod names;
 pub mod outbound;
 pub mod ratchet;
@@ -1016,6 +1017,7 @@ impl Config {
         self.push.apns.validate()?;
         crate::config::runners::validate(self)?;
         crate::config::cloud::validate(self)?;
+        lane_names::validate(self.repo.keys())?;
         names::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
@@ -1073,12 +1075,10 @@ impl Config {
     /// Change the config file at `path`, or a new one, while no other Drover process can write it.
     pub fn edit(path: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
         let _guard = crate::config_file::lock(path)?;
-        let mut cfg = if path.exists() {
-            Self::load(path)?
-        } else {
-            Self::default()
-        };
+        let old = path.exists().then(|| Self::load(path)).transpose()?;
+        let mut cfg = old.unwrap_or_default();
         change(&mut cfg);
+        cfg.validate()?;
         crate::config_file::write(path, &toml::to_string_pretty(&cfg)?)
     }
 

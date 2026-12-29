@@ -266,6 +266,7 @@ pub fn adopt(cfg: &Config, path: &Path) -> Result<Option<Adopted>> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
     let found: Choices =
         crate::config::parse_without_values(&raw).context("parsing the pause and check runner settings")?;
+    crate::config::lane_names::validate(found.repo.keys())?;
     let shared = found.check_runner != cfg.check_runner;
     let choice = |name: &str| found.repo.get(name).map_or_else(Vec::new, |c| c.check_runners.clone());
     let named = |changed: &dyn Fn(&str, &RepoConfig) -> bool| -> Vec<String> {

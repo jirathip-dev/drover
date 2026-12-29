@@ -83,6 +83,29 @@ keeps Git, the pull request, checks, review and the merge on this host. It is of
     nothing about commits, whatever Shed says about the copy. If it cannot be closed yet, only its own issue waits. Drover
     remembers every failed start and not only a timeout, because looking costs one listing and a missed VM costs hours.
 
+11. **In a cloud repo, every message to a running lane is scanned (drover#528).** Drover also writes to a lane after its
+    start: `drover amend`, the note about an issue that left the bundle, the request to correct a PR body, the end of a
+    spike's time and the nudge of a silent lane. All of them go through one function. It scans the text for secrets and
+    private names, as it does with the first prompt, and also refuses text in which Drover masked a name (`***`). Such text
+    is not sent. The caller is told what kind of finding it was, but not the text. `drover amend` still saves its note with
+    the issue, and later impl and fix prompts have it.
+
+    In a repo of `[cloud] repos` this holds for every lane, wherever it runs. Shed finds a lane by its name alone, and a VM
+    that comes up late can take the name of a lane on this host at any moment. Drover tried to tell the two apart, and each
+    review found one more order of events in which it could not. So it no longer tries. The price: a note with a private name
+    reaches no running lane of such a repo, also none on this host.
+
+    In every other repo a message is sent as it is if Shed lists the lane as one on this host with the right repo and issue.
+    If Shed does not answer or lists something else, Drover scans.
+
+    A text that did not arrive is reported as such, also for the nudge and the end of a spike's time. The time limits go
+    on all the same: a silent lane is replaced and a spike is closed, whether or not the lane could be told. So `nudged` and
+    `wrapup_at` in the database mean that Drover told the lane or tried to.
+
+    What somebody sends with Shed itself (`shed send`) does not go through Drover and is not scanned by it. And a VM that
+    comes up after its repo was taken out of `[cloud] repos` is no longer covered: see
+    [cloud lanes](../configuration.md#cloud-lanes) for what to do before.
+
 ## Limits
 
 - The drive waits for a start, at most 3 minutes.

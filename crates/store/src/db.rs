@@ -249,9 +249,9 @@ pub struct StoppedLane {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaneWatch {
-    /// When its output fingerprint last changed (or it was nudged), unix seconds.
+    /// When its output fingerprint last changed (or Drover last tried to nudge it), unix seconds.
     pub changed_at: i64,
-    /// It has been nudged since it was (re)spawned or last recovered.
+    /// Drover nudged it, or tried to, since it was (re)spawned or last recovered.
     pub nudged: bool,
     /// Stall respawns of the lane under this name since it last recovered.
     pub respawns: u32,

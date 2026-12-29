@@ -25,7 +25,7 @@ pub(super) fn one_slot(rig: &Rig, listed: bool) -> Result<()> {
     Ok(())
 }
 
-fn full(tag: &str, listed: bool) -> Result<Rig> {
+pub(super) fn full(tag: &str, listed: bool) -> Result<Rig> {
     let rig = Rig::new(tag, ProviderKind::Anvil, true, heavy)?;
     one_slot(&rig, listed)?;
     let busy = LaneInfo {

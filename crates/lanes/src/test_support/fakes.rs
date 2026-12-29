@@ -18,7 +18,9 @@ macro_rules! lane_calls {
         fn close_lane(&$me, name: &str) -> ::anyhow::Result<$crate::shed::Closed> { $me.$runner.close_lane(name) }
     };
     (@send_lane $me:ident.$runner:tt) => {
-        fn send_lane(&$me, name: &str, text: &str) -> ::anyhow::Result<()> { $me.$runner.send_lane(name, text) }
+        fn send_lane(&$me, name: &str, text: &$crate::cloud::Cleared<'_>) -> ::anyhow::Result<()> {
+            $me.$runner.send_lane(name, text)
+        }
     };
     (@accounts $me:ident.$runner:tt) => {
         fn accounts(&$me, provider: &str) -> ::anyhow::Result<Vec<$crate::test_support::AccountInfo>> {

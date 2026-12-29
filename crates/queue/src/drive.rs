@@ -203,7 +203,7 @@ pub(crate) struct LaneCtx<'a> {
     accounts: LaneAccounts<'a>,
     slots: Option<std::sync::Arc<crate::drive::slot::Slot>>,
     unclosed: unused::Survivors,
-    cloud: bool,
+    pub(crate) cloud: bool,
     trusted_authors: &'a [String],
 }
 
@@ -2347,10 +2347,10 @@ pub fn drive_repo_with_context(
             accounts,
             actor,
             now: Store::now_ts(),
+            cloud: ctx.cloud,
         };
         let harvest_entries = entries.clone();
-        let mut asked_lanes = Vec::new();
-        let mut unclosed_lanes = Vec::new();
+        let (mut asked_lanes, mut unclosed_lanes) = (Vec::new(), Vec::new());
         let closing = ctx.closing(actor);
         for entry in &mut entries {
             let Some(lane_name) = entry.lane.clone() else {

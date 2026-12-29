@@ -1,3 +1,4 @@
+use super::cloud::MASK;
 use super::token::read_own_file;
 use super::{expand_tilde, Config, RepoConfig};
 use anyhow::{ensure, Result};
@@ -146,9 +147,9 @@ pub fn scrub_names(text: &str, names: &[String]) -> String {
     let folded = names.iter().any(|n| !n.is_ascii()).then(|| fold(text));
     for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
         if name.is_ascii() {
-            out = replace_ascii_ci(&out, name, "***");
+            out = replace_ascii_ci(&out, name, MASK);
         } else if folded.as_ref().is_some_and(|text| text.contains(&fold(name))) {
-            out = replace_folded(&out, name, "***");
+            out = replace_folded(&out, name, MASK);
         }
     }
     out

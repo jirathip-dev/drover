@@ -19,6 +19,7 @@ use std::sync::Arc;
 mod close;
 mod late;
 mod slots;
+mod told;
 
 const LANE: &str = "drv-demo-1-impl";
 

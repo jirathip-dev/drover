@@ -310,6 +310,26 @@ fn requests_stop_at_the_limit_and_the_owner_can_start_them_again() -> Result<()>
 }
 
 #[test]
+fn a_request_with_a_private_name_does_not_go_to_a_lane_of_a_cloud_repo_and_is_not_told_as_sent() -> Result<()> {
+    for enabled in [true, false] {
+        let rig = Rig::gated("private-request")?;
+        let mut cfg = (*rig.svc.read_cfg()?).clone();
+        cfg.cloud.enabled = enabled;
+        cfg.cloud.repos = vec!["demo".into()];
+        cfg.repo
+            .values_mut()
+            .for_each(|r| r.private_names = vec!["your turn ended".into()]);
+        rig.svc.replace_config(cfg)?;
+        rig.turn_ends(IMPL, 1)?;
+        let driven = rig.drive()?;
+        assert_eq!(acted(&driven, "could not ask lane"), enabled, "{driven:?}");
+        let arrived = usize::from(!enabled);
+        assert_eq!((rig.sent()?, rig.events("pr-body-asked")?), (arrived, arrived));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_gone_or_silent_lane_is_replaced_by_one_that_only_corrects_the_body() -> Result<()> {
     for silent in [false, true] {
         let rig = Rig::gated("body-lane")?;

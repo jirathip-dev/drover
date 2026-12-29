@@ -62,6 +62,12 @@ required_checks = ["test", "lint"]
   passed, unless another run with the same name passed. Set `allow_skipped_checks = true` if your CI skips a required
   job on purpose, for example for changes to the docs only.
 
+### Repo names
+
+Shed knows a lane by its name, and Drover builds that name from the repo's: every character that is not a letter from a to
+z, in either case, or a digit becomes `-`. So `a.b` and `a-b` would share their lanes' names. Drover refuses such a pair when it
+starts, when it reads the file again, and in `drover attach`. The error names both repos: give one of them another name.
+
 ### Host logins
 
 `token_file` is the path of a file that holds the repo's API token. It must belong to the user Drover runs as and be
@@ -345,6 +351,11 @@ label = "Nimbus"              # the machine's name in apps and status, 1 to 40 c
 
 Restart Drover after a change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of
 Shed's own `config.toml`, which must be on too.
+
+**Before you take a repo out of `repos`, or turn `enabled` off,** pause the repo and wait `vm_ttl_mins`, at
+least 30 minutes, because Shed can work on a start for up to 20. Then `shed ls --json` must show no lane of the repo
+with a `cloud` field. Now change the file, restart Drover and resume the repo. A machine that comes up after the
+change is no longer covered by the scan of [messages to running lanes](architecture/cloud-lanes.md).
 
 **Which lanes go.** The first try of an impl lane in a listed repo without `mcp` servers. A retry runs here, and so does
 every other role. An issue gets one lane on a VM: after that, "Retry impl", "Retry lane" and unparking run here too. Before the start, Drover scans the prompt and every commit that is not on the integration branch yet.
@@ -915,7 +926,7 @@ stall_timeout_secs = 1200             # 0 turns the stall watch off
 ```
 
 Each drive tick fingerprints every live lane's recent output. A lane with no new output for `stall_timeout_secs`
-is nudged once; still silent a timeout later, it is closed and its stage respawned, at most `max_rounds` times
+is nudged once (if the text cannot be delivered, the report says so and the clock runs on); still silent a timeout later, it is closed and its stage respawned, at most `max_rounds` times
 before an owner ask (`lane-stalled` events). New output a timeout or more after the nudge or respawn counts as
 recovery: the lane's next silence is nudged again, and its respawn count starts over. A lane that reports
 `rate-limited` makes drover switch to the next account in `accounts` that shed shows with headroom (signed in, no

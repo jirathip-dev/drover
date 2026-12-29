@@ -35,6 +35,17 @@ pub fn is_ratchet_job_skipped_event(kind: &str, data: &Value) -> bool {
         && data.get("job").and_then(Value::as_str).is_some()
 }
 
+pub const LANE_NAME_PREFIX: &str = "drv-";
+
+#[must_use]
+pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
+    let clean: String = repo
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("{LANE_NAME_PREFIX}{clean}-{issue}-{role}")
+}
+
 #[must_use]
 pub fn job_lane_name(repo: &str, job: &str) -> String {
     format!("drv-{repo}-job-{job}")
