@@ -4,13 +4,15 @@ use rustix::io::Errno;
 use rustix::process::{
     getpid, kill_process, kill_process_group, test_kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions,
 };
-use std::fs::DirEntry;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
 const STOP_GRACE: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(5);
+const PASSES: usize = 5;
 
 pub(super) fn is_gone(group: Pid) -> Result<bool> {
     match test_kill_process_group(group) {
@@ -131,12 +133,49 @@ fn look_at(group: Pid) -> Seen {
             _ => Seen::Work,
         };
     }
-    let Ok(listed) = std::fs::read_dir("/proc") else {
-        return Seen::Work;
-    };
-    let processes = listed.filter(|entry| entry.as_ref().map_or(true, is_process));
-    let stats = processes.map(|entry| std::fs::read(entry?.path().join("stat")));
-    seen_in(stats, &group.to_string())
+    let list = || Ok(std::fs::read_dir("/proc")?.map(|entry| Ok(entry?.file_name())));
+    let read = |name: &OsStr| std::fs::read(Path::new("/proc").join(name).join("stat"));
+    look_through(list, read, &group.to_string())
+}
+
+fn look_through<L: Iterator<Item = std::io::Result<OsString>>>(
+    mut list: impl FnMut() -> std::io::Result<L>,
+    mut read: impl FnMut(&OsStr) -> std::io::Result<Vec<u8>>,
+    group: &str,
+) -> Seen {
+    let mut others = HashSet::new();
+    for _ in 0..PASSES {
+        let Ok(listed) = list() else {
+            return Seen::Work;
+        };
+        let one = look_once(listed, &mut others, &mut read, group);
+        if one != Seen::EndedMeanwhile {
+            return one;
+        }
+    }
+    Seen::EndedMeanwhile
+}
+
+fn look_once(
+    listed: impl Iterator<Item = std::io::Result<OsString>>,
+    others: &mut HashSet<OsString>,
+    mut read: impl FnMut(&OsStr) -> std::io::Result<Vec<u8>>,
+    group: &str,
+) -> Seen {
+    let stats = listed.filter_map(|name| {
+        let name = match name {
+            Ok(name) if !is_process(&name) || others.contains(&name) => return None,
+            Ok(name) => name,
+            Err(err) => return Some(Err(err)),
+        };
+        let stat = read(&name);
+        let told = stat.as_ref().map(|stat| seen(&String::from_utf8_lossy(stat), group));
+        if told.is_ok_and(|told| told == Seen::Nothing) {
+            others.insert(name);
+        }
+        Some(stat)
+    });
+    seen_in(stats, group)
 }
 
 #[derive(Default)]
@@ -151,8 +190,8 @@ impl Quiet {
     }
 }
 
-fn is_process(entry: &DirEntry) -> bool {
-    entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit)
+fn is_process(name: &OsStr) -> bool {
+    name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
 }
 
 pub(super) fn end_own<T>(group: Pid, collect: impl FnMut() -> Result<Option<T>>) -> Result<T> {

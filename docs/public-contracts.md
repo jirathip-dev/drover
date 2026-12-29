@@ -390,7 +390,10 @@ Default: none, so the part applies its rules to no measured rows.
 - No system shows a whole group in one moment. Linux shows `/proc` one process at a time, and macOS also goes through the
   group one by one when it is asked for it, so a worker that hands over to a new process can slip through a look. The
   grace time therefore ends early only after two looks in a row that found nothing at work, and on Linux during which no
-  process ended. This makes a miss very unlikely, not impossible. On a busy machine a stop can take longer for that.
+  process ended whose group Drover had not read. This makes a miss very unlikely, not impossible.
+- When such a process ends during a look, the look goes through the list again, up to 5 times in all. It reads only the
+  processes it does not know yet, so a worker that took over is found, and the many short processes of a busy machine do
+  not use up the grace time.
 - Two things are taken for granted: Drover was not started with `SIGCHLD` ignored, as every command would then fail, and
   on Linux `/proc` shows every process, under the numbers that Drover itself uses. Drover does not use a `/proc` that
   belongs to another number space, as in a container that shows the one of its host, or that is mounted with `hidepid`.

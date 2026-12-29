@@ -154,6 +154,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- On a busy Linux machine, Drover no longer waits up to 30 seconds after a command that it stopped has already ended. Any
+  other process that ended during the look at `/proc` made that look count for nothing (#549).
 - `drover triage gather` no longer closes the follow-ups digest of a renamed repo or a task titled `Follow-up #12: …`. It
   gathers only issues titled `follow-up: …`, and leaves one with a body over 2 KiB. While the only open digest has another
   repo name, `gather`, `age`, `dedupe` and `promote` stop and name it, and no second digest is made. See

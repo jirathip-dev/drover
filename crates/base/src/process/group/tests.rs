@@ -210,6 +210,56 @@ fn a_process_that_can_not_be_read_counts_as_at_work_unless_it_is_gone() {
     }
 }
 
+const GONE: &str = "";
+const WORKS: &str = "9 (sh) S 1 77 77 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9 0 0";
+const OTHER: &str = "9 (sh) S 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9 0 0";
+
+fn look_at_passes(passes: &[&[(&str, &str)]]) -> (Seen, usize, Vec<String>) {
+    let (mut listed, mut read) = (0, Vec::new());
+    let now = std::cell::Cell::new(passes.first().copied().unwrap_or_default());
+    let list = || {
+        now.set(passes.get(listed).or(passes.last()).copied().unwrap_or_default());
+        listed += 1;
+        Ok(now.get().iter().map(|(name, _)| Ok(OsString::from(name))))
+    };
+    let stat = |name: &OsStr| {
+        read.push(name.to_string_lossy().into_owned());
+        let found = now.get().iter().find(|(one, stat)| name == *one && *stat != GONE);
+        let (_, stat) = found.ok_or(ErrorKind::NotFound)?;
+        Ok(stat.as_bytes().to_vec())
+    };
+    let seen = look_through(list, stat, "77");
+    (seen, listed, read)
+}
+
+#[test]
+fn issue_549_an_end_elsewhere_makes_a_look_read_only_what_it_does_not_know_yet() {
+    let (seen, listed, read) = look_at_passes(&[
+        &[("1", OTHER), ("self", WORKS), ("20", GONE), ("30", OTHER)],
+        &[("1", OTHER), ("self", WORKS), ("30", OTHER), ("31", OTHER)],
+    ]);
+    assert_eq!((seen, listed), (Seen::Nothing, 2));
+    assert_eq!(read, ["1", "20", "30", "31"]);
+}
+
+#[test]
+fn issue_549_a_worker_that_took_over_from_an_ended_one_is_seen_in_the_same_look() {
+    let (seen, listed, _) = look_at_passes(&[
+        &[("1", OTHER), ("20", GONE)],
+        &[("1", OTHER), ("21", GONE)],
+        &[("1", OTHER), ("22", WORKS)],
+    ]);
+    assert_eq!((seen, listed), (Seen::Work, 3));
+}
+
+#[test]
+fn issue_549_a_look_in_which_processes_keep_ending_has_an_end_and_is_not_sure() {
+    let (seen, listed, _) = look_at_passes(&[&[("1", OTHER), ("20", GONE)]]);
+    assert_eq!((seen, listed), (Seen::EndedMeanwhile, PASSES));
+    let fails = || Err::<std::iter::Empty<_>, _>(ErrorKind::PermissionDenied.into());
+    assert_eq!(look_through(fails, |_| Ok(Vec::new()), "77"), Seen::Work);
+}
+
 #[test]
 fn only_two_quiet_looks_in_a_row_are_sure() {
     let mut quiet = Quiet::default();
