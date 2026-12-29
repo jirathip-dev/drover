@@ -973,6 +973,35 @@ enabled = false        # switch it off
 
 See [jobs](jobs.md).
 
+## Host names of the server
+
+`/api/v1` asks for no key, so `drover serve` checks who a request is for and where it comes from. It answers to `localhost`
+and to every IP address. Any other name you use to reach it must be listed, at the top of the file, before the first
+`[table]`:
+
+```toml
+allowed_hosts = ["drover.example.com"]
+```
+
+- **You need this** when a browser or the phone app opens Drover under a host name: behind a reverse proxy, or with the
+  name of the machine on a private network. Restart `drover serve` after a change.
+- **You do not need it** for the CLI, for addresses such as `http://127.0.0.1:7780`, for webhooks and for `/mcp`. A webhook
+  has its own signature and `/mcp` its key, so both work under any name. Set `hook_secret` for an Anvil repo: without it
+  Drover takes its webhooks unsigned, and a page that gets through can start a drive tick, but nothing else.
+- An entry is a full host name without `https://` or a path. Wildcards are not supported. The port of a request does not
+  matter for this check.
+
+A request for another name gets `403` with the name in the error. This stops a web page that points its own host name at
+your machine (DNS rebinding).
+
+A page of another site cannot change anything either: a request other than `GET` or `HEAD` is refused with `403` when the
+browser says that it comes from elsewhere, in `Sec-Fetch-Site` or `Origin`. Programs that send neither, such as `curl` and
+native apps, are not affected. If your reverse proxy changes the `Host` header and the UI runs over plain `http://`, add the
+address of the UI as the browser shows it, with its port: `allowed_hosts = ["my-mac:8080"]`.
+
+The listener of `--hooks-bind` follows the same rules: a webhook works there under any name, one sent by a page of
+another site is refused, and `/api/v1/health` under a host name needs that name in `allowed_hosts`.
+
 ## Self-update and the UI
 
 ```toml
@@ -994,7 +1023,7 @@ repo = "drover-ui"
 
 `ui_sync_repo` and `[self_update.ui]` are two ways to keep the UI current. Use one: `self-update` leaves a
 `ui_dir` that is inside a git checkout to `ui_sync_repo`. The commands are in
-[commands](commands.md#services-and-self-update).
+[commands](commands.md#services-and-self-update). A file in `ui_dir` that is a symlink to a place outside it is not served.
 
 ### Automatic updates
 

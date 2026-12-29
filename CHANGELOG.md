@@ -225,6 +225,18 @@ All notable changes to this project are documented here. The format follows
   Fix lanes still get all findings. The whole text is checked as the lane wrote it, before names are masked or a part is
   cut off. Spike findings on a public tracker do not name a private repo that a proposal is for. See
   [held texts](docs/public-contracts.md#held-texts) (#197).
+- `drover key create` fails when the system gives no random bytes. Before, it made a key from the time, the process number
+  and the name, which could be guessed. Keys you already have keep working (#143).
+- `drover serve` no longer follows a symlink out of `ui_dir`, and the image of an ask is no longer read through a folder that
+  became a symlink after the ask was opened. Both could show other files of the machine. Links that stay inside `ui_dir`
+  still work (#142).
+- The output of a lane can be read only for Drover's own lanes, and `private_names` are masked in it for everyone. Before,
+  `GET /api/v1/lanes/{name}/tail`, `drover_lane_read` and `drover lanes tail` also showed any other Shed session of the
+  machine, such as a shell of the owner, and only a read-only key got the names masked. Agents can still read every lane
+  of the fleet (#139).
+- The page that `drover serve` shows without `ui_dir` no longer runs script that is hidden in the text of an ask, a lane or
+  a repo name, and it links only to `http` and `https` addresses. The browser now also refuses any script but the page's
+  own, and other sites cannot show the page in a frame (#138).
 - Errors of Shed and of the code host no longer count as "nothing there" (#148):
   - While Shed cannot list the lanes, no heavy build slot and no `serial` lock counts as free.
   - When the host cannot say how a PR's checks stand, the PR waits for the next drive. Before, Drover ran the checks
@@ -458,6 +470,13 @@ All notable changes to this project are documented here. The format follows
   names the file and the fix, and works on in the other repos. What to do before you update: run `chmod 600` on every
   `token_file`, and make sure it belongs to the user Drover runs as. `drover doctor` has a `token_file` row for each repo
   that sets one. See [host logins](docs/configuration.md#host-logins) (#200).
+- **If you reach Drover under a host name, set `allowed_hosts` before you update.** `drover serve` now answers only to
+  `localhost`, IP addresses and the names in that list, for example `allowed_hosts = ["drover.example.com"]`. Without it,
+  a web UI or phone app behind a reverse proxy or a private-network name gets `403`, and the answer names the setting. An
+  older Drover ignores the key, so you can add it first. The CLI, webhooks and `/mcp` need nothing. A web page you visit
+  could point its own name at your machine and read and change everything, or change things from another site; both are
+  now refused. The `--hooks-bind` listener follows the same rules, so a health probe that reaches it under a host name
+  needs that name in the list. See [host names](docs/configuration.md#host-names-of-the-server) (#140).
 - Shed 0.5.0 is now the oldest supported version, so update Shed before Drover. A message sent into a running turn with
   `shed send --steer`, or a question of the agent, no longer makes Drover fail to read the lane's transcript, and a
   prompt that Shed refuses no longer leaves the lane marked `working`. The bundled SQLite is now 3.55.0 (#435).

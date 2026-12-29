@@ -100,7 +100,7 @@ fn served(server: &Server, fleet: &Fleet) -> Result<Vec<Value>> {
     let _ = &server.1;
     let addr = std::fs::read_to_string(fleet.0.join(".drover.toml.serve"))?;
     let mut stream = std::net::TcpStream::connect(addr.trim())?;
-    write!(stream, "GET /api/v1/status HTTP/1.0\r\nHost: x\r\n\r\n")?;
+    write!(stream, "GET /api/v1/status HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
     let raw = std::io::read_to_string(stream)?;
     let status: Value = serde_json::from_str(raw.split_once("\r\n\r\n").context("no body")?.1)?;
     let repos = status.get("repos").and_then(Value::as_array).context("no repos")?;

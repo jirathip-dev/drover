@@ -4,6 +4,11 @@
 endpoints and the relay they feed. Other endpoints are described with their feature: [configuration](configuration.md),
 [jobs](jobs.md) and [operations](operations.md).
 
+A request under a host name that is not in [`allowed_hosts`](configuration.md#host-names-of-the-server), or a change sent by
+a page of another site, gets `403`. This holds for the `--hooks-bind` listener too.
+
+`GET /api/v1/lanes/{name}/tail` answers `400` when `name` is not a lane of Drover, and `500` when Shed cannot be asked.
+
 ## What needs you
 
 `GET /api/v1/needs-you` says whether anything waits for the owner. `drover needs-you --json` and the MCP tool

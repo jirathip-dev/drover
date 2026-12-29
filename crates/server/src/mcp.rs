@@ -349,11 +349,7 @@ fn call_tool(svc: &Arc<DroverService>, caller: &Caller, name: &str, raw: &Value)
         "drover_lanes_list" => to_val(svc.list_lanes(a.opt_str("repo"))?),
         "drover_lane_read" => {
             let (lane, lines) = (a.req_str("name")?, a.opt_usize("lines", 120));
-            let tail = if caller.read_only {
-                svc.read_lane_tail_scrubbed(lane, lines)?
-            } else {
-                svc.read_lane_tail(lane, lines)?
-            };
+            let tail = svc.read_lane_tail(lane, lines)?;
             Ok(json!({ "name": lane, "tail": tail }))
         }
         "drover_needs_you" => to_val(svc.needs_you()?),
@@ -726,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_text_for_a_read_only_key_hides_the_private_names_of_every_repo() -> Result<()> {
+    fn bug_139_lane_text_hides_private_names_and_other_sessions_from_every_key() -> Result<()> {
         let mut cfg = speed_app_only_config();
         for (repo, name) in [("demo", "Globex"), ("other", "Globex Corp")] {
             cfg.repo.entry(repo.into()).or_default().private_names = vec![name.into()];
@@ -734,14 +730,17 @@ mod tests {
         let lanes = FakeLaneRunner::new();
         lanes.with_state(|s| {
             s.tails
-                .insert("drv-demo-1-impl".into(), "for GLOBEX corp and globex".into())
+                .insert("drv-demo-1-impl".into(), "for GLOBEX corp and globex".into());
+            s.tails.insert("user-shell".into(), "typed by the owner".into())
         })?;
         let svc = quiet_service(cfg, lanes)?;
         let args = json!({ "name": "drv-demo-1-impl" });
-        let shown = call(&svc, &watcher(), "drover_lane_read", &args);
-        assert!(shown.contains("for *** and ***"), "{shown}");
-        let full = call(&svc, &Caller::full("mcp:agent"), "drover_lane_read", &args);
-        assert!(full.contains("for GLOBEX corp and globex"), "{full}");
+        for caller in [watcher(), Caller::full("mcp:agent")] {
+            let shown = call(&svc, &caller, "drover_lane_read", &args);
+            assert!(shown.contains("for *** and ***"), "{shown}");
+            let other = call(&svc, &caller, "drover_lane_read", &json!({ "name": "user-shell" }));
+            assert!(other.contains("refusing to read non-drover session"), "{other}");
+        }
         Ok(())
     }
 

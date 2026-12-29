@@ -1,3 +1,4 @@
+mod agent_keys;
 mod apns;
 mod ask_images;
 mod batch;
@@ -34,7 +35,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
@@ -3112,7 +3112,7 @@ impl Store {
 
     pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
         let now = Self::now_ts();
-        let raw_token = generate_token(name, now);
+        let raw_token = agent_keys::generate_token()?;
         let hash = hash_token(&raw_token);
         self.conn.execute(
             "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at, read_only)
@@ -3613,25 +3613,6 @@ fn hash_token(token: &str) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-fn generate_token(name: &str, now: i64) -> String {
-    let pid = std::process::id();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let mut h = Sha256::new();
-    h.update(format!("{name}:{now}:{pid}:{nanos}").as_bytes());
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 32];
-        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-            h.update(buf);
-        }
-    }
-    let bytes = h.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    format!("drv_{hex}")
 }
 
 fn row_str<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {

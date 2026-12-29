@@ -17,6 +17,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
+mod lane_tail;
+
 pub(crate) const DEFAULT_JOB_WATCH_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
@@ -132,7 +134,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/queue/{repo}/{issue}/unclaim", post(queue_unclaim))
         .route("/api/v1/lanes", get(lanes_list))
-        .route("/api/v1/lanes/{name}/tail", get(lane_tail))
+        .route("/api/v1/lanes/{name}/tail", get(lane_tail::lane_tail))
         .route("/api/v1/lanes/{name}/stop", post(lane_stop))
         .route("/api/v1/lanes/{name}/kill", post(lane_kill))
         .route("/api/v1/needs-you", get(needs_you))
@@ -246,11 +248,6 @@ struct QueueUnclaimBody {
     #[serde(default)]
     force: bool,
     actor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TailQuery {
-    lines: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -546,14 +543,6 @@ async fn lanes_list(
     Query(q): Query<RepoFilter>,
 ) -> JsonRes<Vec<drover_core::model::LaneInfo>> {
     call_ok(&st, move |svc| svc.list_lanes(q.repo.as_deref())).await
-}
-
-async fn lane_tail(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<TailQuery>) -> JsonRes {
-    call_ok(&st, move |svc| {
-        let tail = svc.read_lane_tail(&name, q.lines.unwrap_or(120))?;
-        Ok(json!({ "name": name, "tail": tail }))
-    })
-    .await
 }
 
 async fn lane_control(

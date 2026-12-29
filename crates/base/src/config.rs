@@ -1,3 +1,4 @@
+mod allowed_hosts;
 pub mod backup;
 mod bundle;
 pub mod cloud;
@@ -5,6 +6,7 @@ pub mod labels;
 pub mod lane_names;
 mod names;
 pub mod outbound;
+mod playbook;
 pub mod ratchet;
 mod remote;
 pub mod rounds;
@@ -15,6 +17,7 @@ pub use crate::config::backup::BackupConfig;
 pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
 pub use crate::config::names::{scrub_names, PRIVATE_NAMES_ENV};
+pub use crate::config::playbook::Playbook;
 pub use crate::config::remote::RemoteHostConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
 use anyhow::{anyhow, Context, Result};
@@ -289,23 +292,6 @@ impl Default for ScheduledJobConfig {
     }
 }
 
-/// A ratchet job issue's playbook. `perf`: its PR's baseline is the `ratchet` check part's row (`NO_BASELINE` without one). `refactor`: behaviour kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Playbook {
-    Perf,
-    Refactor,
-}
-
-impl Playbook {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Perf => "perf",
-            Self::Refactor => "refactor",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_state_db")]
@@ -316,6 +302,9 @@ pub struct Config {
     pub shed_socket: PathBuf,
     #[serde(default = "default_bind")]
     pub bind: String,
+    /// Host names `drover serve` answers to besides `localhost` and IP addresses, such as a reverse proxy's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
     /// Heavy build slots shared by every `heavy = true` repo: building impl/fix lanes and check runs of heavy repos past this many wait with `heavy build slot busy` (default: 2; `0` pauses heavy builds, as `max_heavy = 0` always did). Read through [`Config::heavy_cap`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_heavy_in_flight: Option<usize>,
@@ -931,6 +920,7 @@ impl Default for Config {
             work_dir: default_work_dir(),
             shed_socket: default_shed_socket(),
             bind: default_bind(),
+            allowed_hosts: Vec::new(),
             max_heavy_in_flight: None,
             heavy_commands: false,
             heavy_shells: Vec::new(),
@@ -1017,6 +1007,7 @@ impl Config {
         self.push.apns.validate()?;
         crate::config::runners::validate(self)?;
         crate::config::cloud::validate(self)?;
+        allowed_hosts::validate(&self.allowed_hosts)?;
         lane_names::validate(self.repo.keys())?;
         names::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();

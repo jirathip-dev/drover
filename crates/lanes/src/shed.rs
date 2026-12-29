@@ -1,6 +1,7 @@
 mod background;
 pub(crate) mod cloud_close;
 pub(crate) mod lane_tmp;
+mod refused;
 pub(crate) mod turn;
 
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
@@ -11,6 +12,7 @@ pub use cloud_close::{Closed, Seen, StillOpen};
 pub use drover_base::jobs::default_lane_name;
 use drover_base::jobs::LANE_NAME_PREFIX;
 pub use lane_tmp::PrunedLaneTmp;
+pub use refused::{ensure_lane_name, NotOurLane};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
     CloudRun, CloudWorkspace, ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams,
@@ -244,15 +246,11 @@ impl ShedRunner {
     }
 
     fn verify_drover_lane(client: &Shed, name: &str, action: &str) -> Result<TerminalInfo> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to {action} non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
-            ));
-        }
+        ensure_lane_name(name, action)?;
         let term = match client.get(name) {
             Ok(term) => term,
             Err(e) if e.is(ErrorCode::NoSuchTerminal) => {
-                return Err(anyhow!("no such lane `{name}`"));
+                return Err(NotOurLane(format!("no such lane `{name}`")).into());
             }
             Err(e) => return Err(e).with_context(|| format!("inspecting shed lane `{name}` before {action}")),
         };
@@ -261,9 +259,10 @@ impl ShedRunner {
             .get(OWNER_LABEL_KEY)
             .filter(|v| v.as_str() != OWNER_LABEL_VAL)
         {
-            return Err(anyhow!(
+            return Err(NotOurLane(format!(
                 "refusing to {action} lane `{name}`: owned by `{owner}`, not `{OWNER_LABEL_VAL}`"
-            ));
+            ))
+            .into());
         }
         Ok(term)
     }
@@ -685,8 +684,9 @@ impl LaneRunner for ShedRunner {
     }
 
     fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-        let res = self
-            .client()
+        let client = self.client();
+        Self::verify_drover_lane(&client, name, "read")?;
+        let res = client
             .read(&ReadParams {
                 name: name.to_string(),
                 lines: Some(lines),
@@ -940,11 +940,7 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn stop_lane(&self, name: &str) -> Result<()> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to stop non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
-            ));
-        }
+        ensure_lane_name(name, "stop")?;
         self.with_state(|s| {
             if let Some(lane) = s.lanes.get_mut(name) {
                 lane.state = "done".into();
@@ -958,11 +954,7 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn kill_lane(&self, name: &str) -> Result<Closed> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to kill non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
-            ));
-        }
+        ensure_lane_name(name, "kill")?;
         self.with_state(|s| {
             if s.lanes.remove(name).is_some() {
                 s.killed.push(name.to_string());
@@ -1730,3 +1722,5 @@ pub(crate) mod tests {
         Ok(())
     }
 }
+#[cfg(test)]
+mod read_tests;

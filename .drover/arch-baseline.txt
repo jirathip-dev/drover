@@ -1,4 +1,4 @@
-crates/base/src/config.rs 1375
+crates/base/src/config.rs 1366
 crates/base/src/model.rs 1324
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
@@ -9,7 +9,7 @@ crates/core/src/features/triage/mod.rs 857
 crates/core/src/lib.rs 2292
 crates/core/src/ops.rs 2038
 crates/core/src/ratchet/bench.rs 876
-crates/core/src/service.rs 4733
+crates/core/src/service.rs 4715
 crates/core/src/tests/batch.rs 1047
 crates/core/src/tests/bundle.rs 1456
 crates/core/src/tests/claims.rs 645
@@ -29,7 +29,7 @@ crates/core/src/tests/update.rs 1976
 crates/har/src/scrub.rs 1952
 crates/hosts/src/azure.rs 1591
 crates/hosts/src/github.rs 1456
-crates/lanes/src/shed.rs 1732
+crates/lanes/src/shed.rs 1726
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 889
 crates/queue/src/drive.rs 3933
@@ -46,8 +46,8 @@ crates/ratchet/src/features/ratchet/check.rs 631
 crates/ratchet/src/features/ratchet/recipe.rs 1036
 crates/ratchet/src/features/ratchet/store.rs 758
 crates/ratchet/src/features/setup_scan/mod.rs 1785
-crates/server/src/api.rs 1160
-crates/server/src/lib.rs 2545
-crates/server/src/mcp.rs 1002
-crates/store/src/db.rs 3890
+crates/server/src/api.rs 1149
+crates/server/src/lib.rs 2534
+crates/server/src/mcp.rs 1001
+crates/store/src/db.rs 3871
 crates/store/src/tests.rs 640

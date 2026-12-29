@@ -58,14 +58,14 @@ drover key revoke my-agent        # the key stops working at once
 }
 ```
 
+The key is enough under any host name: [`allowed_hosts`](configuration.md#host-names-of-the-server) does not apply to `/mcp`.
 A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also ticks the event stream
 (`/api/v1/stream`), unless the key is read-only.
 
 ### Read-only keys
 
 A key made with `--read-only` can use the tools marked "yes" in the [table](#the-25-tools). The others are left out of
-its `tools/list` and refused if called. In the lane output it reads, the `private_names` of every repo are replaced by
-`***`. Issues, diffs, asks and events are shown as they are. `drover key ls` shows which keys are read-only. Creating a
+its `tools/list` and refused if called. Issues, diffs, asks and events are shown as they are. `drover key ls` shows which keys are read-only. Creating a
 key under an existing name replaces the old key and its access.
 
 The limit holds for `/mcp` only. The REST API under `/api/v1` asks for no key, so do not give a watcher on another
@@ -125,3 +125,6 @@ fails returns its error as text with `isError: true`.
 | `drover_drive` | no | `repo` | Run one drive tick now: sync checks, harvest reviews, spawn lanes, merge verified PRs |
 
 Every tool's input schema is in its `tools/list` entry.
+
+`drover_lane_read` reads any lane that Drover started, for every key and over stdio. It refuses other Shed sessions, and it
+replaces the `private_names` of every repo by `***`.

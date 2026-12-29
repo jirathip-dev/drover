@@ -48,7 +48,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover prs edit <repo> <number> [--title t] [--body b \| --body-file f]` | Replaces a pull request's body and/or title on the host. Before a check run, drive also pushes a lane-written body itself: a non-empty `pr-body.md` the lane writes in its worktree's `.drover/` directory, or a `target/gatekeeper/pr-body.md` with a `## For humans` part that differs from the live body. Each file is tried once: that `pr-body.md` file is removed once pushed, refused or found equal to the live body (a refused body is kept in `target/gatekeeper/pr-body.failed.md`), and drive's own copy in the gate file never counts, so a leftover file can't overwrite a later edit |
 | `drover prs ready <repo> <number>` | Marks a draft pull request ready for review on the host |
 | `drover lanes ls [--repo r]` | Live shed agent lanes |
-| `drover lanes tail <name> [--lines n]` | The last lines (default 120) of a lane's output |
+| `drover lanes tail <name> [--lines n]` | The last lines (default 120) of the output of one of Drover's lanes, with `private_names` masked |
 | `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
 | `drover drive [--repo r]` | Runs one drive tick now: spawn lanes, sync checks, harvest reviews, merge verified PRs |
 | `drover needs-you` | Everything that needs you: open asks, stuck lanes, failing mirrors and a failing backup, and what could not be read ([what counts](api.md#what-needs-you)) |
@@ -131,7 +131,8 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 `serve` binds `127.0.0.1:7780` unless `--bind` or `bind` in the config says otherwise. It ticks the drive every
 `--drive-secs` (default 30, `0` turns the timer off) and also as soon as something happens
 ([configuration](configuration.md#event-driven-drive)). `--ui-dir` (or `ui_dir` in the config) serves a
-[drover-ui](https://github.com/jirathip-dev/drover-ui) build; without one, a small embedded page is served.
+[drover-ui](https://github.com/jirathip-dev/drover-ui) build; without one, a small embedded page is served. To open it
+under a host name, list that name in [`allowed_hosts`](configuration.md#host-names-of-the-server).
 
 ## Services and self-update
 

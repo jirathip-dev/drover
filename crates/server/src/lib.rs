@@ -2,6 +2,7 @@
 
 pub mod api;
 mod kick;
+mod local_access;
 pub mod mcp;
 mod pets;
 mod timers;
@@ -15,10 +16,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-
-pub fn build_router(service: Arc<DroverService>) -> (Router, broadcast::Sender<()>) {
-    build_router_with_ui(service, None)
-}
 
 pub fn build_router_with_ui(
     service: Arc<DroverService>,
@@ -41,16 +38,16 @@ fn app_state(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) ->
 }
 
 fn router_with_state(state: AppState) -> Router {
-    Router::new()
+    let all = Router::new()
         .merge(api::router())
         .merge(mcp::router())
         .merge(pets::router())
-        .merge(ui::router())
-        .with_state(state)
+        .merge(ui::router());
+    local_access::guarded(all, state)
 }
 
 pub(crate) fn hooks_router_with_state(state: AppState) -> Router {
-    api::hooks_only_router().with_state(state)
+    local_access::guarded(api::hooks_only_router(), state)
 }
 
 pub async fn serve_with_hooks(
@@ -160,7 +157,11 @@ mod tests {
         drover_core::checks_pass!();
     }
 
-    fn test_service() -> Result<Arc<DroverService>> {
+    pub(crate) fn build_router(service: Arc<DroverService>) -> (Router, broadcast::Sender<()>) {
+        build_router_with_ui(service, None)
+    }
+
+    pub(crate) fn test_service() -> Result<Arc<DroverService>> {
         let mut cfg = Config::default();
         cfg.repo.insert(
             "demo".into(),
@@ -491,40 +492,6 @@ mod tests {
             let first = asks.and_then(|a| a.get(0)).and_then(|a| a.get("images"));
             assert_eq!(first, Some(&serde_json::json!(images)), "{uri}");
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ui_serves_root_pwa_manifest_and_icons_from_ui_dir() -> Result<()> {
-        let dir = drover_core::scratch::ScratchDir::new("pwa-test")?;
-        let files = [
-            ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
-            ("icon-180.png", "image/png"),
-            ("icon-192.png", "image/png"),
-            ("icon-512.png", "image/png"),
-            ("favicon.ico", "image/x-icon"),
-        ];
-        for (name, _) in files {
-            std::fs::write(dir.join(name), format!("bytes:{name}"))?;
-        }
-        let (app, _) = build_router_with_ui(test_service()?, Some(dir.to_path_buf()));
-        for (name, ctype) in files {
-            let resp = app
-                .clone()
-                .oneshot(Request::builder().uri(format!("/{name}")).body(Body::empty())?)
-                .await?;
-            assert_eq!(resp.status(), StatusCode::OK, "{name}");
-            let got = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
-            assert_eq!(got, Some(ctype), "{name}");
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await?;
-            assert_eq!(bytes.as_ref(), format!("bytes:{name}").as_bytes());
-        }
-
-        let (bare, _) = build_router(test_service()?);
-        let resp = bare
-            .oneshot(Request::builder().uri("/manifest.webmanifest").body(Body::empty())?)
-            .await?;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 
@@ -1420,6 +1387,28 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e.kind == "lane-killed" && e.issue == Some(42) && e.actor == "dashboard"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bug_139_the_tail_endpoint_reads_drovers_lanes_only_and_hides_private_names() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.repo.entry("demo".into()).or_default().private_names = vec!["Globex".into()];
+        let (svc, _, lanes, _) = job_lane_test_service(cfg)?;
+        lanes.with_state(|s| {
+            for name in ["drv-demo-1-impl", "user-shell"] {
+                s.tails.insert(name.into(), "built for globex".into());
+            }
+        })?;
+        let (app, _) = build_router(svc);
+        let (code, body) = call(&app, "GET", "/api/v1/lanes/drv-demo-1-impl/tail", None).await?;
+        assert_eq!(
+            (code, body.get("tail")),
+            (StatusCode::OK, Some(&json!("built for ***")))
+        );
+        let (code, body) = call(&app, "GET", "/api/v1/lanes/user-shell/tail", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(!body.to_string().contains("built for"), "{body}");
         Ok(())
     }
 

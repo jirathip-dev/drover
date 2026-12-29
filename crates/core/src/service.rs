@@ -1,5 +1,5 @@
 use crate::amend::{self, AmendReport};
-use crate::ask_images::is_plain_file_name;
+use crate::ask_images::{is_plain_file_name, read_design};
 use crate::check_runner::Offers;
 use crate::cloud::{shown, tell_live};
 use crate::config::{Config, RepoConfig};
@@ -19,7 +19,7 @@ use crate::model::{
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::records::apns::Warning;
 use crate::schedule::{DriveBudget, Schedule};
-use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{ensure_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
@@ -1375,23 +1375,16 @@ impl DroverService {
         Ok(lanes)
     }
 
+    /// The last `lines` of one of Drover's own lanes, with the private names of every repo masked.
     pub fn read_lane_tail(&self, name: &str, lines: usize) -> Result<String> {
-        self.lanes.read_lane(name, lines)
-    }
-
-    /// Like [`Self::read_lane_tail`], with the private names of every repo masked.
-    pub fn read_lane_tail_scrubbed(&self, name: &str, lines: usize) -> Result<String> {
-        let tail = self.read_lane_tail(name, lines)?;
+        ensure_lane_name(name, "read")?;
+        let tail = self.lanes.read_lane(name, lines)?;
         Ok(self.read_cfg()?.scrub_all(&tail))
     }
 
     /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked) and emit a `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to stop non-drover session `{name}`: lane name must start with `drv-`"
-            ));
-        }
+        ensure_lane_name(name, "stop")?;
         let mut target = self.resolve_lane_target(name);
         let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
         if let Err(err) = self.lanes.stop_lane(name) {
@@ -1421,11 +1414,7 @@ impl DroverService {
 
     /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to kill non-drover session `{name}`: lane name must start with `drv-`"
-            ));
-        }
+        ensure_lane_name(name, "kill")?;
         let mut target = self.resolve_lane_target(name);
         let closed = match self.lanes.kill_lane(name) {
             Err(err) if target.cloud => return Err(self.kill_unclosed(name, &target, err, actor)),
@@ -1567,14 +1556,7 @@ impl DroverService {
                 None => Ok(None),
             };
         }
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-            return Ok(None);
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(anyhow!("reading ask {id} image {name}: {e}")),
-        }
+        read_design(&path).map_err(|e| anyhow!("reading ask {id} image {name}: {e}"))
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
