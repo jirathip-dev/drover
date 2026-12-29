@@ -20,7 +20,7 @@ use model::{
 use serde_json::Value;
 
 pub use cache::{invalidate_shared_cache, HostCache};
-pub use http::is_temporary;
+pub use http::{is_temporary, may_have_arrived};
 pub use model::{evaluate_check_runs, evaluate_drover_check_runs, evaluate_required_checks};
 pub use time::{civil_date, days_from_civil, format_utc_timestamp, parse_rfc3339, parse_timestamp};
 

@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+mod branches;
+
 const REFUSAL_CHARS: usize = 200;
 
 #[derive(Deserialize)]
@@ -77,6 +79,13 @@ impl AnvilHost {
             repo,
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
         })
+    }
+
+    /// The same host with at least `limit` for each call.
+    #[must_use]
+    pub fn patient(self, limit: Duration) -> Self {
+        let timeout = self.timeout.max(limit);
+        Self { timeout, ..self }
     }
 
     #[must_use]
@@ -571,5 +580,7 @@ fn check_state(runs: &[Value]) -> CheckState {
     }
 }
 
+#[cfg(test)]
+mod patience;
 #[cfg(test)]
 mod tests;

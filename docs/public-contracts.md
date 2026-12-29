@@ -928,8 +928,41 @@ projections such as `StatusSnapshot` to be served without deep-cloning every ele
   unreadable source as a failure. An empty bare repository with no local
   branch needs no push or network request.
 - Match the last push receipt by mirror branch and commit. Recheck after
-  24 hours or after the forge confirms a different tip. A route that
-  requires a leak scan can only reuse a scanned receipt.
+  24 hours, after the forge confirms a different tip or after any
+  recorded failure. A route that requires a leak scan can only reuse a
+  scanned receipt.
+- `mirror-push-started` is written before each push of the mirror pass. While it has no answer, no pass, in this process
+  or another, starts a push of that branch for ten minutes. An answer is a `mirror-pushed` event or a `mirror-failed`
+  event without `landed`, whose `started` is the `seq` of that start. An answer never ends another push, and a
+  `mirror-failed` event without `started`, as when the commit to push could not be read, ends none.
+- The push right after a merge writes no event and does not look for a running one, so it can overlap with the pass (#524).
+- A push is done only for the commit that was read before it was sent. An answer that names another commit, or none, is
+  treated like no answer.
+- `landed` in a `mirror-failed` event says that the push got no answer for its commit: `no` when the mirror was read and
+  lacked the commit, `unknown` when it could not be read. The next pass looks for that commit before it pushes. Without
+  such an event someone may still wait, so for those ten minutes the mirror is not read and nothing ends the wait but the
+  answer.
+- `reason` in a `mirror-failed` event is `leak-refused`, `login-refused`, `no-answer`, `not-reachable`,
+  `source-unreadable` or `other`. It is chosen once, when the answer arrives. Whether there was an answer comes from the
+  type of the result, never from its text. No text from Git, SSH or Anvil is stored, returned or shown.
+- Events from before this rule hold such text in `error`. Readers get a `reason` made from it, never the text, and only
+  there does `timed out` mean that no answer came. The stored rows do not change.
+- A commit that was only seen on the mirror gets `leak_check` `false` and `seen_on_remote` `true`, whatever the settings
+  say. It is never a scanned receipt, so a route that needs one pushes again. It does not end the ten minutes for the same
+  commit, which may have been on the mirror before the push.
+- `remote_url` in mirror events and results is the address without login and query, so HTTPS and SSH addresses of one
+  place stay different. Older events are shown the same way, and they still match the configured address.
+- A `mirror-failing` ask and its `mirror-ask` event, which names the mirror, are written in one transaction. Addresses of
+  the same place share one ask. It closes, and another may open, only when no configured address of the place has a failure
+  after its last success, however the failures of the addresses overlap and also when the owner answered it. Both follow
+  from the order of the recorded events, so an outage that ended closes its ask even if another address failed since. That
+  order is read again in the transaction that opens an ask, and no ask opens before the one of an earlier outage is closed.
+- The count, the start and the length of an outage come from confirmed failures. A push with `landed` `unknown` adds to none.
+- These asks follow from the recorded pushes alone, and only a mirror pass opens or closes them.
+- The ask about a refused push names the repo, the branch and the commit, and the `anvil mirror` command that runs the
+  same scan. It holds nothing that the scan found.
+- The mirror pass of the service never pushes a commit again that the leak scan refused, whatever failed after that. Every
+  other caller may. A successful push ends the refusal.
 - Before dispatch, complete the provider's read-only preflight checks.
   GitHub owner and repository names compare case-insensitively. Check the
   index for assume-unchanged, skip-worktree and unmerged entries because
@@ -1247,8 +1280,8 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
   reads the lane's output again before it calls a lane stuck, so a stale record alone never does.
 - A lane that moved after its last recorded look is fine only while that look is newer than the limit. After that its
   silence is unknown.
-- The mirror rule is shared with the owner ask of #317. That ask uses the kind `mirror-failing`, and it is left out
-  while the same repo has a mirror item.
+- The mirror rule is shared with `doctor` and the owner ask (`mirror_health` in `crates/mirrors`). That ask uses the kind
+  `mirror-failing`, and it is left out while the same repo has a mirror item.
 - An `id` is listed once. When two mirror entries give the same `id`, the item that began first is kept.
 - Items hold no remote credentials and no text from a GitHub mirror issue, so agents get the same answer as the owner.
 - `needs_you.*` events are recorded in the state database before they are sent, so a crash can lose one but never repeats

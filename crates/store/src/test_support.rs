@@ -2,7 +2,10 @@ use crate::model::{IssueStage, QueueEntry, WorkflowState};
 use anyhow::{Context, Result};
 use drover_base::lockfile::{self, Mode};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 
 #[must_use]
 pub fn queue_entry(repo: &str, issue: u64, position: i64, stage: IssueStage) -> QueueEntry {
@@ -32,6 +35,47 @@ pub fn queue_entry(repo: &str, issue: u64, position: i64, stage: IssueStage) -> 
         check: None,
         bundle: None,
     }
+}
+
+fn read_request(mut stream: &TcpStream) -> Result<String> {
+    let mut seen = Vec::new();
+    let mut part = [0; 1024];
+    loop {
+        let n = stream.read(&mut part)?;
+        seen.extend_from_slice(part.get(..n).unwrap_or_default());
+        let text = String::from_utf8_lossy(&seen).into_owned();
+        if n == 0 || text.ends_with('}') || (text.starts_with("GET") && text.ends_with("\r\n\r\n")) {
+            return Ok(text);
+        }
+    }
+}
+
+/// An HTTP host for one JSON request. Its thread returns that request; without a reply it closes the connection.
+pub fn answer_once(
+    reply: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<(String, JoinHandle<Result<String>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let host = std::thread::spawn(move || answer(&listener, reply));
+    Ok((base, host))
+}
+
+/// Like [`answer_once`] for one request after another. Its thread returns them all.
+pub fn answer_each(replies: Vec<Option<String>>) -> Result<(String, JoinHandle<Result<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let host = std::thread::spawn(move || replies.into_iter().map(|reply| answer(&listener, || reply)).collect());
+    Ok((base, host))
+}
+
+fn answer(listener: &TcpListener, reply: impl FnOnce() -> Option<String>) -> Result<String> {
+    let (mut stream, _) = listener.accept()?;
+    let request = read_request(&stream)?;
+    if let Some(body) = reply() {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close", body.len());
+        stream.write_all(format!("{head}\r\n\r\n{body}").as_bytes())?;
+    }
+    Ok(request)
 }
 
 pub fn test_git(dir: &Path, args: &[&str]) -> Result<String> {

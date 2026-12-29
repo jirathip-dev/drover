@@ -3,6 +3,7 @@ pub mod ask_images;
 pub mod batch;
 pub mod bundle;
 pub mod cloud;
+pub mod mirror;
 pub mod needs_you;
 pub mod outbound;
 pub mod part;

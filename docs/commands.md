@@ -17,7 +17,7 @@ Every `drover` subcommand. Two global flags go before or after any of them:
 | `drover trust ls <repo>` | List trusted authors for stranger quarantine on a repo |
 | `drover trust add <repo> <author>` | Add a trusted author for stranger quarantine |
 | `drover trust rm <repo> <author>` | Remove a trusted author |
-| `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
+| `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the mirrors, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
 
 `attach` also takes `--api-url`, `--web-url`, `--clone-url`, `--token-file`, `--integration` (default `staging`),
 `--check-cmd`, `--max-in-flight` (default 4), `--paused`, `--heavy`, `--agent` (default `claude`) and `--model`.

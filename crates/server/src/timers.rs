@@ -30,9 +30,11 @@ pub(crate) fn spawn_all(
             service,
             events_tx,
             Duration::from_secs(cfg.mirror_push_secs),
-            None,
+            Some("mirror sync"),
             |s| {
-                drop(s.sync_mirrors(None, "daemon"));
+                if let Err(e) = s.sync_mirrors(None, "daemon") {
+                    eprintln!("mirror sync pass failed: {e:#}");
+                }
             },
         );
     }

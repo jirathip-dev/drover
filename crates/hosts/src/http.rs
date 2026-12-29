@@ -196,6 +196,15 @@ pub fn is_temporary(err: &anyhow::Error) -> bool {
             .is_some_and(|(status, limited)| limited || matches!(status, 408 | 425 | 429 | 500..=599))
 }
 
+/// Whether the host may have received the request and acted on it, although no answer came back.
+#[must_use]
+pub fn may_have_arrived(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let sent = |e: &reqwest::Error| !e.is_builder() && !e.is_connect();
+        cause.is::<Outage>() || cause.downcast_ref::<reqwest::Error>().is_some_and(sent)
+    })
+}
+
 pub(crate) fn ensure_ready(cache: &HostCache) -> Result<()> {
     match cache.backoff_reason(monotonic_now()) {
         Some(reason) => Err(Outage(format!("host backed off ({reason})")).into()),

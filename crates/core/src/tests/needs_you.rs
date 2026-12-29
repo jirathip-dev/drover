@@ -3,6 +3,7 @@ mod backup;
 use super::{demo_service, sample_entry};
 use crate::config::{MirrorConfig, ProviderKind, RepoConfig};
 use crate::db::Store;
+use crate::doctor::Status;
 use crate::model::{AskRecord, IssueStage, LaneInfo, QueueEntry, StallRetry, FLEET_SCOPE};
 use crate::needs_you::{NeedItem, NeedKind, NeedSource, NeedsYou, MIRROR_ASK_KIND};
 use crate::service::DroverService;
@@ -377,6 +378,30 @@ fn a_mirror_ask_is_not_counted_next_to_its_mirror() -> Result<()> {
 }
 
 #[test]
+fn doctor_fails_for_a_failing_mirror_until_a_push_succeeds() -> Result<()> {
+    let (svc, _) = mirrored()?;
+    edit(&svc, |r| r.api_url = Some("http://127.0.0.1:1".into()))?;
+    let rows = || -> Result<Vec<(String, Status)>> {
+        let mut rows = svc.doctor()?.checks;
+        rows.retain(|c| c.name.starts_with("mirror"));
+        for part in ["hunter2", "ghp_", "git push"] {
+            assert!(rows.iter().all(|c| !c.detail.contains(part)), "{rows:?}");
+        }
+        Ok(rows.into_iter().map(|c| (c.name, c.status)).collect())
+    };
+    let row = |branch: &str, status| (format!("mirror demo {branch} git.example.com"), status);
+    let fine = [("mirrors".to_string(), Status::Ok)];
+    assert_eq!(rows()?, fine);
+    failed(&svc, "staging", REMOTE, LEAK)?;
+    failed(&svc, "main", REMOTE, &format!("git push {REMOTE} failed: no route"))?;
+    assert_eq!(rows()?, [row("main", Status::Warn), row("staging", Status::Fail)]);
+    pushed(&svc, "staging", REMOTE)?;
+    pushed(&svc, "main", REMOTE)?;
+    assert_eq!(rows()?, fine);
+    Ok(())
+}
+
+#[test]
 fn a_failed_mirror_push_records_its_cause() -> Result<()> {
     let tmp = crate::scratch::ScratchDir::new("mirror-cause")?;
     let run = |args: &[&str]| -> Result<()> {
@@ -407,12 +432,7 @@ fn a_failed_mirror_push_records_its_cause() -> Result<()> {
     })?;
     let results = svc.sync_mirrors(Some("demo"), "test")?;
     let detail = results.first().map_or("", |r| r.detail.as_str());
-    let context = "HTTP POST http://127.0.0.1:1/api/v1/repos/example/demo/mirror";
-    assert!(
-        detail.len() > context.len() && detail.starts_with("HTTP POST"),
-        "{detail}"
-    );
-    assert!(detail.contains("error"), "{detail}");
+    assert_eq!(detail, "Anvil or the mirror could not be reached");
     Ok(())
 }
 

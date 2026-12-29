@@ -87,7 +87,7 @@ fn batched_mirror_reports_an_unreadable_source_while_ordinary_mirrors_stay_quiet
             assert!(!results.is_empty(), "{path:?}");
             assert!(results
                 .iter()
-                .all(|r| !r.ok && r.detail.contains("not a readable bare repository")));
+                .all(|r| !r.ok && r.detail == "the branch to push could not be read"));
             assert_eq!(failed.len(), results.len());
         } else {
             assert!(results.is_empty() && failed.is_empty(), "{path:?} batched={batched}");

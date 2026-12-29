@@ -1,4 +1,5 @@
 mod backup;
+pub(crate) mod mirrors;
 mod repos;
 
 use crate::config::{Config, ProviderKind};
@@ -400,9 +401,11 @@ pub(crate) fn run_with_setup(
     cfg: &Config,
     entries: &[QueueEntry],
     setup: &crate::setup_scan::SetupSnapshot,
+    mirrors: Vec<Check>,
 ) -> DoctorReport {
     let mut checks = shed_checks(cfg);
     checks.extend(anvil_checks(cfg));
+    checks.extend(mirrors);
     checks.extend(gatekeeper_checks(cfg));
     checks.extend(repos::checks(cfg));
     checks.extend(backup::checks(cfg));
@@ -417,10 +420,10 @@ pub(crate) fn run_with_setup(
     DoctorReport { checks }
 }
 
-/// Run every check against `entries` (every queue entry), without stored setup gaps.
+/// Run every check against `entries` (every queue entry), without stored setup gaps and mirror failures.
 #[must_use]
 pub fn run(cfg: &Config, entries: &[QueueEntry]) -> DoctorReport {
-    run_with_setup(cfg, entries, &crate::setup_scan::SetupSnapshot::default())
+    run_with_setup(cfg, entries, &crate::setup_scan::SetupSnapshot::default(), Vec::new())
 }
 
 #[cfg(test)]

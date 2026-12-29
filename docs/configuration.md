@@ -94,7 +94,48 @@ that fetch stops the repo with the error above.
 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
 local bare clone path. Mirror sync skips a branch whose push receipt is current, and pushes again when the
-receipt is over a day old or the forge reported a different tip.
+receipt is over a day old, the forge reported a different tip or a failure was recorded after it.
+
+A push in the mirror pass has two minutes to finish. Other calls to Anvil, and the push right after a merge, keep
+`host_timeout_secs`. A push is done when Anvil names the commit that Drover read before it. When no answer comes in time,
+or the answer names another commit, the mirror pass reads the branch on the mirror with `git ls-remote`. A commit that is
+there counts as pushed, but not as scanned, and one that is not is recorded as `mirror-failed` and tried again. Anvil may
+still be working on a push that got no answer, so the pass starts no second push of that branch for ten minutes and only
+looks whether the commit has arrived. When `clone_url` is not a local path, Drover asks Anvil for the branch's commit.
+
+The push right after a merge is sent without a record, and its answer is dropped. It can overlap with the mirror pass,
+and a failed one is noticed only by the next pass, so with `mirror_push_secs = 0` only by `drover mirror-sync` (#524).
+
+A failed push is recorded with one `reason`. Texts from Git, SSH or Anvil can hold logins, so Drover neither stores nor
+shows them. Older events are shown with a reason too, and the stored rows do not change.
+
+| `reason` | Meaning |
+|---|---|
+| `leak-refused` | The leak scan refused the push |
+| `login-refused` | The mirror refused the login |
+| `no-answer` | The push got no clear answer, and the commit was not seen on the mirror |
+| `not-reachable` | Anvil or the mirror could not be reached |
+| `source-unreadable` | The branch to push could not be read |
+| `other` | Any other failure |
+
+When a mirror keeps failing, you get one ask per branch and mirror, with the time of the first failure and the reason.
+It opens after three failed pushes in a row over at least an hour, so a short outage of the mirror's host asks nothing.
+Pushes that nobody could confirm count neither as failures nor for that hour. The ask is not repeated while the failure
+lasts, also when you answered it, and it closes by itself after a successful push. `drover doctor` has a row for each
+mirror whose last push failed.
+
+A push the leak scan refuses asks at once, and the mirror pass does not try that commit again. It goes on when the branch
+gets a new commit. The ask names the commit, but not what the scan found. To see the rule and the file, run this on the
+machine that runs Anvil:
+
+```sh
+anvil mirror <repo> <mirror address> --branch <branch>
+```
+
+It runs the same scan, and **it pushes the branch to the mirror if the scan finds nothing**. The ask shows the address
+without login and query, so add them if the push needs them. Then run `drover mirror-sync`, so that Drover tries that
+commit too.
+
 The [outbound CI pilot](outbound-ci.md) documents status publication for checked commits and
 the separate Linux runner. Both are disabled by default.
 

@@ -212,7 +212,9 @@ fallback for a delayed request.
 Drover rotates through enabled, unpaused repositories in a separate background
 pass each minute. The worker uses the local integration ref, the successful
 leak-checked mirror receipt and a fresh provider ref lookup. A changed push
-acknowledgement cannot become a receipt for a newer commit. When the forge
+acknowledgement cannot become a receipt for a newer commit. A commit that was
+only read on the mirror, because the push got no answer or one that names
+another commit, is no leak-checked receipt, so the next sync pushes again to get one. When the forge
 reports a different tip, Drover records `mirror-drift`, which invalidates the
 receipt so the next mirror sync pushes again. Receipts older than a day are
 also revalidated by the next sync, for every mirror. Pushes keep the leak scan

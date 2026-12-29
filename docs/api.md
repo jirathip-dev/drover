@@ -33,8 +33,11 @@ endpoints and the relay they feed. Other endpoints are described with their feat
 | `mirror` | Three failed pushes in a row for one repo, remote and branch, or one push refused by the leak scan. A paused repo counts too. Entries that push the same branch to the same place, such as `*` and `main` or an SSH and an HTTPS address, are one item | A push of that branch to that remote succeeds, for every address that failed |
 | `backup` | Litestream could not sync a database at least three times, for `max_lag_secs` without a success ([the backup stream](configuration.md#the-backup-stream)). One item for each database, with `repo` set to `*` | The database syncs again |
 
-A push that timed out may still have landed, so it does not count as a failure. When it leaves three or more pushes in a
-row without a success, and fewer than three of them are real failures, the mirror is listed under `unreadable`.
+Only pushes of the mirror pass count, not those right after a merge (#524). After a push without an answer Drover reads
+the branch on the mirror. If the commit is there, the push is done, and if it
+is not, the push failed. If the mirror cannot be read, the push may have landed, so it does not count as a failure. When
+that leaves three or more pushes in a row without a success, and fewer than three of them are real failures, the mirror
+is listed under `unreadable`.
 
 To follow changes, read the event stream `GET /api/v1/stream` and ask again after each `update` event. Asks answered
 over HTTP send one at once. Lanes, mirrors and changes made with the CLI show up with the next drive or mirror pass.

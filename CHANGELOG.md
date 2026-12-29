@@ -177,6 +177,22 @@ All notable changes to this project are documented here. The format follows
 - On Anvil, a check with a state Drover does not know, such as `cancelled`, `timed_out` or `skipped`, or with no state,
   now counts as failed and starts a fix round. Before, the PR waited for it without end. `queued` and `in_progress` count
   as running. The states that Drover and Anvil write themselves mean what they did (#204).
+- A mirror that keeps failing now asks the owner once, with the branch, the host, the time of the first failure and the
+  reason. The ask opens after three failed pushes over at least an hour, or at once when the leak scan refuses a push,
+  and closes by itself after a successful push. For a refused push it names the commit and the `anvil mirror` command
+  that shows the rule and the file. The service no longer tries a refused commit again until the branch changes;
+  `drover mirror-sync` still does. `drover doctor` lists each mirror whose last push failed. Only pushes of the mirror
+  pass count, not those right after a merge (#524). See [outbound
+  mirrors](docs/configuration.md#outbound-mirrors-and-checks) (#317).
+- A mirror push that takes longer than 15 seconds is no longer recorded as failed when it lands, and is not pushed again
+  in every pass. The mirror pass waits up to two minutes, then reads the branch on the mirror to see if the commit is
+  there. While a push without an answer may still be running, the pass starts no second one for that branch. A push
+  counts as done only for the commit Drover read before it, also without `batch_mirrors`. See [outbound
+  mirrors](docs/configuration.md#outbound-mirrors-and-checks) (#316).
+- Mirror events, asks, `drover doctor`, `drover needs-you` and `drover mirror-sync` no longer show text from Git, SSH or
+  Anvil, which could hold logins. A failed push has one `reason` from a fixed list instead of `error`, and the mirror's
+  address is shown without login and query. Older events are shown the same way, and the stored rows do not change
+  (#316, #317).
 - Errors of Shed and of the code host no longer count as "nothing there" (#148):
   - While Shed cannot list the lanes, no heavy build slot and no `serial` lock counts as free.
   - When the host cannot say how a PR's checks stand, the PR waits for the next drive. Before, Drover ran the checks

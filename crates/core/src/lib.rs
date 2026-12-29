@@ -12,8 +12,8 @@ use drover_base::{config_file, git, jobs, local_http, lockfile, needs, process, 
 pub use drover_checks::{ci_guard, git_push, worktree};
 use drover_checks::{disk, same_tree};
 pub use drover_lanes::{cloud, shed};
-pub use drover_mirrors::mirror_watch;
 use drover_mirrors::outbound;
+pub use drover_mirrors::{mirror_sync, mirror_watch};
 pub use drover_queue::{amend, bundle, drive, flow, liveness, spike, trust, waiting, workflow};
 use drover_queue::{ask_images, rethink};
 pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};

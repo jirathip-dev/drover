@@ -56,6 +56,7 @@ pub trait ServiceApi {
         state_kind: &str,
         state: impl FnOnce(&str) -> Value,
     ) -> Result<AskRecord>;
+    fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord>;
     fn announce_ask(&self, ask: &AskRecord);
     fn kick(&self, repo: Option<&str>, reason: &str);
     fn prepare_job_worktree(&self, repo: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;

@@ -1225,12 +1225,12 @@ impl DroverService {
     /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees, setup gaps).
     pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
         let cfg_all = self.read_cfg()?;
-        let (entries, setup) = self.with_read_store(|s| {
-            let entries = s.queue_list(None, true)?;
+        let (entries, setup, mirrors) = self.with_read_store(|s| {
             let setup = crate::setup_scan::snapshot_from_store(s, &cfg_all, None)?;
-            Ok((entries, setup))
+            let mirrors = crate::doctor::mirrors::checks(s, &cfg_all)?;
+            Ok((s.queue_list(None, true)?, setup, mirrors))
         })?;
-        Ok(crate::doctor::run_with_setup(&cfg_all, &entries, &setup))
+        Ok(crate::doctor::run_with_setup(&cfg_all, &entries, &setup, mirrors))
     }
 
     /// Every merge hold in place (`drover land status`).
@@ -2466,12 +2466,6 @@ impl DroverService {
 
     pub(crate) fn spawn_job_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
         self.lanes.spawn_lane(spec)
-    }
-
-    pub fn sync_mirrors(&self, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::MirrorSyncResult>> {
-        let synced = crate::ops::sync_mirrors(self, repo, actor);
-        self.announce_needs_you();
-        synced
     }
 
     /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs, publish releases and take in issues.

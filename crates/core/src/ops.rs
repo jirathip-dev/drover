@@ -1,6 +1,4 @@
-use crate::config::{
-    home_dir, Config, MirrorConfig, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
-};
+use crate::config::{home_dir, Config, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS};
 use crate::db::{JobHistory, Store, StoreAccess};
 use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash, Verdict};
 use crate::disk::recheck::claude_worktree_is_live;
@@ -8,8 +6,6 @@ pub use crate::disk::report::HousekeepReport;
 pub use crate::disk::report::StopReason;
 use crate::disk::usage::{dir_size_bytes, disk_usage, has_recent_mtime, mtime_secs, DiskUsage};
 use crate::disk::{issue_number, real_dir, Inventory};
-use crate::git::{bare_branch_sha, resolve_mirror_branches};
-use crate::host::anvil::AnvilHost;
 use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, NIGHTLY_JOB_NAME};
 use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled, LaneAccounts};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
@@ -23,6 +19,7 @@ use crate::worktree::hold::{prune_git_worktrees, worktree_hold};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Result};
+pub use drover_mirrors::mirror_sync::MirrorSyncResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,32 +28,11 @@ use std::process::Command;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MirrorSyncResult {
-    pub repo: String,
-    pub remote_url: String,
-    pub branch: String,
-    pub ok: bool,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRunReport {
     pub repo: String,
     pub job: String,
     pub status: String,
     pub detail: String,
-}
-
-fn is_bare_repo(repo_cfg: &RepoConfig) -> bool {
-    Command::new("git")
-        .args([
-            "--git-dir",
-            &repo_cfg.resolved_clone_url(),
-            "rev-parse",
-            "--is-bare-repository",
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
 }
 
 pub(crate) fn bare_contains(repo_cfg: &RepoConfig, old: &str, new: &str) -> Option<bool> {
@@ -73,86 +49,6 @@ pub(crate) fn bare_contains(repo_cfg: &RepoConfig, old: &str, new: &str) -> Opti
         Some(1) => Some(false),
         _ => None,
     }
-}
-
-/// Push configured mirrors for one or all attached Anvil repos (with leak check).
-pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
-    let (cfg_all, schedule) = svc.scheduling_snapshot()?;
-    let targets = schedule.mirror_sync.targets(&cfg_all, repo, |rcfg| {
-        !rcfg.mirror.is_empty() && rcfg.provider == ProviderKind::Anvil
-    })?;
-    let mut results = Vec::new();
-    for name in targets {
-        let rcfg = cfg_all.repo(&name)?;
-        let ah = crate::host::anvil_host(rcfg)?;
-        let unreadable = rcfg.batch_mirrors && !is_bare_repo(rcfg);
-        for m in &rcfg.mirror {
-            for br in resolve_mirror_branches(rcfg, &m.branch) {
-                let Some(pushed) = push_branch(svc, &name, rcfg, &ah, m, &br, unreadable)? else {
-                    continue;
-                };
-                let (kind, ok, detail) = match pushed {
-                    Ok(sha) => ("mirror-pushed", true, sha),
-                    Err(error) => ("mirror-failed", false, format!("{error:#}")),
-                };
-                let event = if ok {
-                    json!({"remote_url":m.remote_url,"branch":br,"sha":detail,"leak_check":m.leak_check})
-                } else {
-                    json!({"remote_url":m.remote_url,"branch":br,"error":detail})
-                };
-                drop(svc.append_event(&name, None, kind, actor, &event));
-                results.push(MirrorSyncResult {
-                    repo: name.clone(),
-                    remote_url: m.remote_url.clone(),
-                    branch: br,
-                    ok,
-                    detail,
-                });
-            }
-        }
-    }
-    Ok(results)
-}
-
-fn push_branch(
-    svc: &DroverService,
-    name: &str,
-    rcfg: &RepoConfig,
-    ah: &AnvilHost,
-    m: &MirrorConfig,
-    br: &str,
-    unreadable: bool,
-) -> Result<Option<Result<String>>> {
-    if unreadable {
-        let url = rcfg.resolved_clone_url();
-        return Ok(Some(Err(anyhow!(
-            "batched mirror source {url} is not a readable bare repository"
-        ))));
-    }
-    let Some(head_sha) = bare_branch_sha(rcfg, br) else {
-        return Ok(None);
-    };
-    let tip = crate::db::outbound::MirrorTip {
-        repo: name,
-        remote: &m.remote_url,
-        branch: br,
-        require_scan: rcfg.outbound_ci.as_ref().is_some_and(|r| r.enabled) && m.leak_check,
-    };
-    if svc
-        .with_read_store(|s| s.last_mirror_tip(&tip, Store::now_ts()))?
-        .as_deref()
-        == Some(head_sha.as_str())
-    {
-        return Ok(None);
-    }
-    Ok(Some(ah.trigger_mirror(&m.remote_url, br, m.leak_check).and_then(
-        |sha| {
-            if rcfg.batch_mirrors {
-                crate::outbound::confirm_tip(&head_sha, &sha)?;
-            }
-            Ok(sha)
-        },
-    )))
 }
 
 pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;

@@ -7,6 +7,7 @@ use crate::schedule::Schedule;
 use crate::service_api::ServiceApi;
 use crate::{mirror_watch::intake, outbound};
 use anyhow::Result;
+use drover_mirrors::mirror_sync::MirrorSyncResult;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,6 +98,10 @@ impl ServiceApi for DroverService {
         Self::create_ask_with_state(self, repo, kind, question, options, actor, state_kind, state)
     }
 
+    fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
+        Self::answer_ask(self, id, choice, actor)
+    }
+
     fn announce_ask(&self, ask: &AskRecord) {
         Self::announce_ask(self, ask);
     }
@@ -111,6 +116,12 @@ impl ServiceApi for DroverService {
 }
 
 impl DroverService {
+    pub fn sync_mirrors(&self, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
+        let synced = drover_mirrors::mirror_sync::sync_mirrors(self, repo, actor);
+        self.announce_needs_you();
+        synced
+    }
+
     /// Fails when only the owner may answer ask `id`, as for issues from the GitHub mirror.
     pub fn check_agent_may_answer(&self, id: &str) -> Result<()> {
         intake::check_agent_may_answer(self, id)

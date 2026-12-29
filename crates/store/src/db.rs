@@ -395,7 +395,7 @@ impl Store {
         actor: &str,
         data: &Value,
     ) -> Result<EventRecord> {
-        let json = serde_json::to_string(data)?;
+        let data = crate::records::mirror::public_data(kind, data.clone());
         self.conn
             .prepare_cached("INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
             .execute(params![
@@ -404,7 +404,7 @@ impl Store {
                 issue.map(|n| i64::try_from(n).unwrap_or(0)),
                 kind,
                 actor,
-                json
+                serde_json::to_string(&data)?
             ])?;
         let seq = self.conn.last_insert_rowid();
         Ok(EventRecord {
@@ -414,7 +414,7 @@ impl Store {
             issue,
             kind: kind.to_string(),
             actor: actor.to_string(),
-            data: data.clone(),
+            data,
         })
     }
 
@@ -3653,7 +3653,7 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
         issue: issue_opt.and_then(|n| u64::try_from(n).ok()),
         kind: r.get(4)?,
         actor: r.get(5)?,
-        data,
+        data: crate::records::mirror::public_data(row_str(r, 4)?, data),
     })
 }
 
