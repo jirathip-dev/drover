@@ -2867,7 +2867,7 @@ pub fn drive_repo_with_context(
                 };
                 matched_pr
                     .as_ref()
-                    .is_some_and(|pr| worktrees.heads_merge_cleanly(repo_name, earlier, &pr.head_sha))
+                    .is_some_and(|pr| worktrees.heads_merge_cleanly(repo_name, cfg, earlier, &pr.head_sha))
             });
         }
 

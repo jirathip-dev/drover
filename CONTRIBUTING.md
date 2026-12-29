@@ -27,6 +27,19 @@ drover's own law gates in `.gatekeeper/gates/` (the Kani proofs of `crates/laws`
 
 For a quick loop on one crate, `cargo nextest run -p drover-core <filter>`.
 
+## The line-count list
+
+`.drover/arch-baseline.txt` lists the Rust files over 600 lines, so PRs often conflict there. Never take the list from
+one side, because its numbers would be wrong. `ci/rebuild-arch-baseline.sh` rebuilds it from the merged code in the
+middle of a merge. It refuses when another file conflicts too, or when a listed file is longer than on the branch that is
+merged in. Drover runs it with these settings of this repo:
+
+```toml
+[repo.drover]
+resolve_cmd = "ci/rebuild-arch-baseline.sh"
+resolve_files = [".drover/arch-baseline.txt"]
+```
+
 ## The nightly run on GitHub
 
 `.github/workflows/nightly.yml` runs the gates that only run at night, on Linux and on a Mac: the deep Kani proofs

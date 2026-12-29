@@ -54,7 +54,7 @@ pub trait WorktreeManager: Send + Sync {
         Ok(HashMap::new())
     }
 
-    fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
+    fn heads_merge_cleanly(&self, _repo_name: &str, _cfg: &RepoConfig, _earlier: &str, _later: &str) -> bool {
         false
     }
 
@@ -235,8 +235,8 @@ impl WorktreeManager for GitWorktreeManager {
         branch_facts(&self.work_dir, repo_name, cfg, heads)
     }
 
-    fn heads_merge_cleanly(&self, repo_name: &str, earlier: &str, later: &str) -> bool {
-        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, earlier, later)
+    fn heads_merge_cleanly(&self, repo_name: &str, cfg: &RepoConfig, earlier: &str, later: &str) -> bool {
+        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, cfg, earlier, later)
     }
 
     fn conflicts_with_integration(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<bool> {
@@ -412,7 +412,7 @@ mod tests {
             MinimalWorktree.clear_old_copies("demo", 1, &FakeLaneRunner::new()),
             None
         );
-        assert!(!MinimalWorktree.heads_merge_cleanly("demo", "abc", "def"));
+        assert!(!MinimalWorktree.heads_merge_cleanly("demo", &cfg, "abc", "def"));
         assert!(!MinimalWorktree.conflicts_with_integration("demo", &cfg, "abc")?);
         let lane = MinimalWorktree.prepare_for_lane("demo", &cfg, 1, "b", &FakeLaneRunner::new())?;
         assert_eq!(lane, (PathBuf::from("/tmp"), None));

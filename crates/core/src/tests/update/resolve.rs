@@ -14,7 +14,7 @@ use crate::tests::{entry, service_on};
 use crate::worktree::resolve::{left_at, Merging, Prepared};
 use crate::worktree::{merge_parent, update_branch, UpdateOutcome};
 use anyhow::{anyhow, ensure, Result};
-use drover_checks::test_support::{Clash, BRANCH, LOCK, REBUILD};
+use drover_checks::test_support::{init_git_fixture, Clash, BRANCH, LOCK, REBUILD};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -337,15 +337,132 @@ fn the_settings_are_off_by_default_and_refuse_empty_values() -> Result<()> {
         Ok(cfg.repo("demo")?.clone())
     };
     let plain = parse("")?;
-    assert_eq!((plain.resolve_cmd, plain.resolve_timeout_secs), (None, 300));
+    assert_eq!((plain.resolve_cmd, plain.rebuild.resolve_timeout_secs), (None, 300));
     let set = parse("resolve_cmd = \"make regen\"\nresolve_timeout_secs = 60")?;
     assert_eq!(
-        (set.resolve_cmd.as_deref(), set.resolve_timeout_secs),
+        (set.resolve_cmd.as_deref(), set.rebuild.resolve_timeout_secs),
         (Some("make regen"), 60)
     );
-    for bad in ["resolve_cmd = \" \"", "resolve_timeout_secs = 0"] {
+    let files = |list: &str| format!("resolve_cmd = \"make regen\"\nresolve_files = {list}");
+    assert_eq!(parse(&files("[\"gen/a.txt\"]"))?.rebuild.resolve_files, ["gen/a.txt"]);
+    let orphan = "resolve_files = [\"gen/a.txt\"]".to_string();
+    let paths = ["", "/a", "./a", "../a", "gen/"].map(|bad| files(&format!("[\"{bad}\"]")));
+    let empty = ["resolve_cmd = \" \"", "resolve_timeout_secs = 0"].map(String::from);
+    for bad in paths.iter().chain(&empty).chain([&orphan]) {
         let err = parse(bad).err().map_or_default(|e| e.to_string());
         ensure!(err.contains("repo.demo.resolve_"), "{bad}: {err}");
+    }
+    Ok(())
+}
+
+const LIST: &str = ".drover/arch-baseline.txt";
+const GATEKEEPER: &str = r#"#!/bin/sh
+[ "$*" = "baseline core/arch" ] || exit 2
+while read -r file most; do
+    now=$(($(wc -l <"$file")))
+    [ "$now" -le "$most" ] || { echo "new $file $now" >&2; exit 1; }
+    echo "$file $now"
+done <.drover/arch-baseline.txt >list.new && mv list.new .drover/arch-baseline.txt
+"#;
+
+struct Listed {
+    clash: Clash,
+    earlier: String,
+}
+
+fn listed(tag: &str, earlier: [&str; 2], later: [&str; 2]) -> Result<Listed> {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, seed, work, mut cfg) = init_git_fixture(&format!("listed-{tag}"))?;
+    let ci = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/rebuild-arch-baseline.sh");
+    for dir in ["ci", ".gatekeeper", ".drover"] {
+        std::fs::create_dir_all(seed.join(dir))?;
+    }
+    std::fs::copy(ci, seed.join("ci/rebuild-arch-baseline.sh"))?;
+    std::fs::write(seed.join(".gatekeeper/run"), GATEKEEPER)?;
+    std::fs::set_permissions(seed.join(".gatekeeper/run"), std::fs::Permissions::from_mode(0o755))?;
+    let change = |branch: &str, from: &str, [a, b]: [&str; 2]| -> Result<String> {
+        if !from.is_empty() {
+            git(&seed, &["checkout", "-q", "-B", branch, from])?;
+        }
+        let text = |lines: &str| lines.chars().map(|c| format!("{c}\n")).collect::<String>();
+        std::fs::write(seed.join("a.rs"), text(a))?;
+        std::fs::write(seed.join("b.rs"), text(b))?;
+        git(&seed, &["add", "."])?;
+        push_change(
+            &seed,
+            branch,
+            "",
+            LIST,
+            &format!("a.rs {}\nb.rs {}\n", a.len(), b.len()),
+        )
+    };
+    let base = change("staging", "", ["0123456789", "0123456789"])?;
+    let earlier = change(BRANCH, &base, earlier)?;
+    let head = change("drover/issue-2", &base, later)?;
+    let cmd = "ci/rebuild-arch-baseline.sh";
+    cfg.resolve_cmd = Some(cmd.into());
+    let wt = work.join("demo/issue-2");
+    let clash = Clash {
+        tmp,
+        seed,
+        work,
+        wt,
+        cfg,
+        head,
+    };
+    Ok(Listed { clash, earlier })
+}
+
+#[test]
+fn issue_508_the_line_count_list_is_rebuilt_unless_code_conflicts_or_a_file_grew() -> Result<()> {
+    let shorter = ["01234567", "0123456789"];
+    for (tag, later, refused) in [
+        ("alone", ["0123456789", "3456789"], None),
+        ("code", ["0123456x", "3456789"], Some("only a conflict in")),
+        ("grew", ["ab01234567", "3456789"], Some("new a.rs 10")),
+    ] {
+        let Listed { clash, earlier } = listed(tag, shorter, later)?;
+        git(
+            &clash.seed,
+            &["push", "-q", "origin", &format!("{earlier}:refs/heads/staging")],
+        )?;
+        let (svc, host) = drive_service(&clash, Config::default())?;
+        host.create_issue("Landed", "AC", &[])?;
+        open_changes(&svc, &host, &[(2, clash.head.clone())])?;
+        let updated = svc.drive_now(Some("demo"), "test")?;
+        let events = svc.recent_events(Some("demo"), 50)?;
+        let error = events.iter().find_map(|e| e.data.get("resolve_error")?.as_str());
+        assert_eq!(acted(&updated, "pure-update"), refused.is_none(), "{tag}: {updated:?}");
+        if let Some(why) = refused {
+            assert!(error.is_some_and(|e| e.contains(why)), "{tag}: {error:?}");
+            let next = svc.drive_now(Some("demo"), "test")?;
+            assert!(acted(&next, "spawned fix round 1"), "{tag}: {next:?}");
+            continue;
+        }
+        let list = git(&clash.wt, &["show", &format!("HEAD:{LIST}")])?;
+        assert_eq!((list.as_str(), error), ("a.rs 8\nb.rs 7", None));
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_508_a_pr_is_not_held_when_only_a_rebuilt_file_conflicts() -> Result<()> {
+    for (files, held) in [(vec![], true), (strings(&[LIST]), false)] {
+        let sides = (["01234567", "0123456789"], ["0123456789", "3456789"]);
+        let Listed { mut clash, earlier } = listed("held", sides.0, sides.1)?;
+        clash.cfg.rebuild.resolve_files = files;
+        let (svc, host) = drive_service(&clash, Config::default())?;
+        open_changes(&svc, &host, &[(1, earlier), (2, clash.head.clone())])?;
+        svc.drive_now(Some("demo"), "test")?;
+        let reports = svc.drive_now(Some("demo"), "test")?;
+        assert!(acted(&reports, "review lane drv-demo-1-review"), "{reports:?}");
+        let waiting = entry(&svc, 2)?.waiting.unwrap_or_default();
+        assert_eq!(
+            !acted(&reports, "review lane drv-demo-2-review"),
+            held,
+            "{waiting}: {reports:?}"
+        );
+        assert_eq!(waiting.starts_with("held behind #1"), held, "{waiting}");
     }
     Ok(())
 }

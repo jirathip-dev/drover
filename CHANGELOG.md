@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `resolve_files` under `[repo.<name>]` names the files `resolve_cmd` rebuilds. Two PRs that conflict only in these files
+  no longer wait for each other's review. An older Drover ignores that key. See
+  [configuration](docs/configuration.md#conflicts-in-generated-files) (#508).
 - Before Drover closes a cloud lane whose last turn did not end by itself, it looks at the lane. A `cloud-lane-seen` event
   keeps what it saw: the end of the last turn, the exit code, Shed's states, and the kinds of the last steps. It holds no
   text of the agent and no command (#509).

@@ -354,7 +354,8 @@ brand-new ask was inserted.
 
 - `WorktreeManager::branch_facts` — `BranchFacts` for each open PR head, keyed by head SHA. Default: none known.
 
-- `WorktreeManager::heads_merge_cleanly` — Return true only when these exact commits are known to merge cleanly without touching a checkout.
+- `WorktreeManager::heads_merge_cleanly` — Return true only when these exact commits are known to merge cleanly without
+  touching a checkout, or to conflict only in `resolve_files` of a repo that sets `resolve_cmd`.
 
 - `WorktreeManager::law_list_change` — `[law]` gate list diff between the merge base and commit `head`, read from the commits and not from a checkout. An error holds the merge. Default: no change, for test managers without git.
 

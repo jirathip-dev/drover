@@ -522,6 +522,7 @@ eligible PR sharing a changed file, in queue order. A clean result lets it check
 conflict or inconclusive probe holds review. The probe uses the two exact heads in the bare cache and makes
 no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.
 With Git 2.41 or newer it follows the `.gitattributes` of the earlier PR, so files set to `merge=union` do not conflict.
+A conflict only in [`resolve_files`](#conflicts-in-generated-files) counts as clean.
 A PR whose issue is parked, waits on an ask or is claimed by an outside agent holds nobody.
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
@@ -563,6 +564,7 @@ rebuild them instead:
 [repo.my-repo]
 resolve_cmd = "node scripts/regen.mjs --resolve"   # unset (the default): every conflict goes to a fix lane
 resolve_timeout_secs = 300                         # default 300; a run past it counts as failed
+resolve_files = ["gen/routes.json"]                # default none; the files the command rebuilds
 ```
 
 The command runs with `sh -lc` in the PR's checkout, in the middle of the merge, with the same environment as the
@@ -580,6 +582,11 @@ Drover commits the merge and pushes it only when all of this holds:
 Otherwise Drover restores the checkout and starts the fix lane with the original list of conflicts. The
 `update-conflict` event then has the reason in `resolve_error`. After a rebuild, `pure-update` lists the files in
 `rebuilt`. The new commit needs its own check and review, like any other update.
+
+`resolve_files` is for the [hold of overlapping PRs](#overlapping-pull-requests). Two PRs that conflict only in these
+files do not wait for each other, because the command repairs that conflict once the first one lands. Write each file as
+its path from the top of the repo; folders and patterns do not work. The setting needs `resolve_cmd`. It does not limit
+what the command may resolve.
 
 Drover does not check that each conflicted file is marked generated. If the command resolves a code file, Drover
 accepts it, so keep that refusal in the command.

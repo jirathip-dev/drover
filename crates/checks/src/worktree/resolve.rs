@@ -1,5 +1,5 @@
 use super::{
-    checked_out_head, committer, is_dirty, merge_parent, merge_tree, pending_operation, run_check_command_code,
+    checked_out_head, committer, is_dirty, merge_parent, pending_operation, probe::merge_tree, run_check_command_code,
     untracked_files, Bounds, INDEX_LOCK,
 };
 use crate::config::RepoConfig;
@@ -152,7 +152,7 @@ impl<'a> Merging<'a> {
         if let Some(permit) = permit {
             permit.mark(&mut env);
         }
-        let limit = Duration::from_secs(self.cfg.resolve_timeout_secs);
+        let limit = Duration::from_secs(self.cfg.rebuild.resolve_timeout_secs);
         let bounds = Bounds {
             limit: Some(limit.into()),
             stop: Some(self.update.stop),

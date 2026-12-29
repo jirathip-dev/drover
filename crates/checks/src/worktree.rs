@@ -4,6 +4,7 @@ mod bounds;
 mod checkout;
 pub mod hold;
 pub mod manager;
+mod probe;
 pub mod resolve;
 #[cfg(all(test, unix))]
 mod tests;
@@ -19,6 +20,8 @@ pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub use bounds::Bounds;
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
+pub(crate) use probe::heads_merge_cleanly;
+use probe::merge_tree;
 use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -575,16 +578,6 @@ impl UpdateOutcome {
     }
 }
 
-pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &str, later: &str) -> bool {
-    if [earlier, later]
-        .iter()
-        .any(|head| head.parse::<drover_laws::merge::Sha>().is_err())
-    {
-        return false;
-    }
-    merge_tree(&work_dir.join(repo_name).join("repo.git"), earlier, later) == Some(0)
-}
-
 pub(crate) fn conflicts_with_integration(
     work_dir: &Path,
     repo_name: &str,
@@ -655,21 +648,6 @@ const LOCKFILES: [&str; 5] = [
     "yarn.lock",
     "Package.resolved",
 ];
-
-fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
-    let git_dir = if dir.join(".git").exists() { ".git" } else { "." };
-    Command::new("git")
-        .current_dir(dir)
-        .env("GIT_DIR", git_dir)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_ATTR_SOURCE", ours)
-        .args(["merge-tree", "--write-tree", ours, theirs])
-        .output()
-        .ok()
-        .and_then(|out| out.status.code())
-}
 
 pub fn branch_facts(
     work_dir: &Path,

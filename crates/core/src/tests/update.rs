@@ -73,7 +73,7 @@ impl WorktreeManager for ScriptedWorktree {
             .collect())
     }
 
-    fn heads_merge_cleanly(&self, _repo_name: &str, earlier: &str, later: &str) -> bool {
+    fn heads_merge_cleanly(&self, _repo_name: &str, _cfg: &RepoConfig, earlier: &str, later: &str) -> bool {
         let pair = (earlier.to_owned(), later.to_owned());
         self.probes
             .lock()

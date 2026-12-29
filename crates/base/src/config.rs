@@ -9,6 +9,7 @@ pub mod outbound;
 mod playbook;
 pub mod ratchet;
 mod remote;
+pub mod resolve;
 pub mod rounds;
 pub mod runners;
 mod token;
@@ -614,9 +615,9 @@ pub struct RepoConfig {
     /// Command that resolves and stages conflicted generated files when Drover merges `integration` into a PR. Unset sends every conflict to a fix lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolve_cmd: Option<String>,
-    /// Seconds one `resolve_cmd` run may take before it counts as failed (default: 300).
-    #[serde(default = "default_resolve_timeout_secs")]
-    pub resolve_timeout_secs: u64,
+    /// Time limit and files of `resolve_cmd` (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub rebuild: resolve::RebuildConfig,
     /// Where this repo's PR check runs, first choice first: `local`, `runners` or a `[check_runner.<name>]`. Empty is `["local"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_runners: Vec<RunnerName>,
@@ -763,7 +764,7 @@ impl Default for RepoConfig {
             integration: default_integration(),
             check_cmd: None,
             resolve_cmd: None,
-            resolve_timeout_secs: default_resolve_timeout_secs(),
+            rebuild: resolve::RebuildConfig::default(),
             check_runners: Vec::new(),
             max_in_flight: default_cap(),
             max_rounds: rounds::default_max_rounds(),
@@ -1031,12 +1032,7 @@ impl Config {
             if r.batch_max == Some(0) {
                 anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
             }
-            if r.resolve_cmd.as_ref().is_some_and(|cmd| cmd.trim().is_empty()) {
-                anyhow::bail!("repo.{name}.resolve_cmd is empty; remove it to send conflicts to a fix lane");
-            }
-            if r.resolve_timeout_secs == 0 {
-                anyhow::bail!("repo.{name}.resolve_timeout_secs must be greater than 0");
-            }
+            resolve::validate(name, r)?;
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
         if let Some(r) = &self.ui_sync_repo {
@@ -1335,10 +1331,6 @@ fn default_update_retry_secs() -> u64 {
 
 fn default_drive_lock_wait_ms() -> u64 {
     30_000
-}
-
-fn default_resolve_timeout_secs() -> u64 {
-    300
 }
 
 fn default_job_kind() -> String {

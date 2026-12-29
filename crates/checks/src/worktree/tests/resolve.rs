@@ -94,7 +94,7 @@ fn a_run_that_takes_over_the_merge_is_refused() -> Result<()> {
 #[test]
 fn a_run_past_its_limit_is_stopped() -> Result<()> {
     let mut clash = Clash::new("timeout", &["gen.txt"])?;
-    clash.cfg.resolve_timeout_secs = 1;
+    clash.cfg.rebuild.resolve_timeout_secs = 1;
     clash.assert_refused(
         &format!("{REBUILD}; echo x > left; sleep 60"),
         &["gen.txt"],
