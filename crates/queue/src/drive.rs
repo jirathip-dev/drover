@@ -3271,6 +3271,7 @@ pub fn drive_repo_with_context(
                     entry.stage = IssueStage::Checking;
                     entry.head_sha = Some(head_sha.clone());
                     entry.workflow.heavy_bypasses = 0;
+                    entry.workflow.checked_input = None;
                     entry.updated_at = Store::now_ts();
                     if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
                         report.actions.push(format!(
@@ -3412,9 +3413,7 @@ pub fn drive_repo_with_context(
                             store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                         }
                         checks::Ran::Held(held) => {
-                            let (kind, data) = check.hold(held, entry);
-                            if store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))? {
-                                store.with(|s| s.append_event(repo_name, Some(entry.issue), kind, actor, &data))?;
+                            if check.hold_running(held, store, actor)? {
                                 pr_snapshot.prs.retain(|p| p.number != pr_number);
                                 turn.deferred_checks.push_back(entry.issue);
                             }

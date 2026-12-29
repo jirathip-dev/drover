@@ -539,6 +539,11 @@ Default: none, so the part applies its rules to no measured rows.
   of the queue get `None`.
 - `WorkflowState::failed_input` that matches the PR's head puts the check before the review, also with `batch_max` on,
   and keeps the PR out of batches. A review first would leave stage `Fix`, which is what allows an unchanged recheck.
+  `recheck_due` is set when a new check of that input starts and goes away with the next result. Until then the failure
+  on the host does not count, whatever `QueueEntry::waiting` shows.
+- `WorkflowState::checked_input` is what the `drover/checks` status on the host was made for. In every stage a status at
+  that head counts only while the PR and `check_cmd` still match it. A result that cannot be saved is not posted. If the
+  entry changes while the status is being posted, only `checked_input` is saved.
 - `QueueEntry::round` is the only count `max_rounds` is compared with. `WorkflowState::review_rounds` holds the rounds it
   leaves out. A failed review or second review adds one to `free` at once, and a fix round Drover starts at the same head
   moves it to `round`, so one failed review is never two rounds. A review or second review that ends without a verdict

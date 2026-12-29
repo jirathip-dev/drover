@@ -249,7 +249,9 @@ fn failed_input(head: &str, retried_unchanged: bool) -> FailedInput {
         branch: "drover/issue-7".into(),
         base: "staging".into(),
         body_digest: String::new(),
+        command_digest: None,
         retried_unchanged,
+        recheck_due: false,
         refused: Vec::new(),
     }
 }

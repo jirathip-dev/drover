@@ -1,8 +1,11 @@
 use crate::db::Store;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::rounds::{FixRound, ReviewRounds};
-use crate::model::{MergeTurn, QueueEntry, WorkflowState};
+use crate::model::{IssueStage, MergeTurn, QueueEntry, WorkflowState};
 use anyhow::Result;
+
+const LEFT: &str = "issue left the queue";
+const CHANGED: &str = "queue entry changed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedPrState {
@@ -72,6 +75,48 @@ impl Store {
             }
             save(s, entry).map(Some)
         })
+    }
+
+    /// Save what the check of an entry in `round` ended with, and leave a claim made meanwhile in place. Gives the reason if it cannot be saved.
+    pub fn queue_end_check(
+        &self,
+        (repo, issue, round): (&str, u64, u32),
+        expected: &ExpectedPrState,
+        end: impl FnOnce(&mut QueueEntry),
+    ) -> Result<Option<&'static str>> {
+        self.in_immediate_tx(|s| {
+            if let Some(why) = s.queue_check_refusal((repo, issue, round), expected)? {
+                return Ok(Some(why));
+            }
+            let Some(fresh) = s.queue_get(repo, issue)? else {
+                return Ok(Some(LEFT));
+            };
+            let mut entry = fresh.clone();
+            end(&mut entry);
+            entry.claimed_by.clone_from(&fresh.claimed_by);
+            entry.claimed_until = fresh.claimed_until;
+            if fresh.is_claimed_at(Self::now_ts()) {
+                entry.waiting.clone_from(&fresh.waiting);
+            }
+            let saved = s.queue_save_drive_in_tx(&fresh, &entry, expected, false)?;
+            Ok((!saved).then_some(CHANGED))
+        })
+    }
+
+    /// Why the result of a check of an entry in `round` cannot be saved now, or `None` if it can.
+    pub fn queue_check_refusal(
+        &self,
+        (repo, issue, round): (&str, u64, u32),
+        expected: &ExpectedPrState,
+    ) -> Result<Option<&'static str>> {
+        let Some(fresh) = self.queue_get(repo, issue)? else {
+            return Ok(Some(LEFT));
+        };
+        if fresh.stage == IssueStage::Parked {
+            return Ok(Some("issue is parked"));
+        }
+        let waits = fresh.stage == IssueStage::Checking && fresh.lane.is_none() && fresh.round == round;
+        Ok((!waits || !expected.matches(&fresh)).then_some(CHANGED))
     }
 
     pub(super) fn end_merge_turn(&self, repo: &str, issue: Option<u64>) -> Result<()> {
@@ -191,6 +236,37 @@ mod tests {
         loaded.start_round(2, "aaa", "review failed");
         assert!(store.queue_save_drive_expected(&loaded, &expected)?);
         assert_eq!(queued(&store)?.workflow.review_rounds, loaded.workflow.review_rounds);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_529_the_end_of_a_check_is_saved_only_while_the_entry_waits_for_it() -> Result<()> {
+        type Change = fn(&mut QueueEntry);
+        let changes: [(Option<&str>, Change); 6] = [
+            (None, |_| ()),
+            (Some("queue entry changed"), |e| e.stage = IssueStage::Fix),
+            (Some("queue entry changed"), |e| e.lane = Some("rev".into())),
+            (Some("queue entry changed"), |e| e.round += 1),
+            (Some("queue entry changed"), |e| e.head_sha = Some("new".into())),
+            (Some("issue is parked"), |e| e.stage = IssueStage::Parked),
+        ];
+        for (refused, change) in changes {
+            let store = Store::open_memory()?;
+            let checked = queue_entry("demo", 1, 1, IssueStage::Checking);
+            let expected = ExpectedPrState::from_entry(&checked);
+            let end = |s: &Store| {
+                s.queue_end_check(("demo", 1, checked.round), &expected, |e| {
+                    e.waiting = Some("checks failed".into());
+                })
+            };
+            assert_eq!(end(&store)?, Some("issue left the queue"));
+            let mut now = checked.clone();
+            change(&mut now);
+            store.queue_upsert(&now)?;
+            let before = queued(&store)?;
+            assert_eq!(end(&store)?, refused);
+            assert_eq!(queued(&store)? == before, refused.is_some());
+        }
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 crates/base/src/config.rs 1366
-crates/base/src/model.rs 1324
+crates/base/src/model.rs 1303
 crates/base/src/needs.rs 763
 crates/checks/src/disk/outputs.rs 614
 crates/checks/src/worktree.rs 1103
@@ -13,8 +13,8 @@ crates/core/src/service.rs 4715
 crates/core/src/tests/batch.rs 1047
 crates/core/src/tests/bundle.rs 1456
 crates/core/src/tests/claims.rs 645
-crates/core/src/tests/drive_concurrency.rs 1553
-crates/core/src/tests/drive_concurrency/runners.rs 1049
+crates/core/src/tests/drive_concurrency.rs 1539
+crates/core/src/tests/drive_concurrency/runners.rs 1045
 crates/core/src/tests/external_prs.rs 1851
 crates/core/src/tests/heavy_slots.rs 1235
 crates/core/src/tests/housekeep.rs 1701
@@ -32,10 +32,10 @@ crates/hosts/src/github.rs 1456
 crates/lanes/src/shed.rs 1726
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 889
-crates/queue/src/drive.rs 3933
+crates/queue/src/drive.rs 3932
 crates/queue/src/drive/batch.rs 837
-crates/queue/src/drive/checks.rs 653
-crates/queue/src/drive/pr_body.rs 761
+crates/queue/src/drive/checks.rs 632
+crates/queue/src/drive/pr_body.rs 760
 crates/queue/src/drive/tests.rs 1981
 crates/queue/src/features/rethink/mod.rs 1056
 crates/queue/src/features/spike/mod.rs 1411

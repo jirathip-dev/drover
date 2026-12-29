@@ -19,6 +19,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod results;
 mod runners;
 mod self_update;
 
@@ -649,21 +650,6 @@ fn daemon_check_shutdown_drains_an_error_and_restart_ignores_unlocked_metadata()
     restart.drive_now(None, "cli")?;
     assert_eq!(h.gate.calls.load(Ordering::SeqCst), 2);
     assert_eq!(h.host.with_state(|s| s.checks.len())?, 1);
-    Ok(())
-}
-
-#[test]
-fn daemon_check_does_not_publish_if_the_body_changes_at_the_same_head() -> Result<()> {
-    let h = GatedHarness::new("body-ci", Config::default(), None)?;
-    h.ready_issue_one_for_checks()?;
-    let done = h.start_worker()?;
-    h.host.with_state(|s| {
-        for pr in s.prs.values_mut() {
-            pr.body.push_str("\nNew evidence");
-        }
-    })?;
-    h.finish_worker(&done)?;
-    assert!(h.host.with_state(|s| s.checks.is_empty())?);
     Ok(())
 }
 

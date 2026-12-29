@@ -51,6 +51,27 @@ fix round, the old commit is not tried again, and the new one is checked next. A
 as a new commit too. When the host cannot be reached, or only the PR text changed, the check goes on. Batch checks and
 the checks of a manual `drover drive` are not stopped this way.
 
+Two things leave the result of a running check alone:
+
+- **A claim.** The result is saved, the claim stays, and Drover goes on from the result when the claim ends. This also holds
+  for the part of a check that ran on another machine.
+- **A pause of the repo.** The result is saved, and Drover goes on from it when the pause ends.
+
+A saved result counts only for the PR, branch, base, text and `check_cmd` it was made with. If one of them is different
+when Drover wants to go on from it, the check runs again. This holds until the merge, also when the review came first or
+has passed since. Other repo settings are compared when a check ends, but not again later. A batch check that ends during
+a pause is still thrown away.
+
+A check that runs again after a failure stays due until it ends with a result. A claim, a stop or an error in between does
+not bring the old failure back, and what another machine already passed is kept.
+
+Hand an issue back with `drover queue unclaim` while its check still runs. `drover queue add --from-pr` queues it anew: the
+running check then ends with `checks-stale`, or with `checks-unsaved` in a manual `drover drive`. It posts no status, and a
+fresh one starts.
+
+If something else about the issue changed, its check ends with `checks-stale` too. If that happens in the last moment, while
+the result is being saved, a `checks-unsaved` event names the `reason`.
+
 Before posting a status the worker looks at the checkout: its commit, branch and uncommitted changes. This runs outside
 the drive lock, ends when the PR changes and may take 5 minutes, after which the check counts as an error and is tried
 again. The worker then reacquires the drive lock. If another drive holds it, the worker waits and looks at the checkout

@@ -11,7 +11,7 @@ use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, Runner
 use crate::process::{go_on, is_timeout, unless_stopped, Clock, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::{BaseMissing, Bounds};
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use repeat::Rounds;
 use serde_json::json;
 use std::fs::File;
@@ -22,10 +22,12 @@ mod inline;
 mod lab;
 mod outdated;
 mod reservation;
+mod save;
 pub use inline::STARTED;
 pub(crate) use outdated::LOOK_EVERY;
 pub use outdated::{HeadWatch, Settled, STALE};
 pub use reservation::Reservation;
+pub(in crate::drive) use save::{is_for_another_check, legacy_recheck};
 
 pub(super) const RUNNING: &str = "checks running";
 const SKIP_SECS: i64 = 900;
@@ -519,20 +521,6 @@ impl Check {
         (kind, data)
     }
 
-    pub fn hold_running(&self, held: Held, store: StoreAccess<'_>, actor: &str) -> Result<()> {
-        let expected = ExpectedPrState::from_entry(&self.entry);
-        let (repo, issue) = (&self.entry.repo, self.entry.issue);
-        store.with(|s| {
-            let mut event = None;
-            let edit = |entry: &mut QueueEntry| event = Some(self.hold(held, entry));
-            let saved = s.queue_edit_check_wait(repo, issue, &expected, RUNNING, edit)?;
-            if let Some((kind, data)) = event.filter(|_| saved) {
-                s.append_event(repo, Some(issue), kind, actor, &data)?;
-            }
-            Ok(())
-        })
-    }
-
     fn deliver(
         &self,
         store: StoreAccess<'_>,
@@ -556,6 +544,9 @@ impl Check {
         opened: &mut Vec<AskRecord>,
         report: &mut DriveReport,
     ) -> Result<()> {
+        if self.refused(store, expected, actor, report)? {
+            return Ok(());
+        }
         let law_waiting = match &result.ratchet {
             Some(outcome) => self.deliver(store, outcome, actor, opened, report)?,
             None => false,
@@ -567,7 +558,8 @@ impl Check {
             remote,
             ..
         } = result;
-        let checked_input = (cfg.provider == crate::config::ProviderKind::Anvil).then(|| self.failure(cfg));
+        let checked_input = Some(self.failure(cfg));
+        let same_input_twice = cfg.provider == crate::config::ProviderKind::Anvil;
         let Self {
             mut entry,
             pr,
@@ -576,7 +568,7 @@ impl Check {
             runner,
             ..
         } = self;
-        entry.workflow.failed_input = checked_input.clone().filter(|_| !ok);
+        entry.workflow.failed_input = checked_input.clone().filter(|_| !ok && same_input_twice);
         entry.workflow.checked_input = checked_input;
         let state = if ok { "success" } else { "failure" };
         let desc = if ok { "checks passed" } else { "checks failed" };
@@ -599,16 +591,14 @@ impl Check {
         };
         entry.updated_at = Store::now_ts();
         host.post_commit_status(&head, state, "drover/checks", desc)?;
-        let saved = store.with(|s| s.queue_save_drive_expected(&entry, expected))?;
-        if saved {
-            let failed = (!ok).then_some(failed_gates.as_slice());
-            let data = verdict(pr, &head, &tail, runner.name, remote.as_ref(), failed);
-            let kind = if ok { "checks-pass" } else { "checks-fail" };
-            store.with(|s| s.append_event(&entry.repo, Some(entry.issue), kind, actor, &data))?;
-            report
-                .actions
-                .push(format!("{}#{}: PR #{pr} {desc}", entry.repo, entry.issue));
-        }
+        let failed = (!ok).then_some(failed_gates.as_slice());
+        let data = verdict(pr, &head, &tail, runner.name, remote.as_ref(), failed);
+        let kind = if ok { "checks-pass" } else { "checks-fail" };
+        let saved = save::end_posted(store, &entry, expected, actor, (kind, data))?;
+        let end = if saved { "" } else { ", but the result was not saved" };
+        report
+            .actions
+            .push(format!("{}#{}: PR #{pr} {desc}{end}", entry.repo, entry.issue));
         Ok(())
     }
 
@@ -627,27 +617,16 @@ impl Check {
             branch: self.branch.clone(),
             base: cfg.integration.clone(),
             body_digest: crate::check_runner::digest(&self.body),
+            command_digest: Some(save::command_digest(cfg)),
             retried_unchanged: false,
+            recheck_due: false,
             refused: self.refused.clone(),
         };
         let old = self.entry.workflow.failed_input.as_ref().filter(|old| {
             old.pr == current.pr && old.head == current.head && old.branch == current.branch && old.base == current.base
         });
-        current.retried_unchanged = old.is_some_and(|old| old.body_digest == current.body_digest);
+        let input = |c: &crate::model::FailedInput| (c.body_digest.clone(), c.command_digest.clone());
+        current.retried_unchanged = old.is_some_and(|old| input(old) == input(&current));
         current
-    }
-
-    pub(crate) fn reserve(&mut self, store: StoreAccess<'_>, expected: &ExpectedPrState) -> Result<()> {
-        let e = &mut self.entry;
-        e.head_sha = Some(self.head.clone());
-        e.stage = IssueStage::Checking;
-        e.waiting = Some(RUNNING.into());
-        e.workflow.slot_wait = None;
-        e.updated_at = Store::now_ts();
-        ensure!(
-            store.with(|s| s.queue_save_drive_expected(e, expected))?,
-            "PR changed before CI dispatch"
-        );
-        Ok(())
     }
 }

@@ -543,7 +543,9 @@ fn issue_148_a_failed_lookup_keeps_the_mark_of_a_check_that_has_to_run_again() -
                 branch: pr.head_branch.clone(),
                 base: pr.base_branch.clone(),
                 body_digest: crate::check_runner::digest(&pr.body),
+                command_digest: None,
                 retried_unchanged: false,
+                recheck_due: false,
                 refused: Vec::new(),
             });
         })?;

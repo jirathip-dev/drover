@@ -1803,7 +1803,7 @@ fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
     }
 }
 
-fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
+pub(super) fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
     crate::model::CheckRunInfo {
         name: name.into(),
         state: crate::model::CheckState::Pass,

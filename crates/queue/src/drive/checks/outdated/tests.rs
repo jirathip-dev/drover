@@ -362,3 +362,40 @@ fn a_cached_pr_does_not_hide_a_push_from_the_last_comparison() -> Result<()> {
     assert_eq!(settle()?, (Some("b".repeat(40)), 1));
     Ok(())
 }
+
+#[test]
+fn issue_529_a_result_that_can_not_be_saved_leaves_an_event_with_the_reason() -> Result<()> {
+    let rig = Rig::new("unsaved")?;
+    let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
+    let mut check = rig.check("echo >ready");
+    check.entry.pr_number = Some(rig.pr.number);
+    store.queue_upsert(&check.entry)?;
+    let Ran::Done(result) = rig.run_check(&check, &cfg, &store, &rig.dir.join("ready"), |_, _| Ok(()))? else {
+        anyhow::bail!("no result");
+    };
+    let mut parked = check.entry.clone();
+    parked.stage = IssueStage::Parked;
+    store.queue_upsert(&parked)?;
+    let expected = crate::db::ExpectedPrState::from_entry(&check.entry);
+    let mut report = crate::drive::DriveReport::default();
+    let access = StoreAccess::Direct(&store);
+    check.publish(
+        *result,
+        &cfg,
+        access,
+        &rig.host,
+        &expected,
+        "test",
+        &mut Vec::new(),
+        &mut report,
+    )?;
+    let told = |kind: &str| -> Result<Vec<_>> {
+        let all = store.recent_events(None, 50)?.into_iter();
+        Ok(all.filter(|e| e.kind == kind).map(|e| e.data).collect())
+    };
+    let unsaved = json!({"pr": rig.pr.number, "head_sha": rig.pr.head_sha, "reason": "issue is parked"});
+    assert_eq!(told("checks-unsaved")?, [unsaved]);
+    assert_eq!(told("checks-pass")?.len(), 0);
+    assert!(report.actions.iter().any(|a| a.contains("not saved")), "{report:?}");
+    Ok(())
+}

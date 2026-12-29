@@ -144,8 +144,7 @@ impl Check {
     }
 
     fn current(&self, cfg: &RepoConfig, store: StoreAccess<'_>, now: &HostPr) -> Result<bool> {
-        if cfg.paused
-            || now.number != self.pr
+        if now.number != self.pr
             || !now.state.eq_ignore_ascii_case("open")
             || now.draft
             || !now.same_repo

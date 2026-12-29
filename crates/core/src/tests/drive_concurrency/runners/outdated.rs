@@ -1,5 +1,6 @@
-use super::{fifo, set_pr_head, sh_git, CheckState, Measure, Rig, RunnerName};
+use super::{fifo, set_pr_head, sh_git, CheckState, Measure, ProviderKind, Rig, RunnerName};
 use crate::host::RepoHost;
+use crate::model::IssueStage;
 use crate::self_update::tests::{asset, line, Fake, NEW, OLD};
 use crate::service::update::Updater;
 use anyhow::{Context, Result};
@@ -36,6 +37,16 @@ fn looking(every: Duration, tag: &str, runner: RunnerName, gate: &str, measure: 
     r.start()?;
     let blocked = File::options().write(true).open(path)?;
     Ok((Running { r, issue, head }, blocked))
+}
+
+impl Rig {
+    pub(super) fn fix_ended(&self, issue: u64) -> Result<()> {
+        self.svc.with_store_ro(|s| {
+            let mut fixed = s.queue_get("demo", issue)?.context("queued")?;
+            (fixed.stage, fixed.round, fixed.waiting) = (IssueStage::Fix, 1, None);
+            s.queue_upsert(&fixed)
+        })?
+    }
 }
 
 impl Running {
@@ -181,6 +192,104 @@ fn a_new_commit_during_the_last_look_at_the_checkout_gets_no_verdict_for_the_old
         assert_eq!(run.r.event("checks-stale")?.data, stale, "{tag}");
         assert_eq!(run.r.state(&run.head)?, None, "{tag}");
         assert!(cleared()? > before, "{tag}: the next drive may read the old commit");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_529_a_claim_during_the_part_on_another_machine_keeps_that_part() -> Result<()> {
+    for released in [false, true] {
+        let tag = format!("outdated-claimed-{released}");
+        let (run, mut gate) = running(&tag, RunnerName::Runners, "machine-wt-1", Measure::Nothing)?;
+        run.r.mode("mac")?;
+        run.r
+            .svc
+            .queue_claim("demo", run.issue, "alice", Some(3600), true, "test")?;
+        let end_claim = || run.r.svc.queue_unclaim("demo", run.issue, Some("alice"), false, "test");
+        if released {
+            end_claim()?;
+        }
+        gate.write_all(b"1\n")?;
+        run.r.svc.wait_check_worker();
+        assert_eq!(run.r.event("checks-remote-pass")?.data["head_sha"], run.head);
+        let waiting = run.r.waiting(run.issue)?;
+        assert_eq!(waiting.starts_with("claimed by alice"), !released, "{waiting}");
+        if !released {
+            run.r.tick()?;
+            assert_eq!(run.r.state(&run.head)?, None, "nothing starts under a claim");
+            end_claim()?;
+        }
+        std::fs::remove_file(run.r.ctl.join("machine-wt-1"))?;
+        run.r.tick()?;
+        assert_eq!(run.r.state(&run.head)?, Some(CheckState::Pass));
+        let log = run.r.log()?;
+        let last = log.last().context("no command ran")?;
+        assert!(
+            last.starts_with("here") && last.ends_with("--gate swift/test"),
+            "{log:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_529_a_claim_during_a_manual_drive_keeps_the_part_from_another_machine() -> Result<()> {
+    let r = Rig::new("manual-claimed", "mac", |_| {})?;
+    let gate = r.ctl.join("machine-wt-1");
+    fifo(&gate)?;
+    let (issue, head) = r.pr("evidence")?;
+    std::thread::scope(|scope| {
+        let drive = scope.spawn(|| r.svc.drive_now(Some("demo"), "test"));
+        let mut machine = File::options().write(true).open(&gate)?;
+        r.svc.queue_claim("demo", issue, "alice", Some(3600), true, "test")?;
+        machine.write_all(b"go\n")?;
+        drop(machine);
+        drive.join().map_err(|_| anyhow::anyhow!("the drive panicked"))?
+    })?;
+    assert_eq!(r.event("checks-remote-pass")?.data["head_sha"], head);
+    let kept = r.entry(issue)?;
+    assert_eq!((kept.claimed_by.as_deref(), r.state(&head)?), (Some("alice"), None));
+    r.svc.queue_unclaim("demo", issue, Some("alice"), false, "test")?;
+    r.svc.drive_now(Some("demo"), "test")?;
+    assert_eq!((r.state(&head)?, r.count("runners")?), (Some(CheckState::Pass), 1));
+    Ok(())
+}
+
+#[test]
+fn issue_529_a_claim_during_a_split_retry_leaves_the_rest_of_it_to_run_and_no_second_fix() -> Result<()> {
+    for claimed_late in [false, true] {
+        let r = Rig::new(&format!("retry-claimed-{claimed_late}"), "red", |cfg| {
+            cfg.repo
+                .values_mut()
+                .for_each(|repo| repo.provider = ProviderKind::Anvil);
+        })?;
+        let (issue, head) = r.pr("evidence")?;
+        r.tick()?;
+        assert_eq!(r.state(&head)?, Some(CheckState::Fail));
+        r.fix_ended(issue)?;
+        r.mode("mac")?;
+        let gate = r.ctl.join("machine-wt-1");
+        fifo(&gate)?;
+        r.start()?;
+        let claim = || r.svc.queue_claim("demo", issue, "alice", Some(3600), true, "test");
+        if !claimed_late {
+            claim()?;
+        }
+        let mut machine = File::options().read(true).write(true).open(&gate)?;
+        machine.write_all(b"go\n")?;
+        r.svc.wait_check_worker();
+        if claimed_late {
+            claim()?;
+        }
+        assert_eq!(r.event("checks-remote-pass")?.data["head_sha"], head);
+        assert_eq!(r.state(&head)?, Some(CheckState::Fail), "the retry is not over");
+        std::fs::remove_file(&gate)?;
+        r.svc.queue_unclaim("demo", issue, Some("alice"), false, "test")?;
+        r.tick()?;
+        assert_eq!(r.state(&head)?, Some(CheckState::Pass), "{claimed_late}");
+        assert_eq!((r.entry(issue)?.round, r.count("runners")?), (1, 2), "{claimed_late}");
+        let last = r.log()?.pop().context("no command ran")?;
+        assert!(last.ends_with("--gate swift/test"), "{claimed_late}: {last}");
     }
     Ok(())
 }

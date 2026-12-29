@@ -43,6 +43,9 @@ pub(super) fn status(
             _ => own,
         }
     };
+    if super::checks::is_for_another_check(entry, pr, cfg) {
+        return Ok(CheckState::None);
+    }
     if checks != CheckState::Fail
         || busy
         || cfg.provider != crate::config::ProviderKind::Anvil
@@ -67,17 +70,13 @@ pub(super) fn status(
                         .any(|b| !failure.tried(&digest(&b.body), &fingerprint(&cwd, b)))
                 });
             pending
-                || failure.body_digest != digest(&pr.body)
+                || failure.owes_check(&digest(&pr.body))
                 || (entry.stage == crate::model::IssueStage::Fix && entry.lane.is_none())
                 || super::checks::is_errored(entry)
         }
-        None => legacy_recheck(entry, pr),
+        None => super::checks::legacy_recheck(entry, pr),
     };
     Ok(if changed { CheckState::None } else { checks })
-}
-
-fn legacy_recheck(entry: &crate::model::QueueEntry, pr: &crate::model::HostPr) -> bool {
-    entry.failed_heads.contains(&pr.head_sha) && !entry.workflow.checked_input.as_ref().is_some_and(|c| c.matches(pr))
 }
 
 fn is_stale(cwd: &Path, found: &LaneBody, failure: Option<&crate::model::FailedInput>, live: &str) -> bool {

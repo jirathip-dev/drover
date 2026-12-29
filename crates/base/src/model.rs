@@ -1,3 +1,4 @@
+mod checked;
 mod claim;
 pub mod events;
 mod lane;
@@ -216,6 +217,7 @@ impl IssueStage {
     }
 }
 
+pub use checked::FailedInput;
 pub use lane::LaneInfo;
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
 pub use merge::{MergeRetry, MergeTurn};
@@ -377,29 +379,6 @@ impl QueueEntry {
             let failed = self.workflow.failed_input.as_ref().is_some_and(failed);
             failed.then(|| ChecksAlone::new(AloneCode::FailedCheck, "its own check failed at this head"))
         })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailedInput {
-    pub pr: u64,
-    pub head: String,
-    pub branch: String,
-    pub base: String,
-    pub body_digest: String,
-    #[serde(default)]
-    pub retried_unchanged: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refused: Vec<String>,
-}
-
-impl FailedInput {
-    pub fn matches(&self, pr: &HostPr) -> bool {
-        self.pr == pr.number && self.head == pr.head_sha && self.branch == pr.head_branch && self.base == pr.base_branch
-    }
-
-    pub fn tried(&self, digest: &str, fingerprint: &str) -> bool {
-        self.body_digest == digest || self.refused.iter().any(|f| f == fingerprint)
     }
 }
 

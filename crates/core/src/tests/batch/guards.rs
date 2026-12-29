@@ -367,7 +367,9 @@ fn a_failed_own_check_is_the_reason_shown() -> Result<()> {
             branch: String::new(),
             base: String::new(),
             body_digest: String::new(),
+            command_digest: None,
             retried_unchanged: false,
+            recheck_due: false,
             refused: vec![],
         });
     })?;

@@ -1584,7 +1584,7 @@ impl Store {
         self.queue_edit_check_wait(repo, issue, expected_pr, from, |e| e.waiting = Some(to.to_string()))
     }
 
-    pub fn queue_edit_check_wait(
+    fn queue_edit_check_wait(
         &self,
         repo: &str,
         issue: u64,

@@ -4,7 +4,7 @@ use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{GitWorktreeManager, WorktreeManager};
 use crate::host::{fake::FakeHost, RepoHost};
-use crate::model::{CheckState, EventRecord, IssueStage, QueueEntry};
+use crate::model::{CheckState, EventRecord, QueueEntry};
 use crate::ratchet::check::Lab;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
@@ -782,11 +782,7 @@ fn a_fallback_keeps_the_recheck_a_finished_fix_is_owed() -> Result<()> {
         let (issue, head) = r.pr("evidence")?;
         r.tick()?;
         assert_eq!(r.state(&head)?, Some(CheckState::Fail));
-        r.svc.with_store_ro(|s| {
-            let mut fixed = s.queue_get("demo", issue)?.context("queued")?;
-            (fixed.stage, fixed.round, fixed.waiting) = (IssueStage::Fix, 1, None);
-            s.queue_upsert(&fixed)
-        })??;
+        r.fix_ended(issue)?;
         r.mode(mode)?;
         r.tick()?;
         r.tick()?;

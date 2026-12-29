@@ -12,6 +12,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
+fn same_but_paused(now: &RepoConfig, then: &RepoConfig) -> Result<bool> {
+    let paused = then.paused;
+    same_check(&RepoConfig { paused, ..now.clone() }, then)
+}
+
 fn same_check(now: &RepoConfig, then: &RepoConfig) -> Result<bool> {
     let [now, then] = [now, then].map(|cfg| {
         serde_json::to_value(RepoConfig {
@@ -175,7 +180,7 @@ impl DroverService {
         };
         let repo = check.entry.repo.clone();
         let live = || {
-            let same = same_check(self.read_cfg()?.repo(&repo)?, cfg)?;
+            let same = same_but_paused(self.read_cfg()?.repo(&repo)?, cfg)?;
             Ok((same, self.host(&repo)?))
         };
         let lock = self.drive_lock.as_deref();
